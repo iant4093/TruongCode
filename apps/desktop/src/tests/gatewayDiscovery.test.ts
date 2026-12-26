@@ -35,6 +35,42 @@ const alias: DiscoveredModel = {
 const preview: DiscoveryPreview = { source: 'model_info', models: [row, alias], omitted: 1 };
 
 describe('explicit model discovery', () => {
+  it('binds an anonymous Ollama inventory to the configured loopback base and only local chat tags', () => {
+    const local: DiscoveryRequest = { baseUrl: 'http://localhost:11434/v1', format: 'ollama', apiKey: null };
+    const report = (...ids: string[]): DiscoveryPreview => ({
+      source: 'ollama', omitted: 0, models: ids.map((id) => ({
+        ...row, id, upstream: null, contextWindow: 4096, vision: null, tools: true, reasoning: true, pdf: true,
+      })),
+    });
+    const id = 'qwen2.5-coder:7b';
+    const page = report(id, '_team/tiny:Q4_K', 'library/large:latest');
+    const list = gatewayList(page, local)!;
+    expect(list.models.map((item) => item.id)).toEqual([id, '_team/tiny:Q4_K', 'library/large:latest']);
+    expect(list.models[0].settings).toEqual({ id, contextWindow: 4096, tools: true });
+    expect(gatewayList(page, { ...local, format: 'lmstudio' })).toBeNull();
+    expect(gatewayList(page, { ...local, apiKey: 'typed' })).toBeNull();
+    expect(gatewayList({ ...page, source: 'models' }, local)).toBeNull();
+    for (const baseUrl of ['http://127.1/v1', 'https://192.168.0.1/v1', 'https://other.test/v1',
+      'http://localhost/api/v1', 'http://localhost/v1//', 'http://localhost/v1 ']) {
+      expect(gatewayList(page, { ...local, baseUrl }), baseUrl).toBeNull();
+    }
+    for (const id of ['demo:ClOUd', 'cloudy-model', 'owner/demo:LOCAL', 'api.test/model', 'registry:443/team/model',
+      'a/b/c', 'model:tag:second', 'name:', 'name/../x', 'x//y', '-team/id', 'id:+tag', 'id:-tag', 'id:@value',
+      'id:sk-test', 'id:ghp_test', 'sk-key/model', 'team/GITHUB_PAT_test', 'id/名字', 'a'.repeat(81),
+      'team/model:' + 't'.repeat(81), 'x'.repeat(81) + '/model', 'x'.repeat(80) + '/' + 'x'.repeat(80) + ':' + 'y'.repeat(40)]) {
+      expect(gatewayList(report(id), local), id).toBeNull();
+    }
+    for (const other of ['LARGE', 'library/large', 'large:latest']) {
+      expect(gatewayList(report('library/large:latest', other), local)).toBeNull();
+      expect(addGatewayModels(other, list, ['library/large:latest'])).toBeNull();
+    }
+    expect(addGatewayModels('small', list, ['library/large:latest'])).toBe('small\nlibrary/large:latest');
+    const ids = Array.from({ length: 32 }, (_, index) => 'model-' + index);
+    expect(gatewayList({ ...report(...ids), omitted: 4064 }, local)?.models).toHaveLength(32);
+    expect(gatewayList({ ...report(...ids), omitted: 4065 }, local)).toBeNull();
+    expect(gatewayList(report(...ids, 'one-more'), local)).toBeNull();
+  });
+
   it('restricts LM Studio discovery to an unambiguous loopback chat base, including prefixed deployments', () => {
     for (const [url, origin] of [
       ['http://localhost:1234/v1', 'http://localhost:1234'],

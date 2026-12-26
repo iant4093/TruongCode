@@ -1960,6 +1960,7 @@ impl AgentRunner {
         let reduced_window =
             automatic.is_some_and(|budget| budget.window < config.model.context_window);
         let mut overflow_retried = false;
+        let mut shortened_notice = false;
         // Discard only the rejected batch on the outbound view. A subsequent
         // tool step can still use fresh reasoning from the repaired request.
         let mut rejected_replay = HashSet::new();
@@ -2180,6 +2181,21 @@ impl AgentRunner {
                     session_id: Some(session_id),
                     message: "Some history or tool attachments were left out for this model’s input limits. Original messages remain in the saved chat.".into(),
                     fatal: false,
+                });
+            }
+            if super::budget::reserve_reply(
+                &mut request,
+                &config.model,
+                config.provider.name(),
+                &history,
+                previous_header,
+            ) && !shortened_notice
+            {
+                shortened_notice = true;
+                self.emit(AgentEvent::Error{
+                    session_id:Some(session_id),
+                    message:"Some tool results were shortened for this model's context window. The saved chat is unchanged.".into(),
+                    fatal:false,
                 });
             }
             let mut estimate = self.context_estimates.then(super::ContextEstimate::default);

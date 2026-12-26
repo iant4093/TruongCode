@@ -468,6 +468,9 @@ export function FileViewer({
   });
   liveRef.current = { baseline: statBaseline, autoRefresh };
   const refreshInFlightRef = useRef(false);
+  const queuedWatchRef = useRef<number | null>(null);
+  const snapshotInvalidRef = useRef(false);
+  const [resumedWatch, setResumedWatch] = useState<number | null>(null);
   const justUpdatedTimerRef = useRef<number | null>(null);
   const refreshCurrentRef = useRef<(auto: boolean) => Promise<void>>(async () => undefined);
 
@@ -476,6 +479,7 @@ export function FileViewer({
   useEffect(() => {
     setModeChoice(initialMode);
     setLine(initialLine);
+    snapshotInvalidRef.current = false;
     unavailableRef.current = false;
     setFreshness('current');
     setJustUpdated(false);
@@ -812,12 +816,15 @@ export function FileViewer({
       }
       const latest = liveRef.current.baseline;
       if (latest === null) return;
-      const reading = compareFileStat(latest, stat);
+      // A matching timestamp cannot prove that a removed file came back
+      // unchanged, or that a watched media replacement is the old payload.
+      const reading = snapshotInvalidRef.current && stat.exists ? 'changed' : compareFileStat(latest, stat);
       const action = filePollAction(reading, liveRef.current.autoRefresh);
       if (action === 'none') {
         setFreshness((current) => (current === 'current' ? current : 'current'));
         return;
       }
+      snapshotInvalidRef.current = true;
       setFreshness(reading);
       if (action === 'auto-refresh') {
         void refreshCurrentRef.current(true);
@@ -868,6 +875,7 @@ export function FileViewer({
    */
   async function refreshCurrent(auto: boolean) {
     if (refreshInFlightRef.current || (auto && unavailableRef.current)) return;
+    let resume = false;
     const pathNow = activePathRef.current;
     if (pathNow.trim().length === 0) return;
     refreshInFlightRef.current = true;
@@ -895,13 +903,15 @@ export function FileViewer({
       }
       if (next !== null) {
         unavailableRef.current = false;
+        snapshotInvalidRef.current = false;
         liveRef.current = {
           baseline: statBaselineFromFile(next),
           autoRefresh: liveRef.current.autoRefresh,
         };
         setMediaRefreshKey((value) => value + 1);
         setFreshness('current');
-        markJustUpdated();
+        if (queuedWatchRef.current === null) markJustUpdated();
+        else resume = true;
       } else if (!panelRef.current?.querySelector('[data-source-editor]')) {
         // With no remaining draft the parent's error view owns Retry.
         unavailableRef.current = false;
@@ -909,7 +919,19 @@ export function FileViewer({
       }
     } finally {
       refreshInFlightRef.current = false;
-      if (activePathRef.current === pathNow) setRefreshing(false);
+      if (activePathRef.current === pathNow) {
+        setRefreshing(false);
+        const queued = queuedWatchRef.current;
+        queuedWatchRef.current = null;
+        if (queued !== null) {
+          if (resume) setResumedWatch(queued);
+          else {
+            // Retry / keep-draft owns the next read after a failed request.
+            watchSeqRef.current = queued;
+            setCheckingPreview(false);
+          }
+        }
+      }
     }
   }
   refreshCurrentRef.current = refreshCurrent;
@@ -924,16 +946,29 @@ export function FileViewer({
   useEffect(() => {
     const watch = watchEvent;
     if (!watch || watch.seq === watchSeqRef.current) return undefined;
-    watchSeqRef.current = watch.seq;
-    if (unavailableRef.current) return;
+    if (unavailableRef.current) {
+      watchSeqRef.current = watch.seq;
+      return;
+    }
     const target = activePathRef.current;
     if (target.trim().length === 0) return undefined;
     const seq = ++watchProbeRef.current;
     let cancelled = false;
     if (previewKind === 'markdown' || previewKind === 'html' || previewKind === 'mermaid' ||
         fileContext?.comments) setCheckingPreview(true);
+    // A later write can preserve both size and mtime. Keep its newest hint
+    // until the current snapshot lands, then stat once against the new view.
+    // Effect cleanup also retires it on close or a change of owner.
+    if (refreshInFlightRef.current) {
+      queuedWatchRef.current = watch.seq;
+      return () => {
+        if (queuedWatchRef.current === watch.seq) queuedWatchRef.current = null;
+      };
+    }
+    watchSeqRef.current = watch.seq;
     const apply = (reading: FileFreshness) => {
       if (cancelled || unavailableRef.current || seq !== watchProbeRef.current || activePathRef.current !== target) return;
+      snapshotInvalidRef.current = true;
       if (reading === 'removed') {
         setFreshness('removed');
         return;
@@ -963,7 +998,7 @@ export function FileViewer({
     return () => {
       cancelled = true;
     };
-  }, [watchEvent, expectedWorkspace]);
+  }, [watchEvent, expectedWorkspace, resumedWatch]);
 
   // The viewer is modal. Offer its own single-command palette, keeping the
   // global palette, session picker and workspace search out of this scope.

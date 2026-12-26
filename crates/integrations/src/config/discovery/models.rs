@@ -212,6 +212,8 @@ impl Collector {
             Source::ModelInfo => (&row["model_name"], &row["model_info"]),
             Source::LmStudio => (&row["key"], &row),
             Source::Models | Source::Fallback => (&row["id"], &row),
+            // Ollama tags need separate local metadata before projection.
+            Source::Ollama => return,
         };
         let Some(id) = name(id, key) else { return };
         let model = if source == Source::LmStudio {

@@ -20,6 +20,7 @@ pub(in crate::tui) enum Motion {
         completed: u32,
         looping: bool,
         deadline: Option<Instant>,
+        audio: super::audio::Audio,
     },
 }
 
@@ -27,7 +28,12 @@ impl Motion {
     pub(in crate::tui) fn pause(&mut self) {
         match self {
             Self::Loading(_) => *self = Self::Still,
-            Self::Loaded { deadline, .. } => *deadline = None,
+            Self::Loaded {
+                deadline, audio, ..
+            } => {
+                *deadline = None;
+                audio.mute();
+            }
             _ => {}
         }
     }
@@ -56,6 +62,33 @@ impl Motion {
         }
     }
 
+    pub(in crate::tui) fn has_audio(&self) -> bool {
+        matches!(self,Self::Loaded {clip,..} if clip.audio.is_some()) && super::audio::available()
+    }
+
+    fn sync_audio(&mut self, now: Instant, action: bool) {
+        let Self::Loaded {
+            clip,
+            index,
+            deadline,
+            audio,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let Some(track) = &clip.audio else { return };
+        let end: Duration = clip.frames[..=*index].iter().map(|(_, delay)| *delay).sum();
+        let span = clip.frames[*index].1;
+        let remaining = deadline.map_or(span, |next| next.saturating_duration_since(now).min(span));
+        audio.sync(
+            track,
+            end.saturating_sub(remaining),
+            deadline.map(|_| end),
+            action,
+        );
+    }
+
     pub(in crate::tui) fn video_label(&self) -> String {
         let Self::Loaded {
             clip,
@@ -63,6 +96,7 @@ impl Motion {
             deadline,
             completed,
             looping,
+            audio,
         } = self
         else {
             return self.label();
@@ -84,9 +118,14 @@ impl Motion {
         };
         let repeat = if *looping { " · Loop" } else { "" };
         format!(
-            "Space {action} · {}/{} · Silent{repeat}",
+            "Space {action} · {}/{} · {}{repeat}",
             stamp(cursor),
-            stamp(clip.frames.len())
+            stamp(clip.frames.len()),
+            if clip.audio.is_some() {
+                audio.label()
+            } else {
+                "Silent".into()
+            }
         )
     }
 
@@ -108,6 +147,7 @@ impl Motion {
                 deadline,
                 completed,
                 looping,
+                audio,
             } => {
                 let count = clip.frames.len();
                 match key {
@@ -120,6 +160,7 @@ impl Motion {
                     }
                     ' ' => *deadline = None,
                     'l' => *looping = !*looping,
+                    'm' | '↑' | '↓' if clip.audio.is_some() => audio.adjust(key),
                     '<' | '>' | '0'..='9' => {
                         let elapsed: Duration =
                             clip.frames[..*index].iter().map(|(_, delay)| *delay).sum();
@@ -157,6 +198,7 @@ impl Motion {
                     }
                     _ => {}
                 }
+                self.sync_audio(now, true);
                 None
             }
             _ => None,
@@ -178,6 +220,7 @@ impl Motion {
                 index: 0,
                 completed: 0,
                 looping: false,
+                audio: Default::default(),
                 clip,
             },
             Err(reason) => Self::Failed(reason),
@@ -192,6 +235,7 @@ impl Motion {
             deadline,
             completed,
             looping,
+            audio,
         } = self
         else {
             return false;
@@ -208,6 +252,7 @@ impl Motion {
             };
             if clip.loops == Some(*completed) {
                 *deadline = None;
+                audio.mute();
                 return true;
             }
             *index = 0;
@@ -217,6 +262,7 @@ impl Motion {
         // Avoid a burst of overdue draws on slow/remote terminals.
         *deadline =
             Some((next + clip.frames[*index].1).max(now + std::time::Duration::from_millis(16)));
+        self.sync_audio(now, false);
         true
     }
 }
@@ -292,6 +338,7 @@ mod tests {
                         original: (1, 1),
                         pixels: image::RgbaImage::from_pixel(1, 1, image::Rgba([red, 0, 0, 255])),
                         animation: None,
+                        still: None,
                     },
                     delay,
                 )
@@ -305,6 +352,7 @@ mod tests {
             Ok(Arc::new(Clip {
                 frames,
                 loops: Some(2),
+                audio: None,
             })),
             now,
         );

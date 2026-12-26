@@ -21,6 +21,7 @@
 //! * [`SessionAction`] — the inline sub-mode of the overlay (browse/filter,
 //!   rename, delete confirmation).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -56,6 +57,99 @@ pub(super) fn literal_id(query: &str) -> Option<Uuid> {
     (token.len() == super::tabs::MENTION_LEN)
         .then(|| super::tabs::mention_at(token))
         .flatten()
+}
+
+/// A project filter only matches the verified workspace of a listed chat.
+/// Never look a path up on disk or combine it with the untrusted chat title.
+/// The original query stays intact in the two pickers for Ctrl+A and refresh.
+pub(super) struct ChatFilter<'a> {
+    pub(super) text: Cow<'a, str>,
+    project: Option<(String, bool)>,
+}
+
+impl<'a> ChatFilter<'a> {
+    pub(super) fn parse(query: &'a str) -> Option<Self> {
+        const PREFIX: &str = "project:";
+        let scoped = |word: &str| {
+            word.get(..PREFIX.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(PREFIX))
+        };
+        let mut rest = query.trim_start();
+        while !rest.is_empty() && !scoped(rest) {
+            rest = rest
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, tail)| tail.trim_start());
+        }
+        if rest.is_empty() {
+            return Some(Self {
+                text: Cow::Borrowed(query),
+                project: None,
+            });
+        }
+
+        let before = query.strip_suffix(rest)?.trim_end();
+        let value = &rest[PREFIX.len()..];
+        let (needle, tail, quoted) = match value.chars().next()? {
+            quote @ ('"' | '\'') => {
+                let (needle, tail) = value[1..].split_once(quote)?;
+                if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                (needle, tail, true)
+            }
+            _ => {
+                let (needle, tail) = value.split_once(char::is_whitespace).unwrap_or((value, ""));
+                (needle, tail, false)
+            }
+        };
+        if needle.trim().is_empty() || tail.split_whitespace().any(scoped) {
+            return None;
+        }
+        let text = format!("{before} {}", tail.trim_start());
+        let filter = Self {
+            text: Cow::Owned(text.trim().to_owned()),
+            project: Some((needle.replace('\\', "/").to_lowercase(), quoted)),
+        };
+        // An incomplete or mixed literal must not rank a lookalike title.
+        if filter
+            .text
+            .split_whitespace()
+            .any(|word| word.starts_with("@session:"))
+            && filter.literal().is_none()
+        {
+            return None;
+        }
+        Some(filter)
+    }
+
+    pub(super) fn matches_project(&self, row: &SessionRecord) -> bool {
+        let Some((needle, quoted)) = &self.project else {
+            return true;
+        };
+        let path = row.workspace_path.to_lowercase();
+        if *quoted {
+            path == *needle
+                || path
+                    .strip_suffix(needle)
+                    .is_some_and(|parent| parent.ends_with('/'))
+        } else {
+            path.contains(needle)
+        }
+    }
+
+    pub(super) fn literal(&self) -> Option<Uuid> {
+        literal_id(&self.text).or_else(|| {
+            (self.project.is_some() && self.text.len() == 36)
+                .then(|| Uuid::parse_str(&self.text).ok())
+                .flatten()
+        })
+    }
+}
+
+/// Keep scoped references on the same reviewed route as standalone mentions
+/// without changing the syntax accepted by tabs or the command palette.
+pub(super) fn chat_literal_id(query: &str) -> Option<Uuid> {
+    ChatFilter::parse(query)?.literal()
 }
 
 pub(super) fn transferable_query(query: &str) -> bool {
@@ -277,6 +371,8 @@ impl SessionAction {
 /// * An empty or whitespace-only query keeps every session in the supplied
 ///   (newest-first) order.
 /// * A standalone `@session:<uuid>` selects only that primary by identity.
+/// * `project:needle` scopes the query by workspace. Quote a label or path
+///   for a whole name, including spaces.
 /// * Every whitespace-separated token must match the session. A token matches
 ///   the title (case-insensitive substring, or an in-order fuzzy subsequence),
 ///   the model id (substring), the mode (`build`/`plan`/`explore` prefix) or
@@ -288,20 +384,33 @@ impl SessionAction {
 /// * A blank persisted title matches the word `untitled`, matching the
 ///   `(untitled session)` label shown in the overlay.
 pub fn filter_session_indices(sessions: &[SessionRecord], query: &str) -> Vec<usize> {
-    if let Some(id) = literal_id(query) {
+    let Some(filter) = ChatFilter::parse(query) else {
+        return Vec::new();
+    };
+    if let Some(id) = filter.literal() {
         return sessions
             .iter()
-            .position(|row| row.id == id && !id.is_nil() && row.parent_id.is_none())
+            .position(|row| {
+                row.id == id
+                    && !id.is_nil()
+                    && row.parent_id.is_none()
+                    && filter.matches_project(row)
+            })
             .into_iter()
             .collect();
     }
-    let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    if tokens.is_empty() {
+    let tokens: Vec<String> = filter
+        .text
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+    if tokens.is_empty() && filter.project.is_none() {
         return (0..sessions.len()).collect();
     }
     let mut scored: Vec<(usize, i64)> = sessions
         .iter()
         .enumerate()
+        .filter(|(_, session)| filter.matches_project(session))
         .filter_map(|(index, session)| {
             session_match_score(session, &tokens).map(|score| (index, score))
         })

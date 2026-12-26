@@ -47,7 +47,7 @@ pub(super) fn stamp(state: &AppState, visible: Range<usize>) -> Option<u64> {
         || state.clipboard_barrier
         || state.history_barrier
         || !sessions::transferable_query(query)
-        || sessions::literal_id(query).is_some()
+        || sessions::chat_literal_id(query).is_some()
         || Uuid::parse_str(query.trim()).is_ok()
         || !visible.contains(selected)
     {

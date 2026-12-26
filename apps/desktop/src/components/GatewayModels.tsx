@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Search } from 'lucide-react';
 import { discoverCustomModels, type DiscoveryRequest } from '../contract';
 import { CUSTOM_MODEL_LIMIT, parseModelIds, type CustomProviderDraft } from '../lib/onboarding';
@@ -7,6 +7,7 @@ import {
   filterGatewayModels,
   gatewayFailure,
   gatewayList,
+  gatewayModelKey,
   gatewayOrigin,
   gatewayReview,
   gatewaySources,
@@ -16,8 +17,51 @@ import {
 
 const pageSize = 30;
 const formats = {
-  openai: 'OpenAI-compatible', litellm: 'LiteLLM', lmstudio: 'LM Studio',
+  openai: 'OpenAI-compatible', litellm: 'LiteLLM', lmstudio: 'LM Studio', ollama: 'Ollama',
 } satisfies Record<DiscoveryRequest['format'], string>;
+
+function navigateFormats(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+      event.nativeEvent.isComposing || event.keyCode === 229 || !(event.target instanceof HTMLButtonElement)) return;
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  const controls = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled')];
+  const index = controls.indexOf(event.target);
+  if (index === -1) return;
+  event.preventDefault();
+  const forward = (event.key === 'ArrowRight') !== (getComputedStyle(event.currentTarget).direction === 'rtl');
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? controls.length - 1
+    : (index + (forward ? 1 : -1) + controls.length) % controls.length;
+  controls[next]?.focus();
+}
+
+function DiscoveryHint({ format, origin, apiKey }: {
+  format: DiscoveryRequest['format']; origin: string | null; apiKey: string | null;
+}) {
+  if (!origin) {
+    if (format !== 'lmstudio' && format !== 'ollama') {
+      return 'To find models, use HTTPS or HTTP on localhost. For other HTTP servers, enter IDs manually.';
+    }
+    return <>
+      Enter the {formats[format]} chat URL on this computer, such as{' '}
+      <code>{format === 'ollama' ? 'http://localhost:11434/v1' : 'http://localhost:1234/v1'}</code>.
+      Use a loopback address ending in <code>/v1</code>.
+    </>;
+  }
+  if (format === 'ollama') {
+    if (apiKey) return 'Ollama discovery works without credentials. Clear the API key above to preview local models.';
+    return <>
+      Find models reads <code>/api/tags</code> and checks up to 32 models via <code>/api/show</code> on{' '}
+      <bdi dir="ltr">{origin}</bdi> without a key. No models are downloaded or loaded.
+    </>;
+  }
+  return <>
+    Find models {apiKey ? 'sends the key entered above to' : 'contacts'}{' '}
+    {apiKey && origin.includes(apiKey) ? 'the base URL above' : <bdi dir="ltr">{origin}</bdi>}
+    {apiKey ? '.' : ' without a key.'} Saved and environment keys are never used here.
+    {format === 'lmstudio' && <> The list uses <code>/api/v1/models</code> under the same path prefix.
+      Chat stays on <code>/v1</code>.</>}
+  </>;
+}
 
 function GatewaySelection({ list, text, onAdd }: {
   list: GatewayList;
@@ -30,6 +74,9 @@ function GatewaySelection({ list, text, onAdd }: {
   const search = useRef<HTMLInputElement>(null);
   const rows = useRef<HTMLDivElement>(null);
   const entered = useMemo(() => new Set(parseModelIds(text)), [text]);
+  const enteredKeys = useMemo(() => new Set([...entered].map((id) => gatewayModelKey(list.source, id))),
+    [entered, list.source]);
+  const local = list.source === 'lmstudio' || list.source === 'ollama';
   const models = useMemo(() => filterGatewayModels(list.models, query), [list, query]);
   const start = page * pageSize;
   const end = Math.min(start + pageSize, models.length);
@@ -67,8 +114,8 @@ function GatewaySelection({ list, text, onAdd }: {
           ref={search}
           className="text-input"
           type="search"
-          aria-label="Filter by model ID or upstream model"
-          placeholder="Filter by ID or upstream model"
+          aria-label={local ? 'Filter by model ID' : 'Filter by model ID or upstream model'}
+          placeholder={local ? 'Filter by model ID' : 'Filter by ID or upstream model'}
           spellCheck={false}
           autoComplete="off"
           value={query}
@@ -90,7 +137,7 @@ function GatewaySelection({ list, text, onAdd }: {
         {models.length > 0 && (
           <div ref={rows} className="onboarding-model-list gateway-models" role="group" aria-label="Gateway models">
             {models.slice(start, end).map(({ id, upstream, evidence }) => {
-              const added = entered.has(id);
+              const added = enteredKeys.has(gatewayModelKey(list.source, id));
               const checked = picked.includes(id);
               const disabled = added || (full && !checked);
               return (
@@ -153,7 +200,9 @@ export function GatewayModels({ draft, disabled, onAdd, source, onReset, format,
   const [error, setError] = useState<string | null>(null);
   const active = useRef<symbol | null>(null);
   const origin = gatewayOrigin(draft.baseUrl, format);
-  const apiKey = draft.apiKey.trim() || null;
+  const supplied = draft.apiKey.trim() || null;
+  const apiKey = (format === 'lmstudio' || format === 'ollama') && supplied === 'local-no-key' ? null : supplied;
+  const blocked = disabled || !origin || (format === 'ollama' && !!apiKey);
 
   function reset() {
     active.current = null;
@@ -170,9 +219,9 @@ export function GatewayModels({ draft, disabled, onAdd, source, onReset, format,
   }, [draft, format, disabled]);
 
   async function find() {
-    if (disabled || !origin || active.current) return;
+    if (blocked || active.current) return;
     const ticket = Symbol();
-    const request = { baseUrl: draft.baseUrl.trim(), apiKey, format };
+    const request = { baseUrl: draft.baseUrl.trim(), apiKey: format === 'ollama' ? null : apiKey, format };
     active.current = ticket;
     onReset();
     setPending(true);
@@ -196,8 +245,8 @@ export function GatewayModels({ draft, disabled, onAdd, source, onReset, format,
   return (
     <div className="gateway-discovery">
       <div className="gateway-bar">
-        <div className="segmented-control" role="group" aria-label="Model list type">
-          {(['openai', 'litellm', 'lmstudio'] as const).map((type) => (
+        <div className="segmented-control" role="group" aria-label="Model list type" onKeyDown={navigateFormats}>
+          {(['openai', 'litellm', 'lmstudio', 'ollama'] as const).map((type) => (
             <button key={type} type="button" className="button" aria-pressed={format === type}
               disabled={disabled} onClick={() => {
                 if (type !== format) onReset();
@@ -207,7 +256,7 @@ export function GatewayModels({ draft, disabled, onAdd, source, onReset, format,
             </button>
           ))}
         </div>
-        <button type="button" className="button" disabled={disabled || !origin}
+        <button type="button" className="button" disabled={blocked}
           onKeyDown={(event) => {
             if (event.key === 'Enter' && (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229)) {
               event.preventDefault();
@@ -219,16 +268,7 @@ export function GatewayModels({ draft, disabled, onAdd, source, onReset, format,
         </button>
       </div>
       <p id="gateway-hint" className="muted onboarding-hint">
-        {!origin && format === 'lmstudio' ? <>
-          Enter the LM Studio chat URL on this computer, such as <code>http://localhost:1234/v1</code>.
-          Use a loopback address ending in <code>/v1</code>.
-        </> : !origin ? 'To find models, use HTTPS or HTTP on localhost. For other HTTP servers, enter IDs manually.' : <>
-          Find models {apiKey ? 'sends the key entered above to' : 'contacts'}{' '}
-          {apiKey && origin.includes(apiKey) ? 'the base URL above' : <bdi dir="ltr">{origin}</bdi>}
-          {apiKey ? '.' : ' without a key.'} Saved and environment keys are never used here.
-          {format === 'lmstudio' && <> The list uses <code>/api/v1/models</code> under the same path prefix.
-            Chat stays on <code>/v1</code>.</>}
-        </>}
+        <DiscoveryHint format={format} origin={origin} apiKey={apiKey} />
       </p>
       {source && <p className="muted onboarding-hint">Changing the list type or starting a new lookup clears the current review.</p>}
       {pending && <p className="muted onboarding-hint" role="status">Requesting the model list…</p>}

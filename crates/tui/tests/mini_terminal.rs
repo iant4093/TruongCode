@@ -8522,6 +8522,164 @@ fn terminal_session_scope_keeps_the_filter_and_requires_a_fresh_visible_local_ch
 }
 
 #[test]
+fn terminal_project_chat_filter_is_private_and_requires_a_visible_folder_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let dir = root.path().join("River Studio");
+        fs::create_dir(&dir).unwrap();
+        let remote = normalize_path(&canonicalize_workspace(&dir).unwrap());
+        let row = db
+            .create_session(&NewSession::new(remote, "fixture").with_title("CHECKED_RIVER_CHAT"))
+            .unwrap();
+        db.append_message(&Message::text(
+            row.id,
+            Role::Assistant,
+            "PRIVATE_RIVER_REPLY",
+            row.created_at,
+        ))
+        .unwrap();
+        let query = r#"project:"River Studio" chat"#;
+        let local = normalize_path(&canonicalize_workspace(&paths.workspace_root).unwrap());
+        db.create_session(
+            &NewSession::new(local, "fixture").with_title(format!("{query} FORGED_PROJECT_SCOPE")),
+        )
+        .unwrap();
+        let before = db.list_sessions().unwrap();
+        term.send(b"/sessions\r");
+        term.wait("sessions ·");
+        term.wait("\x1b[?25l");
+        term.send(b"\x01");
+        term.wait("\x1b[?25l");
+        term.resize(22, 104);
+        term.wait("Chats across projects");
+        term.wait("project:\"folder name\"");
+        term.wait("\x1b[?25l");
+        term.send(format!("\x1b[200~{query}\x1b[201~").as_bytes());
+        term.wait("proj");
+        term.wait("\x1b[?25l");
+        term.resize(13, 38);
+        term.wait("Enlarge the terminal");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25l");
+        let start = term.bytes.len();
+        term.resize(24, 108);
+        term.wait("Chats across projects");
+        term.wait(query);
+        term.wait("CHECKED_RIVER_CHAT");
+        term.wait(&row.id.to_string());
+        term.wait("\x1b[?25l");
+        assert!(!String::from_utf8_lossy(&term.bytes[start..]).contains("FORGED_PROJECT_SCOPE"));
+        term.send(b"\x1b");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            query,
+            "River Studio",
+            "CHECKED_RIVER_CHAT",
+            "FORGED_PROJECT_SCOPE",
+        ] {
+            assert!(!public.contains(hidden));
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_RIVER_REPLY"));
+        assert_eq!(db.list_sessions().unwrap(), before);
+    }
+}
+
+#[test]
+fn terminal_exact_older_chat_requires_a_review_before_loading_history_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let dir = root.path().join("Other Project");
+        fs::create_dir(&dir).unwrap();
+        let remote = normalize_path(&canonicalize_workspace(&dir).unwrap());
+        let old = db
+            .create_session(&NewSession::new(remote, "fixture").with_title("EXACT_EARLY_TARGET"))
+            .unwrap();
+        db.append_message(&Message::text(
+            old.id,
+            Role::Assistant,
+            "PRIVATE_EARLY_MESSAGE",
+            old.created_at,
+        ))
+        .unwrap();
+        let local = normalize_path(&canonicalize_workspace(&paths.workspace_root).unwrap());
+        for i in 0..512 {
+            db.create_session(
+                &NewSession::new(&local, "fixture").with_title(format!("NEWER_PAGE_{i}")),
+            )
+            .unwrap();
+        }
+        let before = db.list_sessions().unwrap();
+        term.send(b"\x18p");
+        term.wait("Recent projects");
+        term.wait("\x1b[?25l");
+        term.send(b"\x06");
+        term.wait("Chats ac");
+        term.wait("\x1b[?25l");
+        let start = term.bytes.len();
+        term.resize(26, 116);
+        term.wait("Chats across projects");
+        term.wait("@session:ID");
+        term.wait("NEWER_PAGE_");
+        term.wait("\x1b[?25l");
+        assert!(!String::from_utf8_lossy(&term.bytes[start..]).contains("EXACT_EARLY_TARGET"));
+        let query = if mini {
+            old.id.to_string()
+        } else {
+            format!("@session:{}", old.id)
+        };
+        term.send(format!("\x1b[200~{query}\x1b[201~").as_bytes());
+        term.wait("\x1b[?25l");
+        term.resize(25, 114);
+        term.wait("Chats across projects");
+        term.wait(&query);
+        term.wait("EXACT_EARLY_TARGET");
+        term.wait("Other Project");
+        term.wait(&old.id.to_string());
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in ["EXACT_EARLY_TARGET", "Other Project", "NEWER_PAGE_", &query] {
+            assert!(!public.contains(hidden));
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_EARLY_MESSAGE"));
+        assert_eq!(db.list_sessions().unwrap(), before);
+    }
+}
+
+#[test]
 fn terminal_workspace_pages_need_a_fresh_enter_and_keep_foreign_results_private() {
     exercise_workspace_selection(false);
 }

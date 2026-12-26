@@ -269,6 +269,7 @@ impl Host {
                 &query,
                 Some(self.runtime.workspace_root.clone()),
             ));
+            self.resolve_chat_lookup();
         } else {
             let (rows, archived) = self.session_rows().map_err(|_| STORAGE)?;
             self.state.open_sessions(rows);
@@ -395,6 +396,7 @@ impl Host {
                 }
                 self.state.overlay =
                     Overlay::Workspaces(WorkspaceMenu::new(session, list, rows, &query, selected));
+                self.resolve_chat_lookup();
                 Ok(())
             }
             WorkspaceAction::ReviewMove(target)

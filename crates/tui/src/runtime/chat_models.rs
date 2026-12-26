@@ -248,7 +248,7 @@ impl Runtime {
             return Err(STALE);
         }
         let section = render_instructions_section(&self.mcp.instructions());
-        self.system_prompt = self.main_system_prompt_for_model(section.as_deref(), id);
+        self.system_prompt = self.main_system_prompt_for_model(section.as_deref(), &models.model);
         self.provider = models.provider;
         self.model = models.model;
         self.reasoning_effort = models.reasoning_effort;

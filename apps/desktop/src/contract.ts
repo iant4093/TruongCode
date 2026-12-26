@@ -1249,7 +1249,7 @@ export interface CustomProviderInput {
 /** One read-only gateway lookup. The host only uses a key supplied here. */
 export interface DiscoveryRequest {
   baseUrl: string;
-  format: 'openai' | 'litellm' | 'lmstudio';
+  format: 'openai' | 'litellm' | 'lmstudio' | 'ollama';
   apiKey: string | null;
 }
 
@@ -1268,7 +1268,7 @@ export interface DiscoveredModel {
 }
 
 export interface DiscoveryPreview {
-  source: 'models' | 'model_info' | 'fallback' | 'lmstudio';
+  source: 'models' | 'model_info' | 'fallback' | 'lmstudio' | 'ollama';
   models: DiscoveredModel[];
   omitted: number;
 }

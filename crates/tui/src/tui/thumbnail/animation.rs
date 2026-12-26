@@ -24,6 +24,7 @@ const LIMITED: &str = "Animation exceeds preview limits";
 pub(in crate::tui) struct Clip {
     pub(in crate::tui) frames: Vec<(Thumbnail, Duration)>,
     pub(in crate::tui) loops: Option<u32>,
+    pub(in crate::tui) audio: Option<Arc<video::audio::Soundtrack>>,
 }
 
 pub(in crate::tui) type Decoded = Result<Arc<Clip>, &'static str>;
@@ -180,6 +181,7 @@ fn collect(
                 original: size,
                 pixels: fit(DynamicImage::ImageRgba8(frame.into_buffer())),
                 animation: None,
+                still: None,
             },
             delay,
         ));
@@ -190,6 +192,7 @@ fn collect(
     Ok(Arc::new(Clip {
         frames: result,
         loops,
+        audio: None,
     }))
 }
 

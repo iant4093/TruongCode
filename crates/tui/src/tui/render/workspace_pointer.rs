@@ -51,6 +51,7 @@ pub(super) fn stamp(state: &AppState, visible: Range<usize>) -> Option<u64> {
         || menu.matches.len() > RECENT_CHAT_LIMIT
         || !sessions::plain_filter(&menu.query, 256)
         || sessions::literal_id(&menu.query).is_some()
+        || (menu.list.is_chats() && sessions::chat_literal_id(&menu.query).is_some())
         || Uuid::parse_str(menu.query.trim()).is_ok()
     {
         return None;

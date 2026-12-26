@@ -1206,7 +1206,7 @@ impl Host {
         }
         match &self.state.overlay {
             Overlay::Sessions { query, action, .. }
-                if action.is_browse() && super::sessions::literal_id(query).is_some() =>
+                if action.is_browse() && super::sessions::chat_literal_id(query).is_some() =>
             {
                 self.state
                     .local_scope
@@ -1214,9 +1214,7 @@ impl Host {
                     .is_some_and(|view| view.painted.is_none())
                     && self.state.selected_session_record().is_some()
             }
-            Overlay::Workspaces(menu)
-                if menu.list.is_chats() && super::sessions::literal_id(&menu.query).is_some() =>
-            {
+            Overlay::Workspaces(menu) if menu.list.is_chats() && menu.reviewed_id().is_some() => {
                 menu.visible_chat.is_none() && menu.selection().is_some()
             }
             Overlay::Tabs {
@@ -1466,6 +1464,11 @@ impl Host {
             let release = self.state.update_deadline();
             let hover = self.state.tab_pointer.hover_deadline();
             let follow = self.job_follow_deadline();
+            if !self.state.playable() {
+                if let Overlay::Media(menu) = &mut self.state.overlay {
+                    menu.motion.pause();
+                }
+            }
             let animation = self.state.animation_deadline();
             let wake = leader
                 .into_iter()
@@ -2074,7 +2077,7 @@ impl Host {
         self.state.copy_debug(ticket, send).await;
     }
 
-    fn owns_tool_output(&self) -> bool {
+    fn history_input_ready(&self) -> bool {
         if self.quitting
             || self.terminal_action.is_some()
             || self.active_clipboard.is_some()
@@ -2093,6 +2096,10 @@ impl Host {
             agent: self.runner.config().permission_requester.clone(),
         };
         access.permits(self.session_id)
+    }
+
+    fn owns_tool_output(&self) -> bool {
+        self.history_input_ready()
             && self
                 .runtime
                 .repository
@@ -2107,6 +2114,10 @@ impl Host {
     }
 
     fn permits_mention(&self, id: Uuid) -> bool {
+        self.owns_tool_output() && self.permits_mention_target(id)
+    }
+
+    fn permits_mention_target(&self, id: Uuid) -> bool {
         let access = super::saved_search::scan::Access {
             base: self.runtime.permission_requester.clone(),
             agent: self.runner.config().permission_requester.clone(),
@@ -2114,7 +2125,6 @@ impl Host {
         !id.is_nil()
             && self.state.active_agent == self.active_agent
             && self.state.model_id == self.runner.config().model.id
-            && self.owns_tool_output()
             && self.directory_policy_current()
             && access.permits(id)
     }
@@ -3076,6 +3086,7 @@ impl Host {
         }
         self.expire_turn_redo();
         self.bind_timeline();
+        self.resolve_chat_lookup();
         self.sync_file_search();
         self.sync_workers();
         self.sync_jobs();
@@ -3686,7 +3697,7 @@ impl Host {
                     return;
                 }
                 let literal = match &self.state.overlay {
-                    Overlay::Sessions { query, .. } => super::sessions::literal_id(query),
+                    Overlay::Sessions { query, .. } => super::sessions::chat_literal_id(query),
                     _ => return,
                 };
                 if literal.is_some_and(|target| target != id || !self.permits_mention(id)) {

@@ -48,6 +48,9 @@ uuid.workspace = true
 zeroize.workspace = true
 zip.workspace = true
 
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+cpal.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 # The edge-triggered reader can drop a ready key when SIGWINCH is
 # reported in the same poll. The level-triggered reader retains both.

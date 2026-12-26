@@ -537,6 +537,76 @@ impl SqliteRepository {
         rows.into_iter().map(RawSession::into_record).collect()
     }
 
+    /// The newest active primary chats across projects. Apply the cap after
+    /// excluding archives and children and before materializing any records.
+    pub fn recent_primary_chats(&self, limit: usize) -> Result<Vec<SessionRecord>, StorageError> {
+        self.picker_read(|db| {
+            let active = crate::archive::unarchived_filter(db)?;
+            let mut statement = db.prepare_cached(&format!(
+                "SELECT id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at
+                 FROM sessions s WHERE s.parent_id IS NULL {active}
+                 ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?1"
+            ))?;
+            let rows =
+                statement.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], raw_session)?;
+            rows.map(|row| row?.into_record()).collect()
+        })
+    }
+
+    /// Read the active primary owner and one exact primary chat together.
+    /// The picker verifies both owners again when accepting the visible row.
+    /// Missing, archived and child IDs are indistinguishable. No message data
+    /// (including the existence of messages) is needed for this lookup.
+    pub fn try_primary_chat_pair(
+        &self,
+        owner: Uuid,
+        agent: Option<&str>,
+        target: Uuid,
+    ) -> Result<Option<(SessionRecord, SessionRecord)>, StorageError> {
+        self.picker_read(|db| {
+            let active = crate::archive::unarchived_filter(db)?;
+            let mut statement = db.prepare_cached(&format!(
+                "SELECT id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at
+                 FROM sessions s WHERE s.id IN (?1, ?2) AND s.parent_id IS NULL {active}
+                 AND (s.id != ?1 OR (SELECT agent_id FROM session_agents WHERE session_id=s.id) IS ?3)"
+            ))?;
+            let rows = statement.query_map(params![owner.to_string(), target.to_string(), agent], raw_session)?;
+            let (mut source, mut destination) = (None, None);
+            for raw in rows {
+                let row = raw?.into_record()?;
+                if row.id == owner {
+                    source = Some(row.clone());
+                }
+                if row.id == target {
+                    destination = Some(row);
+                }
+            }
+            Ok(source.zip(destination))
+        })
+    }
+
+    // A keystroke must not queue behind another task or SQLite's normal
+    // five-second write timeout. Hold the connection exclusively and restore
+    // its own timeout on success, early return or query error.
+    fn picker_read<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        use std::{io::ErrorKind, sync::TryLockError};
+        let db = self.connection.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => StorageError::Io(ErrorKind::WouldBlock.into()),
+            TryLockError::Poisoned(_) => StorageError::LockPoisoned,
+        })?;
+        if db.is_readonly(rusqlite::MAIN_DB)? {
+            return Err(StorageError::Io(ErrorKind::PermissionDenied.into()));
+        }
+        let millis: u32 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        db.busy_timeout(Duration::ZERO)?;
+        let result = read(&db);
+        db.busy_timeout(Duration::from_millis(u64::from(millis)))?;
+        result
+    }
+
     /// Sessions recorded for `workspace_path`, most recently updated first.
     ///
     /// Filters in SQL (`WHERE workspace_path = ?1`) instead of loading every
@@ -1838,6 +1908,126 @@ mod tests {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     use super::*;
+
+    #[test]
+    fn picker_page_and_pair_exclude_archives_and_children_before_the_limit() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let create = |label: &str| {
+            repo.create_session(&NewSession::new("/project", "fixture").with_title(label))
+                .unwrap()
+        };
+        let owner = create("owner");
+        let target = create("target");
+        let child = repo
+            .create_session(&NewSession::new("/project", "fixture").with_parent_id(owner.id))
+            .unwrap();
+        let archived = create("archived");
+        repo.set_session_archived(archived.id, true).unwrap();
+        repo.lock()
+            .unwrap()
+            .execute("UPDATE sessions SET updated_at=42", [])
+            .unwrap();
+        let owner = repo.get_session(owner.id).unwrap().unwrap();
+        let target = repo.get_session(target.id).unwrap().unwrap();
+        assert!(repo.recent_primary_chats(0).unwrap().is_empty());
+        assert_eq!(
+            repo.recent_primary_chats(1).unwrap().as_slice(),
+            std::slice::from_ref(&target)
+        );
+        assert_eq!(
+            repo.recent_primary_chats(4).unwrap(),
+            [target.clone(), owner.clone()]
+        );
+        assert_eq!(
+            repo.try_primary_chat_pair(owner.id, None, target.id)
+                .unwrap(),
+            Some((owner.clone(), target.clone()))
+        );
+        assert_eq!(
+            repo.try_primary_chat_pair(owner.id, None, owner.id)
+                .unwrap(),
+            Some((owner.clone(), owner.clone()))
+        );
+        for blocked in [archived.id, child.id, Uuid::new_v4()] {
+            assert!(repo
+                .try_primary_chat_pair(owner.id, None, blocked)
+                .unwrap()
+                .is_none());
+            assert!(repo
+                .try_primary_chat_pair(blocked, None, owner.id)
+                .unwrap()
+                .is_none());
+        }
+        repo.set_session_agent(owner.id, Some("custom")).unwrap();
+        assert!(repo
+            .try_primary_chat_pair(owner.id, None, target.id)
+            .unwrap()
+            .is_none());
+        assert!(repo
+            .try_primary_chat_pair(owner.id, Some("custom"), target.id)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn picker_reads_fail_fast_and_restore_prior_busy_timeout_on_every_result() {
+        use std::sync::mpsc;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("picker.sqlite");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let timeout = |db: &Connection| {
+            db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        {
+            let db = repo.lock().unwrap();
+            db.execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
+            db.busy_timeout(Duration::from_millis(137)).unwrap();
+        }
+        let (held, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let other = repo.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = other.lock().unwrap();
+            held.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(2));
+        });
+        ready.recv().unwrap();
+        let blocked = repo.recent_primary_chats(1);
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(
+            matches!(blocked,Err(StorageError::Io(e)) if e.kind()==std::io::ErrorKind::WouldBlock)
+        );
+        repo.picker_read(|db| {
+            assert_eq!(timeout(db), 0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(timeout(&repo.lock().unwrap()), 137);
+        let id = Uuid::new_v4();
+        assert!(repo.try_primary_chat_pair(id, None, id).unwrap().is_none());
+        assert_eq!(timeout(&repo.lock().unwrap()), 137);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let blocked = repo.try_primary_chat_pair(id, None, id);
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            matches!(blocked, Err(StorageError::Sqlite(error)) if error.sqlite_error_code()==Some(rusqlite::ErrorCode::DatabaseBusy))
+        );
+        assert_eq!(timeout(&repo.lock().unwrap()), 137);
+        assert!(repo.recent_primary_chats(1).unwrap().is_empty());
+        assert_eq!(timeout(&repo.lock().unwrap()), 137);
+
+        let borrowed =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        borrowed.busy_timeout(Duration::from_millis(17)).unwrap();
+        let reader = SqliteRepository {
+            connection: Arc::new(Mutex::new(borrowed)),
+        };
+        assert!(reader.try_primary_chat_pair(id, None, id).is_err());
+        assert_eq!(timeout(&reader.lock().unwrap()), 17);
+    }
 
     #[test]
     fn poisoned_connection_lock_maps_to_typed_error() {

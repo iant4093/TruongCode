@@ -226,6 +226,66 @@ describe('T105 FileViewer watch refresh — text', () => {
     expect(q('[data-md-mock]').textContent).toBe('# edited\n');
   });
 
+  it.each(['manual', 'watch'])('coalesces a later change during a %s read even with identical metadata', async (cause) => {
+    const stat = vi.mocked(workspaceFileStat).mockResolvedValue(liveStat(true, 9));
+    let finish!: (file: WorkspaceFileContent) => void;
+    const refresh = vi.fn(async () => textFile('notes.md', '# latest\n'))
+      .mockImplementationOnce(() => new Promise<WorkspaceFileContent>(resolve => { finish = resolve; }));
+    await render(textFile('notes.md', '# origin\n'), { refresh });
+    if (cause === 'manual') await click(q('[data-refresh-file]'));
+    else await watch('changed');
+    expect(refresh).toHaveBeenCalledTimes(1);
+    stat.mockClear();
+    await watch('removed');
+    await watch('changed');
+    await watch('changed');
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await act(async () => finish(textFile('notes.md', '# middle\n')));
+    await settle();
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(stat).toHaveBeenCalledTimes(1);
+    expect(q('[data-md-mock]').textContent).toBe('# latest\n');
+    expect(maybe('[data-file-stale]')).toBeNull();
+  });
+
+  it('retains a later removal across the completion of a manual read', async () => {
+    vi.mocked(workspaceFileStat).mockResolvedValue(liveStat(true, 9));
+    let finish!: (file: WorkspaceFileContent) => void;
+    const refresh = vi.fn(() => new Promise<WorkspaceFileContent>(resolve => { finish = resolve; }));
+    await render(textFile('notes.md', '# origin\n'), { refresh });
+    await click(q('[data-refresh-file]'));
+    vi.mocked(workspaceFileStat).mockResolvedValue(liveStat(false, 0, 0));
+    await watch('changed');
+    await watch('removed');
+    await act(async () => finish(textFile('notes.md', '# middle\n')));
+    await settle();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(q('[data-file-stale="removed"]').textContent).toContain('File removed');
+    expect(q('[data-md-mock]').textContent).toBe('# middle\n');
+  });
+
+  it('drops a queued change when the active document closes or the read fails', async () => {
+    const stat = vi.mocked(workspaceFileStat).mockResolvedValue(liveStat(true, 9));
+    let finish!: (file: WorkspaceFileContent | null) => void;
+    const refresh = vi.fn(() => new Promise<WorkspaceFileContent | null>(resolve => { finish = resolve; }));
+    await render(textFile('notes.md', '# origin\n'), { refresh });
+    await click(q('[data-refresh-file]'));
+    await watch('changed');
+    await render(textFile('other.md', '# second\n'), { refresh });
+    stat.mockClear();
+    await act(async () => finish(textFile('notes.md', '# middle\n')));
+    await settle();
+    expect(stat).not.toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(q('[data-md-mock]').textContent).toBe('# second\n');
+    await click(q('[data-refresh-file]'));
+    await watch('changed');
+    await act(async () => finish(null));
+    await settle();
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('Could not refresh this file.');
+  });
+
   it('auto-refreshes Markdown in place immediately (no poll wait) and shows Updated just now', async () => {
     let disk = { content: '# v1\n', size: 5, mtime: MTIME };
     const stat = () => liveStat(true, disk.size, disk.mtime);
@@ -295,6 +355,27 @@ describe('T105 FileViewer watch refresh — text', () => {
 });
 
 describe('T105 FileViewer watch refresh — media (never auto-replaced)', () => {
+  it('keeps a same-stat media change during a manual read visible through the next poll', async () => {
+    vi.mocked(workspaceFileStat).mockResolvedValue(liveStat(true, 100));
+    vi.mocked(readWorkspaceMedia).mockResolvedValue(mediaOf('audio/mpeg', 'SUQz', { path: 'song.mp3', name: 'song.mp3' }));
+    const file = () => fileOf('song.mp3', { size: 100, mtime_ms: MTIME, binary: true });
+    let finish!: (file: WorkspaceFileContent) => void;
+    const refresh = vi.fn(async () => file()).mockImplementationOnce(() =>
+      new Promise<WorkspaceFileContent>(resolve => { finish = resolve; }));
+    await render(file(), { refresh });
+    await click(q('[data-refresh-file]'));
+    await watch('changed');
+    await act(async () => finish(file()));
+    await settle();
+    const badge = q('[data-file-stale="changed"]');
+    await advance(FILE_STAT_POLL_MS * 2);
+    expect(q('[data-file-stale="changed"]')).toBe(badge);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await click(badge);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(maybe('[data-file-stale]')).toBeNull();
+  });
+
   it('marks an audio preview stale immediately and re-reads only on Refresh', async () => {
     let disk = { size: 100, mtime: MTIME, base64: 'SUQz' };
     const stat = () => liveStat(true, disk.size, disk.mtime);
@@ -368,6 +449,21 @@ describe('T105 FileViewer watch refresh — removed / renamed / any', () => {
     await click(q('[data-file-stale="removed"]'));
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(container.textContent).toContain('Could not refresh this file.');
+  });
+
+  it('reloads a reappearing document even when the replacement matches the old stat', async () => {
+    const stat = vi.mocked(workspaceFileStat).mockResolvedValue(liveStat(true, 9));
+    const refresh = vi.fn(async () => textFile('notes.md', '# latest\n'));
+    await render(textFile('notes.md', '# origin\n'), { refresh });
+    stat.mockResolvedValue(liveStat(false, 0, 0));
+    await watch('removed');
+    expect(q('[data-file-stale="removed"]')).toBeTruthy();
+    stat.mockResolvedValue(liveStat(true, 9));
+    await advance(FILE_STAT_POLL_MS);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(q('[data-md-mock]').textContent).toBe('# latest\n');
+    await advance(FILE_STAT_POLL_MS * 2);
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 
   it('confirms an unpaired renamed hint with the stat probe (missing → removed)', async () => {

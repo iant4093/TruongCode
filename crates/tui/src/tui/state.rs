@@ -4317,7 +4317,9 @@ impl AppState {
                 menu.invalidate_layout();
                 self.tabs.picker = None;
             }
-            Overlay::Sessions { query, .. } if super::sessions::literal_id(query).is_some() => {
+            Overlay::Sessions { query, .. }
+                if super::sessions::chat_literal_id(query).is_some() =>
+            {
                 self.invalidate_local_scope()
             }
             _ => {}
@@ -4333,7 +4335,7 @@ impl AppState {
             return;
         }
         let exact = matches!(&self.overlay,Overlay::Sessions{query,..}
-            if super::sessions::literal_id(query).is_some());
+            if super::sessions::chat_literal_id(query).is_some());
         self.local_scope = self.session_id.filter(|_| exact).map(|session| {
             Box::new(super::sessions::LocalScope {
                 session,
@@ -5784,7 +5786,7 @@ impl AppState {
                 return Vec::new();
             };
             let id = row.id;
-            if super::sessions::literal_id(query).is_some_and(|target| {
+            if super::sessions::chat_literal_id(query).is_some_and(|target| {
                 self.local_scope.is_none()
                     || id != target
                     || row.parent_id.is_some()

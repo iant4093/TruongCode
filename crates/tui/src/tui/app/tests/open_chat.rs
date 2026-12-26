@@ -1623,6 +1623,400 @@ async fn session_scope_preserves_query_exact_selection_and_draft_without_reading
 }
 
 #[tokio::test]
+async fn session_project_filter_uses_verified_folders_and_requires_fresh_visible_selection() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let initial = host.session_id;
+    let dir = second_workspace(&fixture);
+    let repo = host.runtime.repository.clone();
+    for n in 0..13 {
+        let row = saved(&host, &dir, &format!("River {n:02} 東京"), "test-model");
+        repo.append_message(&Message::text(
+            row.id,
+            Role::Assistant,
+            "PRIVATE_RIVER_BODY",
+            row.created_at,
+        ))
+        .unwrap();
+    }
+    let query = r#"River PrOJect:"SECOND project" 東京"#;
+    let impostor = saved(&host, &host.runtime.workspace_root, query, "test-model");
+    let hidden = saved(&host, &dir, "River archived 東京", "test-model");
+    repo.set_session_archived(hidden.id, true).unwrap();
+    repo.create_session(
+        &NewSession::new(normalize_path(&dir), "test-model")
+            .with_parent_id(hidden.id)
+            .with_title("River child 東京"),
+    )
+    .unwrap();
+    saved(
+        &host,
+        &dir.join("missing"),
+        "River missing 東京",
+        "test-model",
+    );
+    host.state.composer.set_text("keep this draft");
+    host.state.view.mouse_capture = true;
+    open(&mut host, "").await;
+    assert!(frame(&mut host, 58, 28).contains("project:folder"));
+    assert!(host.state.tabs.picker.is_some());
+    host.state.handle_paste(query);
+    assert_eq!(menu(&host).matches.len(), 13);
+    for &index in &menu(&host).matches {
+        let target = &menu(&host).rows[index].target;
+        assert_eq!(target.path, dir);
+        assert_ne!(target.session, Some(impostor.id));
+    }
+    let screen = frame(&mut host, 116, 24);
+    assert!(!screen.contains("PRIVATE_RIVER_BODY"));
+    assert!(
+        !screen.contains("archived") && !screen.contains("child") && !screen.contains("missing")
+    );
+    host_key_plain(&mut host, KeyCode::PageDown).await;
+    assert_eq!(menu(&host).selected, 10);
+    let chosen = menu(&host).selection().unwrap().target.session;
+    assert!(host.state.choose_workspace(false).is_empty());
+    frame(&mut host, 32, 9);
+    assert!(host.state.choose_workspace(false).is_empty());
+    frame(&mut host, 116, 24);
+    assert_eq!(menu(&host).visible_chat, chosen);
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert_eq!(menu(&host).selection().unwrap().target.session, chosen);
+    assert!(host.state.choose_workspace(false).is_empty());
+    scope(&mut host).await;
+    assert_eq!(local(&host), (query, None));
+    scope(&mut host).await;
+    assert_eq!(menu(&host).query, query);
+    assert_eq!(menu(&host).matches.len(), 13);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    for path in [
+        normalize_path(&dir),
+        normalize_path(&dir).replace('/', "\\"),
+    ] {
+        open(&mut host, &format!("project:'{path}' River")).await;
+        assert_eq!(menu(&host).matches.len(), 13);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    for invalid in [
+        "project:",
+        "project:''",
+        "project:second project:second",
+        "project:second @session:bad",
+        "project:'second project",
+        r#"project:"second"joined"#,
+        "project:no-such-root",
+    ] {
+        open(&mut host, invalid).await;
+        assert!(menu(&host).matches.is_empty(), "{invalid}");
+        frame(&mut host, 116, 24);
+        assert!(host.state.choose_workspace(false).is_empty());
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    assert_eq!(host.session_id, initial);
+    assert_eq!(host.state.composer.text(), "keep this draft");
+    assert!(host.state.composer.history().is_empty());
+    assert!(repo.load_messages(initial).unwrap().is_empty());
+    assert!(!dir.join("startup-ran").exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_project_filter_preserves_exact_id_review_and_authorization_in_both_scopes() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n");
+    let mut host = test_host(&fixture).await;
+    let initial = host.session_id;
+    let dir = second_workspace(&fixture);
+    let local_root = host.runtime.workspace_root.clone();
+    for path in [&dir, &local_root] {
+        let row = saved(&host, path, "Exact target", "test-model");
+        let label = path.file_name().unwrap().to_str().unwrap();
+        for reference in [format!("@session:{}", row.id), row.id.to_string()] {
+            let query = format!(r#"project:"{label}" {reference}"#);
+            let impostor = saved(&host, path, &query, "test-model");
+            host.open_sessions();
+            host.state.handle_paste(&query);
+            let here = *path == host.runtime.workspace_root;
+            assert_eq!(local(&host), (query.as_str(), here.then_some(row.id)));
+            if here {
+                assert!(host.state.accept_overlay_selection().is_empty());
+                frame(&mut host, 118, 28);
+                assert_eq!(
+                    host.state.local_scope.as_ref().unwrap().painted,
+                    Some(row.id)
+                );
+                host_key_plain(&mut host, KeyCode::Enter).await;
+                assert_eq!(host.session_id, initial);
+            }
+            scope(&mut host).await;
+            assert_eq!(menu(&host).matches.len(), 1);
+            assert_eq!(
+                menu(&host).selection().unwrap().target.session,
+                Some(row.id)
+            );
+            assert_ne!(
+                menu(&host).selection().unwrap().target.session,
+                Some(impostor.id)
+            );
+            assert!(host.state.choose_workspace(false).is_empty());
+            frame(&mut host, 118, 28);
+            let ticket = menu(&host).lookup_ticket.unwrap();
+            host_key_plain(&mut host, KeyCode::Backspace).await;
+            host.state.handle_paste(&query[query.len() - 1..]);
+            frame(&mut host, 118, 28);
+            assert!(menu(&host).lookup_target(ticket, row.id).is_none());
+            host_key_plain(&mut host, KeyCode::Enter).await;
+            assert_eq!(host.session_id, initial);
+            host.state.close_overlay();
+            let wrong = if here { "second" } else { "not-this-project" };
+            open(&mut host, &format!("{reference} project:{wrong}")).await;
+            assert!(menu(&host).matches.is_empty());
+            host.state.close_overlay();
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_exact_older_id_only_shows_the_requested_eligible_primary_and_restores_the_page() {
+    use crate::tui::workspace::RECENT_CHAT_LIMIT;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let original = host.session_id;
+    let dir = second_workspace(&fixture);
+    let repo = host.runtime.repository.clone();
+    let older = saved(&host, &dir, "Earlier than the recent page", "test-model");
+    repo.append_message(&Message::text(
+        older.id,
+        Role::Assistant,
+        "ONLY_AFTER_OLDER_REVIEW",
+        older.created_at,
+    ))
+    .unwrap();
+    let hidden = saved(&host, &dir, "ARCHIVED_OUTSIDE_PAGE", "test-model");
+    repo.set_session_archived(hidden.id, true).unwrap();
+    let child = repo
+        .create_session(
+            &NewSession::new(normalize_path(&dir), "test-model")
+                .with_parent_id(older.id)
+                .with_title("CHILD_OUTSIDE_PAGE"),
+        )
+        .unwrap();
+    let missing = saved(&host, &dir.join("absent"), "MISSING_ROOT", "test-model");
+    let marker = format!("@session:{}", older.id);
+    let mut recent = Vec::new();
+    for i in 0..RECENT_CHAT_LIMIT {
+        let title = if i == 0 {
+            marker.clone()
+        } else {
+            format!("Recent {i:03}")
+        };
+        recent.push(saved(&host, &host.runtime.workspace_root, &title, "test-model").id);
+    }
+    recent.reverse();
+    host.state.composer.set_text("preserve this draft");
+    let before = repo.list_sessions().unwrap();
+    open(&mut host, "").await;
+    assert_eq!(
+        menu(&host)
+            .rows
+            .iter()
+            .filter_map(|r| r.target.session)
+            .collect::<Vec<_>>(),
+        recent
+    );
+    host.handle_terminal_event(Event::Paste(marker.clone()))
+        .await;
+    assert_eq!(menu(&host).matches.len(), 1);
+    assert_eq!(
+        menu(&host).selection().unwrap().target.session,
+        Some(older.id)
+    );
+    assert!(host.state.choose_workspace(false).is_empty());
+    let rendered = frame(&mut host, 110, 25);
+    assert!(rendered.contains("Earlier than the recent page"));
+    assert!(!rendered.contains("ONLY_AFTER_OLDER_REVIEW"));
+    let receipt = menu(&host).lookup_ticket.unwrap();
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Backspace,
+        KeyModifiers::NONE,
+    )))
+    .await;
+    assert!(menu(&host).lookup_target(receipt, older.id).is_none());
+    assert_eq!(
+        menu(&host)
+            .rows
+            .iter()
+            .filter_map(|r| r.target.session)
+            .collect::<Vec<_>>(),
+        recent
+    );
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char(marker.chars().last().unwrap()),
+        KeyModifiers::NONE,
+    )))
+    .await;
+    assert!(host.state.choose_workspace(false).is_empty());
+    frame(&mut host, 110, 25);
+    assert_ne!(menu(&host).lookup_ticket.unwrap(), receipt);
+    assert_eq!(menu(&host).visible_chat, Some(older.id));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    for query in [
+        format!("@session:{}", hidden.id),
+        format!("@session:{}", child.id),
+        missing.id.to_string(),
+        format!("project:wrong-root {marker}"),
+        format!("{marker}/extra"),
+        "Earlier than the recent page".to_string(),
+    ] {
+        open(&mut host, "").await;
+        host.handle_terminal_event(Event::Paste(query.clone()))
+            .await;
+        assert!(menu(&host).matches.is_empty(), "{query}");
+        let screen = frame(&mut host, 110, 25);
+        for private in [
+            "ARCHIVED_OUTSIDE_PAGE",
+            "CHILD_OUTSIDE_PAGE",
+            "MISSING_ROOT",
+            "ONLY_AFTER_OLDER_REVIEW",
+        ] {
+            assert!(!screen.contains(private));
+        }
+        assert!(host.state.choose_workspace(false).is_empty());
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    assert_eq!(host.session_id, original);
+    assert_eq!(host.state.composer.text(), "preserve this draft");
+    assert_eq!(repo.list_sessions().unwrap(), before);
+    host.open_sessions();
+    host.state
+        .handle_paste(&format!(r#"project:"second project" {marker}"#));
+    scope(&mut host).await;
+    assert_eq!(
+        menu(&host).selection().unwrap().target.session,
+        Some(older.id)
+    );
+    frame(&mut host, 110, 25);
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert_eq!(
+        menu(&host).selection().unwrap().target.session,
+        Some(older.id)
+    );
+    assert!(host.state.choose_workspace(false).is_empty());
+    frame(&mut host, 110, 25);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, older.id);
+    assert!(rendered_screen(&host.state).contains("ONLY_AFTER_OLDER_REVIEW"));
+    assert!(!dir.join("startup-ran").exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_exact_older_id_rechecks_access_and_discards_cancelled_or_changed_choices() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "cancel",
+        "deny",
+        "owner",
+        "agent",
+        "changed agent",
+        "rename",
+        "archive",
+        "resize",
+        "retype",
+        "directory",
+        "revoke",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        if case == "deny" {
+            fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n");
+        }
+        let mut host = test_host(&fixture).await;
+        host.state.composer.set_text("owner draft");
+        let source = host.session_id;
+        let dir = second_workspace(&fixture);
+        let repo = host.runtime.repository.clone();
+        open(&mut host, "").await;
+        // Also exercise the same precise lookup when another terminal created
+        // a chat after the visible page had already been captured.
+        let target = saved(&host, &dir, "NEVER_SUBSTITUTE", "test-model");
+        let bare = target.id.to_string();
+        host.state.handle_paste(&bare);
+        assert_eq!(menu(&host).lookup_request, Some(target.id));
+        match case {
+            "cancel" => host_key_plain(&mut host, KeyCode::Esc).await,
+            "owner" => {
+                repo.update_session_title(source, "different owner")
+                    .unwrap();
+            }
+            "agent" => {
+                repo.set_session_agent(source, Some("different-agent"))
+                    .unwrap();
+            }
+            _ => {}
+        }
+        host.resolve_chat_lookup();
+        if matches!(case, "cancel" | "deny" | "owner" | "agent") {
+            assert!(
+                !frame(&mut host, 112, 26).contains("NEVER_SUBSTITUTE"),
+                "{case}"
+            );
+            assert!(host.state.choose_workspace(false).is_empty());
+        } else {
+            assert!(host.state.choose_workspace(false).is_empty());
+            assert!(
+                frame(&mut host, 112, 26).contains("NEVER_SUBSTITUTE"),
+                "{case}"
+            );
+            let mut effects = host.state.choose_workspace(false);
+            assert!(
+                matches!(effects.as_slice(),[Effect::OpenScopedSession {id,..}] if *id==target.id)
+            );
+            match case {
+                "changed agent" => {
+                    repo.set_session_agent(source, Some("different-agent"))
+                        .unwrap();
+                }
+                "rename" => {
+                    repo.update_session_title(target.id, "Changed while choosing")
+                        .unwrap();
+                }
+                "archive" => repo.set_session_archived(target.id, true).unwrap(),
+                "resize" => host
+                    .state
+                    .check_lookup_screen(ratatui::layout::Size::new(34, 9)),
+                "retype" => {
+                    host_key_plain(&mut host, KeyCode::Backspace).await;
+                    host.handle_terminal_event(Event::Paste(bare[bare.len() - 1..].to_owned()))
+                        .await;
+                }
+                "directory" => {
+                    std::fs::rename(&dir, dir.with_file_name("replaced")).unwrap();
+                    std::fs::create_dir(&dir).unwrap();
+                }
+                "revoke" => {
+                    fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n")
+                }
+                _ => unreachable!(),
+            }
+            frame(&mut host, 112, 26);
+            host.execute_effect(effects.remove(0)).await;
+        }
+        assert_eq!(host.session_id, source, "{case}");
+        assert_eq!(host.state.composer.text(), "owner draft");
+        assert!(!dir.join("startup-ran").exists());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn session_scope_exact_uuid_ignores_misleading_title_and_preserves_an_empty_filter_result() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

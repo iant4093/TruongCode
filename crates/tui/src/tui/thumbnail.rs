@@ -26,6 +26,9 @@ pub(super) struct Thumbnail {
     /// Identity of a possible animation. A second decode must use exactly
     /// the approved bytes, including every frame after the still.
     pub(super) animation: Option<blake3::Hash>,
+    // Only stills have an original-pixel view. Frames from an animation
+    // or video must never double as a handle to another source.
+    pub(super) still: Option<blake3::Hash>,
 }
 
 /// Keep decoded pixels local to an exact unsent draft. Files are limited
@@ -110,6 +113,16 @@ fn dimensions_allowed(width: u32, height: u32) -> bool {
 }
 
 pub(super) fn decode(mime: &str, encoded: &str) -> Option<Thumbnail> {
+    decode_image(mime, encoded, None)
+}
+
+/// With an explicit identity, keep the decoded pixels for the selected
+/// still only. All background, strip and prompt thumbnails stay compact.
+pub(super) fn decode_image(
+    mime: &str,
+    encoded: &str,
+    detail: Option<blake3::Hash>,
+) -> Option<Thumbnail> {
     let format = match mime {
         "image/png" => ImageFormat::Png,
         "image/jpeg" => ImageFormat::Jpeg,
@@ -125,6 +138,10 @@ pub(super) fn decode(mime: &str, encoded: &str) -> Option<Thumbnail> {
         return None;
     }
     let animation = animation::identity(mime, &bytes);
+    let still = animation.is_none().then(|| blake3::hash(&bytes));
+    if detail.is_some() && still != detail {
+        return None;
+    }
     let limits = image_limits();
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
@@ -134,12 +151,18 @@ pub(super) fn decode(mime: &str, encoded: &str) -> Option<Thumbnail> {
         return None;
     }
     // DynamicImage consumes the decoder's still image, never an animation
-    // iterator. Shrink before converting 16-bit or indexed colors to RGBA.
+    // iterator. The detail view keeps at most MAX_PIXELS * 4 bytes.
+    // Normal previews shrink before converting to RGBA.
     let image = DynamicImage::from_decoder(decoder).ok()?;
     Some(Thumbnail {
         original: (width, height),
-        pixels: fit(image),
+        pixels: if detail.is_some() {
+            image.into_rgba8()
+        } else {
+            fit(image)
+        },
         animation,
+        still,
     })
 }
 

@@ -534,9 +534,7 @@ fn draw_chat(
         } else {
             None
         };
-        if menu.visible_chat.is_some()
-            && menu.visible_chat == super::sessions::literal_id(&menu.query)
-        {
+        if menu.visible_chat.is_some() && menu.visible_chat == menu.reviewed_id() {
             menu.lookup_ticket.get_or_insert_with(uuid::Uuid::new_v4);
         } else {
             menu.lookup_ticket = None;
@@ -781,7 +779,7 @@ fn draw_chat(
         Overlay::Tabs { .. } => state.tab_lookup_ticket.is_some(),
         Overlay::Workspaces(menu) => menu.visible_folder.is_some() || menu.visible_chat.is_some(),
         Overlay::Sessions { query, .. } => {
-            modals.local_session.is_some() && super::sessions::literal_id(query).is_some()
+            modals.local_session.is_some() && super::sessions::chat_literal_id(query).is_some()
         }
         _ => false,
     };

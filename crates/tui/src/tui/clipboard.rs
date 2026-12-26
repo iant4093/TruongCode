@@ -412,7 +412,7 @@ pub(super) async fn send_reviewed(text: &str) -> io::Result<&'static str> {
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-fn local_session(present: impl Fn(&str) -> bool) -> bool {
+pub(super) fn local_session(present: impl Fn(&str) -> bool) -> bool {
     !["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
         .into_iter()
         .any(present)

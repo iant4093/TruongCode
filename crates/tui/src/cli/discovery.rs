@@ -19,6 +19,8 @@ pub enum DiscoveryFormat {
     /// LM Studio language models at this loopback provider's /v1 chat base.
     #[value(name = "lmstudio")]
     LmStudio,
+    /// Installed Ollama models at the loopback /v1 chat base. Always anonymous.
+    Ollama,
 }
 
 pub(super) async fn preview(
@@ -42,7 +44,7 @@ pub(super) async fn preview(
             "Model discovery requires an OpenAI-compatible provider.".into(),
         ));
     }
-    let key = if args.anonymous {
+    let key = if args.anonymous || format == DiscoveryFormat::Ollama {
         None
     } else {
         match paths.auth_store().resolve_api_key(provider) {
@@ -64,6 +66,7 @@ pub(super) async fn preview(
         DiscoveryFormat::OpenAi => Format::OpenAi,
         DiscoveryFormat::LiteLlm => Format::LiteLlm,
         DiscoveryFormat::LmStudio => Format::LmStudio,
+        DiscoveryFormat::Ollama => Format::Ollama,
     };
     let preview = discover_in_workspace(
         &provider.base_url,
@@ -97,6 +100,12 @@ pub(super) async fn preview(
                 "The gateway provided a plain list. Capabilities may be incomplete."
             )?;
         }
+        if preview.source == Source::Ollama {
+            writeln!(
+                out,
+                "Ollama context is estimated. Without an explicit size, estimates use at most 4,096 tokens. Actual allocations may differ."
+            )?;
+        }
         for model in &preview.models {
             write!(out, "  {provider}/{}", model.id)?;
             if let Some(name) = &model.upstream {
@@ -123,7 +132,9 @@ pub(super) async fn preview(
             }
             writeln!(out)?;
         }
-        if preview.omitted > 0 {
+        if preview.omitted > 0 && preview.source == Source::Ollama {
+            writeln!(out, "Omitted {}. Discovery skips duplicate or unsupported tags and checks up to 32 distinct local models.", preview.omitted)?;
+        } else if preview.omitted > 0 {
             writeln!(
                 out,
                 "{} duplicate or unsupported entries omitted.",

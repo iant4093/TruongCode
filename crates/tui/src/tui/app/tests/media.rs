@@ -1678,6 +1678,7 @@ mod thumbnail_click {
                         original: image.original,
                         pixels: image.pixels.clone(),
                         animation: image.animation,
+                        still: image.still,
                     }));
                 }
                 "draft" => {
@@ -2530,4 +2531,173 @@ async fn stored_video_rechecks_each_visible_owner_and_retires_after_archive() {
     }
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn reviewed_movie_sound_is_muted_until_a_physical_key_and_fails_closed() {
+    use crate::tui::thumbnail::animation::video::tests::SILENT;
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let path = fixture.workspace.join("muted.mp4");
+    std::fs::write(&path, opencode_core::image::decode_base64(SILENT).unwrap()).unwrap();
+    submit_draft(&mut host, "/attach muted.mp4").await;
+    std::fs::remove_file(&path).unwrap();
+    workspace_shortcut(&mut host, 'i').await;
+    display(&mut host, 120, 26);
+    host.handle_terminal_event(play_key(' ')).await;
+    let event = next_animation(&mut host).await;
+    host.handle_background(event).await;
+    let text = display(&mut host, 120, 26);
+    if !crate::tui::media::audio::available() {
+        assert!(text.contains(" · Silent"), "{text}");
+        return;
+    }
+    assert!(text.contains("M unmute · 60%"), "{text}");
+    let mut repeat = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE);
+    repeat.kind = KeyEventKind::Repeat;
+    host.handle_terminal_event(Event::Key(repeat)).await;
+    host_key_plain(&mut host, KeyCode::Char('m')).await;
+    assert!(display(&mut host, 120, 26).contains("M unmute · 60%"));
+    host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)))
+        .await;
+    assert!(display(&mut host, 120, 26).contains("M unmute · 65%"));
+    host.handle_terminal_event(play_key('m')).await;
+    // No real output devices are opened by this test binary.
+    let text = display(&mut host, 120, 26);
+    assert!(text.contains("Audio unavailable · M retry"), "{text}");
+    assert!(host.state.animation_deadline().is_some());
+    host.handle_terminal_event(Event::FocusLost).await;
+    assert!(host.state.animation_deadline().is_none());
+}
+
+#[tokio::test]
+async fn actual_pixels_show_only_the_reviewed_still_and_preserve_the_draft() {
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    for mini in [None, Some(0)] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini;
+        let file = fixture.workspace.join("gradient.png");
+        image::RgbaImage::from_fn(240, 160, |x, y| image::Rgba([x as u8, y as u8, 91, 255]))
+            .save(&file)
+            .unwrap();
+        host.state.pending_files.append(&file).unwrap();
+        std::fs::write(&file, png(3, 3)).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        host.state.composer.set_text("draft");
+        workspace_shortcut(&mut host, 'i').await;
+        finish_preview(&mut host).await;
+        host.handle_terminal_event(play_key('a')).await;
+        assert!(host.active_preview.is_none());
+        display(&mut host, 94, 27);
+        host_key_plain(&mut host, KeyCode::Char('a')).await;
+        let mut repeat = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        repeat.kind = KeyEventKind::Repeat;
+        host.handle_terminal_event(Event::Key(repeat)).await;
+        assert!(host.active_preview.is_none());
+        host.handle_terminal_event(play_key('a')).await;
+        assert!(host.active_preview.is_some());
+        finish_preview(&mut host).await;
+        let screen = display(&mut host, 94, 27);
+        assert!(screen.contains("1:1 pixels"), "{screen}");
+        let Overlay::Media(menu) = &host.state.overlay else {
+            panic!()
+        };
+        let Preview::Ready(image) = &menu.preview else {
+            panic!()
+        };
+        assert_eq!(image.pixels.dimensions(), (240, 160));
+        let layout = menu
+            .view
+            .layout(menu.view.painted.unwrap(), image.original)
+            .unwrap();
+        assert_eq!(layout.pixel(0, 0), Some((75, 60)));
+        assert_eq!(layout.pixel(1, 0), Some((76, 60)));
+        assert_eq!(layout.pixel(0, 1), Some((75, 61)));
+        assert_eq!(image.pixels.get_pixel(75, 60).0, [75, 60, 91, 255]);
+        for (key, status) in [
+            ('a', "Fit"),
+            ('f', "Fill"),
+            ('f', "1:1 pixels"),
+            ('f', "Fit"),
+        ] {
+            host.handle_terminal_event(play_key(key)).await;
+            assert!(host.active_preview.is_none());
+            assert!(display(&mut host, 94, 27).contains(status), "{key}");
+        }
+        assert_eq!(host.state.composer.text(), "draft");
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn actual_pixels_drop_a_late_decode_after_reset_focus_or_selection_change() {
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    for action in ["reset", "blur", "select", "change"] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        let path = fixture.workspace.join("image.png");
+        std::fs::write(&path, png(196, 164)).unwrap();
+        host.state.pending_files.append(&path).unwrap();
+        std::fs::write(&path, png(3, 3)).unwrap();
+        host.state.pending_files.append(&path).unwrap();
+        workspace_shortcut(&mut host, 'i').await;
+        finish_preview(&mut host).await;
+        display(&mut host, 94, 27);
+        host.handle_terminal_event(play_key('a')).await;
+        assert!(host.active_preview.is_some());
+        match action {
+            "reset" => host_key_plain(&mut host, KeyCode::Char('r')).await,
+            "blur" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "select" => host_key_plain(&mut host, KeyCode::Right).await,
+            _ => {
+                assert!(host.state.pending_files.remove(0));
+            }
+        }
+        finish_preview(&mut host).await;
+        let Overlay::Media(menu) = &host.state.overlay else {
+            panic!()
+        };
+        let Preview::Ready(image) = &menu.preview else {
+            panic!()
+        };
+        assert!(
+            image.pixels.width() <= 96 && image.pixels.height() <= 64,
+            "{action}"
+        );
+        assert_ne!(menu.view.label(), "1:1 pixels");
+        if action == "select" {
+            assert_eq!(image.original, (3, 3));
+        }
+    }
+    endpoint.shutdown();
+}
+
+#[test]
+fn detail_decode_rejects_a_different_attachment_even_at_matching_dimensions() {
+    let bytes = png(240, 160);
+    let encoded = opencode_core::encode_base64(&bytes);
+    let thumbnail = crate::tui::thumbnail::decode("image/png", &encoded).unwrap();
+    assert_eq!(thumbnail.pixels.dimensions(), (96, 64));
+    let identity = thumbnail.still.unwrap();
+    assert_eq!(identity, blake3::hash(&bytes));
+    let mut altered = bytes;
+    altered.push(0);
+    let replacement = opencode_core::encode_base64(&altered);
+    assert_eq!(
+        crate::tui::thumbnail::decode("image/png", &replacement)
+            .unwrap()
+            .original,
+        thumbnail.original
+    );
+    assert!(
+        crate::tui::thumbnail::decode_image("image/png", &replacement, Some(identity)).is_none()
+    );
 }

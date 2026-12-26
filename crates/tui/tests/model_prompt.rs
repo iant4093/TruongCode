@@ -421,3 +421,40 @@ async fn subagent_prompt_uses_the_explore_model_id() {
     assert!(!child_prompt.contains(META_ADDENDUM.trim()));
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_small_chat_uses_the_effective_context_without_truncating_project_rules() {
+    let env = PromptEnv::new();
+    let mut models = std::fs::read_to_string(&env.models_path).unwrap();
+    models.push_str("\n[[models]]\nid = \"local-4k\"\nprovider = \"meta\"\ncontext_window = 4096\nmax_output = 1024\n");
+    std::fs::write(&env.models_path, models).unwrap();
+    let small = env.build(Some("local-4k")).await;
+    assert!(small
+        .loaded
+        .system_prompt
+        .content
+        .contains(BASE_BODY_ANCHOR));
+    assert!(small.system_prompt.starts_with(BASE_FIRST_LINE));
+    assert!(!small.system_prompt.contains(BASE_BODY_ANCHOR));
+    assert!(small.system_prompt.len() < 1600);
+    assert!(small.system_prompt.contains("Read before editing"));
+    assert!(small.system_prompt.contains("bash_wait"));
+    assert!(small.system_prompt.ends_with(AGENTS_RULES));
+    let regular = env.build(Some("claude-sonnet-4-5")).await;
+    assert_eq!(
+        regular.system_prompt,
+        compose_system_prompt(
+            &with_background(regular.loaded.system_prompt.content.clone()),
+            &regular.loaded.instructions.text
+        )
+    );
+    let custom = env.workspace.join(".opencode");
+    std::fs::create_dir_all(&custom).unwrap();
+    std::fs::write(custom.join("system_prompt.md"), CUSTOM_PROMPT).unwrap();
+    let overridden = env.build(Some("local-4k")).await;
+    assert!(overridden
+        .system_prompt
+        .starts_with(CUSTOM_PROMPT.trim_end()));
+    assert!(!overridden.system_prompt.contains(BASE_FIRST_LINE));
+    assert!(overridden.system_prompt.ends_with(AGENTS_RULES));
+}

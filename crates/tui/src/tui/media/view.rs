@@ -10,6 +10,7 @@ const MAX_ZOOM: f64 = 32.0;
 enum Mode {
     Fit,
     Fill,
+    Actual,
     Zoom(f64),
 }
 
@@ -113,6 +114,7 @@ impl ImageView {
         let zoom = match self.mode {
             Mode::Fit => 1.0,
             Mode::Fill => (horizontal.max(vertical) / fit).min(MAX_ZOOM),
+            Mode::Actual => 1.0 / fit,
             Mode::Zoom(scale) => scale,
         };
         let scale = zoom * fit;
@@ -124,6 +126,22 @@ impl ImageView {
         })
     }
 
+    pub(super) fn actual_after_fill(self, source: (u32, u32)) -> bool {
+        self.mode == Mode::Fill
+            && self.painted.is_some_and(|area| {
+                source.0 > u32::from(area.width) && source.1 > u32::from(area.height) * 2
+            })
+    }
+
+    pub(super) fn toggle_actual(&mut self) {
+        if self.mode == Mode::Actual {
+            self.mode = Mode::Fit;
+            self.center = (0.5, 0.5);
+        } else {
+            self.mode = Mode::Actual;
+        }
+    }
+
     pub(in crate::tui) fn fitted(self) -> bool {
         self.mode == Mode::Fit
     }
@@ -132,6 +150,7 @@ impl ImageView {
         match self.mode {
             Mode::Fit => "Fit".into(),
             Mode::Fill => "Fill".into(),
+            Mode::Actual => "1:1 pixels".into(),
             Mode::Zoom(scale) => format!("Zoom {:.0}%", scale * 100.0),
         }
     }
@@ -139,7 +158,7 @@ impl ImageView {
     pub(super) fn wheel(self, source: (u32, u32), point: (u16, u16), inward: bool) -> Option<Self> {
         let area = self.painted?;
         let before = self.layout(area, source)?;
-        let zoom = (before.zoom * if inward { 1.25 } else { 0.8 }).min(MAX_ZOOM);
+        let zoom = (before.zoom * if inward { 1.25 } else { 0.8 }).min(MAX_ZOOM.max(before.zoom));
         if zoom <= 1.0 {
             return Some(Self {
                 painted: self.painted,
@@ -192,7 +211,9 @@ impl ImageView {
         }
         let mut movement = (0, 0);
         match key.code {
-            KeyCode::Char('+' | '=') => self.mode = Mode::Zoom((layout.zoom * 1.5).min(MAX_ZOOM)),
+            KeyCode::Char('+' | '=') => {
+                self.mode = Mode::Zoom((layout.zoom * 1.5).min(MAX_ZOOM.max(layout.zoom)))
+            }
             KeyCode::Char('-') if plain => {
                 self.mode = if layout.zoom <= 1.5 {
                     Mode::Fit
@@ -201,7 +222,7 @@ impl ImageView {
                 };
             }
             KeyCode::Char('f' | 'F') => {
-                self.mode = if self.mode == Mode::Fill {
+                self.mode = if matches!(self.mode, Mode::Fill | Mode::Actual) {
                     Mode::Fit
                 } else {
                     Mode::Fill

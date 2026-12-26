@@ -69,8 +69,14 @@ pub(super) fn draw(
     frame.render_widget(block, rect);
     let hint = if let Some(error) = menu.scope_error {
         error.to_owned()
+    } else if menu.query.is_empty() && width < 72 {
+        // Keep the entire hint visible so narrow pointer-enabled pickers
+        // that can display the reviewed folder still accept clicks.
+        format!("› Title, ID, project:folder · {RECENT_CHAT_LIMIT} recent")
+    } else if menu.query.is_empty() && width >= 94 {
+        format!("› Title, folder or ID · project:\"folder name\" · up to {RECENT_CHAT_LIMIT} recent chats · @session:ID for older")
     } else if menu.query.is_empty() {
-        format!("› Title, folder or ID · up to {RECENT_CHAT_LIMIT} recent chats")
+        format!("› Title, folder or ID · project:\"folder name\" · up to {RECENT_CHAT_LIMIT} recent chats")
     } else {
         format!("› {}▌", markdown::sanitize(&menu.query))
     };

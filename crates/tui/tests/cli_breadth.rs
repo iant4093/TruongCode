@@ -35,6 +35,10 @@ use opencode_tui::cli::{
 };
 use opencode_tui::runtime::canonicalize_workspace;
 
+#[path = "local_context/turns.rs"]
+mod local_context;
+mod support;
+
 const TEST_MODEL: &str = "test-model";
 const EXPORTED_MODEL: &str = "test-exported";
 const MCP_MODE_ENV: &str = "OPENCODE_TUI_CLI_BREADTH_MCP_MODE";
@@ -3407,6 +3411,32 @@ async fn model_discovery_lmstudio_is_explicit_read_only_and_preserves_the_select
     assert!(ids.status.success(), "{}", stderr_of(&ids));
     assert_eq!(stdout_of(&ids), "proxy/org/coder\n");
     assert!(!request.to_ascii_lowercase().contains("authorization:"));
+}
+
+#[tokio::test]
+async fn model_discovery_ollama_is_anonymous_and_reports_context_and_omissions() {
+    // Even an entry with normal installed metadata must not start a lookup
+    // for a cloud model. discovery_oracle only serves the initial inventory.
+    let tags = r#"{"models":[{"name":"coder:cloud","model":"coder:cloud","size":256,"digest":"raw-proxy-secret"}]}"#;
+    let args = ["models", "--provider", "proxy", "--discover", "ollama"];
+    let (table, request) = discovery_oracle(&args, 200, tags, "/").await;
+    assert!(table.status.success(), "{}", stderr_of(&table));
+    assert!(request.starts_with("GET /org/api/tags HTTP/1.1"));
+    assert!(!request.to_ascii_lowercase().contains("authorization"));
+    let text = stdout_of(&table);
+    assert!(text.contains("Ollama context is estimated") && text.contains("4,096"));
+    assert!(text.contains("Omitted 1.") && text.contains("up to 32 distinct local models"));
+    assert!(!text.contains("coder:cloud"));
+
+    let (output, request) =
+        discovery_oracle(&[&args[..], &["--json"]].concat(), 200, tags, "").await;
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(!request.to_ascii_lowercase().contains("authorization"));
+    let data: Value = serde_json::from_str(&stdout_of(&output)).unwrap();
+    assert_eq!(
+        data,
+        serde_json::json!({"provider":"proxy","source":"ollama","omitted":1,"models":[]})
+    );
 }
 
 #[tokio::test]

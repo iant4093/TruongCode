@@ -55,6 +55,8 @@ export interface ProviderChoice {
   recommended: boolean;
   /** A key already exists in the environment or on this device. */
   keyDetected: boolean;
+  /** A single catalog row explains every term that only matched a model. */
+  modelMatch?: { model: SetupModel; query: string };
 }
 
 export const KEY_DETECTED_LABEL = 'Key detected';
@@ -102,8 +104,10 @@ export interface ProviderBrowser {
   popular: ProviderChoice[];
   /** Remaining rows revealed by "Show all providers (N)" (empty while querying). */
   others: ProviderChoice[];
-  /** Every matching row in catalog order. */
+  /** Direct matches first, in catalog order within each group. */
   matching: ProviderChoice[];
+  /** Exactly one visible provider ID occurs as a whole query term. */
+  exact?: ProviderChoice;
   total: number;
   hasQuery: boolean;
 }
@@ -111,17 +115,43 @@ export interface ProviderBrowser {
 /**
  * Search/group providers OpenCode-style: a "Popular providers" section with
  * key-detected providers surfaced first, the remainder behind "Show all
- * providers (N)", and a flat search result over id/name/description when the
- * query is non-empty. `recommended` stays on the first catalog provider only.
+ * providers (N)", and a flat search result when querying. Exact provider IDs
+ * precede names, descriptions and individual models. Avoid combining one
+ * model's name with a different model's ID to invent a match.
  */
 export function providerBrowser(info: SetupInfo, query: string): ProviderBrowser {
   const all = providerChoices(info);
-  const needle = query.trim().toLowerCase();
+  const fold = (text: string) => text.normalize().toLowerCase();
+  const needle = fold(query.trim());
   if (needle.length > 0) {
-    const matching = all.filter(({ provider }) =>
-      `${provider.id} ${provider.label} ${provider.description}`.toLowerCase().includes(needle),
-    );
-    return { popular: matching, others: [], matching, total: all.length, hasQuery: true };
+    const terms = [...new Set(needle.split(/\s+/u))];
+    const exact: ProviderChoice[] = [];
+    const named: ProviderChoice[] = [];
+    const described: ProviderChoice[] = [];
+    const models: ProviderChoice[] = [];
+    for (const choice of all) {
+      const { provider } = choice;
+      const name = fold(provider.id + ' ' + provider.label);
+      const description = fold(provider.description);
+      const remaining = terms.filter((term) => !name.includes(term));
+      const modelTerms = remaining.filter((term) => !description.includes(term));
+      const explicit = terms.includes(fold(provider.id));
+      if (modelTerms.length) {
+        const model = provider.models.find((item) => {
+          const text = fold(item.label + ' ' + item.id);
+          return modelTerms.every((term) => text.includes(term));
+        });
+        if (!model) continue;
+        choice.modelMatch = { model, query: modelTerms.join(' ') };
+      }
+      if (explicit) exact.push(choice);
+      else if (!remaining.length) named.push(choice);
+      else if (!modelTerms.length) described.push(choice);
+      else models.push(choice);
+    }
+    const matching = [...exact, ...named, ...described, ...models];
+    return { popular: matching, others: [], matching, total: all.length, hasQuery: true,
+      exact: exact.length === 1 ? exact[0] : undefined };
   }
   const isPopular = (choice: ProviderChoice) =>
     choice.keyDetected || POPULAR_PROVIDER_IDS.includes(choice.provider.id);
@@ -199,15 +229,21 @@ export function modelOptionsFor(provider: SetupProvider): Array<readonly [string
   return provider.models.map((model) => [model.id, modelOptionLabel(model)] as const);
 }
 
-/** Search a provider's models by friendly label or raw id (case-insensitive). */
+/** Terms can match different fields. Keep stored catalog order and the
+ * original row objects so a selection always identifies one exact model. */
 export function filterModels(provider: SetupProvider, query: string): SetupModel[] {
-  const needle = query.trim().toLowerCase();
-  if (needle.length === 0) {
-    return provider.models;
-  }
-  return provider.models.filter((model) =>
-    `${model.label} ${model.id} ${mediaSearchTerms(model.input_media)}`.toLowerCase().includes(needle),
-  );
+  const fold = (text: string) => text.normalize().toLowerCase();
+  // Match provider prefixes at word boundaries. "llama" should still
+  // narrow an Ollama catalog to the Llama models, never the whole list.
+  const names = [fold(provider.id), fold(provider.label)];
+  const words = names.flatMap((name) => [name, ...name.split(/[^\p{L}\p{N}]+/u)]);
+  const tokens = [...new Set(fold(query).split(/\s+/u))].filter((token) =>
+    token && !words.some((word) => word.startsWith(token)));
+  if (!tokens.length) return provider.models;
+  return provider.models.filter((model) => {
+    const text = fold(model.label + ' ' + model.id + ' ' + mediaSearchTerms(model.input_media));
+    return tokens.every((token) => text.includes(token));
+  });
 }
 
 /** Visible model count copy: `10 models` or `2 of 10 models`. */

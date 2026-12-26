@@ -48,6 +48,7 @@ pub(super) fn thumbnail(frame: &Frame, info: &SpsInfo) -> Option<Thumbnail> {
         original,
         pixels,
         animation: None,
+        still: None,
     })
 }
 

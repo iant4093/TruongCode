@@ -26,6 +26,8 @@ use symphonia::{
     default::formats::IsoMp4Reader,
 };
 
+#[path = "video/audio.rs"]
+pub(in crate::tui) mod audio;
 #[path = "video/color.rs"]
 mod color;
 #[cfg(test)]
@@ -114,6 +116,9 @@ pub(in crate::tui) fn decode_bytes(
             .decode_nal_with_meta(nal, Duration::ZERO)
             .map_err(|_| INVALID)?;
     }
+    let mut audio = reader
+        .default_track(TrackType::Audio)
+        .and_then(audio::Decoder::new);
     let length_size = avc.length_size;
     let mut remaining = MAX_RECORDING_BYTES;
     let mut samples = Vec::new();
@@ -126,12 +131,24 @@ pub(in crate::tui) fn decode_bytes(
             if samples.is_empty() {
                 return Err(INVALID);
             }
-            return render(decoder, &info, length_size, samples, duration, || {
-                current() && started.elapsed() <= MAX_TIME
-            });
+            let soundtrack = audio.and_then(|d| d.finish(duration));
+            return render(
+                decoder,
+                &info,
+                length_size,
+                samples,
+                duration,
+                soundtrack,
+                || current() && started.elapsed() <= MAX_TIME,
+            );
         };
         remaining = remaining.checked_sub(packet.data.len()).ok_or(LIMIT)?;
         if packet.track_id != track_id {
+            // A silent preview remains usable with an unsupported or
+            // incomplete audio track. No output device is involved here.
+            if audio.as_mut().is_some_and(|d| d.consume(&packet).is_none()) {
+                audio = None;
+            }
             continue;
         }
         let micros = clock.calc_duration(packet.dur).ok_or(INVALID)?.as_micros();
@@ -294,6 +311,7 @@ fn render(
     length_size: usize,
     samples: Vec<(Box<[u8]>, Duration)>,
     duration: Duration,
+    audio: Option<Arc<audio::Soundtrack>>,
     current: impl Fn() -> bool,
 ) -> Decoded {
     let count = samples.len();
@@ -351,5 +369,6 @@ fn render(
     Ok(Arc::new(Clip {
         frames,
         loops: Some(1),
+        audio,
     }))
 }

@@ -114,6 +114,10 @@ pub struct WorkspaceMenu {
     pub(super) checkout: Option<Box<super::checkout::Form>>,
     pub(super) visible_chat: Option<Uuid>,
     pub(super) lookup_ticket: Option<Uuid>,
+    /// One attempt per exact edit. A hit replaces the displayed rows only
+    /// until that query changes, without promoting it to a recent chat.
+    pub(super) lookup_request: Option<Uuid>,
+    recent_chats: Option<Vec<WorkspaceRow>>,
     pub(super) scope_error: Option<&'static str>,
     // Captures the exact destination and its displayed session metadata.
     pub(super) visible_folder: Option<Box<WorkspaceRow>>,
@@ -153,6 +157,8 @@ impl WorkspaceMenu {
             checkout: None,
             visible_chat: None,
             lookup_ticket: None,
+            lookup_request: None,
+            recent_chats: None,
             scope_error: None,
             visible_folder: None,
             projects: None,
@@ -200,12 +206,48 @@ impl WorkspaceMenu {
             && !matches!(self.list, WorkspaceList::Folder(_))
     }
 
+    fn exact_id(filter: &super::sessions::ChatFilter<'_>) -> Option<Uuid> {
+        filter.literal().or_else(|| {
+            (filter.text.len() == 36)
+                .then(|| Uuid::parse_str(&filter.text).ok())
+                .flatten()
+        })
+    }
+
+    /// Bare UUIDs outside the recent snapshot need the same single-use
+    /// review as explicit mentions. Ordinary recent rows keep their routing.
+    pub(super) fn reviewed_id(&self) -> Option<Uuid> {
+        let filter = super::sessions::ChatFilter::parse(&self.query)?;
+        if self.recent_chats.is_some() {
+            Self::exact_id(&filter)
+        } else {
+            filter.literal()
+        }
+    }
+
+    pub(super) fn accepts_lookup(&self, row: &opencode_storage::repository::SessionRecord) -> bool {
+        self.list.is_chats()
+            && self.recent_chats.is_none()
+            && self.matches.is_empty()
+            && self.scope_error.is_none()
+            && super::sessions::ChatFilter::parse(&self.query).is_some_and(|filter| {
+                Self::exact_id(&filter) == Some(row.id) && filter.matches_project(row)
+            })
+    }
+
+    pub(super) fn show_lookup(&mut self, row: WorkspaceRow) {
+        self.invalidate_layout();
+        self.recent_chats = Some(std::mem::replace(&mut self.rows, vec![row]));
+        self.matches = vec![0];
+        self.selected = 0;
+    }
+
     pub(super) fn lookup_target(&self, ticket: Uuid, id: Uuid) -> Option<WorkspaceTarget> {
         if !self.list.is_chats()
             || self.loading()
             || self.lookup_ticket != Some(ticket)
             || self.visible_chat != Some(id)
-            || super::sessions::literal_id(&self.query) != Some(id)
+            || self.reviewed_id() != Some(id)
         {
             return None;
         }
@@ -255,6 +297,10 @@ impl WorkspaceMenu {
             return;
         }
         self.invalidate();
+        self.lookup_request = None;
+        if let Some(recent) = self.recent_chats.take() {
+            self.rows = recent;
+        }
         if let Some(text) = text {
             let room = 256usize.saturating_sub(self.query.chars().count());
             if self.list.is_chats() && !super::sessions::plain_filter(text, room) {
@@ -271,34 +317,37 @@ impl WorkspaceMenu {
         } else {
             self.query.pop();
         }
-        let query = self.query.to_lowercase();
+        self.selected = 0;
+        let filter = if self.list.is_chats() {
+            let Some(filter) = super::sessions::ChatFilter::parse(&self.query) else {
+                self.matches.clear();
+                return;
+            };
+            Some(filter)
+        } else {
+            None
+        };
+        let query = filter
+            .as_ref()
+            .map_or(self.query.as_str(), |f| f.text.as_ref())
+            .to_lowercase();
         // The local picker treats a full UUID as an identity. Keep that
         // invariant when crossing scopes, even if a title imitates it.
-        if self.list.is_chats() {
-            let exact = super::sessions::literal_id(&self.query).or_else(|| {
-                if query.len() == 36 {
-                    Uuid::parse_str(&query).ok()
-                } else {
-                    None
-                }
-            });
-            if let Some(id) = exact {
-                self.selected = 0;
-                self.matches = self
-                    .rows
-                    .iter()
-                    .position(|row| row.target.session == Some(id))
-                    .into_iter()
-                    .collect();
-                return;
-            }
-        }
-        self.selected = 0;
+        let exact = filter.as_ref().and_then(Self::exact_id);
         self.matches = self
             .rows
             .iter()
             .enumerate()
             .filter_map(|(i, row)| {
+                if let Some(filter) = &filter {
+                    let chat = row.target.chat.as_ref()?;
+                    if !filter.matches_project(&chat.destination) {
+                        return None;
+                    }
+                    if let Some(id) = exact {
+                        return (row.target.session == Some(id)).then_some(i);
+                    }
+                }
                 let mut text =
                     format!("{} {} {}", row.label, row.resume, row.target.path.display())
                         .to_lowercase();
@@ -312,6 +361,11 @@ impl WorkspaceMenu {
                     .then_some(i)
             })
             .collect();
+        self.lookup_request = exact.filter(|&id| {
+            !id.is_nil()
+                && self.matches.is_empty()
+                && !self.rows.iter().any(|row| row.target.session == Some(id))
+        });
     }
 }
 
@@ -389,18 +443,22 @@ impl AppState {
             if move_requested
                 || menu.visible_chat.is_none()
                 || menu.visible_chat != row.target.session
-                || super::sessions::literal_id(&menu.query)
+                || menu
+                    .reviewed_id()
                     .is_some_and(|id| Some(id) != row.target.session)
                 || row.target.chat.is_none()
             {
                 return Vec::new();
             }
-            if let Some(id) = super::sessions::literal_id(&menu.query) {
+            if let Some(id) = menu.reviewed_id() {
                 let Some(ticket) = menu.lookup_ticket else {
                     return Vec::new();
                 };
                 self.suppress_repeat = true;
                 return vec![Effect::OpenScopedSession { ticket, id }];
+            }
+            if menu.recent_chats.is_some() {
+                return Vec::new();
             }
         } else if menu.visible_folder.as_deref() != Some(row) {
             return Vec::new();

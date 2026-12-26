@@ -9,6 +9,9 @@ use tokio::{
     task::JoinHandle,
 };
 
+#[path = "discovery/ollama.rs"]
+mod ollama;
+
 fn reply(status: u16, body: impl ToString) -> String {
     let body = body.to_string();
     format!("HTTP/1.1 {status} Status\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}",body.len())
@@ -134,6 +137,11 @@ async fn lmstudio_requires_an_explicit_unambiguous_loopback_chat_base() {
             Err(DiscoveryError::LocalEndpoint),
             "{raw}"
         );
+        assert_eq!(
+            discover(raw, Format::Ollama, Some("bad\nkey")).await,
+            Err(DiscoveryError::LocalEndpoint),
+            "{raw}"
+        );
     }
     for raw in [
         "http://localhost/v1",
@@ -145,6 +153,11 @@ async fn lmstudio_requires_an_explicit_unambiguous_loopback_chat_base() {
         assert_eq!(
             discover(raw, lmstudio(), Some("bad\nkey")).await,
             Err(DiscoveryError::Credential),
+            "{raw}"
+        );
+        assert_eq!(
+            discover(raw, Format::Ollama, Some("bad\nkey")).await,
+            Err(DiscoveryError::AnonymousOnly),
             "{raw}"
         );
     }

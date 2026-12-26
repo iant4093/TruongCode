@@ -1,6 +1,8 @@
 //! Media comes from the displayed transcript or the in-memory staged files.
 //! Never look up a filename, load omitted history, or reopen an attachment.
 pub(super) mod animation;
+pub(super) mod audio;
+pub(super) mod detail;
 mod pointer;
 pub(super) mod strip;
 mod view;
@@ -316,6 +318,7 @@ pub struct MediaViewer {
     pub(super) selected: usize,
     pub(super) preview: Preview,
     pub(super) motion: animation::Motion,
+    pub(super) detail: detail::Detail,
     pub(super) recording_revision: Option<((i64, u64), std::time::Instant)>,
     pub(super) view: ImageView,
     pub(super) pointer: pointer::Pointer,
@@ -336,6 +339,7 @@ impl fmt::Debug for MediaViewer {
 
 impl MediaViewer {
     pub(super) fn invalidate_frame(&mut self) {
+        self.detail = Default::default();
         self.motion.pause();
         self.frame = None;
         self.view.painted = None;
@@ -385,6 +389,7 @@ impl MediaViewer {
         }
         self.selected = index;
         self.selection = Uuid::new_v4();
+        self.detail = Default::default();
         self.motion = animation::Motion::default();
         self.recording_revision = None;
         self.preview = Preview::Pending;
@@ -536,6 +541,7 @@ impl AppState {
             selected,
             preview,
             motion: animation::Motion::default(),
+            detail: Default::default(),
             recording_revision: None,
             view: ImageView::default(),
             pointer: pointer::Pointer::default(),
@@ -677,6 +683,7 @@ impl AppState {
             }
             menu.selected = index.min(menu.rows.len() - 1);
             menu.selection = Uuid::new_v4();
+            menu.detail = Default::default();
             menu.motion = animation::Motion::default();
             menu.recording_revision = None;
             menu.preview = Preview::Pending;
@@ -731,6 +738,7 @@ impl AppState {
             } else if let Some(Source::Staged(index)) = menu.item().map(|row| row.source) {
                 if let Some(file) = self.pending_files.iter().nth(index) {
                     if menu.item() == Some(&Item::staged(index, file)) {
+                        menu.detail = Default::default();
                         menu.motion.pause();
                         menu.removing = Some(Removal {
                             approval: Uuid::new_v4(),
@@ -743,6 +751,7 @@ impl AppState {
             menu.cancel_remove();
             self.suppress_repeat = true;
         } else if menu.view.handle(key, &menu.preview) {
+            menu.detail = Default::default();
             return Vec::new();
         } else if plain {
             let last = menu.rows.len().saturating_sub(1);

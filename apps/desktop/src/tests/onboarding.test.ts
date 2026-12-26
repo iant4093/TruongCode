@@ -54,6 +54,20 @@ it('discovers only explicitly supported PDF and image models during setup', () =
   expect(filterModels(provider, 'PDF').map((item) => item.id)).toEqual(['two']);
   expect(filterModels(provider, 'png').map((item) => item.id)).toEqual(['two']);
   expect(filterModels(provider, 'ocr').map((item) => item.id)).toEqual(['two']);
+  expect(filterModels(provider, '  oCr claude   PNG tWo  ')).toEqual([provider.models[1]]);
+  expect(filterModels(provider, '  PNG one  ')).toEqual([]);
+});
+
+it('combines provider and model names and IDs without changing exact catalog rows', () => {
+  const provider = anthropic({ id: 'vendor', label: 'École', models: [
+    { id: 'local-β', label: 'Précis', context_window: 1000, reasoning: false },
+    { id: 'hosted', label: 'Précis', context_window: 2000, reasoning: true },
+  ] });
+  expect(filterModels(provider, 'Vendor   E\u0301cole')).toEqual(provider.models);
+  const rows = filterModels(provider, 'PRE\u0301CIS\t vendor  École Β β');
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toBe(provider.models[0]);
+  expect(filterModels(provider, 'École hosted local')).toEqual([]);
 });
 
 function anthropic(overrides: Partial<SetupProvider> = {}): SetupProvider {
@@ -455,6 +469,41 @@ function manyProvidersInfo(): SetupInfo {
 }
 
 describe('provider browser (T7)', () => {
+  it('ranks exact IDs and names above descriptions and catalog models without mixing rows or exposing credentials', () => {
+    const info = setupInfo({ providers: [
+      anthropic({ id: 'tools', label: 'Remote', description: 'Hosted provider', env_var: 'PRIVATE_VAR',
+        models: [
+          { id: 'alias-β', label: 'Élan', context_window: 32000, reasoning: false },
+          { id: 'coder', label: 'Rapid', context_window: 32000, reasoning: false },
+        ],
+      }),
+      openAi({ id: 'described', description: 'A gateway for Élan' }),
+      openAi({ id: 'named', label: 'Élan Provider' }),
+      openAi({ id: 'élan', label: 'Exact' }),
+    ] });
+    const results = providerBrowser(info, 'E\u0301lan').matching;
+    expect(results.map(({ provider }) => provider.id)).toEqual(['élan', 'named', 'described', 'tools']);
+    expect(results.slice(0, 3).every((row) => row.modelMatch === undefined)).toBe(true);
+    const matches = providerBrowser(info, 'remote Hosted ALIAS  Élan β').matching;
+    expect(matches).toHaveLength(1);
+    expect(matches[0].modelMatch?.query).toBe('alias élan β');
+    expect(matches[0].modelMatch?.model).toBe(info.providers[0].models[0]);
+    expect(providerBrowser(info, 'Rapid Élan tools').matching).toHaveLength(0);
+    expect(providerBrowser(info, 'PRIVATE_VAR').matching).toHaveLength(0);
+  });
+
+  it('prefers one explicit provider ID over a compatible gateway with the same model, and refuses two explicit IDs', () => {
+    const info = setupInfo({ providers: [
+      anthropic({ id: 'gateway', label: 'Provider', description: 'A vendor compatible service' }),
+      anthropic({ id: 'vendor', label: 'Provider', description: 'A gateway compatible service' }),
+    ] });
+    const results = providerBrowser(info, 'vendor haiku');
+    expect(results.matching.map((entry) => entry.provider.id)).toEqual(['vendor', 'gateway']);
+    expect(results.exact).toBe(results.matching[0]);
+    expect(results.exact?.modelMatch?.query).toBe('haiku');
+    expect(providerBrowser(info, 'Vendor gateway haiku').exact).toBeUndefined();
+  });
+
   it('shows popular providers first, keeps the rest behind Show all, and marks only the first recommended', () => {
     const info = manyProvidersInfo();
     const browser = providerBrowser(info, '');

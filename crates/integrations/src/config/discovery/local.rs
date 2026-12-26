@@ -1,11 +1,17 @@
-//! User-selected local inventory only. An OpenAI chat base ending in
-//! /v1 and LM Studio's GET /api/v1/models are siblings on the same host.
+//! Require an explicit OpenAI chat base ending in /v1 and resolve only
+//! the selected inventory endpoint on the same local server.
 
 use super::{loopback, parse_gateway_base, DiscoveredModel, DiscoveryError};
 use reqwest::Url;
 use serde_json::Value;
 
-pub(super) fn lmstudio_endpoint(raw: &str) -> Result<Url, DiscoveryError> {
+pub(super) enum Api {
+    LmStudio,
+    OllamaTags,
+    OllamaShow,
+}
+
+pub(super) fn endpoint(raw: &str, api: Api) -> Result<Url, DiscoveryError> {
     use DiscoveryError::LocalEndpoint;
 
     let mut url = parse_gateway_base(raw).map_err(|_| LocalEndpoint)?;
@@ -48,10 +54,15 @@ pub(super) fn lmstudio_endpoint(raw: &str) -> Result<Url, DiscoveryError> {
             }
             prefix
         };
+    let route = match api {
+        Api::LmStudio => "/api/v1/models",
+        Api::OllamaTags => "/api/tags",
+        Api::OllamaShow => "/api/show",
+    };
     if prefix.is_empty() {
-        url.set_path("/api/v1/models");
+        url.set_path(route);
     } else {
-        url.set_path(&format!("/{prefix}/api/v1/models"));
+        url.set_path(&format!("/{prefix}{route}"));
     }
     Ok(url)
 }

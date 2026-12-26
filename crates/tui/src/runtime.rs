@@ -120,6 +120,7 @@ pub use cd::ReviewedDirectory;
 mod chat_models;
 use chat_models::ChatModels;
 mod child_models;
+mod compact_prompt;
 mod decisions;
 mod history;
 pub mod interactive_terminal;
@@ -909,22 +910,17 @@ impl Runtime {
         // AGENTS.md). Connected MCP servers' `initialize` instructions (T57)
         // are appended after the MCP connect below, and the layered AGENTS.md
         // instructions always stay last.
-        let optimized_prompt = main_chat_base(
-            &loaded.system_prompt.content,
-            &model.id,
-            options.desktop_mockups,
-        );
         let skills = LiveSkillTool::new(loaded.paths.clone(), &loaded.skills);
         let section = if model.supports_tools == Some(false) {
             None
         } else {
             skills.section(permission_requester.as_ref())
         };
-        let prompt_with_skills =
-            compose_system_prompt(&optimized_prompt, section.as_deref().unwrap_or_default());
-        let prompt_with_background = compose_system_prompt(
-            &prompt_with_skills,
-            opencode_core::background_shells::BACKGROUND_SHELLS_PROMPT,
+        let prompt_with_background = compact_prompt::primary_base(
+            &loaded.system_prompt,
+            &model,
+            options.desktop_mockups,
+            section.as_deref(),
         );
 
         // --- built-in tools + MCP tools ---------------------------------------
@@ -1144,10 +1140,8 @@ impl Runtime {
         self.mcp_outcomes.retain(|old| old.name() != outcome.name());
         self.mcp_outcomes.push(outcome);
         self.mcp_outcomes.sort_by(|a, b| a.name().cmp(b.name()));
-        self.system_prompt = self.main_system_prompt_for_model(
-            self.mcp_instructions_section().as_deref(),
-            &self.model.id,
-        );
+        self.system_prompt = self
+            .main_system_prompt_for_model(self.mcp_instructions_section().as_deref(), &self.model);
     }
 
     /// Request live input counters for verified primary chats only. Each
@@ -1804,7 +1798,7 @@ impl Runtime {
                 let system_prompt = self.primary_system_prompt(
                     primary,
                     mcp_section.as_deref(),
-                    &model.id,
+                    &model,
                     skill_section(&tools, &model).as_deref(),
                 );
                 (
@@ -1831,7 +1825,7 @@ impl Runtime {
                 // model; the session runtime model is unchanged.
                 let system_prompt = self.turn_system_prompt(
                     mcp_section.as_deref(),
-                    &model.id,
+                    &model,
                     skill_section(&live_tools, &model).as_deref(),
                 );
                 (
@@ -1984,10 +1978,10 @@ impl Runtime {
         &self,
         primary: &ResolvedCustomAgent,
         mcp_section: Option<&str>,
-        model_id: &str,
+        model: &ModelSpec,
         skills: Option<&str>,
     ) -> String {
-        let with_mcp = self.main_prompt_before_instructions(mcp_section, model_id, skills);
+        let with_mcp = self.main_prompt_before_instructions(mcp_section, model, skills);
         // The custom body goes after skills/background/MCP and **before** the
         // layered AGENTS.md instructions (which always stay last).
         let with_agent = compose_system_prompt(&with_mcp, &primary.definition.body);
@@ -2000,28 +1994,23 @@ impl Runtime {
     /// `AGENTS.md` instructions (project instructions always last). Used for
     /// command model overrides and any runtime with MCP connection history.
     /// A lost server must leave the next prompt as well as the tool list.
-    fn main_system_prompt_for_model(&self, mcp_section: Option<&str>, model_id: &str) -> String {
-        let section = if self
-            .loaded
-            .catalog
-            .model(model_id)
-            .is_some_and(|m| m.supports_tools == Some(false))
-        {
+    fn main_system_prompt_for_model(&self, mcp_section: Option<&str>, model: &ModelSpec) -> String {
+        let section = if model.supports_tools == Some(false) {
             None
         } else {
             self.turn_skills()
                 .section(self.permission_requester.as_ref())
         };
-        self.turn_system_prompt(mcp_section, model_id, section.as_deref())
+        self.turn_system_prompt(mcp_section, model, section.as_deref())
     }
 
     fn turn_system_prompt(
         &self,
         mcp_section: Option<&str>,
-        model_id: &str,
+        model: &ModelSpec,
         skills: Option<&str>,
     ) -> String {
-        let with_mcp = self.main_prompt_before_instructions(mcp_section, model_id, skills);
+        let with_mcp = self.main_prompt_before_instructions(mcp_section, model, skills);
         compose_system_prompt(&with_mcp, &self.loaded.instructions.text)
     }
 
@@ -2031,18 +2020,14 @@ impl Runtime {
     fn main_prompt_before_instructions(
         &self,
         mcp_section: Option<&str>,
-        model_id: &str,
+        model: &ModelSpec,
         skills: Option<&str>,
     ) -> String {
-        let optimized = main_chat_base(
-            &self.loaded.system_prompt.content,
-            model_id,
+        let with_background = compact_prompt::primary_base(
+            &self.loaded.system_prompt,
+            model,
             self.desktop_mockups,
-        );
-        let with_skills = compose_system_prompt(&optimized, skills.unwrap_or_default());
-        let with_background = compose_system_prompt(
-            &with_skills,
-            opencode_core::background_shells::BACKGROUND_SHELLS_PROMPT,
+            skills,
         );
         match mcp_section {
             Some(section) => compose_system_prompt(&with_background, section),
@@ -2296,7 +2281,7 @@ impl Runtime {
                 // command's catalog model override (T98).
                 let (provider, model) = runtime_model();
                 let system_prompt =
-                    self.main_system_prompt_for_model(mcp_section.as_deref(), &model.id);
+                    self.main_system_prompt_for_model(mcp_section.as_deref(), &model);
                 (
                     provider,
                     model,

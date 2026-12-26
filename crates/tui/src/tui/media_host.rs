@@ -162,7 +162,7 @@ impl Host {
         };
         let (session, selection) = (menu.session, menu.selection);
         self.active_preview = Some(selection);
-        self.decode_media(permit, session, selection, mime, source);
+        self.decode_media(permit, session, selection, mime, source, None);
     }
 
     fn decode_media(
@@ -172,6 +172,7 @@ impl Host {
         selection: Uuid,
         mime: &'static str,
         source: Payload,
+        detail: Option<blake3::Hash>,
     ) {
         let sender = self.bg_tx.clone();
         let repo = self.runtime.repository.clone();
@@ -180,13 +181,17 @@ impl Host {
         tokio::spawn(async move {
             let preview = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
+                let decode = |bytes: &str| match detail {
+                    Some(_) => thumbnail::decode_image(mime, bytes, detail),
+                    None => thumbnail::decode(mime, bytes),
+                };
                 match source {
-                    Payload::Resident(bytes) => thumbnail::decode(mime, &bytes),
+                    Payload::Resident(bytes) => decode(&bytes),
                     Payload::Saved(image) => {
                         let bytes = repo
                             .visible_image(&workspace, session, parent, &image)
                             .ok()??;
-                        thumbnail::decode(mime, &bytes)
+                        decode(&bytes)
                     }
                 }
             })
@@ -255,6 +260,7 @@ impl Host {
                         selection,
                         mime,
                         Payload::Resident(source),
+                        None,
                     );
                 }
             }
@@ -321,6 +327,7 @@ impl Host {
                 selection,
                 mime,
                 Payload::Resident(source),
+                None,
             );
         }
     }
@@ -400,15 +407,71 @@ impl Host {
         !self.recording_current(now, false) || self.state.advance_animation(now)
     }
 
+    fn pixel_key(&mut self, key: KeyEvent) -> bool {
+        if !matches!(&self.state.overlay, Overlay::Media(menu) if menu.wants_detail(key))
+            || !self.state.detail_visible()
+        {
+            return false;
+        }
+        let session = self.session_id;
+        if key.kind != KeyEventKind::Press
+            || self.active_preview.is_some()
+            || !self.image_owner(session)
+            || !self.media_owner(session)
+        {
+            return true;
+        }
+        let Overlay::Media(menu) = &mut self.state.overlay else {
+            return false;
+        };
+        if menu.show_resident_pixels() {
+            return true;
+        }
+        menu.detail = crate::tui::media::detail::Detail::Failed;
+        let Some(item) = menu.item().cloned() else {
+            return true;
+        };
+        let identity = menu.still_id();
+        let Ok(permit) = DECODERS.try_acquire() else {
+            return true;
+        };
+        let Some(MotionSource::Image(id, source)) = self.motion_source(&item, identity) else {
+            return true;
+        };
+        let revision = if matches!(source, Payload::Saved(_)) {
+            let Ok(revision) = self.runtime.repository.saved_search_revision() else {
+                return true;
+            };
+            Some(revision)
+        } else {
+            None
+        };
+        let Overlay::Media(menu) = &mut self.state.overlay else {
+            return false;
+        };
+        if let Some(ticket) = menu.request_detail(revision) {
+            self.active_preview = Some(ticket);
+            self.decode_media(permit, session, ticket, item.mime, source, Some(id));
+        }
+        true
+    }
+
     // Only a physical key on a painted preview can request animation.
     // Neither a synthetic effect nor opening a gallery starts playback.
     pub(super) fn animation_key(&mut self, key: KeyEvent) -> bool {
+        if self.pixel_key(key) {
+            return true;
+        }
         let Overlay::Media(menu) = &self.state.overlay else {
             return false;
         };
         let shift = key.modifiers == crossterm::event::KeyModifiers::SHIFT;
         let seek = shift && menu.video() && menu.view.fitted();
+        let sound = key.modifiers.is_empty() && menu.video() && menu.motion.has_audio();
         let control = match key.code {
+            KeyCode::Char('m') if sound => 'm',
+            KeyCode::Up if sound && menu.view.fitted() => '↑',
+            KeyCode::Down if sound && menu.view.fitted() => '↓',
             KeyCode::Char(c @ (' ' | ',' | '.')) if key.modifiers.is_empty() => c,
             KeyCode::Char(c @ ('0'..='9' | 'l')) if key.modifiers.is_empty() && menu.video() => c,
             KeyCode::Left if seek => '<',
@@ -541,6 +604,7 @@ impl Host {
                             original: first.original,
                             pixels: first.pixels.clone(),
                             animation: None,
+                            still: None,
                         }));
                     }
                 }
@@ -586,6 +650,7 @@ impl Host {
             self.metadata_only();
             return;
         }
+        let current = self.state.detail_visible() && self.image_owner(session);
         if let Overlay::Media(menu) = &mut self.state.overlay {
             if menu.session == session
                 && menu.selection == selection
@@ -593,6 +658,10 @@ impl Host {
             {
                 menu.preview =
                     preview.map_or(Preview::Metadata, |image| Preview::Ready(Arc::new(image)));
+            } else {
+                menu.deliver_detail(selection, preview, current, || {
+                    self.runtime.repository.saved_search_revision().ok()
+                });
             }
         }
         self.start_preview();

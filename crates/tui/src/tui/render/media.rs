@@ -85,12 +85,18 @@ fn panel_rows(
     ];
     if menu.video() {
         rows.extend([
-            ("Space", "Play or pause silent video".to_owned()),
+            ("Space", "Play or pause video (starts muted)".to_owned()),
             ("Shift+← →", "Seek five seconds in Fit view".to_owned()),
             ("0 – 9", "Jump to 0 – 90%".to_owned()),
             ("L", "Toggle repeat".to_owned()),
             (",  .", "Step back or forward and pause".to_owned()),
         ]);
+        if menu.motion.has_audio() {
+            rows.extend([
+                ("M", "Mute or unmute locally".to_owned()),
+                ("↑  ↓", "Clip volume in Fit view".to_owned()),
+            ]);
+        }
     }
     if matches!(menu.preview, Preview::Ready(_)) {
         rows.extend([
@@ -99,6 +105,9 @@ fn panel_rows(
             ("R", "Reset zoom and pan".to_owned()),
             ("Shift+arrows", "Pan a zoomed image".to_owned()),
         ]);
+        if menu.still_id().is_some() {
+            rows.push(("A", "Actual size · one pixel per half cell".to_owned()));
+        }
         if menu.animation_id().is_some() {
             rows.push(("Space", "Play or pause animation".to_owned()));
             rows.push((",  .", "Previous or next frame while paused".to_owned()));
@@ -189,7 +198,11 @@ pub(super) fn render_browser(
     let subtitle = match &menu.preview {
         Preview::Ready(image) => format!(
             "{} · {} · {}×{} · {}",
-            menu.view.label(),
+            match menu.detail {
+                crate::tui::media::detail::Detail::Idle => menu.view.label(),
+                crate::tui::media::detail::Detail::Pending(_) => "Loading pixels…".into(),
+                crate::tui::media::detail::Detail::Failed => "Pixels unavailable · A retry".into(),
+            },
             item.mime,
             image.original.0,
             image.original.1,
@@ -279,7 +292,12 @@ pub(super) fn render_browser(
                 theme.secondary,
             )
         } else {
-            (format!("{action} · {controls}"), theme.secondary)
+            let pixel = if menu.still_id().is_some() && width >= 60 {
+                "A 1:1 · "
+            } else {
+                ""
+            };
+            (format!("{action} · {pixel}{controls}"), theme.secondary)
         }
     } else if matches!(item.source, Source::Staged(_)) {
         (

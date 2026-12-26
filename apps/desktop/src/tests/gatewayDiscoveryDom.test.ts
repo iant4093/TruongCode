@@ -90,6 +90,114 @@ afterEach(() => {
 const setting = (index: number) => host.querySelectorAll<HTMLInputElement>('.gateway-setting input')[index];
 
 const studioUrl = 'http://localhost:1234/runner/v1/';
+const ollamaUrl = 'http://127.0.0.1:11434/prefix/v1';
+function ollamaPreview(): DiscoveryPreview {
+  const result = localPreview();
+  result.source = 'ollama';
+  result.omitted = 3;
+  result.models[0].id = 'library/demo:latest';
+  result.models[1].id = 'dev/tiny:7b';
+  return result;
+}
+
+it('focuses list types independently of selection and never sends a draft key to local Ollama inventory', async () => {
+  const start = button('OpenAI-compatible');
+  const studio = button('LM Studio');
+  const ollama = button('Ollama');
+  const key = (key: string, extra?: KeyboardEventInit) => act(() => {
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra }));
+  });
+  start.focus();
+  key('End');
+  expect(document.activeElement).toBe(ollama);
+  expect(start.getAttribute('aria-pressed')).toBe('true');
+  key('ArrowLeft');
+  expect(document.activeElement).toBe(studio);
+  key('Home');
+  expect(document.activeElement).toBe(start);
+  for (const init of [{ isComposing: true }, { keyCode: 229 }, { altKey: true }, { metaKey: true },
+    { ctrlKey: true }, { shiftKey: true }]) {
+    key('ArrowRight', init);
+    expect(document.activeElement).toBe(start);
+  }
+  key('ArrowLeft');
+  expect(document.activeElement).toBe(ollama);
+  await click('Ollama');
+  expect(button('Find models').disabled).toBe(true);
+  expect(host.querySelector('#gateway-hint')?.textContent).toContain('http://localhost:11434/v1');
+  fill(field('url'), ollamaUrl);
+  fill(field('key'), placeholder);
+  expect(button('Find models').disabled).toBe(true);
+  await click('Find models');
+  expect(lookups()).toEqual([]);
+  expect(field('key').value).toBe(placeholder);
+  expect(host.textContent).not.toContain(placeholder);
+  fill(field('key'), 'local-no-key');
+  expect(host.querySelector('#gateway-hint')?.textContent).toContain('/api/show');
+  expect(host.querySelector('#gateway-hint')?.textContent).toContain('without a key');
+  discover.mockResolvedValueOnce(ollamaPreview());
+  await click('Find models');
+  expect(lookups()).toEqual([{ baseUrl: ollamaUrl, apiKey: null, format: 'ollama' }]);
+  expect(host.querySelector('.gateway-selection')?.textContent).toContain('3 entries skipped');
+  expect(calls('complete_setup')).toEqual([]);
+});
+
+it('preserves explicit Ollama IDs and adds only individually reviewed settings with visible context estimates', async () => {
+  await click('Ollama');
+  fill(field('url'), ollamaUrl);
+  fill(field('models'), 'DEMO');
+  fill(field('context'), '2048');
+  discover.mockResolvedValueOnce(ollamaPreview());
+  expect(lookups()).toEqual([]);
+  await click('Find models');
+  expect(option(0).checked).toBe(true);
+  expect(option(0).disabled).toBe(true);
+  expect(button('Review entered IDs')).toBeUndefined();
+  act(() => option(1).click());
+  await click('Add selected');
+  expect(field('models').value).toBe('DEMO\ndev/tiny:7b');
+  expect(setting(0).checked).toBe(false);
+  expect(setting(1)).toBeUndefined();
+  expect(host.querySelector('.gateway-review')?.textContent).toContain('Context is estimated');
+  act(() => setting(0).click());
+  await click('Continue to workspace');
+  expect(host.querySelector('.gateway-summary')?.textContent).toContain('Active limits may vary');
+  expect(calls('complete_setup')).toEqual([]);
+  await click('Start');
+  expect(calls('complete_setup')[0].customProvider).toEqual({
+    id: 'my-gateway', baseUrl: ollamaUrl, apiKey: null, modelIds: ['DEMO', 'dev/tiny:7b'], contextWindow: 2048,
+    modelSettings: [{ id: 'dev/tiny:7b', contextWindow: 8192, tools: false, vision: true }],
+  });
+  expect(lookups()).toHaveLength(1);
+});
+
+it('drops canceled and stale Ollama results across origin and list changes and never accepts another list type', async () => {
+  fill(field('url'), ollamaUrl);
+  await click('Ollama');
+  for (const action of ['stop', 'change', 'format']) {
+    let release!: (result: DiscoveryPreview) => void;
+    discover.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+    await click('Find models');
+    if (action === 'stop') await click('Stop waiting');
+    else if (action === 'change') {
+      fill(field('url'), url);
+      expect(button('Find models').disabled).toBe(true);
+      fill(field('url'), ollamaUrl);
+    } else {
+      await click('LM Studio');
+      await click('Ollama');
+    }
+    await act(async () => release(ollamaPreview()));
+    expect(option(0)).toBeUndefined();
+  }
+  discover.mockResolvedValueOnce(localPreview());
+  await click('Find models');
+  expect(option(0)).toBeUndefined();
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('Ollama');
+  expect(lookups()).toHaveLength(4);
+  expect(calls('complete_setup')).toEqual([]);
+});
+
 function localPreview(): DiscoveryPreview {
   const result = preview('lmstudio', 2, 'local');
   for (const row of result.models) Object.assign(row, {

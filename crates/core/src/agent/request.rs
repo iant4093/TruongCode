@@ -12,6 +12,8 @@ use crate::tool::ToolDefinition;
 use super::runner::AgentRunnerConfig;
 use super::view::provider_visible_messages;
 
+mod compact;
+
 /// Build the provider request for one step from the full conversation history.
 ///
 /// * `model_id`, the initial output ceiling, `system_prompt`, `messages`
@@ -52,7 +54,7 @@ pub(crate) fn build_completion_request(
             config.system_prompt.clone()
         },
         messages,
-        tools: tool_definitions.to_vec(),
+        tools: compact::definitions(tool_definitions, config.model.context_window),
         max_tokens: config.model.max_output,
         temperature: effective_temperature(&config.model, config.temperature),
         reasoning_effort: config.reasoning_effort,

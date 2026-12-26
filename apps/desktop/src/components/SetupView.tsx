@@ -184,29 +184,39 @@ function Footer({
 function ProviderRow({
   choice,
   onChoose,
-  autoFocus,
+  optionId,
+  active,
+  duplicate,
 }: {
   choice: ProviderChoice;
-  onChoose: (provider: SetupProvider) => void;
-  autoFocus?: boolean;
+  onChoose: () => void;
+  optionId: string;
+  active: boolean;
+  duplicate: boolean;
 }) {
-  const { provider, recommended, keyDetected } = choice;
+  const { provider, recommended, keyDetected, modelMatch } = choice;
   const detected = keyDetectedLabel(provider);
+  const title = duplicate ? `${provider.label} (${provider.id})` : provider.label;
+  const model = modelMatch?.model;
+  const hint = model && (model.id === model.label ? model.id : `${model.label} (${model.id})`);
   return (
     <button
       type="button"
+      id={optionId}
+      role="option"
+      aria-selected={active}
+      tabIndex={-1}
       className={`provider-row${recommended ? ' is-recommended' : ''}`}
-      onClick={() => onChoose(provider)}
-      aria-label={`${provider.label}${recommended ? ' — recommended' : ''}${
+      onClick={onChoose}
+      aria-label={`${title}${recommended ? ' — recommended' : ''}${
         keyDetected ? ' — key detected' : ''
-      }. ${provider.description}. Continue`}
+      }. ${provider.description}.${hint ? ' Matches ' + hint + '.' : ''} Continue`}
       data-provider={provider.id}
-      autoFocus={autoFocus}
     >
       <ProviderMark providerId={provider.id} custom={provider.custom} />
       <span className="provider-row-copy">
         <span className="provider-row-name-line">
-          <span className="provider-row-name">{provider.label}</span>
+          <span className="provider-row-name">{title}</span>
           {recommended && <span className="badge provider-badge">{RECOMMENDED_LABEL}</span>}
           {detected !== null && (
             <span className="badge badge-ok provider-badge">
@@ -220,6 +230,7 @@ function ProviderRow({
           )}
         </span>
         <span className="provider-row-desc">{providerBlurb(provider)}</span>
+        {hint && <span className="provider-row-match" title={hint}>Matches <bdi>{hint}</bdi></span>}
         <span className={`provider-row-hint${keyDetected ? ' is-ready' : ''}`}>
           {keyDetected ? (
             <>
@@ -249,11 +260,15 @@ function ProviderRow({
 
 function ModelOption({
   model,
+  optionId,
+  active,
   selected,
   recommended,
   onSelect,
 }: {
   model: SetupModel;
+  optionId: string;
+  active: boolean;
   selected: boolean;
   recommended: boolean;
   onSelect: () => void;
@@ -264,8 +279,11 @@ function ModelOption({
     <button
       type="button"
       role="option"
+      id={optionId}
+      tabIndex={-1}
+      title={model.id === model.label ? model.id : model.label + ' (' + model.id + ')'}
       aria-selected={selected}
-      className={`onboarding-model-option${selected ? ' is-selected' : ''}`}
+      className={`onboarding-model-option${selected ? ' is-selected' : ''}${active ? ' is-active' : ''}`}
       onClick={onSelect}
       data-model={model.id}
     >
@@ -332,6 +350,7 @@ export function SetupView({
   const [browsing, setBrowsing] = useState(false);
 
   const [providerQuery, setProviderQuery] = useState('');
+  const [providerCursor, setProviderCursor] = useState<SetupProvider | null>(null);
   const [showAllProviders, setShowAllProviders] = useState(false);
   const [modelQuery, setModelQuery] = useState('');
 
@@ -356,6 +375,11 @@ export function SetupView({
   const customModelsRef = useRef<HTMLTextAreaElement>(null);
   const customContextRef = useRef<HTMLInputElement>(null);
   const providerSearchRef = useRef<HTMLInputElement>(null);
+  const providerReturn = useRef<'custom' | Parameters<HTMLInputElement['setSelectionRange']> | null>(null);
+  const customButtonRef = useRef<HTMLButtonElement>(null);
+  const composingProvider = useRef(false);
+  const modelSearchRef = useRef<HTMLInputElement>(null);
+  const composingModel = useRef(false);
   const owner = useRef<symbol | null>(null);
 
   // Initial load: fetch setup info, prefill the workspace and preselect the
@@ -365,6 +389,10 @@ export function SetupView({
     // when the native request is delayed or the same project reopens.
     const ticket = Symbol();
     owner.current = ticket;
+    composingModel.current = false;
+    composingProvider.current = false;
+    providerReturn.current = null;
+    setProviderCursor(null);
     setInfo(null);
     setDiscoveryFormat('openai');
     setReview(null);
@@ -416,9 +444,32 @@ export function SetupView({
   }, [attempt, fromProject, reconfigure, destination]);
 
   const provider = info === null ? null : providerById(info, providerId);
-  const preferredProviderId = info === null ? null : initialProviderId(info);
   const hasProviders = info !== null && info.providers.length > 0;
   const providerForStep = customActive ? null : provider;
+
+  function revealOption(input: HTMLInputElement | null) {
+    const active = input?.getAttribute('aria-activedescendant');
+    if (input && input === document.activeElement && active) {
+      document.getElementById(active)?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }
+
+  useLayoutEffect(() => revealOption(modelSearchRef.current), [modelId, modelQuery]);
+
+  useLayoutEffect(() => {
+    const input = providerSearchRef.current;
+    if (!input || step !== 'provider' || loading) return;
+    const target = providerReturn.current;
+    providerReturn.current = null;
+    if (target === 'custom') {
+      customButtonRef.current?.focus();
+    } else {
+      input.focus();
+      if (target) input.setSelectionRange(...target);
+    }
+  }, [step, loading]);
+
+  useLayoutEffect(() => revealOption(providerSearchRef.current), [providerCursor, providerQuery, step]);
 
   // Move focus to the step heading after navigating so keyboard and
   // screen-reader users land at the top of the new step.
@@ -463,11 +514,16 @@ export function SetupView({
     setSubmitError(null);
   }
 
-  function chooseProvider(next: SetupProvider) {
-    if (busy) return;
+  function chooseProvider(choice: ProviderChoice) {
+    const next = choice.provider;
+    const input = providerSearchRef.current;
+    if (busy || !input || input.value !== providerQuery || !info?.providers.includes(next) ||
+        info.providers.filter((provider) => provider.id === next.id).length !== 1) return;
+    providerReturn.current = [input.selectionStart, input.selectionEnd, input.selectionDirection ?? 'none'];
+    setProviderCursor(next);
     setProviderId(next.id);
     setModelId(initialModelFor(next, info?.configured_model ?? null));
-    setModelQuery('');
+    setModelQuery(choice.modelMatch?.query ?? '');
     setApiKey('');
     setChanging(false);
     setShowKey(false);
@@ -479,6 +535,7 @@ export function SetupView({
 
   function openCustomForm() {
     if (busy) return;
+    providerReturn.current = 'custom';
     setShowKey(false);
     setCustomActive(false);
     setCustomErrors({});
@@ -538,23 +595,26 @@ export function SetupView({
     setAttempt((count) => count + 1);
   }
 
-  function continueFromConnect() {
-    if (busy || provider === null) return;
+  function continueFromConnect(choice: SetupModel | undefined) {
+    if (busy || provider === null || step !== 'connect' || composingModel.current ||
+        modelSearchRef.current?.value !== modelQuery) return;
+    if (!choice || !filterModels(provider, modelQuery).includes(choice) ||
+        provider.models.filter((model) => model.id === choice.id).length !== 1) {
+      setModelError('Choose a visible model to continue.');
+      modelSearchRef.current?.focus();
+      return;
+    }
     const keyRequired = provider.key_required !== false;
     const needsKey = keyInputNeeded(provider, changing);
     const nextKeyError = validateApiKey(apiKey, needsKey, provider.label, keyRequired);
-    const nextModelError =
-      provider.models.some((model) => model.id === modelId) || provider.models.length === 0
-        ? null
-        : 'Choose a model to continue.';
+    setModelId(choice.id);
     setKeyError(nextKeyError);
-    setModelError(nextModelError);
+    setModelError(null);
     setSubmitError(null);
     if (nextKeyError !== null) {
       keyInputRef.current?.focus();
       return;
     }
-    if (nextModelError !== null) return;
     setStep('workspace');
   }
 
@@ -738,6 +798,34 @@ export function SetupView({
   if (step === 'provider' || (step === 'connect' && provider === null)) {
     const browser = providerBrowser(info, providerQuery);
     const searching = browser.hasQuery;
+    const groups = [{
+      title: searching ? 'Providers' : POPULAR_HEADING,
+      id: searching ? 'onboarding-search-results' : 'onboarding-popular-title',
+      choices: browser.popular,
+    }];
+    if (showAllProviders && browser.others.length) {
+      groups.push({ title: 'More providers', id: 'onboarding-more-title', choices: browser.others });
+    }
+    const visible = groups.flatMap((group) => group.choices);
+    const cursor = visible.find((choice) => choice.provider === providerCursor);
+    // Enter can accept a single match or an exact ID. Do not silently
+    // choose between providers with the same friendly name.
+    const active = cursor ?? browser.exact ?? (searching && visible.length === 1 ? visible[0] : undefined);
+    const optionId = (index: number) => 'onboarding-provider-option-' + index;
+    const labels = new Map<string, number>();
+    for (const item of info.providers) {
+      const label = item.label.normalize();
+      labels.set(label, (labels.get(label) ?? 0) + 1);
+    }
+    const updateProviderQuery = (value: string) => {
+      setProviderQuery(value);
+      setProviderCursor(null);
+      setShowAllProviders(false);
+    };
+    const clearProviders = () => {
+      updateProviderQuery('');
+      providerSearchRef.current?.focus();
+    };
     return (
       <div className="onboarding-view onboarding-provider-view">
         <header className="onboarding-head">
@@ -759,13 +847,42 @@ export function SetupView({
               ref={providerSearchRef}
               id="onboarding-provider-search"
               type="search"
+              role="combobox"
+              aria-expanded={visible.length > 0}
+              aria-autocomplete="list"
+              aria-controls={visible.length ? 'onboarding-provider-results' : undefined}
+              aria-activedescendant={active && optionId(visible.indexOf(active))}
+              aria-description="Use Up and Down to highlight a provider. Enter opens that provider."
               className="text-input onboarding-provider-search"
-              placeholder="Search providers…"
+              placeholder="Search providers or models…"
               aria-label="Search providers"
               value={providerQuery}
-              onChange={(event) => {
-                setProviderQuery(event.target.value);
-                if (showAllProviders) setShowAllProviders(false);
+              onChange={(event) => updateProviderQuery(event.target.value)}
+              onCompositionStart={() => { composingProvider.current = true; }}
+              onCompositionEnd={() => { composingProvider.current = false; }}
+              onBlur={() => { composingProvider.current = false; }}
+              onFocus={(event) => revealOption(event.currentTarget)}
+              onKeyDown={(event) => {
+                if (busy || composingProvider.current || event.nativeEvent.isComposing || event.keyCode === 229 ||
+                    event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+                    event.currentTarget.value !== providerQuery) return;
+                if (event.key === 'Escape' && providerQuery) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  clearProviders();
+                } else if (visible.length && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  const index = cursor ? visible.indexOf(cursor) : -1;
+                  const next = event.key === 'ArrowDown'
+                    ? (index + 1) % visible.length
+                    : (Math.max(0, index) + visible.length - 1) % visible.length;
+                  setProviderCursor(visible[next].provider);
+                } else if (event.key === 'Enter') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (active && !event.repeat) chooseProvider(active);
+                }
               }}
               autoComplete="off"
               autoCapitalize="off"
@@ -777,10 +894,7 @@ export function SetupView({
               <button
                 type="button"
                 className="icon-button onboarding-search-clear"
-                onClick={() => {
-                  setProviderQuery('');
-                  providerSearchRef.current?.focus();
-                }}
+                onClick={clearProviders}
                 aria-label="Clear provider search"
                 title="Clear provider search"
                 disabled={busy}
@@ -796,77 +910,36 @@ export function SetupView({
           </span>
         </div>
 
-        {searching ? (
-          browser.matching.length === 0 ? (
-            <div className="card onboarding-provider-empty">
-              <div className="card-body stack-sm">
-                <div className="onboarding-provider-empty-title">
-                  No providers match &ldquo;{providerQuery.trim()}&rdquo;
-                </div>
-                <p className="muted">
-                  Try a name, model or protocol, or use a custom endpoint.
-                </p>
-                <div>
-                  <button
-                    type="button"
-                    className="button"
-                    onClick={() => {
-                      setProviderQuery('');
-                      providerSearchRef.current?.focus();
-                    }}
-                  >
-                    Clear search
-                  </button>
-                </div>
-              </div>
+        {searching && !visible.length ? (
+          <div className="card onboarding-provider-empty" role="status">
+            <div className="card-body stack-sm">
+              <div className="onboarding-provider-empty-title">No providers match this search.</div>
+              <p className="muted">Try a provider name, model or custom endpoint.</p>
+              <div><button type="button" className="button" onClick={clearProviders}>Clear search</button></div>
             </div>
-          ) : (
-            <section className="onboarding-provider-section" aria-labelledby="onboarding-search-results">
-              <div className="onboarding-section-label" id="onboarding-search-results">
-                Providers <span className="muted">({browser.matching.length})</span>
-              </div>
-              <div className="onboarding-provider-grid" role="group" aria-label="Provider search results">
-                {browser.popular.map((choice, index) => (
-                  <ProviderRow
-                    key={choice.provider.id}
-                    choice={choice}
-                    onChoose={chooseProvider}
-                    autoFocus={index === 0}
-                  />
-                ))}
-              </div>
-            </section>
-          )
+          </div>
         ) : (
-          <>
-            <section className="onboarding-provider-section" aria-labelledby="onboarding-popular-title">
-              <div className="onboarding-section-label" id="onboarding-popular-title">
-                {POPULAR_HEADING}
-              </div>
-              <div className="onboarding-provider-grid" role="group" aria-label="Popular providers">
-                {browser.popular.map((choice, index) => (
-                  <ProviderRow
-                    key={choice.provider.id}
-                    choice={choice}
-                    onChoose={chooseProvider}
-                    autoFocus={choice.provider.id === preferredProviderId && index === 0}
-                  />
-                ))}
-              </div>
-            </section>
-            {showAllProviders && browser.others.length > 0 && (
-              <section className="onboarding-provider-section" aria-labelledby="onboarding-more-title">
-                <div className="onboarding-section-label" id="onboarding-more-title">
-                  More providers
+          <div id="onboarding-provider-results" className="onboarding-provider-results" role="listbox" aria-label="Providers">
+            {groups.filter((group) => group.choices.length > 0).map(({ title, id, choices }) => (
+              <section key={id} className="onboarding-provider-section" role="group" aria-labelledby={id}>
+                <div className="onboarding-section-label" id={id}>
+                  {title} {searching && <span className="muted">({visible.length})</span>}
                 </div>
-                <div className="onboarding-provider-grid" role="group" aria-label="More providers">
-                  {browser.others.map((choice) => (
-                    <ProviderRow key={choice.provider.id} choice={choice} onChoose={chooseProvider} />
+                <div className="onboarding-provider-grid">
+                  {choices.map((choice, index) => (
+                    <ProviderRow
+                      key={index + '-' + choice.provider.id}
+                      choice={choice}
+                      optionId={optionId(index + (choices === browser.others ? browser.popular.length : 0))}
+                      active={choice === active}
+                      duplicate={labels.get(choice.provider.label.normalize()) !== 1}
+                      onChoose={() => chooseProvider(choice)}
+                    />
                   ))}
                 </div>
               </section>
-            )}
-          </>
+            ))}
+          </div>
         )}
 
         {!searching && browser.others.length > 0 && (
@@ -875,8 +948,11 @@ export function SetupView({
               type="button"
               className="button onboarding-show-all"
               aria-expanded={showAllProviders}
-              aria-controls="onboarding-more-title"
-              onClick={() => setShowAllProviders((visible) => !visible)}
+              aria-controls="onboarding-provider-results"
+              onClick={() => {
+                setProviderCursor(null);
+                setShowAllProviders((shown) => !shown);
+              }}
               disabled={busy}
             >
               {showAllProviders
@@ -888,6 +964,7 @@ export function SetupView({
 
         <button
           type="button"
+          ref={customButtonRef}
           className="onboarding-custom-cta"
           onClick={openCustomForm}
           disabled={busy}
@@ -1153,6 +1230,18 @@ export function SetupView({
     const keyStatus = keyStatusFor(selected, changing);
     const keyRequired = selected.key_required !== false;
     const modelResults = filterModels(selected, modelQuery);
+    const selectedIndex = modelResults.findIndex((model) => model.id === modelId);
+    const activeIndex = Math.max(0, selectedIndex);
+    const count = modelResults.length;
+    // Filtering never changes the chosen model. Only the search field's
+    // explicit Enter action may pick the first of several unselected rows.
+    const visibleChoice = count === 1 ? modelResults[0] : modelResults[selectedIndex];
+    const optionId = (index: number) => 'onboarding-model-option-' + index;
+    const clearSearch = () => {
+      setModelQuery('');
+      setModelError(null);
+      modelSearchRef.current?.focus();
+    };
 
     return (
       <div className="onboarding-view">
@@ -1178,14 +1267,16 @@ export function SetupView({
                 <> ({selected.id})</>}
             </h2>
           </div>
-          <p className="onboarding-subtitle">{connectSubtitleFor(selected)}</p>
+          <p className="onboarding-subtitle">
+            {needsKey ? connectSubtitleFor(selected) : 'Pick a model for this workspace.'}
+          </p>
         </header>
 
         <form
           className="card onboarding-card"
           onSubmit={(event) => {
             event.preventDefault();
-            continueFromConnect();
+            continueFromConnect(visibleChoice);
           }}
           noValidate
           aria-labelledby="onboarding-connect-heading"
@@ -1342,7 +1433,14 @@ export function SetupView({
                 <Search size={15} aria-hidden="true" className="onboarding-search-icon" />
                 <input
                   id="onboarding-model-search"
+                  ref={modelSearchRef}
                   type="search"
+                  role="combobox"
+                  aria-expanded={count > 0}
+                  aria-controls={count ? 'onboarding-model-results' : undefined}
+                  aria-autocomplete="list"
+                  aria-activedescendant={count ? optionId(activeIndex) : undefined}
+                  aria-description="Use Up and Down to choose. Enter continues with the highlighted model."
                   className="text-input onboarding-model-search"
                   placeholder="Search models…"
                   aria-label="Search models"
@@ -1350,6 +1448,36 @@ export function SetupView({
                   onChange={(event) => {
                     setModelQuery(event.target.value);
                     if (modelError !== null) setModelError(null);
+                  }}
+                  onCompositionStart={() => { composingModel.current = true; }}
+                  onCompositionEnd={() => { composingModel.current = false; }}
+                  onBlur={() => { composingModel.current = false; }}
+                  onFocus={(event) => revealOption(event.currentTarget)}
+                  onKeyDown={(event) => {
+                    if (composingModel.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                    // A search input can submit its surrounding form even on a
+                    // modified Enter or if there are no visible matches.
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      event.stopPropagation();
+                    }
+                    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || busy ||
+                        event.currentTarget.value !== modelQuery) return;
+                    if (event.key === 'Escape' && modelQuery) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      clearSearch();
+                    } else if (count && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      const next = event.key === 'ArrowDown'
+                        ? (selectedIndex + 1) % count
+                        : (activeIndex + count - 1) % count;
+                      setModelId(modelResults[next].id);
+                      setModelError(null);
+                    } else if (event.key === 'Enter' && count && !event.repeat) {
+                      continueFromConnect(visibleChoice ?? modelResults[0]);
+                    }
                   }}
                   autoComplete="off"
                   autoCapitalize="off"
@@ -1361,7 +1489,7 @@ export function SetupView({
                   <button
                     type="button"
                     className="icon-button onboarding-search-clear"
-                    onClick={() => setModelQuery('')}
+                    onClick={clearSearch}
                     aria-label="Clear model search"
                     title="Clear model search"
                     disabled={busy}
@@ -1371,28 +1499,26 @@ export function SetupView({
                 )}
               </div>
               {modelResults.length === 0 ? (
-                <div className="onboarding-model-empty">
+                <div className="onboarding-model-empty" role="status">
                   <p className="muted">
-                    No models match &ldquo;{modelQuery.trim()}&rdquo;.
+                    {selected.models.length ? 'No models match this search.' : 'No models available. Choose another provider.'}
                   </p>
-                  <button
-                    type="button"
-                    className="button"
-                    onClick={() => setModelQuery('')}
-                  >
-                    Clear search
-                  </button>
+                  {selected.models.length > 0 && (
+                    <button type="button" className="button" onClick={clearSearch}>Clear search</button>
+                  )}
                 </div>
               ) : (
                 <div
                   className="onboarding-model-list"
                   role="listbox"
                   aria-label="Models"
-                  id="onboarding-model-label"
+                  id="onboarding-model-results"
                 >
-                  {modelResults.map((model) => (
+                  {modelResults.map((model, index) => (
                     <ModelOption
-                      key={model.id}
+                      key={index + '-' + model.id}
+                      optionId={optionId(index)}
+                      active={index === activeIndex}
                       model={model}
                       selected={model.id === modelId}
                       recommended={model.id === selected.recommended_model}
@@ -1416,7 +1542,7 @@ export function SetupView({
               <button
                 type="submit"
                 className="button button-primary onboarding-start"
-                disabled={busy || selected.models.length === 0}
+                disabled={busy || !visibleChoice}
               >
                 Continue to workspace
                 <ArrowRight size={14} aria-hidden="true" />
@@ -1454,7 +1580,10 @@ export function SetupView({
         const found = workspaceProvider!.models.find((model) => model.id === modelId);
         if (found === null || found === undefined) return modelId;
         const context = formatContextWindow(found.context_window);
-        return `${found.label}${context ? ` · ${context} context` : ''}${found.reasoning ? ' · Reasoning' : ''}`;
+        const label = found.label.normalize();
+        const duplicate = workspaceProvider!.models.some((model) => model !== found && model.label.normalize() === label);
+        const name = duplicate ? `${found.label} (${found.id})` : found.label;
+        return `${name}${context ? ` · ${context} context` : ''}${found.reasoning ? ' · Reasoning' : ''}`;
       })();
   const summaryKey = customActive
     ? customInput?.apiKey
@@ -1501,7 +1630,9 @@ export function SetupView({
                 </span>
               )}
             </div>
-            <div className="onboarding-summary-model" data-custom={customActive || undefined}>{summaryModelMeta}</div>
+            <div className="onboarding-summary-model" title={summaryModelMeta} data-custom={customActive || undefined}>
+              {summaryModelMeta}
+            </div>
           </div>
           <span className="onboarding-summary-key muted">
             <KeyRound size={12} aria-hidden="true" />

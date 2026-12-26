@@ -10,6 +10,7 @@ use thiserror::Error;
 
 mod local;
 mod models;
+mod ollama;
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PAGES: usize = 16;
@@ -26,6 +27,7 @@ pub enum Format {
     LiteLlm,
     #[serde(rename = "lmstudio")]
     LmStudio,
+    Ollama,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -36,6 +38,7 @@ pub enum Source {
     Fallback,
     #[serde(rename = "lmstudio")]
     LmStudio,
+    Ollama,
 }
 
 /// Strictly projected fields. In particular never forward arbitrary provider
@@ -69,8 +72,12 @@ pub struct Preview {
 pub enum DiscoveryError {
     #[error("Use a provider API base URL with HTTPS, or HTTP on localhost. Leave out credentials, query parameters and fragments.")]
     Endpoint,
-    #[error("LM Studio discovery requires a loopback HTTP or HTTPS chat base URL ending in /v1.")]
+    #[error(
+        "Local model discovery requires a loopback HTTP or HTTPS chat base URL ending in /v1."
+    )]
     LocalEndpoint,
+    #[error("Ollama discovery requires an anonymous request. Leave out the API key.")]
+    AnonymousOnly,
     #[error("The API key is not a valid request header.")]
     Credential,
     #[error("Could not reach the model list. Check the base URL and the provider connection.")]
@@ -145,7 +152,10 @@ pub fn accepts_new_credentials(url: &Url) -> bool {
 
 fn endpoint(raw: &str, source: Source) -> Result<Url, DiscoveryError> {
     if source == Source::LmStudio {
-        return local::lmstudio_endpoint(raw);
+        return local::endpoint(raw, local::Api::LmStudio);
+    }
+    if source == Source::Ollama {
+        return local::endpoint(raw, local::Api::OllamaTags);
     }
     let mut url = parse_gateway_base(raw)?;
     if !accepts_new_credentials(&url) {
@@ -188,6 +198,16 @@ impl Request<'_> {
             .header(header::ACCEPT, "application/json");
         if let Some(auth) = &self.auth {
             request = request.header(header::AUTHORIZATION, auth);
+        }
+        self.read(request).await
+    }
+
+    async fn read(
+        &mut self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<serde_json::Value, DiscoveryError> {
+        if self.remaining == 0 {
+            return Err(DiscoveryError::TooLarge);
         }
         let mut response = request.send().await.map_err(network)?;
         let status = response.status();
@@ -307,9 +327,14 @@ pub async fn discover_in_workspace(
         Format::OpenAi => Source::Models,
         Format::LiteLlm => Source::ModelInfo,
         Format::LmStudio => Source::LmStudio,
+        Format::Ollama => Source::Ollama,
     };
     let url = endpoint(base, source)?;
-    let key = api_key.unwrap_or("").trim();
+    let key = match (source, api_key.unwrap_or("").trim()) {
+        (Source::LmStudio | Source::Ollama, "local-no-key") => "",
+        (Source::Ollama, key) if !key.is_empty() => return Err(DiscoveryError::AnonymousOnly),
+        (_, key) => key,
+    };
     let auth = if key.is_empty() {
         None
     } else {
@@ -328,6 +353,18 @@ pub async fn discover_in_workspace(
             .timeout(TIMEOUT);
         if loopback(&url) {
             builder = builder.no_proxy();
+        }
+        if matches!(source, Source::LmStudio | Source::Ollama) {
+            // Count each metadata operation once, including protocol errors.
+            // Keep the original authority while constraining both localhost
+            // address families independently of system name resolution.
+            builder = builder.retry(reqwest::retry::never()).resolve_to_addrs(
+                "localhost",
+                &[
+                    (std::net::Ipv6Addr::LOCALHOST, 0).into(),
+                    (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                ],
+            );
         }
         builder
     };
@@ -348,6 +385,9 @@ pub async fn discover_in_workspace(
         remaining: MAX_BYTES,
     };
     tokio::time::timeout(TIMEOUT, async {
+        if source == Source::Ollama {
+            return ollama::list(&mut request, url).await;
+        }
         match request.list(source, key).await {
             Err(DiscoveryError::Denied(_) | DiscoveryError::Status(404 | 405))
                 if source == Source::ModelInfo =>

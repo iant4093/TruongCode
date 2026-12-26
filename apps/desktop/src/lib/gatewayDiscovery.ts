@@ -5,10 +5,10 @@ const bytes = new TextEncoder();
 const number = new Intl.NumberFormat();
 const maxRows = 4096;
 
-/** LM Studio uses a sibling endpoint under the same prefix. Check the raw
+/** Local lists use sibling endpoints under the same prefix. Check the raw
  * spelling too, before URL can expand shorthand IPv4 or fold path segments.
  * The host remains responsible for validating and building the request. */
-function localStudioBase(raw: string, url: URL): boolean {
+function localChatBase(raw: string, url: URL): boolean {
   const [authority, ...segments] = raw.slice(raw.indexOf('://') + 3).split('/');
   const match = /^(localhost|\[::1\]|127(?:\.[0-9]{1,3}){3})(?::[0-9]{1,5})?$/i.exec(authority);
   if (!match || match[1].toLowerCase() !== url.hostname) return false;
@@ -20,7 +20,9 @@ function localStudioBase(raw: string, url: URL): boolean {
 export function gatewayOrigin(value: string, format: DiscoveryRequest['format'] = 'openai'): string | null {
   const url = customBaseUrl(value);
   if (!url) return null;
-  if (format === 'lmstudio') return value === value.trim() && localStudioBase(value, url) ? url.origin : null;
+  if (format === 'lmstudio' || format === 'ollama') {
+    return value === value.trim() && localChatBase(value, url) ? url.origin : null;
+  }
   const loopback = url.hostname === 'localhost' || url.hostname === '[::1]' ||
     /^127\.\d+\.\d+\.\d+$/.test(url.hostname);
   return url.protocol === 'https:' || loopback ? url.origin : null;
@@ -31,6 +33,7 @@ export const gatewaySources = {
   model_info: 'LiteLLM model info',
   fallback: 'LiteLLM returned a basic list instead of deployment info',
   lmstudio: 'LM Studio local model list',
+  ollama: 'Installed Ollama models. Context is estimated (up to 4,096 tokens by default). Active limits may vary',
 };
 
 export interface GatewayModel {
@@ -54,6 +57,22 @@ function identifier(value: unknown, key: string | null): value is string {
 }
 
 const allowedEfforts = new Set<ReasoningEffort>(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+/** The native inventory excludes cloud models and repository addresses.
+ * Never surface an unexpected identifier even in a partial local list. */
+function localOllamaId(value: string): boolean {
+  if (/cloud|:local$/i.test(value) || /(?:^|[/:])(?:sk[-_]|ghp_|github_pat_|xoxb-|AIza)/i.test(value)) return false;
+  const parts = value.split(':');
+  const path = parts[0].split('/');
+  if (parts.length > 2 || path.length > 2 || (path.length > 1 && path[0].includes('.'))) return false;
+  return [...path, ...parts.slice(1)].every((part) => /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}$/.test(part));
+}
+
+/** Compare only to avoid duplicates. Reviews and settings always keep the
+ * exact name returned by the server and selected by the user. */
+export function gatewayModelKey(source: GatewayList['source'], id: string): string {
+  return source === 'ollama' ? id.toLowerCase().replace(/^library\//, '').replace(/:latest$/, '') : id;
+}
 
 /** Build a fresh projection rather than forwarding the discovery payload.
  * Costs, endpoints and upstream names are never provider settings. */
@@ -98,22 +117,28 @@ export function gatewayEvidence(row: CustomModelSettings): string {
 
 /** The list is preview-only. Adding IDs never opts into any settings. */
 export function gatewayList(preview: DiscoveryPreview, request: DiscoveryRequest): GatewayList | null {
+  const local = request.format === 'lmstudio' || request.format === 'ollama';
+  const ollama = request.format === 'ollama';
   const matches = preview && (
     (request.format === 'openai' && preview.source === 'models') ||
     (request.format === 'litellm' && (preview.source === 'model_info' || preview.source === 'fallback')) ||
-    (request.format === 'lmstudio' && preview.source === 'lmstudio' && gatewayOrigin(request.baseUrl, request.format))
+    (local && preview.source === request.format && gatewayOrigin(request.baseUrl, request.format))
   );
   if (!matches ||
     !Array.isArray(preview.models) || !Number.isInteger(preview.omitted) ||
-    preview.omitted < 0 || preview.omitted + preview.models.length > maxRows) return null;
+    preview.omitted < 0 || preview.omitted + preview.models.length > maxRows ||
+    (ollama && (request.apiKey !== null || preview.models.length > 32))) return null;
   const models: GatewayModel[] = [];
   const ids = new Set<string>();
   for (const row of preview.models) {
-    if (!identifier(row?.id, request.apiKey) || ids.has(row.id) ||
+    if (!identifier(row?.id, request.apiKey) ||
         (row.upstream !== null && !identifier(row.upstream, request.apiKey))) return null;
-    ids.add(row.id);
-    if (request.format === 'lmstudio' && row.upstream !== null) return null;
-    const settings = projectSettings(request.format === 'lmstudio' ? {
+    if (local && row.upstream !== null) return null;
+    if (ollama && !localOllamaId(row.id)) return null;
+    const key = gatewayModelKey(preview.source, row.id);
+    if (ids.has(key)) return null;
+    ids.add(key);
+    const settings = projectSettings(local ? {
       id: row.id, contextWindow: row.contextWindow, tools: row.tools, vision: row.vision,
     } : row);
     models.push({ id: row.id, upstream: row.upstream, evidence: settings ? gatewayEvidence(settings) : '', settings });
@@ -133,12 +158,14 @@ export function filterGatewayModels(models: GatewayModel[], query: string): Gate
 /** Append in selection order, preserving even the original manual separators.
  * Stale, injected, duplicate and over-limit sets are refused atomically. */
 export function addGatewayModels(text: string, list: GatewayList, selected: string[]): string | null {
-  const ids = new Set(parseModelIds(text));
-  if (!selected.length || selected.length + ids.size > CUSTOM_MODEL_LIMIT) return null;
+  const manual = parseModelIds(text);
+  if (!selected.length || selected.length + manual.length > CUSTOM_MODEL_LIMIT) return null;
+  const ids = new Set(manual.map((id) => gatewayModelKey(list.source, id)));
   const choices = new Set(list.models.map((model) => model.id));
   for (const id of selected) {
-    if (!choices.has(id) || ids.has(id)) return null;
-    ids.add(id);
+    const key = gatewayModelKey(list.source, id);
+    if (!choices.has(id) || ids.has(key)) return null;
+    ids.add(key);
   }
   return text + (text && !text.endsWith('\n') ? '\n' : '') + selected.join('\n');
 }
@@ -196,6 +223,9 @@ export function gatewayRows(
 
 /** Never render an arbitrary IPC error or include a provider response. */
 export function gatewayFailure(reason: unknown, format?: DiscoveryRequest['format']): string {
+  if (format === 'ollama') {
+    return 'Could not list installed Ollama models. Check the local server and its chat URL, or enter IDs manually.';
+  }
   if (format === 'lmstudio') {
     if (typeof reason === 'string' && /^The gateway refused model discovery \(HTTP (401|403)\)\./.test(reason)) {
       return 'Access denied. Check authentication on the local LM Studio server.';

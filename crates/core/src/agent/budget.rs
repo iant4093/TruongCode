@@ -9,6 +9,9 @@ use serde_json::Value;
 use std::fmt::{self, Write};
 use uuid::Uuid;
 
+mod observations;
+pub(super) use observations::reserve_reply;
+
 // OpenCode session/model-request.ts and session/compaction.ts use these
 // limits, a 1% turn reserve and a 15% margin on estimated input only.
 const DEFAULT_OUTPUT: u32 = 32_000;
@@ -37,6 +40,27 @@ struct Input {
     estimated: u64,
 }
 
+fn measured_step(
+    request: &CompletionRequest,
+    history: &[Message],
+) -> Option<(usize, crate::TokenUsage)> {
+    // Some compatible gateways omit usage intermittently. Keep the
+    // earlier valid reading and estimate all unmeasured messages since.
+    let (row, _, usage) = step_reports(history)
+        .take_while(|(_, model, _)| *model == request.model_id)
+        .find(|(row, _, usage)| {
+            row.role == Role::Assistant
+                && (usage.input_tokens != 0
+                    || usage.cache_read_tokens != 0
+                    || usage.cache_write_tokens != 0)
+        })?;
+    let index = request
+        .messages
+        .iter()
+        .rposition(|message| message.id == row.id)?;
+    Some((index, usage))
+}
+
 impl Input {
     fn whole(request: &CompletionRequest, header: u64) -> Self {
         Self {
@@ -53,22 +77,10 @@ impl Input {
         previous: Option<Header>,
         breakdown: Option<&mut ContextEstimate>,
     ) -> Option<Self> {
-        // Some compatible gateways omit usage intermittently. Keep the
-        // earlier valid reading and estimate all unmeasured messages since.
-        let (row, _, usage) = step_reports(history)
-            .take_while(|(_, model, _)| *model == request.model_id)
-            .find(|(row, _, usage)| {
-                row.role == Role::Assistant
-                    && (usage.input_tokens != 0
-                        || usage.cache_read_tokens != 0
-                        || usage.cache_write_tokens != 0)
-            })?;
+        let (index, usage) = measured_step(request, history)?;
+        let row = &request.messages[index];
         let measured = context_tokens(adapter, usage);
         let prompt = measured.saturating_sub(u64::from(usage.output_tokens));
-        let index = request
-            .messages
-            .iter()
-            .rposition(|message| message.id == row.id)?;
         // The previous prompt already included its instructions and tools.
         // Count additions (e.g. a mode switch or last-step reminder) once.
         // For a resumed session the only known upper bound on that earlier

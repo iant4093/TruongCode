@@ -44,7 +44,21 @@ fn directory(text: &str) -> Option<DirectoryId> {
 
 impl Host {
     pub(super) fn chat_rows(&self) -> Result<Vec<WorkspaceRow>> {
-        let source = Arc::new(self.check_workspace_owner(self.session_id)?);
+        let source = self.check_workspace_owner(self.session_id)?;
+        let rows = self
+            .runtime
+            .repository
+            .recent_primary_chats(RECENT_CHAT_LIMIT)
+            .map_err(|_| STORAGE)?;
+        self.chat_choices(source, rows)
+    }
+
+    fn chat_choices(
+        &self,
+        source: SessionRecord,
+        destinations: impl IntoIterator<Item = SessionRecord>,
+    ) -> Result<Vec<WorkspaceRow>> {
+        let source = Arc::new(source);
         if !self
             .state
             .tabs
@@ -54,17 +68,9 @@ impl Host {
             return Err(STALE);
         }
         let source_dir = self.workspaces.current.ok_or(STALE)?;
-        let repository = &self.runtime.repository;
-        let archived = repository.session_archives().map_err(|_| STORAGE)?;
         let mut directories = HashMap::new();
         let mut rows = Vec::new();
-        for destination in repository
-            .list_sessions()
-            .map_err(|_| STORAGE)?
-            .into_iter()
-            .filter(|row| row.parent_id.is_none() && archived.get(&row.id) != Some(&true))
-            .take(RECENT_CHAT_LIMIT)
-        {
+        for destination in destinations {
             // A session can have a free-form title, but never a multi-line
             // label or terminal control sequence in this picker.
             let title: String = destination
@@ -120,6 +126,63 @@ impl Host {
         Ok(rows)
     }
 
+    /// Only an explicit complete ID missing from the page can request this
+    /// lookup. It cannot survive an edit or issue a second read on repaint.
+    pub(in crate::tui::app) fn resolve_chat_lookup(&mut self) {
+        let Overlay::Workspaces(menu) = &mut self.state.overlay else {
+            return;
+        };
+        let Some(id) = menu.lookup_request.take() else {
+            return;
+        };
+        if !self.state.can_change_session_scope()
+            || self.subtask.is_some()
+            || self.runner.config().session_id != self.session_id
+            || self.runner.config().workspace_root != self.runtime.workspace_root
+            || self.runner.mode() != self.state.mode
+            || !self.history_input_ready()
+            || !self.permits_mention_target(id)
+        {
+            return;
+        }
+        // Check the current primary owner in the same nonblocking snapshot
+        // as the requested ID. The ordinary Enter guard runs independently
+        // after the complete folder and ID have been painted.
+        let result = self.runtime.repository.try_primary_chat_pair(
+            self.session_id,
+            self.active_agent.as_deref(),
+            id,
+        );
+        let Overlay::Workspaces(menu) = &mut self.state.overlay else {
+            return;
+        };
+        let (source, destination) = match result {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return,
+            Err(_) => {
+                menu.scope_error = Some("Saved chats unavailable. Press F5 to retry.");
+                return;
+            }
+        };
+        if source.workspace_path != self.runtime.workspace_key
+            || source.mode != self.state.mode
+            || source.model_id != self.state.model_id
+            || !menu.accepts_lookup(&destination)
+            || menu.rows.first().is_some_and(|row| {
+                row.target.chat.as_ref().is_none_or(|chat| {
+                    *chat.source != source || Some(chat.directory) != self.workspaces.current
+                })
+            })
+        {
+            return;
+        }
+        if let Ok(mut rows) = self.chat_choices(source, [destination]) {
+            if let (Some(row), Overlay::Workspaces(menu)) = (rows.pop(), &mut self.state.overlay) {
+                menu.show_lookup(row);
+            }
+        }
+    }
+
     pub(super) fn validate_chat(
         &self,
         source: &SessionRecord,
@@ -130,6 +193,10 @@ impl Host {
         let repo = &self.runtime.repository;
         if !self.directory_policy_current()
             || source != selection.source.as_ref()
+            // The primary agent is stored separately from the session row.
+            // Another client can change it without touching either timestamp.
+            || self.state.active_agent != self.active_agent
+            || repo.get_session_agent(source.id).map_err(|_| STORAGE)? != self.active_agent
             || Some(selection.directory) != self.workspaces.current
             || !self
                 .state
