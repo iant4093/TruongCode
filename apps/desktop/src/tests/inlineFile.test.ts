@@ -1,7 +1,38 @@
 // @vitest-environment jsdom
 import { expect, it } from 'vitest';
 import { inlineFile } from '../lib/inlineFile';
+import { replyFolder } from '../lib/fileNavigation';
 import { renderMarkdown } from '../lib/markdown';
+
+it.each(['/work/demo', 'C:/work/demo', '//server/team/demo'])('accepts only literal, bounded directory references in %s', workspace => {
+  expect(replyFolder('./src/名前/', workspace, true)).toBe('src/名前');
+  expect(replyFolder('my%20notes/Été/', workspace)).toBe('my notes/Été');
+  expect(replyFolder('my%20notes/Été/', workspace, true)).toBeNull();
+  expect(replyFolder('cd src/', workspace, true)).toBeNull();
+  for (const path of [
+    'src', 'src//', '/', './', '././src/', '../src/', 'src/../', 'src/.cache/', 'dir/COM3/',
+    workspace + '/src/', 'C:/work/demo/src/', '\\\\server\\demo/', '//server/demo/', '~/src/',
+    'file:///work/demo/src/', 'https://host/src/', 'src?next=foo/', 'src#title/', 'src:11/',
+    'src%2fdir/', 'x%5Cdir/', 'x/%2e%2E/', '%252f/', 'x/%00/', 'x%FE/', 'x%\ud800/',
+    'node_modules/lib/', 'x/.env/', 'x/auth.json/', 'src/\u200d/', 'dir\u2066/', 'src/-flag/',
+    'src /', ' a/', 'a/'.repeat(132), 'x'.repeat(512) + '/',
+  ]) expect(replyFolder(path, workspace), path).toBeNull();
+});
+
+it('shares the inline focus budget and keeps unbound labels, fences, nested links and markup inert', () => {
+  const workspace = '/work/demo';
+  const source = ['`src/` [folder](docs/) [`lib/`](README.md)', '~~~rs\nsrc/\n~~~',
+    '<code data-reply-folder="untrusted">spoof</code>'].join('\n\n');
+  const host = document.createElement('article');
+  host.innerHTML = renderMarkdown(source, { workspace });
+  expect(host.querySelector('[data-reply-folder]')).toBeNull();
+  host.innerHTML = renderMarkdown(source, { workspace, replyFolders: true });
+  expect([...host.querySelectorAll('[data-reply-folder]')].map(el => el.textContent)).toEqual(['src/', 'folder']);
+  expect(host.querySelector('a, button button, button code[data-inline-file]')).toBeNull();
+  host.innerHTML = renderMarkdown(' [docs](docs/) `src/` '.repeat(100), { workspace, replyFolders: true });
+  expect(host.querySelectorAll('[data-reply-folder]')).toHaveLength(128);
+  expect(host.textContent?.match(/src\//g)).toHaveLength(100);
+});
 
 it.each([
   ['src/lib.rs', 'src/lib.rs'],

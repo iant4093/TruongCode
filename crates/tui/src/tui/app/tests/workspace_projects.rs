@@ -70,6 +70,85 @@ async fn inspect(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn workspace_filter_rejection_cancels_inspection_and_blocks_checkout_until_reset() {
+    let provider = MockAnthropic::start().await;
+    let here = TuiFixture::new(&provider.base_url);
+    init(&here, "default_model='test-model'\n");
+    let there = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&here).await;
+    let source = host.session_id;
+    project(&host, &there);
+    select_project(&mut host).await;
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::Right).await;
+    let stale = reply(&mut host).await;
+    assert!(menu(&host).loading());
+    host.state.handle_paste("PR\nOJECT");
+    assert!(!menu(&host).loading());
+    host.handle_background(stale).await;
+    assert!(menu(&host).selection().is_none());
+    assert_eq!(menu(&host).list, WorkspaceList::Projects);
+    host.state.handle_paste("PROJECT");
+    assert!(menu(&host).selection().is_some());
+    inspect(&mut host).await;
+    assert!(menu(&host).projects.is_some());
+    host.state.handle_paste("topic/\nreview");
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert!(menu(&host).selection().is_none() && !menu(&host).loading());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(menu(&host).query, "oRbIt_PROJECT");
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    submit_draft(&mut host, "/worktrees").await;
+    host.state.handle_paste("ma\nin");
+    host_key(&mut host, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+    assert!(!host.state.checking_out());
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    host.state.handle_paste("main");
+    paint_workspace_selection(&mut host);
+    host_key(&mut host, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+    assert!(host.state.checking_out());
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    assert_eq!(menu(&host).query, "main");
+    assert!(host.state.checking_out());
+    assert_eq!(host.session_id, source);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn workspace_rank_finds_branch_subsequences_without_mixing_checkout_decorations() {
+    let provider = MockAnthropic::start().await;
+    let here = TuiFixture::new(&provider.base_url);
+    let there = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&here).await;
+    let source = host.session_id;
+    let (_, branch) = project(&host, &there);
+    select_project(&mut host).await;
+    inspect(&mut host).await;
+    host.state.handle_paste("tprvw");
+    assert_eq!(menu(&host).matches.len(), 1);
+    assert_eq!(menu(&host).selection().unwrap().target.path, branch);
+    assert!(host.state.choose_workspace(false).is_empty());
+    paint_workspace_selection(&mut host);
+    assert!(host.state.choose_workspace(true).is_empty());
+    for _ in 0..5 {
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+    }
+    for needle in ["chkrvw", "mnchkt"] {
+        host.state.handle_paste(needle);
+        assert!(menu(&host).matches.is_empty());
+        for _ in needle.chars() {
+            host_key_plain(&mut host, KeyCode::Backspace).await;
+        }
+    }
+    host_key_plain(&mut host, KeyCode::Left).await;
+    assert_eq!(menu(&host).query, "oRbIt_");
+    assert_eq!(host.session_id, source);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn project_tree_open_is_explicit_preserves_back_navigation_and_never_runs_setup() {
     let provider = MockAnthropic::start().await;
     let here = TuiFixture::new(&provider.base_url);

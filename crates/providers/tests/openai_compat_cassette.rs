@@ -3748,3 +3748,59 @@ mod gateway_dispatch {
         }
     }
 }
+
+#[tokio::test]
+async fn structured_chat_retries_keep_schema_and_do_not_apply_it_to_later_turns() {
+    let mut turns = load_cassette("retry_429_then_200.jsonl");
+    turns.extend(load_cassette("basic_text.jsonl"));
+    let server = MockServer::start(turns).await;
+    let client = provider(&server.base_url);
+    let schema = json!({"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":false,"required":["a"]});
+    let mut req = base_request();
+    req.tools.push(ToolDefinition::new(
+        "read",
+        "inspect",
+        json!({"type":"object"}),
+    ));
+    let items = client
+        .stream_structured(req, false, std::sync::Arc::new(|_, _, _| {}), &schema)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(!ok_chunks(&items).is_empty());
+    assert!(!ok_chunks(&collect_chunks(&client, base_request()).await).is_empty());
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 3);
+    for turn in &recorded[..2] {
+        assert_eq!(
+            turn.body["response_format"],
+            json!({"type":"json_schema","json_schema":{"strict":true,"name":"answer","schema":schema}})
+        );
+        assert_eq!(turn.body["tools"][0]["function"]["name"], "read");
+    }
+    assert!(recorded[2].body.get("response_format").is_none());
+}
+
+#[tokio::test]
+async fn structured_chat_does_not_echo_schemas_in_stream_failures() {
+    let server = MockServer::start(vec![CassetteTurn {
+        status: 200,
+        headers: Default::default(),
+        sse_frames: vec!["data: {\"error\":{\"message\":\"schema-private-name\"}}\n\n".into()],
+    }])
+    .await;
+    let items = provider(&server.base_url)
+        .stream_structured(
+            base_request(),
+            false,
+            std::sync::Arc::new(|_, _, _| {}),
+            &json!({"type":"object","title":"schema-private-name"}),
+        )
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let error = items.iter().find_map(|i| i.as_ref().err()).unwrap();
+    assert!(!format!("{error:?}").contains("schema-private-name"));
+}

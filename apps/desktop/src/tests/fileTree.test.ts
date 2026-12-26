@@ -29,6 +29,15 @@ const PATHS = [
 describe('returning to a freshly listed file tree', () => {
   const path = 'src/components/ui/Icon.tsx';
 
+  it('requires a fresh exact child path for a folder and rejects file collisions and repeated answers', () => {
+    const folder = { path: 'src/components', expanded: [], offset: null, folderTick: 1 };
+    expect(restoreTreeFolders(folder, PATHS)).toEqual(new Set(['src', 'src/components']));
+    for (const invalid of [[], ['src/components2/new'], ['src/Components/x'], [path, path],
+      [path, 'src/components'], [path, 'src']]) expect(restoreTreeFolders(folder, invalid)).toBeNull();
+    const deep = 'x/'.repeat(128) + 'last';
+    expect(restoreTreeFolders({ ...folder, path: deep }, [deep + '/file'])).toBeNull();
+  });
+
   it('reveals the target parents and restores only verified, still-listed expanded branches', () => {
     const rows = visibleTreeRows(buildFileTree([...PATHS, 'discard/test.rs', 'empty/test.rs']),
       new Set(['src', 'docs', 'discard', 'empty']));

@@ -2845,8 +2845,18 @@ impl AppState {
                         return self.accept_overlay_selection()
                     }
                     KeyCode::Tab if !ctrl && press => return self.refresh_workspaces(true),
+                    KeyCode::Char('u' | 'U') if press && key.modifiers == KeyModifiers::CONTROL => {
+                        if let Overlay::Workspaces(menu) = &mut self.overlay {
+                            if self.session_id == Some(menu.session) {
+                                menu.clear_filter();
+                            }
+                        }
+                    }
                     KeyCode::Char('n' | 'N') if press && key.modifiers == KeyModifiers::CONTROL => {
                         if let Overlay::Workspaces(menu) = &mut self.overlay {
+                            if menu.filter_rejected {
+                                return Vec::new();
+                            }
                             menu.invalidate();
                         }
                         self.open_checkout();

@@ -523,6 +523,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             fast: false,
             json: true,
             output_last_message: None,
+            output_schema: None,
         }))
     );
 
@@ -551,7 +552,8 @@ fn clap_parses_every_subcommand_and_run_flags() {
             thinking: false,
             fast: false,
             json: true,
-            output_last_message:None,
+            output_last_message: None,
+            output_schema:None,
         })),
         "run defaults: no mode override (new sessions use Build), no model/agent override, no --yes, no --json"
     );
@@ -590,6 +592,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             fast: false,
             json: true,
             output_last_message: None,
+            output_schema: None,
         }))
     );
     let short_continue =
@@ -618,6 +621,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             fast: false,
             json: false,
             output_last_message: None,
+            output_schema: None,
         }))
     );
     let session_continue = Cli::try_parse_from([
@@ -656,6 +660,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             fast: false,
             json: false,
             output_last_message: None,
+            output_schema: None,
         }))
     );
 

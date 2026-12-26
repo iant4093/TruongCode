@@ -122,8 +122,10 @@ pub use discovery::DiscoveryFormat;
 mod display;
 pub mod distribution;
 mod export_pick;
+mod final_output;
 pub(crate) mod highlights;
 mod interactive;
+mod output_schema;
 mod references;
 pub use interactive::{InteractiveArgs, MiniArgs};
 pub mod doctor;
@@ -403,6 +405,13 @@ pub struct RunArgs {
     /// exist. A denied, interrupted or incomplete turn writes no file.
     #[arg(long, short = 'o', value_name = "FILE")]
     pub output_last_message: Option<PathBuf>,
+    /// Send a local JSON Schema (up to 32 KiB) to the primary provider.
+    /// Use a closed object with every property required, typed arrays,
+    /// primitives or string enums. Only the validated JSON answer goes
+    /// to stdout, unless --json is set to stream all events as usual.
+    /// Validation errors fail the run without another model request.
+    #[arg(long, value_name = "FILE")]
+    pub output_schema: Option<PathBuf>,
 }
 
 /// Session results can prioritize the most recently active conversations.
@@ -999,7 +1008,7 @@ fn print_missing_key_hint(missing: &MissingApiKey) {
 
 struct RunFiles {
     attachments: Vec<UserAttachment>,
-    answer: Option<transfer::OutputTarget>,
+    output: final_output::RunOutput,
 }
 
 async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
@@ -1024,11 +1033,7 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
                 .map_err(|error| CliError::Message(format!("invalid --title: {error}")))?,
         );
     }
-    let answer = args
-        .output_last_message
-        .as_deref()
-        .map(transfer::OutputTarget::select_answer)
-        .transpose()?;
+    let output = final_output::RunOutput::load(&args)?;
     let explicit_text_count = args.context_files.len();
     args.files.retain(|path| {
         if attachments::media_type(path).is_some() {
@@ -1063,10 +1068,12 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
             "Fast mode requires a prompt or attachment.".into(),
         ));
     }
-    if answer.is_some() && attachments.is_empty() && args.prompt.iter().all(|s| s.trim().is_empty())
+    if output.requested()
+        && attachments.is_empty()
+        && args.prompt.iter().all(|s| s.trim().is_empty())
     {
         return Err(CliError::Message(
-            "--output-last-message requires a prompt or attachment.".into(),
+            "Saving or validating a final answer requires a prompt or attachment.".into(),
         ));
     }
     let workspace_root = worktree::resolve(runtime::current_workspace_root()?, &args).await?;
@@ -1121,7 +1128,7 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
         variant,
         RunFiles {
             attachments,
-            answer,
+            output,
         },
     ))
     .await;
@@ -1379,7 +1386,7 @@ async fn run_with_runtime(
 ) -> Result<i32, CliError> {
     let RunFiles {
         attachments,
-        answer,
+        output,
     } = files;
     for outcome in &runtime.mcp_outcomes {
         if let McpServerOutcome::Failed { name, error } = outcome {
@@ -1450,7 +1457,7 @@ async fn run_with_runtime(
         agent,
         args,
         attachments,
-        answer,
+        output,
     ))
     .await
 }
@@ -1467,7 +1474,7 @@ async fn execute_run(
     agent: Option<String>,
     args: &RunArgs,
     attachments: Vec<UserAttachment>,
-    answer: Option<transfer::OutputTarget>,
+    output: final_output::RunOutput,
 ) -> Result<i32, CliError> {
     let json = args.json || args.format == Some(RunFormat::Json);
     let auto_approve = args.yes;
@@ -1528,11 +1535,15 @@ async fn execute_run(
     if let Some(limit) = args.max_steps {
         runner = runner.with_parent_step_limit(limit);
     }
+    if let Some(schema) = &output.schema {
+        runner = runner.with_output_schema(schema.as_value().clone());
+    }
     let ctrl_c = runtime::spawn_ctrl_c_canceller(&runner);
 
     let turn_done = Arc::new(Notify::new());
     let mut renderer = EventRenderer::new(json);
     renderer.thinking = args.thinking;
+    renderer.structured = output.schema.is_some();
     let printer = render_events(
         &mut receiver,
         &mut renderer,
@@ -1580,7 +1591,7 @@ async fn execute_run(
     // A consumer of the progress stream may have stopped after
     // reading the session id. The requested file is independent.
     let progress = |result: io::Result<()>| match result {
-        Err(e) if answer.is_some() && e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) if output.file.is_some() && e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         result => result,
     };
     progress(print_result)?;
@@ -1593,18 +1604,8 @@ async fn execute_run(
     let denied = runtime.permission_tracker.is_denied();
     let code = runtime::exit_code_for(&outcome, denied);
     progress(renderer.finish(&outcome, denied))?;
-    if let Some(file) = answer.filter(|_| code == EXIT_SUCCESS) {
-        let missing =
-            || CliError::Message("No completed answer to save to --output-last-message.".into());
-        let id = outcome
-            .final_message_id
-            .filter(|_| outcome.reason == TurnStopReason::Completed)
-            .ok_or_else(missing)?;
-        let body = runtime
-            .repository
-            .assistant_answer(session.id, id)?
-            .ok_or_else(missing)?;
-        file.write_new(body.as_bytes())?;
+    if code == EXIT_SUCCESS && output.requested() {
+        output.deliver(&runtime.repository, &outcome, json)?;
     }
     if terminated && code == runtime::EXIT_CANCELLED {
         return Ok(143);
@@ -1683,6 +1684,7 @@ fn drain_turn_events(
 struct EventRenderer {
     json: bool,
     thinking: bool,
+    structured: bool,
     streamed_text: bool,
     text_ends_with_newline: bool,
     input_tokens: u32,
@@ -1695,6 +1697,7 @@ impl EventRenderer {
         Self {
             json,
             thinking: false,
+            structured: false,
             streamed_text: false,
             text_ends_with_newline: false,
             input_tokens: 0,
@@ -1749,6 +1752,7 @@ impl EventRenderer {
                 stderr.write_all(display::prose(delta).as_bytes())?;
                 stderr.flush()?;
             }
+            AgentEvent::TextDelta { .. } if self.structured => {}
             AgentEvent::TextDelta { delta, .. } => {
                 let delta = display::prose(delta);
                 if delta.is_empty() {
@@ -1821,7 +1825,7 @@ impl EventRenderer {
     /// Finish the human-readable output: trailing newline plus a final summary.
     /// No-op in `--json` mode (stdout stays pure event JSON lines).
     fn finish(&mut self, outcome: &TurnOutcome, denied: bool) -> io::Result<()> {
-        if self.json {
+        if self.json || self.structured {
             return Ok(());
         }
         let mut stdout = io::stdout().lock();

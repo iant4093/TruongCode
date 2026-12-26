@@ -3,7 +3,9 @@
 //! Only the provider projection changes. History, tool inputs, receipts
 //! and user-supplied instructions are never shortened here.
 
-use super::{ceiling, header_tokens, measured_step, messages, tokens, units, Header, Input};
+use super::{
+    ceiling, header_tokens, measured_step, messages, tokens, units, Header, Input, RouteBudget,
+};
 use crate::{CompletionRequest, Message, MessagePart, ModelSpec, Role};
 
 #[cfg(test)]
@@ -16,13 +18,13 @@ const END_GUIDANCE: &str = "[End directory guidance]\n";
 pub(in crate::agent) fn reserve_reply(
     request: &mut CompletionRequest,
     model: &ModelSpec,
-    adapter: &str,
+    route: RouteBudget<'_>,
     history: &[Message],
     previous: Option<Header>,
 ) -> bool {
     let window = model.context_window;
     if !matches!(window, 1..=12_288)
-        || adapter != "openai_compat"
+        || route.adapter != "openai_compat"
         || request
             .messages
             .iter()
@@ -36,12 +38,12 @@ pub(in crate::agent) fn reserve_reply(
         return false;
     }
     let target = u64::from(window - reserve);
-    let header = header_tokens(request);
+    let header = header_tokens(request).saturating_add(route.schema);
     let whole = header.saturating_add(messages(&request.messages));
     // A real usage report includes the already-sent prefix, not this
     // step's new observations. Keep room using both bounds. Always check
     // the whole projection, since it is rebuilt from intact history.
-    let measured = Input::since_step(request, history, adapter, header, previous, None);
+    let measured = Input::since_step(request, history, route, header, previous, None);
     let recent = measured.as_ref().map_or(0, |input| {
         input
             .measured

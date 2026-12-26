@@ -3121,6 +3121,20 @@ fn footer_with_hint(
         add_key_hint(&mut spans, "n / Esc", "deny", theme);
         return Line::from(spans);
     }
+    if let Overlay::Workspaces(menu) = &state.overlay {
+        if menu.can_clear_filter() && state.session_id == Some(menu.session) {
+            add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
+            if menu.filter_rejected {
+                let action = if menu.projects.is_some() {
+                    "projects"
+                } else {
+                    "close"
+                };
+                add_key_hint(&mut spans, "Esc", action, theme);
+                return Line::from(spans);
+            }
+        }
+    }
     match &state.overlay {
         Overlay::Slash { .. } => {
             add_key_hint(&mut spans, "↑ ↓", "select", theme);

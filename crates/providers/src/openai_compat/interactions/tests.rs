@@ -1761,3 +1761,47 @@ async fn successful_checkpoint_keeps_tool_signatures_but_drops_all_transport_cur
         assert!(!next.contains(secret));
     }
 }
+
+#[test]
+fn structured_interactions_preserve_stateless_inputs_tools_and_previous_turns() {
+    let schema = json!({"type":"object","properties":{"item":{"type":"integer"}},"required":["item"],"additionalProperties":false});
+    for req in [request(), recording_request()] {
+        let (endpoint, protocol, mut body) = direct().prepare(&req, false).unwrap();
+        assert_eq!(endpoint, ENDPOINT);
+        assert!(matches!(protocol, Protocol::Interactions(_)));
+        let original = body.clone();
+        protocol.constrain(&mut body, &schema).unwrap();
+        let format = body.as_object_mut().unwrap().remove("response_format");
+        assert_eq!(
+            format,
+            Some(json!({"type":"text","mime_type":"application/json","schema":schema}))
+        );
+        assert_eq!(body, original);
+        assert!(direct()
+            .prepare(&req, false)
+            .unwrap()
+            .2
+            .get("response_format")
+            .is_none());
+    }
+}
+
+#[test]
+fn structured_outputs_do_not_downgrade_to_json_mode_on_deepseek() {
+    let mut req = request();
+    req.model_id = "deepseek-v4-pro".into();
+    req.messages[0].parts = vec![MessagePart::text("shape")];
+    req.reasoning_effort = None;
+    let client = provider("deepseek", "https://api.deepseek.com/v1", KEY);
+    let (_, protocol, mut body) = client.prepare(&req, false).unwrap();
+    assert!(matches!(protocol, Protocol::DeepSeek(_)));
+    let original = body.clone();
+    let err = protocol
+        .constrain(&mut body, &json!({"type":"object"}))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        opencode_core::ProviderError::Unsupported { .. }
+    ));
+    assert_eq!(body, original);
+}

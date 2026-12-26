@@ -1,6 +1,7 @@
 import { previewLinkCurrent, publicTerminalAddress, terminalBrowserDestination } from './browserTerminalLink';
 import { previewDestination } from './previewLink';
 import { inlineFile } from './inlineFile';
+import { replyFolder } from './fileNavigation';
 import { sanitizeNotificationText } from './notifications';
 import { visibleWorkspacePath } from './visiblePath';
 
@@ -29,6 +30,11 @@ function describe(href: string, path: string, workspace?: string): { label: stri
     return { label: 'Workspace link' };
   }
   const tab = !href.includes('?');
+  if (target.kind === 'folder') {
+    return visibleWorkspacePath(workspace, path) && replyFolder(target.path + '/', workspace) === target.path
+      ? { label: 'Folder · ' + target.path + '/', tab }
+      : { label: 'Link unavailable' };
+  }
   if (target.kind === 'heading') {
     const local = target.path === path;
     if (target.heading.length > 80 || target.heading.includes('/') || !ordinary(target.heading)) {
@@ -58,6 +64,10 @@ export function markdownCodeHref(text: string, path: string, workspace: string):
   const prefix = /^(?:\.\.?\/)+/.exec(value)?.[0] ?? '';
   const local = value.slice(prefix.length);
   if (/^(?:[a-z]:|\/|~)/i.test(local)) return null;
+  if (text.endsWith('/')) {
+    if (text !== value || !local || !replyFolder(local, workspace, true)) return null;
+    return markdownLinkTab(value, path, workspace) ? value : null;
+  }
   const target = inlineFile(local, workspace, 'preview');
   if (!target || !visibleWorkspacePath(workspace, path)) return null;
   const end = target.column ? 'C' + target.column : target.endLine ? '-L' + target.endLine : '';

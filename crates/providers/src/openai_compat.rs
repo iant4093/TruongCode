@@ -85,6 +85,7 @@ enum PrivateHistory {
     OpenRouter,
     Patch,
     Responses,
+    Structured,
 }
 
 enum ChatCapture {
@@ -112,6 +113,31 @@ impl ChatCapture {
 }
 
 impl Protocol {
+    // A response schema describes the final answer, never the arguments
+    // of the tools. Attach before a socket upgrade or the HTTP retry loop.
+    fn constrain(&self, body: &mut Value, schema: &Value) -> Result<(), ProviderError> {
+        let format = serde_json::json!({"name":"answer","strict":true,"schema":schema});
+        match self {
+            Self::Responses { .. } => {
+                body["text"]["format"] = format;
+                body["text"]["format"]["type"] = Value::String("json_schema".into());
+            }
+            Self::Interactions(_) => {
+                body["response_format"] = serde_json::json!({"type":"text","mime_type":"application/json","schema":schema});
+            }
+            Self::DeepSeek(_) => {
+                return Err(ProviderError::Unsupported {
+                    message: "This provider route does not support a strict answer schema.".into(),
+                })
+            }
+            _ => {
+                body["response_format"] =
+                    serde_json::json!({"type":"json_schema","json_schema":format})
+            }
+        }
+        Ok(())
+    }
+
     fn encode(&self, request: &CompletionRequest, endpoint: &str) -> Result<Value, ProviderError> {
         let wire = match self {
             Self::Chat => None,
@@ -554,7 +580,7 @@ impl OpenAiCompatProvider {
         &self,
         response: reqwest::Response,
         protocol: Protocol,
-        media: Media,
+        private_errors: bool,
         tools_requested: bool,
     ) -> ProviderStream {
         // `bytes_stream` yields `bytes::Bytes`, which is not a direct dependency
@@ -565,7 +591,7 @@ impl OpenAiCompatProvider {
         let mut state = ResponseState::new(Box::pin(body), self.config.api_key.clone());
         state.configure(self, protocol);
         state.tools_requested = tools_requested;
-        state.private_errors |= media != Media::None;
+        state.private_errors |= private_errors;
         Box::pin(futures::stream::unfold(state, |mut state| async move {
             let item = state.next_item().await?;
             Some((item, state))
@@ -580,7 +606,7 @@ impl Provider for OpenAiCompatProvider {
     }
 
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
-        self.stream_request(request, false, None).await
+        self.stream_request(request, false, None, None).await
     }
 
     async fn stream_observed(
@@ -589,7 +615,19 @@ impl Provider for OpenAiCompatProvider {
         fast: bool,
         on_retry: RetryObserver,
     ) -> Result<ProviderStream, ProviderError> {
-        self.stream_request(request, fast, Some(&on_retry)).await
+        self.stream_request(request, fast, Some(&on_retry), None)
+            .await
+    }
+
+    async fn stream_structured(
+        &self,
+        request: CompletionRequest,
+        fast: bool,
+        on_retry: RetryObserver,
+        schema: &Value,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.stream_request(request, fast, Some(&on_retry), Some(schema))
+            .await
     }
 
     fn supports_tool_documents(&self, model: &str) -> bool {
@@ -657,7 +695,7 @@ impl Provider for OpenAiCompatProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<ProviderStream, ProviderError> {
-        self.stream_request(request, true, None).await
+        self.stream_request(request, true, None, None).await
     }
 }
 
@@ -769,6 +807,7 @@ impl OpenAiCompatProvider {
         request: CompletionRequest,
         fast: bool,
         on_retry: Option<&RetryObserver>,
+        schema: Option<&Value>,
     ) -> Result<ProviderStream, ProviderError> {
         // Retain the selected local route for eligibility, replay and
         // caching. Change only the serialized wire field, exactly once.
@@ -790,6 +829,9 @@ impl OpenAiCompatProvider {
             }
         }
         let (url, protocol, mut body) = self.prepare(&request, fast)?;
+        if let Some(schema) = schema {
+            protocol.constrain(&mut body, schema)?;
+        }
         if let Some(wire) = remote {
             body["model"] = Value::String(wire.clone());
         }
@@ -815,6 +857,7 @@ impl OpenAiCompatProvider {
         let private = protocol
             .private_history(&body)
             .or((media != Media::None).then_some(PrivateHistory::Media))
+            .or(schema.is_some().then_some(PrivateHistory::Structured))
             .or_else(|| self.mistral_privacy());
         let mut attempt: u32 = 0;
         loop {
@@ -824,8 +867,12 @@ impl OpenAiCompatProvider {
                 .await
             {
                 Ok(Ok(response)) if response.status().is_success() => {
-                    let stream =
-                        self.response_stream(response, protocol, media, !request.tools.is_empty());
+                    let stream = self.response_stream(
+                        response,
+                        protocol,
+                        media != Media::None || schema.is_some(),
+                        !request.tools.is_empty(),
+                    );
                     return Ok(self.timeouts.guard_stream(stream));
                 }
                 Ok(Ok(response)) => {
@@ -3517,6 +3564,38 @@ mod reasoning_wire_tests {
             ));
         }
         assert_eq!(req.reasoning_effort, Some(ReasoningEffort::Persistent));
+    }
+
+    #[test]
+    fn structured_responses_use_text_format_without_enabling_strict_tool_calls() {
+        let provider = OpenAiCompatProvider::new(OpenAiCompatConfig {
+            base_url: "https://api.openai.com/v1/responses/".into(),
+            api_key: String::new(),
+        })
+        .with_provider_id("openai");
+        let mut req = request(ReasoningEffort::High);
+        req.model_id = "gpt-6.2-sol".into();
+        req.tools.push(opencode_core::ToolDefinition::new(
+            "read",
+            "inspect",
+            json!({"type":"object"}),
+        ));
+        let (_, protocol, mut body) = provider.prepare(&req, true).unwrap();
+        let before = body.clone();
+        let schema =
+            json!({"type":"object","properties":{},"required":[],"additionalProperties":false});
+        protocol.constrain(&mut body, &schema).unwrap();
+        assert_eq!(
+            body["text"]["format"],
+            json!({"name":"answer","type":"json_schema","strict":true,"schema":schema})
+        );
+        assert_eq!(body["service_tier"], "fast");
+        assert_eq!(
+            body["tools"].as_array().unwrap().last().unwrap()["strict"],
+            false
+        );
+        body.as_object_mut().unwrap().remove("text");
+        assert_eq!(body, before);
     }
 
     #[test]

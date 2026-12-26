@@ -619,6 +619,17 @@ describe('T83 live-refresh auto-refresh policy', () => {
 describe('Markdown preview destinations', () => {
   const path = 'docs/guide #1.md';
 
+  it('never treats literal trailing slashes or their ambiguous aliases as files', () => {
+    expect(previewDestination('./images/', path)).toEqual({ kind: 'folder', path: 'docs/images' });
+    expect(previewDestination('../資料%20new/', path)).toEqual({ kind: 'folder', path: '資料 new' });
+    expect(previewDestination('./', path)).toEqual({ kind: 'folder', path: 'docs' });
+    for (const raw of ['../../lost/', 'dir//child/', 'images/#L2', 'images/?v=1', 'x/../folder/',
+      'docs%2f', '%2e%2e/src/', 'docs%5cfile/', 'docs%252f/', 'dir / ', './data:foo/', 'dir/\u200d/']) {
+      expect(previewDestination(raw, path), raw).toEqual({ kind: 'blocked' });
+    }
+    expect(previewDestination('https://example.org/', path)).toEqual({ kind: 'external', url: 'https://example.org/' });
+  });
+
   it('decodes each component once and keeps a literal hash or question mark in the filename', () => {
     expect(previewDestination('#%C3%9Cber%20API', path)).toEqual({ kind: 'heading', path, heading: 'Über API' });
     expect(previewDestination('./guide%20%231.md#usage-1', path)).toEqual({ kind: 'heading', path, heading: 'usage-1' });

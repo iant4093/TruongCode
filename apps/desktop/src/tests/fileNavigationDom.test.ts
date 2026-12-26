@@ -208,6 +208,71 @@ function treeListing(paths: string[], truncated = false) {
   };
 }
 
+async function openReplyFolder(result: () => Promise<ReturnType<typeof treeListing>>) {
+  const original = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (cmd: string, args: unknown) =>
+    cmd === 'list_workspace_tree' ? result() : original(cmd, args));
+  await mount('See `src/views/` and [labels](lib/%E5%90%8D%E5%89%8D/).');
+  const code = container.querySelector<HTMLElement>('code[data-reply-folder]')!;
+  const label = container.querySelector<HTMLElement>('button[data-reply-folder]')!;
+  expect(code.title).toBe('Show folder in Files · src/views/');
+  expect(label.title).toBe('Show folder in Files · lib/名前/');
+  for (const element of [code, label, container.querySelector<HTMLElement>('.workbench-scroll')!]) {
+    element.getBoundingClientRect = () => new DOMRect(0, 0, 240, 32);
+  }
+  await act(async () => code.focus());
+  expect(readCalls()).toEqual([]);
+  return { code, label };
+}
+
+it('opens nested reply folders from fresh listings, preserving unrelated branches and never reading a child', async () => {
+  const { code, label } = await openReplyFolder(async () => treeListing(['src/views/index.ts', 'lib/名前/ui.ts']));
+  expect(await localKey(code, 'Enter', { repeat: true })).toBe(false);
+  await activate('code[data-reply-folder]', 'click', { ctrlKey: true });
+  expect(readCalls()).toEqual([]);
+  expect(await localKey(code, 'Enter')).toBe(true);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(document.activeElement).toBe(container.querySelector(dockCell('src/views')));
+  expect(container.querySelector(dockCell('src/views/index.ts'))).not.toBeNull();
+  await act(async () => label.click());
+  expect(document.activeElement).toBe(container.querySelector(dockCell('lib/名前')));
+  expect(container.querySelector(dockCell('src/views/index.ts'))).not.toBeNull();
+  expect(container.querySelector(dockCell('lib/名前/ui.ts'))).not.toBeNull();
+  expect(readCalls().map(([name]) => name)).toEqual(['list_workspace_tree', 'list_workspace_tree']);
+  expect(loadFileTabs()).toEqual([]);
+});
+
+it('yields to a new Files filter and ignores later clicks while that user query is present', async () => {
+  let finish!: (rows: ReturnType<typeof treeListing>) => void;
+  const { code, label } = await openReplyFolder(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => code.click());
+  await act(async () => { await vi.dynamicImportSettled(); });
+  const filter = container.querySelector<HTMLInputElement>('.files-filter input')!;
+  await act(async () => filter.focus());
+  await localInput(filter, 'mine');
+  await act(async () => finish(treeListing(['src/views/index.ts', 'lib/名前/ui.ts'])));
+  expect(document.activeElement).toBe(filter);
+  expect(container.querySelector(dockCell('src/views'))).toBeNull();
+  await act(async () => label.click());
+  expect(readCalls().filter(([name]) => name === 'list_workspace_tree')).toHaveLength(1);
+  expect(filter.value).toBe('mine');
+  expect(bridge.read).not.toHaveBeenCalled();
+});
+
+it.each(['src/views2/file.ts', 'src/views/.env'])('does not infer folder ownership from %s', async entry => {
+  const { code } = await openReplyFolder(async () => treeListing([entry], true));
+  const original = code.dataset.replyFolder;
+  code.dataset.replyFolder = 'src/views2';
+  await act(async () => code.click());
+  expect(readCalls()).toEqual([]);
+  code.dataset.replyFolder = original;
+  await act(async () => code.click());
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(document.activeElement?.id).toBe('dock-tab-files');
+  expect(container.querySelector(dockCell('src'))?.getAttribute('aria-expanded')).toBe('false');
+  expect(readCalls().map(([name]) => name)).toEqual(['list_workspace_tree']);
+});
+
 async function openDockFiles(saved: string[] = [], entries = [snapPath, otherSource, 'src/pic.png']) {
   if (saved.length) localStorage.setItem(FILE_TABS_KEY, JSON.stringify([{
     workspace: '/work/demo', root: SESSION_ID, paths: saved, active: saved[0], closed: [],
@@ -1188,6 +1253,85 @@ async function openCodeGuide(content: string) {
   anchor.focus();
   return anchor;
 }
+
+function folderListing(answer: () => Promise<ReturnType<typeof treeListing>>) {
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation((cmd: string, args: unknown) => cmd === 'list_workspace_tree' ? answer() : invoke(cmd, args));
+}
+
+it('hands the exact verified preview folder to Files once and keeps the Markdown tab open', async () => {
+  folderListing(async () => treeListing(['src/views/panel.ts', 'src/sibling.ts']));
+  const anchor = await openCodeGuide('See `../src/views/` for details');
+  const before = loadFileTabs();
+  await activate(codeLink, 'auxclick', { button: 1 });
+  await activate(codeLink, 'click', { metaKey: true });
+  expect(readCalls().map(([name]) => name)).toEqual(['read_workspace_file', 'workspace_file_stat']);
+  expect(readCalls().map(([, args]) => args.path)).toEqual(['docs/guide.md', 'docs/guide.md']);
+  expect(anchor.textContent).toBe('../src/views/');
+  await dockClick(codeLink);
+  expect(document.activeElement).toBe(container.querySelector(dockCell('src/views')));
+  expect(container.querySelector(dockCell('src/views/panel.ts'))).not.toBeNull();
+  expect(container.querySelector(preview)).toBeNull();
+  expect(loadFileTabs()).toEqual(before);
+  expect(readCalls().map(([name]) => name)).toEqual(['read_workspace_file', 'workspace_file_stat', 'list_workspace_tree']);
+  expect(bridge.invoke).toHaveBeenCalledWith('list_workspace_tree', {
+    limit: 2000, expectedWorkspace: '/work/demo', statusTicket: undefined,
+  });
+  expect(bridge.external).not.toHaveBeenCalled();
+});
+
+it.each(['missing', 'hidden', 'malformed', 'failed'])('keeps the current preview on a %s folder', async reason => {
+  folderListing(async () => {
+    if (reason === 'failed') throw new Error('private error');
+    const rows = treeListing([reason === 'missing' ? 'docs/labels1/title.ts' :
+      reason === 'hidden' ? 'docs/labels/.env' : 'docs/labels/title.ts'], true);
+    if (reason === 'malformed') rows.files[0].name = 'wrong';
+    return rows;
+  });
+  const anchor = await openCodeGuide('See `labels/`');
+  const before = loadFileTabs();
+  const view = container.querySelector<HTMLElement>('.file-preview-scroll')!;
+  view.scrollTop = 150;
+  await activate(codeLink);
+  expect(view.scrollTop).toBe(150);
+  expect(document.activeElement).toBe(anchor);
+  expect(container.querySelector(codeLink)).toBe(anchor);
+  expect(loadFileTabs()).toEqual(before);
+  expect(container.textContent).not.toContain('private error');
+  expect(readCalls().map(([name]) => name)).toEqual(['read_workspace_file', 'workspace_file_stat', 'list_workspace_tree']);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith('docs/guide.md');
+});
+
+it('keeps an edited source comment and the currently displayed folder label on a blocked preview action', async () => {
+  const anchor = await openCodeGuide('See `assets/`');
+  const draft = document.createElement('textarea');
+  draft.dataset.sourceEditor = '';
+  draft.value = 'Keep this draft';
+  container.append(draft);
+  await activate(codeLink);
+  expect(draft.isConnected).toBe(true);
+  expect(draft.value).toBe('Keep this draft');
+  expect(container.querySelector(codeLink)).toBe(anchor);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith('docs/guide.md');
+  expect(readCalls().filter(([name]) => name === 'list_workspace_tree')).toEqual([]);
+});
+
+it.each(['source', 'focus', 'keyboard', 'changed'])('drops the late folder response after %s changes', async reason => {
+  let finish!: (listing: ReturnType<typeof treeListing>) => void;
+  folderListing(() => new Promise(done => { finish = done; }));
+  const anchor = await openCodeGuide('See `assets/`');
+  await activate(codeLink);
+  if (reason === 'source') await activate('[data-file-view-mode=source]');
+  if (reason === 'focus') {
+    await act(async () => { container.querySelector<HTMLElement>('.file-tab-label')!.focus(); anchor.focus(); });
+  }
+  if (reason === 'keyboard') await localKey(anchor, 'ArrowDown');
+  if (reason === 'changed') anchor.textContent = 'New text';
+  await act(async () => finish(treeListing(['docs/assets/file.ts'])));
+  expect(container.querySelector('.file-viewer-panel')).not.toBeNull();
+  expect(container.querySelector(dockCell('docs/assets'))).toBeNull();
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith('docs/guide.md');
+});
 
 it('only follows a visible, unmodified inline-code gesture from this exact preview', async () => {
   const anchor = await openCodeGuide('Source `../src/lib.rs:2:3` and `../.env`');

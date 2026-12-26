@@ -2037,3 +2037,34 @@ async fn anthropic_attachment_stream_errors_omit_body_and_serde_values() {
         assert_eq!(server.request_count(), 3);
     }
 }
+
+#[tokio::test]
+async fn structured_messages_preserve_effort_and_omit_unspecified_fields() {
+    let mut turns = load_cassette("retry_429_then_ok.jsonl");
+    turns.extend(load_cassette("text_stream.jsonl"));
+    let server = MockServer::start(turns).await;
+    let client = provider_for(&server, API_KEY);
+    let schema = json!({"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false});
+    for effort in [Some(ReasoningEffort::High), None] {
+        let mut req = request("claude-sonnet-4-6", vec![user_message(1, "answer")], 2048);
+        req.reasoning_effort = effort;
+        let stream = client
+            .stream_structured(req, false, std::sync::Arc::new(|_, _, _| {}), &schema)
+            .await
+            .unwrap();
+        assert!(!collect_ok(stream).await.is_empty());
+    }
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 3);
+    let format = json!({"type":"json_schema","schema":schema});
+    for (i, request) in requests.iter().enumerate() {
+        let body = request.json();
+        assert_eq!(body["output_config"]["format"], format);
+        if i < 2 {
+            assert_eq!(body["output_config"]["effort"], "high");
+            assert_eq!(body["thinking"]["type"], "adaptive");
+        } else {
+            assert_eq!(body["output_config"], json!({"format":format}));
+        }
+    }
+}

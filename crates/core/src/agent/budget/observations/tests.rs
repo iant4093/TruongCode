@@ -70,7 +70,7 @@ fn long_observations_fit_measured_and_unmetered_steps_with_untouched_history() {
         assert!(reserve_reply(
             &mut req,
             &selected,
-            "openai_compat",
+            RouteBudget::new("openai_compat", None),
             &history,
             None
         ));
@@ -88,7 +88,7 @@ fn long_observations_fit_measured_and_unmetered_steps_with_untouched_history() {
         super::super::fit_step(
             &mut req,
             &selected,
-            "openai_compat",
+            RouteBudget::new("openai_compat", None),
             &history,
             None,
             Uuid::new_v4(),
@@ -99,7 +99,7 @@ fn long_observations_fit_measured_and_unmetered_steps_with_untouched_history() {
         assert!(!reserve_reply(
             &mut req,
             &selected,
-            "openai_compat",
+            RouteBudget::new("openai_compat", None),
             &history,
             None
         ));
@@ -166,7 +166,7 @@ fn prior_clipped_results_are_refitted_when_history_is_reloaded_after_a_measureme
     assert!(reserve_reply(
         &mut req,
         &model(4096),
-        "openai_compat",
+        RouteBudget::new("openai_compat", None),
         &history,
         None
     ));
@@ -183,7 +183,13 @@ fn signed_media_custom_controls_and_large_models_retain_the_original_request() {
         (12289, "openai_compat"),
         (4096, "anthropic"),
     ] {
-        assert!(!reserve_reply(&mut req, &model(n), adapter, &[], None));
+        assert!(!reserve_reply(
+            &mut req,
+            &model(n),
+            RouteBudget::new(adapter, None),
+            &[],
+            None
+        ));
     }
     for part in [
         MessagePart::ProviderReplay(ProviderReplay {
@@ -198,7 +204,7 @@ fn signed_media_custom_controls_and_large_models_retain_the_original_request() {
         assert!(!reserve_reply(
             &mut req,
             &model(4096),
-            "openai_compat",
+            RouteBudget::new("openai_compat", None),
             &[],
             None
         ));
@@ -218,7 +224,7 @@ fn signed_media_custom_controls_and_large_models_retain_the_original_request() {
         assert!(!reserve_reply(
             &mut req,
             &model(4096),
-            "openai_compat",
+            RouteBudget::new("openai_compat", None),
             &[],
             None
         ));
@@ -227,7 +233,7 @@ fn signed_media_custom_controls_and_large_models_retain_the_original_request() {
     assert!(!reserve_reply(
         &mut req,
         &model(4096),
-        "openai_compat",
+        RouteBudget::new("openai_compat", None),
         &[],
         None
     ));

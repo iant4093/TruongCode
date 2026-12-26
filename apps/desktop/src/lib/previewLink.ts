@@ -7,6 +7,7 @@ import { filePoint } from './fileLocation';
 export type PreviewLinkAction =
   | { kind: 'external'; url: string }
   | { kind: 'file'; path: string }
+  | { kind: 'folder'; path: string }
   | { kind: 'anchor' }
   | { kind: 'blocked' };
 
@@ -16,7 +17,8 @@ export type PreviewLinkAction =
  *  * `http:`, `https:` and `mailto:` → `external` (opened through the shared
  *    `openExternalUrl` helper, never by letting the WebView navigate);
  *  * `#fragment` → `anchor` in the current preview;
- *  * a workspace-relative path → `file`, resolved against the current file's
+ *  * a workspace-relative path → `file` (or `folder` for an explicit
+ *    trailing slash), resolved against the current file's
  *    directory; `..` may not escape the workspace root and root-absolute,
  *    protocol-relative and backslash paths are blocked;
  *  * every other scheme (`javascript:`, `data:`, `file:`, …) → `blocked`.
@@ -40,6 +42,16 @@ export function classifyPreviewLink(href: string, currentPath: string): PreviewL
   if (decoded.startsWith('/') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded) ||
       /[\\\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(decoded)) return { kind: 'blocked' };
 
+  const folder = decoded.endsWith('/');
+  if (folder) {
+    // A directory can only carry a literal trailing slash and a leading
+    // relative prefix. Never turn a fragment or encoded separator into a file.
+    const local = decoded.replace(/^(?:\.\.?\/)+/, '');
+    if (target !== href || !target.endsWith('/') || /%(?:2e|2f|5c|25)/i.test(target) ||
+        decoded.includes('//') || /(?:^|\/)\.{1,2}\//.test(local) ||
+        /[^\p{L}\p{M}\p{N}._ /-]|\p{Default_Ignorable_Code_Point}/u.test(local)) return { kind: 'blocked' };
+  }
+
   const segments = currentPath.split('/').slice(0, -1).filter((part) => part.length > 0);
   for (const part of decoded.split('/')) {
     if (part === '' || part === '.') continue;
@@ -54,7 +66,7 @@ export function classifyPreviewLink(href: string, currentPath: string): PreviewL
   if (path.length === 0 || path.length > 4096 || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(path)) {
     return { kind: 'blocked' };
   }
-  return { kind: 'file', path };
+  return folder ? { kind: 'folder', path } : { kind: 'file', path };
 }
 
 export type PreviewDestination = PreviewLinkAction

@@ -12,6 +12,7 @@ import type { FindOverlayRect } from '../lib/findDom';
 import { retainMarkdownFocus } from '../lib/markdownHeadings';
 import { splitMarkdownFrontmatter, type MarkdownProperty } from '../lib/markdownFrontmatter';
 import { markdownCodeHref, markdownLinkTab, watchMarkdownLinks } from '../lib/markdownLinkTip';
+import { previewDestination } from '../lib/previewLink';
 import { ownsDiagramKey } from '../lib/mermaidView';
 
 // WebKit can mismeasure ranges and overflow the viewport on very long
@@ -61,11 +62,12 @@ function FileProperties({ entries }: { entries: MarkdownProperty[] }) {
   </div>;
 }
 
-export function MarkdownFilePreview({ file, text, mermaid, workspace, context, revision, blocked, ready, find, onClick, onOpenImage }: {
+export function MarkdownFilePreview({ file, text, mermaid, workspace, folders, context, revision, blocked, ready, find, onClick, onOpenImage }: {
   file: WorkspaceFileContent;
   text: string;
   mermaid: boolean;
   workspace?: string;
+  folders?: boolean;
   context?: FileContextActions;
   revision: string;
   blocked?: string;
@@ -77,11 +79,11 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, context, r
   const root = useRef<HTMLDivElement>(null);
   const hint = useRef<HTMLDivElement>(null);
   const hintId = useId();
-  const previewTab = useCallback((href: string) => !blocked && markdownLinkTab(href, file.path, workspace),
-    [blocked, file.path, workspace]);
+  const previewTab = useCallback((href: string) => !blocked && markdownLinkTab(href, file.path, workspace) &&
+    (folders || previewDestination(href, file.path).kind !== 'folder'), [blocked, file.path, workspace, folders]);
   const previewCode = useMemo(() => !blocked && !file.truncated && workspace
-    ? (text: string) => markdownCodeHref(text, file.path, workspace) : undefined,
-  [blocked, file.path, file.truncated, workspace]);
+    ? (text: string) => !folders && text.endsWith('/') ? null : markdownCodeHref(text, file.path, workspace) : undefined,
+  [blocked, file.path, file.truncated, workspace, folders]);
   const menu = useRef<number | null>(null);
   const active = !!context && !blocked;
   const owner = useMemo(() => ({ file, revision, active }), [file, revision, active]);

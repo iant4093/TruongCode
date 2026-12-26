@@ -1,6 +1,7 @@
 //! The workspace picker holds a snapshot of the user's choices. An Enter
 //! press names the directory and chat that were actually on screen, so a
 //! reordered session list cannot silently retarget it.
+use std::cmp::Reverse;
 use std::path::PathBuf;
 
 use uuid::Uuid;
@@ -101,6 +102,72 @@ pub(super) struct WorkspaceRow {
     pub(super) resume: String,
 }
 
+/// A chat title is a useful way to find its project, but never a stronger
+/// match than the name or path of the project itself.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum FolderMatch {
+    Path(bool),
+    Name(bool),
+    Label,
+    Directory,
+    Chat,
+    Fuzzy(Reverse<i64>, usize),
+}
+
+impl WorkspaceRow {
+    fn folder_match(&self, query: &str, folded: &str) -> Option<FolderMatch> {
+        let path = &self.target.path;
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        let directory = path.to_string_lossy();
+        let lower_path = directory.to_lowercase();
+        if lower_path == folded {
+            return Some(FolderMatch::Path(directory != query));
+        }
+        if name.to_lowercase() == folded {
+            return Some(FolderMatch::Name(name != query));
+        }
+        let label = self.label.to_lowercase();
+        let words = || folded.split_whitespace();
+        if words().all(|word| label.contains(word)) {
+            return Some(FolderMatch::Label);
+        }
+        if words().all(|word| label.contains(word) || lower_path.contains(word)) {
+            return Some(FolderMatch::Directory);
+        }
+        let resume = self.resume.to_lowercase();
+        if words()
+            .all(|word| label.contains(word) || lower_path.contains(word) || resume.contains(word))
+        {
+            return Some(FolderMatch::Chat);
+        }
+
+        // Abbreviations apply to one short name at a time. Do not match
+        // through an ancestor path, checkout status or unrelated chat text.
+        if query.contains(char::is_whitespace) || query.contains(['/', '\\', '"', '\'']) {
+            return None;
+        }
+        let branch = self
+            .label
+            .strip_prefix(name.as_ref())
+            .and_then(|suffix| suffix.strip_prefix(" · "))
+            .and_then(|suffix| suffix.split_whitespace().next());
+        std::iter::once(name.as_ref())
+            .chain(branch)
+            .filter(|field| field.len() <= 1024)
+            .filter_map(|field| {
+                let hit = super::completions::fuzzy_match(query, field)?;
+                Some(FolderMatch::Fuzzy(
+                    Reverse(hit.score),
+                    field.chars().count(),
+                ))
+            })
+            .min()
+    }
+}
+
 /// Filter state belongs to this modal. It never edits the prompt beneath it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WorkspaceMenu {
@@ -119,6 +186,9 @@ pub struct WorkspaceMenu {
     pub(super) lookup_request: Option<Uuid>,
     recent_chats: Option<Vec<WorkspaceRow>>,
     pub(super) scope_error: Option<&'static str>,
+    // A rejected paste must not leave the previous filter actionable after
+    // focus, refresh, or switching to a different scope.
+    pub(super) filter_rejected: bool,
     // Captures the exact destination and its displayed session metadata.
     pub(super) visible_folder: Option<Box<WorkspaceRow>>,
     // The original picker is restored intact. No history, disk or Git
@@ -160,6 +230,7 @@ impl WorkspaceMenu {
             lookup_request: None,
             recent_chats: None,
             scope_error: None,
+            filter_rejected: false,
             visible_folder: None,
             projects: None,
             inspecting: None,
@@ -257,7 +328,9 @@ impl WorkspaceMenu {
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.scope_error = None;
+        if !self.filter_rejected {
+            self.scope_error = None;
+        }
         self.invalidate_layout();
     }
 
@@ -282,6 +355,9 @@ impl WorkspaceMenu {
     }
 
     pub(super) fn project(&self) -> Option<&WorkspaceRow> {
+        if self.filter_rejected {
+            return None;
+        }
         let menu = self.projects.as_deref().unwrap_or(self);
         let row = menu.selection()?;
         (menu.list == WorkspaceList::Projects
@@ -292,10 +368,27 @@ impl WorkspaceMenu {
         .then_some(row)
     }
 
+    pub(super) fn can_clear_filter(&self) -> bool {
+        self.review.is_none()
+            && self.checkout.is_none()
+            && (self.filter_rejected || !self.query.is_empty())
+    }
+
+    pub(super) fn clear_filter(&mut self) {
+        if self.can_clear_filter() {
+            self.query.clear();
+            self.edit(None);
+        }
+    }
+
     pub(super) fn edit(&mut self, text: Option<&str>) {
-        if self.review.is_some() || self.checkout.is_some() {
+        if self.review.is_some()
+            || self.checkout.is_some()
+            || (self.filter_rejected && text == Some(""))
+        {
             return;
         }
+        self.filter_rejected = false;
         self.invalidate();
         self.lookup_request = None;
         if let Some(recent) = self.recent_chats.take() {
@@ -303,21 +396,40 @@ impl WorkspaceMenu {
         }
         if let Some(text) = text {
             let room = 256usize.saturating_sub(self.query.chars().count());
-            if self.list.is_chats() && !super::sessions::plain_filter(text, room) {
+            if !super::sessions::plain_filter(text, room) {
                 self.selected = 0;
                 self.matches.clear();
+                self.filter_rejected = true;
                 self.scope_error = Some("Use one plain line of up to 256 characters.");
                 return;
             }
-            self.query.extend(
-                text.chars()
-                    .filter(|&c| !super::palette::unsafe_character(c))
-                    .take(room),
-            );
+            self.query.push_str(text);
         } else {
             self.query.pop();
         }
         self.selected = 0;
+        if matches!(
+            self.list,
+            WorkspaceList::Projects | WorkspaceList::Worktrees
+        ) {
+            let query = self.query.trim();
+            if query.is_empty() {
+                self.matches = (0..self.rows.len()).collect();
+                return;
+            }
+            let folded = query.to_lowercase();
+            let mut ranked: Vec<_> = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| Some((row.folder_match(query, &folded)?, i)))
+                .collect();
+            // Keep the host's original order on ties, including refreshes of
+            // an older, explicitly selected checkout.
+            ranked.sort_unstable();
+            self.matches = ranked.into_iter().map(|(_, i)| i).collect();
+            return;
+        }
         let filter = if self.list.is_chats() {
             let Some(filter) = super::sessions::ChatFilter::parse(&self.query) else {
                 self.matches.clear();
@@ -522,6 +634,7 @@ impl AppState {
                 Overlay::Workspaces(menu) => {
                     menu.session == session
                         && menu.list.is_chats()
+                        && !menu.filter_rejected
                         && menu.checkout.is_none()
                         && menu.review.is_none()
                 }
@@ -619,7 +732,10 @@ impl AppState {
         let Overlay::Workspaces(menu) = &self.overlay else {
             return Vec::new();
         };
-        if menu.review.is_some() || menu.checkout.is_some() || self.session_id != Some(menu.session)
+        if menu.filter_rejected
+            || menu.review.is_some()
+            || menu.checkout.is_some()
+            || self.session_id != Some(menu.session)
         {
             return vec![];
         }

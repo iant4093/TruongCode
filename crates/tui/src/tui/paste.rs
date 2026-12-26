@@ -274,9 +274,9 @@ impl AppState {
                 if self.pending_permission.is_none() {
                     form.append(text);
                 }
-            } else if self.pending_permission.is_none()
-                && (menu.list.is_chats() || text.len() <= MAX_PASTE_BYTES)
-            {
+            } else if self.pending_permission.is_none() {
+                // The menu checks the byte limit before scanning and disarms
+                // its previous selection even for an oversized paste.
                 menu.edit(Some(text));
             }
             return;

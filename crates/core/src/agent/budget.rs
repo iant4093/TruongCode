@@ -29,6 +29,33 @@ fn recording_tokens(media_type: &str) -> u64 {
     }
 }
 
+/// Native answer constraints consume input even though they are outside
+/// messages and tool definitions. Compute the size once per foreground
+/// turn. A title, subagent or compactor has a separate request.
+#[derive(Clone, Copy)]
+pub(super) struct RouteBudget<'a> {
+    adapter: &'a str,
+    pub(super) schema: u64,
+}
+
+impl<'a> RouteBudget<'a> {
+    pub(super) fn new(adapter: &'a str, schema: Option<&Value>) -> Self {
+        Self {
+            adapter,
+            schema: schema.map_or(0, |value| tokens(json_units(value)).saturating_add(32)),
+        }
+    }
+
+    pub(super) fn schema_fills_window(self, request: &CompletionRequest, window: u32) -> bool {
+        self.schema > 0
+            && window > 0
+            && self
+                .schema
+                .saturating_add(tokens(units(&request.system_prompt)))
+                >= u64::from(window.saturating_sub(1))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Header {
     assistant: Uuid,
@@ -72,23 +99,25 @@ impl Input {
     fn since_step(
         request: &CompletionRequest,
         history: &[Message],
-        adapter: &str,
+        route: RouteBudget<'_>,
         current_header: u64,
         previous: Option<Header>,
         breakdown: Option<&mut ContextEstimate>,
     ) -> Option<Self> {
         let (index, usage) = measured_step(request, history)?;
         let row = &request.messages[index];
-        let measured = context_tokens(adapter, usage);
+        let measured = context_tokens(route.adapter, usage);
         let prompt = measured.saturating_sub(u64::from(usage.output_tokens));
         // The previous prompt already included its instructions and tools.
         // Count additions (e.g. a mode switch or last-step reminder) once.
         // For a resumed session the only known upper bound on that earlier
         // header is the provider's measured prompt.
-        let old_header = previous
-            .filter(|header| header.assistant == row.id)
-            .map_or(prompt, |header| header.tokens);
-        let added = current_header.saturating_sub(old_header);
+        // Never assume a resumed prompt already included the current
+        // schema. The previous header is exact only within this turn.
+        let added = match previous.filter(|header| header.assistant == row.id) {
+            Some(known) => current_header.saturating_sub(known.tokens),
+            None => current_header.saturating_sub(prompt).max(route.schema),
+        };
         let mut tail = ContextEstimate::default();
         tail.add_messages(&request.messages[index + 1..]);
         let estimated = added.saturating_add(tail.total());
@@ -184,13 +213,14 @@ pub(super) fn initial_limit(
 pub(super) fn fit_step(
     request: &mut CompletionRequest,
     model: &ModelSpec,
-    adapter: &str,
+    route: RouteBudget<'_>,
     history: &[Message],
     previous: Option<Header>,
     assistant: Uuid,
     breakdown: Option<&mut ContextEstimate>,
 ) -> Header {
     let mut current = ContextEstimate::header(request);
+    current.instructions = current.instructions.saturating_add(route.schema);
     let header = Header {
         assistant,
         tokens: current.total(),
@@ -198,7 +228,7 @@ pub(super) fn fit_step(
     let input = Input::since_step(
         request,
         history,
-        adapter,
+        route,
         header.tokens,
         previous,
         breakdown.is_some().then_some(&mut current),
@@ -218,7 +248,7 @@ pub(super) fn fit_step(
     // Manual Claude thinking needs at least 1,024 thinking tokens and one
     // answer token. Keep an otherwise valid budget from becoming a local
     // preflight failure, so the provider's normal context recovery can run.
-    if adapter == "anthropic" && request.reasoning_effort.is_some() && maximum > 1_024 {
+    if route.adapter == "anthropic" && request.reasoning_effort.is_some() && maximum > 1_024 {
         request.max_tokens = request.max_tokens.max(1_025);
     }
     header
@@ -698,7 +728,7 @@ mod tests {
         fit_step(
             &mut req,
             &model(100_000, 100_000),
-            "mock",
+            RouteBudget::new("mock", None),
             &[],
             None,
             Uuid::from_u128(4),
@@ -801,7 +831,7 @@ mod tests {
                 let header = fit_step(
                     &mut req,
                     &model(64000, 64000),
-                    "openai_compat",
+                    RouteBudget::new("openai_compat", None),
                     history,
                     None,
                     Uuid::from_u128(9),
@@ -977,6 +1007,39 @@ mod tests {
     }
 
     #[test]
+    fn native_answer_schema_occupies_input_once_per_request_and_reappears_after_resume() {
+        let schema = json!({"type":"object","description":"a".repeat(900)});
+        let route = RouteBudget::new("openai_compat", Some(&schema));
+        let mut req = request(vec![row(1, Role::User, vec![MessagePart::text("run")])]);
+        let mut report = ContextEstimate::default();
+        let header = fit_step(
+            &mut req,
+            &model(4096, 4096),
+            route,
+            &[],
+            None,
+            Uuid::from_u128(2),
+            Some(&mut report),
+        );
+        assert!(route.schema > 225 && req.max_tokens < 3800);
+        assert_eq!(report.instructions, route.schema);
+        req.messages.push(row(
+            2,
+            Role::Assistant,
+            vec![MessagePart::step_meta("model", 500, 20, 0, 0, 0.0)],
+        ));
+        let since = |previous| {
+            Input::since_step(&req, &req.messages, route, route.schema, previous, None)
+                .unwrap()
+                .estimated
+        };
+        assert_eq!(since(Some(header)), 0);
+        assert_eq!(since(None), route.schema);
+        assert!(route.schema_fills_window(&req, 200));
+        assert!(!route.schema_fills_window(&req, 0));
+    }
+
+    #[test]
     fn measured_usage_includes_output_adds_new_results_and_counts_cached_input_only_once() {
         let prior = row(
             1,
@@ -1005,7 +1068,7 @@ mod tests {
             let input = Input::since_step(
                 &req,
                 &history,
-                adapter,
+                RouteBudget::new(adapter, None),
                 500,
                 Some(Header {
                     assistant: prior.id,
@@ -1016,7 +1079,15 @@ mod tests {
             .unwrap();
             assert_eq!(input.measured, measured);
             assert_eq!(input.estimated, 400);
-            let resumed = Input::since_step(&req, &history, adapter, 500, None, None).unwrap();
+            let resumed = Input::since_step(
+                &req,
+                &history,
+                RouteBudget::new(adapter, None),
+                500,
+                None,
+                None,
+            )
+            .unwrap();
             assert_eq!(resumed.estimated, 100);
         }
     }
@@ -1040,15 +1111,39 @@ mod tests {
             req.messages[1].id, anchor.id,
             "retained tail precedes the persisted summary"
         );
-        assert!(Input::since_step(&req, &history, "mock", 0, None, None).is_none());
+        assert!(Input::since_step(
+            &req,
+            &history,
+            RouteBudget::new("mock", None),
+            0,
+            None,
+            None
+        )
+        .is_none());
         req.model_id = "new-model".into();
-        assert!(Input::since_step(&req, &[anchor], "mock", 0, None, None).is_none());
+        assert!(Input::since_step(
+            &req,
+            &[anchor],
+            RouteBudget::new("mock", None),
+            0,
+            None,
+            None
+        )
+        .is_none());
         req.messages = vec![row(
             4,
             Role::Assistant,
             vec![MessagePart::step_meta("new-model", 0, 99, 0, 0, 0.0)],
         )];
-        assert!(Input::since_step(&req, &req.messages, "mock", 0, None, None).is_none());
+        assert!(Input::since_step(
+            &req,
+            &req.messages,
+            RouteBudget::new("mock", None),
+            0,
+            None,
+            None
+        )
+        .is_none());
     }
 
     #[test]
@@ -1069,7 +1164,15 @@ mod tests {
                 ],
             ),
         ]);
-        let estimate = Input::since_step(&req, &req.messages, "mock", 0, None, None).unwrap();
+        let estimate = Input::since_step(
+            &req,
+            &req.messages,
+            RouteBudget::new("mock", None),
+            0,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(estimate.measured, 4_100);
         assert_eq!(estimate.estimated, 31);
     }
@@ -1113,7 +1216,7 @@ mod tests {
         fit_step(
             &mut req,
             &model(10_000, 10_000),
-            "anthropic",
+            RouteBudget::new("anthropic", None),
             &[],
             None,
             Uuid::from_u128(2),

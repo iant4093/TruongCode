@@ -105,9 +105,20 @@ const MarkdownViewImpl: FC<{
   const mentions = useMemo(() => text.includes(SESSION_MENTION_PREFIX), [text]) && !!onOpenSessionLink;
   const links = mentions ? sessionLinks : undefined;
   const previewLinks = !!previewTab;
+  // The same completed text block owns inline files, media and folder
+  // actions. Recheck its live reply identity at the time of the gesture.
+  const openFolder = useMemo(() => {
+    const open = navigation?.openFolder;
+    if (!open || previewLinks || imageDocument?.path !== null ||
+        navigation?.workspace !== imageDocument.workspace) return;
+    return (path: string, anchor: HTMLElement) => {
+      if (imageDocument.current(anchor)) open(path, anchor);
+    };
+  }, [navigation, previewLinks, imageDocument]);
   const renderOptions = useMemo<MarkdownOptions>(
     () => ({
       workspace: navigation?.workspace,
+      replyFolders: !!openFolder,
       previewLinks,
       ...(mentions
         ? {
@@ -118,7 +129,7 @@ const MarkdownViewImpl: FC<{
           }
         : {}),
     }),
-    [links, mentions, navigation?.workspace, previewLinks],
+    [links, mentions, navigation?.workspace, previewLinks, openFolder],
   );
 
   // T104: with `mermaid` enabled, split fences before rendering so only the
@@ -201,8 +212,9 @@ const MarkdownViewImpl: FC<{
     if (!previewTab || !root.current) return;
     for (const anchor of root.current.querySelectorAll<HTMLAnchorElement>('a[href]')) {
       const shown = !anchor.closest('[hidden],[inert],[aria-hidden="true"],[data-md-mermaid]');
-      anchor.tabIndex = shown && previewTab(anchor.getAttribute('href') ?? '') ? 0 : -1;
-      if (anchor.hasAttribute('data-inline-file')) guardPreviewCode(anchor);
+      const href = anchor.getAttribute('href') ?? '';
+      anchor.tabIndex = shown && previewTab(href) ? 0 : -1;
+      if (anchor.hasAttribute('data-inline-file') || (href.endsWith('/') && !href.includes(':'))) guardPreviewCode(anchor);
     }
   }, [rendered, previewTab]);
 
@@ -293,8 +305,8 @@ const MarkdownViewImpl: FC<{
     if (!navigation || !root.current) return;
     const marked = rendered.kind === 'single' ? rendered.html.includes('data-inline-file')
       : rendered.segments.some((part) => part.kind === 'markdown' && part.html.includes('data-inline-file'));
-    if (marked) return bindInlineFiles(root.current, navigation);
-  }, [rendered, navigation]);
+    if (marked) return bindInlineFiles(root.current, navigation, openFolder);
+  }, [rendered, navigation, openFolder]);
 
   async function handleClick(event: MouseEvent<HTMLDivElement>) {
     const target = event.target instanceof Element ? event.target : null;

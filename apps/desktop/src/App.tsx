@@ -274,6 +274,7 @@ import {
   type WorkspaceFileContent,
   type TerminalFileLink,
   type WorkspaceFileMatch,
+  listWorkspaceTree,
 } from './contract';
 import { OpenCodeImportDialog } from './components/OpenCodeImportDialog';
 import { checkedSessionImport, importTicket, matchesSessionImport, type SessionImport } from './lib/sessionImport';
@@ -956,7 +957,7 @@ import { composerFallback, pointFromElement } from './lib/fieldEdit';
 import { subscribeToasts } from './lib/toastBus';
 import { watchToastPlacement } from './lib/toastPlacement';
 import { isTauri, openExternalUrl } from './lib/tauri';
-import type { FileNavigation } from './lib/fileNavigation';
+import { listedFolder, replyFolder, type FileNavigation, type FolderNavigation } from './lib/fileNavigation';
 import { imageBudget } from './lib/markdownImage';
 import { replyMediaSlot } from './lib/replyMedia';
 import { ChatImageContext, type ChatImageScope } from './lib/chatImage';
@@ -3886,6 +3887,7 @@ export function App() {
   const browserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const reviewWasBusyRef = useRef(false);
   const fileViewerRequestRef = useRef(0);
+  const pendingViewerFolder = useRef<AbortController | null>(null);
   const changedSources = useRef(new WeakSet<WorkspaceFileContent>());
   const changedRead = useRef<number | null>(null);
   const pendingSource = useRef<{ workspace: string; path: string; changed: boolean } | null>(null);
@@ -7742,6 +7744,7 @@ export function App() {
     if (workspacePathMatches(event.workspace, cur.board.workspacePath)) {
       // Revoke even before the viewer's debounced stat. A fresh read gets a
       // different identity even when a file is replaced under the same name.
+      pendingViewerFolder.current?.abort();
       if (cur.fileViewerOpen && matchWorkspaceChange(event, cur.fileViewerPath)) {
         changedRead.current = fileViewerRequestRef.current;
         if (cur.fileViewerFile) changedSources.current.add(cur.fileViewerFile);
@@ -15521,16 +15524,20 @@ export function App() {
     }
   }
 
-  function closeFileViewer(restoreFocus = true, snapshot?: FileSnapshot) {
+  function closeFileViewer(restoreFocus = true, snapshot?: FileSnapshot, folder?: TreePosition & { folderTick: number }) {
     if (!ref.current.fileViewerOpen || editingSourceComment()) return;
     watchSchedulerRef.current?.cancelViewer();
     fileViewerRequestRef.current += 1;
     const anchor = fileViewerReturnFocusRef.current;
     fileViewerReturnFocusRef.current = null;
-    if (snapshot) rememberPanel('dock', anchor);
+    if (snapshot || folder) rememberPanel('dock', anchor);
     update((s) => ({
       ...s,
       ...(snapshot ? { sourceSnapshot: snapshot, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files') } : {}),
+      ...(folder ? {
+        sourceSnapshot: undefined, sourceRead: undefined, treePosition: folder,
+        filesWatchTick: folder.folderTick, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files'),
+      } : {}),
       fileViewerOpen: false,
       fileViewerPath: '',
       fileViewerLine: undefined,
@@ -19359,7 +19366,10 @@ export function App() {
 
   const filePanelActions = useMemo(() => ({
     onClose: () => closeFilesPanel(true),
-    onPositionHandled(position: TreePosition) {
+    onPositionHandled(position: TreePosition, missing?: boolean) {
+      if (missing && ref.current.treePosition === position) {
+        pushToast('info', 'That folder is not in the current Files listing.');
+      }
       update(s => s.treePosition === position ? { ...s, treePosition: undefined } : s);
     },
     canCopyPath() {
@@ -20055,6 +20065,12 @@ export function App() {
   const openFiles = useMemo(() => filesForBoard(state.fileTabs, board),
     [state.fileTabs, board.workspacePath, board.activeSessionId, board.activeSession, board.sessions]);
   const recentFiles = useMemo(() => recentFileMatches(openFiles), [openFiles]);
+  const folderNavigation = useMemo<FolderNavigation>(() => ({ incoming: new WeakMap() }), [
+    board.workspacePath, board.activeSessionId, board.activeSession?.created_at, board.agent,
+    state.composerOwner, state.preferences.activeTabId,
+  ]);
+  useLayoutEffect(() => () => pendingViewerFolder.current?.abort(),
+    [folderNavigation, state.fileViewerOpen, state.fileViewerFile]);
   const filePositionKey = JSON.stringify([openFiles.workspace, openFiles.root, state.fileViewerPath]);
   const sourceOwner = useMemo(() => ({
     workspace: board.workspacePath, session: board.activeSessionId, path: state.fileViewerPath,
@@ -20071,6 +20087,53 @@ export function App() {
       cur.fileViewerFile === state.fileViewerFile && cur.fileViewerPath === state.fileViewerPath &&
       cur.fileViewerWatch.seq === state.fileViewerWatch.seq && sameFileOwner(cur, state) &&
       filesForBoard(cur.fileTabs, cur.board) === openFiles && openFiles.active === cur.fileViewerPath;
+  }
+
+  async function openPreviewFolder(path: string, visible: () => boolean) {
+    const origin = ref.current;
+    const workspace = origin.board.workspacePath;
+    const file = origin.fileViewerFile;
+    if (!file || !currentFileLink() || !visible() || !snapshotAllowed(origin) ||
+        origin.fileViewerDiagnosticWorkspace || replyFolder(path + '/', workspace) !== path ||
+        editingSourceComment() || reviewCommentBlocksFiles()) return;
+    if (document.querySelector<HTMLInputElement>('#dock-panel-files .files-filter input')?.value) {
+      pushToast('info', 'Clear the Files filter to show a folder.');
+      return;
+    }
+    const position = { path, expanded: [], offset: null, folderTick: origin.filesWatchTick + 1 };
+    const generation = fileViewerRequestRef.current;
+    pendingViewerFolder.current?.abort();
+    const controller = new AbortController();
+    pendingViewerFolder.current = controller;
+    const cancel = () => controller.abort();
+    const options = { signal: controller.signal, capture: true };
+    const current = () => !controller.signal.aborted && generation === fileViewerRequestRef.current &&
+      currentFileLink() && visible() && snapshotAllowed(ref.current) && windowVisible() &&
+      !changedSources.current.has(file) && ref.current.filesWatchTick === origin.filesWatchTick &&
+      ref.current.board.agent === origin.board.agent && !getContextMenuRequest();
+    for (const event of ['keydown', 'pointerdown', 'wheel', 'focusin']) document.addEventListener(event, cancel, options);
+    window.addEventListener('blur', cancel, options);
+    const stop = watchVisibility(cancel);
+    controller.signal.addEventListener('abort', stop, { once: true });
+    try {
+      if (!current()) return;
+      const check = folderNavigation.listed;
+      // Keep the document and its scroll position on screen until Files can
+      // actually show this folder. Never ask the file reader for a directory.
+      const listing = check ? null : await listWorkspaceTree(2000, workspace);
+      if (!current() || folderNavigation.listed !== check) return;
+      if (!(check ? check(position) : listing && listedFolder(position, workspace, listing))) {
+        pushToast('info', 'That folder is not in the current Files listing.');
+        return;
+      }
+      if (listing) folderNavigation.incoming.set(position, listing);
+      closeFileViewer(false, undefined, position);
+    } catch {
+      if (current()) pushToast('warning', 'Could not check this folder in Files.');
+    } finally {
+      cancel();
+      if (pendingViewerFolder.current === controller) pendingViewerFolder.current = null;
+    }
   }
 
   function keepSource(snapshot: FileSnapshot) {
@@ -20121,6 +20184,32 @@ export function App() {
   useLayoutEffect(() => {
     const snapshot = dockSource(state) ?? state.treePosition;
     if (!snapshot) return;
+    // A folder link works in the compact dock too. Keep the tab focused
+    // while Files loads, and yield immediately to any newer user action.
+    if (state.treePosition?.folderTick !== undefined && !dockSource(state)) {
+      const tab = document.getElementById('dock-tab-files');
+      const cancel = () => update(s => s.treePosition === snapshot ? { ...s, treePosition: undefined } : s);
+      const active = document.activeElement;
+      if (!tab || tab.closest('[hidden],[inert]') || !windowVisible() || !document.hasFocus() ||
+          (active !== document.body && active !== tab &&
+            active?.getAttribute('data-reply-folder') !== state.treePosition.path)) {
+        cancel();
+        return;
+      }
+      tab.focus({ preventScroll: true });
+      tab.addEventListener('blur', cancel);
+      window.addEventListener('blur', cancel);
+      document.addEventListener('pointerdown', cancel, true);
+      document.addEventListener('wheel', cancel, true);
+      const stop = watchVisibility(cancel);
+      return () => {
+        tab.removeEventListener('blur', cancel);
+        window.removeEventListener('blur', cancel);
+        document.removeEventListener('pointerdown', cancel, true);
+        document.removeEventListener('wheel', cancel, true);
+        stop();
+      };
+    }
     const retire = () => {
       const cur = ref.current;
       if ((dockSource(cur) ?? cur.treePosition) === snapshot &&
@@ -20720,6 +20809,30 @@ export function App() {
     return {
       workspace: origin.workspacePath,
       sessionId: origin.activeSessionId,
+      openFolder: primaryTranscript ? (path, anchor) => {
+        const cur = ref.current;
+        if (!anchor.isConnected || anchor.dataset.replyFolder !== path || anchor.closest('[hidden],[inert]') ||
+            replyFolder(path + '/', origin.workspacePath) !== path || !sameComposerOrigin(origin, cur.board) ||
+            cur.board.activeSession?.created_at !== created || cur.composerOwner !== owner ||
+            cur.preferences.activeTabId !== tab || !snapshotAllowed(cur) || !workbenchInputAvailable(cur) ||
+            !canUseWorkbenchOverlay() || !windowVisible() || !document.hasFocus() ||
+            cur.sourceRead?.phase === 'loading' || getContextMenuRequest() || reviewCommentBlocksFiles()) return;
+        if (document.querySelector<HTMLInputElement>('#dock-panel-files .files-filter input')?.value) {
+          pushToast('info', 'Clear the Files filter to show a folder.');
+          return;
+        }
+        anchor.focus({ preventScroll: true });
+        rememberPanel('dock', anchor);
+        update(s => {
+          if (!sameFileOwner(cur, s) || !snapshotAllowed(s)) return s;
+          const folderTick = s.filesWatchTick + 1;
+          return {
+            ...s, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files'),
+            sourceSnapshot: undefined, sourceRead: undefined, filesWatchTick: folderTick,
+            treePosition: { path, folderTick, expanded: [], offset: null },
+          };
+        });
+      } : undefined,
       currentTurn: primaryTranscript && root && created !== undefined ? (turn, tool, anchor) => {
         const cur = ref.current;
         const chat = cur.board.activeSession;
@@ -23735,7 +23848,7 @@ export function App() {
         tab={state.workspaceDock.tab}
         expanded={state.workspaceDock.expanded}
         reviewCount={state.reviewChangedFiles}
-        filesHasFocusTarget={!!dockSource(state)}
+        filesHasFocusTarget={!!dockSource(state) || state.treePosition?.folderTick !== undefined}
         reviewHasFocusTarget={!!state.reviewChange || !!state.reviewFile || !!reviewCommentRequest}
         inspectorHasFocusTarget={!!state.planJump || !!state.diffJump}
         inspectorReady={hasSelectedTool}
@@ -23773,6 +23886,7 @@ export function App() {
           key={dockScope && 'files-' + dockScope}
           dockFiles={dockFiles}
           returnPosition={state.treePosition}
+          folderNavigation={folderNavigation}
           open={filesDockActive}
           statusScope={JSON.stringify([board.activeSessionId, board.agent])}
           prepareMention={prepareFileMention}
@@ -24155,6 +24269,7 @@ export function App() {
                 ? board.activeSession.id : undefined}
               outlinePermission={!activeSecretRequest && board.permissions.length === 1 ? permissionRequest : null}
               onOpenPreviewLink={openPreviewLink}
+              onOpenPreviewFolder={snapshotAllowed(state) && !state.fileViewerDiagnosticWorkspace ? openPreviewFolder : undefined}
               onHeadingHandled={() => update((s) => s.fileViewerHeading === state.fileViewerHeading
                 ? { ...s, fileViewerHeading: undefined } : s)}
               position={filePositions.current.get(filePositionKey)}

@@ -1,6 +1,6 @@
 // Code spans are text first. Recognize a file spelling without probing the
 // filesystem, expanding a home directory or treating an expression as a URL.
-import { fileTargetLabel, replyTarget, type FileNavigation, type FileTarget } from './fileNavigation';
+import { fileTargetLabel, replyFolder, replyTarget, type FileNavigation, type FileTarget } from './fileNavigation';
 
 const filenames = new Set([
   '.editorconfig', '.gitattributes', '.gitignore', '.prettierignore', 'Brewfile', 'Dockerfile',
@@ -39,6 +39,10 @@ export function inlineFile(text: string, workspace: string, context: 'reply' | '
 
 const guarded = new WeakSet<HTMLAnchorElement>();
 
+export function guardedPreviewPath(anchor: HTMLAnchorElement) {
+  return guarded.has(anchor);
+}
+
 /** Reuse the reader's native Tab/Enter, hints and heading behavior, but
  * never let generated links navigate the WebView, even after detachment.
  * Bind to the sanitized node once. No handler captures the viewer. */
@@ -46,11 +50,12 @@ export function guardPreviewCode(anchor: HTMLAnchorElement) {
   if (guarded.has(anchor)) return;
   guarded.add(anchor);
   anchor.draggable = false;
+  const code = anchor.hasAttribute('data-inline-file');
   const href = anchor.getAttribute('href');
   const text = anchor.textContent;
   function blocked(event: KeyboardEvent | MouseEvent) {
     return event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
-      !anchor.isConnected || !anchor.hasAttribute('data-inline-file') || anchor.tabIndex !== 0 ||
+      !anchor.isConnected || anchor.hasAttribute('data-inline-file') !== code || anchor.tabIndex !== 0 ||
       anchor.getAttribute('href') !== href ||
       anchor.textContent !== text || anchor.ownerDocument.getSelection()?.isCollapsed === false;
   }
@@ -69,34 +74,50 @@ export function guardPreviewCode(anchor: HTMLAnchorElement) {
 
 /** Make verified code reachable with Tab, retaining the literal text for
  * Find, selection and quote. Do not widen the HTML sanitizer's allowlist. */
-export function bindInlineFiles(root: HTMLElement, navigation: FileNavigation) {
-  const nodes = new Map<HTMLElement, string>();
-  for (const code of root.querySelectorAll<HTMLElement>('code[data-inline-file]')) {
-    if (code.closest('a, button, pre, [data-md-mermaid]')) continue;
+export function bindInlineFiles(root: HTMLElement, navigation: FileNavigation, openFolder?: FileNavigation['openFolder']) {
+  const nodes = new Map<HTMLElement, { text: string; folder?: string }>();
+  for (const code of root.querySelectorAll<HTMLElement>('code[data-inline-file],button[data-inline-file][data-reply-folder]')) {
+    if (code.parentElement?.closest('a, button, pre, [data-md-mermaid]')) continue;
     const text = code.textContent ?? '';
-    const target = inlineFile(text, navigation.workspace);
-    if (!target) continue;
-    nodes.set(code, text);
-    code.setAttribute('role', 'link');
+    const folder = code.dataset.replyFolder;
+    if (folder !== undefined) {
+      if (!openFolder || !text.trim() || replyFolder(folder + '/', navigation.workspace) !== folder ||
+          (code.tagName === 'CODE' && replyFolder(text, navigation.workspace, true) !== folder)) continue;
+      code.title = 'Show folder in Files · ' + folder + '/';
+      code.setAttribute('aria-description', code.title);
+    } else {
+      const target = inlineFile(text, navigation.workspace);
+      if (!target) continue;
+      code.title = fileTargetLabel(target);
+    }
+    nodes.set(code, { text, folder });
+    if (code.tagName === 'CODE') code.setAttribute('role', 'link');
     code.tabIndex = 0;
-    code.title = fileTargetLabel(target);
   }
   if (!nodes.size) return;
   function activate(event: MouseEvent | KeyboardEvent) {
-    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-    const code = event.target instanceof Element ? event.target.closest<HTMLElement>('code[data-inline-file]') : null;
-    if (!code || !code.isConnected || !root.contains(code) || code.closest('[inert],[hidden],a,button,pre')) return;
+    if (event.defaultPrevented) return;
+    const code = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-inline-file]') : null;
+    if (!code || !code.isConnected || !root.contains(code) || code.closest('[inert],[hidden]') ||
+        code.parentElement?.closest('a,button,pre')) return;
+    const row = nodes.get(code);
+    if (!row || code.textContent !== row.text || code.dataset.replyFolder !== row.folder) return;
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
+      if (event instanceof KeyboardEvent && row.folder && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+      return;
+    }
     if (event instanceof KeyboardEvent) {
+      if (event.key === 'Enter' && code.tagName === 'BUTTON') event.preventDefault();
       if (event.key !== 'Enter' || event.repeat || event.isComposing || event.keyCode === 229 ||
           document.activeElement !== code) return;
     } else if (event.button !== 0 || window.getSelection()?.isCollapsed === false) return;
-    const text = nodes.get(code);
-    if (!text || code.textContent !== text) return;
-    const target = inlineFile(text, navigation.workspace);
-    if (!target) return;
     event.preventDefault();
     event.stopPropagation();
-    navigation.open(target, code);
+    if (row.folder) openFolder?.(row.folder, code);
+    else {
+      const target = inlineFile(row.text, navigation.workspace);
+      if (target) navigation.open(target, code);
+    }
   }
   root.addEventListener('click', activate);
   root.addEventListener('keydown', activate);
@@ -107,6 +128,7 @@ export function bindInlineFiles(root: HTMLElement, navigation: FileNavigation) {
       node.removeAttribute('role');
       node.removeAttribute('tabindex');
       node.removeAttribute('title');
+      if (node.hasAttribute('data-reply-folder')) node.removeAttribute('aria-description');
     }
   };
 }

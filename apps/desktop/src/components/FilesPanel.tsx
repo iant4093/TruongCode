@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import type { FilesReviewTarget, OpenInEditor, WorkspaceFileMatch } from '../contract';
 import { filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
+import { listedFolder, type FolderNavigation } from '../lib/fileNavigation';
 import { listWorkspaceTree } from '../contract';
 import { describeError, pluralize } from '../lib/format';
 import { workspaceBasename } from '../lib/view';
@@ -116,7 +117,8 @@ function revealRow(view: HTMLElement, row: HTMLElement, offset: number | null) {
 interface FilesPanelProps {
   dockFiles?: DockFiles;
   returnPosition?: TreePosition;
-  onPositionHandled?: (position: TreePosition) => void;
+  folderNavigation?: FolderNavigation;
+  onPositionHandled?: (position: TreePosition, missing?: boolean) => void;
   open: boolean;
   workspacePath: string;
   /** Change of active chat or agent invalidates opt-in and any pending badges. */
@@ -150,6 +152,7 @@ function WorkspaceFiles({
   open,
   dockFiles,
   returnPosition,
+  folderNavigation,
   onPositionHandled,
   workspacePath,
   statusScope,
@@ -207,6 +210,12 @@ function WorkspaceFiles({
   const pendingGit = useRef<Promise<void> | null>(null);
   const request = useMemo(() => ({}), [scope, showGit, open, workspacePath, watchTick, refreshTick]);
   const firstRequest = useRef(request);
+  const folderTick = returnPosition?.folderTick;
+  // An explicit link can target an already mounted Files panel. Capture its
+  // first request only, so later refreshes can never revive a missed jump.
+  useLayoutEffect(() => {
+    if (folderTick !== undefined) firstRequest.current = request;
+  }, [folderTick]);
   const copyListing = useMemo(() => ({}), [request, filter]);
   const copyListingRef = useRef(copyListing);
   useLayoutEffect(() => { copyListingRef.current = copyListing; }, [copyListing]);
@@ -215,6 +224,15 @@ function WorkspaceFiles({
   } | null>(null);
   const disclose = open && !showGit && answer?.request === request && answer.shared && !error;
   const git = open && showGit && answer?.request === request ? answer.git : null;
+  // Never replace a live listing or mint a new status ticket behind the
+  // viewer. The ordinary tree refresh checks the directory again on entry.
+  useLayoutEffect(() => {
+    if (!folderNavigation || (!open && !showGit)) return;
+    folderNavigation.listed = position => !!answer && !loading && !filter && !error &&
+      (open ? answer.request === request : ticket.current?.owner === scope) &&
+      !!listedFolder(position, workspacePath, { files, limit });
+    return () => { delete folderNavigation.listed; };
+  }, [folderNavigation, open, showGit, loading, filter, error, answer, request, scope, workspacePath, files, limit]);
   const preview = open && !dockFiles?.compact ? dockFiles?.preview : undefined;
   const previewHere = useCallback((path: string) => {
     if (!preview) return;
@@ -236,33 +254,43 @@ function WorkspaceFiles({
         rowRefs.current.get(path) === anchor && anchor.dataset.treePath === path) previewHere(path);
   }, [previewable, copyListing, previewHere]);
 
-  // Do not expand a single branch until this mount's first fresh listing
-  // verifies the displayed file. Refresh, filtering or an interruption
+  // Do not expand a single branch until the first fresh listing verifies
+  // the file or folder. Refresh, filtering or an interruption
   // consumes the hint without retrying it against a later answer.
   const reveal = useRef<TreePosition | null>(null);
   useLayoutEffect(() => {
     if (!returnPosition) return;
     const discard = () => onPositionHandled?.(returnPosition);
-    if (request !== firstRequest.current || !preview || filter || error || !windowVisible()) {
+    const folder = folderTick !== undefined;
+    if (request !== firstRequest.current || (folder ? !open || folderTick !== watchTick : !preview) ||
+        filter || (error && answer?.request === request) || !windowVisible()) {
       discard();
       return;
     }
     if (loading || answer?.request !== request) return;
+    if (folder) folderNavigation?.incoming.delete(returnPosition);
+    if (folder && (document.activeElement?.id !== 'dock-tab-files' || !document.hasFocus())) {
+      discard();
+      return;
+    }
     const view = viewport.current;
-    if (view && !view.closest('[hidden],[inert]') && files.length <= 2000 && files.length <= limit &&
+    if (!view?.closest('[hidden],[inert]') && files.length <= 2000 && files.length <= limit &&
         !document.querySelector('[aria-modal="true"],dialog[open]')) {
-      const paths = files.filter(file => matchesFileLabel(file) && validTabPath(file.path) &&
-        filePaths(workspacePath, file.path)).map(file => file.path);
-      const folders = restoreTreeFolders(returnPosition, paths);
-      if (folders) {
+      const folders = folder ? listedFolder(returnPosition, workspacePath, { files, limit }) :
+        restoreTreeFolders(returnPosition, files.filter(file => matchesFileLabel(file) && validTabPath(file.path) &&
+          filePaths(workspacePath, file.path)).map(file => file.path));
+      if (view && folders) {
         reveal.current = returnPosition;
-        setExpanded(folders);
+        setExpanded(previous => folder ? new Set([...previous, ...folders]) : folders);
         selectTreePath(returnPosition.path);
+      } else if (folder) {
+        onPositionHandled?.(returnPosition, true);
+        return;
       }
     }
     discard();
   }, [returnPosition, onPositionHandled, request, preview, filter, error, loading, answer, files, limit,
-    workspacePath, selectTreePath]);
+    workspacePath, selectTreePath, folderTick, folderNavigation, open, watchTick]);
 
   useLayoutEffect(() => {
     const position = reveal.current;
@@ -270,9 +298,16 @@ function WorkspaceFiles({
     reveal.current = null;
     const view = viewport.current;
     const row = rowRefs.current.get(position.path);
+    const folder = position.folderTick !== undefined;
     if (row && view && request === firstRequest.current && activeTreePath === position.path &&
-        view.contains(row) && row.dataset.treeKind === 'file' && !view.closest('[hidden],[inert]') &&
-        windowVisible() && !filter && !loading && !error) revealRow(view, row, position.offset);
+        view.contains(row) && row.dataset.treeKind === (folder ? 'directory' : 'file') &&
+        !view.closest('[hidden],[inert]') && windowVisible() && !filter && !loading && !error) {
+      if (folder) {
+        if (!document.hasFocus() || document.activeElement?.id !== 'dock-tab-files') return;
+        row.focus({ preventScroll: true });
+      }
+      revealRow(view, row, position.offset);
+    }
   }, [returnPosition, activeTreePath, request, filter, loading, error]);
 
   // Clear markers synchronously through the request identity, including
@@ -290,7 +325,9 @@ function WorkspaceFiles({
       const priorTicket = showGit && ticket.current?.owner === scope ? ticket.current : null;
       const token = priorTicket?.value;
       try {
-        const listing = await listWorkspaceTree(2000, workspacePath, token);
+        const incoming = returnPosition && folderTick === watchTick && firstRequest.current === request && !showGit &&
+          folderNavigation?.incoming.get(returnPosition);
+        const listing = incoming || await listWorkspaceTree(2000, workspacePath, token);
         if (id !== requestRef.current) return;
         const received = gitTicket(listing.git_ticket);
         // A rejected ticket can only be replaced by a new ordinary listing.

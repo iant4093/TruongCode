@@ -18,7 +18,7 @@ import DOMPurify, { type Config } from 'dompurify';
 import { maxOutlineBytes } from './uiOutline';
 import { isPlainLanguage, normalizeLanguage } from './highlight';
 import { SESSION_MENTION_PREFIX, matchSessionMentionAtStart } from './sessionMentions';
-import { fileTargetLabel, replyTarget } from './fileNavigation';
+import { fileTargetLabel, replyFolder, replyTarget } from './fileNavigation';
 import { inlineFile } from './inlineFile';
 import { formulaBlock, formulaExtension, type Formula, type FormulaPlan } from './mathFormula';
 
@@ -38,6 +38,8 @@ export interface MarkdownOptions {
   sessionMention?: SessionMentionRenderOptions;
   /** Transcript links route through the guarded workspace viewer. */
   workspace?: string;
+  /** Only a completed reply in the foreground chat can reveal folders. */
+  replyFolders?: boolean;
   /** A file preview supplies its own destination hint, never an authored title. */
   previewLinks?: boolean;
   /** Only the file reader can resolve inline code against a live document. */
@@ -419,6 +421,11 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
           inlineFiles.remaining--;
           return '<code data-md-clip="' + clip + '">' + escapeHtml(text) + '</code>';
         }
+        const folder = options.replyFolders && replyFolder(text, options.workspace, true);
+        if (folder) {
+          inlineFiles.remaining--;
+          return '<code data-inline-file data-reply-folder="' + escapeHtml(folder) + '">' + escapeHtml(text) + '</code>';
+        }
         if (!inlineFile(text, options.workspace)) return false;
         inlineFiles.remaining--;
         const index = options.replyImageMention?.(text);
@@ -434,6 +441,13 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
           return inner;
         }
         if (options.workspace !== undefined) {
+          const folder = options.replyFolders && !options.previewLinks && inlineFiles.remaining &&
+            replyFolder(href, options.workspace);
+          if (folder && inner.trim() && !/<button|data-md-(?:picture|clip)/.test(inner)) {
+            inlineFiles.remaining--;
+            return '<button type="button" class="md-reply-link" data-inline-file data-reply-folder="' +
+              escapeHtml(folder) + '">' + inner + '</button>';
+          }
           const target = replyTarget(href, options.workspace);
           if (!target) return inner;
           // No native navigation on middle-click, drag or context menus.

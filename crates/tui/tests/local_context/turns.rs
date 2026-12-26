@@ -45,6 +45,23 @@ async fn interactive_turn(env: &CliEnv) {
 }
 
 async fn local_project(window: u32, denied: bool) -> (CliEnv, MockCassetteServer, String, String) {
+    local_with_answer(window, denied, "finished local turn").await
+}
+
+async fn local_with_answer(
+    window: u32,
+    denied: bool,
+    answer: &str,
+) -> (CliEnv, MockCassetteServer, String, String) {
+    local_script(window, denied, answer, None).await
+}
+
+async fn local_script(
+    window: u32,
+    denied: bool,
+    answer: &str,
+    script: Option<String>,
+) -> (CliEnv, MockCassetteServer, String, String) {
     let env = CliEnv::new();
     let cassette = env.root.path().join("local.jsonl");
     let first = json!({"status":200,"sse_frames":[
@@ -56,10 +73,14 @@ async fn local_project(window: u32, denied: bool) -> (CliEnv, MockCassetteServer
         "data: [DONE]\n\n"
     ]});
     let next = json!({"status":200,"sse_frames":[
-        frame(json!({"index":0,"delta":{"role":"assistant","content":"finished local turn"},"finish_reason":"stop"})),
+        frame(json!({"index":0,"delta":{"role":"assistant","content":answer},"finish_reason":"stop"})),
         "data: [DONE]\n\n"
     ]});
-    fs::write(&cassette, format!("{first}\n{next}\n")).unwrap();
+    fs::write(
+        &cassette,
+        script.unwrap_or_else(|| format!("{first}\n{next}\n")),
+    )
+    .unwrap();
     let server = MockCassetteServer::start(&cassette).await;
     // The user catalog and local setup placeholder exercise the same route
     // resolution as desktop onboarding. The real key store is never opened.
@@ -400,4 +421,203 @@ fn last_message_scopes_the_answer_to_one_completed_assistant_row() {
     }
     env.seed_message(s.id, Role::Assistant, vec![Part::text("newer")], 3);
     assert_eq!(read(s.id, answer.id).as_deref(), Some("  café\nβ\n"));
+}
+
+fn answer_schema() -> Value {
+    json!({"type":"object","properties":{"result":{"type":"integer","description":"schema-only field"}},"required":["result"],"additionalProperties":false})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn structured_output_on_a_local_route_preserves_steps_and_publishes_only_valid_answers() {
+    for (events, valid) in [(false, true), (false, false), (true, true), (true, false)] {
+        let answer = if valid {
+            r#"{"result":3.00}"#
+        } else {
+            r#"{"result":3,"other":"unexpected-detail"}"#
+        };
+        let (env, server, key, _) = local_with_answer(4096, false, answer).await;
+        env.write_workspace_file("shape.json", &answer_schema().to_string());
+        let mut args = vec![
+            "run",
+            "--output-schema",
+            "shape.json",
+            "-o",
+            "answer.json",
+            "--title",
+            "local turn",
+        ];
+        if events {
+            args.push("--json");
+        }
+        args.push("Read demo.txt.");
+        let out = env
+            .command(&args)
+            .env_remove("OPENCODE_RS_MODELS")
+            .env_remove(&key)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(out.status.success(), valid, "{}", stderr_of(&out));
+        let stdout = stdout_of(&out);
+        if events {
+            let parsed = stdout
+                .lines()
+                .map(|line| serde_json::from_str::<opencode_core::AgentEvent>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert!(parsed
+                .iter()
+                .any(|e| matches!(e, opencode_core::AgentEvent::TurnFinished { .. })));
+        } else if valid {
+            assert_eq!(stdout, format!("{answer}\n"));
+        } else {
+            assert!(stdout.is_empty());
+        }
+        assert!(!stderr_of(&out).contains("unexpected-detail"));
+        if valid {
+            assert_eq!(env.read_workspace_file("answer.json"), answer);
+        } else {
+            assert!(!env.workspace.join("answer.json").exists());
+            assert!(stderr_of(&out).contains("Invalid structured answer"));
+        }
+        assert_eq!(server.request_count(), 2);
+        for turn in server.recorded_requests() {
+            let body = turn.json();
+            assert_eq!(body["model"], "qwen3:8b");
+            assert_eq!(
+                body["response_format"]["json_schema"]["schema"],
+                answer_schema()
+            );
+            assert!(!body["messages"].to_string().contains("schema-only field"));
+            assert!(tools(&body).contains(&"read"));
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn structured_output_preflights_malformed_unreadable_and_oversized_schemas() {
+    let (env, server, key, _) = local_project(4096, false).await;
+    env.write_workspace_file(
+        "broken.json",
+        r#"{"type":"object","$ref":"https://unused.invalid/secret"}"#,
+    );
+    env.write_workspace_file(
+        "oversize.json",
+        &format!("{}{}", answer_schema(), " ".repeat(32768)),
+    );
+    for file in ["missing", "broken.json", "oversize.json", "."] {
+        let out = env
+            .command(&["run", "--output-schema", file, "Inspect this."])
+            .env_remove("OPENCODE_RS_MODELS")
+            .env_remove(&key)
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(stdout_of(&out).is_empty());
+        assert!(
+            stderr_of(&out).contains("--output-schema"),
+            "{}",
+            stderr_of(&out)
+        );
+        assert!(!stderr_of(&out).contains("unused.invalid"));
+    }
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+fn answer_turn(body: &str, finish: &str) -> String {
+    let row = json!({"status":200,"sse_frames":[frame(json!({"index":0,"delta":{"role":"assistant","content":body},"finish_reason":finish})),"data: [DONE]\n\n"]});
+    format!("{row}\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn last_message_spans_output_limited_steps_but_a_structured_turn_cannot_concatenate_roots() {
+    for structured in [false, true] {
+        let script = answer_turn(
+            if structured {
+                r#"{"result":3}"#
+            } else {
+                "First line.\n"
+            },
+            "length",
+        ) + &answer_turn("Second line.", "stop");
+        let (env, server, key, _) = local_script(4096, false, "unused", Some(script)).await;
+        env.write_workspace_file("schema.json", &answer_schema().to_string());
+        let mut args = vec!["run", "--title", "limited", "-o", "answer.txt"];
+        if structured {
+            args.extend(["--output-schema", "schema.json"]);
+        }
+        args.push("Explain.");
+        let output = env
+            .command(&args)
+            .env_remove("OPENCODE_RS_MODELS")
+            .env_remove(&key)
+            .output()
+            .await
+            .unwrap();
+        if structured {
+            assert!(!output.status.success());
+            assert!(stdout_of(&output).is_empty());
+            assert!(!env.workspace.join("answer.txt").exists());
+            assert_eq!(server.request_count(), 1);
+        } else {
+            assert!(output.status.success(), "{}", stderr_of(&output));
+            assert_eq!(
+                env.read_workspace_file("answer.txt"),
+                "First line.\nSecond line."
+            );
+            assert_eq!(server.request_count(), 2);
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn structured_output_applies_only_to_an_explicit_turn_even_when_the_session_continues() {
+    let script = answer_turn(r#"{"result":1}"#, "stop") + &answer_turn("ordinary", "stop");
+    let (env, server, key, _) = local_script(4096, false, "unused", Some(script)).await;
+    env.write_workspace_file("shape.json", &answer_schema().to_string());
+    for args in [
+        vec![
+            "run",
+            "--output-schema",
+            "shape.json",
+            "--title",
+            "answer",
+            "Give the first number.",
+        ],
+        vec![
+            "run",
+            "--continue",
+            "-o",
+            "continued.txt",
+            "Now respond normally.",
+        ],
+    ] {
+        let out = env
+            .command(&args)
+            .env_remove("OPENCODE_RS_MODELS")
+            .env_remove(&key)
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr_of(&out));
+    }
+    let records = server.recorded_requests();
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        records[0].json()["response_format"]["json_schema"]["schema"],
+        answer_schema()
+    );
+    let next = records[1].json();
+    assert!(next.get("response_format").is_none());
+    assert!(!next.to_string().contains("schema-only field"));
+    assert!(next["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["content"] == r#"{"result":1}"#));
+    assert_eq!(env.read_workspace_file("continued.txt"), "ordinary");
+    server.shutdown().await;
 }

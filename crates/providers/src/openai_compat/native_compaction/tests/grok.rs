@@ -1,5 +1,4 @@
 use super::*;
-use crate::response_error::Media;
 use futures::StreamExt;
 use opencode_core::StreamChunk;
 use tokio::net::TcpListener;
@@ -125,7 +124,7 @@ async fn grok_standalone_window_and_stateless_continuation_keep_one_authenticate
         .await
         .unwrap();
     let chunks: Vec<_> = client
-        .response_stream(stream, protocol, Media::None, true)
+        .response_stream(stream, protocol, false, true)
         .collect()
         .await;
     assert!(chunks

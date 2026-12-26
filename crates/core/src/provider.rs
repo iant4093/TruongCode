@@ -272,6 +272,22 @@ pub trait Provider: Send + Sync {
         }
     }
 
+    /// Constrain the final text of this one foreground request using a
+    /// caller-reviewed JSON Schema. The schema is never a tool or a chat
+    /// message. A provider that cannot express it must fail before sending
+    /// anything. Callers also validate the final answer locally.
+    async fn stream_structured(
+        &self,
+        _request: CompletionRequest,
+        _fast: bool,
+        _on_retry: RetryObserver,
+        _schema: &serde_json::Value,
+    ) -> Result<ProviderStream, ProviderError> {
+        Err(ProviderError::Unsupported {
+            message: "Structured answers are unavailable on this provider.".to_owned(),
+        })
+    }
+
     /// Whether this route uses the named provider's public, direct pricing.
     /// A compatible protocol or model name alone cannot establish billing.
     /// Unknown routes use their configured catalog estimates.

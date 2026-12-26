@@ -866,6 +866,7 @@ pub struct AgentRunner {
     saved_message: Option<Arc<SavedMessage>>,
     skill_mentions: Option<Arc<SkillMentions>>,
     one_shot_titles: bool,
+    output_schema: Option<serde_json::Value>,
     primary_mode_hint: bool,
     context_estimates: bool,
     background_compaction: bool,
@@ -1055,6 +1056,13 @@ impl AgentRunner {
         if let Some(resolve) = self.skill_mentions.take() {
             self.skill_mentions = Some(excluding_skill_mentions(resolve, prompt, occupied));
         }
+        self
+    }
+
+    /// Apply a reviewed answer schema only to this foreground runner.
+    /// The caller must also validate the final text against the schema.
+    pub fn with_output_schema(mut self, schema: serde_json::Value) -> Self {
+        self.output_schema = Some(schema);
         self
     }
 
@@ -1370,6 +1378,7 @@ impl AgentRunner {
             saved_message: None,
             skill_mentions: None,
             one_shot_titles: false,
+            output_schema: None,
             primary_mode_hint: false,
             context_estimates: false,
             background_compaction: false,
@@ -1975,13 +1984,16 @@ impl AgentRunner {
         let mut shortened_notice = false;
         let mut exhausted_notice = false;
         // Never resurrect a selection from a stored or imported transcript.
-        let mut requested_tools = catalog::Selection::default();
+        let schema = self.output_schema.as_ref();
+        let route = super::budget::RouteBudget::new(config.provider.name(), schema);
+        let mut requested_tools = catalog::Selection::new(route.schema);
         // Discard only the rejected batch on the outbound view. A subsequent
         // tool step can still use fresh reasoning from the repaired request.
         let mut rejected_replay = HashSet::new();
         // A goal or unattended worker has its own completion and billing
         // policy. Only a direct prompt can ask for a missing answer.
-        let recover_empty = self.recover_empty_answer && prompt.is_some() && goal.is_none();
+        let recover_empty =
+            self.recover_empty_answer && schema.is_none() && prompt.is_some() && goal.is_none();
         let mut continuation = Continuation::default();
 
         loop {
@@ -2198,6 +2210,9 @@ impl AgentRunner {
                     fatal: false,
                 });
             }
+            if route.schema_fills_window(&request, config.model.context_window) {
+                return Err(self.abort_turn(steps.saturating_sub(1), AgentError::Config("The answer schema plus instructions fill this model's context window. Shorten the schema or choose a larger model.".into())));
+            }
             let offered = !request.tools.is_empty();
             let catalog =
                 requested_tools.prepare(config, step_mode, &mut active_tools, &mut request);
@@ -2212,7 +2227,7 @@ impl AgentRunner {
             if super::budget::reserve_reply(
                 &mut request,
                 &config.model,
-                config.provider.name(),
+                route,
                 &history,
                 previous_header,
             ) && !shortened_notice
@@ -2229,7 +2244,7 @@ impl AgentRunner {
             let header = super::budget::fit_step(
                 &mut request,
                 &config.model,
-                config.provider.name(),
+                route,
                 &history,
                 previous_header,
                 assistant_id,
@@ -2237,7 +2252,7 @@ impl AgentRunner {
             );
             if let Some(menu) = catalog
                 .as_ref()
-                .filter(|_| steps == 1 && prompt.is_some() && !omitted)
+                .filter(|_| steps == 1 && prompt.is_some() && !omitted && schema.is_none())
             {
                 super::budget::recheck_catalog_reply(
                     &mut request,
@@ -2278,7 +2293,12 @@ impl AgentRunner {
                 _ = config.cancel.cancelled() => {
                     return Ok(self.finish_turn(steps, TurnStopReason::Cancelled, last_assistant.as_ref()));
                 }
-                result = config.provider.stream_observed(request, fast, on_retry) => result,
+                result = async{
+                    match schema{
+                        Some(schema)=>config.provider.stream_structured(request,fast,on_retry,schema).await,
+                        None=>config.provider.stream_observed(request,fast,on_retry).await,
+                    }
+                }=> result,
             };
 
             let mut stream = match provider_result {
@@ -2561,6 +2581,15 @@ impl AgentRunner {
                             TurnStopReason::Cancelled,
                             last_assistant.as_ref(),
                         ));
+                    }
+                    // A second constrained request produces a new root
+                    // object, not the suffix of an interrupted JSON value.
+                    // Pair interrupted calls above, then stop without billing
+                    // the user for an invalid concatenation.
+                    if schema.is_some() && finish == Finish::Length {
+                        return Err(self.abort_turn(steps,AgentError::Provider(crate::ProviderError::Stream{
+                            message:"Structured answer exceeded the output limit. Use a smaller answer schema or increase the model's output allowance.".into(),
+                        })));
                     }
                     match continuation.next(
                         finish,

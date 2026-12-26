@@ -8984,6 +8984,158 @@ fn terminal_exact_older_chat_requires_a_review_before_loading_history_in_both_la
 }
 
 #[test]
+fn terminal_workspace_filter_refuses_joined_or_shortened_paste_until_cleared() {
+    for mini in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let remote = root.join("Tidy Sharing");
+        fs::create_dir(&remote).unwrap();
+        let record = db
+            .create_session(
+                &NewSession::new(
+                    normalize_path(&canonicalize_workspace(&remote).unwrap()),
+                    "fixture",
+                )
+                .with_title("FILTER_DESTINATION"),
+            )
+            .unwrap();
+        db.append_message(&Message::text(
+            record.id,
+            Role::Assistant,
+            "UNREVIEWED_CONTENT",
+            record.created_at,
+        ))
+        .unwrap();
+        let before = db.list_sessions().unwrap();
+        term.send(b"\x1b[200~KEPT_DRAFT\x1b[201~");
+        term.wait_for_draft_frame("KEPT_DRAFT");
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"\x18p");
+        screen.wait(&mut term, &["Recent projects", "FILTER_DESTINATION"]);
+        for bad in [
+            "Tidy\n Sharing".to_string(),
+            format!("{}Tidy Shaping", " ".repeat(250)),
+        ] {
+            term.send(format!("\x1b[200~{bad}\x1b[201~").as_bytes());
+            screen.check(
+                &mut term,
+                &["Use one plain line", "Ctrl+U"],
+                &["FILTER_DESTINATION"],
+            );
+            term.send(b"\r\x06\x15");
+            screen.check(
+                &mut term,
+                &["Recent projects", "FILTER_DESTINATION"],
+                &["Use one plain line"],
+            );
+        }
+        term.send(b"Tidy");
+        screen.wait(&mut term, &["Tidy▌", "Ctrl+U", "FILTER_DESTINATION"]);
+        term.send(b"\x15");
+        screen.check(
+            &mut term,
+            &["Type to filter", "FILTER_DESTINATION"],
+            &["Tidy▌"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["KEPT_DRAFT"],
+            &["Recent projects", "FILTER_DESTINATION"],
+        );
+        term.shutdown();
+        assert!(!Pty::primary(&term.bytes).contains("FILTER_DESTINATION"));
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("UNREVIEWED_CONTENT"));
+        assert_eq!(db.list_sessions().unwrap(), before);
+    }
+}
+
+#[test]
+fn terminal_workspace_rank_opens_the_folder_instead_of_an_unrelated_matching_title() {
+    for mini in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        for (folder, title, reply) in [
+            ("Toolset-shell", "Correct chat", "EXPECTED_PROJECT_REPLY"),
+            ("CoreSpace", "Toolset-shell", "WRONG_PROJECT_CONTENT"),
+        ] {
+            let path = root.join(folder);
+            fs::create_dir(&path).unwrap();
+            let chat = db
+                .create_session(
+                    &NewSession::new(
+                        normalize_path(&canonicalize_workspace(&path).unwrap()),
+                        "fixture",
+                    )
+                    .with_title(title),
+                )
+                .unwrap();
+            db.append_message(&Message::text(
+                chat.id,
+                Role::Assistant,
+                reply,
+                chat.created_at,
+            ))
+            .unwrap();
+        }
+        let before = db.list_sessions().unwrap();
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"\x18p");
+        screen.wait(&mut term, &["Recent projects", "CoreSpace", "Correct chat"]);
+        term.send(b"tsh");
+        screen.check(
+            &mut term,
+            &["tsh▌", "› Toolset-shell  ·", "Correct chat"],
+            &["CoreSpace"],
+        );
+        term.send(b"\x7f\x7f\x7fToolset-shell");
+        screen.wait(
+            &mut term,
+            &["Toolset-shell▌", "› Toolset-shell  ·", "CoreSpace"],
+        );
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("EXPECTED_PROJECT_REPLY"));
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["EXPECTED_PROJECT_REPLY"],
+            &["Recent projects", "WRONG_PROJECT_CONTENT"],
+        );
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(
+            !public.contains("CoreSpace") && !public.contains("tsh▌"),
+            "{public}"
+        );
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("WRONG_PROJECT_CONTENT"));
+        assert_eq!(db.list_sessions().unwrap(), before);
+    }
+}
+
+#[test]
 fn terminal_workspace_pages_need_a_fresh_enter_and_keep_foreign_results_private() {
     exercise_workspace_selection(false);
 }

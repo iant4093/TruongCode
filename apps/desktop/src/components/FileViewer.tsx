@@ -178,6 +178,8 @@ import {
 } from '../lib/openIn';
 import { openExternalUrl } from '../lib/tauri';
 import { previewLinkCurrent, terminalBrowserDestination } from '../lib/browserTerminalLink';
+import { markdownLinkTab } from '../lib/markdownLinkTip';
+import { guardedPreviewPath } from '../lib/inlineFile';
 import {
   initialImageZoom,
   type ImageZoomState,
@@ -255,6 +257,7 @@ export function FileViewer({
   findLocations,
   onOpenDefinition,
   onOpenPreviewLink,
+  onOpenPreviewFolder,
   onHeadingHandled,
   position,
   onRemember,
@@ -291,6 +294,7 @@ export function FileViewer({
   findLocations?: typeof workspaceFileLocations;
   onOpenDefinition?: (opened: OpenedDefinition) => void;
   onOpenPreviewLink?: (url: string, current: () => boolean) => Promise<boolean>;
+  onOpenPreviewFolder?: (path: string, current: () => boolean) => void;
   onHeadingHandled?: () => void;
   position?: FilePosition;
   onRemember?: (position: FilePosition) => void;
@@ -1216,7 +1220,18 @@ export function FileViewer({
     if (event.type !== 'click' || event.button !== 0 || anchor.closest('[data-md-mermaid]')) return;
     const root = currentMarkdown();
     if (!root?.contains(anchor)) return;
-    const action = previewDestination(anchor.getAttribute('href') ?? '', displayPath);
+    const href = anchor.getAttribute('href') ?? '';
+    const action = previewDestination(href, displayPath);
+    if (action.kind === 'folder') {
+      if (!onOpenPreviewFolder || !guardedPreviewPath(anchor) || file?.truncated || event.detail > 1 || event.altKey || event.metaKey ||
+          event.ctrlKey || event.shiftKey || !markdownLinkTab(href, displayPath, expectedWorkspace)) return;
+      const visible = previewLinkCurrent(root, anchor);
+      if (!copyCurrent() || !visible()) return;
+      anchor.focus({ preventScroll: true });
+      onOpenPreviewFolder(action.path, () => document.activeElement === anchor &&
+        copyCurrent() && visible() && currentMarkdown() === root);
+      return;
+    }
     if (anchor.hasAttribute('data-inline-file') &&
         (action.kind === 'external' || !copyCurrent() || file?.truncated || !previewLinkCurrent(root, anchor)())) return;
     if (action.kind === 'external') {
@@ -1323,6 +1338,7 @@ export function FileViewer({
           <MarkdownFilePreview
             file={loaded} text={model.content} mermaid={renderMermaid}
             workspace={copyReady ? tabs?.tabs.workspace : undefined}
+            folders={!!onOpenPreviewFolder}
             context={suspended ? undefined : fileContext}
             revision={JSON.stringify([path, watchEvent?.seq, mediaRefreshKey])}
             blocked={loaded.truncated ? 'Switch to Source to quote complete lines from a partial file.'

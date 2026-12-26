@@ -33,6 +33,8 @@ export interface FileTreeRow {
 export interface TreePosition {
   readonly path: string;
   readonly expanded: readonly string[];
+  /** Explicit reply folder jumps belong to one fresh listing only. */
+  readonly folderTick?: number;
   /** Top of the chosen row as a fraction of the visible tree height. */
   readonly offset: number | null;
 }
@@ -58,12 +60,17 @@ export function treePosition(path: string, rows: readonly FileTreeRow[], offset:
  * Parent folders take priority over optional branches on a very deep tree. */
 export function restoreTreeFolders(position: TreePosition, paths: readonly string[]): ReadonlySet<string> | null {
   const { path } = position;
-  if (!path || paths.filter(p => p === path).length !== 1 || paths.some(p => p.startsWith(path + '/'))) return null;
+  const directory = position.folderTick !== undefined;
+  const prefix = path + '/';
+  if (!path || paths.some(p => p.startsWith(prefix)) !== directory) return null;
+  if (directory ? paths.includes(path) || new Set(paths).size !== paths.length :
+      paths.filter(p => p === path).length !== 1) return null;
+  const target = directory ? prefix : path;
   const folders = new Set<string>();
   let remaining = RETURN_UNITS;
-  for (let i = path.indexOf('/'); i > 0; i = path.indexOf('/', i + 1)) {
+  for (let i = target.indexOf('/'); i > 0; i = target.indexOf('/', i + 1)) {
     if (folders.size === RETURN_FOLDERS || i > remaining) return null;
-    const parent = path.slice(0, i);
+    const parent = target.slice(0, i);
     if (paths.includes(parent)) return null;
     folders.add(parent);
     remaining -= i;

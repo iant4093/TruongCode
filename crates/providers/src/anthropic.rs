@@ -312,7 +312,7 @@ impl Provider for AnthropicProvider {
     }
 
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
-        self.stream_request(request, false, None).await
+        self.stream_request(request, false, None, None).await
     }
 
     async fn stream_observed(
@@ -321,7 +321,19 @@ impl Provider for AnthropicProvider {
         fast: bool,
         on_retry: RetryObserver,
     ) -> Result<ProviderStream, ProviderError> {
-        self.stream_request(request, fast, Some(&on_retry)).await
+        self.stream_request(request, fast, Some(&on_retry), None)
+            .await
+    }
+
+    async fn stream_structured(
+        &self,
+        request: CompletionRequest,
+        fast: bool,
+        on_retry: RetryObserver,
+        schema: &Value,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.stream_request(request, fast, Some(&on_retry), Some(schema))
+            .await
     }
 
     fn supports_tool_documents(&self, model: &str) -> bool {
@@ -347,7 +359,7 @@ impl Provider for AnthropicProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<ProviderStream, ProviderError> {
-        self.stream_request(request, true, None).await
+        self.stream_request(request, true, None, None).await
     }
 }
 
@@ -392,8 +404,18 @@ impl AnthropicProvider {
         request: CompletionRequest,
         fast: bool,
         on_retry: Option<&RetryObserver>,
+        schema: Option<&Value>,
     ) -> Result<ProviderStream, ProviderError> {
         let (mut prepared, report_speed) = self.prepare(&request, fast)?;
+        if let Some(schema) = schema {
+            prepared
+                .body
+                .output_config
+                .get_or_insert_with(WireOutputConfig::default)
+                .format = Some(serde_json::json!({"type":"json_schema","schema":schema}));
+            // HTTP and SSE diagnostics may quote the submitted schema.
+            prepared.private = true;
+        }
         let response = self.send_with_retry(&mut prepared, on_retry).await?;
         let capture = prepared
             .scope
@@ -460,7 +482,8 @@ impl PreparedRequest {
                     block_binding: None,
                 }),
                 Some(WireOutputConfig {
-                    effort: model.effort(effort),
+                    effort: Some(model.effort(effort)),
+                    format: None,
                 }),
             ),
             (None, Some(effort)) => (
@@ -769,9 +792,12 @@ enum WireThinking {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct WireOutputConfig {
-    effort: ReasoningEffort,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<Value>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

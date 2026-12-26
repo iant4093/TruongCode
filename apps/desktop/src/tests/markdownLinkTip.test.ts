@@ -3,6 +3,23 @@ import { markdownCodeHref, markdownLinkTab, markdownLinkTip } from '../lib/markd
 
 const label = (href: string, workspace = '/work/repo') => markdownLinkTip(href, 'guide/README.md', workspace);
 
+it.each(['/work/repo', 'C:\\work\\repo', '\\\\server\\share\\repo'])('labels relative document folders separately from files (%s)', workspace => {
+  const source = 'guide/README.md';
+  for (const [text, target] of [['assets/', 'guide/assets/'], ['../src/名前/', 'src/名前/'], ['./docs/', 'guide/docs/']]) {
+    expect(markdownCodeHref(text, source, workspace)).toBe(text);
+    expect(label(text, workspace)).toBe('Folder · ' + target);
+    expect(markdownLinkTab(text, source, workspace)).toBe(true);
+  }
+  expect(label('../my%20notes/', workspace)).toBe('Folder · my notes/');
+  for (const href of ['../../outside/', 'src/../lib/', './.cache/', '../src/token.txt/', 'dir/x%2Fy/',
+    'dir/?x', 'dir/#anchor', 'src%2F', '\\\\server\\share/', '../auth.json/', 'C:/temp/', '/private/']) {
+    expect(markdownLinkTab(href, source, workspace), href).toBe(false);
+    expect(markdownCodeHref(href, source, workspace), href).toBeNull();
+  }
+  expect(markdownCodeHref('cd src/', source, workspace)).toBeNull();
+  expect(markdownCodeHref('../src/', '.cache/README.md', workspace)).toBeNull();
+});
+
 it('maps literal file code to local Markdown links relative to the displayed document', () => {
   for (const workspace of ['/work/repo', 'C:\\work\\repo', '\\\\server\\share\\repo']) {
     for (const [text, description] of [

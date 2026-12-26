@@ -1,12 +1,15 @@
 // File links are hints for the workspace viewer. Only read_workspace_file
 // decides whether a real path exists and is contained after following links.
-import type { ReviewFile } from '../contract';
+import type { ReviewFile, WorkspaceTreeListing } from '../contract';
 import type { ToolChangeTarget } from './toolChange';
 import type { TextBlock, ToolStepView, TurnView } from './ledger';
 import type { imageBudget } from './markdownImage';
 import type { ReplyMediaSlot } from './replyMedia';
 import { parseUnifiedDiff, type DiffFile } from './diff';
 import { validTabPath } from './fileTabs';
+import { visibleWorkspacePath } from './visiblePath';
+import { filePaths, matchesFileLabel } from './filePathCopy';
+import { restoreTreeFolders, type TreePosition } from './fileTree';
 import { filePoint } from './fileLocation';
 
 export type FileTarget = { kind: 'file'; path: string; line?: number; column?: number; endLine?: number; heading?: string };
@@ -15,6 +18,8 @@ export interface FileNavigation {
   workspace: string;
   /** Review jumps require an active session. Source links work without one. */
   sessionId?: string | null;
+  /** A folder is an explicit Files tree jump, never a file or shell URL. */
+  openFolder?: (path: string, anchor: HTMLElement) => void;
   /** Only the active primary transcript may act on a recorded turn edit. */
   currentTurn?: (turn: TurnView, tool: ToolStepView, anchor: HTMLElement) => boolean;
   /** Only the live, primary transcript may request explicit local media. */
@@ -30,6 +35,39 @@ export interface FileNavigation {
 const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/u;
 const DEVICE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?: *\.|$)/i;
 const DRIVE = /^[A-Za-z]:\//;
+
+/** Only a trailing slash expresses a directory. Keep a small relative
+ * path language so shell commands, links and aliases stay inert. */
+export function replyFolder(raw: string, workspace: string, code = false): string | null {
+  if (!workspace || raw.length > 512 || !raw.endsWith('/') || raw.startsWith('/') ||
+      /%(?:2f|5c|2e|25)/i.test(raw) || (code && raw.includes('%'))) return null;
+  let path = raw.slice(0, -1);
+  if (path.startsWith('./')) path = path.slice(2);
+  else if (code && path.split('/', 1)[0]?.includes(' ')) return null;
+  try { path = decodeURIComponent(path); } catch { return null; }
+  if (!path || /[^\p{L}\p{M}\p{N}._ /-]|\p{Default_Ignorable_Code_Point}/u.test(path) ||
+      /(?:^|\/)-/.test(path) || !visibleWorkspacePath(workspace, path)) return null;
+  return path;
+}
+
+/** Preserve a mounted Files panel's listing owner (including opt-in Git
+ * status). Otherwise deliver the single fresh listing with its exact jump. */
+export interface FolderNavigation {
+  listed?: (position: TreePosition) => boolean;
+  incoming: WeakMap<TreePosition, WorkspaceTreeListing>;
+}
+
+export function listedFolder(position: TreePosition, workspace: string,
+  { files, limit }: Pick<WorkspaceTreeListing, 'files' | 'limit'>) {
+  if (position.folderTick === undefined || !Number.isInteger(limit) || limit < 1 || limit > 2000 ||
+      !Array.isArray(files) || files.length > limit) return null;
+  const prefix = position.path + '/';
+  for (const file of files) {
+    if (!matchesFileLabel(file) || !validTabPath(file.path) || !filePaths(workspace, file.path) ||
+        (file.path.startsWith(prefix) && !visibleWorkspacePath(workspace, file.path))) return null;
+  }
+  return restoreTreeFolders(position, files.map(file => file.path));
+}
 
 function positiveLine(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 0xffff_ffff

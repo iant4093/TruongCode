@@ -501,7 +501,8 @@ function TurnCardImpl({
     for (const block of turn.blocks) {
       if (block.kind !== 'text' || !block.messageId) continue;
       const media = scope.clips && /[`\[]/.test(block.text);
-      if (!media && !block.text.includes('![') && !(images && block.text.includes('`'))) continue;
+      const folders = navigation.openFolder && /[`\[]/.test(block.text) && block.text.includes('/');
+      if (!media && !folders && !block.text.includes('![') && !(images && block.text.includes('`'))) continue;
       documents.set(block, {
         workspace: navigation.workspace, path: null, budget: scope.budget,
         clips: media ? { index: clips ??= replyClipIndex(), order: documents.size } : undefined,

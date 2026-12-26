@@ -840,6 +840,269 @@ async fn workspace_pointer_excludes_clipped_and_literal_rows_and_rejects_a_stale
 }
 
 #[tokio::test]
+async fn workspace_filter_rejects_whole_pastes_and_clears_only_on_a_fresh_press() {
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let target = second_workspace(&fixture);
+    saved(&host, &target, "Unique destination", "test-model");
+    host.state.composer.set_text("stay in place");
+    workspace_shortcut(&mut host, 'p').await;
+    for bad in [
+        "\n project".to_string(),
+        " pro\u{202e}ject".into(),
+        " pro\u{200b}ject".into(),
+        format!("{} prong", " ".repeat(247)),
+        "x".repeat(65537),
+    ] {
+        host.state.handle_paste("second");
+        paint_workspace_selection(&mut host);
+        assert_eq!(menu(&host).selection().unwrap().target.path, target);
+        host.state.handle_paste(&bad);
+        assert_eq!(menu(&host).query, "second");
+        assert!(menu(&host).visible_folder.is_none());
+        assert!(menu(&host).matches.is_empty());
+        host.handle_terminal_event(Event::Resize(116, 27)).await;
+        host.handle_terminal_event(Event::FocusLost).await;
+        host.handle_terminal_event(Event::FocusGained).await;
+        let text = frame(&mut host, 116, 27);
+        assert!(
+            text.contains("Use one plain line") && text.contains("Ctrl+U"),
+            "{text}"
+        );
+        for (code, mods) in [
+            (KeyCode::Enter, KeyModifiers::NONE),
+            (KeyCode::Char('m'), KeyModifiers::CONTROL),
+            (KeyCode::Char('f'), KeyModifiers::CONTROL),
+            (KeyCode::F(5), KeyModifiers::NONE),
+            (KeyCode::Right, KeyModifiers::NONE),
+            (
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+        ] {
+            host_key(&mut host, code, mods).await;
+            assert_eq!(menu(&host).list, WorkspaceList::Projects);
+            assert!(menu(&host).matches.is_empty() && !menu(&host).loading());
+        }
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            let key = KeyEvent::new_with_kind(KeyCode::Char('u'), KeyModifiers::CONTROL, kind);
+            assert!(host.state.handle_key(key, Instant::now()).is_empty());
+            assert!(menu(&host).matches.is_empty());
+        }
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        assert!(menu(&host).query.is_empty() && menu(&host).scope_error.is_none());
+        assert_eq!(menu(&host).matches.len(), 2);
+        assert!(host.state.choose_workspace(false).is_empty());
+    }
+    let full = format!("second{}", " ".repeat(250));
+    host.state.handle_paste(&full);
+    assert_eq!(menu(&host).matches.len(), 1);
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::Char('z')).await;
+    assert_eq!(menu(&host).query, full);
+    assert!(menu(&host).matches.is_empty());
+    host_key_plain(&mut host, KeyCode::Backspace).await;
+    assert_eq!(menu(&host).matches.len(), 1);
+    assert!(menu(&host).visible_folder.is_none());
+    host_key_plain(&mut host, KeyCode::Char('\u{200b}')).await;
+    assert!(menu(&host).matches.is_empty());
+    assert_eq!(host.session_id, source);
+    assert_eq!(host.state.composer.text(), "stay in place");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn workspace_filter_rejection_disarms_chat_tickets_and_move_targets() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let target = second_workspace(&fixture);
+    let row = saved(&host, &target, "Destination", "test-model");
+    open(&mut host, &format!("@session:{}", row.id)).await;
+    frame(&mut host, 112, 30);
+    assert!(menu(&host).lookup_ticket.is_some());
+    host.state.handle_paste("\n");
+    scope(&mut host).await;
+    assert!(menu(&host).list.is_chats());
+    assert!(menu(&host).selection().is_none() && menu(&host).lookup_ticket.is_none());
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    assert!(menu(&host).query.is_empty() && menu(&host).lookup_request.is_none());
+    assert!(menu(&host).selection().is_some() && menu(&host).visible_chat.is_none());
+    assert!(host.state.choose_workspace(false).is_empty());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    submit_draft(&mut host, "/move").await;
+    host.state.handle_paste("second");
+    paint_workspace_selection(&mut host);
+    host.state.handle_paste("\n project");
+    frame(&mut host, 116, 30);
+    assert!(menu(&host).selection().is_none());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(menu(&host).review.is_none());
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    assert!(menu(&host).visible_folder.is_none());
+    host.state.handle_paste("second");
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(frame(&mut host, 120, 30).contains("Move this chat?"));
+    let review = host.state.overlay.clone();
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    assert_eq!(host.state.overlay, review);
+    assert_eq!(host.session_id, source);
+    assert!(!target.join("startup-ran").exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn workspace_rank_prefers_the_folder_to_a_newer_title_and_keeps_review_bound() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let create = |name: &str, title: &str| {
+        let path = fixture._root.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        let root = crate::runtime::canonicalize_workspace(&path).unwrap();
+        saved(&host, &root, title, "test-model")
+    };
+    let wanted = create("Toolset-shell", "Older project");
+    let impostor = create("CoreSpace", "Toolset-shell");
+    let sibling = create("Toolset-shell extras", "Adjacent folder");
+    let titled = create("Äpfel Notes", "Review \"topic\"");
+    host.state.composer.set_text("unchanged draft");
+    workspace_shortcut(&mut host, 'p').await;
+    let mut rows = menu(&host).rows.clone();
+    // Make the order deterministic even on filesystems with coarse clocks.
+    rows.sort_by_key(|row| match row.target.session {
+        Some(id) if id == impostor.id => 0,
+        Some(id) if id == sibling.id => 1,
+        Some(id) if id == wanted.id => 2,
+        _ => 3,
+    });
+    let pick = |list, query: &str| WorkspaceMenu::new(source, list, rows.clone(), query, None);
+    let ids = |menu: &WorkspaceMenu| {
+        menu.matches
+            .iter()
+            .map(|&i| menu.rows[i].target.session.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let projects = |query: &str| ids(&pick(WorkspaceList::Projects, query));
+    assert_eq!(projects("  "), projects(""));
+    assert_eq!(projects("toolset"), [sibling.id, wanted.id, impostor.id]);
+    assert_eq!(
+        projects("TOOLSET-shell"),
+        [wanted.id, sibling.id, impostor.id]
+    );
+    assert_eq!(projects("ÄPF \"topic\""), [titled.id]);
+    assert_eq!(projects("Än"), [titled.id]);
+    assert_eq!(projects("Tsh"), [wanted.id, sibling.id]);
+    assert!(projects("crspct").is_empty(), "do not span folder and chat");
+    assert!(
+        projects("rvtpc").is_empty(),
+        "never fuzzy-match chat metadata"
+    );
+    assert_eq!(
+        ids(&pick(WorkspaceList::Move, "toolset")),
+        [impostor.id, sibling.id, wanted.id]
+    );
+    assert!(pick(WorkspaceList::Move, "Tsh").matches.is_empty());
+    assert!(pick(
+        WorkspaceList::Folder(wanted.workspace_path.clone().into()),
+        "Tsh"
+    )
+    .matches
+    .is_empty());
+
+    host.state.overlay = Overlay::Workspaces(pick(WorkspaceList::Projects, "toolset"));
+    paint_workspace_selection(&mut host);
+    assert_eq!(
+        menu(&host)
+            .visible_folder
+            .as_deref()
+            .unwrap()
+            .target
+            .session,
+        Some(sibling.id)
+    );
+    host.state.handle_paste("-shell");
+    assert!(menu(&host).visible_folder.is_none());
+    assert!(host.state.choose_workspace(true).is_empty());
+    assert!(host.state.choose_workspace(false).is_empty());
+    assert_eq!(host.session_id, source);
+    assert_eq!(host.state.composer.text(), "unchanged draft");
+    paint_workspace_selection(&mut host);
+    assert_eq!(
+        menu(&host)
+            .visible_folder
+            .as_deref()
+            .unwrap()
+            .target
+            .session,
+        Some(wanted.id)
+    );
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, wanted.id);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn workspace_rank_orders_the_full_page_before_selection_and_retains_exact_refresh() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let mut roots = Vec::new();
+    for n in 0..13 {
+        let name = if n == 12 {
+            "Priority Root".to_owned()
+        } else {
+            format!("spoke-{n:02}")
+        };
+        let path = fixture._root.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        roots.push(crate::runtime::canonicalize_workspace(&path).unwrap());
+    }
+    for path in &roots {
+        saved(&host, path, &roots[12].to_string_lossy(), "test-model");
+    }
+    workspace_shortcut(&mut host, 'p').await;
+    let mut rows = menu(&host).rows.clone();
+    rows.retain(|row| !row.current);
+    rows.sort_by_key(|row| roots.iter().position(|p| p == &row.target.path).unwrap());
+    let pick = |query: &str, selected| {
+        WorkspaceMenu::new(
+            source,
+            WorkspaceList::Projects,
+            rows.clone(),
+            query,
+            selected,
+        )
+    };
+    let exact = roots[12].to_string_lossy();
+    assert_eq!(
+        pick(&exact, None).matches,
+        [12, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    );
+    let other = pick(&exact, Some(roots[3].clone()));
+    assert_eq!(other.selection().unwrap().target.path, roots[3]);
+    host.state.overlay = Overlay::Workspaces(pick("Priority Root", None));
+    assert_eq!(menu(&host).selection().unwrap().target.path, roots[12]);
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::PageDown).await;
+    assert_eq!(menu(&host).selection().unwrap().target.path, roots[9]);
+    assert!(host.state.choose_workspace(false).is_empty());
+    assert_eq!(host.session_id, source);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn workspace_pages_follow_filtered_projects_and_revoke_stale_ownership() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

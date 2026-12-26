@@ -40,6 +40,7 @@ const COMMON: &[&str] = &[
 
 #[derive(Default)]
 pub(super) struct Selection {
+    answer_schema: u64,
     previous: Option<AgentMode>,
     names: Vec<String>,
 }
@@ -75,6 +76,12 @@ fn printable(name: &str) -> bool {
 }
 
 impl Selection {
+    pub(super) fn new(answer_schema: u64) -> Self {
+        Self {
+            answer_schema,
+            ..Self::default()
+        }
+    }
     fn set_mode(&mut self, mode: AgentMode) {
         if self.previous.replace(mode) != Some(mode) {
             self.names.clear();
@@ -150,6 +157,7 @@ impl Selection {
             });
         let occupied = header
             .instructions
+            .saturating_add(self.answer_schema)
             .saturating_add(prompt)
             .saturating_add(48);
         let envelopes = (request.tools.len() as u64).saturating_mul(ENVELOPE);
