@@ -1497,6 +1497,120 @@ async fn stream_ending_before_message_stop_is_a_stream_error_not_done() {
 }
 
 #[tokio::test]
+async fn corrupted_anthropic_frames_cannot_dispatch_or_replay_staged_tools() {
+    use opencode_core::agent::{
+        AgentError, AgentRunner, AgentRunnerConfig, InMemoryMessageStore, MessageStore,
+    };
+    use opencode_core::{ModelSpec, PermissionAction, Tool, ToolContext, ToolError, ToolOutput};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Record(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl Tool for Record {
+        fn name(&self) -> &str {
+            "record"
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new("record", "Count calls", json!({"type":"object"}))
+        }
+        fn permission_action(&self) -> Option<PermissionAction> {
+            None
+        }
+        async fn execute(&self, _: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+            ctx.ensure_writable()?;
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::text("recorded"))
+        }
+    }
+
+    for (extra, valid) in [
+        (
+            "data: {\"type\":\"content_block_start\",\"data\":\"SECRET\"\n\n",
+            false,
+        ),
+        (
+            "event: content_block_start\ndata: {\"index\":1,\"note\":\"SECRET\"}\n\n",
+            false,
+        ),
+        (
+            "data: {\"type\":\"content_block_delta\",\"delta\":null,\"note\":\"SECRET\"}\n\n",
+            false,
+        ),
+        (
+            ": keep-alive\n\nevent: ping\ndata: pong\n\nevent: extension\ndata: SECRET\n\n",
+            true,
+        ),
+    ] {
+        let mut turns = vec![CassetteTurn {
+            status: 200,
+            headers: HashMap::new(),
+            sse_frames: vec![
+                sse_frame(
+                    "message_start",
+                    json!({"message":{"usage":{"input_tokens":9}}}),
+                ),
+                sse_frame(
+                    "content_block_start",
+                    json!({"index":0,"content_block":{
+                        "type":"tool_use","name":"record","id":"c","input":{"n":1}
+                    }}),
+                ),
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n".into(),
+                sse_frame(
+                    "message_delta",
+                    json!({"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}),
+                ),
+                extra.to_owned(),
+                "data: {\"type\":\"message_stop\"}\n\n".into(),
+            ],
+        }];
+        turns.extend(load_cassette("text_stream.jsonl"));
+        let server = MockServer::start(turns).await;
+        let provider = Arc::new(provider_for(&server, API_KEY));
+        let session = Uuid::new_v4();
+        let store = Arc::new(InMemoryMessageStore::new());
+        let record = Arc::new(Record::default());
+        let model: ModelSpec = serde_json::from_value(json!({
+            "id":"claude-sonnet-4-5","provider":"anthropic","context_window":100000,"max_output":1024
+        })).unwrap();
+        let runner = AgentRunner::new(
+            AgentRunnerConfig::new(session, provider, model, "test", store.clone())
+                .with_tools(vec![record.clone()])
+                .with_max_steps_per_turn(2),
+        );
+        let result = runner.run_turn("record once").await;
+        assert_eq!(record.0.load(Ordering::SeqCst), usize::from(valid));
+        if valid {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(
+                &result,
+                Err(AgentError::Provider(
+                    ProviderError::Decode { .. } | ProviderError::Stream { .. }
+                ))
+            ));
+            assert!(!result.err().unwrap().to_string().contains("SECRET"));
+        }
+        assert_eq!(server.request_count(), 1 + usize::from(valid));
+        let messages = store.load_messages(session).unwrap();
+        assert!(!format!("{messages:?}").contains("SECRET"));
+        assert!(messages.iter().flat_map(|m| &m.parts).any(|part| matches!(
+            part,
+            MessagePart::StepMeta {
+                input_tokens: 9,
+                output_tokens: 7,
+                ..
+            }
+        )));
+        assert!(messages.iter().flat_map(|m| &m.parts).any(|part| matches!(
+            part, MessagePart::ToolResult {call_id,is_error,..} if call_id=="c" && *is_error!=valid
+        )));
+    }
+}
+
+#[tokio::test]
 async fn malformed_provider_json_maps_to_decode() {
     let server = MockServer::start(load_cassette("malformed_json.jsonl")).await;
     let provider = provider_for(&server, API_KEY);

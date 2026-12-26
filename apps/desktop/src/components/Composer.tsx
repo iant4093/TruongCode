@@ -216,6 +216,7 @@ import {
 import { reviewQuoteTarget } from '../lib/reviewCommentReveal';
 import { sourceQuoteReview, sourceQuoteTarget, type SourceQuoteChecks } from '../lib/sourceCommentQuotes';
 import { QuoteCommentEditor } from './QuoteCommentEditor';
+import type { CommentProject } from '../lib/commentFiles';
 import type { FollowUpBehavior } from '../lib/preferences';
 import { useDictation } from '../lib/dictation';
 import { searchablePrompts, type PromptHistorySource } from '../lib/promptHistory';
@@ -460,6 +461,7 @@ function ComposerImpl({
   sourceReviewSignal,
   onKeepSourceQuote,
   quoteCommentLocked = false,
+  commentProject,
   onRemoveQuote,
   onClearQuotes,
   mcpPromptHint = null,
@@ -651,6 +653,7 @@ function ComposerImpl({
   onRevealReview?: RevealQuote;
   onRevealSource?: RevealQuote;
   quoteCommentLocked?: boolean;
+  commentProject?: CommentProject;
   /** Remove one quote card by id. */
   onRemoveQuote: (id: string) => void;
   /** Remove every quote card (Clear all). */
@@ -3005,6 +3008,7 @@ function ComposerImpl({
                     disabled={locked || quoteCommentLocked || editingComment} />
                   {onQuoteComment && quote.commentDraft !== undefined ? (
                     <QuoteCommentEditor
+                      project={commentProject}
                       quote={quote}
                       disabled={locked || quoteCommentLocked}
                       spellcheck={spellcheck}

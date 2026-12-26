@@ -3538,6 +3538,9 @@ async fn zero_step_budget_makes_no_provider_call() {
 // 9. Concurrency and locking
 // ---------------------------------------------------------------------------
 
+#[path = "agent_runner/batch.rs"]
+mod batch;
+
 #[tokio::test]
 async fn read_only_tools_run_concurrently() {
     let barrier = Arc::new(Barrier::new(2));

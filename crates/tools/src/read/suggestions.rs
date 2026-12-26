@@ -1,35 +1,45 @@
-//! Optional recovery on a missing agent read. No recursive search, path
-//! substitution or target reads. A granted filename never authorizes listing
-//! its parent or disclosing any other path.
+//! Optional recovery on a missing agent read. A granted filename never
+//! authorizes listing its parent or disclosing any other path. Only a unique
+//! spelling equivalent can be opened, and it needs a separate approval.
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError};
 use std::path::Path;
 use tokio::fs;
 
-use crate::path_guard::{guard_workspace_path, DenyFilter};
+use super::alternate::{self, Found, Policies};
+use crate::path_guard::{guard_workspace_path, DenyFilter, GuardedPath};
 
 const MAX_COMPONENTS: usize = 24;
-const MAX_ENTRIES: usize = 512;
+pub(super) const MAX_ENTRIES: usize = 512;
 const MAX_RESULTS: usize = 3;
 const MAX_IGNORE_BYTES: usize = 32 * 1024;
 const MAX_IGNORE_LINES: usize = 512;
 
-pub(super) async fn missing(ctx: &ToolContext, resolved: &Path, target: &str) -> ToolError {
-    let result = nearby(ctx, resolved).await;
+pub(super) async fn missing(
+    ctx: &ToolContext,
+    requested: &GuardedPath,
+    target: &str,
+    recover: bool,
+) -> Result<Found, ToolError> {
+    let mut names = Vec::new();
+    let result = nearby(ctx, requested, recover, &mut names).await;
     if ctx.cancel.is_cancelled() {
-        return ToolError::Cancelled;
+        return Err(ToolError::Cancelled);
     }
-    let Some(names) = result.filter(|names| !names.is_empty()) else {
-        return ToolError::NotFound(target.to_owned());
-    };
-    ToolError::NotFound(format!(
-        "{target}\nDid you mean one of these?\n{}",
-        names.join("\n")
-    ))
+    result.ok_or_else(|| {
+        if names.is_empty() {
+            ToolError::NotFound(target.to_owned())
+        } else {
+            ToolError::NotFound(format!(
+                "{target}\nDid you mean one of these?\n{}",
+                names.join("\n")
+            ))
+        }
+    })
 }
 
-fn visible(name: &str) -> bool {
+pub(super) fn visible(name: &str) -> bool {
     !name.starts_with('.')
         && !name.contains(|c:char| c.is_control() || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
         && !name.contains('\\')
@@ -46,7 +56,7 @@ async fn allowed(ctx: &ToolContext, path: &Path) -> bool {
 
 // Reject links on the entire path below the workspace, even internal aliases.
 // A path-scoped grant for the missing name must not reveal a different subtree.
-async fn unchanged(ctx: &ToolContext, path: &Path) -> bool {
+pub(super) async fn unchanged(ctx: &ToolContext, path: &Path) -> bool {
     let Some(input) = path.to_str() else {
         return false;
     };
@@ -68,8 +78,13 @@ async fn unchanged(ctx: &ToolContext, path: &Path) -> bool {
     guarded.canonical == root.join(relative)
 }
 
-async fn nearby(ctx: &ToolContext, resolved: &Path) -> Option<Vec<String>> {
-    let relative = resolved.strip_prefix(&ctx.workspace_root).ok()?;
+async fn nearby(
+    ctx: &ToolContext,
+    requested: &GuardedPath,
+    recover: bool,
+    names: &mut Vec<String>,
+) -> Option<Found> {
+    let relative = requested.logical.strip_prefix(&ctx.workspace_root).ok()?;
     if relative.components().count() > MAX_COMPONENTS || relative.as_os_str().len() > 2048 {
         return None;
     }
@@ -91,12 +106,15 @@ async fn nearby(ctx: &ToolContext, resolved: &Path) -> Option<Vec<String>> {
     if !allowed(ctx, &parent).await || !unchanged(ctx, &parent).await {
         return None;
     }
-    let rules = ignore_rules(ctx, &parent).await?;
+    let mut policies = Policies::default();
+    let rules = ignore_rules(ctx, &parent, &mut policies).await?;
     if !unchanged(ctx, &parent).await {
         return None;
     }
     let mut entries = fs::read_dir(&parent).await.ok()?;
     let mut ranked = Vec::new();
+    let equivalent = (recover && !folders_only).then(|| alternate::key(wanted));
+    let mut candidate = None;
     let wanted = wanted.to_lowercase();
     for _ in 0..MAX_ENTRIES {
         if ctx.cancel.is_cancelled() {
@@ -108,6 +126,17 @@ async fn nearby(ctx: &ToolContext, resolved: &Path) -> Option<Vec<String>> {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
+        // Count all equivalent names *before* any filtering. A hidden,
+        // ignored or denied second name cannot make the first one unique.
+        if equivalent
+            .as_ref()
+            .is_some_and(|key| alternate::key(&name) == *key)
+        {
+            if candidate.replace(entry.path()).is_some() {
+                return None;
+            }
+            continue;
+        }
         if !visible(&name) {
             continue;
         }
@@ -129,8 +158,19 @@ async fn nearby(ctx: &ToolContext, resolved: &Path) -> Option<Vec<String>> {
         }
         ranked.push((rank, path, kind.is_dir()));
     }
+    if let Some(path) = candidate {
+        if entries.next_entry().await.ok()?.is_some()
+            || rules.iter().any(|r| {
+                r.matched(&path, false).is_ignore()
+                    || r.matched(&requested.logical, false).is_ignore()
+            })
+        {
+            return None;
+        }
+        drop(entries);
+        return alternate::authorize(ctx, requested, &path, &policies).await;
+    }
     ranked.sort_unstable();
-    let mut names = Vec::new();
     for (_, path, dir) in ranked.into_iter().take(MAX_RESULTS) {
         if !unchanged(ctx, &path).await
             || !allowed(ctx, &path).await
@@ -149,12 +189,16 @@ async fn nearby(ctx: &ToolContext, resolved: &Path) -> Option<Vec<String>> {
             }
         }
     }
-    Some(names)
+    None
 }
 
 // Bound ignore-file inputs as well as the directory walk. On an unreadable,
 // oversized or malformed policy, suppress hints rather than guessing.
-async fn ignore_rules(ctx: &ToolContext, parent: &Path) -> Option<Vec<Gitignore>> {
+async fn ignore_rules(
+    ctx: &ToolContext,
+    parent: &Path,
+    policies: &mut Policies,
+) -> Option<Vec<Gitignore>> {
     let mut rules: Vec<Gitignore> = Vec::new();
     let root = fs::canonicalize(&ctx.workspace_root).await.ok()?;
     let mut bytes = MAX_IGNORE_BYTES;
@@ -178,10 +222,12 @@ async fn ignore_rules(ctx: &ToolContext, parent: &Path) -> Option<Vec<Gitignore>
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                     ) =>
                 {
-                    continue
+                    policies.record(path, None);
+                    continue;
                 }
                 other => other.ok()?,
             };
+            policies.record(path.clone(), Some(&info));
             if !info.is_file()
                 || info.len() > bytes as u64
                 || !allowed(ctx, &path).await

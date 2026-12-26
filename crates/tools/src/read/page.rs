@@ -22,6 +22,7 @@ struct Page {
     limit: usize,
     returned: usize,
     content: String,
+    notice_bytes: usize,
     full: bool,
     omitted: usize,
 }
@@ -34,6 +35,7 @@ impl Page {
             agent,
             returned: 0,
             content: String::new(),
+            notice_bytes: 0,
             full: false,
             omitted: 0,
         }
@@ -43,13 +45,14 @@ impl Page {
         !self.full
             && number >= self.offset
             && self.returned < self.limit
-            && (!self.agent || self.returned < MAX_TOOL_OUTPUT_LINES - 1)
+            && (!self.agent
+                || self.returned < MAX_TOOL_OUTPUT_LINES - 1 - usize::from(self.notice_bytes > 0))
     }
 
     // Never cut a line in the middle, including a potential secret that
     // still needs to pass through the runtime's redaction wrapper.
     fn push(&mut self, mut row: String) {
-        let omitted = self.agent && row.len() + 1 > BODY_BYTES;
+        let omitted = self.agent && row.len() + 1 > BODY_BYTES.saturating_sub(self.notice_bytes);
         if omitted {
             let number = self.offset + self.returned;
             row = format!("{number}: [line too long for one page, omitted]");
@@ -74,10 +77,10 @@ impl Page {
                     "[{total} {unit} total. Continue with offset={next}]\n"
                 ));
             } else if self.returned == 0 {
-                self.content = format!(
+                self.content.push_str(&format!(
                     "[End of {}. {total} {unit} total.]\n",
                     if directory { "directory" } else { "file" }
-                );
+                ));
             }
         }
         let truncated = more || self.omitted > 0;
@@ -263,7 +266,7 @@ impl Lines {
 pub(super) async fn text(
     (mut file, len): (File, u64),
     mut chunk: Vec<u8>,
-    target: &str,
+    (target, recovered): (&str, Option<&str>),
     offset: i64,
     limit: usize,
     agent: bool,
@@ -277,6 +280,10 @@ pub(super) async fn text(
             .map_err(|_| ToolError::InvalidInput("offset is too large".into()))?
     };
     let mut page = Page::new(start, limit, agent);
+    if let Some(name) = recovered {
+        page.content = format!("[Read matching workspace path {}]\n", json!(name));
+        page.notice_bytes = page.content.len();
+    }
     let mut lines = Lines::default();
     let mut hash = blake3::Hasher::new();
     let mut n = chunk.len();
@@ -350,13 +357,30 @@ mod tests {
         for offset in [1, -2] {
             let open = || async { File::open(&path).await.unwrap() };
             let token = CancellationToken::new();
-            let (page, hash) = text((open().await, 13), vec![], "log", offset, 10, true, &token)
-                .await
-                .unwrap();
+            let (page, hash) = text(
+                (open().await, 13),
+                vec![],
+                ("log", None),
+                offset,
+                10,
+                true,
+                &token,
+            )
+            .await
+            .unwrap();
             assert_eq!(page.content, "1: first\n2: second\n");
             assert_eq!(hash, blake3::hash(b"first\nsecond\n").to_hex().to_string());
             assert!(matches!(
-                text((open().await, 128), vec![], "log", offset, 10, true, &token).await,
+                text(
+                    (open().await, 128),
+                    vec![],
+                    ("log", None),
+                    offset,
+                    10,
+                    true,
+                    &token
+                )
+                .await,
                 Err(ToolError::StaleFile(_))
             ));
         }

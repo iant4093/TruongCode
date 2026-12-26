@@ -34,6 +34,7 @@ use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutp
 
 use crate::path_guard::{guard_workspace_path, DenyFilter};
 
+mod alternate;
 mod budget;
 pub mod instructions;
 mod native_pdf;
@@ -241,6 +242,10 @@ impl Tool for ReadTool {
         {
             return Err(ToolError::InvalidInput("A native PDF read requires an agent and only path and native_pdf. For a page range, omit native_pdf.".into()));
         }
+        // Never substitute any spelling in a request for document access.
+        let ordinary = !["native_pdf", "pages", "page_char"]
+            .iter()
+            .any(|field| args.get(*field).is_some());
         let args: ReadArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
         let pages = PageRange::parse(args.pages.as_deref(), args.page_char)?;
@@ -265,7 +270,7 @@ impl Tool for ReadTool {
         // Validate the real (symlink-resolved) target before any permission
         // request: a workspace symlink that points outside is a containment
         // failure, not something a permission prompt can authorize.
-        let guarded = guard_workspace_path(ctx, &args.path)?;
+        let mut guarded = guard_workspace_path(ctx, &args.path)?;
         if args.native_pdf {
             guarded.check_document_read(ctx).await?;
         } else {
@@ -273,15 +278,13 @@ impl Tool for ReadTool {
                 .check_permission(ctx, PermissionAction::Read)
                 .await?;
         }
-        let resolved = guarded.logical.clone();
-        let read_path = guarded.canonical.clone();
-        let target = normalize_path(&resolved);
+        let requested = normalize_path(&guarded.logical);
 
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
         // A target may have been replaced while approval was pending.
-        if guard_workspace_path(ctx, &args.path)?.canonical != read_path {
+        if guard_workspace_path(ctx, &args.path)? != guarded {
             return Err(ToolError::InvalidInput(
                 "Read target changed during approval".into(),
             ));
@@ -289,16 +292,21 @@ impl Tool for ReadTool {
         if DenyFilter::new(ctx, PermissionAction::Read)?.blocked(&guarded) {
             return Err(ToolError::PermissionDenied {
                 action: PermissionAction::Read,
-                target,
+                target: requested,
             });
         }
+        let mut notice = None;
         if self.agent_pages {
-            let kind = match tokio::fs::metadata(&read_path).await {
+            let kind = match tokio::fs::metadata(&guarded.canonical).await {
                 Ok(kind) => kind,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    return Err(suggestions::missing(ctx, &resolved, &target).await);
+                    let recover = ordinary && !has_pdf_extension(&guarded.logical);
+                    let found = suggestions::missing(ctx, &guarded, &requested, recover).await?;
+                    guarded = found.actual;
+                    notice = Some(found.relative);
+                    found.metadata
                 }
-                Err(e) => return Err(read_error(&target, e)),
+                Err(e) => return Err(read_error(&requested, e)),
             };
             if kind.is_dir() {
                 if args.native_pdf {
@@ -307,7 +315,7 @@ impl Tool for ReadTool {
                 if pages.is_some() {
                     return Err(pdf_only());
                 }
-                let output = page::directory(&guarded, &target, offset, limit, ctx).await?;
+                let output = page::directory(&guarded, &requested, offset, limit, ctx).await?;
                 if guard_workspace_path(ctx, &args.path)? != guarded
                     || DenyFilter::new(ctx, PermissionAction::Read)?.blocked(&guarded)
                 {
@@ -319,10 +327,21 @@ impl Tool for ReadTool {
             }
             if !kind.is_file() {
                 return Err(ToolError::InvalidInput(format!(
-                    "Expected a regular file or directory: {target}"
+                    "Expected a regular file or directory: {requested}"
                 )));
             }
         }
+
+        let resolved = guarded.logical.clone();
+        let target = normalize_path(&resolved);
+        // Only the freshly approved path may be verified, tracked or returned.
+        let input = if notice.is_some() {
+            resolved
+                .to_str()
+                .ok_or_else(|| ToolError::NotFound(requested.clone()))?
+        } else {
+            &args.path
+        };
 
         // Sniff only the header. Stream text from this same file handle so
         // hashing, validation and the displayed page all see the same bytes.
@@ -334,10 +353,13 @@ impl Tool for ReadTool {
             .read_to_end(&mut bytes)
             .await
             .map_err(|e| read_error(&target, e))?;
+        if notice.is_some() && is_pdf_bytes(&bytes) {
+            return Err(ToolError::NotFound(requested));
+        }
         if args.native_pdf {
-            let slot = source.pdf_slot(ctx, &guarded, &args.path).await?;
+            let slot = source.pdf_slot(ctx, &guarded, input).await?;
             let output = native_pdf::read(file, bytes, &target, &ctx.cancel, slot).await?;
-            source.verify(ctx, &guarded, &args.path).await?;
+            source.verify(ctx, &guarded, input).await?;
             return Ok(output);
         }
         let page_requested = args.offset.is_some() || args.limit.is_some();
@@ -351,7 +373,7 @@ impl Tool for ReadTool {
                 _=ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),
                 result=reader.read_to_end(&mut bytes)=>result.map_err(|e|read_error(&target,e))?,
             };
-            source.verify(ctx, &guarded, &args.path).await?;
+            source.verify(ctx, &guarded, input).await?;
             return image_output(&resolved, &target, media_type, &bytes, page_requested);
         }
         if is_pdf_bytes(&bytes) {
@@ -360,7 +382,7 @@ impl Tool for ReadTool {
                 agent_budget: self.agent_pages,
                 ..PdfLimits::default()
             };
-            let slot = source.pdf_slot(ctx, &guarded, &args.path).await?;
+            let slot = source.pdf_slot(ctx, &guarded, input).await?;
             let output = read_pdf(
                 file,
                 bytes,
@@ -371,7 +393,7 @@ impl Tool for ReadTool {
                 slot,
             )
             .await?;
-            source.verify(ctx, &guarded, &args.path).await?;
+            source.verify(ctx, &guarded, input).await?;
             return Ok(output);
         }
         if has_pdf_extension(&resolved) {
@@ -383,14 +405,14 @@ impl Tool for ReadTool {
         let (output, hash) = page::text(
             (file, source.len()),
             bytes,
-            &target,
+            (&target, notice.as_deref()),
             offset,
             limit,
             self.agent_pages,
             &ctx.cancel,
         )
         .await?;
-        source.verify(ctx, &guarded, &args.path).await?;
+        source.verify(ctx, &guarded, input).await?;
         ctx.file_tracker.record(&resolved, &hash);
         publish_diagnostics(ctx, &resolved).await;
         Ok(output)

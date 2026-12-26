@@ -1,4 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { CommentField } from './CommentField';
+import type { CommentProject } from '../lib/commentFiles';
 import {
   MAX_QUOTE_COMMENT_CHARS,
   quoteSourceName,
@@ -7,7 +9,8 @@ import {
   type QuoteCommentAction,
 } from '../lib/messageQuotes';
 
-export function QuoteCommentEditor({ quote, disabled, spellcheck, onChange }: {
+export function QuoteCommentEditor({ quote, disabled, spellcheck, onChange, project }: {
+  project?: CommentProject;
   quote: MessageQuote;
   disabled: boolean;
   spellcheck: boolean;
@@ -57,7 +60,7 @@ export function QuoteCommentEditor({ quote, disabled, spellcheck, onChange }: {
       }}
       onPaste={(event) => event.stopPropagation()}
     >
-      <textarea
+      <CommentField project={project} commentKey={quote.id} limit={MAX_QUOTE_COMMENT_CHARS}
         ref={field}
         className="text-input"
         aria-label={'Comment on ' + quoteSourceName(quote.role, quote.detail) + ' quote'}

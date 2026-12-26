@@ -1335,11 +1335,12 @@ fn process_event(state: &mut StreamState, event: Event) {
     // provider's private error body. Sparse named events may omit the type.
     let header = match serde_json::from_str::<EventHeader>(&event.data) {
         Ok(header) => header,
-        // Unknown extensions and keep-alive events need not contain JSON.
-        Err(_) if !is_known_event(name) || name == "ping" => return,
+        // An explicit extension or ping can be opaque. A data-only frame
+        // defaults to "message" and its payload is the only event identity.
+        Err(_) if name == "ping" || (!implicit && !is_known_event(name)) => return,
         Err(error) => {
             state.private = true;
-            fail_decode(state, name, &error);
+            fail_decode(state, if implicit { "message" } else { name }, &error);
             return;
         }
     };
@@ -1355,6 +1356,10 @@ fn process_event(state: &mut StreamState, event: Event) {
         if header.error.is_some() || declared == Some("error") {
             state.invalidate_tools();
             process_known_event(state, "error", &event.data);
+        } else if implicit && kind.trim().is_empty() {
+            // With neither an event name nor a valid type this cannot be
+            // distinguished from a damaged tool update.
+            state.invalidate_tools();
         }
         return;
     }
@@ -1575,6 +1580,10 @@ fn parse_event<T: DeserializeOwned>(state: &mut StreamState, kind: &str, data: &
 }
 
 fn fail_decode(state: &mut StreamState, kind: &str, error: &serde_json::Error) {
+    // A late framing error must not erase the preceding terminal receipt.
+    if state.stop_reason.is_some() {
+        state.publish_usage();
+    }
     state.pending.push_back(Err(ProviderError::Decode {
         message: if state.private
             || (state.direct_blocks.is_some() && kind.starts_with("content_block_"))
@@ -1595,9 +1604,10 @@ fn fail_decode(state: &mut StreamState, kind: &str, error: &serde_json::Error) {
 
 fn handle_block_start(state: &mut StreamState, event: ContentBlockStartEvent) {
     let Some(block) = event.content_block else {
+        state.invalidate_tools();
         return;
     };
-    if block.error.is_some() || block.block_type == "error" {
+    if block.error.is_some() || block.block_type == "error" || block.block_type.trim().is_empty() {
         state.invalidate_tools();
         return;
     }
@@ -1702,9 +1712,10 @@ fn handle_block_start(state: &mut StreamState, event: ContentBlockStartEvent) {
 
 fn handle_block_delta(state: &mut StreamState, event: ContentBlockDeltaEvent) {
     let Some(delta) = event.delta else {
+        state.invalidate_tools();
         return;
     };
-    if delta.error.is_some() || delta.delta_type == "error" {
+    if delta.error.is_some() || delta.delta_type == "error" || delta.delta_type.trim().is_empty() {
         state.invalidate_tools();
         return;
     }
@@ -1728,10 +1739,11 @@ fn handle_block_delta(state: &mut StreamState, event: ContentBlockDeltaEvent) {
             }
         }
         "input_json_delta" => {
-            let (Some(index), Some(partial_json)) = (event.index, delta.partial_json) else {
+            let Some(index) = event.index else {
+                state.invalidate_tools();
                 return;
             };
-            if partial_json.is_empty() {
+            if delta.partial_json.as_ref().is_some_and(String::is_empty) {
                 return;
             }
             // Ignore unrelated deltas for unknown or server-side blocks.
@@ -1745,6 +1757,10 @@ fn handle_block_delta(state: &mut StreamState, event: ContentBlockDeltaEvent) {
                 return;
             }
             let Some(call_id) = state.active_tools.get(&index).cloned() else {
+                return;
+            };
+            let Some(partial_json) = delta.partial_json else {
+                state.invalidate_tools();
                 return;
             };
             state.pending.push_back(Ok(StreamChunk::ToolCallArgsDelta {

@@ -393,6 +393,7 @@ import {
 } from './lib/fileTabs';
 import { canPreviewSource, sourceFromRead, type DockRead, type FileSnapshot } from './lib/fileSnapshot';
 import type { TreePosition } from './lib/fileTree';
+import type { CommentProject } from './lib/commentFiles';
 import { filePaths } from './lib/filePathCopy';
 import { DockReadPanel, type DockFiles } from './components/DockFileTabs';
 import { diagnosticLocation, diagnosticSource, type DiagnosticTarget } from './lib/lspDiagnostic';
@@ -20203,6 +20204,28 @@ export function App() {
   const workerParent = useMemo(() => workerParentId(board),
     [board.workspacePath, board.activeSessionId, board.activeSession, board.sessions]);
   const primaryAvailable = primaryComposerAvailable(state, workerParent);
+  const commentOwner = useMemo(() => ({}), [board.workspacePath, board.activeSessionId, board.activeSession?.created_at,
+    board.agent, state.composerOwner, state.preferences.activeTabId, state.fileViewerFile, state.fileViewerWatch.seq]);
+  function commentProject(surface: 'quote' | 'review' | 'source'): CommentProject | undefined {
+    const workspace = board.workspacePath;
+    if (!workspace || workerParent !== null || (board.activeSession?.id ?? null) !== board.activeSessionId) return;
+    return {
+      workspace, owner: commentOwner,
+      current() {
+        const cur = ref.current;
+        if (!windowVisible() || !sameFileOwner(state, cur) || cur.board.agent !== state.board.agent ||
+            cur.board.workspacePath !== workspace || selectionTransition(cur) || quoteCommentLocked(cur) ||
+            cur.permissionPending || cur.board.permissions.length ||
+            (cur.board.activeSessionId && (cur.sessionUi.hidden.includes(cur.board.activeSessionId) ||
+              isSessionArchived(cur.sessionUi, cur.board.activeSessionId)))) return false;
+        if (surface === 'source') return currentFileContext() && !!cur.fileViewerFile &&
+          !cur.fileViewerDiagnosticWorkspace && !changedSources.current.has(cur.fileViewerFile);
+        if (surface === 'review') return dockTabOpen(cur.workspaceDock, 'review') && workbenchInputAvailable(cur) &&
+          cur.reviewRefreshKey === state.reviewRefreshKey && cur.reviewFile === state.reviewFile;
+        return primaryComposerAvailable(cur) && !dockCoversWorkbench(cur.workspaceDock) && !!editingQuoteComment(cur.quotes);
+      },
+    };
+  }
   const planSession = board.activeSessionId;
   const planCreated = board.activeSession?.created_at;
   const planWorkspace = board.workspacePath;
@@ -23344,6 +23367,7 @@ export function App() {
               onRevealReview={handleRevealReview}
               onRevealSource={handleRevealSource}
               quoteCommentLocked={quoteCommentLocked(state, workerParent)}
+              commentProject={primaryAvailable ? commentProject('quote') : undefined}
               onRemoveQuote={handleRemoveQuote}
               onClearQuotes={handleClearQuotes}
               mcpPromptHint={mcpPromptHint}
@@ -23670,6 +23694,7 @@ export function App() {
 
         <ReviewPanel
           key={dockScope && 'review-' + dockScope}
+          commentProject={reviewDockActive ? commentProject('review') : undefined}
           open={reviewDockActive}
           fileMemory={reviewFiles}
           draftMemory={reviewDrafts}
@@ -24076,6 +24101,7 @@ export function App() {
                   },
                   comments: {
                     items: fileComments,
+                    project: commentProject('source'),
                     reveal: state.fileViewerComment?.note,
                     draft: sourceOwner.session === null,
                     save: changeFileComments,

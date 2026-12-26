@@ -2947,6 +2947,73 @@ mod gateway_dispatch {
     }
 
     #[tokio::test]
+    async fn responses_namespace_cannot_dispatch_a_flat_tool_or_any_valid_siblings() {
+        let first = json!({"type":"function_call","id":"fc_a","call_id":"a","name":"record",
+            "arguments":"{\"n\":1}","status":"completed"});
+        for namespace in [json!("private-group"), json!(""), json!(false), Value::Null] {
+            let second = json!({"type":"function_call","id":"fc_b","call_id":"b","name":"record",
+                "namespace":namespace,"arguments":"{\"n\":2}","status":"completed"});
+            let terminal = json!({"type":"response.completed","response":{
+                "id":"resp_1","status":"completed","output":[first,second],
+                "usage":{"input_tokens":9,"output_tokens":7}
+            }});
+            let mut turns = vec![responses_turn(vec![terminal])];
+            turns.push(responses_turn(vec![json!({"type":"response.completed",
+                "response":{"status":"completed","output":[]}})]));
+            let server = MockServer::start(turns).await;
+            let adapter = provider(&format!("{}/v1/responses", server.base_url));
+            let session = Uuid::new_v4();
+            let store = Arc::new(InMemoryMessageStore::new());
+            let recorder = Arc::new(Record::default());
+            let model: ModelSpec = serde_json::from_value(json!({
+                "id":"gpt-4.1","provider":"openai","context_window":100000,"max_output":1024
+            }))
+            .unwrap();
+            let runner = AgentRunner::new(
+                AgentRunnerConfig::new(session, Arc::new(adapter), model, "test", store.clone())
+                    .with_tools(vec![recorder.clone()])
+                    .with_max_steps_per_turn(2),
+            );
+            let result = runner.run_turn("record two values").await;
+            let requests = server.requests();
+            let tools = requests[0].body["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0]["type"], "function");
+            assert_eq!(tools[0]["name"], "record");
+            assert!(tools[0].get("namespace").is_none());
+            let messages = store.load_messages(session).unwrap();
+            assert!(messages.iter().flat_map(|m| &m.parts).any(|part| matches!(
+                part,
+                MessagePart::StepMeta {
+                    input_tokens: 9,
+                    output_tokens: 7,
+                    ..
+                }
+            )));
+            if namespace.is_null() {
+                assert!(result.is_ok());
+                assert_eq!(requests.len(), 2);
+                let values = recorder.0.lock().unwrap();
+                assert_eq!(values.len(), 2);
+                assert!(values.contains(&json!({"n":1})) && values.contains(&json!({"n":2})));
+            } else {
+                assert!(recorder.0.lock().unwrap().is_empty());
+                assert_eq!(requests.len(), 1);
+                assert!(matches!(result,
+                    Err(AgentError::Provider(ProviderError::Stream { message })) if !message.contains("private")
+                ));
+                assert!(!format!("{messages:?}").contains("private"));
+                assert!(!messages.iter().flat_map(|m| &m.parts).any(|part| matches!(
+                    part,
+                    MessagePart::ToolCall { .. }
+                        | MessagePart::ToolResult { .. }
+                        | MessagePart::ProviderReplay(_)
+                )));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn staged_calls_cannot_run_from_just_a_sentinel_or_an_ignored_continuation() {
         for reason in [Value::Null, json!(" "), json!("indeterminate")] {
             check(json!("{\"n\":2}"), None, reason, None).await;

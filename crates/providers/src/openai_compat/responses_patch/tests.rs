@@ -94,6 +94,8 @@ fn only_verified_responses_models_and_the_active_patch_schema_get_lark() {
         req.model_id = id.into();
         let (_, protocol, body) = native.prepare(&req, false).unwrap();
         assert_eq!(body["tools"][0]["type"], "function");
+        assert!(body["tools"][0].get("namespace").is_none());
+        assert!(body["tools"][1].get("namespace").is_none());
         assert_eq!(body["tools"][1], tool());
         assert_eq!(body["tools"][1]["format"]["syntax"], "lark");
         assert!(body["tools"][1].get("parameters").is_none());
@@ -483,6 +485,46 @@ fn conflicting_or_untrusted_items_reject_the_entire_parallel_batch_and_keep_usag
         matches!(&decoder(&legacy).event(&completed(json!([forged]))).unwrap()[0],
         StreamChunk::ToolCallStart {name,..} if name==NAME)
     );
+}
+
+#[test]
+fn patch_input_updates_cannot_change_the_namespace_of_a_mixed_batch() {
+    for update in [
+        json!({"type":"response.custom_tool_call_input.delta","delta":INPUT}),
+        json!({"type":"response.custom_tool_call_input.done","input":INPUT}),
+    ] {
+        for namespace in [Value::Null, json!(""), json!("private-group"), json!(1)] {
+            let mut stream = decoder(&request());
+            let first = json!({"type":"response.output_item.done","output_index":0,"item":read()});
+            assert!(stream.event(&first).unwrap().is_empty());
+            assert!(stream.event(&added(1)).unwrap().is_empty());
+            let mut event = update.clone();
+            event["item_id"] = json!("ctc_1");
+            event["output_index"] = json!(1);
+            event["namespace"] = namespace.clone();
+            let mut item = patch();
+            item["namespace"] = Value::Null;
+            let terminal = completed(json!([read(), item]));
+            if namespace.is_null() {
+                assert!(stream.event(&event).unwrap().is_empty());
+                let chunks = stream.event(&terminal).unwrap();
+                assert_eq!(
+                    chunks
+                        .iter()
+                        .filter(|chunk| matches!(chunk, StreamChunk::ToolCallStart { .. }))
+                        .count(),
+                    2
+                );
+                assert!(
+                    matches!(chunks.last(), Some(StreamChunk::Done { stop_reason }) if stop_reason=="tool_calls")
+                );
+            } else {
+                let error = stream.event(&event).unwrap_err();
+                assert!(!error.contains("private"));
+                assert!(stream.event(&terminal).is_err());
+            }
+        }
+    }
 }
 
 #[test]

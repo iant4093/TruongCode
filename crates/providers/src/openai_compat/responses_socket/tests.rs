@@ -439,6 +439,48 @@ fn check_tail(body: &Value, id: &str, call: &str) {
 }
 
 #[tokio::test]
+async fn namespaced_socket_call_rejects_siblings_and_cannot_resume_or_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = url(&listener);
+    let worker = tokio::spawn(async move {
+        let mut socket = open(&listener).await;
+        let body = incoming(&mut socket).await;
+        assert_eq!(body["tools"][0]["name"], "read");
+        assert!(body["tools"][0].get("namespace").is_none());
+        let mut other = function("b");
+        other["namespace"] = json!("private-group");
+        let mut event = completed("resp_bad", json!([function("a"), other]));
+        event["response"]["usage"] = json!({"input_tokens":12,"output_tokens":4});
+        send(&mut socket, event, &body["stream_id"]).await;
+        assert!(matches!(
+            timeout(LIMIT, socket.next()).await.unwrap(),
+            None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+        ));
+
+        let mut fresh = open(&listener).await;
+        let body = incoming(&mut fresh).await;
+        let mut call = function("c");
+        call["namespace"] = Value::Null;
+        send(
+            &mut fresh,
+            completed("resp_fresh", json!([call])),
+            &body["stream_id"],
+        )
+        .await;
+    });
+    let provider = client();
+    let request = tool_request(Uuid::new_v4());
+    let stream = begin(&provider, &endpoint, request.clone()).await;
+    let chunks: Vec<_> = timeout(LIMIT, stream.collect()).await.unwrap();
+    assert!(matches!(&chunks[..], [
+        Ok(StreamChunk::Usage(usage)), Err(ProviderError::Stream { .. })
+    ] if usage.input_tokens == 12 && usage.output_tokens == 4));
+    assert!(!format!("{chunks:?}").contains("private"));
+    run_calls(&provider, &endpoint, &request).await;
+    timeout(LIMIT, worker).await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn successive_tool_results_send_only_the_suffix_and_recover_the_exact_full_request_once() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = url(&listener);

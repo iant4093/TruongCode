@@ -8,6 +8,7 @@ import {
   type SourceComment, type SourceCommentActions, type SourceRange,
 } from '../lib/sourceComments';
 import { CHANGED_SOURCE_COMMENT } from '../lib/sourceCommentStorage';
+import { CommentField } from './CommentField';
 
 export function useSourceFingerprint(file: WorkspaceFileContent, enabled: boolean, initial?: string): string | null {
   const [confirmed, setConfirmed] = useState(() => initial ? { file, value: initial } : null);
@@ -211,7 +212,9 @@ export function SourceComments({
               <label className="source-comment-label" htmlFor={sectionId + '-input'}>
                 {editor.creating ? 'Comment on ' : 'Edit comment on '}{sourceLineLabel(draft).toLowerCase()}
               </label>
-              <textarea className="source-comment-input" id={sectionId + '-input'} data-source-focus="editor"
+              <CommentField project={busy || outdated ? undefined : actions.project}
+                commentKey={draft.id} limit={MAX_REVIEW_COMMENT_BODY}
+                className="source-comment-input" id={sectionId + '-input'} data-source-focus="editor"
                 rows={3} value={draft.body} readOnly={saving} aria-invalid={over} aria-describedby={sectionId + '-hint'}
                 onChange={(event) => {
                   setEditor({ ...editor, note: { ...draft, body: event.currentTarget.value } });

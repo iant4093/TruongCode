@@ -2836,6 +2836,39 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
+.composer-popup.comment-files {
+  position: fixed;
+  z-index: 1500;
+  right: auto;
+  box-sizing: border-box;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.comment-files .composer-popup-row.is-active {
+  background: color-mix(in srgb, var(--text-primary) 10%, transparent);
+}
+
+.comment-files .composer-popup-row { scroll-margin-bottom: 26px; }
+
+.comment-files-help {
+  flex: none;
+  position: sticky;
+  bottom: -4px;
+  padding: 5px 8px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-omnibar);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+.comment-files[data-compact] .comment-files-help,
+.quote-comment-editor:has([data-comment-files]) .quote-comment-hint {
+  display: none;
+}
+
 .composer-popup.prompt-history {
   position: fixed;
   z-index: 75;

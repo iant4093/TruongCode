@@ -4486,6 +4486,428 @@ async fn missing_agent_read(h: &Harness, path: &str) -> String {
 }
 
 #[tokio::test]
+async fn read_alternate_uses_the_actual_approved_file_for_text_tracking_and_image_delivery() {
+    let mut h = Harness::new(AgentMode::Build);
+    let contents = "alpha\nbeta\ngamma\n";
+    h.write_fixture("src/Cafe\u{301}\u{a0}Ian’s.txt", contents);
+    h.ctx.working_dir = h.root().join("src");
+    let requested = h.resolve("Café Ian's.txt");
+    let actual = std::fs::read_dir(&h.ctx.working_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let lsp = h.enable_lsp();
+    let out = ReadTool::for_agent()
+        .execute(
+            json!({"path":"Café Ian's.txt","offset":2,"limit":1}),
+            &h.ctx,
+        )
+        .await
+        .unwrap();
+    let name = normalize_path(&actual);
+    assert_eq!(out.metadata["path"], name);
+    assert!(out
+        .content
+        .contains(actual.file_name().unwrap().to_str().unwrap()));
+    assert!(out.content.contains("2: beta\n"));
+    assert!(!out.content.contains("alpha") && !out.content.contains("gamma"));
+    assert_eq!(out.metadata["next_offset"], 3);
+    assert_eq!(
+        h.tracker.get(&actual).unwrap().hash,
+        hash_of(contents.as_bytes())
+    );
+    assert!(h.tracker.get(&requested).is_none());
+    assert_eq!(lsp.calls(), [actual]);
+    assert_eq!(
+        h.permissions.requests(),
+        [
+            (PermissionAction::Read, normalize_path(&requested)),
+            (PermissionAction::Read, normalize_path(&h.ctx.working_dir)),
+            (PermissionAction::Read, name),
+        ]
+    );
+    assert!(!requested.exists());
+
+    let photo = h.write_fixture(
+        "src/Screenshot 6.32\u{202f}PM.png",
+        image_fixture(PNG_2X2_RED_B64),
+    );
+    let image = ReadTool::for_agent()
+        .execute(json!({"path":"Screenshot 6.32 PM.png"}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(image.metadata["path"], normalize_path(&photo));
+    assert!(image.content.contains("Screenshot 6.32\u{202f}PM.png"));
+    assert_eq!(image.images[0].data, PNG_2X2_RED_B64);
+    assert_eq!(
+        h.permissions.requests().last().unwrap().1,
+        normalize_path(&photo)
+    );
+    assert!(h.tracker.get(&photo).is_none());
+}
+
+#[tokio::test]
+async fn read_alternate_denials_and_protected_paths_never_disclose_a_match() {
+    struct NoListing {
+        expected: String,
+        parent: String,
+    }
+    #[async_trait]
+    impl PermissionRequester for NoListing {
+        async fn request(
+            &self,
+            req: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            if req.target == self.expected {
+                return Ok(PermissionDecision::Allow);
+            }
+            assert_eq!(req.target, self.parent, "the candidate must stay private");
+            Ok(PermissionDecision::Deny)
+        }
+    }
+    let mut blocked = Harness::new(AgentMode::Build);
+    let path = blocked.write_fixture("notes/Ian’s.txt", "PRIVATE");
+    let expected = normalize_path(&blocked.resolve("notes/Ian's.txt"));
+    blocked.ctx.permission_requester = Arc::new(NoListing {
+        expected: expected.clone(),
+        parent: normalize_path(&blocked.resolve("notes")),
+    });
+    assert_eq!(
+        missing_agent_read(&blocked, "notes/Ian's.txt").await,
+        expected
+    );
+    assert!(blocked.tracker.get(&path).is_none());
+
+    for requested in [
+        "hidden/.Ian's.txt",
+        ".local/Ian's.txt",
+        "credentials/Ian's.txt",
+        "Ian's.pem",
+        "Ian's.env.txt",
+    ] {
+        let h = Harness::new(AgentMode::Plan);
+        let actual = h.write_fixture(&requested.replace('\'', "‘"), "PRIVATE");
+        let miss = missing_agent_read(&h, requested).await;
+        assert_eq!(miss, normalize_path(&h.resolve(requested)));
+        assert!(h
+            .permissions
+            .requests()
+            .iter()
+            .all(|(_, p)| *p != normalize_path(&actual)));
+        assert!(h.tracker.get(&actual).is_none());
+    }
+
+    for rule in ["docs/Ian's.txt", "docs/Ian’s.txt", "docs/"] {
+        let h = Harness::new(AgentMode::Explore);
+        h.write_fixture(".gitignore", rule);
+        let actual = h.write_fixture("docs/Ian’s.txt", "PRIVATE");
+        let miss = missing_agent_read(&h, "docs/Ian's.txt").await;
+        assert_eq!(miss, normalize_path(&h.resolve("docs/Ian's.txt")));
+        assert!(h
+            .permissions
+            .requests()
+            .iter()
+            .all(|(_, p)| *p != normalize_path(&actual)));
+        assert!(h.tracker.get(&actual).is_none());
+    }
+
+    let h = Harness::new(AgentMode::Build);
+    let actual = h.write_fixture("docs/Copy\u{a0}1.txt", "PRIVATE");
+    h.permissions.deny_target_containing("Copy\u{a0}1.txt");
+    let requested = "docs/Copy 1.txt";
+    let miss = missing_agent_read(&h, requested).await;
+    assert_eq!(miss, normalize_path(&h.resolve(requested)));
+    assert_eq!(
+        h.permissions.requests().last().unwrap().1,
+        normalize_path(&actual)
+    );
+    assert!(h.tracker.get(&actual).is_none());
+    assert!(!h.exists(requested));
+}
+
+#[tokio::test]
+async fn read_alternate_never_converts_an_exact_denial_document_page_or_direct_read() {
+    let h = Harness::new(AgentMode::Build);
+    let actual = h.write_fixture("Ian’s.log", "SECRET");
+    let requested = "Ian's.log";
+    assert!(matches!(
+        ReadTool::new()
+            .execute(json!({"path":requested}), &h.ctx)
+            .await,
+        Err(ToolError::NotFound(_))
+    ));
+    let tool = ReadTool::for_agent();
+    for args in [
+        json!({"path":requested, "native_pdf":true}),
+        json!({"path":requested, "pages":"1"}),
+        json!({"path":requested, "pages":"1", "page_char":2}),
+    ] {
+        assert!(matches!(
+            tool.execute(args, &h.ctx).await,
+            Err(ToolError::NotFound(_))
+        ));
+    }
+    assert!(h.tracker.get(&actual).is_none());
+    h.write_fixture("Ian’s.pdf", "SECRET");
+    h.write_fixture("Ian’s.bin", "%PDF-1.4\nSECRET");
+    for path in ["Ian's.pdf", "Ian's.bin"] {
+        assert!(!missing_agent_read(&h, path).await.contains("SECRET"));
+    }
+    h.write_fixture(requested, "exact");
+    let exact = tool
+        .execute(json!({"path":requested}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(exact.content, "1: exact\n");
+    h.permissions.deny_target_containing(requested);
+    let n = h.permissions.requests().len();
+    assert!(matches!(
+        tool.execute(json!({"path":requested}), &h.ctx).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    assert_eq!(h.permissions.requests().len(), n + 1);
+    assert!(h.tracker.get(&actual).is_none());
+}
+
+#[tokio::test]
+async fn read_alternate_requires_unique_case_sensitive_equivalence_and_a_complete_listing() {
+    for different in [
+        "Docs\u{a0}v1.txt",
+        "docs\u{2009}v1.txt",
+        "docs ｖ1.txt",
+        "docs v1.md",
+    ] {
+        let h = Harness::new(AgentMode::Explore);
+        let actual = h.write_fixture(different, "PRIVATE");
+        let miss = missing_agent_read(&h, "docs v1.txt").await;
+        assert!(!miss.contains("PRIVATE"));
+        assert!(h.tracker.get(&actual).is_none());
+    }
+    for second in ["file", "ignored", "folder"] {
+        let h = Harness::new(AgentMode::Explore);
+        h.write_fixture("docs\u{a0}v1.txt", "one");
+        let other = "docs\u{202f}v1.txt";
+        if second == "folder" {
+            std::fs::create_dir(h.resolve(other)).unwrap();
+        } else {
+            h.write_fixture(other, "two");
+        }
+        if second == "ignored" {
+            h.write_fixture(".ignore", other);
+        }
+        let requested = "docs v1.txt";
+        assert_eq!(
+            missing_agent_read(&h, requested).await,
+            normalize_path(&h.resolve(requested))
+        );
+        assert!(h
+            .permissions
+            .requests()
+            .iter()
+            .all(|(_, path)| !path.contains(['\u{a0}', '\u{202f}'])));
+    }
+    let h = Harness::new(AgentMode::Plan);
+    let actual = h.write_fixture("docs\u{a0}v1.txt", "PRIVATE");
+    for n in 0..512 {
+        h.write_fixture(&format!("entry{n}"), "");
+    }
+    assert!(!missing_agent_read(&h, "docs v1.txt")
+        .await
+        .contains("PRIVATE"));
+    assert!(h.tracker.get(&actual).is_none());
+}
+
+#[tokio::test]
+async fn read_alternate_reserves_the_notice_before_paging_or_omitting_an_oversized_row() {
+    use opencode_core::agent::{MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES};
+    let h = Harness::new(AgentMode::Plan);
+    let tool = ReadTool::for_agent();
+    let path = "notes/Ian's.txt";
+    let actual = "notes/Ian’s.txt";
+    h.write_fixture(actual, "line\n".repeat(MAX_TOOL_OUTPUT_LINES + 3));
+    let out = tool.execute(json!({"path":path}), &h.ctx).await.unwrap();
+    assert_eq!(out.content.lines().count(), MAX_TOOL_OUTPUT_LINES);
+    assert!(out
+        .content
+        .starts_with("[Read matching workspace path \"notes/Ian’s.txt\"]"));
+    assert!(!out.content.contains(&normalize_path(h.root())));
+    assert_eq!(out.metadata["next_offset"], MAX_TOOL_OUTPUT_LINES - 1);
+    let tail = tool
+        .execute(
+            json!({"path":path,"offset":out.metadata["next_offset"]}),
+            &h.ctx,
+        )
+        .await
+        .unwrap();
+    assert!(tail
+        .content
+        .contains(&format!("{}: line", MAX_TOOL_OUTPUT_LINES - 1)));
+    assert!(!tail.truncated);
+    h.write_fixture(
+        actual,
+        format!("{}\nlast\n", "y".repeat(MAX_TOOL_OUTPUT_BYTES - 108)),
+    );
+    let long = tool.execute(json!({"path":path}), &h.ctx).await.unwrap();
+    assert!(long.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+    assert_eq!(long.metadata["lines_omitted"], 1);
+    assert!(long.content.contains("2: last\n"));
+    h.write_fixture(actual, "");
+    let empty = tool.execute(json!({"path":path}), &h.ctx).await.unwrap();
+    assert!(empty.content.contains("notes/Ian’s.txt") && empty.content.contains("[End of file."));
+}
+
+#[tokio::test]
+async fn read_alternate_rechecks_spelling_policy_and_file_during_permission_changes() {
+    struct DuringApproval {
+        parent: PathBuf,
+        effect: &'static str,
+        cancel: CancellationToken,
+        seen: AtomicBool,
+    }
+    const REQUESTED: &str = "Copy 1.txt";
+    const ALTERNATE: &str = "Copy\u{202f}1.txt";
+    #[async_trait]
+    impl PermissionRequester for DuringApproval {
+        fn is_explicitly_denied(&self, _: PermissionAction, target: &str) -> bool {
+            self.seen.load(Ordering::SeqCst)
+                && match self.effect {
+                    "deny_candidate" => target.ends_with(ALTERNATE),
+                    "deny_original" => target.ends_with(REQUESTED),
+                    _ => false,
+                }
+        }
+        async fn request(
+            &self,
+            req: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            let candidate = self.parent.join(ALTERNATE);
+            if req.target == normalize_path(&candidate) {
+                assert!(
+                    !self.seen.swap(true, Ordering::SeqCst),
+                    "asked about a stale candidate again"
+                );
+                match self.effect {
+                    "exact" => std::fs::write(self.parent.join(REQUESTED), "exact").unwrap(),
+                    "ambiguous" => {
+                        std::fs::write(self.parent.join("Copy\u{a0}1.txt"), "other").unwrap()
+                    }
+                    "ignored" => std::fs::write(self.parent.join(".gitignore"), ALTERNATE).unwrap(),
+                    "new_rule" => std::fs::write(self.parent.join(".ignore"), ALTERNATE).unwrap(),
+                    "replaced" => std::fs::write(candidate, "REPLACED FILE").unwrap(),
+                    "same_size" => {
+                        let times = candidate.metadata().unwrap();
+                        std::fs::rename(&candidate, self.parent.join("first-version")).unwrap();
+                        std::fs::write(&candidate, "CHANGED").unwrap();
+                        let file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(candidate)
+                            .unwrap();
+                        let stamp =
+                            std::fs::FileTimes::new().set_modified(times.modified().unwrap());
+                        #[cfg(windows)]
+                        let stamp = {
+                            use std::os::windows::fs::FileTimesExt;
+                            stamp.set_created(times.created().unwrap())
+                        };
+                        file.set_times(stamp).unwrap();
+                    }
+                    "cancel" => self.cancel.cancel(),
+                    #[cfg(unix)]
+                    "link" => {
+                        std::fs::remove_file(&candidate).unwrap();
+                        std::os::unix::fs::symlink(self.parent.join("secret"), candidate).unwrap();
+                    }
+                    "deny_candidate" | "deny_original" => {}
+                    _ => unreachable!(),
+                }
+            }
+            Ok(PermissionDecision::Allow)
+        }
+    }
+    for effect in [
+        "exact",
+        "ambiguous",
+        "ignored",
+        "new_rule",
+        "replaced",
+        "same_size",
+        "cancel",
+        "deny_candidate",
+        "deny_original",
+        #[cfg(unix)]
+        "link",
+    ] {
+        let mut h = Harness::new(AgentMode::Build);
+        let path = h.write_fixture(ALTERNATE, "PRIVATE");
+        h.write_fixture("secret", "DO NOT READ");
+        h.write_fixture(".gitignore", "other");
+        let permissions = Arc::new(DuringApproval {
+            parent: h.root().to_owned(),
+            effect,
+            cancel: h.ctx.cancel.clone(),
+            seen: AtomicBool::new(false),
+        });
+        h.ctx.permission_requester = permissions.clone();
+        let err = ReadTool::for_agent()
+            .execute(json!({"path":REQUESTED}), &h.ctx)
+            .await
+            .unwrap_err();
+        assert!(permissions.seen.load(Ordering::SeqCst), "{effect}");
+        if effect == "cancel" {
+            assert!(matches!(err, ToolError::Cancelled));
+        } else {
+            assert!(
+                matches!(err, ToolError::NotFound(ref message) if *message==normalize_path(&h.resolve(REQUESTED))),
+                "{effect}: {err}"
+            );
+        }
+        assert!(h.tracker.get(&path).is_none());
+        assert!(h.tracker.get(&h.resolve(REQUESTED)).is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_alternate_never_follows_or_ignores_equivalent_links() {
+    use std::os::unix::fs::symlink;
+    let outside = tempfile::tempdir().unwrap();
+    let external = outside.path().join("file");
+    std::fs::write(&external, "PRIVATE").unwrap();
+    for variant in ["external", "internal", "ambiguous", "parent"] {
+        let h = Harness::new(AgentMode::Plan);
+        let file = h.write_fixture("src/secret", "PRIVATE");
+        let actual = h.resolve("src/Copy\u{a0}1.txt");
+        let mut request = "src/Copy 1.txt";
+        match variant {
+            "external" => symlink(&external, &actual).unwrap(),
+            "internal" => symlink(&file, &actual).unwrap(),
+            "ambiguous" => {
+                symlink(&external, &actual).unwrap();
+                h.write_fixture("src/Copy\u{202f}1.txt", "ignored");
+            }
+            "parent" => {
+                symlink(h.resolve("src"), h.resolve("alias")).unwrap();
+                std::fs::write(&actual, "PRIVATE").unwrap();
+                request = "alias/Copy 1.txt";
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            missing_agent_read(&h, request).await,
+            normalize_path(&h.resolve(request))
+        );
+        assert!(h
+            .permissions
+            .requests()
+            .iter()
+            .all(|(_, name)| !name.contains(['\u{a0}', '\u{202f}'])));
+        assert!(h.tracker.get(&actual).is_none());
+    }
+}
+
+#[tokio::test]
 async fn read_hints_rank_names_and_point_to_the_first_missing_directory() {
     let h = Harness::new(AgentMode::Plan);
     for name in [

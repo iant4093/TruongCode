@@ -32,6 +32,14 @@ export function useFileViewerKeys(options: ViewerKeys) {
       // The T32 Open-in overflow uses the shared T27 context menu: while that
       // menu is open it owns Escape/Tab/arrows and restores focus itself.
       if (getContextMenuRequest() !== null) return;
+      // The source comment is inside this modal. Give the focused field
+      // one Escape to dismiss a path list and a plain Tab to accept a row.
+      if (!current.fullscreen && !current.expandedVideo?.current &&
+          !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+          event.target instanceof HTMLTextAreaElement && event.target === document.activeElement &&
+          event.target.closest('[data-source-editor]') && current.panel.current?.contains(event.target) &&
+          (event.key === 'Escape' && event.target.dataset.commentFiles ||
+            event.key === 'Tab' && event.target.dataset.commentFiles === 'ready')) return;
       const entry = current.expandedVideo?.current;
       const video = entry?.surface.isConnected && current.panel.current?.contains(entry.surface) ? entry : null;
       if (!current.fullscreen && !video) {

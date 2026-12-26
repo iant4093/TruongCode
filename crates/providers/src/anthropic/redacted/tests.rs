@@ -1122,10 +1122,110 @@ async fn unknown_anthropic_events_cannot_hide_errors_and_release_a_staged_tool()
 }
 
 #[tokio::test]
+async fn malformed_anthropic_envelopes_cannot_confirm_earlier_tools_or_publish_replay() {
+    let req = request(MODEL);
+    for provider in [
+        client("anthropic", BASE, KEY),
+        client("alias", "https://example.invalid", KEY),
+    ] {
+        for name in ["", "message", "content_block_start", "content_block_delta"] {
+            let corrupt = Event {
+                event: name.into(),
+                data: format!(r#"{{"type":"content_block_start","error":"{SECRET}""#),
+                ..Default::default()
+            };
+            let mut frames = vec![tool(1, "call-1"), corrupt.clone(), end(1)];
+            frames.extend(stop("tool_use"));
+            let chunks = decode(&provider, &req, frames).await;
+            assert!(matches!(
+                &chunks[..],
+                [
+                    Ok(StreamChunk::ToolCallStart { .. }),
+                    Err(ProviderError::Decode { .. })
+                ]
+            ));
+            assert!(!format!("{chunks:?}").contains(SECRET));
+
+            let mut frames = Vec::from(hidden(0, SECRET));
+            let [delta, stop] = stop("tool_use");
+            frames.extend([tool(1, "call-1"), end(1), delta, corrupt, stop]);
+            let chunks = decode(&provider, &req, frames).await;
+            assert!(matches!(&chunks[..], [
+                Ok(StreamChunk::ToolCallStart { call_id, .. }),
+                Ok(StreamChunk::Usage(usage)), Err(ProviderError::Decode { .. })
+            ] if call_id=="call-1" && usage.output_tokens==12));
+            assert!(!format!("{chunks:?}").contains(SECRET));
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_anthropic_block_payloads_invalidate_the_batch_and_drain_only_receipts() {
+    let req = request(MODEL);
+    for provider in [
+        client("anthropic", BASE, KEY),
+        client("alias", "https://example.invalid", KEY),
+    ] {
+        for (name, payload) in [
+            ("", json!({"index":1})),
+            ("message", json!({"type":null,"index":1})),
+            ("", json!({"type":" ","index":1})),
+            ("message", json!({"type":1,"index":1})),
+            ("content_block_start", json!({"index":2})),
+            (
+                "content_block_start",
+                json!({"index":2,"content_block":{"type":" "}}),
+            ),
+            (
+                "message",
+                json!({"type":"content_block_start","content_block":null,"index":2}),
+            ),
+            ("content_block_delta", json!({"index":1})),
+            (
+                "content_block_delta",
+                json!({"index":1,"delta":{"type":""}}),
+            ),
+            (
+                "",
+                json!({"type":"content_block_delta","delta":null,"index":1}),
+            ),
+            (
+                "content_block_delta",
+                json!({"index":1,"delta":{"type":"input_json_delta"}}),
+            ),
+            (
+                "message",
+                json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":SECRET}}),
+            ),
+        ] {
+            let mut frames = Vec::from(hidden(0, SECRET));
+            frames.extend([
+                tool(1, "call-1"),
+                event(name, payload),
+                args(1, SECRET),
+                end(1),
+                tool(2, "call-2"),
+                end(2),
+            ]);
+            frames.extend(stop("tool_use"));
+            let chunks = decode(&provider, &req, frames).await;
+            assert_rejected_batch(&chunks);
+            assert!(!format!("{chunks:?}").contains(SECRET));
+        }
+    }
+}
+
+#[tokio::test]
 async fn anthropic_data_only_events_and_sparse_named_events_still_complete() {
     let provider = client("anthropic", BASE, KEY);
     for unnamed in ["", "message"] {
         let frames = vec![
+            Event {
+                event: "ping".into(),
+                data: "keep-alive".into(),
+                ..Default::default()
+            },
+            event(unnamed, json!({"type":"ping"})),
             event(
                 "future_event",
                 json!({"type":"future_payload","error":null,"note":SECRET}),

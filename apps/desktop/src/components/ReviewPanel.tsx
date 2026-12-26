@@ -222,8 +222,11 @@ import { getContextMenuRequest, showContextMenu } from './ContextMenu';
 import { fileTargetLabel, reviewFileTarget, type FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
 import { Spinner } from './ui';
+import { CommentField } from './CommentField';
+import type { CommentProject } from '../lib/commentFiles';
 
 export interface ReviewPanelProps {
+  commentProject?: CommentProject;
   /** Whether the Review tab is showing (kept mounted; hidden while inactive). */
   open: boolean;
   /** Active workspace session; `null` on a fresh draft thread. */
@@ -337,6 +340,7 @@ function horizontallyScrollable(pane: HTMLElement): boolean {
 
 export function ReviewPanel({
   open,
+  commentProject,
   sessionId,
   sessionCreatedAt,
   fileMemory,
@@ -987,6 +991,7 @@ export function ReviewPanel({
     [canOpenFile, selected, selectedAnchors, selectedCollapsed, confirmDeleteId,
       review, workspace, sessionId, source, base, whitespaceActive, displayRefresh, refreshKey, reloadKey]);
   const discarded = useReviewDraftUndo(draftScope, composer, allComments, textareaRef);
+  const commentOwner = useMemo(() => ({}), [draftScope, commentProject?.owner]);
 
   const frame = useMemo(() => canOpenFile && selected && review ? {
     view, native, single: !!fileRequest, review, file: selected, displayDiff,
@@ -2081,7 +2086,10 @@ export function ReviewPanel({
             {active.detailLabel}
           </span>
         </div>
-        <textarea
+        <CommentField
+          project={open && !savingComment && draftScope && commentProject?.workspace === workspace && commentProject
+            ? { ...commentProject, owner: commentOwner } : undefined}
+          commentKey={active.targetKey} limit={MAX_REVIEW_COMMENT_BODY}
           ref={textareaRef}
           className="review-comment-input"
           data-review-comment-input

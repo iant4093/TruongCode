@@ -112,6 +112,12 @@ impl Item {
     }
 
     fn bind_call(&mut self, value: &Value) -> Result<(), String> {
+        // We advertise only flat tools. A namespace changes the identity
+        // even if the name matches a local function or custom patch. Check
+        // every argument update as well as item and terminal snapshots.
+        if !value["namespace"].is_null() {
+            return Err(INVALID.into());
+        }
         for (key, slot) in [("name", &mut self.name), ("call_id", &mut self.call_id)] {
             if let Some(field) = value.get(key) {
                 bind(slot, field.as_str().ok_or(INVALID)?)?;
@@ -926,6 +932,54 @@ mod tests {
         mixed["response"]["usage"] = json!({"output_tokens":5});
         assert!(decoder.event(&mixed).is_err());
         assert!(decoder.error_usage(&mixed).is_empty());
+    }
+
+    #[test]
+    fn flat_function_identity_cannot_acquire_a_namespace_mid_stream() {
+        let opened = json!({"type":"response.output_item.added","output_index":0,
+            "item":call("fc","call","")});
+        let output = call("fc", "call", "{}");
+        let done = completed(json!([output]));
+        for namespace in [
+            Value::Null,
+            json!(""),
+            json!("private-group"),
+            json!(false),
+            json!({"name":"private-group"}),
+        ] {
+            for mut event in [
+                opened.clone(),
+                json!({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{}"}),
+                json!({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{}"}),
+                json!({"type":"response.output_item.done","item":output}),
+                done.clone(),
+            ] {
+                let mut decoder = Decoder::default();
+                if event != opened {
+                    assert!(decoder.event(&opened).unwrap().is_empty());
+                }
+                if event.get("item").is_some() {
+                    event["item"]["namespace"] = namespace.clone();
+                } else if event == done {
+                    event["response"]["output"][0]["namespace"] = namespace.clone();
+                } else {
+                    event["namespace"] = namespace.clone();
+                }
+                let result = decoder.event(&event);
+                if namespace.is_null() {
+                    let mut chunks = result.unwrap();
+                    if chunks.is_empty() {
+                        chunks = decoder.event(&done).unwrap();
+                    }
+                    assert!(matches!(&chunks[..], [
+                        ToolCallStart { call_id, .. }, ToolCallArgsDelta { .. }, Done { .. }
+                    ] if call_id=="call"));
+                } else {
+                    assert!(!result.unwrap_err().contains("private-group"));
+                    assert!(decoder.event(&done).is_err());
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // Saved notes keep a file fingerprint and line numbers. The source itself is
 // only read from the displayed file when the user adds a note to the prompt.
 import type { WorkspaceFileContent } from '../contract';
+import type { CommentProject } from './commentFiles';
 import { validTabPath } from './fileTabs';
 import {
   fileQuoteDetail, MAX_FILE_CONTEXT_CHARS, normalizeQuoteDetail, normalizeQuoteTextForSource, type QuoteDraft,
@@ -32,6 +33,7 @@ export interface SourceOwner {
 export type StoredSourceComment = SourceOwner & SourceComment;
 
 export interface SourceCommentActions {
+  project?: CommentProject;
   draft: boolean;
   items: readonly SourceComment[];
   /** A single verified initial location, never restored from file tabs. */

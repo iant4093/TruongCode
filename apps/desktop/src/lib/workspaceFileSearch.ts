@@ -11,6 +11,8 @@ interface Search {
   limit: number;
   delay: number;
   lookup?: (query: string, limit: number) => Promise<WorkspaceFileMatch[]>;
+  /** Recheck eligibility after the debounce, before allocating a native slot. */
+  current?: () => boolean;
   result: (files: WorkspaceFileMatch[]) => void;
   error: (reason: unknown) => void;
 }
@@ -21,12 +23,13 @@ export function useWorkspaceFileSearch() {
   const [schedule] = useState(() => {
     let consumer: string | undefined;
     let sequence = 0;
-    return ({ workspace, query, limit, delay, lookup, result, error }: Search) => {
+    return ({ workspace, query, limit, delay, lookup, current, result, error }: Search) => {
       let disposed = false;
       let pending: FileSearchRequest | undefined;
       const timer = window.setTimeout(async () => {
         if (disposed) return;
         try {
+          if (current && !current()) return result([]);
           let files: WorkspaceFileMatch[];
           if (lookup) files = await lookup(query, limit);
           else if (workspace === undefined) files = await searchWorkspaceFiles(query, limit);

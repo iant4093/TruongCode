@@ -1,8 +1,9 @@
 //! Tool dispatch: concurrency, per-path mutation locks and spillover.
 //!
-//! All tool calls of one assistant message are started together through
-//! `futures::future::join_all`, so **read-only** calls run concurrently. A
-//! mutating call (`Tool::is_read_only() == false`) first acquires:
+//! Poll a whole step together, leaving independent controls responsive when
+//! file, network and MCP readers reach their shared admission limit. Collect
+//! each outcome as it settles and restore model order before publication.
+//! A mutating call (`Tool::is_read_only() == false`) first acquires:
 //!
 //! * one lock per path returned by [`Tool::affected_paths`] — the lock keys are
 //!   resolved (relative paths against `working_dir`), canonicalized where possible,
@@ -26,7 +27,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Weak};
 
-use futures::future;
+use futures::{stream::FuturesUnordered, StreamExt};
 use serde_json::Value;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -37,6 +38,8 @@ use crate::message::ToolResultImage;
 use crate::mode::AgentMode;
 use crate::path_util::{normalize_lexical, resolve_path};
 use crate::tool::{Tool, ToolContext, ToolError};
+
+mod batch;
 
 use super::call::ParsedCall;
 use super::file_commit;
@@ -210,7 +213,8 @@ impl AgentRunner {
         // Keep each call's token independent of that signal: only pending
         // calls are interrupted. A completed launch may own background work.
         let stop = &self.config.cancel.child_token();
-        let work = calls.iter().map(|call| async move {
+        let readers = &tokio::sync::Semaphore::new(batch::PARALLEL_READERS);
+        let work = calls.iter().enumerate().map(|(index, call)| async move {
             let mut context = self.step_context(assistant_id, call.call_id.clone(), mode, directory);
             context.cancel = context.cancel.child_token();
             let outcome = file_commit::interruptible(stop, &context.cancel, async {
@@ -221,15 +225,22 @@ impl AgentRunner {
                          Inspect the previous errors, change the approach or report the blocker.".into(),
                     )
                 } else {
-                    self.execute_one_call(call, active_tools, directory, &context).await
+                    self.execute_one_call(call, active_tools, directory, &context, readers).await
                 }
             }).await;
             if outcome.as_ref().is_some_and(|result| result.cancelled) {
                 stop.cancel();
             }
-            outcome.unwrap_or_else(|| CallOutcome::cancelled(call))
+            (index, outcome.unwrap_or_else(|| CallOutcome::cancelled(call)))
         });
-        future::join_all(work).await
+        // Never wait for a slow first call to finish before releasing
+        // excess payloads or observing another sibling's cancellation.
+        let mut work: FuturesUnordered<_> = work.collect();
+        let mut batch = batch::Batch::new();
+        while let Some((index, result)) = work.next().await {
+            batch.record(index, result);
+        }
+        batch.into_order()
     }
 
     async fn execute_one_call(
@@ -238,6 +249,7 @@ impl AgentRunner {
         active_tools: &[Arc<dyn Tool>],
         directory: &super::cwd::StepDirectory,
         context: &ToolContext,
+        readers: &tokio::sync::Semaphore,
     ) -> CallOutcome {
         if let Some(error) = call.invalid_arguments_error() {
             let message = ToolError::InvalidArguments(error.to_owned()).to_string();
@@ -269,6 +281,16 @@ impl AgentRunner {
             return self.error_outcome(call, format!("Unknown tool: {}", call.name));
         };
 
+        // Admission lives inside the interruptible scope and precedes any
+        // argument copy, permission request, file open or resource claim.
+        let _reader = if batch::needs_slot(tool.as_ref()) {
+            match readers.acquire().await {
+                Ok(permit) => Some(permit),
+                Err(_) => return CallOutcome::cancelled(call),
+            }
+        } else {
+            None
+        };
         let args = call.argument_value();
         let resource_read = args.is_object() && super::tool_documents::resource_call(tool.as_ref());
         let mcp_media = if resource_read
