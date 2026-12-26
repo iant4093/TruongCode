@@ -868,8 +868,9 @@ import {
   type AttachmentRead, type RejectedDraft, type UnsentMessage,
 } from './lib/sendRecovery';
 import {
-  afterExternalEdit, currentParkedFiles, reconcileAttachments, stillSaved, type ParkedFiles,
+  afterExternalEdit, currentParkedFiles, reconcileAttachments, stillSaved, withoutQuotes, type ParkedFiles,
 } from './lib/parkedAttachments';
+import { inheritQuoteOrigin, rememberQuoteOrigin, verifyParkedQuotes } from './lib/parkedQuotes';
 import type { WorkspaceContextRead } from './lib/workspaceContext';
 import { reviewMedia, stagedMedia } from './lib/inputMedia';
 import { recordingProofs } from './lib/recordings';
@@ -2971,7 +2972,7 @@ export function App() {
         next.pendingAttachments.some((file) => file.mentions?.length)) {
       next = { ...next, pendingAttachments: plainAttachments(next.pendingAttachments) };
     }
-    if ((changedOwner && previous.pendingAttachments.length) || (next.parkedAttachments.length &&
+    if ((changedOwner && (previous.pendingAttachments.length || previous.quotes.length)) || (next.parkedAttachments.length &&
         (changedOwner || changedInputs(previous, next) || previous.historyCursor !== next.historyCursor ||
           previous.historyDraft !== next.historyDraft || previous.sendingTurnId !== next.sendingTurnId ||
           previous.retainedSubmission !== next.retainedSubmission || previous.rejected !== next.rejected ||
@@ -9133,6 +9134,9 @@ export function App() {
     const cur = ref.current;
     const field = composeInput.target.current?.field;
     if (!ownsPrimaryPrompt() || cur.board.busy || cur.fast || editingQuoteComment(cur.quotes) ||
+        cur.composerRevision !== state.composerRevision || cur.composerOwner !== state.composerOwner ||
+        cur.selectionRevision !== state.selectionRevision || cur.preferences.activeTabId !== state.preferences.activeTabId ||
+        (row.quotes && (!quoteReceipt?.has(row) || !quoteReceipt.has(cur.board.turns))) ||
         streamDocumentHidden() || !document.hasFocus() || getContextMenuRequest() ||
         !field?.isConnected || field.disabled || field.readOnly || field.dataset.composing ||
         field.closest('[hidden], [inert], [aria-hidden="true"]') || field.value !== row.draft ||
@@ -9141,11 +9145,13 @@ export function App() {
     update(s => ({
       ...s, parkedAttachments: s.parkedAttachments.filter(item => item !== row),
       pendingAttachments: restore && valid ? [...row.files] : s.pendingAttachments,
+      quotes: restore && valid && row.quotes ? [...row.quotes.cards] : s.quotes,
     }));
     // The text didn't change. Return to this exact field without moving
     // its caret to the end or scheduling focus into a later dialog.
     field.focus({ preventScroll: true });
-    if (restore && !valid) pushToast('warning', 'The saved draft changed. Add the attachments again.');
+    if (restore && !valid) pushToast('warning', row.quotes ? 'The saved draft changed. Add the items again.' :
+      'The saved draft changed. Add the attachments again.');
   }
 
   function rejectSubmission(
@@ -17309,6 +17315,7 @@ export function App() {
       return false;
     }
     if (fromSurface && !revealWorkbench()) return false;
+    if (!fromSurface && result.quote) rememberQuoteOrigin(result.quote, cur.board);
     update((s) => ({
       ...s,
       quotes: result.quotes,
@@ -17343,6 +17350,7 @@ export function App() {
     if (cur.composerOwner !== state.composerOwner || quoteCommentLocked(cur)) return false;
     const quotes = changeQuoteComment(cur.quotes, target, action);
     if (quotes === cur.quotes) return false;
+    inheritQuoteOrigin(target, quotes.find(item => item.id === target.id));
     update((s) => ({ ...s, quotes }));
     return true;
   }, [state.composerOwner, update]);
@@ -22756,8 +22764,27 @@ export function App() {
   const recoveries = useMemo(() => state.rejected.filter(row => ownsRejectedDraft(state, row)),
     [state.rejected, board.workspacePath, board.activeSessionId, board.activeSession?.created_at, state.composerOwner]);
   const recoveryAtLimit = !board.busy && recoveryFull(state.rejected, state);
-  const parkedFiles = primaryAvailable && !board.busy && !state.fast && !editingQuoteComment(state.quotes)
+  const parked = primaryAvailable && !board.busy && !state.fast && !editingQuoteComment(state.quotes)
     ? currentParkedFiles(state) : undefined;
+  // A receipt is valid only for this immutable tray and this exact display
+  // of its source turns. Do not keep either alive after navigating away.
+  const [quoteReceipt, setQuoteReceipt] = useState<WeakSet<object>>();
+  const parkedFiles = !parked?.quotes || (quoteReceipt?.has(parked) && quoteReceipt.has(turns)) ? parked : undefined;
+  useEffect(() => {
+    if (!parked?.quotes || parkedFiles) return;
+    let live = true;
+    void verifyParkedQuotes(parked.quotes, board).then(valid => {
+      const cur = ref.current;
+      if (!live || cur.board.turns !== turns || cur.composerOwner !== state.composerOwner ||
+          currentParkedFiles(cur) !== parked) return;
+      if (valid) setQuoteReceipt(new WeakSet([parked, turns]));
+      else update(s => ({
+        ...s, parkedAttachments: s.parkedAttachments.flatMap(row =>
+          row !== parked ? [row] : row.files.length ? [withoutQuotes(row)] : []),
+      }));
+    });
+    return () => { live = false; };
+  }, [parked, parkedFiles, state.composerOwner, turns, update]);
   const directPending = withdrawalTarget && !state.navigating && !state.workspaceBusy
     ? withdrawals.filter((row) => row.kind === 'direct' && sameSteerTurn(withdrawalTarget, row.entry.target)) : [];
   const directReviews = state.shellMode || workerParent || state.workspaceBusy || state.navigating ||
@@ -22955,6 +22982,7 @@ export function App() {
                 key={JSON.stringify([state.composerOwner, state.preferences.activeTabId,
                   state.composerRevision, state.selectionRevision])}
                 count={parkedFiles.files.length}
+                quotes={parkedFiles.quotes?.cards.length}
                 resolve={restore => resolveAttachments(parkedFiles, restore)}
               />
             )}

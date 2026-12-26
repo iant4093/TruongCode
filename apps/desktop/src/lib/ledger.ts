@@ -618,6 +618,18 @@ function upsertToolResultDraft(
   });
 }
 
+// One small provenance record per saved request, never one per token or
+// block. Streaming replaces the block array and cannot inherit its proof.
+const proseOwners = new WeakMap<readonly LedgerBlock[], {
+  session: string; request: string; assistantAt?: number;
+}>();
+
+export function savedQuoteTime(turn: TurnView, session: string, role: 'user' | 'assistant') {
+  const origin = proseOwners.get(turn.blocks);
+  if (!origin || origin.session !== session || origin.request !== turn.request?.id) return null;
+  return role === 'user' ? turn.request.createdAt : origin.assistantAt ?? null;
+}
+
 /**
  * Rebuild ledger turns from persisted messages (`bootstrap`, `load_session`).
  *
@@ -636,8 +648,15 @@ export function buildTurnsFromMessages(
   const owners = new Map<string, { id: string; session: string; name: string }>();
   const seenCalls = new Set<string>();
   const reused = new Set<string>();
+  const seenMessages = new Set<string>();
+  let unambiguous = true;
   let session: string | undefined;
   for (const message of messages) {
+    if (unambiguous) {
+      if (!message.session_id || (session && message.session_id !== session) || !message.id ||
+          seenMessages.has(message.id)) unambiguous = false;
+      else seenMessages.add(message.id);
+    }
     // Only the immediately following result block can close a batch.
     // Some older exports use a user result row, or close the last batch
     // at the start of an assistant message before opening another one.
@@ -711,11 +730,17 @@ export function buildTurnsFromMessages(
     }
     const turn = createTurn(id, request, startedAt);
     turn.status = 'completed';
+    if (unambiguous && session && request?.id) {
+      proseOwners.set(turn.blocks, { session, request: request.id });
+    }
     turns.push(turn);
     current = turn;
     return turn;
   };
 
+  // Release the inventory before building the transcript. Step accounting
+  // needs only the much smaller set of measured message IDs.
+  seenMessages.clear();
   const measured = new Set<string>();
   for (const message of messages) {
     if (message.role === 'system') {
@@ -769,7 +794,14 @@ export function buildTurnsFromMessages(
         switch (part.type) {
           case 'text':
             if (part.text.length > 0) {
+              const count = turn.blocks.length;
               appendBlockDraft(turn, { kind: 'text', messageId: message.id, text: part.text });
+              const origin = proseOwners.get(turn.blocks);
+              if (origin) {
+                if (turn.blocks.length === count || !Number.isSafeInteger(message.created_at)) {
+                  proseOwners.delete(turn.blocks);
+                } else origin.assistantAt = message.created_at;
+              }
             }
             break;
           case 'reasoning':

@@ -522,6 +522,12 @@ impl AppState {
     }
 
     pub(super) fn open_navigation(&mut self, prompts_only: bool, query: &str) {
+        if matches!(&self.overlay, Overlay::Navigation { owner, .. } if *owner==(self.session_id,self.transcript_epoch))
+        {
+            self.invalidate_navigation_page();
+        } else {
+            self.navigation_page = None;
+        }
         let query: String = query
             .chars()
             .filter(|&ch| super::find::safe_character(ch))
@@ -716,6 +722,9 @@ impl AppState {
             && self.summary_preview(index)
         {
             self.folded_summaries.insert(index, false);
+        }
+        if self.navigation_page.take().is_some() {
+            self.picker_barrier = true;
         }
         self.overlay = Overlay::None;
         self.selected_tool =

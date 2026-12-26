@@ -2198,6 +2198,116 @@ fn directory_copy_previews_are_private_in_both_layouts_and_require_a_full_frame(
 }
 
 #[test]
+fn terminal_timeline_and_find_pages_keep_queued_acceptances_and_private_rows_off_the_prompt() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--quiet", "--replay-limit", "24"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        for n in 0..13 {
+            db.append_message(&Message::text(
+                row.id,
+                Role::User,
+                format!("ROUTE_{n:02} marker marker"),
+                row.created_at + n + 5,
+            ))
+            .unwrap();
+        }
+        db.append_message(&Message::text(
+            row.id,
+            Role::Assistant,
+            "ROUTE_READY",
+            row.created_at + 18,
+        ))
+        .unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("ROUTE_READY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"\x1b[200~/timeline marker\x1b[201~\r");
+        term.wait("13 results");
+        term.wait("Tab Preview");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[6~\t\r");
+        term.wait("ROUTE_02");
+        term.wait("\x1b[?25l");
+        term.send(b"\t");
+        term.wait("Timeline · Prompt");
+        term.wait("ROUTE_02");
+        term.wait("Ctrl+Y Copy");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("13 results");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        if mini {
+            term.wait(LEAVE);
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.send(b"\x1b[200~/find marker\x1b[201~\r");
+        term.wait("1/26");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[6~\r");
+        term.wait("\x1b[?25l");
+        // Only changed digits are written on a differential paint.
+        term.resize(26, 111);
+        term.wait("11/26");
+        term.wait("ROUTE_07");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[F");
+        term.wait("\x1b[?25l");
+        term.resize(28, 114);
+        term.wait("26/26");
+        term.wait("ROUTE_00");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        if mini {
+            term.wait(LEAVE);
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.shutdown();
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]52;"));
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "/timeline",
+            "/find",
+            "Tab Preview",
+            "Ctrl+Y Copy",
+            "11/26",
+            "26/26",
+        ] {
+            assert!(!public.contains(private), "leaked {private}");
+        }
+    }
+}
+
+#[test]
 fn timeline_previews_keep_chat_privacy_and_filter_on_both_terminals() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();
@@ -9576,6 +9686,82 @@ fn terminal_copy_resume_command_shape_reopens_the_exact_chat_in_a_private_view()
         assert!(!public.contains("RECENT_REPLY") && !public.contains(&session.id.to_string()));
         assert_eq!(db.list_sessions().unwrap().len(), 2);
         assert_eq!(db.load_messages(session.id).unwrap(), before);
+    }
+}
+
+#[test]
+fn terminal_shortcut_groups_remain_local_in_full_and_mini() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let keys = paths.data_dir.join("tui-keys.json");
+        let mapping = r#"{"session.list":"<leader>z","session.new":"f5","model.list":"none"}"#;
+        fs::write(&keys, mapping).unwrap();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let mut term = Pty::launch_mode(root.path(), "http://127.0.0.1:1", args, None, None);
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+            term.send(b"\x18?");
+            term.wait(ENTER);
+            term.wait("Ctrl+X shortcuts");
+        } else {
+            term.send(b"\x1b[200~DRAFT_BEHIND_KEYS\x1b[201~");
+            term.wait_for_draft_frame("DRAFT_BEHIND_KEYS");
+            term.send(b"\x1bOP");
+            term.wait("keymap & commands");
+        }
+        term.send(b"\t");
+        let group = if mini { "Prefix" } else { "All keys" };
+        term.wait(group);
+        term.send(if mini { b"\x1b[D" } else { b"\x1b[C" });
+        term.wait("Changes");
+        term.send(b" ");
+        term.wait("Details");
+        term.send(b"/session.list");
+        term.wait("t▏");
+        term.resize(34, 121);
+        term.wait("Find help · session.list");
+        term.wait("Ctrl+X Z");
+        term.wait("Find sessions");
+        term.send(b"\x15HIDDEN_KEY_SEARCH\r");
+        term.wait("No matches");
+        term.send(b"\x1b");
+        term.wait("Changes");
+        term.send(b"\t");
+        term.wait(if mini {
+            "Ctrl+X shortcuts"
+        } else {
+            "keymap & commands"
+        });
+        term.send(b"\x1b");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+            term.resize(33, 119);
+            term.wait_for_draft_frame("DRAFT_BEHIND_KEYS");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "HIDDEN_KEY_SEARCH",
+            "DRAFT_BEHIND_KEYS",
+            "session.list",
+            "private_title",
+        ] {
+            assert!(!public.contains(private), "{private}");
+        }
+        assert_eq!(fs::read_to_string(keys).unwrap(), mapping);
     }
 }
 

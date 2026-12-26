@@ -8,7 +8,7 @@ use opencode_core::normalize_path;
 use opencode_tui::runtime::{canonicalize_workspace, Runtime};
 use serde::Deserialize;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 const STALE: &str = "This terminal is no longer available in the active project.";
 const INVALID: &str = "Choose a local file inside the terminal's project.";
@@ -30,39 +30,25 @@ fn directory_hint<'de, D: serde::Deserializer<'de>>(
     String::deserialize(deserializer).map(Some)
 }
 
-pub(super) struct LinkScope {
-    project: Weak<Runtime>,
-    directory: PathBuf,
+pub(crate) trait TerminalLinks {
+    fn verify_web_link(&self, project: &Arc<Runtime>, id: &str) -> Result<(), String>;
+    fn read_link(
+        &self,
+        project: &Arc<Runtime>,
+        root: &Path,
+        link: &TerminalFileLink,
+        raw: &str,
+    ) -> Result<WorkspaceFileContent, String>;
 }
 
-impl TerminalManager {
-    pub(super) fn bind_links(&self, id: &str, project: &Arc<Runtime>, directory: &Path) {
-        let mut state = self.shared.lock_state();
-        if let Some(session) = state.sessions.iter_mut().find(|s| s.info.id == id) {
-            session.link_scope = Some(LinkScope {
-                project: Arc::downgrade(project),
-                directory: directory.to_owned(),
-            });
-        }
-    }
-
-    fn link_directory(&self, project: &Arc<Runtime>, id: &str) -> Result<PathBuf, String> {
-        let state = self.shared.lock_state();
-        state
-            .sessions
-            .iter()
-            .find(|session| session.info.id == id && session.pending.is_none())
-            .and_then(|session| session.link_scope.as_ref())
-            .filter(|scope| scope.project.ptr_eq(&Arc::downgrade(project)))
-            .map(|scope| scope.directory.clone())
+impl TerminalLinks for TerminalManager {
+    fn verify_web_link(&self, project: &Arc<Runtime>, id: &str) -> Result<(), String> {
+        self.scope_directory(id, project)
+            .map(|_| ())
             .ok_or_else(|| STALE.to_owned())
     }
 
-    pub(crate) fn verify_web_link(&self, project: &Arc<Runtime>, id: &str) -> Result<(), String> {
-        self.link_directory(project, id).map(|_| ())
-    }
-
-    pub(crate) fn read_link(
+    fn read_link(
         &self,
         project: &Arc<Runtime>,
         root: &Path,
@@ -72,7 +58,7 @@ impl TerminalManager {
         if root != project.workspace_root || link.workspace != normalize_path(root) {
             return Err(STALE.into());
         }
-        let cwd = self.link_directory(project, &link.id)?;
+        let cwd = self.scope_directory(&link.id, project).ok_or(STALE)?;
         // Check the original shell even if a report supplied a new base.
         if !cwd.starts_with(root)
             || canonicalize_workspace(root).map_err(|_| STALE)? != root
@@ -99,7 +85,7 @@ impl TerminalManager {
             relative_file(root, &cwd, raw)?
         };
         let file = read_file(root, &path)?;
-        if self.link_directory(project, &link.id)? != cwd
+        if self.scope_directory(&link.id, project).ok_or(STALE)? != cwd
             || canonicalize_workspace(root).map_err(|_| STALE)? != root
         {
             return Err(STALE.into());

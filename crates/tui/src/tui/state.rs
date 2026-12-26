@@ -1202,6 +1202,7 @@ impl Composer {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HelpScroll {
     pub leader: bool,
+    pub browser: Option<super::keymap::browser::Browser>,
     pub offset: usize,
     pub max: usize,
     pub page: usize,
@@ -1211,6 +1212,7 @@ impl Default for HelpScroll {
     fn default() -> Self {
         Self {
             leader: false,
+            browser: None,
             offset: 0,
             max: usize::MAX,
             page: 10,
@@ -2385,6 +2387,7 @@ pub struct AppState {
     pub follow_latest: bool,
     /// Resolve a logical message against the next frame's wrapped lines.
     pub(super) find_focus: Option<super::find::Focus>,
+    pub(super) navigation_page: Option<Box<super::find::Page>>,
     pub(super) transcript_width: usize,
     pub(super) summary_reflow_pending: bool,
     pub(super) pending_jump: Option<usize>,
@@ -2678,6 +2681,7 @@ impl AppState {
             rewind_through: 0,
             follow_latest: true,
             find_focus: None,
+            navigation_page: None,
             transcript_width: 1,
             summary_reflow_pending: false,
             pending_jump: None,
@@ -5508,6 +5512,9 @@ impl AppState {
 
     /// Close any popup/overlay and reset the idle double-tap state.
     pub fn close_overlay(&mut self) {
+        if self.navigation_page.take().is_some() {
+            self.picker_barrier = true;
+        }
         self.paging_chats = false;
         self.help_filter = None;
         self.tab_link = None;
@@ -5666,6 +5673,9 @@ impl AppState {
                     menu.invalidate_rows();
                 }
                 // Flatten just the cursor arithmetic, not all matching text.
+                if let Some(page) = &mut self.navigation_page {
+                    page.reset();
+                }
                 let current = counts.iter().take(*selected).sum::<usize>() + *occurrence;
                 let mut next = wrap_index(current, counts.iter().sum(), delta);
                 for (row, &count) in counts.iter().enumerate() {
@@ -5876,14 +5886,21 @@ impl AppState {
                 if owner != (self.session_id, self.transcript_epoch) {
                     self.close_overlay();
                 } else if let Some(&index) = matches.get(selected) {
+                    if self.awaiting_navigation_page() {
+                        return Vec::new();
+                    }
                     // Streaming or a new tool call can hide a former reply
                     // between the last frame and the key event.
                     let hits =
                         super::find::search(self, prompts_only, &query, self.transcript_width);
-                    if hits
+                    if let Some(hit) = hits
                         .iter()
-                        .any(|hit| hit.index == index && occurrence < hit.count)
+                        .find(|hit| hit.index == index && occurrence < hit.count)
                     {
+                        if !self.navigation_page_matches(hit, occurrence) {
+                            self.invalidate_navigation_page();
+                            return Vec::new();
+                        }
                         self.jump_to_entry(index);
                         if !prompts_only && !query.trim().is_empty() {
                             self.find_focus =

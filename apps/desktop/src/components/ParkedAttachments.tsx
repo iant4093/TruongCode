@@ -3,8 +3,9 @@ import { useEffect, useRef, type MouseEvent } from 'react';
 
 /** Only a count reaches this surface. The regular tray displays names and
  * thumbnails after an explicit restore, with the current model's checks. */
-export function ParkedAttachments({ count, resolve }: {
+export function ParkedAttachments({ count, quotes = 0, resolve }: {
   count: number;
+  quotes?: number;
   resolve: (restore: boolean) => void;
 }) {
   const press = useRef<HTMLButtonElement | null>(null);
@@ -26,6 +27,11 @@ export function ParkedAttachments({ count, resolve }: {
         (event.detail ? !armed : target !== document.activeElement)) return;
     resolve(restore);
   }
+  const kind = quotes ? (count ? 'attachments and quotes' : 'quotes') : 'attachments';
+  const label = [
+    count ? count === 1 ? '1 unsent attachment' : count + ' unsent attachments' : '',
+    quotes ? quotes === 1 ? '1 unsent quote' : quotes + ' unsent quotes' : '',
+  ].filter(Boolean).join(' · ');
   return <div className="composer-recovery parked-attachments"
     onPointerDown={event => {
       press.current = event.button === 0 && event.isPrimary && !event.ctrlKey && !event.altKey &&
@@ -39,15 +45,15 @@ export function ParkedAttachments({ count, resolve }: {
           event.nativeEvent.isComposing || event.keyCode === 229) event.preventDefault();
     }}>
     <div role="status">
-      <strong>{count === 1 ? '1 unsent attachment' : count + ' unsent attachments'}</strong>
+      <strong>{label}</strong>
       <span className="muted">This window only. Restore before editing.</span>
     </div>
-    <button type="button" className="button" aria-label="Restore unsent attachments"
+    <button type="button" className="button" aria-label={'Restore unsent ' + kind}
       onClick={event => action(event, true)}>
       <RotateCcw size={13} aria-hidden="true" /> Restore
     </button>
-    <button type="button" className="icon-button" aria-label="Discard unsent attachments"
-      title="Discard unsent attachments" onClick={event => action(event, false)}>
+    <button type="button" className="icon-button" aria-label={'Discard unsent ' + kind}
+      title={'Discard unsent ' + kind} onClick={event => action(event, false)}>
       <X size={14} aria-hidden="true" />
     </button>
   </div>;

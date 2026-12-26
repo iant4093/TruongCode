@@ -17,7 +17,7 @@ pub(super) struct Input {
 }
 
 pub(super) fn open(fd: BorrowedFd<'_>, stop: Arc<AtomicBool>) -> io::Result<(File, Input)> {
-    let reader = opencode_tools::bash::nonblocking_pty_master(fd)?;
+    let reader = crate::bash::nonblocking_pty_master(fd)?;
     let writer = reader.try_clone()?;
     Ok((reader, Input { file: writer, stop }))
 }

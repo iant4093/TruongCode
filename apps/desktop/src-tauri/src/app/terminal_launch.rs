@@ -2,7 +2,9 @@
 //! shells keep running in their own directories as the user navigates.
 
 use super::AppRuntime;
-use crate::terminal::{checked_terminal_cwd, TerminalChat, TerminalFileLink, TerminalManager};
+use crate::terminal::{
+    checked_terminal_cwd, TerminalChat, TerminalFileLink, TerminalLinks, TerminalManager,
+};
 use crate::workspace_files::WorkspaceFileContent;
 use opencode_tui::runtime::Runtime;
 use std::path::Path;

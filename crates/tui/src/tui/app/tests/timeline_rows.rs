@@ -37,6 +37,221 @@ fn focus(host: &Host) -> usize {
     matches[*selected]
 }
 
+fn occurrence(host: &Host) -> usize {
+    let Overlay::Navigation { occurrence, .. } = &host.state.overlay else {
+        panic!("search unexpectedly closed")
+    };
+    *occurrence
+}
+
+#[tokio::test]
+async fn timeline_pages_walk_prompts_and_require_a_fresh_frame_before_jump_or_preview() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(24);
+        host.state.mini_quiet = mini;
+        for n in 0..13 {
+            row(
+                &mut host,
+                &format!("saved prompt {n:02} saved"),
+                FIRST + n * 60_000,
+            );
+        }
+        let before = host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap();
+        host.state.composer.set_text("intact draft");
+        seek(&mut host, "saved");
+        draw(&mut host, 103, 16);
+        assert_eq!(focus(&host), 12);
+        for (key, expected) in [
+            (KeyCode::PageDown, 2),
+            (KeyCode::PageDown, 12),
+            (KeyCode::PageUp, 0),
+            (KeyCode::PageUp, 10),
+            (KeyCode::Home, 12),
+            (KeyCode::End, 0),
+        ] {
+            physical(&mut host, key).await;
+            assert_eq!((focus(&host), occurrence(&host)), (expected, 0));
+            assert!(host.awaiting_confirmation_frame());
+            physical(&mut host, KeyCode::Tab).await;
+            physical(&mut host, KeyCode::Enter).await;
+            assert!(host.state.visible_timeline_review().is_none());
+            assert!(host.state.pending_jump.is_none());
+            let page = draw(&mut host, 103, 16);
+            assert!(
+                page.contains(&format!("saved prompt {expected:02} saved")),
+                "{page}"
+            );
+        }
+        host.handle_terminal_event(Event::Resize(20, 6)).await;
+        draw(&mut host, 20, 6);
+        physical(&mut host, KeyCode::Enter).await;
+        assert!(host.state.pending_jump.is_none());
+        preview(&mut host).await;
+        draw(&mut host, 96, 21);
+        physical(&mut host, KeyCode::Home).await;
+        assert_eq!(focus(&host), 0);
+        assert_eq!(
+            host.state.visible_timeline_review().unwrap().source.message,
+            Some(before[0].id)
+        );
+        physical(&mut host, KeyCode::Esc).await;
+        physical(&mut host, KeyCode::Enter).await;
+        assert!(host.state.pending_jump.is_none());
+        draw(&mut host, 96, 21);
+        physical(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.pending_jump, Some(0));
+        assert_eq!(host.state.composer.text(), "intact draft");
+        assert_eq!(
+            host.runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap(),
+            before
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn find_pages_count_occurrences_and_revalidate_after_reflow_or_replacement() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(24);
+        host.state.mini_quiet = mini;
+        row(&mut host, "hit hit hit", FIRST);
+        row(&mut host, &"hit ".repeat(12), FIRST + 60_000);
+        host.state.composer.set_text("never send this");
+        host.state.open_navigation(false, "hit");
+        draw(&mut host, 100, 18);
+        for (key, index, at, ordinal) in [
+            (KeyCode::PageDown, 1, 10, 11),
+            (KeyCode::End, 0, 2, 15),
+            (KeyCode::PageUp, 1, 4, 5),
+            (KeyCode::Home, 1, 0, 1),
+            (KeyCode::End, 0, 2, 15),
+        ] {
+            physical(&mut host, key).await;
+            assert_eq!((focus(&host), occurrence(&host)), (index, at));
+            physical(&mut host, KeyCode::Enter).await;
+            assert!(host.state.pending_jump.is_none());
+            let page = draw(&mut host, 100, 18);
+            assert!(page.contains(&format!("{ordinal}/15")), "{page}");
+        }
+        host.handle_terminal_event(Event::Resize(75, 16)).await;
+        physical(&mut host, KeyCode::Enter).await;
+        assert!(host.state.pending_jump.is_none());
+        assert!(draw(&mut host, 75, 16).contains("15/15"));
+        host.state.transcript[0] = TranscriptEntry::User {
+            text: "replaced hit hit hit".into(),
+        };
+        physical(&mut host, KeyCode::Enter).await;
+        assert!(host.state.pending_jump.is_none());
+        assert!(draw(&mut host, 75, 16).contains("15/15"));
+        physical(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.pending_jump, Some(0));
+        assert!(host
+            .state
+            .find_focus
+            .as_ref()
+            .and_then(|f| f.resolve(&host.state, host.state.transcript_width))
+            .is_some());
+        assert_eq!(host.state.composer.text(), "never send this");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn timeline_pages_reject_blurred_stale_and_filtered_out_rows() {
+    let provider = MockAnthropic::start().await;
+    let (_f, mut host, _) = timeline(&provider, false).await;
+    draw(&mut host, 99, 15);
+    physical(&mut host, KeyCode::End).await;
+    host.handle_terminal_event(Event::Paste("XYZ".into())).await;
+    for key in [KeyCode::End, KeyCode::PageUp, KeyCode::Enter, KeyCode::Tab] {
+        physical(&mut host, key).await;
+        assert!(
+            matches!(&host.state.overlay,Overlay::Navigation{matches,..} if matches.is_empty())
+        );
+    }
+    physical(&mut host, KeyCode::Esc).await;
+    seek(&mut host, "saved");
+    draw(&mut host, 99, 15);
+    physical(&mut host, KeyCode::End).await;
+    host.handle_terminal_event(Event::FocusLost).await;
+    physical(&mut host, KeyCode::Enter).await;
+    assert!(host.state.overlay.is_none());
+    assert!(host.state.pending_jump.is_none());
+    assert_eq!(host.state.composer.text(), "unchanged draft");
+    host.handle_terminal_event(Event::FocusGained).await;
+    draw(&mut host, 99, 15);
+    seek(&mut host, "saved");
+    physical(&mut host, KeyCode::End).await;
+    draw(&mut host, 99, 15);
+    host.state.transcript_epoch += 1;
+    physical(&mut host, KeyCode::Home).await;
+    physical(&mut host, KeyCode::Enter).await;
+    assert!(host.state.pending_jump.is_none());
+    assert_eq!(host.state.composer.text(), "unchanged draft");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn timeline_pages_check_window_size_and_repository_revision_and_never_submit_on_blur() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_f, mut host, middle) = timeline(&provider, mini).await;
+        draw(&mut host, 94, 19);
+        // Dismissing an ordinary list must also consume an already buffered Enter.
+        host.handle_terminal_event(Event::FocusLost).await;
+        physical(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "unchanged draft");
+        host.handle_terminal_event(Event::FocusGained).await;
+        draw(&mut host, 94, 19);
+        seek(&mut host, "saved");
+        draw(&mut host, 94, 19);
+        host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::SHIFT)))
+            .await;
+        assert_eq!(focus(&host), 2);
+        physical(&mut host, KeyCode::End).await;
+        draw(&mut host, 94, 19);
+        host.state
+            .check_navigation_screen(ratatui::layout::Size::new(80, 18));
+        physical(&mut host, KeyCode::Tab).await;
+        physical(&mut host, KeyCode::Enter).await;
+        assert!(
+            host.state.visible_timeline_review().is_none() && host.state.pending_jump.is_none()
+        );
+        draw(&mut host, 80, 18);
+        host.runtime.repository.save_message(&middle).unwrap();
+        physical(&mut host, KeyCode::Enter).await;
+        assert!(host.state.pending_jump.is_none() && host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), "unchanged draft");
+        draw(&mut host, 80, 18);
+        host.state.open_navigation(false, "saved");
+        draw(&mut host, 80, 18);
+        physical(&mut host, KeyCode::End).await;
+        draw(&mut host, 80, 18);
+        host.handle_terminal_event(Event::FocusLost).await;
+        physical(&mut host, KeyCode::Enter).await;
+        assert!(host.state.pending_jump.is_none() && host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), "unchanged draft");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 fn point(page: &str, needle: &str) -> (u16, u16) {
     for (y, line) in page.lines().enumerate() {
         if let Some((left, _)) = line.split_once(needle) {

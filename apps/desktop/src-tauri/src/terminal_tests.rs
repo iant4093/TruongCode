@@ -1662,6 +1662,50 @@ fn delayed_attach_preserves_conpty_output_and_exit() {
 }
 
 #[test]
+fn terminal_scope_requires_the_original_live_project_and_an_attached_session() {
+    let sink = Arc::new(RecordingSink::default());
+    #[cfg(unix)]
+    let manager = test_manager(sink);
+    #[cfg(windows)]
+    let manager = TerminalManager::new(sink);
+    let (_dir, workspace) = temp_workspace();
+    #[cfg(unix)]
+    let shell = None;
+    #[cfg(windows)]
+    let shell = Some("cmd");
+    let owner = Arc::new(workspace.clone());
+    let replacement = Arc::new(workspace.clone());
+    let info = manager
+        .open_deferred(&workspace, 90, 24, shell, "session", WAIT)
+        .unwrap();
+    manager.bind_scope(&info.id, &owner, &workspace);
+    assert_eq!(manager.scope_directory(&info.id, &owner), None);
+    assert!(manager.attach(&info.id, "other").is_err());
+    assert_eq!(manager.scope_directory(&info.id, &owner), None);
+    manager.attach(&info.id, "session").unwrap();
+    assert_eq!(
+        manager.scope_directory(&info.id, &owner.clone()),
+        Some(workspace.clone())
+    );
+    assert_eq!(manager.scope_directory(&info.id, &replacement), None);
+    manager.bind_scope(&info.id, &replacement, &workspace);
+    assert_eq!(manager.scope_directory(&info.id, &replacement), None);
+    assert_eq!(
+        manager.scope_directory(&info.id, &owner),
+        Some(workspace.clone())
+    );
+    let weak = Arc::downgrade(&owner);
+    drop(owner);
+    assert!(weak.upgrade().is_none());
+    manager.bind_scope(&info.id, &replacement, &workspace);
+    assert_eq!(manager.scope_directory(&info.id, &replacement), None);
+    assert!(manager.close(&info.id));
+    assert!(manager.wait_until_idle(WAIT));
+    manager.bind_scope(&info.id, &replacement, &workspace);
+    assert_eq!(manager.scope_directory(&info.id, &replacement), None);
+}
+
+#[test]
 fn deferred_reader_does_not_block_close_or_leave_an_unclaimed_shell() {
     #[cfg(unix)]
     let shell = "sh";

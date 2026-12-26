@@ -40,6 +40,19 @@ it('reviews transient inputs and recovery without putting prompt, path or termin
   expect(updateReducer(shown, { type: 'install-started' }).review).toBeUndefined();
 });
 
+it('checks both quote and file counts without keeping any draft details on the update prompt', () => {
+  const inputs = pending();
+  const parked = { files: [{}], quotes: { cards: [{ text: 'private note', comment: 'private comment' }, {}] } };
+  const context = { ...editing(), parkedAttachments: [parked], quotes: [{}] };
+  const offered = reviewUpdateWork(context, inputs);
+  expect(offered.items).toEqual(['1 unsent attachment', '3 unsent quotes']);
+  expect(JSON.stringify(offered)).not.toContain('private');
+  expect(currentUpdateWork(offered, context, inputs)).toBe(true);
+  const fresh = { ...context, parkedAttachments: [{ files: parked.files }] };
+  expect(currentUpdateWork(offered, fresh, inputs)).toBe(false);
+  expect(reviewUpdateWork(fresh, inputs).items).toEqual(['1 unsent attachment', '1 unsent quote']);
+});
+
 it('counts parked attachments once, cancels stale offers and checks the refreshed count before restart', () => {
   const inputs = pending();
   const parked = { session: 'private session', files: [{ name: '猫.png' }, { data: 'sensitive data' }] };

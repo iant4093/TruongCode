@@ -3,6 +3,7 @@
 //! mode. Invalid replacements do not displace a working keymap.
 mod actions;
 mod bindings;
+pub(super) mod browser;
 mod diff;
 #[cfg(test)]
 mod edit_tests;
@@ -103,6 +104,7 @@ actions! {
     Diffs => ("app.toggle.diffwrap","Cycle diff wrapping","none"),
     Palette => ("command.palette.show","Command palette (additional key)","none"),
     Help => ("help.show","Show help (additional key)","none"),
+    BrowseKeys => ("which-key.toggle","Browse shortcuts by group","none"),
     DebugPanel => ("app.debug","Debug panel","none"),
     Console => ("app.console","Debug console","none"),
     StashList => ("prompt.stash.list","Browse drafts","f10,shift+f10"),

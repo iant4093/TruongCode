@@ -1,6 +1,10 @@
 //! Literal search stays inside the current, visible transcript. Do not
 //! consult older Mini pages, the draft, tool payloads or provider state.
-use std::{borrow::Cow, ops::Range};
+use std::{
+    borrow::Cow,
+    hash::{BuildHasher, RandomState},
+    ops::Range,
+};
 
 pub(super) mod timeline;
 pub(super) mod timeline_rows;
@@ -11,6 +15,7 @@ use super::{
     theme::Theme,
 };
 use ratatui::{
+    layout::Size,
     style::{Modifier, Style},
     text::{Line, Span},
 };
@@ -194,6 +199,124 @@ pub(super) fn search<'a>(
         .collect()
 }
 
+/// Only arm a jumped-to occurrence after its new context is visible.
+/// The stamp is local to this picker and never retains the search text.
+#[derive(Default)]
+pub(super) struct Page {
+    salt: RandomState,
+    shown: Option<(Size, u64)>,
+}
+
+impl std::fmt::Debug for Page {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Page")
+    }
+}
+
+impl Page {
+    fn stamp(&self, state: &AppState, hit: &Hit<'_>, occurrence: usize) -> Option<u64> {
+        let Overlay::Navigation {
+            owner,
+            prompts_only,
+            query,
+            ..
+        } = &state.overlay
+        else {
+            return None;
+        };
+        if *owner != (state.session_id, state.transcript_epoch) || !state.prompt_available() {
+            return None;
+        }
+        let id = match state.transcript.get(hit.index)? {
+            TranscriptEntry::Assistant { message_id, .. } => Some(message_id),
+            _ => state.prompt_rows.get(&hit.index),
+        };
+        Some(self.salt.hash_one((
+            owner,
+            prompts_only,
+            query,
+            id,
+            hit.index,
+            hit.count,
+            hit.role,
+            hit.text.as_ref(),
+            occurrence,
+        )))
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.shown = None;
+    }
+}
+
+impl AppState {
+    pub(super) fn page_navigation(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::KeyCode::{End, Home, PageDown, PageUp};
+        if !matches!(key.code, Home | End | PageUp | PageDown) {
+            return false;
+        }
+        let Overlay::Navigation {
+            owner,
+            counts,
+            selected,
+            occurrence,
+            ..
+        } = &self.overlay
+        else {
+            return false;
+        };
+        if *owner != (self.session_id, self.transcript_epoch)
+            || counts
+                .get(*selected)
+                .is_none_or(|count| occurrence >= count)
+        {
+            return true;
+        }
+        // Find walks literal occurrences. Timeline counts each prompt once.
+        let current = counts[..*selected].iter().sum::<usize>() + *occurrence;
+        if let Some(next) = super::input::picker_jump(key, current, counts.iter().sum()) {
+            self.navigation_page.get_or_insert_with(Default::default);
+            self.move_overlay_selection(next as isize - current as isize);
+        }
+        true
+    }
+
+    pub(super) fn awaiting_navigation_page(&self) -> bool {
+        matches!(&self.overlay, Overlay::Navigation { timeline, .. } if timeline.as_ref().is_none_or(|menu|menu.review.is_none()))
+            && self
+                .navigation_page
+                .as_ref()
+                .is_some_and(|page| page.shown.is_none())
+    }
+
+    pub(super) fn invalidate_navigation_page(&mut self) {
+        if let Some(page) = &mut self.navigation_page {
+            page.reset();
+            if let Some(menu) = self.timeline_menu_mut() {
+                menu.invalidate_rows();
+            }
+        }
+    }
+
+    pub(super) fn check_navigation_screen(&mut self, size: Size) {
+        if self
+            .navigation_page
+            .as_ref()
+            .and_then(|page| page.shown)
+            .is_some_and(|(screen, _)| screen != size)
+        {
+            self.invalidate_navigation_page();
+        }
+    }
+
+    pub(super) fn navigation_page_matches(&self, hit: &Hit<'_>, occurrence: usize) -> bool {
+        self.navigation_page.as_ref().is_none_or(|page| {
+            page.shown
+                .is_some_and(|(_, stamp)| page.stamp(self, hit, occurrence) == Some(stamp))
+        })
+    }
+}
+
 pub(super) struct Selection {
     pub matches: Vec<usize>,
     pub selected: usize,
@@ -201,6 +324,7 @@ pub(super) struct Selection {
     pub occurrence: usize,
     pub timeline_painted: bool,
     pub rows: Option<Box<timeline_rows::Rows>>,
+    shown: Option<(Size, u64)>,
 }
 
 impl Selection {
@@ -217,10 +341,22 @@ impl Selection {
             occurrence: 0,
             timeline_painted: false,
             rows: None,
+            shown: None,
+        }
+    }
+
+    pub(super) fn mark_page(&mut self, state: &AppState, hit: Option<&Hit<'_>>, size: Size) {
+        if let (Some(page), Some(hit)) = (&state.navigation_page, hit) {
+            self.shown = page
+                .stamp(state, hit, self.occurrence)
+                .map(|stamp| (size, stamp));
         }
     }
 
     pub(super) fn apply(self, state: &mut AppState) {
+        if let Some(page) = &mut state.navigation_page {
+            page.shown = self.shown;
+        }
         if let Overlay::Navigation {
             matches,
             selected,

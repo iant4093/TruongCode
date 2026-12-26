@@ -185,6 +185,10 @@ impl AppState {
             LastPrompt => self.last_prompt(),
             Palette => self.open_palette(),
             Help => self.open_help(),
+            BrowseKeys => {
+                self.open_help();
+                self.help_scroll.toggle_browser();
+            }
             DebugPanel => return self.open_debug("panel", false),
             Console => return self.open_debug("console", false),
             Fork => return self.fork_picker(false),

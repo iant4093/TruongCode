@@ -3,9 +3,14 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
+import * as recordings from '../lib/recordings';
 import type { AgentEvent, AsideTarget, WorkspaceSnapshot } from '../contract';
 import { DRAFTS_STORAGE_KEY, draftStorageKey, saveDrafts } from '../lib/drafts';
-import { model, session, snapshot, SESSION_ID_2 } from './fixtures';
+import {
+  assistantMessage, MESSAGE_ID, MESSAGE_ID_2, model, session, snapshot, SESSION_ID_2,
+  textPart, userMessage,
+} from './fixtures';
 import { defaultPreferences, savePreferences } from '../lib/preferences';
 
 const bridge = vi.hoisted(() => ({
@@ -231,6 +236,135 @@ it.each(['edit', 'attachment', 'external', 'intervening', 'blur'])('rejects a st
   expect(tray()).toHaveLength(0);
   expect(editor().value).toBe('Keep this');
   if (change !== 'blur') expect(restore()).toBeNull();
+});
+
+const quoted = () => Array.from(host.querySelectorAll<HTMLElement>('[data-testid="composer-quote-preview"]'));
+const prompt = 'Inspect the apple tree';
+const response = 'Fresh apples 🌳 in the garden';
+const comment = 'What about pears 🍐?';
+const mixed = () => button('Restore unsent attachments and quotes');
+const quotesOnly = () => button('Restore unsent quotes');
+async function transcript() {
+  const proof = vi.spyOn(recordings, 'attachmentDigest');
+  const previous = bridge.invoke;
+  const messages = [userMessage(MESSAGE_ID, prompt), assistantMessage(MESSAGE_ID_2, [textPart(response)])];
+  bridge.invoke = async (name, args) => {
+    const result = await previous(name, args);
+    if (name !== 'load_session') return result;
+    displayed = { ...displayed, messages: displayed.session?.id === first.id ? messages : [] };
+    return displayed;
+  };
+  await pick(other.id);
+  await pick(first.id);
+  async function settle() {
+    await act(async () => { await Promise.all(proof.mock.results.map(r => r.value)); });
+  }
+  return { messages, settle, proof };
+}
+async function quote(role: 'user' | 'assistant') {
+  const target = host.querySelector(role === 'user' ? '.turn-bubble-text' : '.turn-feed .md-body')!;
+  await act(async () => {
+    target.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    const action = getContextMenuRequest()?.sections.flatMap(section => section.items)
+      .find(item => item.id === 'quote-message');
+    expect(action).toBeDefined();
+    hideContextMenu();
+    await action!.onSelect();
+  });
+}
+
+it('restores verified quote cards, comments and files only together on explicit action in their original chat', async () => {
+  const { settle } = await transcript();
+  await type('Summarize');
+  await quote('user');
+  await click(host.querySelector('.composer-quote-note')!);
+  const note = host.querySelector<HTMLTextAreaElement>('.quote-comment-editor textarea')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(note, comment);
+    note.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await click(host.querySelector('.quote-comment-editor .button-primary')!);
+  await quote('assistant');
+  await attach();
+  expect(quoted()).toHaveLength(2);
+  await pick(other.id);
+  expect(quoted()).toHaveLength(0);
+  expect(mixed()).toBeNull();
+  expect(host.textContent).not.toContain(comment);
+  await pick(first.id);
+  await settle();
+  expect(quoted()).toHaveLength(0);
+  expect(tray()).toHaveLength(0);
+  expect(mixed()).toBeTruthy();
+  const notice = host.querySelector('.parked-attachments')!;
+  expect(notice.textContent).toContain('1 unsent attachment · 2 unsent quotes');
+  for (const text of [prompt, response, comment, photo]) {
+    expect(notice.innerHTML).not.toContain(text);
+    expect(JSON.stringify(localStorage)).not.toContain(text);
+  }
+  const before = [...calls];
+  await click(mixed());
+  expect(quoted().map(elem => elem.getAttribute('title'))).toEqual([prompt, response]);
+  expect(host.querySelector('.composer-quote-comment')?.textContent).toBe(comment);
+  expect(tray()).toHaveLength(1);
+  expect(editor().value).toBe('Summarize');
+  expect(editor()).toBe(document.activeElement);
+  expect(calls).toEqual(before);
+});
+
+it('keeps a quote-only prompt recoverable and discards it once without restoring or sending', async () => {
+  const { settle } = await transcript();
+  await quote('assistant');
+  await pick(other.id);
+  await pick(first.id);
+  await settle();
+  expect(quotesOnly()).toBeTruthy();
+  expect(restore()).toBeNull();
+  const old = quotesOnly();
+  await click(button('Discard unsent quotes'));
+  await click(old);
+  await pick(other.id);
+  await pick(first.id);
+  await settle();
+  expect(quotesOnly()).toBeNull();
+  expect(quoted()).toHaveLength(0);
+  expect(editor().value).toBe('');
+});
+
+it('drops the entire quote set on a changed reply while still offering an explicit file-only recovery', async () => {
+  const { messages, settle } = await transcript();
+  await quote('user');
+  await quote('assistant');
+  await attach();
+  await pick(other.id);
+  messages[1] = assistantMessage(MESSAGE_ID_2, [textPart(response + ' updated')]);
+  await pick(first.id);
+  await settle();
+  expect(mixed()).toBeNull();
+  expect(restore()).toBeTruthy();
+  await click(restore());
+  expect(quoted()).toHaveLength(0);
+  expect(tray()).toHaveLength(1);
+});
+
+it('ignores a late verification when the source chat has been left or edited', async () => {
+  const { proof, settle } = await transcript();
+  await quote('user');
+  await pick(other.id);
+  await settle();
+  const digest = await proof.mock.results[0].value;
+  let done!: (value: string) => void;
+  proof.mockReturnValueOnce(new Promise(resolve => { done = resolve; }));
+  await pick(first.id);
+  expect(quotesOnly()).toBeNull();
+  await type('Different text');
+  await pick(other.id);
+  await act(async () => done(digest));
+  await pick(first.id);
+  await settle();
+  expect(editor().value).toBe('Different text');
+  expect(quoted()).toHaveLength(0);
+  expect(quotesOnly()).toBeNull();
 });
 
 it.each([false, true])('drops armed restores through a delayed refresh, replacement %s', async replace => {

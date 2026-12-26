@@ -12,6 +12,8 @@ import { DRAFTS_STORAGE_KEY, MAX_DRAFT_LENGTH, replaceSavedDraft } from './draft
 import { normalizeSessionId } from './sessionMentions';
 import { readSessionState, SESSION_STATE_STORAGE_KEY, type SessionUiState } from './sessionState';
 import { validAccessWorkspace } from './workspaceAccess';
+import type { MessageQuote } from './messageQuotes';
+import { parkQuotes, type ParkedQuotes } from './parkedQuotes';
 import type { WorkbenchState } from './workbench';
 
 // This window only. A saved root owns one complete, ordered tray. Never
@@ -22,11 +24,14 @@ export interface ParkedFiles {
   readonly created: number;
   readonly draft: string;
   readonly files: readonly PendingAttachment[];
+  readonly quotes?: ParkedQuotes;
   readonly bytes: number;
 }
 type Visibility = Pick<SessionUiState, 'archived' | 'hidden'>;
 interface Display {
-  board: Pick<WorkbenchState, 'workspacePath' | 'activeSessionId' | 'activeSession' | 'sessions'>;
+  board: Pick<WorkbenchState, 'workspacePath' | 'activeSessionId' | 'activeSession' | 'sessions'> &
+    Partial<Pick<WorkbenchState, 'turns'>>;
+  quotes?: readonly MessageQuote[];
   sessionUi: Visibility;
   pendingDelete: { hiddenIds: string[] } | null;
   phase: string;
@@ -137,16 +142,18 @@ function capture(from: Display, to: Display, marks: SavedMarks): ParkedFiles | u
   const destination = to.board.activeSessionId;
   const workspace = from.board.workspacePath;
   if (!session || !destination || session === destination || from.pendingSessionId !== destination ||
-      workspace !== to.board.workspacePath || !from.pendingAttachments.length || from.attachmentRead ||
+      workspace !== to.board.workspacePath || (!from.pendingAttachments.length && !from.quotes?.length) || from.attachmentRead ||
       from.sendingTurnId || from.retainedSubmission || from.setupReconfigure || from.shellMode ||
       !owner(to, destination)) return;
   const created = owner(from, session);
   const draft = originalDraft(from);
   if (!created || draft.length > MAX_DRAFT_LENGTH || isPrivateCommand(draft) || isPrivatePrefix(draft)) return;
-  const saved = snapshot(from.pendingAttachments, draft,
-    from.historyCursor === null ? saveMarks(from.pendingAttachments) : marks);
+  const quotes = parkQuotes(from.quotes, from.board);
+  const saved = from.pendingAttachments.length ? snapshot(from.pendingAttachments, draft,
+    from.historyCursor === null ? saveMarks(from.pendingAttachments) : marks) :
+    quotes ? { files: Object.freeze([]), bytes: 0 } : undefined;
   if (!saved) return;
-  const row = Object.freeze({ session, workspace, created, draft, ...saved });
+  const row = Object.freeze({ session, workspace, created, draft, ...saved, ...(quotes && { quotes }) });
   if (stillSaved(row)) return row;
 }
 
@@ -166,9 +173,16 @@ export function reconcileAttachments(
           next.sendingTurnId || next.retainedSubmission || originalDraft(next) !== row.draft))) continue;
     if (bytes + row.bytes > BUDGET) continue;
     bytes += row.bytes;
-    result.push(row);
+    if (row.quotes && row.session === next.board.activeSessionId && next.quotes?.length) {
+      if (row.files.length) result.push(withoutQuotes(row));
+    } else result.push(row);
   }
   return result.length === rows.length && result.every((item, i) => item === rows[i]) ? rows : result;
+}
+
+export function withoutQuotes(row: ParkedFiles): ParkedFiles {
+  const { session, workspace, created, draft, files, bytes } = row;
+  return Object.freeze({ session, workspace, created, draft, files, bytes });
 }
 
 export function currentParkedFiles(state: Display) {
@@ -177,6 +191,6 @@ export function currentParkedFiles(state: Display) {
       state.setupReconfigure || state.pendingSessionId || state.sendingTurnId || state.retainedSubmission ||
       state.attachmentRead || state.pendingAttachments.length) return;
   const row = state.parkedAttachments.find(item => item.session === session);
-  if (row && row.workspace === state.board.workspacePath && row.draft === state.draft &&
+  if (row && !(row.quotes && state.quotes?.length) && row.workspace === state.board.workspacePath && row.draft === state.draft &&
       owner(state, session) === row.created) return row;
 }

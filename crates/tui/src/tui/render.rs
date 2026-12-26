@@ -136,6 +136,13 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    if matches!(state.overlay, Overlay::Navigation { .. }) {
+        if let Some(page) = &mut state.navigation_page {
+            page.reset();
+        }
+    } else {
+        state.navigation_page = None;
+    }
     let prior_picker = state.tabs.picker.take();
     if let Some(picker) = &prior_picker {
         picker.apply_wheel(state, frame.area().as_size());
@@ -1032,7 +1039,11 @@ fn draw_frame(
         && footer_area.width >= 16;
     modals.file_path = file_path;
     modals.completion_labels = completion_labels;
-    if let Some(find) = preview {
+    if let Some(mut find) = preview {
+        if composer_area.height >= 2 && composer_area.width >= 24 {
+            find.selection
+                .mark_page(state, find.current.as_ref(), frame.area().as_size());
+        }
         modals.navigation = Some(find.selection);
     }
     modals.tabs = tabs;
@@ -3619,6 +3630,8 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "↑↓", "match", theme);
             add_key_hint(&mut spans, "Enter", "jump", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
+            add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
+            add_key_hint(&mut spans, "Home/End", "first/last", theme);
             add_key_hint(&mut spans, "F3 / Shift+F3", "next / previous", theme);
             add_key_hint(&mut spans, "Shift+Enter", "previous", theme);
         }
@@ -3638,7 +3651,8 @@ fn footer_with_hint(
             if matches!(state.overlay, Overlay::Skills { .. }) && state.view.mouse_capture {
                 add_key_hint(&mut spans, "Click / wheel", "highlight", theme);
             }
-            if matches!(&state.overlay, Overlay::Skills { matches, .. } if matches.len() > 1) {
+            if matches!(&state.overlay, Overlay::Skills { matches, .. }|Overlay::Navigation { matches, .. } if matches.len() > 1)
+            {
                 add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
                 add_key_hint(&mut spans, "Home/End", "first/last", theme);
             }
@@ -3676,8 +3690,15 @@ fn footer_with_hint(
                 add_key_hint(&mut spans, "Esc", "back", theme);
             } else {
                 add_key_hint(&mut spans, "/ or Ctrl+F", "find", theme);
-                if !state.help_scroll.leader {
-                    add_key_hint(&mut spans, "O", "open README online", theme);
+                if state.help_scroll.browser.is_some() {
+                    add_key_hint(&mut spans, "← →", "group", theme);
+                    add_key_hint(&mut spans, "Space", "layout", theme);
+                    add_key_hint(&mut spans, "Tab", "help", theme);
+                } else {
+                    add_key_hint(&mut spans, "Tab", "browse keys", theme);
+                    if !state.help_scroll.leader {
+                        add_key_hint(&mut spans, "O", "open README online", theme);
+                    }
                 }
                 add_key_hint(&mut spans, "Esc", "close help", theme);
             }
@@ -6727,6 +6748,9 @@ fn render_navigation(
             && current.selected >= start
             && current.selected < start + rows
             && current.matches.get(current.selected).is_some();
+        if current.timeline_painted {
+            current.mark_page(state, hits.get(current.selected), frame.area().as_size());
+        }
         if current.timeline_painted
             && state.view.mouse_capture
             && state
@@ -6861,7 +6885,53 @@ fn render_help(
             })
             .map(binding)
     };
-    if !leader {
+    let browser = state.help_scroll.browser;
+    if let Some(menu) = browser {
+        let details = menu.detailed || filter.is_some();
+        let rows = menu
+            .entries(state)
+            .into_iter()
+            .map(|entry| {
+                let mut row = Line::from(vec![
+                    Span::styled(format!(" {} ", entry.key), theme.keycap()),
+                    Span::raw("  "),
+                    Span::styled(entry.name, Style::new().fg(theme.text)),
+                ]);
+                if !entry.status.is_empty() {
+                    row.spans.push(Span::styled(
+                        format!(" · {}", entry.status),
+                        Style::new().fg(theme.accent),
+                    ));
+                }
+                // Keep IDs visible when filtering. A match always explains
+                // itself on a single binding even if it wraps on a small screen.
+                if details {
+                    row.spans.push(Span::styled(
+                        format!(" · {}", entry.id),
+                        theme.muted_style(),
+                    ));
+                }
+                row
+            })
+            .filter(include);
+        if details {
+            content.extend(rows);
+        } else {
+            append_help_rows(&mut content, inner_width, rows);
+        }
+        if filter.is_none() {
+            if content.is_empty() {
+                content.push(Line::styled(
+                    "No shortcuts in this group",
+                    theme.muted_style(),
+                ));
+            }
+            content.push(Line::styled(
+                "Change bindings with /settings keys",
+                theme.muted_style(),
+            ));
+        }
+    } else if !leader {
         if filter.is_none() {
             content.push(Line::from(Span::styled(
                 "Keymap · O opens the TruongCode README online",
@@ -6920,7 +6990,7 @@ fn render_help(
                 .filter(include),
         );
     }
-    let has_prefix = state.leader_label() != "Unbound";
+    let has_prefix = browser.is_none() && state.leader_label() != "Unbound";
     if filter.is_none() && has_prefix {
         content.push(Line::from(Span::styled(
             if leader {
@@ -6931,13 +7001,13 @@ fn render_help(
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         )));
     }
-    if leader {
+    if leader && browser.is_none() {
         append_help_rows(&mut content, inner_width, custom().filter(include));
     }
     if has_prefix {
         append_help_rows(&mut content, inner_width, keys(true).filter(include));
     }
-    if !leader {
+    if !leader && browser.is_none() {
         if filter.is_none() {
             content.push(Line::from(Span::styled(
                 "Editing a draft",
@@ -6972,6 +7042,16 @@ fn render_help(
         if let Some(filter) = filter {
             let tail = file_paths::tail(&filter.query, inner_width.saturating_sub(16));
             format!("Find help · {tail}▏")
+        } else if let Some(menu) = browser {
+            if inner_width >= 48 {
+                format!(
+                    "Keys · ← {} → · {}",
+                    menu.label(),
+                    if menu.detailed { "Details" } else { "Compact" }
+                )
+            } else {
+                format!("← {} →", menu.label())
+            }
         } else if leader {
             format!("{} shortcuts · Esc close", state.leader_label())
         } else {
@@ -6989,10 +7069,27 @@ fn render_help(
     let offset = state.help_scroll.offset.min(max);
     let action = if filter.is_some() {
         "Esc back"
+    } else if browser.is_some() {
+        "Tab help"
+    } else if inner.width >= 72 {
+        "/ Find · Tab browse keys"
     } else {
         "/ Find"
     };
-    let hint = if max > 0 {
+    let hint = if filter.is_none() && browser.is_some() {
+        let range = if max == 0 {
+            String::new()
+        } else {
+            format!(" · {}–{}/{}", offset + 1, offset + rows, wrapped.len())
+        };
+        if inner.width >= 64 {
+            format!(" Tab help · / Find · Space layout · ←→ group{range} ")
+        } else if inner.width >= 42 {
+            format!(" Tab help · / Find · Space layout{range} ")
+        } else {
+            " Tab help · / · Space layout ".to_owned()
+        }
+    } else if max > 0 {
         let range = format!("{}–{} / {}", offset + 1, offset + rows, wrapped.len());
         let hint = if inner.width >= 54 {
             " · ↑↓ PgUp PgDn Home End"
@@ -7011,6 +7108,7 @@ fn render_help(
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
     Some(HelpScroll {
         leader,
+        browser,
         offset,
         max,
         page: rows.saturating_sub(1).max(1),

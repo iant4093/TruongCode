@@ -4,7 +4,7 @@
 
 use super::{is_allowed_browser_url, validate_browser_url, BrowserManager, BrowserTab};
 use crate::app::AppRuntime;
-use crate::terminal::{TerminalChat, TerminalManager};
+use crate::terminal::{TerminalChat, TerminalLinks, TerminalManager};
 use std::sync::Arc;
 use tauri::{State, Url};
 

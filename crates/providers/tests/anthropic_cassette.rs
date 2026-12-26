@@ -1353,6 +1353,115 @@ async fn mid_stream_error_is_surfaced_without_retrying_or_faking_done() {
 }
 
 #[tokio::test]
+async fn prefix_rejections_on_relays_and_open_streams_never_resubmit_signed_history() {
+    let rejection = json!({"type":"error","error":{
+        "type":"invalid_request_error",
+        "message":"messages.1.content.0: The block is bound to a different conversation. PRIVATE-SIGNATURE"
+    }});
+    let server = MockServer::start(vec![
+        CassetteTurn {status:400,headers:HashMap::new(),sse_frames:vec![rejection.to_string()]},
+        CassetteTurn {status:200,headers:HashMap::new(),sse_frames:vec![
+            sse_frame("content_block_start",json!({"index":0,"content_block":{"type":"text","text":"partial"}})),
+            sse_frame("error",json!({"type":"error","error":rejection["error"],"usage":{"input_tokens":7,"output_tokens":2}})),
+            sse_frame("message_stop",json!({"type":"message_stop"}))
+        ]}
+    ]).await;
+    let provider = provider_for(&server, API_KEY)
+        .with_provider_id("anthropic")
+        .with_thinking_titles(true);
+    let mut req = request(
+        "claude-sonnet-5-5",
+        vec![
+            user_message(1, "start"),
+            message(
+                2,
+                Role::Assistant,
+                vec![
+                    MessagePart::reasoning("prior", Some("PRIVATE-SIGNATURE".into())),
+                    MessagePart::text("ready"),
+                ],
+            ),
+            user_message(3, "next"),
+        ],
+        8192,
+    );
+    req.reasoning_effort = Some(ReasoningEffort::High);
+    let first = open_error(&provider, req.clone()).await;
+    assert!(matches!(first, ProviderError::Http { status: 400, .. }));
+    assert!(!format!("{first:?}").contains("PRIVATE-SIGNATURE"));
+    assert_eq!(server.request_count(), 1);
+    let items = collect(provider.stream(req).await.unwrap()).await;
+    assert!(
+        matches!(items.as_slice(), [
+        Ok(StreamChunk::TextDelta(partial)),
+        Ok(StreamChunk::Usage(usage)),
+        Err(ProviderError::Stream {..}),
+    ] if partial == "partial" && usage.input_tokens == 7 && usage.output_tokens == 2),
+        "{items:?}"
+    );
+    assert!(!format!("{items:?}").contains("PRIVATE-SIGNATURE"));
+    assert_eq!(server.request_count(), 2);
+    for sent in server.recorded_requests() {
+        assert_eq!(sent.header("anthropic-beta"), None);
+        assert_eq!(
+            sent.json()["thinking"],
+            json!({"type":"adaptive","display":"summarized"})
+        );
+        assert_eq!(
+            sent.json()["messages"][1]["content"][0]["signature"],
+            "PRIVATE-SIGNATURE"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cumulative_iteration_receipts_replace_earlier_totals_without_requesting_compaction() {
+    let receipt = json!({
+        "input_tokens":50,"output_tokens":200,"cache_read_input_tokens":90000,
+        "iterations":[
+            {"type":"message","input_tokens":100,"cache_read_input_tokens":90000,"output_tokens":20},
+            {"type":"fallback_message","input_tokens":50,"cache_read_input_tokens":90000,"output_tokens":200}
+        ]
+    });
+    let server = MockServer::start(vec![CassetteTurn{
+        status:200,headers:HashMap::new(),sse_frames:vec![
+            sse_frame("message_start",json!({"message":{"usage":{"input_tokens":100,"cache_read_input_tokens":90000,"cache_creation_input_tokens":500}}})),
+            sse_frame("message_delta",json!({"usage":receipt})),
+            sse_frame("message_delta",json!({"delta":{"stop_reason":"end_turn"},"usage":receipt})),
+            sse_frame("message_stop",json!({"usage":{"iterations":[{"output_tokens":222}]}})),
+        ]
+    }]).await;
+    let provider = provider_for(&server, API_KEY);
+    let stream = provider
+        .stream(request(
+            "claude-opus-4-6",
+            vec![user_message(1, "work")],
+            1024,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_ok(stream).await,
+        vec![
+            StreamChunk::Usage(TokenUsage {
+                input_tokens: 150,
+                output_tokens: 222,
+                cache_read_tokens: 180000,
+                cache_write_tokens: 500
+            }),
+            StreamChunk::Done {
+                stop_reason: "end_turn".into()
+            },
+        ]
+    );
+    assert_eq!(server.request_count(), 1);
+    let sent = &server.recorded_requests()[0];
+    assert_eq!(sent.header("anthropic-beta"), None);
+    assert!(sent.json().get("context_management").is_none());
+    assert!(sent.json().get("fallbacks").is_none());
+}
+
+#[tokio::test]
 async fn stream_ending_before_message_stop_is_a_stream_error_not_done() {
     let server = MockServer::start(load_cassette("truncated_stream.jsonl")).await;
     let provider = provider_for(&server, API_KEY);

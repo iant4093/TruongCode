@@ -9,7 +9,7 @@ type RestartContext = {
   draft: string;
   historyDraft: string;
   pendingAttachments: readonly unknown[];
-  parkedAttachments?: readonly { files: readonly unknown[] }[];
+  parkedAttachments?: readonly { files: readonly unknown[]; quotes?: { cards: readonly unknown[] } }[];
   quotes: readonly unknown[];
   rejected: readonly unknown[];
   sourceComments: readonly { session: string | null }[];
@@ -66,8 +66,9 @@ export function reviewUpdateWork(s: RestartContext, input: PendingInputs): Updat
   if (storageFailed && book.entries.some(entry => entry.text)) items.push('Project drafts may be unsaved');
   add(draftCount, 'draft to review', 'drafts to review');
   const parked = s.parkedAttachments?.reduce((sum, row) => sum + row.files.length, 0) ?? 0;
+  const quotes = s.parkedAttachments?.reduce((sum, row) => sum + (row.quotes?.cards.length ?? 0), 0) ?? 0;
   add(s.pendingAttachments.length + parked, 'unsent attachment', 'unsent attachments');
-  add(s.quotes.length, 'unsent quote', 'unsent quotes');
+  add(s.quotes.length + quotes, 'unsent quote', 'unsent quotes');
   add(s.sourceComments.filter(note => note.session === null).length, 'draft file comment', 'draft file comments');
   add(input.reviewDrafts?.length ?? 0, 'unfinished review comment', 'unfinished review comments');
   add(s.rejected.length + recoveries.length, 'message awaiting recovery', 'messages awaiting recovery');

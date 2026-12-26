@@ -44,6 +44,8 @@
 //! from 500 ms (capped at 8 s) plus jitter, honoring `Retry-After` below 15 minutes. Longer waits surface the HTTP error. Tests
 //! shrink every delay through [`AnthropicProvider::with_retry_policy`].
 
+mod binding;
+mod iterations;
 mod redacted;
 
 use crate::response_error::{self, Media};
@@ -205,23 +207,22 @@ impl AnthropicProvider {
 
     async fn send_with_retry(
         &self,
-        url: &str,
-        body: &[u8],
-        beta_header: Option<&str>,
-        private: bool,
+        prepared: &mut PreparedRequest,
         on_retry: Option<&RetryObserver>,
     ) -> Result<reqwest::Response, ProviderError> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
+        let mut body = prepared.encode()?;
         let mut retries_used: u32 = 0;
         loop {
+            let mut repaired = false;
             let mut request = client
-                .post(url)
+                .post(&prepared.url)
                 .header("x-api-key", self.config.api_key.as_str())
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .header("content-type", "application/json")
                 .header("accept", "text/event-stream")
                 .body(body.to_vec());
-            if let Some(beta) = beta_header {
+            if let Some(beta) = prepared.beta_header {
                 request = request.header("anthropic-beta", beta);
             }
 
@@ -240,7 +241,16 @@ impl AnthropicProvider {
                     let retry_after = response_retry_after(response.headers());
                     let veto = retry_veto(response.headers());
                     let excerpt = self.timeouts.read_error(read_error_excerpt(response)).await;
-                    let detail = if private || excerpt.contains("redacted_thinking") {
+                    if status == 400
+                        && !veto
+                        && retries_used < self.retry.max_retries
+                        && retry_after.is_none_or(|delay| delay < crate::timeout::MAX_RETRY_AFTER)
+                        && binding::recover(self, prepared, &excerpt)
+                    {
+                        body = prepared.encode()?;
+                        repaired = true;
+                    }
+                    let detail = if prepared.private || excerpt.contains("redacted_thinking") {
                         // Keep input-limit classification without echoing a
                         // fragment of the body or opaque block in diagnostics.
                         let safe = response_error::input_limit(status, &excerpt)
@@ -261,7 +271,7 @@ impl AnthropicProvider {
                     }
                     error
                 }
-                Err(_) if private => ProviderError::Transport {
+                Err(_) if prepared.private => ProviderError::Transport {
                     message: "Anthropic request failed before a response was received.".into(),
                 },
                 Err(error) => ProviderError::Transport {
@@ -272,7 +282,7 @@ impl AnthropicProvider {
                 },
             };
 
-            if !should_retry(&error) || retries_used >= self.retry.max_retries {
+            if (!repaired && !should_retry(&error)) || retries_used >= self.retry.max_retries {
                 return Err(error);
             }
             let delay = retry_delay(&self.retry, retries_used, error.retry_after());
@@ -366,7 +376,7 @@ impl AnthropicProvider {
         // Never send it to relays, for budgeted legacy thinking, or when
         // the user left reasoning at the provider default.
         if self.thinking_titles && self.is_direct() {
-            if let Some(WireThinking::Adaptive { display }) = &mut prepared.body.thinking {
+            if let Some(WireThinking::Adaptive { display, .. }) = &mut prepared.body.thinking {
                 *display = "titles";
                 prepared.beta_header = Some(TITLES_BETA);
             }
@@ -383,19 +393,8 @@ impl AnthropicProvider {
         fast: bool,
         on_retry: Option<&RetryObserver>,
     ) -> Result<ProviderStream, ProviderError> {
-        let (prepared, report_speed) = self.prepare(&request, fast)?;
-        let body = serde_json::to_vec(&prepared.body).map_err(|error| {
-            ProviderError::Other(format!("failed to encode anthropic request: {error}"))
-        })?;
-        let response = self
-            .send_with_retry(
-                &prepared.url,
-                &body,
-                prepared.beta_header,
-                prepared.private,
-                on_retry,
-            )
-            .await?;
+        let (mut prepared, report_speed) = self.prepare(&request, fast)?;
+        let response = self.send_with_retry(&mut prepared, on_retry).await?;
         let capture = prepared
             .scope
             .as_ref()
@@ -431,6 +430,12 @@ struct PreparedRequest {
 }
 
 impl PreparedRequest {
+    fn encode(&self) -> Result<Vec<u8>, ProviderError> {
+        serde_json::to_vec(&self.body).map_err(|error| {
+            ProviderError::Other(format!("failed to encode anthropic request: {error}"))
+        })
+    }
+
     #[cfg(test)]
     fn build(config: &AnthropicConfig, request: &CompletionRequest) -> Result<Self, ProviderError> {
         Self::build_scoped(config, request, None)
@@ -452,6 +457,7 @@ impl PreparedRequest {
             (Some(model), Some(effort)) => (
                 Some(WireThinking::Adaptive {
                     display: "summarized",
+                    block_binding: None,
                 }),
                 Some(WireOutputConfig {
                     effort: model.effort(effort),
@@ -531,23 +537,23 @@ impl PreparedRequest {
             });
         }
 
-        let private = messages
+        let replays_reasoning = messages
             .iter()
             .flat_map(|message| &message.content)
-            .any(|block| matches!(block, WireBlock::RedactedThinking { .. }));
-        let replays_reasoning = private
-            || messages
-                .iter()
-                .flat_map(|message| &message.content)
-                .any(|block| matches!(block, WireBlock::Thinking { .. }));
+            .any(|block| {
+                matches!(
+                    block,
+                    WireBlock::RedactedThinking { .. } | WireBlock::Thinking { .. }
+                )
+            });
         let beta_header = (adaptive.is_none() && (thinking.is_some() || replays_reasoning))
             .then_some(INTERLEAVED_THINKING_BETA);
         let base_url = config.base_url.trim_end_matches('/');
         Ok(Self {
             scope,
-            // Media also protects the first request and nested tool images.
-            // It must never enable the interleaved thinking beta by itself.
-            private: private || Media::in_request(request) != Media::None,
+            // Suppress provider echoes of signatures, opaque blocks and media.
+            // Media alone must never enable the interleaved thinking beta.
+            private: replays_reasoning || Media::in_request(request) != Media::None,
             url: format!("{base_url}{MESSAGES_PATH}"),
             beta_header,
             body: WireRequest {
@@ -747,8 +753,14 @@ struct WireTool {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireThinking {
-    Enabled { budget_tokens: u32 },
-    Adaptive { display: &'static str },
+    Enabled {
+        budget_tokens: u32,
+    },
+    Adaptive {
+        display: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        block_binding: Option<binding::BlockBinding>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -1792,16 +1804,25 @@ impl UsageAccumulator {
                 _ => None,
             };
         }
-        if let Some(value) = usage.input_tokens {
+        // Iterations already include the answering attempt. Use top-level
+        // counters only where this receipt reports no iteration value.
+        let totals = usage.iterations;
+        if let Some(value) = totals.input_tokens.or(usage.input_tokens) {
             self.input = Some(value);
         }
-        if let Some(value) = usage.output_tokens {
+        if let Some(value) = totals.output_tokens.or(usage.output_tokens) {
             self.output = Some(value);
         }
-        if let Some(value) = usage.cache_read_input_tokens {
+        if let Some(value) = totals
+            .cache_read_input_tokens
+            .or(usage.cache_read_input_tokens)
+        {
             self.cache_read = Some(value);
         }
-        if let Some(value) = usage.cache_creation_input_tokens {
+        if let Some(value) = totals
+            .cache_creation_input_tokens
+            .or(usage.cache_creation_input_tokens)
+        {
             self.cache_write = Some(value);
         }
     }
@@ -1818,6 +1839,8 @@ impl UsageAccumulator {
 
 #[derive(Debug, Deserialize)]
 struct WireUsage {
+    #[serde(default, deserialize_with = "iterations::sum")]
+    iterations: iterations::Totals,
     #[serde(default)]
     speed: Value,
     #[serde(default)]
@@ -2009,7 +2032,8 @@ async fn read_error_excerpt(response: reqwest::Response) -> String {
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(next) = stream.next().await {
         let Ok(chunk) = next else {
-            break;
+            // Never use a partially transferred error body to authorize a retry.
+            return "Failed to read the provider error response.".into();
         };
         let remaining = MAX_ERROR_EXCERPT_BYTES.saturating_sub(bytes.len());
         if remaining == 0 {
@@ -2313,20 +2337,15 @@ mod tests {
         };
         let host = "https://api.anthropic.com/";
         let mut provider = make(host, "anthropic");
-        let (prepared, _) = provider.prepare(&req, false).unwrap();
+        let (mut prepared, _) = provider.prepare(&req, false).unwrap();
         assert!(prepared.private);
         let (url, body) = test::capture().await;
         assert!(make(&url, "anthropic").prepare(&req, false).is_err());
         assert!(make(host, "custom").prepare(&req, false).is_err());
         provider.client = Ok(reqwest::Client::builder().no_proxy().build().unwrap());
+        prepared.url = url;
         let error = provider
-            .send_with_retry(
-                &url,
-                &serde_json::to_vec(&prepared.body).unwrap(),
-                prepared.beta_header,
-                prepared.private,
-                None,
-            )
+            .send_with_retry(&mut prepared, None)
             .await
             .unwrap_err();
         test::check_redaction(&error);

@@ -2230,6 +2230,10 @@ impl AppState {
         let control = key.modifiers == KeyModifiers::CONTROL;
         let pressed = key.kind == KeyEventKind::Press;
         let Some(filter) = &mut self.help_filter else {
+            if pressed && self.prompt_available() && self.browse_help_key(key) {
+                self.suppress_repeat = true;
+                return true;
+            }
             if pressed
                 && self.prompt_available()
                 && (plain && key.code == KeyCode::Char('/')
@@ -2577,6 +2581,9 @@ impl AppState {
                 Vec::new()
             }
             Overlay::Skills { .. } | Overlay::Navigation { .. } if !ctrl && !alt => {
+                if self.page_navigation(key) {
+                    return Vec::new();
+                }
                 if let Overlay::Skills {
                     selected, matches, ..
                 } = &self.overlay
@@ -2621,6 +2628,7 @@ impl AppState {
             }
             Overlay::Help => {
                 if !self.help_scroll.leader
+                    && self.help_scroll.browser.is_none()
                     && key.code == KeyCode::Char('o')
                     && key.modifiers.is_empty()
                     && key.kind == KeyEventKind::Press

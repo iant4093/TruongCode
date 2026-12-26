@@ -11,12 +11,316 @@ const BASE: &str = "https://api.anthropic.com";
 const KEY: &str = "test-only-credential";
 const MODEL: &str = "claude-sonnet-5-5";
 
+fn prefix_rejection(position: &str) -> String {
+    json!({"type":"error","error":{"type":"invalid_request_error","message":
+        format!("{position}: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\".")}}).to_string()
+}
+
+struct Attempt {
+    beta: Option<String>,
+    body: Value,
+}
+
+async fn binding_attempts(
+    mut provider: AnthropicProvider,
+    req: &CompletionRequest,
+    fast: bool,
+    replies: &[(u16, &str, &str)],
+) -> (Result<(), ProviderError>, Vec<Attempt>) {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    provider.client = Ok(reqwest::Client::builder().no_proxy().build().unwrap());
+    provider.retry.base_delay = std::time::Duration::ZERO;
+    let (mut prepared, _) = provider.prepare(req, fast).unwrap();
+    prepared.url = url;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let observe: opencode_core::provider::RetryObserver =
+        std::sync::Arc::new(move |n, d, status| tx.send((n, d, status)).unwrap());
+    let mut attempts = Vec::new();
+    let pending = provider.send_with_retry(&mut prepared, Some(&observe));
+    // Accept can win while reqwest is still establishing the connection.
+    // Keep polling both sides through the body and response writes. Waiting
+    // on the socket outside select could strand the client and its timeout.
+    let result = {
+        let server = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (status, headers, response) = replies[attempts.len()];
+                let mut bytes = [0; 16 * 1024];
+                let mut used = 0;
+                let end = loop {
+                    let n = stream.read(&mut bytes[used..]).await.unwrap();
+                    assert_ne!(n, 0);
+                    used += n;
+                    if let Some(i) = bytes[..used].windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = std::str::from_utf8(&bytes[..end])
+                    .unwrap()
+                    .to_ascii_lowercase();
+                assert!(head.starts_with("post /v1/messages "));
+                let size: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                stream
+                    .read_exact(&mut bytes[used..end + size])
+                    .await
+                    .unwrap();
+                let beta = head
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("anthropic-beta: "))
+                    .collect::<Vec<_>>();
+                assert!(beta.len() <= 1);
+                attempts.push(Attempt {
+                    beta: beta.first().map(|v| v.to_string()),
+                    body: serde_json::from_slice(&bytes[end..end + size]).unwrap(),
+                });
+                stream.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{response}",response.len()).as_bytes()).await.unwrap();
+            }
+        };
+        tokio::select! {
+            done = pending => done.map(|_| ()),
+            _ = server => unreachable!("loopback server returned unexpectedly"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("prefix retry stalled"),
+        }
+    };
+    for (i, &(status, _, _)) in replies
+        .iter()
+        .take(attempts.len().saturating_sub(1))
+        .enumerate()
+    {
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (i as u32 + 1, std::time::Duration::ZERO, Some(status))
+        );
+    }
+    assert!(rx.try_recv().is_err());
+    (result, attempts)
+}
+
+#[tokio::test]
+async fn prefix_repair_keeps_authenticated_history_titles_cache_and_fast_mode() {
+    let mut req = history("claude-opus-5-6").await;
+    req.reasoning_effort = Some(opencode_core::provider::ReasoningEffort::High);
+    let original = serde_json::to_vec(&req).unwrap();
+    let native = client("anthropic", BASE, KEY).with_thinking_titles(true);
+    let rejected = prefix_rejection("messages.1.content.0");
+    let (result, attempts) =
+        binding_attempts(native, &req, true, &[(400, "", &rejected), (200, "", "")]).await;
+    result.unwrap();
+    assert_eq!(attempts.len(), 2);
+    let mut first = attempts[0].body.clone();
+    assert_eq!(
+        attempts[0].beta.as_deref(),
+        Some("thinking-display-titles-2026-12-01")
+    );
+    assert_eq!(first["speed"], "fast");
+    assert_eq!(
+        first["thinking"],
+        json!({"type":"adaptive","display":"titles"})
+    );
+    assert_eq!(first["messages"][1]["content"][0]["data"], SECRET);
+    assert_eq!(first["messages"][1]["content"][1]["signature"], SIGNATURE);
+    first["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior":"drop_block"});
+    assert_eq!(
+        attempts[1].beta.as_deref(),
+        Some("thinking-binding-controls-2026-08-01,thinking-display-titles-2026-12-01")
+    );
+    assert_eq!(attempts[1].body, first);
+    assert_eq!(serde_json::to_vec(&req).unwrap(), original);
+}
+
 fn client(provider: &str, url: &str, key: &str) -> AnthropicProvider {
     AnthropicProvider::new(AnthropicConfig {
         api_key: key.into(),
         base_url: url.into(),
     })
     .with_provider_id(provider)
+}
+
+fn signed_request(model: &str) -> CompletionRequest {
+    let mut req = request(model);
+    let session = req.messages[0].session_id;
+    req.messages.push(Message::new(
+        session,
+        Role::Assistant,
+        vec![
+            MessagePart::reasoning("plan", Some(SIGNATURE.into())),
+            MessagePart::text("ready"),
+        ],
+        2,
+    ));
+    req.messages
+        .push(Message::text(session, Role::User, "go", 3));
+    req.reasoning_effort = Some(opencode_core::provider::ReasoningEffort::Medium);
+    req
+}
+
+#[tokio::test]
+async fn signed_prefix_repair_once_shares_retry_budget_and_never_echoes_signatures() {
+    let req = signed_request(MODEL);
+    let mut rejection: Value =
+        serde_json::from_str(&prefix_rejection("messages.1.content.0")).unwrap();
+    rejection["error"]["message"] =
+        format!("Updated guidance. The block is bound to a different conversation. {SIGNATURE}")
+            .into();
+    let rejected = rejection.to_string();
+    let mismatch = (400, "", rejected.as_str());
+    let busy = (503, "", "");
+    let (err, attempts) = binding_attempts(
+        client("anthropic", BASE, KEY),
+        &req,
+        false,
+        &[busy, mismatch, mismatch],
+    )
+    .await;
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts[0].body, attempts[1].body);
+    assert!(attempts[0].beta.is_none() && attempts[1].beta.is_none());
+    assert_eq!(
+        attempts[2].beta.as_deref(),
+        Some("thinking-binding-controls-2026-08-01")
+    );
+    assert_eq!(
+        attempts[2].body["thinking"],
+        json!({"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}})
+    );
+    let err = err.unwrap_err();
+    assert!(matches!(err, ProviderError::Http { status: 400, .. }));
+    assert!(!format!("{err:?}").contains(SIGNATURE));
+    for (limit, replies) in [
+        (0, vec![mismatch]),
+        (1, vec![busy, mismatch]),
+        (1, vec![mismatch, busy]),
+        (
+            3,
+            vec![(
+                400,
+                "X-Should-Retry: true\r\nX-Should-Retry: FaLsE\r\n",
+                rejected.as_str(),
+            )],
+        ),
+        (3, vec![(400, "Retry-After: 900\r\n", rejected.as_str())]),
+        (3, vec![(422, "", rejected.as_str())]),
+    ] {
+        let mut provider = client("anthropic", BASE, KEY);
+        provider.retry.max_retries = limit;
+        let (err, attempts) = binding_attempts(provider, &req, false, &replies).await;
+        assert_eq!(attempts.len(), replies.len());
+        let err = err.unwrap_err();
+        assert_eq!(err.status(), Some(replies.last().unwrap().0));
+        assert!(!format!("{err:?}").contains(SIGNATURE));
+    }
+}
+
+#[test]
+fn prefix_recovery_requires_native_adaptive_replay_and_a_matching_wire_position() {
+    use crate::anthropic::binding::recover;
+    let native = client("anthropic", BASE, KEY);
+    let req = signed_request(MODEL);
+    let rejection = prefix_rejection("messages.1.content.0");
+    let refuse = |provider: &AnthropicProvider, req: &CompletionRequest, excerpt: &str| {
+        let (mut wire, _) = provider.prepare(req, false).unwrap();
+        let initial = wire.encode().unwrap();
+        let beta = wire.beta_header;
+        assert!(!recover(provider, &mut wire, excerpt));
+        assert_eq!(wire.encode().unwrap(), initial);
+        assert_eq!(wire.beta_header, beta);
+    };
+    for provider in [
+        client("relay", BASE, KEY),
+        client("anthropic", "https://api.anthropic.com/v1", KEY),
+        client("anthropic", "https://api.anthropic.com.example", KEY),
+        client("anthropic", BASE, "public"),
+        client("anthropic", BASE, ""),
+    ] {
+        refuse(&provider, &req, &rejection);
+    }
+    for model in [
+        "claude-sonnet-4-5",
+        "claude-opus-4-8",
+        "claude-opus-5",
+        "claude-fable-5",
+        "claude-sonnet-5-5-alias",
+    ] {
+        refuse(&native, &signed_request(model), &rejection);
+    }
+    let mut no_explicit_effort = req.clone();
+    no_explicit_effort.reasoning_effort = None;
+    refuse(&native, &no_explicit_effort, &rejection);
+    let mut unsigned = req.clone();
+    unsigned.messages[1].parts[0] = MessagePart::reasoning("plan", Some(" ".into()));
+    refuse(&native, &unsigned, &rejection);
+    let bare = json!({"type":"error","error":{"type":"invalid_request_error","message":"The block is bound to a different conversation."}});
+    refuse(&native, &unsigned, &bare.to_string());
+    for path in [
+        "messages.0.content.0",
+        "messages.1.content.1",
+        "messages.1.content.99",
+        "messages.+1.content.0",
+        "messages.1.content.00",
+        "messages.1.content.0.extra",
+        "messages.18446744073709551616.content.0",
+    ] {
+        refuse(&native, &req, &prefix_rejection(path));
+    }
+    for (field, value) in [
+        ("/type", json!("message")),
+        ("/error/type", json!("authentication_error")),
+        (
+            "/error/message",
+            json!("Invalid signature in thinking block."),
+        ),
+        (
+            "/error/message",
+            json!("Do not retry: The block is bound to a different conversation."),
+        ),
+        (
+            "/error/message",
+            json!("The block is bound to a different conversation id."),
+        ),
+        ("/error/message", Value::Null),
+    ] {
+        let mut changed = bare.clone();
+        *changed.pointer_mut(field).unwrap() = value;
+        refuse(&native, &req, &changed.to_string());
+    }
+    let mut conflict = bare.clone();
+    conflict["error"]["details"] = json!({"error_code":"unrelated"});
+    refuse(&native, &req, &conflict.to_string());
+    refuse(&native, &req, &format!("{rejection}{}", " ".repeat(2048)));
+    refuse(&native, &req, &format!("{rejection}{rejection}"));
+    refuse(
+        &native,
+        &req,
+        &rejection.replace(
+            "\"type\":\"error\"",
+            "\"type\":\"error\",\"type\":\"error\"",
+        ),
+    );
+    for model in [
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
+        "claude-haiku-5-5",
+    ] {
+        let (mut wire, _) = native.prepare(&signed_request(model), false).unwrap();
+        assert!(recover(&native, &mut wire, &rejection), "{model}");
+        assert!(!recover(&native, &mut wire, &rejection));
+    }
 }
 
 fn request(model: &str) -> CompletionRequest {
@@ -91,6 +395,164 @@ async fn decode(
     )
     .collect()
     .await
+}
+
+#[tokio::test]
+async fn iteration_usage_sums_compaction_and_fallback_receipts_once() {
+    let native = client("anthropic", BASE, KEY);
+    let req = request(MODEL);
+    for (receipt, expected) in [
+        (
+            json!({"input_tokens":23000, "output_tokens":1000, "iterations":[
+                {"type":"compaction","input_tokens":180000,"output_tokens":3500},
+                {"type":"message","input_tokens":23000,"output_tokens":1000}
+            ]}),
+            (203000, 4500, 0, 0),
+        ),
+        (
+            json!({"input_tokens":0,"output_tokens":0,"iterations":[
+                {"type":"compaction","input_tokens":7,"cache_read_input_tokens":3,"output_tokens":2}
+            ]}),
+            (7, 2, 3, 0),
+        ),
+        (
+            json!({"input_tokens":150,"output_tokens":220,"cache_read_input_tokens":180000,"cache_creation_input_tokens":500,"iterations":[
+                {"type":"message","input_tokens":100,"cache_read_input_tokens":90000,"cache_creation_input_tokens":500,"output_tokens":20},
+                {"type":"fallback_message","input_tokens":50,"cache_read_input_tokens":90000,"cache_creation_input_tokens":0,"output_tokens":200}
+            ]}),
+            (150, 220, 180000, 500),
+        ),
+        (
+            json!({"input_tokens":11, "output_tokens":20,"cache_read_input_tokens":55,"iterations":[
+                {"type":"compaction","input_tokens":7,"cache_creation_input_tokens":2,"cache_read_input_tokens":null},
+                {"type":"message","output_tokens":3}
+            ]}),
+            (7, 3, 55, 2),
+        ),
+        (
+            json!({"input_tokens":2,"output_tokens":3,"iterations":[]}),
+            (2, 3, 0, 0),
+        ),
+        (
+            json!({"input_tokens":3,"output_tokens":4,"iterations":null}),
+            (3, 4, 0, 0),
+        ),
+        (json!({"iterations":[{"type":"message"}]}), (0, 0, 0, 0)),
+    ] {
+        let chunks = decode(
+            &native,
+            &req,
+            vec![
+                event("message_start", json!({"message":{"usage":receipt}})),
+                event(
+                    "message_delta",
+                    json!({"delta":{"stop_reason":"end_turn"},"usage":receipt}),
+                ),
+                event("message_stop", json!({"usage":receipt})),
+            ],
+        )
+        .await;
+        assert!(
+            matches!(chunks.as_slice(), [Ok(StreamChunk::Usage(u)), Ok(StreamChunk::Done {..})]
+            if (u.input_tokens,u.output_tokens,u.cache_read_tokens,u.cache_write_tokens)==expected),
+            "{chunks:?} expected {expected:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn iteration_usage_bounds_rows_saturates_counters_and_rejects_invalid_receipts() {
+    use crate::anthropic::iterations::MAX_ITERATIONS;
+    let native = client("anthropic", BASE, KEY);
+    let req = request(MODEL);
+    let receipt = |rows: Value| {
+        event(
+            "message_start",
+            json!({"message":{"usage":{"iterations":rows}}}),
+        )
+    };
+    let max = json!({"input_tokens":u32::MAX,"output_tokens":u32::MAX,"cache_read_input_tokens":u32::MAX,"cache_creation_input_tokens":u32::MAX});
+    let chunks = decode(
+        &native,
+        &req,
+        vec![
+            receipt(json!([max, max])),
+            event("message_stop", json!({"stop_reason":"end_turn"})),
+        ],
+    )
+    .await;
+    assert!(
+        matches!(chunks.as_slice(), [Ok(StreamChunk::Usage(u)), Ok(StreamChunk::Done {..})]
+        if [u.input_tokens,u.output_tokens,u.cache_read_tokens,u.cache_write_tokens] == [u32::MAX;4])
+    );
+    let mut rows = vec![json!({"input_tokens":1}); MAX_ITERATIONS];
+    let chunks = decode(
+        &native,
+        &req,
+        vec![
+            receipt(json!(rows)),
+            event("message_stop", json!({"stop_reason":"end_turn"})),
+        ],
+    )
+    .await;
+    assert!(
+        matches!(chunks.as_slice(), [Ok(StreamChunk::Usage(u)), Ok(StreamChunk::Done {..})]
+        if u.input_tokens as usize == MAX_ITERATIONS)
+    );
+    rows.push(json!({}));
+    for invalid in [
+        Value::Array(rows),
+        json!([[1, 2, 3, 4]]),
+        json!({}),
+        json!([null]),
+        json!([{"input_tokens":-1}]),
+        json!([{"output_tokens":SECRET}]),
+        json!([{"cache_read_input_tokens":1.5}]),
+    ] {
+        let chunks = decode(
+            &native,
+            &req,
+            vec![
+                receipt(invalid),
+                start(
+                    0,
+                    json!({"type":"tool_use","id":"never","name":"write","input":{}}),
+                ),
+                end(0),
+                event("message_stop", json!({"stop_reason":"tool_use"})),
+            ],
+        )
+        .await;
+        assert!(matches!(
+            chunks.as_slice(),
+            [Err(ProviderError::Decode { .. })]
+        ));
+        assert!(!format!("{chunks:?}").contains(SECRET));
+    }
+}
+
+#[tokio::test]
+async fn iteration_error_receipts_keep_private_speed_and_sparse_usage() {
+    use opencode_core::provider::ServiceTier;
+    let native = client("anthropic", BASE, KEY);
+    let req = signed_request("claude-opus-5-6");
+    let chunks = decode(&native,&req,vec![
+        event("message_start",json!({"message":{"usage":{"input_tokens":3,"cache_creation_input_tokens":11,"speed":"fast"}}})),
+        event("message_delta",json!({"usage":{"iterations":[{"input_tokens":8,"output_tokens":1},{"input_tokens":2}]}})),
+        event("error",json!({"error":{"message":SECRET},"usage":{"cache_read_input_tokens":4,"output_tokens":999,"iterations":[
+            {"type":"compaction","output_tokens":2},
+            {"type":"message","output_tokens":7}
+        ]}})),
+    ]).await;
+    assert!(
+        matches!(chunks.as_slice(),[
+        Ok(StreamChunk::ServiceTier(ServiceTier::Fast)),
+        Ok(StreamChunk::Usage(u)),
+        Err(ProviderError::Stream{..}),
+    ] if (u.input_tokens,u.output_tokens,u.cache_read_tokens,u.cache_write_tokens)==(10,9,4,11)),
+        "{chunks:?}"
+    );
+    assert!(!format!("{chunks:?}").contains(SECRET));
 }
 
 async fn history(model: &str) -> CompletionRequest {
@@ -396,7 +858,7 @@ async fn private_wire_errors_retain_only_safe_recovery_signals() {
     };
     let native = client("anthropic", BASE, KEY);
     let req = history(MODEL).await;
-    let (prepared, _) = native.prepare(&req, false).unwrap();
+    let (mut prepared, _) = native.prepare(&req, false).unwrap();
     for frame in [
         event(
             "error",
@@ -426,8 +888,9 @@ async fn private_wire_errors_retain_only_safe_recovery_signals() {
             }
             stream.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
         });
+        prepared.url = url;
         let error = native
-            .send_with_retry(&url, b"", None, prepared.private, None)
+            .send_with_retry(&mut prepared, None)
             .await
             .unwrap_err();
         server.await.unwrap();

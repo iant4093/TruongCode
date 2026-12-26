@@ -22,6 +22,7 @@ mod proposal;
 pub mod read;
 mod search;
 pub mod skill;
+pub mod terminal;
 pub mod todowrite;
 pub mod truncate;
 pub mod webfetch;

@@ -106,6 +106,7 @@ impl AppState {
         if let Some(position) = menu.pointer.choose(event, matches, *selected) {
             menu.invalidate_rows();
             *selected = position;
+            self.invalidate_navigation_page();
             return true;
         }
         false

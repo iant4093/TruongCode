@@ -674,3 +674,118 @@ fn disabled_leader_never_advertises_dead_chords_or_masks_alternates() {
             && !page.contains("Unbound E")
     );
 }
+
+#[test]
+fn grouped_shortcuts_show_effective_keys_and_unassigned_actions_without_executing_them() {
+    let mut s = state(
+        r#"{"which-key.toggle":"f5","session.new":"f6","session.list":"none","diff.help":"f6","leader":"f11"}"#,
+    );
+    s.composer.set_text("LOCAL_DIAGNOSTIC_TEXT");
+    assert!(press(&mut s, KeyCode::F(5), Mods::empty()).is_empty());
+    assert!(matches!(s.overlay, Overlay::Help));
+    let compact = visible_hint_frame(&mut s);
+    assert!(compact.contains("All keys") && compact.contains("Compact"));
+    assert!(compact.contains("F6   New session") && compact.contains("Custom"));
+    for key in [KeyCode::Char('o'), KeyCode::F(6)] {
+        assert!(press(&mut s, key, Mods::empty()).is_empty());
+        assert!(matches!(s.overlay, Overlay::Help));
+    }
+    assert!(press(&mut s, KeyCode::Right, Mods::empty()).is_empty());
+    let changed = visible_hint_frame(&mut s);
+    assert!(
+        changed.contains("Changes") && changed.contains("Disabled") && changed.contains("Inactive")
+    );
+    assert!(changed.contains("Find sessions") && changed.contains("Toggle thinking"));
+    assert!(press(&mut s, KeyCode::Char(' '), Mods::empty()).is_empty());
+    let details = visible_hint_frame(&mut s);
+    assert!(
+        details.contains("Details")
+            && details.contains("diff.help")
+            && details.contains("which-key.toggle")
+    );
+    assert!(press(&mut s, KeyCode::Left, Mods::empty()).is_empty());
+    assert!(press(&mut s, KeyCode::Left, Mods::empty()).is_empty());
+    let unassigned = visible_hint_frame(&mut s);
+    assert!(
+        unassigned.contains("Unbound")
+            && unassigned.contains("session.list")
+            && !unassigned.contains("session.new")
+    );
+    assert!(press(&mut s, KeyCode::F(5), Mods::empty()).is_empty());
+    assert!(s.overlay.is_none());
+    assert_eq!(s.composer.text(), "LOCAL_DIAGNOSTIC_TEXT");
+}
+
+#[test]
+fn shortcut_groups_preserve_help_position_and_confine_filter_keys_to_the_overlay() {
+    let mut s = state(r#"{"session.list":"<leader>z,f6","diff.up":"f5","leader":"f11"}"#);
+    s.composer.set_text("PRIVATE_DRAFT");
+    s.open_help();
+    s.help_scroll.offset = 4;
+    assert!(press(&mut s, KeyCode::Tab, Mods::empty()).is_empty());
+    assert_eq!(s.help_scroll.offset, 0);
+    for _ in 0..2 {
+        assert!(press(&mut s, KeyCode::Right, Mods::empty()).is_empty());
+    }
+    let prefix = visible_hint_frame(&mut s);
+    assert!(
+        prefix.contains("Prefix") && prefix.contains("F11 Z") && prefix.contains("Find sessions")
+    );
+    assert!(!prefix.contains("F6") && !prefix.contains("README online"));
+    assert!(press(&mut s, KeyCode::Char('/'), Mods::empty()).is_empty());
+    for ch in "session.list".chars() {
+        assert!(press(&mut s, KeyCode::Char(ch), Mods::empty()).is_empty());
+    }
+    assert!(press(&mut s, KeyCode::Tab, Mods::empty()).is_empty());
+    assert!(press(&mut s, KeyCode::Left, Mods::empty()).is_empty());
+    let filtered = visible_hint_frame(&mut s);
+    assert!(
+        filtered.contains("Find help")
+            && filtered.contains("Find sessions")
+            && filtered.contains(" · session.list")
+    );
+    assert!(!filtered.contains("README online") && !filtered.contains("Next tab"));
+    assert!(press(&mut s, KeyCode::Esc, Mods::empty()).is_empty());
+    assert!(visible_hint_frame(&mut s).contains("Prefix"));
+    assert!(press(&mut s, KeyCode::Tab, Mods::empty()).is_empty());
+    assert_eq!(s.help_scroll.offset, 4);
+    assert!(s.help_scroll.browser.is_none());
+    assert!(press(&mut s, KeyCode::Esc, Mods::empty()).is_empty());
+    assert_eq!(s.composer.text(), "PRIVATE_DRAFT");
+    assert!(s.overlay.is_none());
+}
+
+#[test]
+fn shortcut_groups_handle_narrow_terminals_paging_and_repeated_keys() {
+    let mut s = state("{}");
+    s.open_help();
+    press(&mut s, KeyCode::Tab, Mods::empty());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(36, 11)).unwrap();
+    let draw = |term: &mut ratatui::Terminal<_>, s: &mut AppState| {
+        term.draw(|frame| render::draw_interactive(frame, s))
+            .unwrap();
+    };
+    draw(&mut terminal, &mut s);
+    assert!(s.help_scroll.max > 10);
+    let first = s.help_scroll.page;
+    press(&mut s, KeyCode::PageDown, Mods::empty());
+    assert_eq!(s.help_scroll.offset, first);
+    press(&mut s, KeyCode::End, Mods::empty());
+    draw(&mut terminal, &mut s);
+    assert_eq!(s.help_scroll.offset, s.help_scroll.max);
+    press(&mut s, KeyCode::Home, Mods::empty());
+    assert_eq!(s.help_scroll.offset, 0);
+    let repeated = KeyEvent::new_with_kind(KeyCode::Tab, Mods::empty(), KeyEventKind::Repeat);
+    assert!(s.handle_key(repeated, Instant::now()).is_empty());
+    assert!(s.help_scroll.browser.is_some());
+    let mut groups = std::collections::BTreeSet::new();
+    for _ in 0..9 {
+        let group = s.help_scroll.browser.unwrap();
+        groups.insert(group.label());
+        assert!(press(&mut s, KeyCode::Right, Mods::empty()).is_empty());
+        draw(&mut terminal, &mut s);
+    }
+    assert_eq!(groups.len(), 9);
+    assert_eq!(s.help_scroll.browser.unwrap().label(), "All keys");
+    assert!(s.composer.is_empty());
+}

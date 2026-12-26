@@ -1158,6 +1158,7 @@ impl Host {
                 .as_ref()
                 .is_some_and(|m| m.focused && m.pointer.waiting())
             || self.state.history_barrier
+            || self.state.awaiting_navigation_page()
             || self.state.picker_barrier
             || self.state.tabs.button_barrier
             || self.state.clipboard_barrier
@@ -1507,6 +1508,9 @@ impl Host {
                             }
                             if matches!(self.state.overlay, Overlay::Stash { .. } | Overlay::SavedDrafts(_)) {
                                 self.state.check_draft_screen(terminal.size()?);
+                            }
+                            if self.state.navigation_page.is_some() {
+                                self.state.check_navigation_screen(terminal.size()?);
                             }
                             if let Overlay::Update(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
@@ -2307,16 +2311,24 @@ impl Host {
             }
         }
         if matches!(event, Event::FocusLost) {
+            // A buffered acceptance of a dismissed result must not send
+            // the draft that was hidden underneath the list.
+            if matches!(self.state.overlay, Overlay::Navigation { .. })
+                && (self.state.timeline_menu().is_some() || self.state.navigation_page.is_some())
+            {
+                self.state.picker_barrier = true;
+                self.state.close_overlay();
+            }
             if matches!(
                 self.state.overlay,
                 Overlay::DirectoryCopy(_) | Overlay::TurnRedo(_)
             ) || matches!(&self.state.overlay, Overlay::Mcp(menu) if menu.status_only())
-                || self.state.timeline_menu().is_some()
             {
                 self.state.close_overlay();
             }
             self.suspend_directory_view();
         } else if matches!(event, Event::FocusGained) {
+            self.state.invalidate_navigation_page();
             self.state.question_page = None;
             self.state.composer.invalidate_steer();
             self.state.painted_tool = None;
@@ -2327,6 +2339,7 @@ impl Host {
             event,
             Event::Resize(_, _) | Event::FocusLost | Event::Paste(_)
         ) {
+            self.state.invalidate_navigation_page();
             if !reflowed {
                 self.state.question_page = None;
             }
@@ -2555,6 +2568,26 @@ impl Host {
                     && matches!(key.code, crossterm::event::KeyCode::Char('r' | 'R'));
                 let local = self.state.session_id == Some(self.session_id)
                     && self.state.workspace_root == self.runtime.workspace_root;
+                if self.state.navigation_page.is_some()
+                    && self.state.prompt_available()
+                    && matches!(&self.state.overlay,Overlay::Navigation{timeline,..} if timeline.as_ref().is_none_or(|m|m.review.is_none()))
+                    && key.code == crossterm::event::KeyCode::Enter
+                    && key.kind == crossterm::event::KeyEventKind::Press
+                    && key.modifiers.is_empty()
+                    && !self.state.awaiting_navigation_page()
+                    && (!local
+                        || self.state.timeline_menu().is_some_and(|menu| {
+                            menu.revision.is_some()
+                                && (!menu.current(&self.state) || !self.timeline_revision_current())
+                        }))
+                {
+                    self.state.close_overlay();
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Conversation changed. Reopen the search.",
+                    );
+                    return true;
+                }
                 if !local
                     && self.state.prompt_available()
                     && matches!(
