@@ -76,16 +76,24 @@ pub(super) fn fragments(parts: &[Value]) -> Vec<Fragment<'_>> {
         .collect()
 }
 
-/// Use the most structured representation when a gateway mirrors the same
-/// reasoning into several aliases. Ordered content wins over a flat alias.
+/// Ordered content wins over a flat alias. Direct DeepSeek needs the original
+/// scalar for replay, even if a summary also appears in reasoning_details.
+/// Other gateways keep their existing structured preference.
 pub(super) fn reasoning_alias(
     delta: &Map<String, Value>,
     fragments: &[Fragment<'_>],
     seen: &mut bool,
+    prefer_reasoning_content: bool,
 ) -> Option<String> {
     if fragments.iter().any(Fragment::is_reasoning) {
         *seen = true;
         return None;
+    }
+    if prefer_reasoning_content {
+        if let Some(native) = delta.get("reasoning_content").and_then(text) {
+            *seen = true;
+            return Some(native.to_owned());
+        }
     }
     let scalar = ["reasoning_content", "reasoning", "reasoning_text"]
         .iter()

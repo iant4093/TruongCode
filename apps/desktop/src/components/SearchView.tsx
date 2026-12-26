@@ -27,7 +27,8 @@ import { useResultKeys } from '../lib/sessionResultKeys';
 import { searchHomeSessions } from '../lib/home';
 import type { HomeBoard } from '../lib/homeQuick';
 import { normalizeSessionId, parseSessionMention } from '../lib/sessionMentions';
-import { mentionSearchHits, parseSessionReference, referenceMatch } from '../lib/sessionReference';
+import { mentionSearchHits, parseSessionReference, referenceMatch, unresolvedReference } from '../lib/sessionReference';
+import { SearchReference, type OpenReference } from './SearchReference';
 import {
   SEARCH_DEBOUNCE_MS,
   SEARCH_QUERY_MAX_CHARS,
@@ -78,6 +79,7 @@ export function SearchView({
   historyOverview,
   historyBoard,
   onPickReference,
+  onOpenReference,
   hiddenEmptyIds = NO_SESSION_IDS,
   initialWorkspace = '',
   loading,
@@ -110,6 +112,7 @@ export function SearchView({
   historyOverview?: HomeOverview;
   historyBoard?: HomeBoard;
   onPickReference?: (row: HomeSession, source: HomeOverview, current: () => boolean) => void;
+  onOpenReference?: OpenReference;
   hiddenEmptyIds?: readonly string[];
   initialWorkspace?: string;
   loading: boolean;
@@ -361,11 +364,21 @@ export function SearchView({
     hit.workspace_path === direct?.workspace_path && hit.created_at === direct.created_at ? hit : null;
   const visibleHits: (HomeSession | SessionSearchHit)[] = direct
     ? [...(reference ? [reference] : []), ...textHits.filter((row) => row.id !== direct.id)] : textHits;
+  // Only offer a lookup after a settled search. Do not present an ID
+  // action for a conflicting row, a filtered result or a hidden owner.
+  const lookup = id && onOpenReference && !direct && historyBoard && historyOverview && !loading && !error &&
+    !showArchived && !showHidden && !hiddenSet.has(id) && !archivedSet.has(id) && !pendingSet.has(id) &&
+    pendingSessionId === null && searchReady &&
+    ![recent, sessions, searchReady.hits].some((rows) => rows.some((row) => normalizeSessionId(row.id) === id)) &&
+    unresolvedReference(id, workspace, historyBoard, historyOverview);
   // Read the actual controls too. Pointer and key events can arrive
   // between a native edit and React replacing its previous result rows.
-  function currentRow(row: HomeSession) {
+  function currentSearch() {
     return !!inputRef.current?.isConnected && inputRef.current.value === query &&
-      (scopeRef.current?.value ?? '') === workspace && !unavailable && currentCriteria() &&
+      (scopeRef.current?.value ?? '') === workspace && !unavailable && currentCriteria();
+  }
+  function currentRow(row: HomeSession) {
+    return currentSearch() &&
       (!workspace || row.workspace_path === workspace) && (canActivate?.(row) ?? true);
   }
   function choose(row: HomeSession | SessionSearchHit, snippet = 0) {
@@ -384,7 +397,7 @@ export function SearchView({
     onOpenMatch(target, current);
   }
 
-  const hasResults = !unavailable && (filtering ? visibleHits : recents).some((row) => row.id !== pendingSessionId);
+  const hasResults = !!lookup || (!unavailable && (filtering ? visibleHits : recents).some((row) => row.id !== pendingSessionId));
   const initialLoading = loading && sessions.length === 0 && queryState === 'empty';
   const allSessionsPending =
     sessions.length > 0 && sessions.every((session) => pendingSet.has(session.id));
@@ -422,6 +435,8 @@ export function SearchView({
     if (history?.status === 'ready' && history.truncated) summary += ' · most recent 200';
   } else if (reference) {
     summary = `${sessionCountLabel(visibleHits.length)} · exact ID first${searchLoading ? ' · searching…' : ''}`;
+  } else if (lookup && !visibleHits.length) {
+    summary = 'No text matches';
   } else if (searchReady !== null) {
     summary =
       visibleHits.length === 0 ? 'No matches' : sessionCountLabel(visibleHits.length);
@@ -441,6 +456,7 @@ export function SearchView({
   else if (queryState === 'too-short') announcement = minimum;
   else if (!filtering && (initialLoading || history?.status === 'pending')) announcement = 'Loading…';
   else if (!filtering && (!sessions.length || allSessionsPending)) announcement = noRecents;
+  else if (lookup) announcement = summary + '. Open chat by ID available.';
   else if (filtering ? searchReady && !visibleHits.length : !recents.length) {
     if (filtering ? allSearchMatchesHidden : allSessionsHidden) {
       announcement = 'All hidden. Turn on Show hidden to restore a session.';
@@ -670,7 +686,13 @@ export function SearchView({
               </div>
               {filterToggles}
             </div>
-            {searchError && !reference ? null : !reference && searchReady === null ? (
+            {lookup && (
+              <SearchReference key={JSON.stringify([focusSignal, workspace, query])} onOpen={(active) => {
+                const seq = searchSeq.current;
+                return onOpenReference(id, workspace, () => active() && searchSeq.current === seq && currentSearch());
+              }} />
+            )}
+            {(lookup && !visibleHits.length) || (searchError && !reference) ? null : !reference && searchReady === null ? (
               <div className="search-loading">
                 <Spinner size={15} />
                 <span>Searching…</span>

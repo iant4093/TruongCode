@@ -260,6 +260,12 @@ enum Background {
         selection: Uuid,
         preview: Option<super::thumbnail::Thumbnail>,
     },
+    Animation {
+        session: Uuid,
+        selection: Uuid,
+        request: Uuid,
+        result: super::thumbnail::animation::Decoded,
+    },
     UserShell {
         job_id: u64,
         session: Uuid,
@@ -1460,6 +1466,7 @@ impl Host {
             let release = self.state.update_deadline();
             let hover = self.state.tab_pointer.hover_deadline();
             let follow = self.job_follow_deadline();
+            let animation = self.state.animation_deadline();
             let wake = leader
                 .into_iter()
                 .chain(forget)
@@ -1769,6 +1776,13 @@ impl Host {
                 }
                 incoming = Client::next(&mut client) => {
                     dirty = self.receive_editor_selection(incoming);
+                }
+                _ = async {
+                    if let Some(deadline) = animation {
+                        tokio::time::sleep_until(deadline.into()).await;
+                    }
+                }, if animation.is_some() => {
+                    dirty |= self.state.advance_animation(Instant::now());
                 }
                 _ = terminals.tick(), if self.state.terminals.visible() => {
                     dirty |= self.state.terminals.poll();
@@ -2539,6 +2553,9 @@ impl Host {
                     if let Overlay::Jobs(menu) = &mut self.state.overlay {
                         menu.interrupt();
                     }
+                }
+                if !clipboard && !selected && self.animation_key(key) {
+                    return true;
                 }
                 if self.start_job_follow(key) {
                     return true;
@@ -6188,6 +6205,14 @@ impl Host {
                 selection,
                 preview,
             } => self.finish_preview(session, selection, preview),
+            Background::Animation {
+                session,
+                selection,
+                request,
+                result,
+            } => {
+                self.finish_animation(session, selection, request, result);
+            }
             Background::UserShell {
                 job_id,
                 session,
@@ -8949,7 +8974,9 @@ mod tests {
             Background::Clipboard { .. } => {
                 panic!("expected a turn result, got a clipboard response")
             }
-            Background::Media { .. } => panic!("expected a turn result, got a preview"),
+            Background::Media { .. } | Background::Animation { .. } => {
+                panic!("expected a turn result, got a preview")
+            }
             Background::Excerpt { .. } => panic!("expected a turn result, got file lines"),
             Background::Jobs { .. } => panic!("expected a turn result, got job review"),
             Background::McpPrompt { .. } | Background::Mcp { .. } => {
@@ -8987,7 +9014,9 @@ mod tests {
             Background::Clipboard { .. } => {
                 panic!("expected a turn result, got a clipboard response")
             }
-            Background::Media { .. } => panic!("expected a subtask result, got a preview"),
+            Background::Media { .. } | Background::Animation { .. } => {
+                panic!("expected a subtask result, got a preview")
+            }
             Background::Excerpt { .. } => panic!("expected a subtask result, got file lines"),
             Background::Jobs { .. } => panic!("expected a subtask result, got job review"),
             Background::McpPrompt { .. } | Background::Mcp { .. } => {

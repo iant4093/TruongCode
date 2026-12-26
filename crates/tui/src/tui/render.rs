@@ -678,6 +678,9 @@ fn draw_chat(
             && state.pending_question.is_none()
             && state.pending_secret.is_none();
         menu.confirmation_visible = menu.removing() && visible;
+        if !visible {
+            menu.motion.pause();
+        }
         menu.view.painted = (visible
             && menu.panel.is_none()
             && matches!(menu.preview, super::media::Preview::Ready(_)))
@@ -3111,6 +3114,27 @@ fn footer_with_hint(
             selected,
             matches,
             token_start,
+        } if state.context_folders() => {
+            if let Some(row) = matches
+                .get(*selected)
+                .filter(|row| row.path.ends_with('/') && state.direct_command_id().is_some())
+            {
+                add_key_hint(&mut spans, "↑ ↓", "select", theme);
+                if row.path != *query {
+                    add_key_hint(&mut spans, "Tab", "browse folder", theme);
+                }
+                add_key_hint(&mut spans, "Enter", "choose folder", theme);
+                if state.view.mouse_capture && state.path_pointer_origin(*token_start) {
+                    add_key_hint(&mut spans, "Click / wheel", "select", theme);
+                }
+            }
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
+        Overlay::Files {
+            query,
+            selected,
+            matches,
+            token_start,
         } if state.file_menu.directory => {
             add_key_hint(&mut spans, "↑ ↓", "select", theme);
             if query.is_empty() && state.file_menu.is_recent(*selected) {
@@ -4150,6 +4174,7 @@ fn render_file_popup(
         Status::Idle | Status::Ready => "",
     };
     let directory = state.file_menu.directory;
+    let folders_only = state.context_folders();
     let picking = !directory || query.is_empty() || state.file_menu.navigated;
     let recent = query.is_empty()
         && state.file_menu.is_recent(selected)
@@ -4173,6 +4198,8 @@ fn render_file_popup(
             "PgUp/PgDn"
         };
         format!(" {}/{} {keys}{status} ", page.index + 1, page.count)
+    } else if folders_only {
+        format!(" /context dir · folders{status} ")
     } else if directory {
         let action = if picking {
             "Enter fill"
@@ -4225,11 +4252,12 @@ fn render_file_popup(
     let mut lines: Vec<Line<'static>> = Vec::new();
     if matches.is_empty() {
         let message = match state.file_menu.status {
-            Status::Searching if directory => "Finding directories…",
+            Status::Searching if directory || folders_only => "Finding directories…",
             Status::Searching => "Searching workspace…",
             Status::Partial => "Search limit reached · narrow the query",
-            Status::Unavailable if directory => "Directory suggestions unavailable",
+            Status::Unavailable if directory || folders_only => "Directory suggestions unavailable",
             Status::Unavailable => "Workspace search unavailable",
+            _ if folders_only => "No matching folders",
             _ if directory => "No matching directories",
             _ if state.workspace_files.is_empty() => "No workspace files indexed",
             _ => "No matching workspace files",

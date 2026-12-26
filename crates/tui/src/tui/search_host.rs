@@ -23,7 +23,7 @@ use crate::tui::{
         MAX_WORKSPACE_FILES, METADATA_CHECK_BUDGET,
     },
     editor,
-    file_search::{mention_query, rank, Access, Pick, Status, Target},
+    file_search::{mention_query, rank_picker, Access, Pick, Status, Target},
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(110);
@@ -539,7 +539,9 @@ impl Host {
                     return;
                 };
                 matches.retain(|row| {
-                    access.entry(&row.path) && editor::validate(&row.path, &values).is_ok()
+                    (!target.folders_only || row.path.ends_with('/'))
+                        && access.entry(&row.path)
+                        && editor::validate(&row.path, &values).is_ok()
                 });
             }
             self.state.file_menu.needs_frame |= matches.len() != old_len;
@@ -559,6 +561,7 @@ impl Host {
         let latest = PendingRange::new(&query);
         let final_query = latest.clone();
         let folder = target.folder.clone();
+        let directory_operand = target.folders_only.then_some(target.start);
         let listing = self.file_index.directories.listing.clone();
         let policy = listing.as_ref().map(|_| self.directory_policy());
         let task = tokio::spawn(async move {
@@ -573,7 +576,7 @@ impl Host {
                         return None;
                     }
                     Some(listing.search(&scoped))
-                } else if query.is_empty() {
+                } else if query.is_empty() && directory_operand.is_none() {
                     let mut files = initial_files(&scoped);
                     files.truncate(MAX_COMPLETION_ITEMS);
                     Some((files, false))
@@ -583,6 +586,7 @@ impl Host {
                         &query,
                         folder.as_deref(),
                         &seeds,
+                        directory_operand,
                         || final_query.take(),
                     ))
                 }
@@ -691,13 +695,23 @@ impl Host {
             return;
         };
         paths.truncate(MAX_COMPLETION_ITEMS * 2);
-        paths.retain(|name| visible(name));
+        paths.retain(|name| {
+            (!active.target.folders_only
+                || name.ends_with('/')
+                    && crate::tui::excerpt::fits_operand(active.target.start, name))
+                && visible(name)
+        });
         self.state.file_menu.status = if partial {
             Status::Partial
         } else {
             Status::Ready
         };
-        let mut ranked = rank(&paths, query, active.target.folder.as_deref());
+        let mut ranked = rank_picker(
+            &paths,
+            query,
+            active.target.folder.as_deref(),
+            active.target.folders_only,
+        );
         self.file_index.recent.prefer(&mut ranked, query, &paths);
         *selected = 0;
         // Retain an explicitly highlighted seed, even when a dozen deep
@@ -1016,7 +1030,7 @@ mod tests {
         assert_eq!(recent.bonus(a), 0);
         assert_eq!(recent.bonus(b), 12);
         let names = vec![a.to_owned(), b.to_owned()];
-        let mut rows = rank(&names, "file", None);
+        let mut rows = crate::tui::file_search::rank(&names, "file", None);
         let original = rows.clone();
         recent.prefer(&mut rows, "file", &names[..1]);
         assert_eq!(rows, original);
@@ -1026,7 +1040,7 @@ mod tests {
         rows[0].score += 14;
         recent.prefer(&mut rows, "file", &names);
         assert_eq!(rows[0].path, a);
-        let mut absent = rank(&names[..1], "file", None);
+        let mut absent = crate::tui::file_search::rank(&names[..1], "file", None);
         recent.prefer(&mut absent, "file", &names);
         assert_eq!(absent.len(), 1);
         assert_eq!(absent[0].path, a);

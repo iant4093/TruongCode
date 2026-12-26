@@ -135,6 +135,15 @@ impl Access {
 /// Keep literal hash-suffixed filenames addressable while stripping line
 /// suffixes from searches. An exact name must precede fuzzy alternatives.
 pub(super) fn rank(files: &[String], query: &str, folder: Option<&str>) -> Vec<FileMatch> {
+    rank_picker(files, query, folder, false)
+}
+
+pub(super) fn rank_picker(
+    files: &[String],
+    query: &str,
+    folder: Option<&str>,
+    folders_only: bool,
+) -> Vec<FileMatch> {
     if !valid_query(query) {
         return Vec::new();
     }
@@ -145,14 +154,21 @@ pub(super) fn rank(files: &[String], query: &str, folder: Option<&str>) -> Vec<F
         query
     };
     let mut matches = filter_mentions(files, lookup, MAX_COMPLETION_ITEMS, ranged, folder);
-    // A leaf folder can still be inserted with Enter after drilling into it.
-    // Requiring the folder itself avoids synthesizing a path from a query.
-    if matches.is_empty() && query.ends_with('/') && files.iter().any(|p| p == query) {
-        matches.push(FileMatch {
-            path: query.to_owned(),
-            score: i64::MAX,
-            indices: (0..query.chars().count()).collect(),
-        });
+    // An explicit folder operand may select the named parent even while
+    // browsing its children. Never synthesize a row from an unverified query.
+    if (folders_only || matches.is_empty())
+        && query.ends_with('/')
+        && files.iter().any(|p| p == query)
+    {
+        matches.insert(
+            0,
+            FileMatch {
+                path: query.to_owned(),
+                score: i64::MAX,
+                indices: (0..query.chars().count()).collect(),
+            },
+        );
+        matches.truncate(MAX_COMPLETION_ITEMS);
     }
     if ranged {
         matches.retain(|row| valid_relative(&row.path));
@@ -312,6 +328,7 @@ impl Menu {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Target {
     pub(super) context: Option<Uuid>,
+    pub(super) folders_only: bool,
     pub(super) session: Uuid,
     pub(super) directory: bool,
     pub(super) query: String,
@@ -494,6 +511,7 @@ impl AppState {
             }
         }
         Some(Target {
+            folders_only: self.context_folders(),
             context: if self.context_file_menu() {
                 self.direct_command_id()
             } else {

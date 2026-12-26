@@ -1,5 +1,6 @@
 //! Bounded first-frame decoding for the terminal. This module takes only
 //! previously admitted bytes. No path, URI or external renderer is involved.
+pub(super) mod animation;
 pub(super) mod session;
 
 use std::{io::Cursor, path::PathBuf, sync::Arc};
@@ -22,6 +23,9 @@ pub(super) const MAX_ENCODED: usize = MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4;
 pub(super) struct Thumbnail {
     pub(super) original: (u32, u32),
     pub(super) pixels: image::RgbaImage,
+    /// Identity of a possible animation. A second decode must use exactly
+    /// the approved bytes, including every frame after the still.
+    pub(super) animation: Option<blake3::Hash>,
 }
 
 /// Keep decoded pixels local to an exact unsent draft. Files are limited
@@ -120,10 +124,8 @@ pub(super) fn decode(mime: &str, encoded: &str) -> Option<Thumbnail> {
     if bytes.len() > MAX_MESSAGE_IMAGE_BYTES || image_mime_for_bytes(&bytes) != Some(mime) {
         return None;
     }
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_ALLOC);
+    let animation = animation::identity(mime, &bytes);
+    let limits = image_limits();
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
     let decoder = reader.into_decoder().ok()?;
@@ -134,16 +136,28 @@ pub(super) fn decode(mime: &str, encoded: &str) -> Option<Thumbnail> {
     // DynamicImage consumes the decoder's still image, never an animation
     // iterator. Shrink before converting 16-bit or indexed colors to RGBA.
     let image = DynamicImage::from_decoder(decoder).ok()?;
-    let pixels = if width > 96 || height > 64 {
+    Some(Thumbnail {
+        original: (width, height),
+        pixels: fit(image),
+        animation,
+    })
+}
+
+fn image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_ALLOC);
+    limits
+}
+
+fn fit(image: DynamicImage) -> image::RgbaImage {
+    if image.width() > 96 || image.height() > 64 {
         image.thumbnail(96, 64)
     } else {
         image
     }
-    .into_rgba8();
-    Some(Thumbnail {
-        original: (width, height),
-        pixels,
-    })
+    .into_rgba8()
 }
 
 #[cfg(test)]

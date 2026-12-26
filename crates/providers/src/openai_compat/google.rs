@@ -174,7 +174,12 @@ impl Capture {
             self.remaining = self.remaining.checked_sub(args.len())?;
             call.arguments.push_str(args);
         }
-        if let Some(signature) = item.pointer("/extra_content/google/thought_signature") {
+        // An unsigned parallel call can carry an explicit null. It neither
+        // replaces its own prior signature nor invalidates a signed sibling.
+        if let Some(signature) = item
+            .pointer("/extra_content/google/thought_signature")
+            .filter(|value| !value.is_null())
+        {
             let signature = signature.as_str().filter(|s| !s.trim().is_empty())?;
             match &call.signature {
                 Some(previous) if previous != signature => return None,

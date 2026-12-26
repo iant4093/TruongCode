@@ -150,6 +150,12 @@ impl Intent {
     }
 }
 
+pub(in crate::tui) fn fits_operand(start: usize, path: &str) -> bool {
+    start.saturating_add(path.chars().count() + 2) <= 2080
+        && !path.contains('"')
+        && valid_relative(path.strip_suffix('/').unwrap_or(path))
+}
+
 fn arguments(line: &str) -> Option<(bool, String)> {
     if line.chars().any(char::is_control) {
         return None;
@@ -476,6 +482,21 @@ impl AppState {
         }) && chars.get(8).is_some_and(|ch| ch.is_whitespace())
     }
 
+    // Restrict the visible choices even for pasted commands. Only a real
+    // direct-command receipt can authorize a selection in context_candidate.
+    pub(in crate::tui) fn context_folders(&self) -> bool {
+        let Overlay::Files { token_start, .. } = self.overlay else {
+            return false;
+        };
+        self.context_file_menu()
+            && token_start <= 2080
+            && self
+                .composer
+                .chars()
+                .get(8..token_start)
+                .is_some_and(|prefix| prefix.iter().collect::<String>().trim_matches(' ') == "dir")
+    }
+
     /// Selection can only fill the complete, final operand of one typed
     /// workspace command. A partial argument, quote, range or named reference
     /// never becomes permission to read a different target.
@@ -510,11 +531,7 @@ impl AppState {
             return false;
         };
         let kind = tail.trim_matches(' ');
-        let actual = path.strip_suffix('/').unwrap_or(path);
-        if !valid_relative(actual)
-            || actual.contains('"')
-            || target.start + path.chars().count() + 2 > 2080
-        {
+        if !fits_operand(target.start, path) {
             return false;
         }
         match kind {

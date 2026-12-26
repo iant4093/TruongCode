@@ -16,7 +16,7 @@ pub(super) use picker::Chooser;
 pub(super) mod file;
 mod find;
 use crate::reference::{ReferenceRequest, Reviewed};
-pub(super) use context::{command, Intent, Typed, DIRECT, REFERENCE_USAGE, USAGE};
+pub(super) use context::{command, fits_operand, Intent, Typed, DIRECT, REFERENCE_USAGE, USAGE};
 use opencode_integrations::config::{ConfigScope, LocalReference};
 use zeroize::Zeroizing;
 

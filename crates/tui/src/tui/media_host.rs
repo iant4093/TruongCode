@@ -6,9 +6,10 @@ use crate::tui::{
     render,
     thumbnail::{self, session::SessionImages, PromptImages, Thumbnail},
 };
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use opencode_core::agent::UserAttachment;
 use ratatui::layout::Rect;
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 // A discarded workspace may still be finishing its last decode.
@@ -335,6 +336,104 @@ impl Host {
             batch.pending = None;
             if let Some(image) = preview {
                 batch.ready.push((index, Arc::new(image)));
+            }
+        }
+    }
+
+    // Only a physical key on a painted preview can request animation.
+    // Neither a synthetic effect nor opening a gallery starts playback.
+    pub(super) fn animation_key(&mut self, key: KeyEvent) -> bool {
+        let KeyCode::Char(control @ (' ' | ',' | '.')) = key.code else {
+            return false;
+        };
+        if !key.modifiers.is_empty() || !self.state.playable() {
+            return false;
+        }
+        if key.kind != KeyEventKind::Press || self.active_preview.is_some() {
+            return true;
+        }
+        let session = self.session_id;
+        if !self.image_owner(session) || !self.media_owner(session) {
+            return true;
+        }
+        let Overlay::Media(menu) = &mut self.state.overlay else {
+            return false;
+        };
+        let Some(identity) = menu.animation_id() else {
+            return false;
+        };
+        let Some(active) = menu.motion.control(control, Instant::now()) else {
+            return true;
+        };
+        let request = *active;
+        let selection = menu.selection;
+        let Some(item) = menu.item().cloned() else {
+            return true;
+        };
+        let Ok(permit) = DECODERS.try_acquire() else {
+            self.finish_animation(session, selection, request, Err("Busy · Space retry"));
+            return true;
+        };
+        let Some(source) = self
+            .state
+            .preview_source(&item)
+            .map(Payload::Resident)
+            .or_else(|| self.state.saved_preview(&item).map(Payload::Saved))
+        else {
+            self.finish_animation(session, selection, request, Err("Animation unavailable"));
+            return true;
+        };
+        let current = Arc::downgrade(&active);
+        let sender = self.bg_tx.clone();
+        let repo = self.runtime.repository.clone();
+        let parent = self.state.worker_parent;
+        let workspace = self.runtime.workspace_key.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let current = || current.strong_count() != 0;
+                if !current() {
+                    return Err("Animation unavailable");
+                }
+                let bytes = match source {
+                    Payload::Resident(data) => data,
+                    Payload::Saved(saved) => repo
+                        .visible_image(&workspace, session, parent, &saved)
+                        .ok()
+                        .flatten()
+                        .map(Arc::from)
+                        .ok_or("Animation unavailable")?,
+                };
+                thumbnail::animation::decode(item.mime, &bytes, identity, current)
+            })
+            .await
+            .unwrap_or(Err("Animation unavailable"));
+            let _ = sender.send(Background::Animation {
+                session,
+                selection,
+                request,
+                result,
+            });
+        });
+        true
+    }
+
+    pub(super) fn finish_animation(
+        &mut self,
+        session: Uuid,
+        selection: Uuid,
+        request: Uuid,
+        result: thumbnail::animation::Decoded,
+    ) {
+        let owned = self.state.playable() && self.image_owner(session) && self.media_owner(session);
+        if let Overlay::Media(menu) = &mut self.state.overlay {
+            if menu.session == session && menu.selection == selection {
+                let result = if owned {
+                    result
+                } else {
+                    Err("Animation unavailable")
+                };
+                menu.motion.complete(request, result, Instant::now());
             }
         }
     }

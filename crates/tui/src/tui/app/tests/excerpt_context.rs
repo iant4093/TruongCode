@@ -467,6 +467,86 @@ async fn typed_context_completion_handles_tab_drill_and_a_directory_without_read
 }
 
 #[tokio::test]
+async fn typed_context_directory_ranks_folders_before_the_limit_and_keeps_the_exact_parent() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    for n in 0..24 {
+        f.write_workspace_file(&format!("sample-{n:02}.txt"), "PRIVATE_FILE_BODY");
+    }
+    f.write_workspace_file("sample library/日本/one.txt", "PRIVATE_FILE_BODY");
+    f.write_workspace_file("sample library/loose.txt", "PRIVATE_FILE_BODY");
+    f.write_workspace_file("sample library/.hidden/one", "PRIVATE_FILE_BODY");
+    f.write_workspace_file("sample library/ignored/one", "PRIVATE_FILE_BODY");
+    f.write_workspace_file(".gitignore", "ignored/\n");
+    f.write_global_config("[permissions]\nread={\"**/sample-blocked\"=\"deny\"}\n");
+    std::fs::create_dir(f.workspace.join("sample-blocked")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("sample library", f.workspace.join("sample-link")).unwrap();
+    for mini in [false, true] {
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(8);
+        host.state.mini_quiet = mini;
+        context_options(&mut host, "/context dir @").await;
+        assert!(!paths(&host).is_empty());
+        assert!(paths(&host).iter().all(|p| p.ends_with('/')));
+        context_options(&mut host, "sample").await;
+        let expected = ["sample library/", "sample library/日本/"];
+        assert_eq!(paths(&host), expected);
+        let screen = display(&mut host, 118, 29);
+        assert!(screen.contains("choose folder") && screen.contains("browse folder"));
+        assert!(!screen.contains("choose lines") && !screen.contains("PRIVATE_FILE_BODY"));
+        press(&mut host, KeyCode::Tab).await;
+        assert_eq!(host.state.composer.text(), "/context dir @sample library/");
+        finish_names(&mut host).await;
+        display(&mut host, 118, 29);
+        assert_eq!(paths(&host), expected);
+        press(&mut host, KeyCode::Down).await;
+        display(&mut host, 118, 29);
+        press(&mut host, KeyCode::Enter).await;
+        assert_eq!(
+            host.state.composer.text(),
+            "/context dir \"sample library/日本\""
+        );
+        assert!(host.state.context_paint_pending());
+        context_idle(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn typed_context_directory_with_a_slash_selects_the_folder_and_expires_after_switching() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_workspace_file("library/child/one", "PRIVATE_FILE_BODY");
+    f.write_workspace_file("library/other.txt", "PRIVATE_FILE_BODY");
+    for stale in [false, true] {
+        let mut host = test_host(&f).await;
+        context_options(&mut host, "/context dir @library/").await;
+        assert_eq!(paths(&host), ["library/", "library/child/"]);
+        let effect = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+        let owner = host.state.session_id;
+        if stale {
+            host.state.session_id = Some(Uuid::new_v4());
+        }
+        host.execute_effect(effect).await;
+        host.state.session_id = owner;
+        assert_eq!(host.state.picked_context_stamp().is_none(), stale);
+        assert_eq!(
+            host.state.composer.text(),
+            if stale {
+                "/context dir @library/"
+            } else {
+                "/context dir library"
+            }
+        );
+        context_idle(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn typed_context_completion_cannot_be_minted_by_paste_replay_or_a_mismatched_path() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);
@@ -501,6 +581,21 @@ async fn typed_context_completion_cannot_be_minted_by_paste_replay_or_a_mismatch
         host.prepare_file_search(true);
         finish_names(&mut host).await;
         display(&mut host, 112, 28);
+        if case == "kind" {
+            assert!(paths(&host).is_empty());
+            let frame = display(&mut host, 112, 28);
+            assert!(frame.contains("No matching folders"));
+            assert!(!frame.contains("guide.txt") && !frame.contains("choose lines"));
+            press(&mut host, KeyCode::Enter).await;
+            assert_eq!(host.state.composer.text(), draft);
+            context_idle(&host);
+            // Even an obsolete file row reaching this folder menu must not
+            // mint a receipt for the wrong kind of path.
+            let Overlay::Files { matches, .. } = &mut host.state.overlay else {
+                panic!("expected folder picker")
+            };
+            *matches = crate::tui::file_search::rank(&["guide.txt".into()], "guide", None);
+        }
         assert!(!paths(&host).is_empty(), "{case}");
         press(
             &mut host,

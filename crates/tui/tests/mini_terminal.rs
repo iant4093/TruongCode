@@ -1268,6 +1268,80 @@ fn terminal_context_completion_requires_distinct_choice_review_and_permission() 
 }
 
 #[test]
+fn terminal_folder_context_selects_a_directory_among_many_files_without_reading_it() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--quiet", "--replay-limit", "8"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(path, "http://127.0.0.1:1", args, None, None, None, None);
+        let project = path.join("project");
+        for n in 0..18 {
+            fs::write(project.join(format!("pack-{n:02}.txt")), "PRIVATE_BODY").unwrap();
+        }
+        fs::create_dir_all(project.join("pack notes/child")).unwrap();
+        fs::write(project.join("pack notes/child/item"), "PRIVATE_BODY").unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait(if mini { "Type to edit" } else { "\x1b[?25h" });
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"/context dir @pack");
+        screen.check(
+            &mut term,
+            &["pack notes/", "pack notes/child/", "choose folder"],
+            &["pack-00.txt", "choose lines"],
+        );
+        term.send(b"\t");
+        screen.wait(
+            &mut term,
+            &["@pack notes/", "pack notes/child/", "choose folder"],
+        );
+        let painted = screen.parser.screen().contents();
+        let (y, row) = painted
+            .lines()
+            .enumerate()
+            .find(|(_, row)| row.contains("pack notes/child/"))
+            .unwrap();
+        let x = row
+            .split_once("pack notes/child/")
+            .unwrap()
+            .0
+            .chars()
+            .count()
+            + 2;
+        let y = y + 1;
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+        screen.wait(&mut term, &["▸ pack notes/child/"]);
+        term.send(b"\r\r");
+        screen.check(
+            &mut term,
+            &["/context dir \"pack notes/child\""],
+            &["List this folder?", "permission required"],
+        );
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["List this folder?", "Workspace folder"],
+            &["permission required"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["/context dir \"pack notes/child\""],
+            &["List this folder?", "permission required"],
+        );
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_BODY"));
+        let primary = Pty::primary(&term.bytes);
+        for marker in ["pack notes", "/context dir", "List this folder?"] {
+            assert!(!primary.contains(marker), "{marker}");
+        }
+    }
+}
+
+#[test]
 fn terminal_local_context_inserts_only_into_the_private_draft_after_review_and_permission() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

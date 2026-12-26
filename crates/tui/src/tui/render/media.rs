@@ -90,6 +90,10 @@ fn panel_rows(
             ("R", "Reset zoom and pan".to_owned()),
             ("Shift+arrows", "Pan a zoomed image".to_owned()),
         ]);
+        if menu.animation_id().is_some() {
+            rows.push(("Space", "Play or pause animation".to_owned()));
+            rows.push((",  .", "Previous or next frame while paused".to_owned()));
+        }
         if mouse {
             rows.push(("Wheel", "Zoom at the pointer".to_owned()));
             rows.push(("Drag", "Pan a zoomed image".to_owned()));
@@ -207,7 +211,8 @@ pub(super) fn render_browser(
     let preview = preview_area(area);
     let fallback = match &menu.preview {
         Preview::Ready(image) => {
-            render_view(frame, preview, image, theme, menu.view);
+            let frame_image = menu.motion.frame().unwrap_or(image);
+            render_view(frame, preview, frame_image, theme, menu.view);
             None
         }
         Preview::Pending => Some("Preparing image…"),
@@ -245,7 +250,14 @@ pub(super) fn render_browser(
         } else {
             "+/- zoom · F fit/fill"
         };
-        (format!("{action} · {controls}"), theme.secondary)
+        if menu.animation_id().is_some() {
+            (
+                format!("{} · , . step · ? controls · {action}", menu.motion.label()),
+                theme.secondary,
+            )
+        } else {
+            (format!("{action} · {controls}"), theme.secondary)
+        }
     } else if matches!(item.source, Source::Staged(_)) {
         (
             "Del to detach · original file stays intact".into(),

@@ -398,6 +398,10 @@ mod tests {
     }
 
     fn deepseek_history(model: &str) -> CompletionRequest {
+        deepseek_history_with_aliases(model, false)
+    }
+
+    fn deepseek_history_with_aliases(model: &str, mirrored: bool) -> CompletionRequest {
         let provider = client("deepseek", DEEPSEEK, KEY);
         let mut req = request(model);
         req.tools.push(opencode_core::ToolDefinition::new(
@@ -418,7 +422,12 @@ mod tests {
             if !with_call {
                 frames.push(json!({"content":"answer."}));
             }
-            for delta in frames {
+            for mut delta in frames {
+                if mirrored && delta.get("reasoning_content").is_some() {
+                    delta["reasoning"] = json!("other field");
+                    delta["reasoning_details"] =
+                        json!([{"type":"reasoning.summary","summary":"alternative summary"}]);
+                }
                 state.handle_json(&json!({"choices":[{"delta":delta}]}));
             }
             let finish = if with_call { "tool_calls" } else { "stop" };
@@ -502,6 +511,73 @@ mod tests {
             assert!(body.get("tools").is_none() && body.get("thinking").is_none());
             assert!(!body.to_string().contains("reasoning_content"));
             assert!(!body.to_string().contains("first second."));
+        }
+    }
+
+    #[test]
+    fn deepseek_native_reasoning_stays_bound_when_mirrored_to_a_summary() {
+        let model = "deepseek-v4-pro";
+        let req = deepseek_history_with_aliases(model, true);
+        let provider = client("deepseek", DEEPSEEK, KEY);
+        let (_, _, body) = provider.prepare(&req, false).unwrap();
+        for index in [2, 4] {
+            assert_eq!(
+                body["messages"][index]["reasoning_content"],
+                "first second."
+            );
+        }
+        assert_eq!(body["messages"][4]["tool_calls"][0]["id"], "callX");
+        assert!(!body.to_string().contains("alternative summary"));
+        assert!(!body.to_string().contains("other field"));
+
+        for api in [
+            client("deepseek", DEEPSEEK, "rotated"),
+            client("alias", DEEPSEEK, KEY),
+            client("deepseek", "https://example.invalid/v1", KEY),
+        ] {
+            let (_, protocol, body) = api.prepare(&req, false).unwrap();
+            assert!(protocol.private_history(&body).is_none());
+            assert!(!body.to_string().contains("first second."));
+        }
+        let mut altered = req.clone();
+        altered.messages[2].parts[0] = MessagePart::text("changed");
+        let (_, _, body) = provider.prepare(&altered, false).unwrap();
+        assert_eq!(body["messages"][4]["reasoning_content"], "");
+    }
+
+    #[test]
+    fn mirrored_scalar_does_not_reorder_typed_or_custom_reasoning() {
+        let model = "deepseek-v4-pro";
+        let mut req = request(model);
+        req.tools.push(opencode_core::ToolDefinition::new(
+            "read",
+            "read",
+            json!({"type":"object"}),
+        ));
+        for (id, url, typed, expected) in [
+            ("alias", DEEPSEEK, false, "summary"),
+            ("deepseek", "https://example.invalid/v1", false, "summary"),
+            ("deepseek", DEEPSEEK, true, "ordered"),
+        ] {
+            let mut state = stream(&client(id, url, KEY), &req);
+            let mut delta = json!({"reasoning_content":"native","reasoning_details":[{"type":"reasoning.summary","summary":"summary"}]});
+            if typed {
+                delta["content"] = json!([{"type":"thinking","thinking":"ordered"}]);
+            }
+            state.handle_json(&json!({"choices":[{"delta":delta,"finish_reason":"stop"}]}));
+            state.finalize_on_eof();
+            let mut seen = Vec::new();
+            for item in state.queue {
+                match item.unwrap() {
+                    StreamChunk::ReasoningDelta(text) => seen.push(text),
+                    StreamChunk::ProviderReplay(record) => {
+                        assert_eq!(record.provider, "chat_content")
+                    }
+                    StreamChunk::Done { stop_reason } => assert_eq!(stop_reason, "stop"),
+                    _ => panic!("unexpected event"),
+                }
+            }
+            assert_eq!(seen, [expected]);
         }
     }
 

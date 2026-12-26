@@ -215,8 +215,16 @@ const validFilterId = (value: string) => typeof value === 'string' && FILTER_ID.
  * but a known owner must agree with the result we are about to open.
  * Native navigation verifies all three fields even on an inventory miss. */
 export function searchOwnerMatches(row: HomeSession, board: HomeBoard, overview: HomeOverview | null) {
-  const { id, workspace_path: workspace, created_at: createdAt } = row;
-  if (row.parent_id !== null || !validFilterId(id) || !validAccessWorkspace(workspace) ||
+  return row.parent_id === null && searchOwnerValid({
+    sessionId: row.id, workspace: row.workspace_path, createdAt: row.created_at,
+  }, board, overview);
+}
+
+/** Also used for root owners returned without title or transcript metadata. */
+export function searchOwnerValid(
+  { sessionId: id, workspace, createdAt }: SearchOwner, board: HomeBoard, overview: HomeOverview | null,
+) {
+  if (!validFilterId(id) || !validAccessWorkspace(workspace) ||
       !Number.isSafeInteger(createdAt) || createdAt <= 0 || (overview && overview.workspace_path !== board.workspacePath)) return false;
   for (const rows of [board.sessions, overview?.sessions ?? []]) {
     let found = false;

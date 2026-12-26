@@ -69,6 +69,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use opencode_core::document::PDF_MEDIA_TYPE;
+use opencode_core::image::ALLOWED_IMAGE_TYPES;
 use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
 use opencode_core::provider::{
     CompletionRequest, PromptCacheBreakpoint, Provider, ProviderError, ProviderStream,
@@ -704,6 +705,12 @@ struct WireImageSource {
 
 impl WireImageSource {
     fn base64(media_type: &str, data: &str) -> Self {
+        // Anthropic expects the canonical spelling even for case-insensitive
+        // MIME types restored from history. Don't reinterpret unknown types.
+        let media_type = ALLOWED_IMAGE_TYPES
+            .into_iter()
+            .find(|kind| kind.eq_ignore_ascii_case(media_type))
+            .unwrap_or(media_type);
         Self {
             kind: "base64",
             media_type: media_type.to_owned(),
@@ -3139,6 +3146,70 @@ mod tests {
             media_type: media_type.to_owned(),
             data: TOOL_PNG_B64.to_owned(),
             name: name.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn mixed_case_image_types_are_canonical_for_user_and_tool_blocks() {
+        use opencode_core::image::{encode_base64, validate_tool_result_image};
+        let provider =
+            AnthropicProvider::new(AnthropicConfig::new("https://api.anthropic.com/", "test"))
+                .with_provider_id("anthropic");
+        for (mime, bytes) in [
+            ("ImAgE/PNG", b"\x89PNG\r\n\x1a\n".as_slice()),
+            ("IMAGE/Jpeg", b"\xff\xd8\xff"),
+            ("iMaGe/WEbp", b"RIFF1234WEBP"),
+            ("image/GIF", b"GIF89a"),
+        ] {
+            let data = encode_base64(bytes);
+            let name = Some("PRIVATE-file".to_owned());
+            let image = ToolResultImage::new(mime, &data, name.clone());
+            let (canonical, _) = validate_tool_result_image(&image).unwrap();
+            let mut req = request();
+            req.messages = vec![
+                message(1, Role::User, vec![MessagePart::image(mime, &data, name)]),
+                message(
+                    2,
+                    Role::Assistant,
+                    vec![MessagePart::tool_call("toolu_1", "read", json!({}))],
+                ),
+                message(
+                    3,
+                    Role::Tool,
+                    vec![MessagePart::tool_result_with_images(
+                        "toolu_1",
+                        "read",
+                        "diagram",
+                        false,
+                        false,
+                        vec![image],
+                    )],
+                ),
+            ];
+            let (prepared, _) = provider.prepare(&req, false).unwrap();
+            assert!(prepared.private);
+            let body = serde_json::to_value(prepared.body).unwrap();
+            let block = json!({"type":"image", "source":{
+                "type": "base64", "media_type": canonical.media_type, "data": data
+            }});
+            assert_eq!(body["messages"][0]["content"][0], block);
+            let result = &body["messages"][2]["content"][0];
+            assert_eq!(result["tool_use_id"], "toolu_1");
+            assert_eq!(result["content"][0]["text"], "diagram");
+            assert_eq!(result["content"][1], block);
+            assert!(!body.to_string().contains("PRIVATE-file"));
+        }
+    }
+
+    #[test]
+    fn image_case_normalization_does_not_promote_other_media_to_supported_images() {
+        for mime in [
+            "IMAGE/JPG",
+            "IMAGE/PNG;private",
+            " IMAGE/PNG",
+            "IMAGE/SVG+XML",
+        ] {
+            assert_eq!(WireImageSource::base64(mime, TOOL_PNG_B64).media_type, mime);
         }
     }
 

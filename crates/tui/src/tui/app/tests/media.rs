@@ -1677,6 +1677,7 @@ mod thumbnail_click {
                     menu.preview = Preview::Ready(Arc::new(crate::tui::thumbnail::Thumbnail {
                         original: image.original,
                         pixels: image.pixels.clone(),
+                        animation: image.animation,
                     }));
                 }
                 "draft" => {
@@ -2221,4 +2222,108 @@ mod thumbnail_click {
         assert!(provider.turn_requests().is_empty());
         provider.shutdown();
     }
+}
+
+fn play_key(ch: char) -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+}
+
+async fn next_animation(host: &mut Host) -> Background {
+    let next = tokio::time::timeout(Duration::from_secs(10), host.bg_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(next, Background::Animation { .. }));
+    next
+}
+
+#[tokio::test]
+async fn animation_needs_a_painted_physical_request_and_stops_on_focus_loss() {
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let path = fixture.workspace.join("clip.gif");
+    let mut gif = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        for color in [50, 200] {
+            encoder
+                .encode_frame(image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(8, 6, image::Rgba([color, 0, 0, 255])),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(80, 1),
+                ))
+                .unwrap();
+        }
+    }
+    std::fs::write(&path, gif).unwrap();
+    host.state.pending_files.append(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let other = fixture.workspace.join("other.png");
+    std::fs::write(&other, png(12, 10)).unwrap();
+    host.state.pending_files.append(&other).unwrap();
+    host.state.composer.set_text("unsent draft");
+    workspace_shortcut(&mut host, 'i').await;
+    finish_preview(&mut host).await;
+    host.handle_terminal_event(play_key(' ')).await;
+    assert!(display(&mut host, 100, 26).contains("Space play"));
+    // Reducer replay, repeats and control overlays never start the decoder.
+    host_key_plain(&mut host, KeyCode::Char(' ')).await;
+    let mut repeat = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+    repeat.kind = KeyEventKind::Repeat;
+    host.handle_terminal_event(Event::Key(repeat)).await;
+    assert!(display(&mut host, 100, 26).contains("Space play"));
+    assert!(host.state.animation_deadline().is_none());
+    host.handle_terminal_event(play_key(' ')).await;
+    assert!(display(&mut host, 100, 26).contains("Space cancel"));
+    let stale = next_animation(&mut host).await;
+    host.handle_terminal_event(play_key(' ')).await;
+    host.handle_terminal_event(play_key(' ')).await;
+    host.handle_background(stale).await;
+    assert!(host.state.animation_deadline().is_none());
+    let next = next_animation(&mut host).await;
+    host.handle_background(next).await;
+    assert!(display(&mut host, 100, 26).contains("Space pause · 1/2"));
+    let first = host.state.animation_deadline().unwrap();
+    assert!(!host
+        .state
+        .advance_animation(first - Duration::from_millis(1)));
+    assert!(host.state.advance_animation(first));
+    let Overlay::Media(menu) = &host.state.overlay else {
+        panic!()
+    };
+    assert_eq!(menu.motion.frame().unwrap().pixels.get_pixel(0, 0)[0], 200);
+    host.handle_terminal_event(play_key(',')).await;
+    assert!(display(&mut host, 100, 26).contains("Space play · 1/2"));
+    assert!(host.state.animation_deadline().is_none());
+    host.handle_terminal_event(play_key('.')).await;
+    assert!(display(&mut host, 100, 26).contains("Space play · 2/2"));
+    host.handle_terminal_event(play_key(' ')).await;
+    assert!(host.state.animation_deadline().is_some());
+    host.handle_terminal_event(Event::FocusLost).await;
+    host.handle_terminal_event(Event::FocusGained).await;
+    display(&mut host, 100, 26);
+    assert!(host.state.animation_deadline().is_none());
+    host.handle_terminal_event(play_key(' ')).await;
+    host_key_plain(&mut host, KeyCode::Right).await;
+    finish_preview(&mut host).await;
+    assert!(host.state.animation_deadline().is_none());
+    let screen = display(&mut host, 100, 26);
+    assert!(screen.contains("other.png") && !screen.contains("Space play"));
+    host_key_plain(&mut host, KeyCode::Left).await;
+    finish_preview(&mut host).await;
+    display(&mut host, 100, 26);
+    host.handle_terminal_event(play_key(' ')).await;
+    let old = next_animation(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Right).await;
+    host.handle_background(old).await;
+    finish_preview(&mut host).await;
+    assert!(host.state.animation_deadline().is_none());
+    assert!(!display(&mut host, 100, 26).contains("Space play"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.text(), "unsent draft");
+    assert_eq!(host.state.pending_files.iter().count(), 2);
+    assert!(!path.exists());
 }

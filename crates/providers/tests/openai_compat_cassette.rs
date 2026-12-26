@@ -2911,12 +2911,22 @@ mod gateway_dispatch {
     }
 
     async fn check(arguments: Value, extra: Option<Value>, finish: Value, expected: Option<Value>) {
+        let continuation =
+            extra.map(|tool_calls| json!({"choices":[{"delta":{"tool_calls":tool_calls}}]}));
+        check_frame(arguments, continuation, finish, expected).await;
+    }
+
+    async fn check_frame(
+        arguments: Value,
+        extra: Option<Value>,
+        finish: Value,
+        expected: Option<Value>,
+    ) {
         let start = json!({"choices":[{"delta":{"tool_calls":[{
             "index":0, "type":"function","id":"c","function":{"name":"record","arguments":arguments}
         }]}}]});
         let mut frames = vec![format!("data: {start}\n\n")];
-        if let Some(tool_calls) = extra {
-            let continuation = json!({"choices":[{"delta":{"tool_calls":tool_calls}}]});
+        if let Some(continuation) = extra {
             frames.push(format!("data: {continuation}\n\n"));
         }
         let end = json!({"choices":[{"delta":{},"finish_reason":finish}]});
@@ -2964,6 +2974,7 @@ mod gateway_dispatch {
         assert_eq!(requests.len(), 1 + usize::from(valid));
         assert_eq!(requests[0].body["tools"][0]["function"]["name"], "record");
         let messages = store.load_messages(session).unwrap();
+        assert!(!format!("{messages:?}").contains("private-marker"));
         assert!(messages.iter().flat_map(|m| &m.parts).any(|p| matches!(
             p,
             MessagePart::StepMeta {
@@ -2974,6 +2985,27 @@ mod gateway_dispatch {
         )));
         assert!(messages.iter().flat_map(|m| &m.parts).any(|p| matches!(p,
             MessagePart::ToolResult {call_id,is_error,..} if call_id=="c" && *is_error!=valid)));
+    }
+
+    #[tokio::test]
+    async fn chat_gateway_corruption_cannot_authorize_a_staged_tool() {
+        for bad in [
+            json!(["private-marker"]),
+            json!("private-marker"),
+            json!(5),
+            json!(true),
+        ] {
+            check_frame(json!("{\"n\":1}"), Some(bad), json!("tool_calls"), None).await;
+        }
+        for metadata in [Value::Null, json!({"future":"private-marker"})] {
+            check_frame(
+                json!("{\"n\":1}"),
+                Some(metadata),
+                json!("tool_calls"),
+                Some(json!({"n":1})),
+            )
+            .await;
+        }
     }
 
     #[tokio::test]

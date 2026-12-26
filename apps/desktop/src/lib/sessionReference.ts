@@ -54,6 +54,21 @@ export function referenceFirst(matches: HomeSession[], row: HomeSession | null):
   return row ? [row, ...matches.filter((item) => item.id !== row.id)] : matches;
 }
 
+/** Resolving a copied ID is for chats outside the recent list, never a
+ * fallback for a filtered, malformed or conflicting row in that list. */
+export function unresolvedReference(id: string, workspace: string, board: HomeBoard, source: HomeOverview) {
+  if (parseSessionReference(id) !== id || !validAccessWorkspace(board.workspacePath) ||
+      source.workspace_path !== board.workspacePath || !source.projects.length ||
+      source.sessions.some((row) => normalizeSessionId(row.id) === id)) return false;
+  const local = board.sessions.filter((row) => normalizeSessionId(row.id) === id);
+  if (local.length > 1 || (local.length && local[0]?.id !== id) ||
+      (board.activeSession && normalizeSessionId(board.activeSession.id) === id && board.activeSession.id !== id)) return false;
+  const owner = closedOwner({ board, overview: source }, id);
+  if (owner === null || (workspace && owner && workspace !== owner.workspace)) return false;
+  const project = workspace || owner?.workspace;
+  return !project || (validAccessWorkspace(project) && source.projects.filter((p) => p.path === project).length === 1);
+}
+
 function descriptiveTitle(title: string, id: string) {
   return /[\p{L}\p{N}]/u.test(title.toLowerCase().replaceAll(SESSION_MENTION_PREFIX + id, ''));
 }

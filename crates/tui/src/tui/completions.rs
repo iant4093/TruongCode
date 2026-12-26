@@ -1102,7 +1102,7 @@ pub(super) fn search_files(
     folder: Option<&str>,
     seeds: &[String],
 ) -> (Vec<String>, bool) {
-    search_files_with_range(access, query, folder, seeds, || None)
+    search_files_with_range(access, query, folder, seeds, None, || None)
 }
 
 /// A deep lookup uses the existing bounded index and fuzzy ordering. Keep
@@ -1113,6 +1113,7 @@ pub(super) fn search_files_with_range(
     query: &str,
     folder: Option<&str>,
     seeds: &[String],
+    directory_operand: Option<usize>,
     finish_range: impl FnOnce() -> Option<String>,
 ) -> (Vec<String>, bool) {
     const CHECKS: usize = 512;
@@ -1120,7 +1121,7 @@ pub(super) fn search_files_with_range(
     if !access.directory(root) {
         return (Vec::new(), false);
     }
-    let (candidates, mut partial) = collect_flat_candidates(
+    let (mut candidates, mut partial) = collect_flat_candidates(
         root,
         MAX_SEARCH_CANDIDATES,
         SEARCH_WALK_TIME_BUDGET,
@@ -1136,6 +1137,14 @@ pub(super) fn search_files_with_range(
     let latest = finish_range();
     let query = latest.as_deref().unwrap_or(query);
     let (base, ranged) = super::file_search::mention_query(query);
+    // Filtering after the per-chunk rank or menu limit could leave every
+    // visible row occupied by a file the command cannot accept.
+    if let Some(start) = directory_operand {
+        if ranged {
+            return (Vec::new(), false);
+        }
+        candidates.retain(|path| path.ends_with('/') && super::excerpt::fits_operand(start, path));
+    }
     let mut best = Vec::new();
     let mut files = Vec::new();
     if ranged && candidates.iter().any(|path| path == query) && access.file(query) {

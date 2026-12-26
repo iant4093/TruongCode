@@ -4,7 +4,7 @@ import type { HomeOverview, HomeSession } from '../contract';
 import type { EffectiveKeymap } from '../lib/keymap';
 import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
 import { homeSessionTitle } from '../lib/home';
-import { quickCandidates, quickTitleMatches, type HomeBoard } from '../lib/homeQuick';
+import { quickCandidates, quickMatches, type HomeBoard } from '../lib/homeQuick';
 import { SEARCH_QUERY_MAX_CHARS } from '../lib/search';
 import { resultFieldBlocked } from '../lib/sessionResultKeys';
 import { backgroundGesture } from '../lib/tabBackground';
@@ -26,7 +26,8 @@ function position(form: HTMLElement, popup: HTMLElement) {
 }
 
 export function HomeSearch({
-  pickerKeymap, query, onQuery, overview, board, sessions, pinnedIds, labels, hasResults, onSearch, onPick, onBackground,
+  pickerKeymap, query, onQuery, overview, board, sessions, pinnedIds, labels, visibleNames, hasResults,
+  onSearch, onPick, onBackground,
 }: {
   pickerKeymap?: EffectiveKeymap;
   query: string;
@@ -36,6 +37,7 @@ export function HomeSearch({
   sessions: readonly HomeSession[];
   pinnedIds: readonly string[];
   labels: ReadonlyMap<string, string>;
+  visibleNames: ReadonlyMap<string, string>;
   hasResults: boolean;
   onSearch: (query: string) => void;
   onPick?: (row: HomeSession) => void;
@@ -52,7 +54,8 @@ export function HomeSearch({
   const candidates = useMemo(() => open && overview && board
     ? quickCandidates(overview, board, sessions) : [],
   [open, overview, board?.workspacePath, board?.sessions, board?.activeSession, sessions]);
-  const rows = useMemo(() => quickTitleMatches(candidates, query, pinnedIds), [candidates, query, pinnedIds]);
+  const rows = useMemo(() => quickMatches(candidates, query, pinnedIds, visibleNames),
+    [candidates, query, pinnedIds, visibleNames]);
   const index = active ? rows.indexOf(active) : -1;
   const mac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent);
 
@@ -106,7 +109,7 @@ export function HomeSearch({
 
   function pick(row: HomeSession, anchor: HTMLButtonElement, background: boolean) {
     if (!open || composing.current || !rows.includes(row) || !anchor.isConnected ||
-        !input.current || resultFieldBlocked(input.current)) return;
+        input.current?.value !== query || resultFieldBlocked(input.current)) return;
     if (background) onBackground?.(row, anchor);
     else onPick?.(row);
   }
@@ -156,7 +159,7 @@ export function HomeSearch({
 
   const backgroundHint = onBackground ? ` ${mac ? 'Command' : 'Control'} Enter opens in a background tab.` : '';
   const description = open
-    ? 'Enter searches all sessions. Use the arrow keys and Enter to open a recent chat by title or ID.' + backgroundHint
+    ? 'Enter searches all sessions. Use the arrow keys and Enter to open a recent chat by title, project or ID.' + backgroundHint
     : hasResults && !query ? 'Press Down Arrow to focus recent sessions.' : undefined;
   return (
     <form ref={form} className="home-search" role="search" onSubmit={(event) => {
@@ -202,10 +205,10 @@ export function HomeSearch({
       {open && (
         <>
           <span className="sr-only" role="status">
-            {rows.length ? `${rows.length} recent chat match${rows.length === 1 ? '' : 'es'}` : 'No recent titles match'}
+            {rows.length ? `${rows.length} recent chat match${rows.length === 1 ? '' : 'es'}` : 'No recent chats match'}
           </span>
-          <div ref={list} id={id} role="listbox" aria-label="Recent chats by title or ID" className="home-quick">
-            {rows.length === 0 && <div className="home-quick-empty" role="option" aria-disabled="true">No recent titles match</div>}
+          <div ref={list} id={id} role="listbox" aria-label="Recent chats by title, project or ID" className="home-quick">
+            {rows.length === 0 && <div className="home-quick-empty" role="option" aria-disabled="true">No recent chats match</div>}
             {rows.map((row, i) => (
               <button
                 key={JSON.stringify([query, row.id, row.workspace_path, row.created_at])}
@@ -218,7 +221,7 @@ export function HomeSearch({
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={(event) => pointer(event, row)}
                 onAuxClick={(event) => pointer(event, row)}
-                title={homeSessionTitle(row) + ' · ' + row.workspace_path}
+                title={[homeSessionTitle(row), visibleNames.get(row.workspace_path), row.workspace_path].filter(Boolean).join(' · ')}
               >
                 <span>{homeSessionTitle(row)}</span>
                 <span className="home-quick-project">{labels.get(row.workspace_path)}</span>

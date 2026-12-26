@@ -450,8 +450,9 @@ import { PinFolderDialog, type PinControls, type PinDialog } from './components/
 import { movePin, type PinDestination, type PinGesture, type PinTarget } from './lib/pinOrder';
 import { editPinFolders, samePin, type PinEdit, type PinFolder, type PinOwner } from './lib/pinFolders';
 import { SearchView } from './components/SearchView';
+import { unresolvedReference } from './lib/sessionReference';
 import {
-  matchesSearchMessage, searchOwnerMatches, searchPreferenceIds, type SearchOwner, type SearchTarget,
+  matchesSearchMessage, searchOwnerMatches, searchOwnerValid, searchPreferenceIds, type SearchOwner, type SearchTarget,
 } from './lib/search';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
@@ -23834,6 +23835,46 @@ export function App() {
     />
   );
 
+  function currentSearchSession(id: string) {
+    const cur = ref.current;
+    const stored = readSessionState();
+    // Only a row explicitly displayed under the corresponding filter
+    // can be opened hidden or archived. Read through a storage-event race.
+    const agrees = (ids: readonly string[], expected: readonly string[]) =>
+      searchPreferenceIds(ids).includes(id) === expected.includes(id);
+    return cur.view === 'search' && cur.searchFocusSignal === state.searchFocusSignal &&
+      cur.composerOwner === state.composerOwner && cur.preferences.activeTabId === state.preferences.activeTabId &&
+      cur.board.workspacePath === state.board.workspacePath && cur.overview === state.overview && !cur.workspaceBusy &&
+      !cur.questions.pending.length && !cur.secretRequests.pending.length && !currentPermission(cur.board.permissions) &&
+      !cur.pendingDelete?.hiddenIds.includes(id) && !previousHidden.current.includes(id) &&
+      !!stored && agrees(cur.sessionUi.hidden, searchOverlay.hiddenIds) && agrees(stored.hidden, searchOverlay.hiddenIds) &&
+      agrees(cur.sessionUi.archived, searchOverlay.archivedIds) && agrees(stored.archived, searchOverlay.archivedIds);
+  }
+
+  // Beyond the recent list, typing an ID alone must never resolve it. A
+  // deliberate request verifies one saved root, then uses the same bound
+  // native open as a search hit. Never surface private lookup errors.
+  async function openSearchReference(id: string, project: string, current: () => boolean) {
+    const ready = () => {
+      const cur = ref.current;
+      return current() && currentSearchSession(id) && !navigationLocked(cur) && !cur.board.busy &&
+        !cur.overviewLoading && !cur.overviewError && sameComposerOrigin(state.board, cur.board) &&
+        !searchOverlay.hiddenIds.includes(id) && !searchOverlay.archivedIds.includes(id) &&
+        !!cur.overview && unresolvedReference(id, project, cur.board, cur.overview);
+    };
+    if (!ready()) return false;
+    const owner = parseClosedOwners([id], await closedChatOwners([id]))?.get(id);
+    if (!owner || (project && owner.workspace !== project)) return false;
+    const target = { sessionId: id, ...owner };
+    const valid = () => ready() &&
+      ref.current.overview?.projects.filter((row) => row.path === owner.workspace).length === 1 &&
+      searchOwnerValid(target, state.board, state.overview) &&
+      searchOwnerValid(target, ref.current.board, ref.current.overview);
+    if (!valid()) return false;
+    await handleOpenSession(id, { fromMention: true, searchMatch: { target, current: valid } });
+    return true;
+  }
+
   const searchView = (
     <SearchView
       projectNames={state.projectNames}
@@ -23841,23 +23882,8 @@ export function App() {
       projects={visibleOverview?.workspace_path === board.workspacePath ? visibleOverview.projects : undefined}
       historyOverview={state.overview?.workspace_path === board.workspacePath ? state.overview : undefined}
       historyBoard={board}
-      canActivate={(row) => {
-        const cur = ref.current;
-        const stored = readSessionState();
-        const { id } = row;
-        // Only a row explicitly displayed under the corresponding filter
-        // can be opened hidden or archived. Read through a storage-event race.
-        const agrees = (ids: readonly string[], expected: readonly string[]) =>
-          searchPreferenceIds(ids).includes(id) === expected.includes(id);
-        return cur.view === 'search' && cur.searchFocusSignal === state.searchFocusSignal &&
-          cur.composerOwner === state.composerOwner && cur.preferences.activeTabId === state.preferences.activeTabId &&
-          cur.board.workspacePath === state.board.workspacePath && cur.overview === state.overview && !cur.workspaceBusy &&
-          !cur.questions.pending.length && !cur.secretRequests.pending.length && !currentPermission(cur.board.permissions) &&
-          !cur.pendingDelete?.hiddenIds.includes(id) && !previousHidden.current.includes(id) &&
-          !!stored && agrees(cur.sessionUi.hidden, searchOverlay.hiddenIds) && agrees(stored.hidden, searchOverlay.hiddenIds) &&
-          agrees(cur.sessionUi.archived, searchOverlay.archivedIds) && agrees(stored.archived, searchOverlay.archivedIds) &&
-          searchOwnerMatches(row, cur.board, cur.overview);
-      }}
+      canActivate={(row) => currentSearchSession(row.id) && searchOwnerMatches(row, ref.current.board, ref.current.overview)}
+      onOpenReference={openSearchReference}
       onOpenSession={(row, current) => {
         const target = { sessionId: row.id, workspace: row.workspace_path, createdAt: row.created_at };
         void handleOpenSession(row.id, { searchMatch: { target, current } });

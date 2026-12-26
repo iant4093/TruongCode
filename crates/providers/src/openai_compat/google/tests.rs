@@ -194,6 +194,89 @@ async fn google_parallel_calls_restore_only_their_own_signatures_after_reopening
 }
 
 #[tokio::test]
+async fn google_null_signature_on_an_unsigned_sibling_preserves_only_the_signed_call() {
+    for signature in [
+        Value::Null,
+        json!(""),
+        json!(42),
+        json!({"value":"untrusted"}),
+    ] {
+        let sibling = json!({"index":1,"type":"function","id":"c2","function":{"name":"list","arguments":"{}"},
+            "extra_content":{"google":{"thought_signature":signature}}});
+        let chunks = decode(
+            [
+                delta(json!({"tool_calls":[signed_call(json!(SIGNATURE))]})),
+                delta(json!({"tool_calls":[sibling]})),
+                done("tool_calls"),
+            ]
+            .concat(),
+        )
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        assert_eq!(
+            chunks
+                .iter()
+                .filter(|item| matches!(item, StreamChunk::ToolCallStart { .. }))
+                .count(),
+            2
+        );
+        assert!(!format!("{chunks:?}").contains(SIGNATURE));
+        let records = chunks
+            .iter()
+            .filter_map(|item| match item {
+                StreamChunk::ProviderReplay(record) => Some(record.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if !signature.is_null() {
+            assert!(records.is_empty());
+            continue;
+        }
+        assert_eq!(records.len(), 1);
+        let owner = Uuid::new_v4();
+        let mut req = request(
+            MODEL,
+            vec![
+                Message::new(
+                    owner,
+                    Role::Assistant,
+                    vec![
+                        MessagePart::tool_call("c1", "read", json!({})),
+                        MessagePart::tool_call("c2", "list", json!({})),
+                        MessagePart::ProviderReplay(records[0].clone()),
+                    ],
+                    1,
+                ),
+                Message::new(
+                    owner,
+                    Role::Tool,
+                    vec![
+                        MessagePart::tool_result("c1", "read", "ok", false, false),
+                        MessagePart::tool_result("c2", "list", "ok", false, false),
+                    ],
+                    2,
+                ),
+            ],
+        );
+        let (body, private) = encode(&google(), &req);
+        assert!(matches!(private, Some(PrivateHistory::Google)));
+        let calls = &body["messages"][1]["tool_calls"];
+        assert_eq!(
+            calls[0]["extra_content"]["google"]["thought_signature"],
+            SIGNATURE
+        );
+        assert!(calls[1].get("extra_content").is_none());
+        let (body, private) = encode(&client("proxy", ENDPOINT, KEY), &req);
+        assert!(private.is_none() && !body.to_string().contains(SIGNATURE));
+        req.messages[0].parts[1] = MessagePart::tool_call("c2", "edit", json!({}));
+        let (body, private) = encode(&google(), &req);
+        assert!(private.is_none() && !body.to_string().contains(SIGNATURE));
+    }
+}
+
+#[tokio::test]
 async fn google_replay_binds_route_credential_model_summary_and_all_calls() {
     let req = request(MODEL, signed_history().await);
     let assert_ordinary = |client: &OpenAiCompatProvider, request: &CompletionRequest| {

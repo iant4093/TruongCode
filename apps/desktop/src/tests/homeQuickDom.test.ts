@@ -78,6 +78,74 @@ afterEach(() => {
 });
 
 describe('Home title matches', () => {
+  it('finds an alias without matching a replaced name, keeping focus and the actual row owner', async () => {
+    const named = { ...overview, projects: projects.map(p => ({ ...p, name: p.path === away ? 'Private name' : 'Local' })) };
+    const aliases = new Map([[away, '雪 Café'], ['/absent', '雪 Café']]);
+    await render({ overview: named, projectNames: aliases, hiddenIds: [rows[2]!.id], archivedIds: [rows[3]!.id],
+      pendingDeletedIds: [rows[4]!.id], pinnedIds: [rows[12]!.id] });
+    await type('Private name');
+    expect(choices()).toHaveLength(0);
+    await type('雪 CAFE');
+    expect(choices().map(row => row.firstElementChild!.textContent)).toEqual(
+      [12, 1, 5, 6, 7, 8, 9, 10].map(i => 'Topic ' + i));
+    expect(input().getAttribute('aria-description')).toContain('project');
+    expect(choices()[0]!.textContent).toContain('雪 Café');
+    expect(invoke).not.toHaveBeenCalled();
+    expect(key('ArrowDown')).toBe(true);
+    expect(active()).toBe(choices()[0]);
+    await render({ overview: named, projectNames: new Map([[away, 'Renamed']]) });
+    expect(active()).toBeNull();
+    expect(choices()).toHaveLength(0);
+    expect(document.activeElement).toBe(input());
+    await type('renamed');
+    expect(key('ArrowDown')).toBe(true);
+    expect(key('Enter')).toBe(true);
+    expect(pick).toHaveBeenCalledExactlyOnceWith(other);
+    expect(full).not.toHaveBeenCalled();
+    expect(background).not.toHaveBeenCalled();
+  });
+
+  it('preserves distinct duplicate project names without turning their paths into matches', async () => {
+    await render();
+    await type('work');
+    expect(choices()).toHaveLength(0);
+    await type('APP');
+    expect(choices()[0]!.textContent).toContain(here);
+    expect(choices()[1]!.textContent).toContain(away);
+    expect(choices()).toHaveLength(QUICK_TITLE_LIMIT);
+    const selected = choices()[1]!;
+    const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    act(() => { selected.dispatchEvent(down); });
+    expect(down.defaultPrevented).toBe(true);
+    act(() => { selected.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, button: 1 })); });
+    expect(background).toHaveBeenCalledExactlyOnceWith(other, selected);
+    expect(document.activeElement).toBe(input());
+    input().value = 'outdated';
+    act(() => selected.click());
+    expect(pick).not.toHaveBeenCalled();
+    expect(full).not.toHaveBeenCalled();
+  });
+
+  it('checks visibility and ownership before matching a project, including while a menu is open', async () => {
+    const mixed = [first, first, { ...other, parent_id: first.id }, rows[2]!, rows[3]!, rows[4]!, rows[5]!];
+    await render({ overview: { ...overview, sessions: mixed }, hiddenIds: [rows[2]!.id],
+      archivedIds: [rows[3]!.id], pendingDeletedIds: [rows[4]!.id] });
+    await type('app');
+    expect(choices()).toHaveLength(1);
+    const menu = document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    document.body.append(menu);
+    try {
+      expect(key('ArrowDown')).toBe(false);
+      act(() => choices()[0]!.click());
+      expect(pick).not.toHaveBeenCalled();
+    } finally {
+      menu.remove();
+    }
+    act(() => choices()[0]!.click());
+    expect(pick).toHaveBeenCalledExactlyOnceWith(rows[5]);
+  });
+
   it('navigates only focused title matches with Mac aliases and never submits the query or opens a chat', async () => {
     await render({ pickerKeymap: effectiveKeymap({}, true) });
     await type('Topic');

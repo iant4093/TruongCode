@@ -118,8 +118,13 @@ export function HomeView({
         : [],
   );
   const projects = overview?.projects ?? [];
-  const projectLabels = useMemo(() => searchProjectOptions(namedProjects(overview?.projects ?? [], projectNames)),
-    [overview?.projects, projectNames]);
+  const { projectLabels, visibleNames } = useMemo(() => {
+    const named = namedProjects(overview?.projects ?? [], projectNames);
+    return {
+      projectLabels: searchProjectOptions(named),
+      visibleNames: new Map(named.map(({ path, name }) => [path, name])),
+    };
+  }, [overview?.projects, projectNames]);
   const allSessions = overview?.sessions ?? [];
   const sessions = useMemo(() => {
     const pending = new Set(pendingDeletedIds);
@@ -274,6 +279,7 @@ export function HomeView({
                   sessions={sessions}
                   pinnedIds={pinnedIds}
                   labels={projectLabels}
+                  visibleNames={visibleNames}
                   hasResults={hasResults}
                 />
                 <button

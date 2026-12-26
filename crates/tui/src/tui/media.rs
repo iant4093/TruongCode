@@ -1,5 +1,6 @@
 //! Media comes from the displayed transcript or the in-memory staged files.
 //! Never look up a filename, load omitted history, or reopen an attachment.
+pub(super) mod animation;
 mod pointer;
 pub(super) mod strip;
 mod view;
@@ -309,6 +310,7 @@ pub struct MediaViewer {
     pub(super) rows: Vec<Item>,
     pub(super) selected: usize,
     pub(super) preview: Preview,
+    pub(super) motion: animation::Motion,
     pub(super) view: ImageView,
     pub(super) pointer: pointer::Pointer,
     pub(super) panel: Option<Panel>,
@@ -328,6 +330,7 @@ impl fmt::Debug for MediaViewer {
 
 impl MediaViewer {
     pub(super) fn invalidate_frame(&mut self) {
+        self.motion.pause();
         self.frame = None;
         self.view.painted = None;
         self.pointer.clear();
@@ -376,6 +379,7 @@ impl MediaViewer {
         }
         self.selected = index;
         self.selection = Uuid::new_v4();
+        self.motion = animation::Motion::default();
         self.preview = Preview::Pending;
         self.view = ImageView::default();
         self.frame = None;
@@ -524,6 +528,7 @@ impl AppState {
             rows,
             selected,
             preview,
+            motion: animation::Motion::default(),
             view: ImageView::default(),
             pointer: pointer::Pointer::default(),
             panel: None,
@@ -643,6 +648,7 @@ impl AppState {
             }
             menu.selected = index.min(menu.rows.len() - 1);
             menu.selection = Uuid::new_v4();
+            menu.motion = animation::Motion::default();
             menu.preview = Preview::Pending;
             menu.view = ImageView::default();
             menu.frame = None;
@@ -695,6 +701,7 @@ impl AppState {
             } else if let Some(Source::Staged(index)) = menu.item().map(|row| row.source) {
                 if let Some(file) = self.pending_files.iter().nth(index) {
                     if menu.item() == Some(&Item::staged(index, file)) {
+                        menu.motion.pause();
                         menu.removing = Some(Removal {
                             approval: Uuid::new_v4(),
                             original: Arc::new(file.clone()),

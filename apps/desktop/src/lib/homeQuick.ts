@@ -1,6 +1,8 @@
 import type { HomeOverview, HomeSession, SessionDto } from '../contract';
 import { canonicalTabId } from './closedTabHistory';
-import { matchSessionTitles } from './sessionReference';
+import { searchHomeSessions } from './home';
+import { matchSessionTitles, parseSessionReference } from './sessionReference';
+import { compileLiteralSearch } from './textSearch';
 import { validAccessWorkspace } from './workspaceAccess';
 
 export interface HomeBoard {
@@ -43,6 +45,30 @@ export function quickCandidates(
     (row.workspace_path !== board.workspacePath || local.has(row.id)));
 }
 
-export function quickTitleMatches(rows: readonly HomeSession[], query: string, pinned: readonly string[]) {
-  return query.trim() ? matchSessionTitles(rows, query, pinned).slice(0, QUICK_TITLE_LIMIT) : [];
+export function quickMatches(
+  rows: readonly HomeSession[], query: string, pinned: readonly string[], names: ReadonlyMap<string, string>,
+) {
+  const text = query.trim();
+  if (!text || !rows.length) return [];
+  const hits = matchSessionTitles(rows, text, pinned).slice(0, QUICK_TITLE_LIMIT);
+  // A name resembling a pasted reference cannot stand in for its owner.
+  if (hits.length === QUICK_TITLE_LIMIT || parseSessionReference(text)) return hits;
+
+  // Match only names on already eligible rows. Display labels may include
+  // paths to distinguish projects with the same name. Never query those.
+  const scan = compileLiteralSearch(text);
+  const matches = new Map<string, boolean>();
+  const seen = new Set(hits.map(row => row.id));
+  const byProject = rows.filter(({ id, workspace_path: path }) => {
+    if (seen.has(id)) return false;
+    seen.add(id);
+    if (!matches.has(path)) {
+      const name = names.get(path)?.trim();
+      let found = false;
+      if (name && name !== path) scan(name, () => { found = true; });
+      matches.set(path, found);
+    }
+    return matches.get(path);
+  });
+  return hits.concat(searchHomeSessions(byProject, '', pinned).slice(0, QUICK_TITLE_LIMIT - hits.length));
 }

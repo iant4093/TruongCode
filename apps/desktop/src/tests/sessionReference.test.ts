@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { filterPaletteSessions, paletteResults } from '../lib/palette';
-import { matchSessionTitles, parseSessionReference, referenceMatch } from '../lib/sessionReference';
+import { matchSessionTitles, parseSessionReference, referenceMatch, unresolvedReference } from '../lib/sessionReference';
 import { filterMentionSessions, sessionMentionToken } from '../lib/sessionMentions';
 import { buildMentionItems } from '../lib/composer';
 import { NOW, session } from './fixtures';
@@ -20,6 +20,24 @@ const source = { workspace_path: local, projects, sessions: [target, note] };
 const inventory = { board, source, error: false, loading: false, hidden: [], archived: [], pending: [] };
 
 describe('exact copied session references', () => {
+  it('restricts explicit lookup to unambiguous owners outside the recent list', () => {
+    const older = { ...source, sessions: [note] };
+    const localBoard = { ...board, sessions: [target, note] };
+    expect(unresolvedReference(id, '', board, older)).toBe(true);
+    expect(unresolvedReference(id, remote, board, older)).toBe(true);
+    expect(unresolvedReference(id, local, localBoard, older)).toBe(true);
+    expect(unresolvedReference(id, remote, localBoard, older)).toBe(false);
+    expect(unresolvedReference(id, '', board, source)).toBe(false);
+    expect(unresolvedReference(id, '', board, { ...older, workspace_path: remote })).toBe(false);
+    expect(unresolvedReference(id, '', board, { ...older, projects: [] })).toBe(false);
+    expect(unresolvedReference(id, '', board, { ...older, sessions: [{ ...target, id: id.toUpperCase() }] })).toBe(false);
+    expect(unresolvedReference(id, remote, board, { ...older, projects: [...projects, projects[1]!] })).toBe(false);
+    for (const sessions of [[target, target], [{ ...target, id: id.toUpperCase() }],
+      [{ ...target, parent_id: note.id }], [{ ...target, created_at: 0 }]]) {
+      expect(unresolvedReference(id, '', { ...board, sessions }, older)).toBe(false);
+    }
+  });
+
   it('recognizes only whole canonical IDs and emitted mention tokens', () => {
     expect(sessionMentionToken(id)).toBe(mention);
     expect(parseSessionReference(' ' + id.toUpperCase() + ' ')).toBe(id);

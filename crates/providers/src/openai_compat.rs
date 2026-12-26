@@ -329,6 +329,14 @@ impl OpenAiCompatProvider {
         format!("{base}/chat/completions")
     }
 
+    // Mistral can echo prompt fragments in errors on the first turn and
+    // even on models that use ordinary Chat instead of signed thinking.
+    fn mistral_privacy(&self) -> Option<PrivateHistory> {
+        (self.provider_id == "mistral"
+            && routes::direct_chat(&self.provider_id, &self.config.base_url).is_some())
+        .then_some(PrivateHistory::Mistral)
+    }
+
     fn protocol(&self, endpoint: &str, model: &str) -> Protocol {
         if endpoint.ends_with("/responses") {
             return Protocol::Responses {
@@ -781,7 +789,8 @@ impl OpenAiCompatProvider {
         let may_parse_pdf = media.may_parse_pdf(&self.provider_id, &url);
         let private = protocol
             .private_history(&body)
-            .or((media != Media::None).then_some(PrivateHistory::Media));
+            .or((media != Media::None).then_some(PrivateHistory::Media))
+            .or_else(|| self.mistral_privacy());
         let mut attempt: u32 = 0;
         loop {
             let error = match self
@@ -1572,6 +1581,7 @@ impl ResponseState {
         } else {
             self.chat_billing = source;
             self.direct_chat = routes::direct_chat(&client.provider_id, &client.config.base_url);
+            self.private_errors |= client.mistral_privacy().is_some();
         }
     }
 
@@ -1890,7 +1900,12 @@ impl ResponseState {
 
     fn handle_json(&mut self, value: &Value) {
         let Some(object) = value.as_object() else {
-            // Unknown non-object chunk shapes are ignored for forward compatibility.
+            // Preserve null keep-alives and custom text-only extensions.
+            // Corrupt data between tool fragments must invalidate the whole
+            // step, even if concatenating the surviving parts gives valid JSON.
+            if !value.is_null() && (self.direct_chat.is_some() || self.tools_requested) {
+                self.reject_chat("Chat provider sent an invalid stream frame.");
+            }
             return;
         };
         self.observe_chat_usage(value);
@@ -2053,7 +2068,12 @@ impl ResponseState {
             .and_then(Value::as_array)
             .map(|parts| content::fragments(parts))
             .unwrap_or_default();
-        let alias = content::reasoning_alias(delta, &fragments, &mut self.scalar_reasoning_seen);
+        let alias = content::reasoning_alias(
+            delta,
+            &fragments,
+            &mut self.scalar_reasoning_seen,
+            self.native_chat == Some(PrivateHistory::DeepSeek),
+        );
         if matches!(self.capture, Some(ChatCapture::DeepSeek(_)))
             && !deepseek::Capture::accepts(delta, alias.as_deref())
         {

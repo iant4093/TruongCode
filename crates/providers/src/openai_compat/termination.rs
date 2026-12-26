@@ -31,6 +31,7 @@ fn stream(id: &str, base: &str, sse: &str) -> ResponseState {
 enum ToolStream {
     Confirmed,
     MissingFinish,
+    CorruptEnvelope,
     MalformedContinuation,
     DifferentChoice,
     MultipleChoices,
@@ -85,7 +86,13 @@ impl Provider for ToolStream {
         }
         let usage =
             json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":7,"cost":0.125}});
-        let sse = format!("data: {start}\n\ndata: {end}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        let middle = if matches!(self, Self::CorruptEnvelope) {
+            "data: [\"hidden-stream-detail\"]\n\n"
+        } else {
+            ""
+        };
+        let sse =
+            format!("data: {start}\n\n{middle}data: {end}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
         let state = stream(self.name(), ROUTER, &sse);
         Ok(Box::pin(futures::stream::unfold(
             state,
@@ -128,6 +135,7 @@ async fn chat_done_sentinel_cannot_authorize_a_fragmented_tool_without_finish_re
     for stream in [
         ToolStream::Confirmed,
         ToolStream::MissingFinish,
+        ToolStream::CorruptEnvelope,
         ToolStream::MalformedContinuation,
         ToolStream::DifferentChoice,
         ToolStream::MultipleChoices,
@@ -196,6 +204,10 @@ async fn chat_choice_errors_before_or_after_a_tool_fail_the_entire_step_but_keep
     let usage =
         json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":7,"cost":0.125}});
     for bad in [
+        json!(["private"]),
+        json!("private"),
+        json!(true),
+        json!(42),
         json!({"choices":[{"index":1}]}),
         json!({"choices":[{"index":"0"}]}),
         json!({"choices":[{"index":-1}]}),
@@ -242,6 +254,99 @@ async fn chat_choice_errors_before_or_after_a_tool_fail_the_entire_step_but_keep
                 }
             }
         }
+    }
+}
+
+#[test]
+fn mistral_http_diagnostics_use_only_exact_direct_routes() {
+    for (id, url, direct) in [
+        ("mistral", "https://api.mistral.ai/v1", true),
+        (
+            "mistral",
+            "https://api.mistral.ai/v1/chat/completions/",
+            true,
+        ),
+        ("mistral", "https://api.mistral.ai.invalid/v1", false),
+        ("mistral", "https://api.mistral.ai/v1//", false),
+        ("alias", "https://api.mistral.ai/v1", false),
+    ] {
+        let api = OpenAiCompatProvider::new(OpenAiCompatConfig {
+            base_url: url.into(),
+            api_key: "fixture-key".into(),
+        })
+        .with_provider_id(id);
+        let scope = api.mistral_privacy();
+        assert_eq!(matches!(scope, Some(PrivateHistory::Mistral)), direct);
+        if let Some(scope) = scope {
+            for status in [400, 401, 429, 500] {
+                let detail = responses_request::private_error(
+                    scope,
+                    status,
+                    r#"{"error":{"message":"private-marker"}}"#,
+                    true,
+                );
+                assert!(!detail.contains("private-marker"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_mistral_errors_never_echo_provider_text_on_any_model() {
+    let api = OpenAiCompatProvider::new(OpenAiCompatConfig {
+        base_url: "https://api.mistral.ai/v1".into(),
+        api_key: "fixture-key".into(),
+    })
+    .with_provider_id("mistral");
+    for model in ["mistral-large-4", "mistral-medium-2604", "test/model"] {
+        for sse in [
+            "data: {\"error\":\"private-marker\"}\n\n",
+            "event: error\ndata: private-marker\n\n",
+            "data: {\"error\":{\"message\":\"private-marker\"}}\n\n",
+        ] {
+            let mut state = ResponseState::new(
+                Box::pin(futures::stream::iter([Ok(sse.as_bytes().to_vec())])),
+                "fixture-key".into(),
+            );
+            state.configure(&api, api.protocol(&api.endpoint(), model));
+            let error = state.next_item().await.unwrap().unwrap_err();
+            assert!(!error.to_string().contains("private-marker"), "{model}");
+            assert!(!error.is_retryable());
+            assert!(state.next_item().await.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn null_chat_events_and_unknown_objects_remain_compatible() {
+    for (id, base, registered) in [
+        ("mistral", "https://api.mistral.ai/v1", true),
+        ("custom", "https://example.invalid/v1", true),
+        ("custom", "https://example.invalid/v1", false),
+    ] {
+        let extension = if registered {
+            ""
+        } else {
+            "data: []\n\ndata: false\n\n"
+        };
+        let reply =
+            json!({"error":null,"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]});
+        let sse = format!(
+            "data: null\n\n{extension}data: {{\"future\":true}}\n\ndata: {reply}\n\ndata: [DONE]\n\n"
+        );
+        let mut state = stream(id, base, &sse);
+        state.tools_requested = registered;
+        assert_eq!(
+            state.next_item().await,
+            Some(Ok(StreamChunk::TextDelta("ok".into())))
+        );
+        assert_eq!(
+            state.next_item().await,
+            Some(Ok(StreamChunk::Done {
+                stop_reason: "stop".into()
+            }))
+        );
+        assert!(state.next_item().await.is_none());
     }
 }
 
