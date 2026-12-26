@@ -70,6 +70,15 @@ fn committed_source_uses_a_painted_manual_base_and_never_publishes_local_edits()
         screen.wait(&mut term, &["› Branch"]);
         term.send(b"\r");
         screen.wait(&mut term, &["Git branch changes", "UNSTAGED_PREVIEW"]);
+        screen.wait(&mut term, &["Automatic · main"]);
+        term.send(b"d");
+        screen.wait(&mut term, &["Change diff source", "Automatic · main"]);
+        term.send(b"B");
+        screen.wait(&mut term, &["Compare base", "Local · main · automatic"]);
+        term.send(b"\x1b");
+        screen.wait(&mut term, &["Change diff source", "Automatic · main"]);
+        term.send(b"\x1b");
+        screen.wait(&mut term, &["Git branch changes", "UNSTAGED_PREVIEW"]);
         term.send(b"q");
         screen.check(&mut term, &[], &["Git branch changes"]);
         git(&project, &["branch", "-m", "main", "release"]);
@@ -109,6 +118,8 @@ fn committed_source_uses_a_painted_manual_base_and_never_publishes_local_edits()
             "Could not load diff",
             "Committed comparison unavailable",
             "Local · release",
+            "Automatic · main",
+            "Local · main · automatic",
         ] {
             assert!(!public.contains(private), "{private}");
         }

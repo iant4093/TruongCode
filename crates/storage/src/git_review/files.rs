@@ -153,6 +153,7 @@ fn read_status(
     }
     let root = workspace.canonicalize().map_err(|_| unavailable())?;
     let runner = GitRunner {
+        commands: None,
         checkout: GitWorktreePath::new(&root).map_err(|_| unavailable())?,
         prefix: String::new(),
         deadline,

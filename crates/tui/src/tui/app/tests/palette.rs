@@ -22,9 +22,12 @@ async fn search(host: &mut Host, query: &str) {
 fn palette_assistant_aliases_rank_first_without_replacing_native_commands() {
     for (query, title, command) in [
         ("switch mo", "Choose a model", "model"),
+        ("switch  mo", "Choose a model", "model"),
         ("Switch Model", "Choose a model", "model"),
         ("switch a", "Choose an agent", "agent"),
         ("switch agent", "Choose an agent", "agent"),
+        ("SWITCH   a", "Choose an agent", "agent"),
+        ("switch  agent", "Choose an agent", "agent"),
         ("view subagents", "Browse worker activity", "workers"),
         ("variant cycle", "Cycle reasoning effort", ""),
         ("variant.cycle", "Cycle reasoning effort", ""),
@@ -53,6 +56,39 @@ fn palette_assistant_aliases_rank_first_without_replacing_native_commands() {
         assert!(!row.prepare());
         assert_eq!(state.composer.text(), "untouched");
     }
+}
+
+#[test]
+fn bare_switch_lists_both_assistant_pickers_after_existing_matching_commands() {
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.composer.set_text("unsent");
+    state.open_palette();
+    state.handle_paste("switch");
+    let Overlay::Palette(menu) = &state.overlay else {
+        panic!()
+    };
+    let names = menu
+        .rows
+        .iter()
+        .map(|row| row.command.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(menu.selected, 0);
+    assert!(
+        names.starts_with(&["plan", "build", "sessions"]),
+        "{names:?}"
+    );
+    for command in ["agent", "model"] {
+        let matches = menu
+            .rows
+            .iter()
+            .filter(|row| row.command == command)
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1, "{command} {names:?}");
+        assert!(!matches[0].prepare());
+    }
+    assert_eq!(state.composer.text(), "unsent");
+    assert_eq!(state.active_agent, None);
 }
 
 #[test]

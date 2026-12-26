@@ -74,6 +74,7 @@ mod media;
 mod models;
 mod move_session;
 mod palette;
+mod permission_feedback;
 mod proposal;
 mod reference;
 mod review_chat;
@@ -149,7 +150,15 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
         banner.painted = None;
     }
     state.composer_targets = None;
+    state.note_barrier = false;
     state.check_pip(frame.area().as_size());
+    if state.permission_note.is_some() {
+        state.tab_pointer.clear();
+        permission_feedback::draw(frame, state);
+        super::theme::colors::finish(frame, state.monochrome());
+        state.debug.painted(start.elapsed());
+        return;
+    }
     if state.terminals.exclusive(frame.area()) {
         state.tab_pointer.clear();
         state.terminals.paint(frame, state.monochrome());
@@ -875,6 +884,7 @@ fn draw_chat(
         .and_then(|hit| state.paint_goal_hint(hit, frame.area().as_size(), prior_goal));
     state.permission_view = modals.permission;
     state.mark_tool_frame(modals.secret_visible);
+    state.retain_permission_selection();
     if let Some(review) = &mut state.composer.restored_steer {
         review.painted = modals.steer_visible;
     }
@@ -3522,6 +3532,12 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "Esc", "deny", theme);
             return Line::from(spans);
         }
+        if state.permission_selection.is_some() {
+            // Only the freshly rendered request knows which actions a
+            // narrow or resized frame can show. No stale approval hints.
+            add_key_hint(&mut spans, "n", "deny", theme);
+            return Line::from(spans);
+        }
         add_key_hint(&mut spans, "y", "allow once", theme);
         if state.user_shell != UserShell::Running
             && !matches!(state.overlay, Overlay::Excerpt(_))
@@ -4552,8 +4568,9 @@ fn render_slash_popup(
     if inner.width == 0 || inner.height == 0 {
         return None;
     }
-    let mut labels =
-        (state.view.mouse_capture && state.prompt_available()).then(|| CompletionLabels::new(rect));
+    let mut labels = ((state.view.mouse_capture || state.command_input.is_some())
+        && state.prompt_available())
+    .then(|| CompletionLabels::new(rect));
     let total_width = usize::from(inner.width);
     let inner_height = usize::from(inner.height);
     if matches.is_empty() {
@@ -4635,14 +4652,19 @@ fn render_slash_popup(
                     command,
                 );
             }
-            lines.push(completion_row(
+            let (line, offers_arguments) = completion_row(
                 is_selected,
                 inner_width,
                 theme,
                 &label,
                 &detail,
                 command.hint.as_deref(),
-            ));
+                is_selected && state.argument_choice(command_index).is_some(),
+            );
+            if let Some(labels) = labels.as_mut().filter(|_| offers_arguments) {
+                labels.offer_arguments(position, command_index, command);
+            }
+            lines.push(line);
         }
         let column = Rect::new(
             inner.x + (column * left_width) as u16,
@@ -4992,7 +5014,8 @@ fn completion_row(
     label: &str,
     detail: &str,
     hint: Option<&str>,
-) -> Line<'static> {
+    prepare: bool,
+) -> (Line<'static>, bool) {
     let marker = if selected { "▸ " } else { "  " };
     let label_style = if selected {
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
@@ -5016,6 +5039,11 @@ fn completion_row(
         ));
     }
     let mut line = Line::from(spans);
+    let arguments = Span::styled("  → args", Style::new().fg(theme.accent));
+    let offers_arguments = prepare && line.width() + arguments.width() <= width;
+    if offers_arguments {
+        line.spans.push(arguments);
+    }
     if selected {
         let padding = width.saturating_sub(line.width());
         if padding > 0 {
@@ -5026,7 +5054,7 @@ fn completion_row(
         }
         line.style = Style::new().bg(theme.selection_bg);
     }
-    line
+    (line, offers_arguments)
 }
 
 fn visible_window(selected: usize, len: usize, height: usize) -> usize {
@@ -8128,11 +8156,43 @@ fn render_permission_modal(
             offset.min(max)
         }
     });
+    use super::state::permission::Choice;
+    // An arrow can only be offered when the entire ordinary request
+    // and every possible choice are on screen at the same time.
+    let menu = if buttons == 3
+        && max == 0
+        && !full_review
+        && inner_width >= 38
+        && content[..split]
+            .iter()
+            .all(|line| line.width() <= inner_width)
+    {
+        state.permission_menu(frame.area().as_size())
+    } else {
+        None
+    };
+    let choice = menu.and_then(|m| m.choice);
+    let confirm = choice == Some(Choice::Confirm);
     if modal.answered.is_none() {
-        block = block.title_bottom(
+        let mut shortcuts = if confirm {
+            Line::raw(" S Save and run · Esc Back ")
+        } else if choice.is_some() {
+            Line::raw(" ← → Select · Enter Choose ")
+        } else {
             permission_shortcuts(rect.width, expanded, offset, max)
-                .style(Style::new().fg(theme.warning)),
-        );
+        };
+        if !confirm && state.offers_note() {
+            for hint in ["· R Deny with note ", "· R Note "] {
+                if shortcuts.width() + hint.len() <= usize::from(rect.width.saturating_sub(2)) {
+                    shortcuts.push_span(hint);
+                    break;
+                }
+            }
+        }
+        if menu.is_some() && choice.is_none() && shortcuts.width() + 13 <= inner_width {
+            shortcuts.push_span("· ← → Select ");
+        }
+        block = block.title_bottom(shortcuts.style(Style::new().fg(theme.warning)));
     }
     frame.render_widget(block, rect);
     let mut lines = content;
@@ -8154,9 +8214,34 @@ fn render_permission_modal(
             *allow = Line::styled(hint, Style::new().fg(theme.warning));
         }
     }
+    if let Some(selected) = choice {
+        if confirm {
+            controls = vec![
+                Line::styled(
+                    "Always allow this target here?",
+                    Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+                ),
+                Line::raw("This saves a project rule."),
+                Line::raw("Future matches can run without asking."),
+            ];
+        } else {
+            for (line, option) in
+                controls
+                    .iter_mut()
+                    .zip([Choice::Once, Choice::Always, Choice::Deny])
+            {
+                if selected == option {
+                    line.spans.insert(0, Span::styled(">", theme.keycap()));
+                    *line =
+                        std::mem::take(line).style(Style::new().add_modifier(Modifier::REVERSED));
+                }
+            }
+        }
+    }
     // Enable pointer input only when the entire ordinary request and both
     // choices are visible together. Keyboard review still works on long text.
     let choices = if max == 0
+        && choice.is_none()
         && review_complete
         && state.offers_permission_click()
         && lines.iter().all(|line| line.width() <= inner_width)
@@ -8179,6 +8264,7 @@ fn render_permission_modal(
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
     Some(PermissionViewport {
         id,
+        menu,
         choices,
         press,
         width: inner.width,
@@ -8209,6 +8295,35 @@ pub(super) fn file_proposal(request: &PermissionRequest) -> bool {
             .description
             .as_deref()
             .is_some_and(|text| text.starts_with("Proposed file change · "))
+}
+
+// Keep a short basename intact on the last row without adding a row
+// or losing spaces at a wrap. The target may include wide graphemes.
+fn permission_path(path: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+    let columns = width.saturating_sub(2).max(1);
+    let mut rows = markdown::wrap_ranges(path, columns, WrapMode::Hard);
+    if let ([.., previous, last], Some(slash)) = (rows.as_mut_slice(), path.rfind('/')) {
+        let split = slash + 1;
+        if previous.start < split
+            && split < last.start
+            && Span::raw(&path[split..]).width() <= columns
+            && Span::raw(&path[slash..])
+                .styled_graphemes(Style::new())
+                .next()
+                .is_some_and(|glyph| glyph.symbol == "/")
+        {
+            previous.end = split;
+            last.start = split;
+        }
+    }
+    rows.into_iter()
+        .map(|r| {
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(path[r].to_owned(), style),
+            ])
+        })
+        .collect()
 }
 
 /// Build the wrapped lines shown inside the permission modal. Exposed for
@@ -8255,12 +8370,19 @@ fn permission_content(
         "target",
         Style::new().fg(theme.muted).add_modifier(Modifier::BOLD),
     )));
-    lines.extend(render_text_block(
-        &request.target,
-        inner_width,
-        Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
-        &[Span::raw("  ")],
-    ));
+    let target_style = Style::new().fg(theme.text).add_modifier(Modifier::BOLD);
+    if matches!(action, PermissionAction::Read | PermissionAction::Edit)
+        && !request.target.chars().any(char::is_control)
+    {
+        lines.extend(permission_path(&request.target, inner_width, target_style));
+    } else {
+        lines.extend(render_text_block(
+            &request.target,
+            inner_width,
+            target_style,
+            &[Span::raw("  ")],
+        ));
+    }
     if let Some(description) = &request.description {
         if !description.trim().is_empty() {
             lines.push(Line::default());

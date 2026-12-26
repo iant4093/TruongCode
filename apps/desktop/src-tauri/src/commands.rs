@@ -522,6 +522,34 @@ pub async fn reply_permission(
         .await
 }
 
+/// Probe only a displayed tool request. No prompt data leaves the host.
+#[tauri::command]
+pub async fn can_deny_permission_with_feedback(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: String,
+    session_id: String,
+) -> Result<bool, String> {
+    Ok(state
+        .inner()
+        .permission_feedback(&request_id, &session_id, None)
+        .await)
+}
+
+/// Explicit denial with an instruction for the requesting assistant.
+/// This path never approves, saves a rule or sends a follow-up prompt.
+#[tauri::command]
+pub async fn deny_permission_with_feedback(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: String,
+    session_id: String,
+    feedback: String,
+) -> Result<bool, String> {
+    Ok(state
+        .inner()
+        .permission_feedback(&request_id, &session_id, Some(&feedback))
+        .await)
+}
+
 /// Main-only, read-only recovery for a delayed or lost permission reply.
 #[tauri::command]
 pub async fn check_permission_pending(
@@ -1940,6 +1968,24 @@ pub(crate) async fn read_review_context(
     state
         .inner()
         .read_review_context(review_ticket, &path)
+        .await
+}
+
+/// Expand the new side of one already displayed committed patch. Never
+/// substitute local context, even if a working copy has the same changes.
+#[tauri::command]
+pub(crate) async fn read_committed_review_context<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    review_ticket: uuid::Uuid,
+    path: String,
+) -> Result<crate::app::review_export::ContextReply, String> {
+    if webview.label() != "main" || webview.window().label() != "main" {
+        return Err("Full context is unavailable for this file.".into());
+    }
+    state
+        .inner()
+        .read_committed_review_context(review_ticket, &path)
         .await
 }
 

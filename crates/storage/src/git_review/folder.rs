@@ -137,6 +137,7 @@ impl UntrackedFolder {
         let repo = RepoContext {
             workspace: self.root.clone(),
             runner: GitRunner {
+                commands: None,
                 checkout: GitWorktreePath::new(&self.root)?,
                 prefix: String::new(),
                 deadline,

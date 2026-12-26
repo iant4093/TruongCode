@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
 };
 
+mod committed;
 mod expand;
 
 const UNAVAILABLE: &str = "Full context is unavailable for this file.";
@@ -74,13 +75,27 @@ pub(super) fn approved_paths(
     review: &SessionReview,
     ignore_whitespace: bool,
 ) -> HashSet<blake3::Hash> {
-    let mut paths = HashMap::new();
     // These paths are expanded against current files. A committed review
     // must never borrow content from the working tree.
-    if review.source != super::ReviewSource::Committed
-        && !ignore_whitespace
-        && !review.ignore_whitespace
-    {
+    if review.source == super::ReviewSource::Committed {
+        return HashSet::new();
+    }
+    candidates(review, ignore_whitespace)
+}
+
+pub(super) fn committed_paths(
+    review: &SessionReview,
+    ignore_whitespace: bool,
+) -> HashSet<blake3::Hash> {
+    if review.source != super::ReviewSource::Committed || review.totals.truncated {
+        return HashSet::new();
+    }
+    candidates(review, ignore_whitespace)
+}
+
+fn candidates(review: &SessionReview, ignore_whitespace: bool) -> HashSet<blake3::Hash> {
+    let mut paths = HashMap::new();
+    if !ignore_whitespace && !review.ignore_whitespace {
         for file in &review.files {
             paths
                 .entry(blake3::hash(file.path.as_bytes()))
@@ -283,7 +298,22 @@ impl AppRuntime {
         // Bracket the fresh review with exact file reads. This also catches
         // replacements whose content (and thus patch) did not change.
         let before = approved.plan.image(self, path).await?;
-        let review = approved.plan.read(self).await.map_err(|_| CHANGED)?;
+        let review = approved.plan.read(self).await.map_err(|_| {
+            // A new working-tree denial can now stop the Git read before the
+            // second image check. Preserve the same private refusal in that case.
+            let plan = &approved.plan;
+            let denied = plan.working.is_some()
+                && plan.runtime.upgrade().is_some_and(|runtime| {
+                    let root = &runtime.workspace_root;
+                    stamp(root, true, true).as_ref() == Some(&plan.directory)
+                        && plan.permitted(&runtime, root, path).is_none()
+                });
+            if denied {
+                UNAVAILABLE
+            } else {
+                CHANGED
+            }
+        })?;
         if digest(&review)? != approved.digest {
             return Err(CHANGED.into());
         }

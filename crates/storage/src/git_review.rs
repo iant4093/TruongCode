@@ -50,8 +50,10 @@ mod folder;
 pub use folder::UntrackedFolder;
 mod guarded;
 pub use guarded::{
-    git_base_commands_allowed, review_committed_changes_guarded, review_git_bases_guarded,
-    review_git_changes_guarded, CommittedRevision, GitReviewBase,
+    git_base_commands_allowed, review_branch_changes_guarded, review_committed_changes_guarded,
+    review_git_bases_guarded, review_git_bases_with_commands, review_git_changes_guarded,
+    review_worktree_changes_guarded, CommittedRevision, GitReviewBase, GitReviewCommands,
+    WorktreeRevision,
 };
 mod isolation;
 mod untracked;
@@ -128,11 +130,10 @@ pub struct GitReviewOptions {
 }
 
 /// Resolved Git checkout a workspace belongs to.
-#[derive(Debug, Clone)]
-struct RepoContext {
+struct RepoContext<'a> {
     /// Canonical workspace root for all filesystem reads.
     workspace: PathBuf,
-    runner: GitRunner,
+    runner: GitRunner<'a>,
 }
 
 /// Raw result of one `git` invocation.
@@ -153,9 +154,13 @@ enum Metadata {
     },
 }
 
+// Even with GIT_OPTIONAL_LOCKS=0, git diff may write refreshed stat
+// entries for a file whose timestamp changed but whose content is identical.
+const NO_DIFF_REFRESH: [&str; 2] = ["-c", "diff.autoRefreshIndex=false"];
+
 /// Run Git at the checkout root, keeping any short Windows alias alive.
-#[derive(Debug, Clone)]
-struct GitRunner {
+struct GitRunner<'a> {
+    commands: Option<&'a guarded::Commands<'a>>,
     checkout: GitWorktreePath,
     /// Workspace-relative scope from the checkout root, including a trailing slash.
     prefix: String,
@@ -166,7 +171,7 @@ struct GitRunner {
     autocrlf: std::sync::OnceLock<&'static str>,
 }
 
-impl GitRunner {
+impl GitRunner<'_> {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = git_process(Some(self.checkout.as_path()));
         isolation::harden(&mut command);
@@ -188,6 +193,9 @@ impl GitRunner {
                 .env("GIT_COMMON_DIR", common)
                 .env("GIT_WORK_TREE", ".")
                 .arg("--no-optional-locks");
+        }
+        if args.first() == Some(&"diff") {
+            command.args(NO_DIFF_REFRESH);
         }
         command.stdin(Stdio::null());
         // Git for Windows cannot chdir into a deep subdirectory even with
@@ -230,8 +238,14 @@ impl GitRunner {
         if Instant::now() >= self.deadline {
             return Err(review_timeout());
         }
-        let mut child = self
-            .command(args)
+        let mut command = self.command(args);
+        if let Some(commands) = self.commands {
+            commands.authorize(args, &command)?;
+            if Instant::now() >= self.deadline {
+                return Err(review_timeout());
+            }
+        }
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -381,7 +395,15 @@ pub(crate) fn is_hex_oid(text: &str) -> bool {
 fn detect_repo(
     workspace_root: &Path,
     deadline: Instant,
-) -> Result<Option<RepoContext>, SnapshotError> {
+) -> Result<Option<RepoContext<'static>>, SnapshotError> {
+    detect_with_commands(workspace_root, deadline, None)
+}
+
+fn detect_with_commands<'a>(
+    workspace_root: &Path,
+    deadline: Instant,
+    commands: Option<&'a guarded::Commands<'a>>,
+) -> Result<Option<RepoContext<'a>>, SnapshotError> {
     let workspace = std::fs::canonicalize(workspace_root).map_err(|error| {
         SnapshotError::Other(format!(
             "workspace `{}` is not accessible: {error}",
@@ -408,6 +430,7 @@ fn detect_repo(
         anchor = parent;
     }
     let mut runner = GitRunner {
+        commands,
         checkout: GitWorktreePath::new(anchor)?,
         prefix: String::new(),
         deadline,
@@ -522,6 +545,18 @@ fn review_in_repo(
     options: GitReviewOptions,
     policy: guarded::Policy<'_>,
 ) -> Result<SessionReview, SnapshotError> {
+    review_at_head(repo, session_id, source, base, options, policy, None)
+}
+
+fn review_at_head(
+    repo: &RepoContext,
+    session_id: Uuid,
+    source: ReviewSource,
+    base: Option<&str>,
+    options: GitReviewOptions,
+    policy: guarded::Policy<'_>,
+    worktree: Option<&guarded::WorktreeState>,
+) -> Result<SessionReview, SnapshotError> {
     let runner = &repo.runner;
     // Guarded worktree and explicit-base reviews need no discovery of
     // remotes or other branch names.
@@ -543,14 +578,18 @@ fn review_in_repo(
     let (pending, truncated, diff_ref) = match source {
         ReviewSource::Uncommitted => {
             review.label = Some("Working tree".to_owned());
-            match head_commit(runner)? {
-                Some(_) => {
-                    let tracked = collect_tracked(runner, "HEAD", ignore_whitespace, policy)?;
+            let baseline = match worktree {
+                Some(state) => state.head.clone(),
+                None => head_commit(runner)?.map(|_| "HEAD".to_owned()),
+            };
+            match baseline {
+                Some(reference) => {
+                    let tracked = collect_tracked(runner, &reference, ignore_whitespace, policy)?;
                     let (untracked, untracked_truncated) =
                         collect_worktree_paths(runner, repo, true, policy)?;
                     let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
                     let truncated = tracked.truncated || untracked_truncated;
-                    (pending, truncated, Some("HEAD".to_owned()))
+                    (pending, truncated, Some(reference))
                 }
                 None => {
                     let (paths, mut truncated) =
@@ -1020,22 +1059,25 @@ fn head_commit(runner: &GitRunner) -> Result<Option<String>, SnapshotError> {
 
 /// Resolve a ref (base branch, remote HEAD target, …) to a commit SHA.
 fn resolve_commit(runner: &GitRunner, reference: &str) -> Option<String> {
+    resolve_with(&mut |args, cap| runner.run_output(args, cap), reference)
+}
+
+fn resolve_with(run: &mut Discovery<'_>, reference: &str) -> Option<String> {
     if reference.is_empty() || reference.chars().any(char::is_control) {
         return None;
     }
     let spec = format!("{reference}^{{commit}}");
-    let output = runner
-        .run_output(
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--end-of-options",
-                &spec,
-            ],
-            4096,
-        )
-        .ok()?;
+    let output = run(
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ],
+        4096,
+    )
+    .ok()?;
     if !output.success || output.truncated {
         return None;
     }
@@ -1243,6 +1285,17 @@ fn worktree_status(chunk: &[u8]) -> Result<(&[u8], &[u8]), SnapshotError> {
     Ok((&chunk[..2], &chunk[3..]))
 }
 
+const WORKTREE_STATUS: [&str; 8] = [
+    "status",
+    "--porcelain=v1",
+    "--ignore-submodules=all",
+    "-z",
+    "--untracked-files=all",
+    "--no-renames",
+    "--",
+    ".",
+];
+
 /// Workspace-relative paths from `git status --porcelain=v1 -z`.
 ///
 /// With `untracked_only` only `??` entries are returned (the tracked side is
@@ -1258,16 +1311,7 @@ fn collect_worktree_paths(
     policy: guarded::Policy<'_>,
 ) -> Result<(Vec<String>, bool), SnapshotError> {
     guarded::root(policy)?;
-    let args = [
-        "status",
-        "--porcelain=v1",
-        "--ignore-submodules=all",
-        "-z",
-        "--untracked-files=all",
-        "--no-renames",
-        "--",
-        ".",
-    ];
+    let args = WORKTREE_STATUS;
     let output = runner.run_output(&args, MAX_REVIEW_GIT_LIST_BYTES)?;
     if !output.success && !output.truncated {
         return Err(runner.failure(&args, &output));
@@ -1328,20 +1372,28 @@ fn strip_workspace_prefix(repo: &RepoContext, raw: &str) -> Option<String> {
 
 /// Gather current branch, candidate base refs and the auto default base.
 fn inspect_repo(runner: &GitRunner) -> ReviewGitInfo {
-    let current_branch = current_branch(runner);
-    let local_branches = local_branch_names(runner);
-    let remote_branches = remote_branch_names(runner);
-    let primary = primary_remote(runner);
+    inspect_with(&mut |args, cap| runner.run_output(args, cap))
+}
+
+// Route each discovery step through the caller so an authorized reader
+// can check the actual arguments without duplicating default selection.
+type Discovery<'a> = dyn FnMut(&[&str], usize) -> Result<GitOutput, SnapshotError> + 'a;
+
+fn inspect_with(run: &mut Discovery<'_>) -> ReviewGitInfo {
+    let current_branch = current_branch(run);
+    let local_branches = local_branch_names(run);
+    let remote_branches = remote_branch_names(run);
+    let primary = primary_remote(run);
 
     let mut candidates: Vec<String> = Vec::new();
     if let Some(remote) = &primary {
-        if let Some(target) = symbolic_ref(runner, &format!("refs/remotes/{remote}/HEAD")) {
+        if let Some(target) = symbolic_ref(run, &format!("refs/remotes/{remote}/HEAD")) {
             if let Some(name) = target.strip_prefix("refs/remotes/") {
                 candidates.push(name.to_owned());
             }
         }
     }
-    if let Some(configured) = configured_init_branch(runner) {
+    if let Some(configured) = configured_init_branch(run) {
         if local_branches.iter().any(|branch| branch == &configured) {
             candidates.push(configured);
         }
@@ -1359,7 +1411,7 @@ fn inspect_repo(runner: &GitRunner) -> ReviewGitInfo {
             }
         }
     }
-    if let Some(upstream) = upstream_branch(runner) {
+    if let Some(upstream) = upstream_branch(run) {
         candidates.push(upstream);
     }
     let mut seen: Vec<String> = Vec::new();
@@ -1373,7 +1425,7 @@ fn inspect_repo(runner: &GitRunner) -> ReviewGitInfo {
     });
     let default_base = candidates
         .iter()
-        .find(|candidate| resolve_commit(runner, candidate).is_some())
+        .find(|candidate| resolve_with(run, candidate).is_some())
         .cloned();
 
     let mut bases: Vec<String> = Vec::new();
@@ -1405,10 +1457,8 @@ fn inspect_repo(runner: &GitRunner) -> ReviewGitInfo {
     }
 }
 
-fn symbolic_ref(runner: &GitRunner, reference: &str) -> Option<String> {
-    let output = runner
-        .run_output(&["symbolic-ref", "--quiet", reference], 4096)
-        .ok()?;
+fn symbolic_ref(run: &mut Discovery<'_>, reference: &str) -> Option<String> {
+    let output = run(&["symbolic-ref", "--quiet", reference], 4096).ok()?;
     if !output.success || output.truncated {
         return None;
     }
@@ -1420,10 +1470,8 @@ fn symbolic_ref(runner: &GitRunner, reference: &str) -> Option<String> {
     }
 }
 
-fn current_branch(runner: &GitRunner) -> Option<String> {
-    let output = runner
-        .run_output(&["symbolic-ref", "--quiet", "--short", "HEAD"], 4096)
-        .ok()?;
+fn current_branch(run: &mut Discovery<'_>) -> Option<String> {
+    let output = run(&["symbolic-ref", "--quiet", "--short", "HEAD"], 4096).ok()?;
     if !output.success || output.truncated {
         return None;
     }
@@ -1435,18 +1483,17 @@ fn current_branch(runner: &GitRunner) -> Option<String> {
     }
 }
 
-fn local_branch_names(runner: &GitRunner) -> Vec<String> {
-    let output = runner
-        .run_output(
-            &[
-                "for-each-ref",
-                "--sort=refname",
-                "--format=%(refname:short)",
-                "refs/heads",
-            ],
-            256 * 1024,
-        )
-        .ok();
+fn local_branch_names(run: &mut Discovery<'_>) -> Vec<String> {
+    let output = run(
+        &[
+            "for-each-ref",
+            "--sort=refname",
+            "--format=%(refname:short)",
+            "refs/heads",
+        ],
+        256 * 1024,
+    )
+    .ok();
     let Some(output) = output else {
         return Vec::new();
     };
@@ -1461,18 +1508,17 @@ fn local_branch_names(runner: &GitRunner) -> Vec<String> {
         .collect()
 }
 
-fn remote_branch_names(runner: &GitRunner) -> Vec<String> {
-    let output = runner
-        .run_output(
-            &[
-                "for-each-ref",
-                "--sort=refname",
-                "--format=%(refname:short)%00%(symref)",
-                "refs/remotes",
-            ],
-            256 * 1024,
-        )
-        .ok();
+fn remote_branch_names(run: &mut Discovery<'_>) -> Vec<String> {
+    let output = run(
+        &[
+            "for-each-ref",
+            "--sort=refname",
+            "--format=%(refname:short)%00%(symref)",
+            "refs/remotes",
+        ],
+        256 * 1024,
+    )
+    .ok();
     let Some(output) = output else {
         return Vec::new();
     };
@@ -1493,8 +1539,8 @@ fn remote_branch_names(runner: &GitRunner) -> Vec<String> {
         .collect()
 }
 
-fn primary_remote(runner: &GitRunner) -> Option<String> {
-    let output = runner.run_output(&["remote"], 64 * 1024).ok()?;
+fn primary_remote(run: &mut Discovery<'_>) -> Option<String> {
+    let output = run(&["remote"], 64 * 1024).ok()?;
     if !output.success {
         return None;
     }
@@ -1516,10 +1562,8 @@ fn primary_remote(runner: &GitRunner) -> Option<String> {
     remotes.first().cloned()
 }
 
-fn configured_init_branch(runner: &GitRunner) -> Option<String> {
-    let output = runner
-        .run_output(&["config", "--get", "init.defaultBranch"], 4096)
-        .ok()?;
+fn configured_init_branch(run: &mut Discovery<'_>) -> Option<String> {
+    let output = run(&["config", "--get", "init.defaultBranch"], 4096).ok()?;
     if !output.success || output.truncated {
         return None;
     }
@@ -1531,18 +1575,17 @@ fn configured_init_branch(runner: &GitRunner) -> Option<String> {
     }
 }
 
-fn upstream_branch(runner: &GitRunner) -> Option<String> {
-    let output = runner
-        .run_output(
-            &[
-                "rev-parse",
-                "--abbrev-ref",
-                "--symbolic-full-name",
-                "@{upstream}",
-            ],
-            4096,
-        )
-        .ok()?;
+fn upstream_branch(run: &mut Discovery<'_>) -> Option<String> {
+    let output = run(
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+        4096,
+    )
+    .ok()?;
     if !output.success || output.truncated {
         return None;
     }
@@ -1565,6 +1608,7 @@ mod records_tests;
 #[cfg(test)]
 mod tests {
     mod base_tests;
+    mod commands;
     mod committed;
     mod isolation_tests;
     use super::*;

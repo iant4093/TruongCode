@@ -3544,6 +3544,8 @@ async fn zero_step_budget_makes_no_provider_call() {
 
 #[path = "agent_runner/batch.rs"]
 mod batch;
+#[path = "agent_runner/permission_feedback.rs"]
+mod permission_feedback;
 
 #[tokio::test]
 async fn read_only_tools_run_concurrently() {

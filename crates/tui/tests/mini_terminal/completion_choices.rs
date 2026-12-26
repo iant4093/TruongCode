@@ -1,0 +1,293 @@
+//! Exercise picker boundaries through real keystrokes, persistence and a
+//! single loopback answer. Everything remains inside the temporary project.
+use super::*;
+
+struct Workbench {
+    template: Command,
+    session: uuid::Uuid,
+    db: SqliteRepository,
+    server: MockCassetteServer,
+    completed: &'static str,
+}
+
+impl Workbench {
+    async fn new(root: &Path, mode: &str) -> Self {
+        let cassette = root.join("one-turn.jsonl");
+        let reply = include_str!("../../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{reply}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let (mut template, session) =
+            Pty::session_fixture(root, server.base_url(), &[mode], None, None, None, None);
+        template.args(["-s", &session.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        Self {
+            db: SqliteRepository::open(database_path(&paths)).unwrap(),
+            completed: if mode == "mini" {
+                "Done ·"
+            } else {
+                "Turn complete"
+            },
+            template,
+            session,
+            server,
+        }
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.template.get_current_dir().unwrap().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn launch(&self) -> (Pty, WorkbenchScreen) {
+        let mut command = Command::new(self.template.get_program());
+        command
+            .current_dir(self.template.get_current_dir().unwrap())
+            .env_clear()
+            .envs(
+                self.template
+                    .get_envs()
+                    .filter_map(|(k, v)| v.map(|v| (k, v))),
+            )
+            .args(self.template.get_args());
+        let mut term = Pty::attach_at_width(command, false, 80);
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(30.try_into().unwrap(), 80.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        (term, screen)
+    }
+
+    fn idle(&self) {
+        assert_eq!(self.server.request_count(), 0);
+        assert_eq!(self.db.list_sessions().unwrap().len(), 1);
+        assert_eq!(self.db.load_messages(self.session).unwrap().len(), 4);
+    }
+
+    async fn send(
+        self,
+        mut term: Pty,
+        mut screen: WorkbenchScreen,
+        prompt: &str,
+        private: &[&str],
+    ) -> serde_json::Value {
+        self.idle();
+        term.send(b"\r");
+        // The response text streams before the turn ends. An interrupt
+        // while it is still running would cancel a valid response.
+        screen.wait(&mut term, &["All done", "● ready", self.completed]);
+        finish(term, private);
+        assert_eq!(self.db.list_sessions().unwrap().len(), 1);
+        assert_eq!(self.db.load_messages(self.session).unwrap().len(), 6);
+        let requests = self.server.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        let json = requests[0].json();
+        let message = json["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(message["role"], "user");
+        assert_eq!(message["content"][0]["text"], prompt);
+        self.server.shutdown().await;
+        json
+    }
+}
+
+fn finish(mut term: Pty, private: &[&str]) {
+    term.shutdown();
+    let primary = Pty::primary(&term.bytes);
+    for name in private {
+        assert!(!primary.contains(name), "published {name}");
+    }
+    assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_BODY_"));
+}
+
+fn palette(term: &mut Pty, screen: &mut WorkbenchScreen, search: &str, title: &str) {
+    term.send(b"\x10");
+    screen.wait(term, &["Commands ·"]);
+    term.send(search.as_bytes());
+    screen.wait(term, &[&format!("{search}▌"), title]);
+    term.send(b"\r");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn painted_agent_switch_survives_escape_and_resume_then_owns_the_next_real_turn() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let bench = Workbench::new(root.path(), mode).await;
+        bench.write(".opencode/agents/guide.md",
+            "---\ndescription: Release guide\nmode: primary\ntools: read, glob\n---\nPRIVATE_BODY_GUIDE");
+        let (mut term, mut screen) = bench.launch();
+        term.send(b"UNSENT_SWITCH");
+        screen.wait(&mut term, &["UNSENT_SWITCH"]);
+        term.send(b"\x10");
+        screen.wait(&mut term, &["Commands ·"]);
+        term.send(b"switch");
+        screen.wait(
+            &mut term,
+            &[
+                "switch▌",
+                "Switch session",
+                "Choose a model",
+                "Choose an agent",
+            ],
+        );
+        term.send(b"  agent");
+        screen.wait(&mut term, &["switch  agent▌", "Choose an agent"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["agent · current build", "Release guide"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["UNSENT_SWITCH"], &["Release guide"]);
+        assert!(bench.db.get_session_agent(bench.session).unwrap().is_none());
+        palette(&mut term, &mut screen, "switch agent", "Choose an agent");
+        screen.wait(&mut term, &["agent · current build", "Release guide"]);
+        term.send(b"guide");
+        screen.wait(&mut term, &["guide▌", "Release guide"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["Agent switched to", "guide", "UNSENT_SWITCH"]);
+        palette(&mut term, &mut screen, "status", "Show usage and status");
+        screen.wait(&mut term, &["build · guide", "UNSENT_SWITCH"]);
+        bench.idle();
+        let private = ["Release guide", "guide", "UNSENT_SWITCH", "CHECK_GUIDE"];
+        finish(term, &private);
+        assert_eq!(
+            bench
+                .db
+                .get_session_agent(bench.session)
+                .unwrap()
+                .as_deref(),
+            Some("guide")
+        );
+
+        let (mut term, mut screen) = bench.launch();
+        palette(&mut term, &mut screen, "switch agent", "Choose an agent");
+        screen.wait(&mut term, &["agent · current guide", "Release guide"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["RECENT_REPLY"], &["Release guide"]);
+        bench.idle();
+        term.send(b"CHECK_GUIDE");
+        screen.wait(&mut term, &["CHECK_GUIDE"]);
+        let request = bench.send(term, screen, "CHECK_GUIDE", &private).await;
+        assert!(request["system"].to_string().contains("PRIVATE_BODY_GUIDE"));
+        let mut tools: Vec<_> = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        tools.sort_unstable();
+        assert_eq!(tools, ["glob", "read"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_and_worker_sharing_a_prefix_stay_separate_until_one_ordinary_prompt() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let bench = Workbench::new(root.path(), mode).await;
+        bench.write("src/general.ts", "PRIVATE_BODY_FILE");
+        let (mut term, mut screen) = bench.launch();
+        term.send(b"ask @gener");
+        let rows = ["▸ file    src/general.ts", "worker  @general"];
+        screen.check(&mut term, &rows, &["Searching workspace"]);
+        term.send(b"\t");
+        screen.check(&mut term, &["ask src/general.ts"], &["worker  @general"]);
+        bench.idle();
+        term.send(b"and @gener");
+        screen.check(&mut term, &rows, &["Searching workspace"]);
+        term.send(b"\x1b[B");
+        screen.wait(&mut term, &["▸ worker  @general", "insert worker name"]);
+        term.send(b"\r");
+        let prompt = "ask src/general.ts and @general";
+        screen.check(&mut term, &[prompt], &["insert worker name"]);
+        let request = bench
+            .send(term, screen, prompt, &["src/general.ts", "@general"])
+            .await;
+        assert!(!request.to_string().contains("PRIVATE_BODY_FILE"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn right_opens_a_project_invocation_for_arguments_without_losing_overrides() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let bench = Workbench::new(root.path(), mode).await;
+        let models = root.path().join("models.toml");
+        let mut catalog = fs::read_to_string(&models).unwrap();
+        catalog.push_str("\n[[models]]\nid=\"cheap\"\nprovider=\"anthropic\"\ncontext_window=180000\nmax_output=16384\n");
+        fs::write(&models, catalog).unwrap();
+        bench.write(
+            ".opencode/agents/guide.md",
+            "---\ndescription: Guide\nmode: primary\ntools: read\n---\nPRIVATE_BODY_GUIDE",
+        );
+        bench.write(
+            ".opencode/commands/review.md",
+            "---\ndescription: Inspect\nagent: guide\nmodel: cheap\n---\nCheck $ARGUMENTS",
+        );
+        let (mut term, mut screen) = bench.launch();
+        term.send(b"/rev");
+        screen.check(
+            &mut term,
+            &["/review", "agent: guide", "model: cheap", "→ args"],
+            &["Draft a Git review", "$ARGUMENTS"],
+        );
+        term.send(b"\x1b[C\r");
+        screen.check(
+            &mut term,
+            &["/review"],
+            &["→ args", "Inspect", "$ARGUMENTS"],
+        );
+        bench.idle();
+        term.send(b"parser");
+        screen.wait(&mut term, &["/review parser"]);
+        let request = bench
+            .send(
+                term,
+                screen,
+                "Check parser",
+                &["/review", "guide", "Check parser", "Inspect", "$ARGUMENTS"],
+            )
+            .await;
+        assert_eq!(request["model"], "cheap");
+        assert!(request["system"].to_string().contains("PRIVATE_BODY_GUIDE"));
+        assert_eq!(request["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(request["tools"][0]["name"], "read");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_slash_choice_only_prepares_the_template_and_exact_typed_arguments_send_once() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let bench = Workbench::new(root.path(), mode).await;
+        bench.write(
+            ".opencode/commands/review.md",
+            "---\ndescription: Project review command\n---\nProject review for $ARGUMENTS",
+        );
+        let (mut term, mut screen) = bench.launch();
+        term.send(b"/rev");
+        screen.check(
+            &mut term,
+            &["/review", "Project review command"],
+            &["Draft a Git review"],
+        );
+        term.send(b"\r");
+        let template = "Project review for $ARGUMENTS";
+        screen.check(&mut term, &[template], &["Project review command"]);
+        bench.idle();
+        term.send(&vec![0x7f; template.len()]);
+        screen.check(&mut term, &["RECENT_REPLY"], &["Project review for"]);
+        term.send(b"/review parser");
+        screen.check(&mut term, &["/review parser"], &["Project review command"]);
+        bench
+            .send(
+                term,
+                screen,
+                "Project review for parser",
+                &["/review", "Project review", "$ARGUMENTS"],
+            )
+            .await;
+    }
+}

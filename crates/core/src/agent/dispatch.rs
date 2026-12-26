@@ -40,6 +40,7 @@ use crate::path_util::{normalize_lexical, resolve_path};
 use crate::tool::{Tool, ToolContext, ToolError};
 
 mod batch;
+pub(super) mod feedback;
 
 use super::call::ParsedCall;
 use super::file_commit;
@@ -219,6 +220,7 @@ impl AgentRunner {
         let work = calls.iter().enumerate().map(|(index, call)| async move {
             let mut context = self.step_context(assistant_id, call.call_id.clone(), mode, directory);
             context.cancel = context.cancel.child_token();
+            let note = feedback::Note::new(&context);
             let outcome = file_commit::interruptible(stop, &context.cancel, async {
                 if repeated_failure(history, call) {
                     self.error_outcome(
@@ -227,7 +229,7 @@ impl AgentRunner {
                          Inspect the previous errors, change the approach or report the blocker.".into(),
                     )
                 } else {
-                    self.execute_one_call(call, active_tools, directory, &context, readers).await
+                    note.scope(self.execute_one_call(call, active_tools, directory, &context, readers, &note)).await
                 }
             }).await;
             if outcome.as_ref().is_some_and(|result| result.cancelled) {
@@ -252,6 +254,7 @@ impl AgentRunner {
         directory: &super::cwd::StepDirectory,
         context: &ToolContext,
         readers: &tokio::sync::Semaphore,
+        note: &feedback::Note,
     ) -> CallOutcome {
         if let Some(error) = call.invalid_arguments_error() {
             let message = ToolError::InvalidArguments(error.to_owned()).to_string();
@@ -406,6 +409,8 @@ impl AgentRunner {
                 } else {
                     Capture::Complete
                 };
+                // A permission-aware tool may still return partial output.
+                let bounded_content = note.include(bounded_content);
                 match self.spill(&bounded_content, &call.call_id, capture) {
                     Ok(truncated) => CallOutcome {
                         call_id: call.call_id.clone(),
@@ -446,7 +451,7 @@ impl AgentRunner {
                 }
             }
             Err(ToolError::Cancelled) => CallOutcome::cancelled(call),
-            Err(error) => self.error_outcome(call, error.to_string()),
+            Err(error) => self.error_outcome(call, note.include(error.to_string())),
         }
     }
 

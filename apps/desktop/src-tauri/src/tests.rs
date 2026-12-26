@@ -9111,10 +9111,8 @@ async fn review_changes_reviews_git_sources_and_guards_them() {
         .review_changes("branch", Some("does-not-exist"), None, false)
         .await
         .expect_err("bad base");
-    assert!(
-        bad_base.contains("Unknown base ref `does-not-exist`."),
-        "{bad_base}"
-    );
+    assert_eq!(bad_base, opencode_tui::cli::committed::BRANCH_UNAVAILABLE);
+    assert!(!bad_base.contains("does-not-exist"));
     let injected = runtime
         .review_changes("branch", Some("--output=/tmp/t68"), None, false)
         .await
@@ -9299,10 +9297,11 @@ async fn review_changes_ipc_command_has_the_source_aware_wire_shape() {
         json!({"source": "branch", "base": "nope"}),
     )
     .expect_err("unknown base rejected");
-    assert!(
-        bad_base.to_string().contains("Unknown base ref `nope`."),
-        "{bad_base}"
+    assert_eq!(
+        bad_base,
+        json!(opencode_tui::cli::committed::BRANCH_UNAVAILABLE)
     );
+    assert!(!bad_base.to_string().contains("nope"));
     let malformed = invoke_ipc(
         &webview,
         "review_changes",
@@ -37533,6 +37532,7 @@ mod move_review;
 mod notification_activation;
 mod open_in;
 mod opencode_settings;
+mod permission_feedback;
 mod permission_settings;
 mod project_approvals;
 mod recordings;

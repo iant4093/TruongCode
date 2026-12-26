@@ -1004,7 +1004,8 @@ mod edit;
 pub(super) mod jobs;
 mod marks;
 pub(super) use marks::{Preview as DraftPreview, QueueOrigin};
-mod permission;
+pub(super) mod feedback;
+pub(super) mod permission;
 #[path = "pins.rs"]
 pub(super) mod pins;
 mod recall;
@@ -1310,6 +1311,7 @@ pub(super) struct PermissionChoices {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PermissionViewport {
     pub id: Uuid,
+    pub menu: Option<permission::Menu>,
     pub choices: Option<PermissionChoices>,
     pub press: Option<(ToolFrame, (u16, u16))>,
     /// Track the continuous prefix actually painted for a one-shot chat action.
@@ -2380,6 +2382,7 @@ pub struct AppState {
     pub(super) latest_pointer: Option<Box<super::display::Latest>>,
     pub(super) directory_pointer: Option<Box<super::clipboard::DirectoryPointer>>,
     pub(super) completion_labels: Option<super::app::slash_pointer::Labels>,
+    pub(super) command_input: Option<Box<super::app::slash_pointer::Typed>>,
     pub(super) tab_pointer: super::render::tab_strip::Pointer,
     pub(super) tab_mention: Option<Box<super::tabs::Mention>>,
     // Only the currently painted literal lookup can authorize a tab effect.
@@ -2510,6 +2513,11 @@ pub struct AppState {
     pub pending_permission: Option<PermissionModal>,
     pub(super) permission_view: Option<PermissionViewport>,
     permission_layout: Option<permission::Layout>,
+    pub(super) feedback_offer: Option<(Uuid, u64)>,
+    pub(super) permission_selection: Option<permission::Selection>,
+    pub(super) permission_note: Option<Box<feedback::Form>>,
+    /// Drain typeahead from a closed editor before resuming any other prompt.
+    pub(super) note_barrier: bool,
     /// Permission requests queued behind the modal (engine is FIFO; normally empty).
     pub permission_backlog: VecDeque<PermissionRequest>,
     /// T101: active ask-user question form, if the model is waiting for an answer.
@@ -2749,6 +2757,7 @@ impl AppState {
             latest_pointer: None,
             directory_pointer: None,
             completion_labels: None,
+            command_input: None,
             tab_pointer: Default::default(),
             tab_mention: None,
             tab_lookup_ticket: None,
@@ -2827,6 +2836,10 @@ impl AppState {
             pending_permission: None,
             permission_view: None,
             permission_layout: None,
+            feedback_offer: None,
+            permission_selection: None,
+            permission_note: None,
+            note_barrier: false,
             permission_backlog: VecDeque::new(),
             pending_question: None,
             question_page: None,
@@ -3222,6 +3235,7 @@ impl AppState {
         self.rewind_window = Default::default();
         self.turn_redo = None;
         self.history_barrier = false;
+        self.command_input = None;
         self.picker_barrier = false;
         self.paging_chats = false;
         self.clipboard_barrier = false;
@@ -3250,6 +3264,7 @@ impl AppState {
         self.stash.filter.reset();
         self.help_filter = None;
         self.pending_permission = None;
+        self.feedback_offer = None;
         self.bind_permission();
         self.permission_backlog.clear();
         self.pending_question = None;
@@ -5223,6 +5238,77 @@ impl AppState {
     // -----------------------------------------------------------------------
     // T98: typed custom-command expansion + per-invocation overrides
     // -----------------------------------------------------------------------
+
+    pub(super) fn accepts_command_input(&self) -> bool {
+        self.tab_idle()
+            && self.worker_parent.is_none()
+            && !self.has_files()
+            && !self.directory_blurred
+            && !self.picker_barrier
+            && !self.history_barrier
+            && !self.clipboard_barrier
+            && !self.leader_pending()
+            && !self.composer.has_recall_draft()
+            && self.composer.plain_queue_input()
+            && self.composer.cursor() == self.composer.chars().len()
+    }
+
+    // Right is a separate choice on an exact, typed prefix. Enter and
+    // Tab retain the longstanding literal-template behavior.
+    pub(super) fn argument_choice(&self, index: usize) -> Option<&SlashCommand> {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let Overlay::Slash {
+            query,
+            matches,
+            selected,
+        } = &self.overlay
+        else {
+            return None;
+        };
+        if query.is_empty()
+            || matches.get(*selected) != Some(&index)
+            || !self.command_input.as_deref()?.matches(self)
+            || !self
+                .keymap
+                .unassigned(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE))
+            || !self.accepts_command_input()
+        {
+            return None;
+        }
+        let command = self.commands.get(index)?;
+        let template = command.template.as_deref()?;
+        if command.kind != SlashCommandKind::Custom
+            || command.subtask
+            || !command.name.starts_with(query)
+            || opencode_integrations::config::validate_command_name_format(&command.name).is_err()
+            || self
+                .commands
+                .iter()
+                .filter(|row| row.name.eq_ignore_ascii_case(&command.name))
+                .count()
+                != 1
+            || self
+                .command_agent_issue(command.agent.as_deref(), false)
+                .is_some()
+            || self.command_model_issue(command.model.as_deref()).is_some()
+            || template.len() > opencode_integrations::config::COMMAND_BODY_MAX_BYTES
+            || template.trim().is_empty()
+            || template.trim_start().starts_with(['/', '!'])
+            || template.lines().any(super::editor::sensitive_line)
+            || [&command.name, &command.description]
+                .into_iter()
+                .chain(&command.hint)
+                .chain(&command.agent)
+                .chain(&command.model)
+                .any(|s| {
+                    s.chars().any(super::palette::unsafe_character)
+                        || super::editor::sensitive_line(s)
+                })
+        {
+            return None;
+        }
+        Some(command)
+    }
 
     /// Interpret the composer draft as a typed custom command (`/name args…`).
     ///

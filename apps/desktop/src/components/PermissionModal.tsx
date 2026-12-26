@@ -8,8 +8,8 @@
 // allow-once and flips the root chat's access mode to `acceptAll`, so later
 // `ask` requests in that chat are auto-approved without another modal. Deny
 // rules stay absolute in the Rust permission engine.
-import { Fragment, useEffect, useRef, useState } from 'react';
-import { ShieldAlert, ShieldCheck } from 'lucide-react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { MessageSquare, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { PermissionDecision, PermissionRequest } from '../contract';
 import {
   type AccessMode, accessModeLabel, isChatHandoff, mcpSkillReview, requiresOneTimeConsent, sessionReview,
@@ -24,6 +24,8 @@ import {
   type PermissionTone,
 } from '../lib/permission';
 import { replyStatusMessage, type ReplyStatus } from '../lib/pendingReply';
+import type { FeedbackOption } from '../lib/permissionFeedback';
+import { PermissionFeedback, useFeedbackToken } from './PermissionFeedback';
 import { Badge, Spinner } from './ui';
 
 function choiceClass(tone: PermissionTone): string {
@@ -43,6 +45,7 @@ export function PermissionModal({
   onDecide,
   onceOnly: explicitOnceOnly = false,
   approvalBlocked,
+  feedback,
   accessMode,
   onAcceptAllInChat: acceptAll,
 }: {
@@ -51,6 +54,7 @@ export function PermissionModal({
   onceOnly?: boolean;
   /** A live desktop constraint, such as unsent work in the proposed move. */
   approvalBlocked?: string;
+  feedback?: FeedbackOption;
   onDecide: (
     decision: PermissionDecision,
   ) => Promise<{ ok: boolean; message?: string }>;
@@ -80,6 +84,12 @@ export function PermissionModal({
   const [awaiting, setAwaiting] = useState(false);
   const [chosen, setChosen] = useState<PermissionDecision | 'accept-all' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const token = useFeedbackToken(request, feedback);
+  const [editing, setEditing] = useState<symbol | null>(null);
+  const opening = useRef(false);
+  const noteTrigger = useRef<HTMLButtonElement>(null);
+  const returnToChoice = useRef(false);
+  const composing = useRef(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const allowRef = useRef<HTMLButtonElement>(null);
   const proposalRef = useRef<HTMLPreElement>(null);
@@ -89,12 +99,33 @@ export function PermissionModal({
   function focusableItems(): HTMLElement[] {
     const panel = panelRef.current;
     if (!panel) return [];
-    return Array.from(panel.querySelectorAll<HTMLElement>('pre[tabindex="0"], button:not([disabled])'));
+    return Array.from(panel.querySelectorAll<HTMLElement>(
+      'pre[tabindex="0"], textarea:not([disabled]), button:not([disabled])'));
   }
 
-  async function decide(decision: PermissionDecision | 'accept-all') {
+  function back() {
+    if (claimed.current || submitting || awaiting || !editing || composing.current) return;
+    returnToChoice.current = true;
+    setEditing(null);
+    setError(null);
+  }
+
+  useLayoutEffect(() => {
+    opening.current = false;
+    if (editing || !returnToChoice.current) return;
+    returnToChoice.current = false;
+    (noteTrigger.current ?? panelRef.current?.querySelector<HTMLButtonElement>('[data-decision="deny"]'))?.focus();
+  }, [editing]);
+
+  useLayoutEffect(() => {
+    if (editing !== token) composing.current = false;
+  }, [editing, token]);
+
+  async function decide(decision: PermissionDecision | 'accept-all', note?: string) {
     // Both keyboard and pointer events can arrive before React re-renders.
-    if (claimed.current || submitting || awaiting ||
+    if (opening.current || claimed.current || submitting || awaiting ||
+        (note === undefined ? !!editing : (!editing || editing !== token || !feedback ||
+          composing.current || document.hidden || decision !== 'deny')) ||
         (approvalDisabled && decision !== 'deny') ||
         (decision === 'accept-all' && !onAcceptAllInChat)) return;
     claimed.current = true;
@@ -102,7 +133,8 @@ export function PermissionModal({
     setChosen(decision);
     setError(null);
     try {
-      const result = decision === 'accept-all' ? await onAcceptAllInChat?.() : await onDecide(decision);
+      const result = note !== undefined ? await feedback?.deny(note)
+        : decision === 'accept-all' ? await onAcceptAllInChat?.() : await onDecide(decision);
       if (destroyed.current) return;
       if (result?.ok) {
         setSubmitting(false);
@@ -136,9 +168,9 @@ export function PermissionModal({
 
   // Keyboard shortcuts + tab trap. Re-armed when the pending state changes so
   // Enter/choices cannot race an in-flight decision.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const handleWindowKeydown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || composing.current || opening.current) return;
       if (event.key === 'Tab' && !event.altKey && !event.ctrlKey && !event.metaKey) {
         // WebKit can skip buttons entirely on macOS. Move through each
         // visible choice explicitly, including from the review panel itself.
@@ -158,6 +190,20 @@ export function PermissionModal({
       const panel = panelRef.current;
       if (!panel?.contains(document.activeElement) ||
           (event.target instanceof Node && !panel.contains(event.target))) return;
+      // While writing a note, no key can trigger a permission shortcut.
+      // Enter confirms only a focused button, never the text itself.
+      if (editing) {
+        if (event.key === 'Escape' || event.key === 'Esc') {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.repeat && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) back();
+        } else if ((event.key === 'Enter' && (document.activeElement instanceof HTMLTextAreaElement || event.repeat)) ||
+                   (event.repeat && event.key === ' ' && document.activeElement instanceof HTMLButtonElement)) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        return;
+      }
       // Holding Enter to send a message must not activate a newly focused
       // button, including the next request waiting behind this one.
       if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
@@ -183,7 +229,7 @@ export function PermissionModal({
     // `decide` closes over the current
     // submitting/awaiting flags and the host callbacks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onceOnly, manualReview, approvalDisabled]);
+  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onceOnly, manualReview, approvalDisabled, editing, token]);
 
   // Keep focus inside the dialog while every button is disabled awaiting the
   // runtime. Failed handoffs need another explicit decision.
@@ -194,10 +240,10 @@ export function PermissionModal({
   }, [awaiting, submitting, progress?.phase]);
 
   useEffect(() => {
-    if (error !== null) {
+    if (error !== null && !editing) {
       (reviewFile ? proposalRef : manualReview ? panelRef : allowRef).current?.focus();
     }
-  }, [error, reviewFile, manualReview]);
+  }, [error, reviewFile, manualReview, editing]);
 
   return (
     <div className="modal-backdrop">
@@ -206,6 +252,8 @@ export function PermissionModal({
         className={'panel confirm-dialog permission-dialog' +
           (reviewFile ? ' permission-file' : classification ? ' permission-classification' : '')}
         role="alertdialog"
+        onCompositionStart={() => { composing.current = true; }}
+        onCompositionEnd={() => { composing.current = false; }}
         aria-modal="true"
         aria-labelledby="permission-title"
         aria-describedby={(manualReview || mcp || reviewFile) && request.description?.trim() ? 'permission-desc permission-preview' : 'permission-desc'}
@@ -281,7 +329,10 @@ export function PermissionModal({
           )}
         </div>
 
-        <div className="permission-choices" role="group" aria-label="Permission decision">
+        {editing ? (
+          <PermissionFeedback pending={submitting || awaiting} available={editing === token}
+            onBack={back} onDeny={value => void decide('deny', value)} />
+        ) : <div className="permission-choices" role="group" aria-label="Permission decision">
           {PERMISSION_CHOICES.map((choice) => {
             if (onceOnly && choice.decision === 'allow_always') return null;
             const pendingChoice = chosen === choice.decision && (submitting || awaiting);
@@ -345,7 +396,19 @@ export function PermissionModal({
               </Fragment>
             );
           })}
-        </div>
+          {token && (
+            <button ref={noteTrigger} type="button" className="button button-quiet permission-note-trigger"
+              disabled={submitting || awaiting}
+              onClick={event => {
+                if (event.detail > 1 || claimed.current || submitting || awaiting || document.hidden) return;
+                opening.current = true;
+                setError(null);
+                setEditing(token);
+              }}>
+              <MessageSquare size={14} aria-hidden /> Deny with note
+            </button>
+          )}
+        </div>}
 
         {awaiting && (
           <p className="permission-awaiting" role="status">
@@ -375,7 +438,7 @@ export function PermissionModal({
           </p>
         )}
 
-        <div className="permission-foot">
+        {!editing && <div className="permission-foot">
           {!manualReview && (
             <span>
               <kbd className="keycap">Y</kbd> allow once
@@ -397,7 +460,7 @@ export function PermissionModal({
           <span className="permission-foot-note">
             Focus stays in this dialog until the request resolves.
           </span>
-        </div>
+        </div>}
       </div>
     </div>
   );

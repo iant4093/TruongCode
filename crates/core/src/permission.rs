@@ -177,4 +177,15 @@ pub trait PermissionRequester: Send + Sync {
         &self,
         request: PermissionRequest,
     ) -> Result<PermissionDecision, PermissionError>;
+
+    /// Ask on behalf of a tool whose paired result can carry a user's
+    /// optional denial note. Ordinary requests never collect such a note.
+    /// The runner consumes it locally and returns only the decision to the
+    /// tool. Existing requesters keep their original policy and behavior.
+    async fn request_for_tool(
+        &self,
+        request: PermissionRequest,
+    ) -> Result<(PermissionDecision, Option<engine::PermissionFeedback>), PermissionError> {
+        self.request(request).await.map(|decision| (decision, None))
+    }
 }

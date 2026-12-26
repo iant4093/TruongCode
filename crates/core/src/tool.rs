@@ -223,7 +223,7 @@ impl ToolContext {
             target: target.clone(),
             description,
         };
-        match self.permission_requester.request(request).await {
+        match crate::agent::permission_reply(self, request).await {
             Ok(PermissionDecision::Allow | PermissionDecision::AllowAlways) => Ok(()),
             Ok(PermissionDecision::Deny) => Err(ToolError::PermissionDenied { action, target }),
             Err(PermissionError::Cancelled) => Err(ToolError::Cancelled),

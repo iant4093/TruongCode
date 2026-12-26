@@ -1812,3 +1812,212 @@ fn relative_denials_survive_live_approval_filtering_and_changed_grants_still_vet
     }
     assert!(!policy.is_explicitly_denied(Read, "visible"));
 }
+
+mod feedback {
+    use super::*;
+    use opencode_core::permission::engine::{
+        AgentPermissionPolicy, AgentPermissionRequester, PermissionFeedback,
+    };
+
+    fn note() -> PermissionFeedback {
+        PermissionFeedback::parse("Use the local cache").unwrap()
+    }
+
+    #[test]
+    fn denial_notes_are_bounded_single_line_and_never_debugged() {
+        assert_eq!(
+            PermissionFeedback::parse("  café 🗂  ").unwrap().as_str(),
+            "café 🗂"
+        );
+        assert!(PermissionFeedback::parse(&"é".repeat(256)).is_some());
+        assert!(PermissionFeedback::parse(&"é".repeat(257)).is_none());
+        assert!(PermissionFeedback::parse(&("x".repeat(512) + " ")).is_none());
+        for s in [
+            "",
+            "  ",
+            " \u{200b}",
+            "\tno",
+            "x\u{2028}y",
+            "control\x1b",
+            "try \n again",
+            "left\u{202e}right",
+            "a\u{2066}b",
+            "x\u{009b}31m",
+        ] {
+            assert!(PermissionFeedback::parse(s).is_none());
+        }
+        assert!(!format!("{:?}", note()).contains("cache"));
+    }
+
+    #[tokio::test]
+    async fn only_the_presented_tool_and_owner_can_receive_denial_feedback() {
+        let (engine, mut events) = interactive(Vec::new());
+        let one = request(PermissionAction::Edit, "first");
+        let two = request(PermissionAction::Webfetch, "second");
+        let local = request(PermissionAction::Read, "manual");
+        let handle = async {
+            assert_eq!(
+                next_event(&mut events).await,
+                AgentEvent::PermissionRequested {
+                    request: one.clone()
+                }
+            );
+            assert!(!engine.can_deny_with_feedback(two.id, two.session_id));
+            assert!(!engine.deny_with_feedback(two.id, two.session_id, note()));
+            assert!(!engine.can_deny_with_feedback(one.id, two.session_id));
+            assert!(!engine.deny_with_feedback(one.id, two.session_id, note()));
+            assert!(
+                !engine
+                    .respond_checked(one.id, PermissionDecision::Deny, true)
+                    .await
+            );
+            assert!(engine.can_deny_with_feedback(one.id, one.session_id));
+            assert!(engine.deny_with_feedback(one.id, one.session_id, note()));
+            assert!(!engine.deny_with_feedback(one.id, one.session_id, note()));
+            assert_eq!(
+                next_event(&mut events).await,
+                AgentEvent::PermissionResolved {
+                    request_id: one.id,
+                    decision: PermissionDecision::Deny
+                }
+            );
+            assert_eq!(
+                next_event(&mut events).await,
+                AgentEvent::PermissionRequested {
+                    request: two.clone()
+                }
+            );
+            assert!(engine.respond(two.id, PermissionDecision::Allow).await);
+            assert_eq!(
+                next_event(&mut events).await,
+                AgentEvent::PermissionResolved {
+                    request_id: two.id,
+                    decision: PermissionDecision::Allow
+                }
+            );
+            assert_eq!(
+                next_event(&mut events).await,
+                AgentEvent::PermissionRequested {
+                    request: local.clone()
+                }
+            );
+            assert!(!engine.can_deny_with_feedback(local.id, local.session_id));
+            assert!(!engine.deny_with_feedback(local.id, local.session_id, note()));
+            assert!(engine.respond(local.id, PermissionDecision::Deny).await);
+            assert_eq!(
+                next_event(&mut events).await,
+                AgentEvent::PermissionResolved {
+                    request_id: local.id,
+                    decision: PermissionDecision::Deny
+                }
+            );
+            assert_no_event(&mut events);
+        };
+        let (a,b,c,())=tokio::time::timeout(Duration::from_secs(5),async {
+            tokio::join!(biased; engine.request_for_tool(one.clone()), engine.request_for_tool(two.clone()), engine.request(local.clone()), handle)
+        }).await.unwrap();
+        assert_eq!(a, Ok((PermissionDecision::Deny, Some(note()))));
+        assert_eq!(b, Ok((PermissionDecision::Allow, None)));
+        assert_eq!(c, Ok(PermissionDecision::Deny));
+        assert!(engine.rules().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_feedback_recipient_does_not_accept_a_late_note() {
+        let (engine, mut events) = interactive(Vec::new());
+        let token = CancellationToken::new();
+        let engine = engine.with_cancellation_token(token.clone());
+        let req = request(PermissionAction::Read, "read");
+        let (reply, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(engine.request_for_tool(req.clone()), async {
+                assert_eq!(
+                    next_event(&mut events).await,
+                    AgentEvent::PermissionRequested {
+                        request: req.clone()
+                    }
+                );
+                assert!(engine.can_deny_with_feedback(req.id, req.session_id));
+                token.cancel();
+                assert!(!engine.can_deny_with_feedback(req.id, req.session_id));
+                assert!(!engine.deny_with_feedback(req.id, req.session_id, note()));
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply, Err(PermissionError::Cancelled));
+        assert!(!engine.is_prompt_pending(req.id));
+        assert!(!engine.deny_with_feedback(req.id, req.session_id, note()));
+    }
+
+    #[tokio::test]
+    async fn tool_feedback_preserves_agent_restrictions_and_never_prompts_for_an_automatic_decision(
+    ) {
+        let (engine, mut events) = interactive(vec![rule(
+            PermissionAction::Read,
+            "*",
+            PermissionEffect::Allow,
+            PermissionScope::Global,
+        )]);
+        let engine = Arc::new(engine);
+        let agent = AgentPermissionRequester::new(
+            engine.clone(),
+            AgentPermissionPolicy::new(
+                PermissionScope::Project,
+                [
+                    rule(
+                        PermissionAction::Read,
+                        "ask",
+                        PermissionEffect::Ask,
+                        PermissionScope::Project,
+                    ),
+                    rule(
+                        PermissionAction::Read,
+                        "hidden",
+                        PermissionEffect::Deny,
+                        PermissionScope::Project,
+                    ),
+                ],
+            )
+            .unwrap(),
+        );
+        for (target, decision) in [
+            ("hidden", PermissionDecision::Deny),
+            ("other", PermissionDecision::Allow),
+        ] {
+            assert_eq!(
+                agent
+                    .request_for_tool(request(PermissionAction::Read, target))
+                    .await
+                    .unwrap(),
+                (decision, None)
+            );
+        }
+        assert_no_event(&mut events);
+        let req = request(PermissionAction::Read, "ask");
+        let (reply, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(agent.request_for_tool(req.clone()), async {
+                assert_eq!(
+                    next_event(&mut events).await,
+                    AgentEvent::PermissionRequested {
+                        request: req.clone()
+                    }
+                );
+                assert!(engine.deny_with_feedback(req.id, req.session_id, note()));
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply, Ok((PermissionDecision::Deny, Some(note()))));
+        for (mode, decision) in [
+            (PermissionMode::NonInteractive, PermissionDecision::Deny),
+            (PermissionMode::AutoApprove, PermissionDecision::Allow),
+        ] {
+            let engine = PermissionEngine::new(EventBus::new(16), vec![], mode).unwrap();
+            assert_eq!(
+                engine.request_for_tool(req.clone()).await.unwrap(),
+                (decision, None)
+            );
+            assert!(!engine.deny_with_feedback(req.id, req.session_id, note()));
+        }
+    }
+}

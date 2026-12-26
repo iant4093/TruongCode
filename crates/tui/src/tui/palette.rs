@@ -257,11 +257,22 @@ impl Row {
                 return Some(score);
             }
         }
-        // Palette search terms are not slash commands. Prefer an exact
-        // match, and start narrowing when the user types the second word.
+        // Let "switch" discover the two assistant pickers behind the existing
+        // Plan, Build and session commands. A second word narrows the choice.
+        if let Action::Native(target @ (Model | Agent)) = self.action {
+            let mut words = query.split_whitespace();
+            if words.next() == Some("switch") {
+                let name = target.name();
+                match (words.next(), words.next()) {
+                    (None, None) => return Some(4_999),
+                    (Some(word), None) if word == name => return Some(9_000),
+                    (Some(word), None) if name.starts_with(word) => return Some(8_000),
+                    _ => {}
+                }
+            }
+        }
+        // Palette search terms are not slash commands.
         let aliases: &[&str] = match self.action {
-            Action::Native(Model) => &["switch model"],
-            Action::Native(Agent) => &["switch agent"],
             Action::Native(Workers) => &["view subagents"],
             Action::CycleVariant => &["variant cycle", "cycle variant", "variant.cycle"],
             _ => &[],

@@ -5,9 +5,163 @@ use super::*;
 
 #[path = "authorized.rs"]
 mod authorized;
-pub use authorized::{review_committed_changes_guarded, CommittedRevision};
+pub use authorized::{
+    review_branch_changes_guarded, review_committed_changes_guarded, CommittedRevision,
+};
 
 pub(super) type Policy<'a> = Option<&'a dyn Fn(&str) -> bool>;
+
+/// Bounded arguments for checking the current policy after dispatch.
+/// Kept private to the native host. This does not grant authorization.
+#[derive(Clone)]
+pub struct GitReviewCommands(Arc<[String]>);
+
+impl GitReviewCommands {
+    /// Recheck all operation, pathspec and full invocation spellings.
+    pub fn permitted(&self, allow: impl Fn(&str) -> bool) -> bool {
+        self.0.iter().all(|cmd| allow(cmd))
+    }
+}
+
+/// Authorize the command that is about to run, including the literal
+/// checkout-relative pathspecs. Preserve the workspace-relative spelling
+/// and broad operation checks as well. None of these strings are executed.
+pub(super) struct Commands<'a> {
+    allow: &'a dyn Fn(&str) -> bool,
+    issued: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    remaining: std::cell::Cell<usize>,
+    refused: std::cell::Cell<bool>,
+    worktree: bool,
+}
+
+impl<'a> Commands<'a> {
+    pub(super) fn new(allow: &'a dyn Fn(&str) -> bool) -> Self {
+        Self {
+            allow,
+            issued: Default::default(),
+            // Bound private receipts even for a deep workspace, with
+            // multiple spellings of up to 200 two-ended rename pathspecs.
+            remaining: std::cell::Cell::new(8 * 1024 * 1024),
+            refused: std::cell::Cell::new(false),
+            worktree: false,
+        }
+    }
+
+    fn check(&self, text: String) -> Result<(), SnapshotError> {
+        if text.len() > 64 * 1024 || text.chars().any(char::is_control) || !(self.allow)(&text) {
+            return Err(unavailable());
+        }
+        let mut issued = self.issued.borrow_mut();
+        if !issued.contains(&text) {
+            let room = self
+                .remaining
+                .get()
+                .checked_sub(text.len())
+                .ok_or_else(unavailable)?;
+            if issued.len() >= 4096 {
+                return Err(unavailable());
+            }
+            self.remaining.set(room);
+            issued.insert(text);
+        }
+        Ok(())
+    }
+
+    // Keep action and individual path rules effective inside a batched
+    // invocation. Never interpret a pathspec as a review flag.
+    fn subcommand(&self, args: &[&str]) -> Result<(), SnapshotError> {
+        if let Some(end) = args.iter().position(|arg| *arg == "--") {
+            let operation = args.first().ok_or_else(unavailable)?;
+            let options = &args[..end];
+            let aliases: &[&str] = match *operation {
+                "diff" => &["--name-status", "--numstat"],
+                "status" => &["--porcelain=v1"],
+                _ => &[],
+            };
+            for alias in aliases {
+                if options.contains(alias) {
+                    self.check(format!("git {operation} {alias}"))?;
+                }
+            }
+            if matches!(*operation, "diff" | "status") {
+                for path in &args[end + 1..] {
+                    self.check(format!("git {operation} -- {path}"))?;
+                }
+            }
+        }
+        self.check_spelling(&[], args)
+    }
+
+    fn check_spelling(&self, prefix: &[&str], args: &[&str]) -> Result<(), SnapshotError> {
+        let mut full = prefix.to_vec();
+        full.extend_from_slice(args);
+        self.check(format!("git {}", full.join(" ")))?;
+        // Pin the actual diff to an immutable object but keep the
+        // former HEAD spelling for existing command rules.
+        if self.worktree && args.first() == Some(&"diff") {
+            let end = args
+                .iter()
+                .position(|arg| *arg == "--")
+                .ok_or_else(unavailable)?;
+            if args[..end].last().is_some_and(|oid| is_hex_oid(oid)) {
+                full[prefix.len() + end - 1] = "HEAD";
+                self.check(format!("git {}", full.join(" ")))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn authorize(
+        &self,
+        logical: &[&str],
+        command: &Command,
+    ) -> Result<(), SnapshotError> {
+        // A failed optional discovery command must not silently select
+        // another branch. Leave a failed check latched for this review.
+        if self.refused.replace(true) {
+            return Err(unavailable());
+        }
+        let argv = command
+            .get_args()
+            .map(|arg| arg.to_str())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(unavailable)?;
+        // command() maps each logical argument to exactly one argument,
+        // even when rewriting --relative or a pathspec for a nested root.
+        let offset = argv
+            .len()
+            .checked_sub(logical.len())
+            .ok_or_else(unavailable)?;
+        let scoped = &argv[offset..];
+        let operation = logical.first().ok_or_else(unavailable)?;
+        self.check("git".into())?;
+        self.check(format!("git {operation}"))?;
+        self.subcommand(logical)?;
+        if scoped != logical {
+            self.subcommand(scoped)?;
+        }
+        let prefix = &argv[..offset];
+        if *operation == "diff" {
+            // The read-only override must not invalidate an existing
+            // permission rule expressed against the previous full argv.
+            let old = prefix
+                .strip_suffix(&NO_DIFF_REFRESH)
+                .ok_or_else(unavailable)?;
+            self.check_spelling(old, scoped)?;
+        }
+        self.check_spelling(prefix, scoped)?;
+        self.refused.set(false);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<GitReviewCommands, SnapshotError> {
+        let issued = self.issued.into_inner();
+        if self.refused.get() || !issued.iter().all(|command| (self.allow)(command)) {
+            return Err(unavailable());
+        }
+        Ok(GitReviewCommands(issued.into_iter().collect()))
+    }
+}
 
 pub(super) fn unavailable() -> SnapshotError {
     SnapshotError::Other("Cannot verify the selected Git changes.".to_owned())
@@ -108,43 +262,240 @@ fn permitted_ref(reference: &str, allow: &dyn Fn(&str) -> bool) -> bool {
 }
 
 fn checkout(repo: &RepoContext, allow: &dyn Fn(&str) -> bool) -> Result<Checkout, SnapshotError> {
+    read_checkout(repo, allow)?.ok_or_else(unavailable)
+}
+
+fn read_checkout(
+    repo: &RepoContext,
+    allow: &dyn Fn(&str) -> bool,
+) -> Result<Option<Checkout>, SnapshotError> {
     root(Some(allow))?;
-    let head = head_commit(&repo.runner)?.ok_or_else(unavailable)?;
+    let head = head_commit(&repo.runner)?;
+    let branch = symbolic_branch(repo, allow)?;
+    let Some(head) = head else {
+        return if branch.is_some() {
+            Ok(None)
+        } else {
+            Err(unavailable())
+        };
+    };
+    Ok(Some(Checkout {
+        workspace: repo.workspace.clone(),
+        prefix: repo.runner.prefix.clone(),
+        head,
+        branch,
+    }))
+}
+
+fn symbolic_branch(
+    repo: &RepoContext,
+    allow: &dyn Fn(&str) -> bool,
+) -> Result<Option<String>, SnapshotError> {
     let symbolic = repo
         .runner
         .run_output(&["symbolic-ref", "--quiet", "HEAD"], 4096)?;
     if symbolic.truncated {
         return Err(unavailable());
     }
-    let branch = if symbolic.success {
+    if symbolic.success {
         let name = std::str::from_utf8(&symbolic.stdout)
             .map_err(|_| unavailable())?
             .trim_end_matches(['\n', '\r']);
         if !name.starts_with(LOCAL) || !permitted_ref(name, allow) {
             return Err(unavailable());
         }
-        Some(name.to_owned())
+        Ok(Some(name.to_owned()))
     } else if symbolic.stderr.is_empty() {
-        None
+        Ok(None)
     } else {
-        return Err(unavailable());
-    };
-    Ok(Checkout {
-        workspace: repo.workspace.clone(),
-        prefix: repo.runner.prefix.clone(),
-        head,
-        branch,
-    })
+        Err(unavailable())
+    }
 }
 
-fn ref_args(scope: &str) -> [&str; 5] {
+/// Identity and command checks for one working-tree read. This is kept
+/// in the native host. A complete, fresh patch comparison is still needed
+/// before export because the working files themselves are mutable.
+#[derive(Clone)]
+pub struct WorktreeRevision {
+    state: WorktreeState,
+    commands: GitReviewCommands,
+}
+
+// Command strings can include temporary Windows checkout aliases. Recheck
+// them independently of the stable checkout identity.
+impl PartialEq for WorktreeRevision {
+    fn eq(&self, other: &Self) -> bool {
+        self.state == other.state
+    }
+}
+
+impl Eq for WorktreeRevision {}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct WorktreeState {
+    workspace: PathBuf,
+    prefix: String,
+    pub(super) head: Option<String>,
+    branch: Option<String>,
+}
+
+impl WorktreeState {
+    fn capture(repo: &RepoContext, allow: &dyn Fn(&str) -> bool) -> Result<Self, SnapshotError> {
+        root(Some(allow))?;
+        let head = head_commit(&repo.runner)?;
+        let branch = symbolic_branch(repo, allow)?;
+        if head.is_none() {
+            // Only a genuine unborn branch can use the empty baseline.
+            // A broken HEAD or an unreadable ref must not turn a status
+            // scan into an enumeration of every file in the workspace.
+            let name = branch.as_deref().ok_or_else(unavailable)?;
+            let output = repo.runner.run_output(&ref_args(name, "--count=1"), 4096)?;
+            if !output.success
+                || output.truncated
+                || !output.stdout.is_empty()
+                || !output.stderr.is_empty()
+            {
+                return Err(unavailable());
+            }
+        }
+        Ok(Self {
+            workspace: repo.workspace.clone(),
+            prefix: repo.runner.prefix.clone(),
+            head,
+            branch,
+        })
+    }
+}
+
+impl WorktreeRevision {
+    /// Recheck operation and full argument rules at a display boundary.
+    pub fn commands_permitted(&self, allow: impl Fn(&str) -> bool) -> bool {
+        self.commands.permitted(allow)
+    }
+
+    /// Recheck the same checkout and displayed branch without re-reading
+    /// the working files, including any temporary export destination.
+    pub fn current(
+        &self,
+        root: &Path,
+        allow_ref: impl Fn(&str) -> bool,
+        allow_command: impl Fn(&str) -> bool,
+    ) -> bool {
+        if !allow_ref(".")
+            || !self.commands.permitted(&allow_command)
+            || !root
+                .canonicalize()
+                .is_ok_and(|path| path == self.state.workspace)
+        {
+            return false;
+        }
+        let commands = Commands::new(&allow_command);
+        let Ok(Some(repo)) =
+            detect_with_commands(root, Instant::now() + MAX_REVIEW_GIT_TIME, Some(&commands))
+        else {
+            return false;
+        };
+        WorktreeState::capture(&repo, &allow_ref).is_ok_and(|state| state == self.state)
+            && commands.finish().is_ok()
+            && self.commands.permitted(allow_command)
+            && allow_ref(".")
+    }
+}
+
+fn visible_bases(repo: &RepoContext, allow: &dyn Fn(&str) -> bool) -> Vec<String> {
+    // Legacy CLI and desktop results include a short list for the base
+    // picker. A denied alias is never resolved or included as a fallback.
+    let visible = |name: &str| {
+        permitted_ref(&format!("{LOCAL}{name}"), allow)
+            && permitted_ref(&format!("{REMOTE}{name}"), allow)
+    };
+    let mut info = inspect_with(&mut |args, cap| {
+        let permitted = match args {
+            ["symbolic-ref", "--quiet", name] => permitted_ref(name, allow),
+            ["rev-parse", .., spec] => spec.strip_suffix("^{commit}").is_some_and(visible),
+            _ => true,
+        };
+        if !permitted {
+            return Err(unavailable());
+        }
+        repo.runner.run_output(args, cap)
+    });
+    info.bases.retain(|name| visible(name));
+    info.bases
+}
+
+/// Compare the current working files with the pinned HEAD, or with the
+/// empty tree on an unborn branch. The callbacks have the same meanings as
+/// in [review_branch_changes_guarded]. Omit display metadata for clients
+/// that do not need to enumerate any other branches or remotes.
+pub fn review_worktree_changes_guarded(
+    root_path: &Path,
+    session_id: Uuid,
+    options: GitReviewOptions,
+    display_metadata: bool,
+    allow_path: impl Fn(&str) -> bool,
+    allow_ref: impl Fn(&str) -> bool,
+    allow_command: impl Fn(&str) -> bool,
+) -> Result<(SessionReview, WorktreeRevision), SnapshotError> {
+    let policy: Policy<'_> = Some(&allow_path);
+    root(policy)?;
+    root(Some(&allow_ref))?;
+    let mut commands = Commands::new(&allow_command);
+    commands.worktree = true;
+    let repo = detect_with_commands(
+        root_path,
+        Instant::now() + MAX_REVIEW_GIT_TIME,
+        Some(&commands),
+    )
+    .map_err(|_| unavailable())?
+    .ok_or_else(|| SnapshotError::Other("Not a git repository.".into()))?;
+    let state = WorktreeState::capture(&repo, &allow_ref).map_err(|_| unavailable())?;
+    let raw = review_at_head(
+        &repo,
+        session_id,
+        ReviewSource::Uncommitted,
+        None,
+        options,
+        policy,
+        Some(&state),
+    )
+    .map_err(|_| unavailable())?;
+    let mut review = finish(raw, policy)?;
+    if display_metadata {
+        review.label = Some("Working tree".to_owned());
+        review.current_branch = state
+            .branch
+            .as_deref()
+            .and_then(|branch| branch.strip_prefix(LOCAL))
+            .map(str::to_owned);
+        review.bases = visible_bases(&repo, &allow_ref);
+    }
+    root(policy)?;
+    if WorktreeState::capture(&repo, &allow_ref).map_err(|_| unavailable())? != state {
+        return Err(unavailable());
+    }
+    let revision = WorktreeRevision {
+        state,
+        commands: commands.finish()?,
+    };
+    Ok((review, revision))
+}
+
+const REF_LIMIT: usize = 256;
+
+fn ref_args<'a>(scope: &'a str, count: &'a str) -> [&'a str; 5] {
     [
         "for-each-ref",
         "--sort=refname",
-        "--count=256",
+        count,
         "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)",
         scope,
     ]
+}
+
+fn ref_command(scope: &str) -> String {
+    let count = format!("--count={REF_LIMIT}");
+    format!("git {}", ref_args(scope, &count).join(" "))
 }
 
 /// Check complete argument patterns in addition to the operation-level
@@ -164,7 +515,7 @@ pub fn git_base_commands_allowed(
     .all(&allow)
         && [LOCAL, REMOTE]
             .into_iter()
-            .all(|scope| allow(&format!("git {}", ref_args(scope).join(" "))))
+            .all(|scope| allow(&ref_command(scope)))
         && selected.is_none_or(|base| {
             allow(&format!(
                 "git rev-parse --verify --quiet --end-of-options {}^{{commit}}",
@@ -186,7 +537,12 @@ fn candidates(
     owner: Arc<Checkout>,
     allow: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<GitReviewBase>, SnapshotError> {
-    list_references(repo, scope, owner, allow, false)
+    Ok(list_references(repo, scope, owner, allow, false, |_| {})?.items)
+}
+
+struct RefListing {
+    items: Vec<GitReviewBase>,
+    complete: bool,
 }
 
 fn list_references(
@@ -195,21 +551,41 @@ fn list_references(
     owner: Arc<Checkout>,
     allow: &dyn Fn(&str) -> bool,
     include_current: bool,
-) -> Result<Vec<GitReviewBase>, SnapshotError> {
+    observe: impl Fn(&str),
+) -> Result<RefListing, SnapshotError> {
     root(Some(allow))?;
-    let output = repo.runner.run_output(&ref_args(scope), 256 * 1024)?;
+    let count = format!("--count={REF_LIMIT}");
+    let output = repo
+        .runner
+        .run_output(&ref_args(scope, &count), 256 * 1024)?;
     if !output.success || output.truncated {
         return Err(unavailable());
     }
     let mut items = Vec::new();
-    for line in output.stdout.split(|ch| *ch == b'\n') {
-        let Ok(line) = std::str::from_utf8(line) else {
+    let mut seen = 0;
+    for line in output
+        .stdout
+        .split(|ch| *ch == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        seen += 1;
+        let mut fields = line
+            .strip_suffix(b"\r")
+            .unwrap_or(line)
+            .split(|ch| *ch == 0);
+        let Some(name) = fields
+            .next()
+            .and_then(|field| std::str::from_utf8(field).ok())
+        else {
             continue;
         };
-        let mut fields = line.trim_end_matches('\r').split('\0');
-        let (Some(name), Some(oid), Some("commit"), Some(""), None) = (
-            fields.next(),
-            fields.next(),
+        // Count ambiguous names before dropping aliases or denied entries.
+        // The observer is internal and never stores or displays the name.
+        observe(name);
+        let (Some(oid), Some(b"commit"), Some(b""), None) = (
+            fields
+                .next()
+                .and_then(|field| std::str::from_utf8(field).ok()),
             fields.next(),
             fields.next(),
             fields.next(),
@@ -233,7 +609,10 @@ fn list_references(
         }
     }
     root(Some(allow))?;
-    Ok(items)
+    Ok(RefListing {
+        items,
+        complete: include_current && seen < REF_LIMIT,
+    })
 }
 
 /// List up to 50 local and 50 remote-tracking branches from existing local
@@ -243,17 +622,32 @@ pub fn review_git_bases_guarded(
     workspace_root: &Path,
     allow: impl Fn(&str) -> bool,
 ) -> Result<Vec<GitReviewBase>, SnapshotError> {
+    review_git_bases_with_commands(workspace_root, allow, |_| true).map(|(bases, _)| bases)
+}
+
+/// List selectable bases, checking every Git invocation with the caller's
+/// command policy. A denial prevents publishing any portion of the list.
+pub fn review_git_bases_with_commands(
+    workspace_root: &Path,
+    allow: impl Fn(&str) -> bool,
+    allow_command: impl Fn(&str) -> bool,
+) -> Result<(Vec<GitReviewBase>, GitReviewCommands), SnapshotError> {
     root(Some(&allow))?;
-    let repo = detect_repo(workspace_root, Instant::now() + MAX_REVIEW_GIT_TIME)
-        .map_err(|_| unavailable())?
-        .ok_or_else(unavailable)?;
+    let commands = Commands::new(&allow_command);
+    let repo = detect_with_commands(
+        workspace_root,
+        Instant::now() + MAX_REVIEW_GIT_TIME,
+        Some(&commands),
+    )
+    .map_err(|_| unavailable())?
+    .ok_or_else(unavailable)?;
     let owner = Arc::new(checkout(&repo, &allow).map_err(|_| unavailable())?);
     let mut bases = candidates(&repo, LOCAL, owner.clone(), &allow).map_err(|_| unavailable())?;
     bases.extend(candidates(&repo, REMOTE, owner.clone(), &allow).map_err(|_| unavailable())?);
     if checkout(&repo, &allow).map_err(|_| unavailable())? != *owner {
         return Err(unavailable());
     }
-    Ok(bases)
+    Ok((bases, commands.finish()?))
 }
 
 impl GitReviewBase {

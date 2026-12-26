@@ -4,6 +4,7 @@ use super::{
     excerpt_host::reference_protection, Background, Host, NoticeKind, Overlay, SessionRecord,
 };
 use crate::{
+    cli::committed::{read_worktree_filtered, TerminalFilter, WorkingReceipt},
     tui::{
         editor::ProtectedValues,
         file_search::workspace_context,
@@ -12,10 +13,12 @@ use crate::{
     worktrees::WorkspaceDirectory,
 };
 use opencode_core::{secret_redaction::Redactor, PermissionAction, ToolContext};
+use opencode_integrations::config::ConfigPaths;
 use opencode_storage::{
     git_review::{
-        git_base_commands_allowed, review_committed_changes_guarded, review_git_bases_guarded,
-        review_git_changes_guarded, CommittedRevision, GitReviewBase, GitReviewOptions,
+        git_base_commands_allowed, review_branch_changes_guarded, review_committed_changes_guarded,
+        review_git_bases_with_commands, CommittedRevision, GitReviewBase, GitReviewCommands,
+        GitReviewOptions,
     },
     review::ReviewSource,
 };
@@ -37,9 +40,28 @@ pub(super) struct Reply {
 }
 
 enum Payload {
-    Changes(GitChanges, Option<Box<(CommittedRevision, String)>>),
-    Image(Option<Arc<crate::tui::thumbnail::Thumbnail>>),
-    Bases(Vec<GitReviewBase>),
+    Changes(
+        GitChanges,
+        Option<Box<(CommittedRevision, String)>>,
+        Option<Arc<WorkingReceipt>>,
+    ),
+    Image(Option<(Arc<crate::tui::thumbnail::Thumbnail>, Arc<WorkingReceipt>)>),
+    Bases(Vec<GitReviewBase>, GitReviewCommands),
+}
+
+fn compares_base(source: ReviewSource) -> bool {
+    matches!(source, ReviewSource::Branch | ReviewSource::Committed)
+}
+
+// Injected paths may retain an alias such as macOS /var. Never retarget a
+// different project or substitute an explicitly supplied project file.
+pub(super) fn working_paths(paths: &ConfigPaths, root: &Path) -> Option<ConfigPaths> {
+    if crate::runtime::canonicalize_workspace(&paths.workspace_root).ok()? != root
+        || super::workspace_host::project_paths(paths, &paths.workspace_root) != *paths
+    {
+        return None;
+    }
+    Some(super::workspace_host::project_paths(paths, root))
 }
 
 pub(super) struct Access {
@@ -175,7 +197,7 @@ impl Access {
             ]
             .into_iter()
             .all(|cmd| self.permitted(PermissionAction::Shell, cmd))
-            && (!matches!(self.source, ReviewSource::Branch | ReviewSource::Committed)
+            && (!compares_base(self.source)
                 || [
                     "git branch",
                     "git merge-base",
@@ -194,23 +216,49 @@ impl Access {
             })
     }
 
-    // Only an automatic comparison needs the separate revision receipt.
-    // Explicit choices retain the original GitReviewBase and its owner.
-    fn automatic_allowed(
+    // Explicit and automatic reviews both retain the command receipt.
+    // For an explicit picker also bind the checkout to its original owner.
+    fn comparison_allowed(
         &self,
-        automatic: Option<&(CommittedRevision, String)>,
-        explicit: bool,
+        receipt: Option<&(CommittedRevision, String)>,
+        selected: Option<&GitReviewBase>,
     ) -> bool {
-        if let Some((revision, label)) = automatic {
-            self.source == ReviewSource::Committed
-                && !explicit
-                && self.allow_bases(None)
+        if let Some((revision, label)) = receipt {
+            compares_base(self.source)
+                && selected
+                    .is_none_or(|base| revision.matches_base(base) && base.reference() == label)
+                && revision.commands_permitted(|cmd| self.permitted(PermissionAction::Shell, cmd))
                 && revision.permitted(|name| self.reference(name))
                 && git_path(label, &self.protected, &self.redactor)
         } else {
-            self.source != ReviewSource::Committed || explicit
+            !compares_base(self.source) && selected.is_none()
         }
     }
+
+    fn policies(&self) -> Vec<Arc<dyn opencode_core::PermissionRequester>> {
+        vec![
+            self.ctx.permission_requester.clone(),
+            self.base.permission_requester.clone(),
+        ]
+    }
+
+    fn working_allowed(
+        &self,
+        receipt: Option<&WorkingReceipt>,
+        paths: &ConfigPaths,
+        agent: Option<&str>,
+    ) -> bool {
+        if self.source != ReviewSource::Uncommitted {
+            return receipt.is_none();
+        }
+        let Some(verified) = working_paths(paths, &self.ctx.workspace_root) else {
+            return false;
+        };
+        receipt.is_some_and(|scope| {
+            scope.current(&verified, agent) && scope.commands_permitted(&self.policies())
+        })
+    }
+
     // Refuse redirected metadata in a local checkout. For a linked worktree
     // the .git marker is a regular file, and Git owns indirection to its
     // administrative directory.
@@ -256,7 +304,13 @@ impl Access {
     }
 
     fn file(&self, path: &str) -> bool {
-        if !git_path(path, &self.protected, &self.redactor) || !self.path_allowed(path) {
+        if !git_path(path, &self.protected, &self.redactor)
+            || !self.path_allowed(path)
+            || (self.source != ReviewSource::Session
+                && !self.permitted(PermissionAction::Shell, &format!("git diff -- {path}")))
+            || (self.source == ReviewSource::Uncommitted
+                && !self.permitted(PermissionAction::Shell, &format!("git status -- {path}")))
+        {
             return false;
         }
         let Ok(guarded) = guard_workspace_path(&self.ctx, path) else {
@@ -280,7 +334,13 @@ impl Access {
                 #[cfg(windows)]
                 {
                     use std::os::windows::fs::MetadataExt;
-                    if metadata.file_attributes() & 0x400 != 0 {
+                    // A hard link is not a reparse point. Filter it here,
+                    // before the guarded reader has to mark the entire
+                    // review incomplete. stamp opens attributes only and
+                    // verifies a single link on this exact Windows handle.
+                    if metadata.file_attributes() & 0x400 != 0
+                        || crate::local_context::file::stamp(&guarded.logical, false).is_err()
+                    {
                         return false;
                     }
                 }
@@ -337,9 +397,17 @@ impl Host {
         let file = menu.confirmed_review(&self.state, ticket, &session, &self.active_agent)?;
         let protected = reference_protection(&self.runtime, &self.secret_store).ok()?;
         let access = Access::new(self, menu.source, protected)?;
-        if menu.source == ReviewSource::Committed && !self.directory_policy_current()
+        if menu.source != ReviewSource::Session && !self.directory_policy_current()
             || !access.file(&file.path)
-            || !access.automatic_allowed(menu.automatic.as_deref(), menu.base.is_some())
+            || !access.working_allowed(
+                menu.working.as_deref(),
+                &self.runtime.loaded.paths,
+                self.active_agent.as_deref(),
+            )
+            || !access.comparison_allowed(
+                menu.automatic.as_deref(),
+                menu.base.as_ref().map(|base| &base.value),
+            )
             || menu.base.as_ref().is_some_and(|base| {
                 !access.allow_bases(Some(&base.value))
                     || !base.value.permitted(|name| access.reference(name))
@@ -409,20 +477,22 @@ impl Host {
             let Some((path, raster)) = menu.requested_image(&session, &self.active_agent) else {
                 return self.git_unavailable();
             };
-            Some((path.to_owned(), raster))
+            let Some(approved) = menu.working.clone() else {
+                return self.git_unavailable();
+            };
+            Some((path.to_owned(), raster, approved))
         } else {
             None
         };
         let listing = menu.bases.is_some();
         let selected = if listing { None } else { menu.base.clone() };
-        if (listing || selected.is_some() || source == ReviewSource::Committed)
+        if (listing || compares_base(source))
             && !access.allow_bases(selected.as_ref().map(|item| &item.value))
         {
             return self.git_unavailable();
         }
         if selected.as_ref().is_some_and(|base| {
-            !matches!(source, ReviewSource::Branch | ReviewSource::Committed)
-                || !base.current(&session, &self.active_agent, &pin)
+            !compares_base(source) || !base.current(&session, &self.active_agent, &pin)
         }) {
             return self.git_unavailable();
         }
@@ -431,6 +501,8 @@ impl Host {
         let sender = self.bg_tx.clone();
         let agent = self.active_agent.clone();
         let policy = self.directory_policy();
+        let paths = self.runtime.loaded.paths.clone();
+        let events = self.runtime.events.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let active = || cancel.strong_count() != 0 && !access.ctx.cancel.is_cancelled();
@@ -445,8 +517,27 @@ impl Host {
                         access.file(path)
                     }
             };
+            let allow_command =
+                |cmd: &str| active() && access.permitted(PermissionAction::Shell, cmd);
             let workspace = &access.ctx.workspace_root;
-            let payload = if let Some((path, raster)) = image {
+            let working = || {
+                let verified = working_paths(&paths, workspace)
+                    .ok_or(crate::cli::committed::WORKTREE_UNAVAILABLE)?;
+                read_worktree_filtered(
+                    &verified,
+                    session.id,
+                    GitReviewOptions::default(),
+                    agent.as_deref(),
+                    events.clone(),
+                    access.policies(),
+                    Some(TerminalFilter {
+                        file: &allow_file,
+                        reference: &allow_ref,
+                        active: &active,
+                    }),
+                )
+            };
+            let payload = if let Some((path, raster, approved)) = image {
                 let live = || active() && pin.is_current();
                 let thumbnail = (|| {
                     if !live() || !policy() || !access.current_image(&path, raster) {
@@ -454,56 +545,71 @@ impl Host {
                     }
                     // Re-check membership as well as identity. A commit
                     // can remove a change without touching its file.
-                    let review =
-                        review_git_changes_guarded(workspace, session.id, source, None, allow_file)
-                            .ok()?;
-                    if !image::complete(&review) || review.session_id != session.id || !live() {
+                    let (review, current) = working().ok()?;
+                    if *approved != current
+                        || !image::complete(&review)
+                        || review.session_id != session.id
+                        || !live()
+                    {
                         return None;
                     }
                     let mut matches = review.files.iter().filter(|file| file.path == path);
                     if access.image_card(matches.next()?)? != raster || matches.next().is_some() {
                         return None;
                     }
-                    access.load_image(&path, raster, live).map(Arc::new)
+                    access
+                        .load_image(&path, raster, live)
+                        .map(|image| (Arc::new(image), Arc::new(current)))
                 })();
                 Some(Payload::Image(thumbnail))
-            } else if source == ReviewSource::Committed && !policy() {
+            } else if !policy() {
                 None
             } else if listing {
-                review_git_bases_guarded(workspace, allow_ref)
+                review_git_bases_with_commands(workspace, allow_ref, allow_command)
                     .ok()
-                    .map(Payload::Bases)
+                    .map(|(bases, commands)| Payload::Bases(bases, commands))
             } else {
                 let review = match (source, selected) {
-                    (ReviewSource::Committed, Some(base)) => base
-                        .value
-                        .review_committed_guarded(workspace, session.id, allow_ref, allow_file)
-                        .map(|review| (review, None)),
-                    (ReviewSource::Committed, None) => review_committed_changes_guarded(
-                        workspace,
-                        session.id,
-                        None,
-                        GitReviewOptions::default(),
-                        allow_file,
-                        allow_ref,
-                        |cmd| active() && access.permitted(PermissionAction::Shell, cmd),
-                    )
-                    .map(|(review, revision)| (review, Some(revision))),
                     (_, Some(base)) => base
                         .value
-                        .review_guarded(workspace, session.id, allow_ref, allow_file)
-                        .map(|review| (review, None)),
-                    (_, None) => {
-                        review_git_changes_guarded(workspace, session.id, source, None, allow_file)
-                            .map(|review| (review, None))
+                        .comparison_guarded(
+                            workspace,
+                            session.id,
+                            source,
+                            allow_ref,
+                            allow_file,
+                            allow_command,
+                        )
+                        .ok()
+                        .map(|(review, revision)| (review, Some(revision), None)),
+                    (ReviewSource::Branch | ReviewSource::Committed, None) => {
+                        let read = if source == ReviewSource::Committed {
+                            review_committed_changes_guarded
+                        } else {
+                            review_branch_changes_guarded
+                        };
+                        read(
+                            workspace,
+                            session.id,
+                            None,
+                            GitReviewOptions::default(),
+                            allow_file,
+                            allow_ref,
+                            allow_command,
+                        )
+                        .ok()
+                        .map(|(review, revision)| (review, Some(revision), None))
                     }
+                    (ReviewSource::Uncommitted, None) => working()
+                        .ok()
+                        .map(|(review, receipt)| (review, None, Some(Arc::new(receipt)))),
+                    (ReviewSource::Session, None) => None,
                 };
                 review
-                    .ok()
-                    .filter(|(review, _)| {
+                    .filter(|(review, _, _)| {
                         review.session_id == session.id && review.source == source && review.is_git
                     })
-                    .and_then(|(mut review, revision)| {
+                    .and_then(|(mut review, revision, working)| {
                         let automatic = if let Some(revision) = revision {
                             let label = review.base.take()?;
                             if !git_path(&label, &access.protected, &access.redactor) {
@@ -523,7 +629,7 @@ impl Host {
                                     None
                                 }
                             });
-                        Some(Payload::Changes(changes, automatic))
+                        Some(Payload::Changes(changes, automatic, working))
                     })
             };
             if cancel.strong_count() != 0 {
@@ -558,10 +664,7 @@ impl Host {
         else {
             return self.git_unavailable();
         };
-        if (reply.source == ReviewSource::Committed
-            || matches!(reply.payload, Some(Payload::Image(_))))
-            && !self.directory_policy_current()
-        {
+        if !self.directory_policy_current() {
             return self.git_unavailable();
         }
         let Some(payload) = reply.payload else {
@@ -592,23 +695,52 @@ impl Host {
                     };
                     // The result can have waited in a queue. Do not paint stale
                     // bytes, or redisplay a newly denied or protected filename.
-                    if !access.current_image(path, raster) {
+                    if !access.current_image(path, raster)
+                        || !access.working_allowed(
+                            menu.working.as_deref(),
+                            &self.runtime.loaded.paths,
+                            reply.agent.as_deref(),
+                        )
+                        || thumbnail.as_ref().is_some_and(|(_, proof)| {
+                            menu.working.as_ref() != Some(proof)
+                                || !proof.commands_permitted(&access.policies())
+                        })
+                    {
                         return self.git_unavailable();
                     }
                     if let Some(window) = &mut menu.preview {
-                        window.preview = thumbnail.map_or(Preview::Metadata, Preview::Ready);
+                        window.preview =
+                            thumbnail.map_or(Preview::Metadata, |(image, _)| Preview::Ready(image));
                     }
                     menu.loading = None;
                 }
-                Payload::Bases(mut bases) if menu.bases.is_some() && access.allow_bases(None) => {
+                Payload::Bases(mut bases, commands)
+                    if menu.bases.is_some()
+                        && access.allow_bases(None)
+                        && commands
+                            .permitted(|cmd| access.permitted(PermissionAction::Shell, cmd))
+                        && (menu.automatic.is_none()
+                            || access.comparison_allowed(
+                                menu.automatic.as_deref(),
+                                menu.base.as_ref().map(|base| &base.value),
+                            )) =>
+                {
                     bases.retain(|value| {
                         value.permitted(|name| name == "." || access.reference(name))
                     });
                     menu.install_bases(reply.session, reply.agent, reply.pin, bases);
                 }
-                Payload::Changes(changes, automatic)
+                Payload::Changes(changes, automatic, working)
                     if menu.bases.is_none()
-                        && access.automatic_allowed(automatic.as_deref(), menu.base.is_some())
+                        && access.working_allowed(
+                            working.as_deref(),
+                            &self.runtime.loaded.paths,
+                            reply.agent.as_deref(),
+                        )
+                        && access.comparison_allowed(
+                            automatic.as_deref(),
+                            menu.base.as_ref().map(|base| &base.value),
+                        )
                         && menu.base.as_ref().is_none_or(|base| {
                             base.current(&reply.session, &reply.agent, &reply.pin)
                                 && access.allow_bases(Some(&base.value))
@@ -616,6 +748,7 @@ impl Host {
                         }) =>
                 {
                     menu.automatic = automatic;
+                    menu.working = working;
                     menu.bind_review(reply.session, reply.agent, reply.pin);
                     changes.install(
                         menu,

@@ -750,3 +750,90 @@ async fn find_stays_with_the_loaded_branch_or_worktree_snapshot_and_excludes_den
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn working_tree_does_not_publish_a_denied_git_batch_or_draft_after_a_late_veto() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    init(&f, &f.read_workspace_file("opencode.toml"));
+    f.write_workspace_file("tracked.txt", "WORKTREE_ROW\n");
+    let original = git(&f, &["status", "--porcelain"]);
+    let oid = git(&f, &["rev-parse", "HEAD"]);
+    for stage in ["before", "delivery", "draft"] {
+        let mut host = test_host(&f).await;
+        let target = if stage == "delivery" { &oid } else { "HEAD" };
+        let denied=format!("git diff --no-color --no-ext-diff --no-textconv --ignore-submodules=all -M -C --find-copies-harder --relative --numstat -z {target} -- tracked.txt");
+        let veto = |host: &Host| {
+            host.runtime
+                .permission_engine
+                .add_rule(opencode_core::PermissionRule {
+                    action: opencode_core::PermissionAction::Shell,
+                    pattern: denied.clone(),
+                    effect: opencode_core::PermissionEffect::Deny,
+                    scope: opencode_core::PermissionScope::Project,
+                })
+                .unwrap()
+        };
+        if stage == "before" {
+            veto(&host);
+        }
+        submit_draft(&mut host, "/review worktree").await;
+        let reply = response(&mut host).await;
+        if stage == "delivery" {
+            veto(&host);
+        }
+        host.handle_background(reply).await;
+        let shown = fork_picker::draw(&mut host, 110, 30);
+        match stage {
+            "before" => assert!(
+                panel(&host).failed
+                    && panel(&host).files.is_empty()
+                    && !shown.contains("WORKTREE_ROW"),
+                "{shown}"
+            ),
+            "delivery" => assert!(
+                host.state.overlay.is_none() && !shown.contains("WORKTREE_ROW"),
+                "{shown}"
+            ),
+            _ => {
+                assert!(shown.contains("WORKTREE_ROW"), "{shown}");
+                host_key_plain(&mut host, KeyCode::Char('m')).await;
+                assert!(fork_picker::draw(&mut host, 110, 30).contains("A Draft review"));
+                host_key_plain(&mut host, KeyCode::Char('A')).await;
+                assert!(fork_picker::draw(&mut host, 110, 30).contains("D Create draft"));
+                veto(&host);
+                host_key_plain(&mut host, KeyCode::Char('D')).await;
+            }
+        }
+        assert_eq!(host.state.composer.text(), "/review worktree");
+        assert!(host.active_job.is_none() && host.state.pending_permission.is_none());
+        assert_eq!(git(&f, &["status", "--porcelain"]), original);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[test]
+fn working_tree_rebinds_only_the_configured_project_under_a_workspace_alias() {
+    use super::super::git_diff_host::working_paths;
+    use opencode_integrations::config::ConfigPaths;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let other = root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let alias = other.join("..");
+    let paths = ConfigPaths::from_roots(root.join("config"), root.join("data"), &alias);
+    let active = crate::runtime::canonicalize_workspace(root).unwrap();
+    let rebound = working_paths(&paths, &active).expect("equivalent alias");
+    assert_eq!(rebound.workspace_root, active);
+    assert_eq!(rebound.global_config, paths.global_config);
+    assert_eq!(rebound.project_config, active.join("opencode.toml"));
+    assert!(working_paths(
+        &paths,
+        &crate::runtime::canonicalize_workspace(&other).unwrap()
+    )
+    .is_none());
+    let mut injected = paths;
+    injected.project_config = other.join("opencode.toml");
+    assert!(working_paths(&injected, &active).is_none());
+}

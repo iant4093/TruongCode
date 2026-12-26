@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { loadAccessModes, saveAccessModes } from '../lib/accessMode';
-import { MESSAGE_ID, NOW, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
+import { MESSAGE_ID, MESSAGE_ID_2, NOW, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
 const host = vi.hoisted(() => ({
   invoke: vi.fn(), listeners: new Map<string, (event: { payload: unknown }) => void>(),
@@ -32,6 +32,8 @@ const question = { id: 'question', session_id: owner.id, call_id: 'call', create
   questions: [{ question: 'What next?', options: [{ label: 'Start' }], multiple: false, custom: true }] };
 const queued = { ...question, id: 'queued', session_id: other.id, call_id: 'queued-call' };
 const permission = vi.fn();
+const canDenyWithNote = vi.fn();
+const denyWithNote = vi.fn();
 const answer = vi.fn();
 const skip = vi.fn();
 const checkPermission = vi.fn();
@@ -65,6 +67,8 @@ beforeEach(() => {
   localStorage.clear();
   pending.mockReset().mockResolvedValue([]);
   permission.mockReset().mockResolvedValue(true);
+  canDenyWithNote.mockReset().mockResolvedValue(true);
+  denyWithNote.mockReset().mockResolvedValue(true);
   checkPermission.mockReset().mockResolvedValue(true);
   answer.mockReset().mockResolvedValue({ id: question.id, status: 'answered' });
   skip.mockReset().mockResolvedValue({ id: question.id, status: 'skipped' });
@@ -77,6 +81,8 @@ beforeEach(() => {
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
       case 'list_projects': case 'list_empty_sessions': case 'pending_secret_requests': return [];
       case 'reply_permission': return permission(args);
+      case 'can_deny_permission_with_feedback': return canDenyWithNote(args);
+      case 'deny_permission_with_feedback': return denyWithNote(args);
       case 'check_permission_pending': return checkPermission(args);
       case 'answer_question': return answer(args);
       case 'skip_question': return skip(args);
@@ -259,6 +265,221 @@ describe('Permission reply recovery', () => {
     await act(async () => { receipt.resolve(true); });
     expect(loadAccessModes()).toEqual({});
     expect(checkPermission).not.toHaveBeenCalled();
+  });
+});
+
+describe('Optional permission feedback', () => {
+  const prompt = { ...request, id: MESSAGE_ID };
+  const ids = { requestId: prompt.id, sessionId: prompt.session_id };
+  const next = { ...prompt, id: MESSAGE_ID_2, target: 'other.rs' };
+  const trigger = () => get('.permission-note-trigger');
+  const field = () => container.querySelector<HTMLTextAreaElement>('#permission-note-input')!;
+  const send = () => get('.permission-note-actions .button-danger');
+  const key = (key: string, options?: KeyboardEventInit) => window.dispatchEvent(
+    new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options }),
+  );
+  const write = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field(), value);
+    field().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const open = async () => {
+    await mount();
+    await permit(prompt);
+    expect(canDenyWithNote.mock.calls).toEqual([[ids]]);
+    await act(async () => trigger().click());
+    expect(document.activeElement).toBe(field());
+    expect(get('#permission-note-hint').textContent).toContain('sent to the assistant and saved in chat history');
+  };
+
+  beforeEach(() => vi.stubGlobal('__TAURI_INTERNALS__', {}));
+
+  it('requires positive support for exactly the active head, ignoring stale/queued/unsupported reads', async () => {
+    const capability = delayed<boolean>();
+    canDenyWithNote.mockReturnValueOnce(capability.promise).mockResolvedValueOnce('true');
+    await mount();
+    await permit(prompt);
+    await permit(next);
+    expect(canDenyWithNote.mock.calls).toEqual([[ids]]);
+    expect(trigger()).toBeNull();
+    await act(async () => { key('Escape'); });
+    expect(permission.mock.calls).toEqual([[{ requestId: prompt.id, decision: 'deny' }]]);
+    await act(async () => capability.resolve(true));
+    expect(get('.permission-target').textContent).toBe(next.target);
+    expect(canDenyWithNote.mock.calls).toEqual([[ids], [{ ...ids, requestId: next.id }]]);
+    expect(trigger()).toBeNull();
+    expect(choice('allow').disabled).toBe(false);
+    expect(denyWithNote).not.toHaveBeenCalled();
+  });
+
+  it('never probes hidden, inactive or unowned requests', async () => {
+    await mount();
+    await permit({ ...prompt, session_id: other.id });
+    await permit({ ...next, target: '***' });
+    await permit({ ...request, session_id: 'unknown' });
+    for (let i = 0; i < 3; i++) {
+      expect(trigger()).toBeNull();
+      await act(async () => choice('deny').click());
+    }
+    expect(permission).toHaveBeenCalledTimes(3);
+    expect(canDenyWithNote).not.toHaveBeenCalled();
+  });
+
+  it('keeps automatic approvals silent', async () => {
+    saveAccessModes({ [owner.id]: 'acceptAll' });
+    await mount();
+    await permit(prompt);
+    expect(permission.mock.calls).toEqual([[{ requestId: prompt.id, decision: 'allow', automatic: true }]]);
+    expect(canDenyWithNote).not.toHaveBeenCalled();
+    expect(denyWithNote).not.toHaveBeenCalled();
+  });
+
+  it('leaves ordinary choices available if the guarded read fails', async () => {
+    canDenyWithNote.mockRejectedValueOnce(new Error('private reason'));
+    await mount();
+    await permit(prompt);
+    expect(trigger()).toBeNull();
+    expect(container.textContent).not.toContain('private reason');
+    await act(async () => { key('n'); });
+    expect(permission.mock.calls).toEqual([[{ requestId: prompt.id, decision: 'deny' }]]);
+  });
+
+  it('blocks repeated gestures, shortcuts and composition, and cancels before an ordinary denial', async () => {
+    await mount();
+    await permit(prompt);
+    await act(async () => trigger().dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 })));
+    expect(field()).toBeNull();
+    await act(async () => { trigger().click(); key('y'); });
+    expect(choice('allow')).toBeNull();
+    await write('y n a c');
+    await act(async () => {
+      for (const name of ['y', 'n', 'a', 'C', 'Enter']) key(name);
+      key('Escape', { repeat: true });
+      key('Escape', { isComposing: true });
+      key('Escape', { ctrlKey: true });
+      field().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      key('Escape');
+      send().click();
+      field().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    });
+    expect(document.activeElement).toBe(field());
+    await act(async () => { key('Tab', { shiftKey: true }); });
+    expect(document.activeElement).toBe(send());
+    await act(async () => { key('Tab'); });
+    expect(document.activeElement).toBe(field());
+    await act(async () => { key('Escape'); });
+    expect(document.activeElement).toBe(trigger());
+    expect(field()).toBeNull();
+    expect(denyWithNote).not.toHaveBeenCalled();
+    expect(permission).not.toHaveBeenCalled();
+    await act(async () => trigger().click());
+    expect(field().value).toBe('');
+    await act(async () => get('.permission-note-actions button').click());
+    await act(async () => { key('Escape'); });
+    expect(permission.mock.calls).toEqual([[{ requestId: prompt.id, decision: 'deny' }]]);
+  });
+
+  it('denies one exact request with a trimmed bounded note, without clipping paste or leaking into the queue', async () => {
+    await open();
+    await permit(next);
+    for (const value of [' ', 'a\nb', 'x\u2066y', '💡'.repeat(129), 'a'.repeat(513)]) {
+      await write(value);
+      expect(send().disabled).toBe(true);
+      await act(async () => send().click());
+    }
+    expect(denyWithNote).not.toHaveBeenCalled();
+    const text = 'Review 例 ' + '💡'.repeat(120);
+    await write('  ' + text + '  ');
+    expect(send().disabled).toBe(false);
+    await act(async () => { send().click(); send().click(); key('y'); });
+    expect(denyWithNote.mock.calls).toEqual([[{ ...ids, feedback: text }]]);
+    expect(permission).not.toHaveBeenCalled();
+    expect(get('.permission-target').textContent).toBe(next.target);
+    expect(JSON.stringify(localStorage)).not.toContain(text);
+    expect(container.textContent).not.toContain(text);
+    await act(async () => trigger().click());
+    expect(field().value).toBe('');
+    expect(loadAccessModes()).toEqual({});
+  });
+
+  it('allows an explicit edit and retry after a protected note is refused and still pending', async () => {
+    denyWithNote.mockRejectedValueOnce(new Error('private reason'));
+    await open();
+    await write('unchanged');
+    await act(async () => send().click());
+    expect(checkPermission.mock.calls).toEqual([[{ requestId: prompt.id }]]);
+    expect(get('.permission-error').textContent).toContain('still open');
+    expect(container.textContent).not.toContain('private reason');
+    expect(field().value).toBe('unchanged');
+    expect(document.activeElement).toBe(field());
+    await write('retry');
+    await act(async () => send().click());
+    expect(denyWithNote.mock.calls).toEqual([[{ ...ids, feedback: 'unchanged' }], [{ ...ids, feedback: 'retry' }]]);
+    expect(get('.permission-dialog')).toBeNull();
+    expect(permission).not.toHaveBeenCalled();
+  });
+
+  it('keeps one pending write and checks status without replay while a receipt is late', async () => {
+    const result = delayed<boolean>();
+    denyWithNote.mockReturnValueOnce(result.promise);
+    await open();
+    await write('wait');
+    await act(async () => send().click());
+    await elapsed(15_000);
+    expect(send().disabled).toBe(true);
+    await act(async () => { check().click(); key('Escape'); key('n'); });
+    expect(denyWithNote).toHaveBeenCalledTimes(1);
+    expect(checkPermission).toHaveBeenCalledTimes(2);
+    await act(async () => result.resolve(true));
+    expect(get('.permission-dialog')).toBeNull();
+    expect(permission).not.toHaveBeenCalled();
+  });
+
+  it('drops a stale positive read after the owning turn finishes', async () => {
+    const capability = delayed<boolean>();
+    canDenyWithNote.mockReturnValueOnce(capability.promise);
+    await mount();
+    await permit(prompt);
+    await emit({ type: 'turn_finished', session_id: owner.id, reason: 'cancelled', steps: 1 });
+    await act(async () => capability.resolve(true));
+    expect(trigger()).toBeNull();
+    expect(permission).not.toHaveBeenCalled();
+    expect(denyWithNote).not.toHaveBeenCalled();
+  });
+
+  it('retires a note on hide without granting anything or reviving it when the same window returns', async () => {
+    await open();
+    await write('temporary');
+    const action = send();
+    const visibility = vi.spyOn(document, 'hidden', 'get');
+    try {
+      visibility.mockReturnValue(true);
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')); action.click(); });
+      expect(field()).toBeNull();
+      visibility.mockReturnValue(false);
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')); key('a'); });
+      expect(field()).toBeNull();
+      expect(canDenyWithNote.mock.calls).toEqual([[ids], [ids]]);
+      await act(async () => get('.permission-note-actions button').click());
+      await act(async () => trigger().click());
+      expect(field().value).toBe('');
+      expect(denyWithNote).not.toHaveBeenCalled();
+      expect(permission).not.toHaveBeenCalled();
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it('drops drafts on an interrupted request, preserving the new owner', async () => {
+    await open();
+    await write('keep out of the next request');
+    const action = send();
+    await emit({ type: 'permission_resolved', request_id: prompt.id, decision: 'deny' });
+    await permit(next);
+    await act(async () => action.click());
+    expect(field()).toBeNull();
+    expect(denyWithNote).not.toHaveBeenCalled();
+    await act(async () => trigger().click());
+    expect(field().value).toBe('');
   });
 });
 

@@ -38,18 +38,86 @@ export function reviewSelectionAnchor(pane: HTMLElement, wrapped: boolean) {
   if (bounds?.height) return { hit, bounds };
 }
 
-export function useReviewLayout(pane: RefObject<HTMLElement | null>, active: boolean) {
+// Keep a real line near the top of a scrolled diff at its current height.
+// At most three hit tests, even for a very large review. A private range
+// also follows the same character into or out of a long wrapped line.
+function rememberWrapLine(pane: HTMLDivElement | null) {
+  if (!pane?.isConnected || hasCodeSelection(pane) || pane.querySelector('[data-review-current]') ||
+      (document.activeElement instanceof HTMLTextAreaElement && pane.contains(document.activeElement))) return;
+  const doc = pane.ownerDocument;
+  const frame = getComputedStyle(pane).overflowY === 'visible' ? pane.closest<HTMLElement>('.review-panel') : pane;
+  if (!frame || !doc.elementFromPoint || doc.hidden) return;
+  const view = frame.getBoundingClientRect();
+  const rect = pane.getBoundingClientRect();
+  const top = Math.max(view.top, rect.top, pane.querySelector('.review-diff-head')?.getBoundingClientRect().bottom ?? 0);
+  const x = rect.left + rect.width * .45;
+  for (const inset of [8, 32, 60]) {
+    const y = top + inset;
+    if (y >= Math.min(view.bottom, rect.bottom)) break;
+    const hit = doc.elementFromPoint(x, y)?.closest<HTMLElement>('.diff-line, .diff-raw, .diff-nonl');
+    if (!hit || !pane.contains(hit)) continue;
+    const lines = hit.closest<HTMLElement>('.diff-lines, .diff-raw');
+    if (!frame.scrollTop && !lines?.scrollLeft) return;
+    const caret = doc.caretPositionFromPoint?.(x, y);
+    let range: Range | null | undefined;
+    if (caret) {
+      range = doc.createRange();
+      range.setStart(caret.offsetNode, caret.offset);
+      range.collapse(true);
+    } else {
+      const webkit = doc as Document & { caretRangeFromPoint?: (x: number, y: number) => Range | null };
+      range = webkit.caretRangeFromPoint?.(x, y);
+    }
+    const bounds = () => {
+      const point = range && hit.contains(range.startContainer) && range.getBoundingClientRect?.();
+      return point && point.height ? point : hit.getBoundingClientRect();
+    };
+    const offset = bounds().top - view.top;
+    const subject = pane.getAttribute('aria-label');
+    return () => {
+      if (!pane.isConnected || !pane.contains(hit) || pane.getAttribute('aria-label') !== subject) return;
+      const area = frame.getBoundingClientRect();
+      const scale = area.height / frame.offsetHeight || 1;
+      const now = bounds();
+      frame.scrollTop += (now.top - area.top - offset) / scale;
+      if (range && lines && lines.scrollWidth > lines.clientWidth) {
+        const box = lines.getBoundingClientRect();
+        if (now.left < box.left || now.right > box.right) lines.scrollLeft += (now.left - x) / scale;
+      }
+    };
+  }
+}
+
+export function useReviewLayout(pane: RefObject<HTMLDivElement | null>, active: boolean, unifiedOnly = false) {
   const [preference, setPreference] = useState(readReviewLayout);
   const [wrap, setWrap] = useState(readReviewWrap);
   const pendingWrap = useRef(false);
   const [band, setBand] = useState<ReviewWidth>('unknown');
+  const split = !unifiedOnly && preference === 'split' && band === 'wide';
+  const restore = useRef<ReturnType<typeof rememberWrapLine>>(undefined);
+  function changeWrap(next: boolean) {
+    restore.current = !split && next !== wrap ? rememberWrapLine(pane.current) : undefined;
+    setWrap(next);
+  }
+  useLayoutEffect(() => {
+    const reveal = restore.current;
+    restore.current = undefined;
+    reveal?.();
+  }, [wrap, pane]);
   useEffect(() => {
+    let drag: Element | null = null;
     const applyWrap = () => {
-      if (pendingWrap.current && !hasCodeSelection(pane.current)) {
+      if (pendingWrap.current && !drag?.isConnected && !hasCodeSelection(pane.current)) {
         pendingWrap.current = false;
-        setWrap(readReviewWrap());
+        changeWrap(readReviewWrap());
       }
     };
+    const down = (event: PointerEvent) => {
+      if (event.button === 0 && event.target instanceof Element && pane.current?.contains(event.target)) {
+        drag = event.target.closest(source);
+      }
+    };
+    const release = () => { drag = null; applyWrap(); };
     const read = (event: StorageEvent) => {
       if (event.key === REVIEW_WRAP_KEY || event.key === null) {
         // Don't move code under a drag in this window.
@@ -61,13 +129,22 @@ export function useReviewLayout(pane: RefObject<HTMLElement | null>, active: boo
         setPreference(readReviewLayout());
       }
     };
+    applyWrap();
     window.addEventListener('storage', read);
+    window.addEventListener('pointerdown', down, true);
+    window.addEventListener('pointerup', release, true);
+    window.addEventListener('pointercancel', release, true);
+    window.addEventListener('blur', release);
     document.addEventListener('selectionchange', applyWrap);
     return () => {
       window.removeEventListener('storage', read);
+      window.removeEventListener('pointerdown', down, true);
+      window.removeEventListener('pointerup', release, true);
+      window.removeEventListener('pointercancel', release, true);
+      window.removeEventListener('blur', release);
       document.removeEventListener('selectionchange', applyWrap);
     };
-  }, [pane]);
+  }, [pane, wrap, split]);
 
   useLayoutEffect(() => {
     const node = pane.current;
@@ -122,12 +199,11 @@ export function useReviewLayout(pane: RefObject<HTMLElement | null>, active: boo
     setPreference(next);
     if (!saveReviewLayout(next)) emitToast('info', 'Could not remember the diff layout. This view still changed.');
   };
-  const split = preference === 'split' && band === 'wide';
   const toggleWrap = () => {
     if (split) return;
     pendingWrap.current = false;
-    setWrap(!wrap);
+    changeWrap(!wrap);
     if (!saveReviewWrap(!wrap)) emitToast('info', 'Could not remember line wrapping. This view still changed.');
   };
-  return { preferred: preference === 'split', split, toggle, wrapped: split || wrap, toggleWrap };
+  return { pane, preferred: preference === 'split', split, toggle, wrapped: split || wrap, toggleWrap };
 }

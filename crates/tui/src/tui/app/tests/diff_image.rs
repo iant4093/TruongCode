@@ -182,6 +182,17 @@ async fn changed_image_disallows_branch_denied_hidden_oversize_links_and_deleted
     for path in ["deleted.png", "old.png", "tracked.png"] {
         fs::write(f.workspace.join(path), &png).unwrap();
     }
+    // Both PNGs can have the same byte length. On Git builds with
+    // coarse file times, indexing and rewriting within one tick can
+    // make the edit invisible to Git. Give the *baseline* an older
+    // timestamp, leaving the real worktree edit and index untouched.
+    let tracked = f.workspace.join("tracked.png");
+    fs::File::options()
+        .write(true)
+        .open(&tracked)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+        .unwrap();
     git(&f, &["add", "deleted.png", "old.png", "tracked.png"]);
     git(&f, &["commit", "-qm", "before"]);
     git(&f, &["mv", "old.png", "renamed.png"]);
@@ -198,7 +209,23 @@ async fn changed_image_disallows_branch_denied_hidden_oversize_links_and_deleted
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, &png).unwrap();
     }
-    fs::write(f.workspace.join("tracked.png"), bytes(ImageFormat::Png, 33)).unwrap();
+    fs::write(&tracked, bytes(ImageFormat::Png, 33)).unwrap();
+    assert_ne!(fs::read(&tracked).unwrap(), png);
+    assert_eq!(
+        git(
+            &f,
+            &[
+                "-c",
+                "diff.autoRefreshIndex=false",
+                "diff",
+                "--name-status",
+                "HEAD",
+                "--",
+                "tracked.png"
+            ]
+        ),
+        "M\ttracked.png"
+    );
     let large = fs::File::create(f.workspace.join("large.png")).unwrap();
     large
         .set_len(opencode_core::document::MAX_MESSAGE_IMAGE_BYTES as u64 + 1)
@@ -218,6 +245,7 @@ async fn changed_image_disallows_branch_denied_hidden_oversize_links_and_deleted
         .filter(|file| file.raster.is_some())
         .map(|file| file.path.as_str())
         .collect();
+    assert!(!panel(&host).limited, "{screen}");
     assert_eq!(paths, ["tracked.png"], "{screen}");
     for path in [
         "forbidden",
@@ -364,6 +392,57 @@ async fn changed_image_limits_and_credential_changes_during_review_withhold_the_
         );
         assert!(panel(&host).files.iter().all(|f| f.raster.is_none()));
     }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn untracked_hard_link_is_filtered_before_it_can_suppress_an_unrelated_image() {
+    use opencode_storage::{git_review::review_git_changes_guarded, review::ReviewSource};
+    let provider = MockAnthropic::start().await;
+    let f = repo(&provider);
+    let original = f.workspace.parent().unwrap().join("outside.png");
+    let external = bytes(ImageFormat::Png, 224);
+    fs::write(&original, &external).unwrap();
+    fs::hard_link(&original, f.workspace.join("alias.png")).unwrap();
+    fs::write(f.workspace.join("visible.png"), bytes(ImageFormat::Png, 17)).unwrap();
+
+    // A caller which fails to prefilter links gets an incomplete review.
+    // Storage must never turn that failure into permission to show a file.
+    let raw = review_git_changes_guarded(
+        &f.workspace,
+        Uuid::nil(),
+        ReviewSource::Uncommitted,
+        None,
+        |_| true,
+    )
+    .unwrap();
+    assert!(raw.totals.truncated);
+    assert!(raw
+        .files
+        .iter()
+        .any(|row| row.path == "alias.png" && row.truncated && row.diff.is_empty()));
+    assert!(raw
+        .files
+        .iter()
+        .any(|row| row.path == "visible.png" && row.binary && !row.truncated));
+
+    let mut host = test_host(&f).await;
+    open(&mut host, "/diff worktree").await;
+    let screen = draw(&mut host, 108, 26);
+    assert!(
+        !panel(&host).limited && !screen.contains("alias.png"),
+        "{screen}"
+    );
+    assert_eq!(panel(&host).files.len(), 1);
+    assert_eq!(panel(&host).files[0].path, "visible.png");
+    let message = load(&mut host).await;
+    host.handle_background(message).await;
+    let Preview::Ready(thumb) = &panel(&host).preview.as_ref().unwrap().preview else {
+        panic!("expected the independent file")
+    };
+    assert_eq!(thumb.pixels.get_pixel(0, 0).0, [17, 0, 0, 255]);
+    assert_eq!(fs::read(original).unwrap(), external);
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }

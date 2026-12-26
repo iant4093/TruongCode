@@ -103,7 +103,7 @@ use opencode_integrations::config::{
     MissingApiKey,
 };
 use opencode_integrations::mcp::{McpServerOutcome, OAuthError};
-use opencode_storage::git_review::{review_git_changes_with_options, GitReviewOptions};
+use opencode_storage::git_review::GitReviewOptions;
 use opencode_storage::repository::{SessionRecord, SqliteRepository, StorageError};
 use opencode_storage::review::{ReviewFileStatus, ReviewSource, SessionReview};
 use opencode_storage::snapshots::GitSnapshotManager;
@@ -599,7 +599,8 @@ pub struct ReviewArgs {
     /// a comparison against a base branch with or without local edits.
     #[arg(long, value_enum, default_value_t = CliReviewSource::Session)]
     pub source: CliReviewSource,
-    /// Base for branch or committed reviews. Committed accepts an exact local or remote branch name and defaults to the detected main branch.
+    /// Exact local or remote-tracking branch for branch and committed reviews.
+    /// Defaults to the detected main branch. Use a full ref for ambiguous names.
     #[arg(long, value_name = "REF")]
     pub base: Option<String>,
     /// Ignore whitespace changes when comparing Git sources.
@@ -1053,7 +1054,7 @@ pub async fn run(cli: Cli) -> i32 {
             _ => false,
         };
         let explicit_log_only = matches!(&command, Command::Stats(_) | Command::Sessions(_))
-            || matches!(&command, Command::Review(args) if args.source == CliReviewSource::Committed)
+            || matches!(&command, Command::Review(args) if !matches!(args.source, CliReviewSource::Session))
             || matches!(&command, Command::Session(args) if args.explicit_log_only());
         if !check_agent
             && !matches!(&command, Command::Run(args) if args.ephemeral)
@@ -3292,12 +3293,21 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
     };
 
     let review = match args.source {
-        CliReviewSource::Committed => tokio::task::spawn_blocking(move || {
-            committed::for_cli(&paths, args.session, args.base.as_deref(), options)
-        })
-        .await
-        .map_err(|_| CliError::Message(committed::UNAVAILABLE.into()))?
-        .map_err(|message| CliError::Message(message.into()))?,
+        CliReviewSource::Uncommitted | CliReviewSource::Branch | CliReviewSource::Committed => {
+            let unavailable = committed::unavailable(args.source.as_storage_source());
+            tokio::task::spawn_blocking(move || {
+                committed::for_cli(
+                    &paths,
+                    args.source.as_storage_source(),
+                    args.session,
+                    args.base.as_deref(),
+                    options,
+                )
+            })
+            .await
+            .map_err(|_| CliError::Message(unavailable.into()))?
+            .map_err(|message| CliError::Message(message.into()))?
+        }
         CliReviewSource::Session => {
             let (repository, explicit) = history()?;
             let session = match explicit {
@@ -3329,22 +3339,6 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
                 .review_session(session.id)
                 .await
                 .map_err(|error| clean_snapshot_error("failed to review session changes", error))?
-        }
-        CliReviewSource::Uncommitted | CliReviewSource::Branch => {
-            let (_, explicit) = history()?;
-            let source = args.source.as_storage_source();
-            let session_id = explicit
-                .as_ref()
-                .map(|session| session.id)
-                .unwrap_or_else(Uuid::nil);
-            let base = args.base.as_deref().map(str::trim).map(str::to_owned);
-            let root = workspace_root.clone();
-            let joined = tokio::task::spawn_blocking(move || {
-                review_git_changes_with_options(&root, session_id, source, base.as_deref(), options)
-            })
-            .await
-            .map_err(|error| CliError::Message(format!("failed to review changes: {error}")))?;
-            joined.map_err(|error| clean_snapshot_error("failed to review changes", error))?
         }
     };
 

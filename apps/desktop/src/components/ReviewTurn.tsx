@@ -1,9 +1,11 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ChevronLeft, ChevronRight, Maximize2, Minimize2 } from 'lucide-react';
 import type { EffectiveKeymap } from '../lib/keymap';
+import { reviewFileKeys, stepReviewFile } from '../lib/reviewKeys';
 import { indexTurn, reviewEdit, type SavedReviewTurn } from '../lib/reviewTurn';
 import { getContextMenuRequest } from './ContextMenu';
 import { DiffHunkView } from './DiffView';
+import { ReviewWrap, type ReviewWrapControl } from './ReviewWrap';
 import { ReviewFindBar, ReviewFindButton, useIndexedReviewFind } from './ReviewFindBar';
 
 function Picker({ label, options, value, select }: {
@@ -48,10 +50,13 @@ function useTurnFind(review: SavedReviewTurn | null, workspace: string, keymap?:
 
 /** Read-only history. Deliberately separate from the live file, patch export
  * and comment surfaces, which each require an actual Review receipt. */
-function SavedEdits({ review, workspace, find }: {
+function SavedEdits({ review, workspace, find, keymap, readingKeys, layout }: {
   review: SavedReviewTurn;
+  layout: ReviewWrapControl;
   workspace: string;
   find: ReturnType<typeof useTurnFind>;
+  keymap?: EffectiveKeymap;
+  readingKeys?: boolean;
 }) {
   const [choice, choose] = useState<Selection>();
   const current = choice?.review === review ? choice : {
@@ -61,7 +66,7 @@ function SavedEdits({ review, workspace, find }: {
   const edit = file.edits[current.edit];
   const entry = useMemo(() => reviewEdit(edit, workspace), [edit, workspace]);
   const page = entry?.pages[current.page];
-  const body = useRef<HTMLDivElement>(null);
+  const body = layout.pane;
   const target = find.position?.row.file;
   const matching = target && current.file === target.file && current.edit === target.edit && current.page === target.page;
   useLayoutEffect(() => { choose(undefined); }, [review]);
@@ -85,6 +90,7 @@ function SavedEdits({ review, workspace, find }: {
   }
   const marked = current.marked.has(current.file);
   const files = review.files.map(({ path }, index) => (current.marked.has(index) ? '✓ ' : '') + path);
+  const canCycle = files.length > 1 && !readingKeys && !find.open;
   const edits = file.edits.map((row, index) =>
     'Edit ' + (file.edits.length - index) + ' of ' + file.edits.length + (index === 0 ? ' · latest' : '') +
     ' · ' + row.kind);
@@ -103,6 +109,7 @@ function SavedEdits({ review, workspace, find }: {
           Reviewed
         </label>
         <span role="status" className="muted tabular">{current.marked.size} of {files.length} reviewed</span>
+        {page && <ReviewWrap layout={layout} />}
       </div>
       <Picker label="file" options={files} value={current.file} select={index => {
         if (review.files[index]) browse(index);
@@ -119,7 +126,11 @@ function SavedEdits({ review, workspace, find }: {
     </div>
     <ReviewFindBar find={find} />
     <div className="review-turn-body" tabIndex={0} role="region" ref={body}
-      aria-label={'Recorded changes to ' + file.path}>
+      aria-label={'Recorded changes to ' + file.path} {...(canCycle && reviewFileKeys)}
+      onKeyDown={event => {
+        if (canCycle && review.current()) stepReviewFile(event, body.current, keymap,
+          forward => browse((current.file + files.length + (forward ? 1 : -1)) % files.length));
+      }}>
       <div className="review-turn-path" aria-live="polite"><bdi className="mono">{file.path}</bdi>
         <span className="muted tabular">
           {edits.length === 1 && edit.kind + ' · '}
@@ -128,7 +139,8 @@ function SavedEdits({ review, workspace, find }: {
         </span>
       </div>
       {!entry || !edit.current() ? <div role="status">This saved edit is unavailable.</div> :
-        page ? <div className="diff-view" key={[current.file, current.edit, current.page].join('-')}>
+        page ? <div className="review-diff diff-view" data-review-wrap={layout.wrapped}
+          key={[current.file, current.edit, current.page].join('-')}>
           <section className="diff-file">
             <DiffHunkView hunk={page.hunk} numbered={page.numbered}
               marks={matching ? find.position?.marks : undefined} />
@@ -138,7 +150,8 @@ function SavedEdits({ review, workspace, find }: {
   </>;
 }
 
-export function ReviewTurn({ children, review, workspace, expanded, expand, close, keymap, readingKeys }: {
+export function ReviewTurn({ children, review, workspace, expanded, expand, close, keymap, readingKeys, layout }: {
+  layout: ReviewWrapControl;
   children: ReactNode;
   review: SavedReviewTurn | null;
   workspace: string;
@@ -184,7 +197,8 @@ export function ReviewTurn({ children, review, workspace, expanded, expand, clos
           {expanded ? <Minimize2 size={14} aria-hidden /> : <Maximize2 size={14} aria-hidden />}
         </button>
       </div>
-      {saved ? <SavedEdits review={saved} workspace={workspace} find={find} /> :
+      {saved ? <SavedEdits review={saved} workspace={workspace} find={find} keymap={keymap}
+        readingKeys={readingKeys} layout={layout} /> :
         <div className="review-empty" role="status">No verified edits are available for the last prompt.</div>}
     </section>
   );

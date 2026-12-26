@@ -717,7 +717,16 @@ fn filtered_list(
         let selected = start + i == filter.cursor;
         let prefix = if selected { "›" } else { " " };
         let label = if let Some(picker) = bases {
-            format!("{prefix} {}", picker.items[index].label)
+            let row = &picker.items[index];
+            let mut label = format!("{prefix} {}", row.label);
+            // Keep the exact name selectable at the same widths as before.
+            let badge = " · automatic";
+            if row.resolved
+                && Span::raw(&label).width() + Span::raw(badge).width() <= usize::from(inner.width)
+            {
+                label.push_str(badge);
+            }
+            label
         } else {
             let file = &menu.files[index];
             format!("{prefix} {} {} {}", index + 1, marker(file), file.path)

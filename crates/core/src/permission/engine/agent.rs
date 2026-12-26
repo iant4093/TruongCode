@@ -237,13 +237,30 @@ impl PermissionRequester for AgentPermissionRequester {
         &self,
         request: PermissionRequest,
     ) -> Result<PermissionDecision, PermissionError> {
-        let Some(effective) = self.override_for(request.action, &request.target) else {
-            return self.engine.request(request).await;
-        };
-        match effective {
-            PermissionEffect::Allow => Ok(PermissionDecision::Allow),
-            PermissionEffect::Deny => Ok(PermissionDecision::Deny),
-            PermissionEffect::Ask => self.engine.prompt(request).await,
+        self.request_reply(request, false)
+            .await
+            .map(|reply| reply.0)
+    }
+
+    async fn request_for_tool(
+        &self,
+        request: PermissionRequest,
+    ) -> Result<super::Reply, PermissionError> {
+        self.request_reply(request, true).await
+    }
+}
+
+impl AgentPermissionRequester {
+    async fn request_reply(
+        &self,
+        request: PermissionRequest,
+        for_tool: bool,
+    ) -> Result<super::Reply, PermissionError> {
+        match self.override_for(request.action, &request.target) {
+            None => self.engine.request_reply(request, for_tool).await,
+            Some(PermissionEffect::Allow) => Ok((PermissionDecision::Allow, None)),
+            Some(PermissionEffect::Deny) => Ok((PermissionDecision::Deny, None)),
+            Some(PermissionEffect::Ask) => self.engine.prompt_reply(request, for_tool).await,
         }
     }
 }

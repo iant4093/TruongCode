@@ -17,6 +17,9 @@ mod debug_channel;
 #[path = "mini_terminal/composer_drag.rs"]
 mod composer_drag;
 
+#[path = "mini_terminal/completion_choices.rs"]
+mod completion_choices;
+
 #[path = "mini_terminal/connect_draft.rs"]
 mod connect_draft;
 
@@ -67,6 +70,10 @@ mod mcp_list;
 mod mention_skills;
 #[path = "mini_terminal/overview.rs"]
 mod overview;
+#[path = "mini_terminal/permission_choices.rs"]
+mod permission_choices;
+#[path = "mini_terminal/permission_feedback.rs"]
+mod permission_feedback;
 #[path = "mini_terminal/permission_pointer.rs"]
 mod permission_pointer;
 #[path = "mini_terminal/picker_signals.rs"]

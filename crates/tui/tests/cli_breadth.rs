@@ -4614,4 +4614,209 @@ mod committed_review {
         );
         assert_success(&run(session.id).await, "valid unrestricted primary");
     }
+
+    fn branch_unavailable(output: &Output) {
+        assert_clean_failure(output, "unavailable branch", "Cannot compare this branch.");
+        assert_eq!(
+            stderr_of(output).trim(),
+            format!(
+                "error: {}",
+                opencode_tui::cli::committed::BRANCH_UNAVAILABLE
+            )
+        );
+        assert!(output.stdout.is_empty());
+    }
+
+    #[tokio::test]
+    async fn review_branch_does_not_substitute_a_denied_or_ambiguous_default() {
+        let env = feature();
+        let root = &env.workspace;
+        git(root, &["remote", "add", "origin", "."]);
+        git(
+            root,
+            &["update-ref", "refs/remotes/origin/main", "refs/heads/main"],
+        );
+        git(
+            root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        let args = ["review", "--source", "branch", "--json"];
+        let original_index = std::fs::read(root.join(".git/index")).unwrap();
+        let auto = env.run_json(&args, &[]).await;
+        assert_eq!(auto["base"], "origin/main");
+        assert_eq!(auto["bases"][0], "origin/main");
+        assert_eq!(auto["current_branch"], "feature");
+        assert!(find_file(&auto, "text.txt")["diff"]
+            .as_str()
+            .unwrap()
+            .contains("dirty marker"));
+        assert_eq!(find_file(&auto, "gone.txt")["status"], "deleted");
+        assert_eq!(find_file(&auto, "loose.txt")["status"], "added");
+        assert!(!auto.to_string().contains("never publish"));
+        assert!(!auto.to_string().contains("index marker"));
+
+        let oid = git(root, &["rev-parse", "refs/heads/main"]);
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let merge = format!("git merge-base {} {}", oid.trim(), head.trim());
+        for (action,pattern) in [
+            ("read",".git/refs/remotes/origin/main"),
+            ("glob","refs/heads/feature"),
+            ("read",".git/index"),
+            ("shell","git symbolic-ref --quiet refs/remotes/origin/HEAD"),
+            ("shell","git status --porcelain=v1 --ignore-submodules=all -z --untracked-files=all --no-renames -- ."),
+            ("shell",merge.as_str()),
+        ] {
+            env.set_global_config(&format!("[permissions]\n{action} = {{ '{pattern}' = 'deny' }}\n"));
+            branch_unavailable(&env.run(&args,&[]).await);
+        }
+        env.set_global_config(DEFAULT_GLOBAL_CONFIG);
+        git(root, &["branch", "origin/main", "HEAD"]);
+        let explicit = |name| [&args[..], &["--base", name]].concat();
+        for base in ["origin/main", "private-missing-name", "HEAD~1", " main "] {
+            branch_unavailable(&env.run(&explicit(base), &[]).await);
+        }
+        branch_unavailable(&env.run(&args, &[]).await);
+        let remote = env
+            .run_json(&explicit("refs/remotes/origin/main"), &[])
+            .await;
+        assert_eq!(remote["files"], auto["files"]);
+        let local = env.run_json(&explicit("refs/heads/origin/main"), &[]).await;
+        assert_ne!(remote["files"], local["files"]);
+        assert_eq!(local["base"], "refs/heads/origin/main");
+        assert!(!local.to_string().contains("gone.txt"));
+        env.set_global_config("[permissions]\nread = { '.git/refs/heads/origin/main' = 'deny' }\n");
+        branch_unavailable(&env.run(&explicit("origin/main"), &[]).await);
+        assert_eq!(
+            std::fs::read(root.join(".git/index")).unwrap(),
+            original_index
+        );
+        assert!(!env.db_path().exists());
+        assert_eq!(std::fs::read_dir(&env.state_home).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&env.data_home).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn review_branch_checks_both_rename_ends_and_the_explicit_primary_agent() {
+        let env = feature();
+        for (action, name) in [("read", "old/name.txt"), ("glob", "moved.txt")] {
+            env.set_global_config(&format!(
+                "[permissions]\n{action} = {{ '{name}' = 'deny' }}\n"
+            ));
+            let report = env
+                .run_json(&["review", "--source", "branch", "--json"], &[])
+                .await;
+            assert_eq!(find_file(&report, "gone.txt")["status"], "deleted");
+            for marker in [
+                "moved.txt",
+                "old/name.txt",
+                "rename marker",
+                "never publish",
+            ] {
+                assert!(!report.to_string().contains(marker), "{marker}");
+            }
+        }
+        env.set_global_config(DEFAULT_GLOBAL_CONFIG);
+        let run = async |id: Uuid| {
+            env.run(
+                &["review", &id.to_string(), "--source", "branch", "--json"],
+                &[],
+            )
+            .await
+        };
+        branch_unavailable(&run(Uuid::new_v4()).await);
+        assert!(!env.db_path().exists());
+        let session = env.seed_session("Feature", TEST_MODEL);
+        let foreign = env.seed_session_in("Foreign", TEST_MODEL, "/foreign-private-marker");
+        branch_unavailable(&run(foreign.id).await);
+        assert_success(&run(session.id).await, "matching primary");
+        let db = env.open_repository();
+        db.set_session_archived(session.id, true).unwrap();
+        branch_unavailable(&run(session.id).await);
+        db.set_session_archived(session.id, false).unwrap();
+        env.write_workspace_file(".opencode/agents/locked.md","---\ndescription: Restricted\nmode: primary\npermission:\n  shell: deny\n---\nprivate prompt\n");
+        db.set_session_agent(session.id, Some("locked")).unwrap();
+        branch_unavailable(&run(session.id).await);
+    }
+
+    #[tokio::test]
+    async fn review_branch_preserves_the_nested_scope_and_respects_real_metadata_denials() {
+        let env = CliEnv::new();
+        let root = &env.workspace;
+        git(root, &["init", "-q", "-b", "main"]);
+        env.write_workspace_file("pkg/visible.txt", "before\n");
+        env.write_workspace_file("pkg/secure/hidden.txt", "outside\n");
+        env.write_workspace_file("sibling.txt", "private sibling\n");
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "base"]);
+        git(root, &["checkout", "-qb", "feature"]);
+        env.write_workspace_file("pkg/visible.txt", "after\n");
+        env.write_workspace_file("pkg/secure/hidden.txt", "private nested\n");
+        env.write_workspace_file("sibling.txt", "private sibling changes\n");
+        env.write_workspace_file("pkg/fresh.txt", "new scoped file\n");
+        let run = async || {
+            env.command(&["review", "--source", "branch", "--json"])
+                .current_dir(root.join("pkg"))
+                .output()
+                .await
+                .unwrap()
+        };
+        env.set_global_config("[permissions]\nread = { 'pkg/secure' = 'deny' }\n");
+        let observed = run().await;
+        assert_success(&observed, "scoped comparison");
+        let report: Value = serde_json::from_slice(&observed.stdout).unwrap();
+        assert_eq!(report["base"], "main");
+        assert_eq!(report["totals"]["files"], 2);
+        assert!(find_file(&report, "visible.txt")["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+after"));
+        assert!(find_file(&report, "fresh.txt")["diff"]
+            .as_str()
+            .unwrap()
+            .contains("new scoped file"));
+        for marker in ["sibling", "pkg/", "private nested", "hidden.txt"] {
+            assert!(!stdout_of(&observed).contains(marker), "{marker}");
+        }
+        let absolute = normalize_path(&root.join(".git/refs/heads/main"));
+        for name in [".git/HEAD", "../.git/HEAD", &absolute] {
+            env.set_global_config(&format!("[permissions]\nread = {{ '{name}' = 'deny' }}\n"));
+            branch_unavailable(&run().await);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_branch_omits_linked_files_and_rejects_redirected_metadata() {
+        use std::os::unix::fs::symlink;
+        let env = feature();
+        let root = &env.workspace;
+        let outside = env.root.path().join("private-target");
+        std::fs::write(&outside, "never show target\n").unwrap();
+        std::fs::hard_link(&outside, root.join("hard.txt")).unwrap();
+        symlink(&outside, root.join("linked.txt")).unwrap();
+        let args = ["review", "--source", "branch", "--json"];
+        let report = env.run_json(&args, &[]).await;
+        assert_eq!(find_file(&report, "loose.txt")["status"], "added");
+        for hidden in [
+            "hard.txt",
+            "linked.txt",
+            "private-target",
+            "never show target",
+        ] {
+            assert!(!report.to_string().contains(hidden), "{hidden}");
+        }
+        let marker = root.join(".git/index");
+        let kept = env.root.path().join("elsewhere");
+        std::fs::rename(&marker, &kept).unwrap();
+        symlink(&kept, &marker).unwrap();
+        branch_unavailable(&env.run(&args, &[]).await);
+        assert_eq!(
+            std::fs::read_to_string(outside).unwrap(),
+            "never show target\n"
+        );
+    }
 }

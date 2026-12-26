@@ -76,6 +76,7 @@ struct Approved {
     plan: Plan,
     digest: blake3::Hash,
     context_paths: std::collections::HashSet<blake3::Hash>,
+    committed_paths: std::collections::HashSet<blake3::Hash>,
     images: image::Images,
 }
 
@@ -93,18 +94,33 @@ fn identity(session: &SessionRecord) -> Chat {
 
 // A moved branch can have exactly the same patch. Retain its native
 // checkout and commit identities separately from the wire digest.
-struct Committed {
+struct Comparison {
     agent: Option<String>,
     live_rules: Vec<opencode_core::PermissionRule>,
     receipt: std::sync::OnceLock<committed::Receipt>,
 }
 
+struct Working {
+    paths: opencode_integrations::config::ConfigPaths,
+    agent: Option<String>,
+    live_rules: Vec<opencode_core::PermissionRule>,
+    receipt: std::sync::OnceLock<committed::WorkingReceipt>,
+}
+
 fn agent(runtime: &Runtime, target: Option<Chat>) -> Result<Option<String>, String> {
+    owner_agent(runtime, target, &runtime.workspace_key)
+}
+
+fn owner_agent(
+    runtime: &Runtime,
+    target: Option<Chat>,
+    workspace: &str,
+) -> Result<Option<String>, String> {
     let Some((id, created)) = target else {
         return Ok(None);
     };
     let (current, name) =
-        committed::owner(&runtime.repository, &runtime.workspace_key, id).map_err(|_| CHANGED)?;
+        committed::owner(&runtime.repository, workspace, id).map_err(|_| CHANGED)?;
     if current != created {
         return Err(CHANGED.into());
     }
@@ -125,7 +141,8 @@ struct Plan {
     base: Option<String>,
     ignore_whitespace: bool,
     request: Option<Uuid>,
-    committed: Option<Arc<Committed>>,
+    comparison: Option<Arc<Comparison>>,
+    working: Option<Arc<Working>>,
 }
 
 fn git_marker(root: &Path, source: ReviewSource) -> Result<Option<String>, String> {
@@ -163,6 +180,7 @@ impl Plan {
                 ))
             }
         };
+        let compares_base = matches!(source, ReviewSource::Branch | ReviewSource::Committed);
         if source == ReviewSource::Session && ignore_whitespace {
             return Err(
                 "Ignore whitespace applies to Uncommitted, Branch and Committed reviews.".into(),
@@ -171,7 +189,7 @@ impl Plan {
         let requested = session_id
             .map(|raw| {
                 Uuid::parse_str(raw.trim()).map_err(|err| {
-                    if source == ReviewSource::Committed {
+                    if compares_base {
                         CHANGED.to_owned()
                     } else {
                         format!("invalid session id `{raw}`: {err}")
@@ -193,11 +211,11 @@ impl Plan {
                 .clone()
                 .ok_or_else(|| state.unavailable_error())?;
             let displayed = state.session.as_ref().map(identity);
-            if source == ReviewSource::Committed {
+            if source != ReviewSource::Session {
                 state.check_local_root(&runtime).map_err(|_| CHANGED)?;
-                if requested.is_some() && requested != displayed.map(|chat| chat.0) {
-                    return Err(CHANGED.into());
-                }
+            }
+            if compares_base && requested.is_some() && requested != displayed.map(|chat| chat.0) {
+                return Err(CHANGED.into());
             }
             let request = if let Some(expected) = expected_workspace {
                 if expected.is_empty()
@@ -245,8 +263,8 @@ impl Plan {
             target = Some(identity(&row));
             workspace = row.workspace_path;
         }
-        let committed = if source == ReviewSource::Committed {
-            Some(Arc::new(Committed {
+        let comparison = if compares_base {
+            Some(Arc::new(Comparison {
                 agent: agent(&runtime, target)?,
                 live_rules: runtime.permission_engine.rules(),
                 receipt: std::sync::OnceLock::new(),
@@ -255,8 +273,27 @@ impl Plan {
             None
         };
         let root = Path::new(&workspace);
+        let working = if source == ReviewSource::Uncommitted {
+            // Legacy read-only requests may target another session's
+            // repository. Never use the current project's rules in place
+            // of the selected project's own config and agent restrictions.
+            let canonical =
+                opencode_tui::runtime::canonicalize_workspace(root).map_err(|_| CHANGED)?;
+            if opencode_core::normalize_path(&canonical) != workspace {
+                return Err(CHANGED.into());
+            }
+            Some(Arc::new(Working {
+                paths: super::relocated_paths(&runtime.loaded.paths, &canonical),
+                agent: owner_agent(&runtime, target, &workspace)?,
+                live_rules: runtime.permission_engine.rules(),
+                receipt: std::sync::OnceLock::new(),
+            }))
+        } else {
+            None
+        };
         Ok(Self {
-            committed,
+            comparison,
+            working,
             runtime: Arc::downgrade(&runtime),
             runner,
             document,
@@ -266,9 +303,7 @@ impl Plan {
             marker: git_marker(root, source)?,
             workspace,
             source,
-            base: base
-                .filter(|_| matches!(source, ReviewSource::Branch | ReviewSource::Committed))
-                .map(str::to_owned),
+            base: base.filter(|_| compares_base).map(str::to_owned),
             ignore_whitespace,
             request,
         })
@@ -298,11 +333,20 @@ impl Plan {
         {
             return Err(CHANGED.into());
         }
-        if let Some(committed) = &self.committed {
-            if committed.agent != agent(runtime, self.target)?
-                || committed.live_rules != runtime.permission_engine.rules()
-                || committed.receipt.get().is_some_and(|receipt| {
-                    !receipt.current(&runtime.loaded.paths, committed.agent.as_deref())
+        if let Some(comparison) = &self.comparison {
+            if comparison.agent != agent(runtime, self.target)?
+                || comparison.live_rules != runtime.permission_engine.rules()
+                || comparison.receipt.get().is_some_and(|receipt| {
+                    !receipt.current(&runtime.loaded.paths, comparison.agent.as_deref())
+                })
+            {
+                return Err(CHANGED.into());
+            }
+        } else if let Some(working) = &self.working {
+            if working.agent != owner_agent(runtime, self.target, &self.workspace)?
+                || working.live_rules != runtime.permission_engine.rules()
+                || working.receipt.get().is_some_and(|receipt| {
+                    !receipt.current(&working.paths, working.agent.as_deref())
                 })
             {
                 return Err(CHANGED.into());
@@ -323,6 +367,25 @@ impl Plan {
         Ok(())
     }
 
+    fn policies(
+        &self,
+        runtime: &Runtime,
+    ) -> Result<Vec<Arc<dyn opencode_core::PermissionRequester>>, String> {
+        let mut policies: Vec<Arc<dyn opencode_core::PermissionRequester>> =
+            vec![runtime.permission_engine.clone()];
+        if let Some(runner) = &self.runner {
+            policies.push(
+                runner
+                    .upgrade()
+                    .ok_or(CHANGED)?
+                    .config()
+                    .permission_requester
+                    .clone(),
+            );
+        }
+        Ok(policies)
+    }
+
     async fn read(&self, app: &AppRuntime) -> Result<SessionReview, String> {
         let runtime = self.runtime.upgrade().ok_or(CHANGED)?;
         self.valid_display(app, &*app.inner.lock().await)?;
@@ -336,33 +399,27 @@ impl Plan {
                 .review_session(id)
                 .await
                 .map_err(|error| format!("failed to review session changes: {error}"))
-        } else if let Some(committed) = self.committed.clone() {
-            let mut policies: Vec<Arc<dyn opencode_core::PermissionRequester>> =
-                vec![runtime.permission_engine.clone()];
-            if let Some(runner) = &self.runner {
-                policies.push(
-                    runner
-                        .upgrade()
-                        .ok_or(CHANGED)?
-                        .config()
-                        .permission_requester
-                        .clone(),
-                );
-            }
+        } else if let Some(comparison) = self.comparison.clone() {
+            let policies = self.policies(&runtime)?;
+            let compare = if self.source == ReviewSource::Branch {
+                committed::read_branch
+            } else {
+                committed::read
+            };
             let runtime = runtime.clone();
             let base = self.base.clone();
             let ignore_whitespace = self.ignore_whitespace;
             tokio::task::spawn_blocking(move || {
-                let (review, receipt) = committed::read(
+                let (review, receipt) = compare(
                     &runtime.loaded.paths,
                     id,
                     base.as_deref(),
                     opencode_storage::git_review::GitReviewOptions { ignore_whitespace },
-                    committed.agent.as_deref(),
+                    comparison.agent.as_deref(),
                     runtime.events.clone(),
                     policies,
                 )?;
-                if committed
+                if comparison
                     .receipt
                     .get()
                     .is_some_and(|first| first != &receipt)
@@ -371,34 +428,59 @@ impl Plan {
                 }
                 // The initial plan stays private until this read completes.
                 // Every subsequent read must produce the same receipt.
-                committed.receipt.get_or_init(|| receipt);
+                comparison.receipt.get_or_init(|| receipt);
                 Ok(review)
             })
             .await
             .map_err(|_| CHANGED)?
         } else {
-            let workspace = self.workspace.clone();
-            let source = self.source;
-            let base = self.base.clone();
+            let working = self.working.clone().ok_or(CHANGED)?;
+            let policies = self.policies(&runtime)?;
             let ignore_whitespace = self.ignore_whitespace;
+            let events = runtime.events.clone();
             tokio::task::spawn_blocking(move || {
-                opencode_storage::git_review::review_git_changes_with_options(
-                    Path::new(&workspace),
+                let (review, receipt) = committed::read_worktree(
+                    &working.paths,
                     id,
-                    source,
-                    base.as_deref(),
                     opencode_storage::git_review::GitReviewOptions { ignore_whitespace },
-                )
+                    working.agent.as_deref(),
+                    events,
+                    policies,
+                )?;
+                if working.receipt.get().is_some_and(|first| first != &receipt) {
+                    return Err(CHANGED.into());
+                }
+                working.receipt.get_or_init(|| receipt);
+                Ok(review)
             })
             .await
-            .map_err(|error| format!("failed to review changes: {error}"))?
-            .map_err(|error| match error {
-                opencode_core::snapshot::SnapshotError::Other(message) => message,
-                other => format!("failed to review changes: {other}"),
-            })
+            .map_err(|_| CHANGED)?
         };
         #[cfg(test)]
         app.run_review_read_hook().await;
+        if review.is_ok() && self.source != ReviewSource::Session {
+            // Saved denials can change while the command is in flight.
+            // Verify the original arguments without holding app locks.
+            let policies = self.policies(&runtime)?;
+            let comparison = self.comparison.clone();
+            let working = self.working.clone();
+            let allowed = tokio::task::spawn_blocking(move || match (comparison, working) {
+                (Some(item), None) => item
+                    .receipt
+                    .get()
+                    .is_some_and(|receipt| receipt.commands_permitted(&policies)),
+                (None, Some(item)) => item
+                    .receipt
+                    .get()
+                    .is_some_and(|receipt| receipt.commands_permitted(&policies)),
+                _ => false,
+            })
+            .await
+            .map_err(|_| CHANGED)?;
+            if !allowed {
+                return Err(CHANGED.into());
+            }
+        }
         if !pin.is_current() {
             return Err(CHANGED.into());
         }
@@ -422,13 +504,40 @@ impl Plan {
         tokio::task::spawn_blocking(move || {
             let runtime = plan.runtime.upgrade().ok_or(CHANGED)?;
             let saved = write_review_patch_guarded(&path, &patch.text, || {
-                let state = app.inner.blocking_lock();
-                plan.valid_display(&app, &state)?;
-                if reservation.is_some_and(|id| id != state.review_export.reservation) {
-                    return Err(CHANGED.into());
+                let validate = || -> Result<_, String> {
+                    let state = app.inner.blocking_lock();
+                    plan.valid_display(&app, &state)?;
+                    if reservation.is_some_and(|id| id != state.review_export.reservation) {
+                        return Err(CHANGED.into());
+                    }
+                    plan.valid_source(&runtime)?;
+                    Ok(state)
+                };
+                if let Some(comparison) = &plan.comparison {
+                    // Recheck HEAD and the exact base around the destination
+                    // write. Never hold the app lock across a Git command.
+                    drop(validate()?);
+                    let receipt = comparison.receipt.get().ok_or(CHANGED)?;
+                    if !receipt.revision_current(
+                        &runtime.loaded.paths,
+                        comparison.agent.as_deref(),
+                        runtime.events.clone(),
+                        plan.policies(&runtime)?,
+                    ) {
+                        return Err(CHANGED.into());
+                    }
+                } else if let Some(working) = &plan.working {
+                    drop(validate()?);
+                    if !working.receipt.get().ok_or(CHANGED)?.revision_current(
+                        &working.paths,
+                        working.agent.as_deref(),
+                        runtime.events.clone(),
+                        plan.policies(&runtime)?,
+                    ) {
+                        return Err(CHANGED.into());
+                    }
                 }
-                plan.valid_source(&runtime)?;
-                Ok(state)
+                validate()
             })?;
             Ok(ReviewPatchExport {
                 path: saved.to_string_lossy().into_owned(),
@@ -490,6 +599,7 @@ impl AppRuntime {
         if review_ticket.is_some() {
             let digest = digest(&review)?;
             let context_paths = context::approved_paths(&review, plan.ignore_whitespace);
+            let committed_paths = context::committed_paths(&review, plan.ignore_whitespace);
             let images = if source == "uncommitted" && base.is_none() && !ignore_whitespace {
                 image::approved_images(&plan, &review).await
             } else {
@@ -501,6 +611,7 @@ impl AppRuntime {
                 plan,
                 digest,
                 context_paths,
+                committed_paths,
                 images,
             }));
         }

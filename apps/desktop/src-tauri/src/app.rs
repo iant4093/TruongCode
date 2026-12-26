@@ -109,6 +109,7 @@ pub(crate) mod jobs;
 mod language_servers;
 pub(crate) mod markdown_export;
 pub(crate) mod opencode_settings;
+mod permission_feedback;
 pub(crate) mod permission_settings;
 pub(crate) mod project_approvals;
 pub(crate) mod recording_export;
@@ -9540,13 +9541,14 @@ impl AppRuntime {
     /// T68: source-aware review — session snapshots (default), the Git working
     /// tree ("uncommitted"), the working tree since a base ref ("branch"),
     /// or the commits from a branch merge base to HEAD ("committed").
-    /// The committed source stays on the active project, checks both sides
-    /// of renames and pins the checkout and compared commits for export.
+    /// Branch and Committed stay on the active project, check both sides
+    /// of renames and pin the checkout and compared commits for export.
     ///
     /// * Session compares the same snapshot baseline as review_session.
     /// * `uncommitted` / `branch` run read-only Git commands against the
     ///   reviewed session's workspace (or the active runtime's workspace when
-    ///   no session is active). `base` is only used by `branch`; an invalid
+    ///   no session is active). Only Branch and Committed accept an exact
+    ///   base branch or select the detected default. An invalid
     ///   source, malformed/unknown session id, missing Git or non-repository
     ///   workspace are clean `String` errors. No command mutates the checkout
     ///   or index (see `opencode_storage::git_review`).

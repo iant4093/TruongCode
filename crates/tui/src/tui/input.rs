@@ -529,6 +529,7 @@ impl AppState {
             && self.prompt_available()
         {
             if self.picker_barrier || self.clipboard_barrier || self.context_paint_pending() {
+                self.suppress_repeat = true;
                 return Vec::new();
             }
             if self.composer.clipboard_command() {

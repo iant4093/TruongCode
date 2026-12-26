@@ -18,6 +18,7 @@ pub(in crate::tui) struct Labels {
     pub(in crate::tui) panel: Rect,
     rows: Vec<(Rect, Target)>,
     abbreviated: Vec<(Rect, Target)>,
+    arguments: Option<Target>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -117,7 +118,16 @@ impl Labels {
             panel,
             rows: Vec::new(),
             abbreviated: Vec::new(),
+            arguments: None,
         }
+    }
+    pub(in crate::tui) fn offer_arguments(
+        &mut self,
+        position: usize,
+        index: usize,
+        command: &SlashCommand,
+    ) {
+        self.arguments = Target::new(position, index, command);
     }
     pub(in crate::tui) fn add_path(
         &mut self,
@@ -161,6 +171,11 @@ struct Owner {
 
 impl Owner {
     fn capture(host: &Host) -> Option<Self> {
+        host.state.view.mouse_capture.then_some(())?;
+        Self::completion(host)
+    }
+
+    fn completion(host: &Host) -> Option<Self> {
         let state = &host.state;
         let chars = state.composer.chars();
         let (query, count, file_stamp) = match &state.overlay {
@@ -180,7 +195,6 @@ impl Owner {
             _ => return None,
         };
         if !state.prompt_available()
-            || !state.view.mouse_capture
             || state.leader_pending()
             || state.selection.active()
             || state.debug.panel
@@ -226,6 +240,40 @@ impl PartialEq for Owner {
     }
 }
 
+// Only the direct keyboard path can extend this chain. A paste, history,
+// programmatic draft, undo or even an identical replacement loses it.
+#[derive(Debug)]
+pub(in crate::tui) struct Typed {
+    owner: Owner,
+    revision: Weak<()>,
+    painted: Option<(Size, Target)>,
+}
+
+impl Typed {
+    pub(in crate::tui) fn matches(&self, state: &AppState) -> bool {
+        self.revision.ptr_eq(&state.composer.projection_revision())
+            && state.session_id == Some(self.owner.tab.id)
+            && state
+                .tabs
+                .find(self.owner.tab.id)
+                .is_some_and(|tab| tab.identity() == self.owner.tab)
+    }
+
+    fn current(&self, host: &Host) -> bool {
+        self.matches(&host.state) && Owner::completion(host).as_ref() == Some(&self.owner)
+    }
+
+    pub(super) fn clear_paint(&mut self) {
+        self.painted = None;
+    }
+
+    pub(super) fn check_size(&mut self, screen: Size) {
+        if self.painted.is_some_and(|(prior, _)| prior != screen) {
+            self.painted = None;
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct Frame {
     screen: Size,
@@ -261,7 +309,103 @@ impl Pointer {
 }
 
 impl Host {
+    fn accepts_command_input(&self) -> bool {
+        self.state.accepts_command_input()
+            && self.active_job.is_none()
+            && !self.completion_pointer.waiting
+            && self.completion_pointer.choice.is_none()
+    }
+
+    pub(super) fn command_stroke(&self, key: KeyEvent) -> Option<usize> {
+        if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+            return None;
+        }
+        let len = self.state.composer.chars().len();
+        if len == 0
+            && key.code == KeyCode::Char('/')
+            && self.state.overlay.is_none()
+            && self.accepts_command_input()
+        {
+            return Some(1);
+        }
+        if !self.state.command_input.as_deref()?.current(self) || !self.accepts_command_input() {
+            return None;
+        }
+        match key.code {
+            KeyCode::Char('a'..='z' | '0'..='9' | '-' | '_') => Some(len + 1),
+            KeyCode::Backspace if len > 1 => Some(len - 1),
+            KeyCode::Up | KeyCode::Down => Some(len),
+            _ => None,
+        }
+    }
+
+    pub(super) fn remember_command(&mut self, key: KeyEvent, expected: Option<usize>) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        self.state.command_input = None;
+        let chars = self.state.composer.chars();
+        if expected != Some(chars.len())
+            || matches!(key.code,KeyCode::Char(ch) if chars.last() != Some(&ch))
+            || !matches!(self.state.overlay, Overlay::Slash { .. })
+            || !self.accepts_command_input()
+        {
+            return;
+        }
+        if let Some(owner) = Owner::completion(self) {
+            self.state.command_input = Some(Box::new(Typed {
+                owner,
+                revision: self.state.composer.projection_revision(),
+                painted: None,
+            }));
+        }
+    }
+
+    fn invocation_name(&self) -> Option<String> {
+        let typed = self.state.command_input.as_deref()?;
+        let (_, row) = typed.painted?;
+        let Source::Command(index) = row.source else {
+            return None;
+        };
+        if !self.accepts_command_input()
+            || !typed.current(self)
+            || Target::selection(&self.state) != Some(row.position)
+            || Target::at(&self.state, row.position) != Some(row)
+        {
+            return None;
+        }
+        let command = self.state.argument_choice(index)?;
+        let definition = self.runtime.loaded.commands.get(&command.name)?;
+        if SlashCommand::from_definition(definition) != *command || !self.directory_owner() {
+            return None;
+        }
+        let protection =
+            super::excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()?;
+        if [&command.name, &command.description]
+            .into_iter()
+            .chain(&command.hint)
+            .chain(&command.agent)
+            .chain(&command.model)
+            .chain(&command.template)
+            .any(|s| {
+                crate::tui::editor::validate(s, &protection).is_err()
+                    || protection.contains_diff_value(s)
+            })
+        {
+            return None;
+        }
+        Some(format!("/{} ", command.name))
+    }
+
     pub(super) fn paint_completions(&mut self, screen: Size) {
+        if let Some(typed) = self.state.command_input.as_mut() {
+            typed.painted = self
+                .state
+                .completion_labels
+                .as_ref()
+                .and_then(|labels| labels.arguments)
+                .map(|row| (screen, row));
+        }
         let Some(selected) = Target::selection(&self.state) else {
             self.completion_pointer = Pointer::default();
             return;
@@ -399,7 +543,21 @@ impl Host {
         // the completion list. Its own fresh-key policy takes priority.
         if !self.state.prompt_available() {
             self.completion_pointer.invalidate();
+            self.state.command_input = None;
             return false;
+        }
+        if key.code == KeyCode::Right && key.kind == KeyEventKind::Press && key.modifiers.is_empty()
+        {
+            if let Some(prefix) = self.invocation_name() {
+                let end = self.state.composer.chars().len();
+                self.state.composer.replace_token(0, end, &prefix);
+                self.state.close_overlay();
+                self.state.command_input = None;
+                self.state.picker_barrier = true;
+                self.state.suppress_repeat = true;
+                self.completion_pointer = Pointer::default();
+                return true;
+            }
         }
         // A paste or editor key can dismiss the palette before the frame.
         // Don't let an already-buffered submit fall through to the draft.

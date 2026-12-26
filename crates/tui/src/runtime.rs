@@ -514,6 +514,23 @@ impl PermissionRequester for DenialRecordingRequester {
         }
         Ok(decision)
     }
+
+    async fn request_for_tool(
+        &self,
+        request: PermissionRequest,
+    ) -> Result<
+        (
+            PermissionDecision,
+            Option<opencode_core::permission::engine::PermissionFeedback>,
+        ),
+        PermissionError,
+    > {
+        let reply = self.inner.request_for_tool(request).await?;
+        if reply.0 == PermissionDecision::Deny {
+            self.tracker.record_denial();
+        }
+        Ok(reply)
+    }
 }
 
 /// One resolved custom subagent (T52): the loaded `.opencode/agents/*.md`
@@ -1361,6 +1378,18 @@ impl Runtime {
         let secrets = self.env_secret_provider.clone();
         let auth = self.loaded.auth_store();
         move || text_check(secrets.as_deref()?, &auth)
+    }
+
+    /// Validate the exact bounded text at the point of delivery. Re-read
+    /// current secrets, inactive profiles and provider key variables. Refuse
+    /// changed text instead of silently rewriting a user's instruction.
+    pub fn permission_feedback(
+        &self,
+        text: &str,
+    ) -> Option<opencode_core::permission::engine::PermissionFeedback> {
+        let note = opencode_core::permission::engine::PermissionFeedback::parse(text)?;
+        let check = reference_text_check(&self.loaded.paths)?;
+        (check(text) && self.can_forward_verbatim(note.as_str())).then_some(note)
     }
 
     /// Handoff previews and forwarded prompts must be safe to display and

@@ -152,7 +152,7 @@ pub(in crate::tui) fn directory_id(path: &Path) -> Result<DirectoryId> {
 
 // Rebind only project-scoped paths. Global config, auth, data and the model
 // catalog may have been supplied explicitly by the caller.
-fn project_paths(trusted: &ConfigPaths, path: &Path) -> ConfigPaths {
+pub(super) fn project_paths(trusted: &ConfigPaths, path: &Path) -> ConfigPaths {
     let project = ConfigPaths::from_roots("", "", path);
     ConfigPaths {
         workspace_root: project.workspace_root,

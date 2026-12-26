@@ -381,6 +381,8 @@ pub(in crate::tui) mod attachment_pointer;
 mod background_pointer;
 pub(in crate::tui) mod composer_pointer;
 pub(in crate::tui) mod paste_pointer;
+mod permission_choices;
+mod permission_feedback;
 mod permission_pointer;
 mod session_pointer;
 pub(in crate::tui) mod skill_pointer;
@@ -1254,7 +1256,7 @@ impl Host {
     /// The normal key handlers still own that input, including immediate
     /// cancellation. The next stage (or page) must earn its own fresh key.
     fn awaiting_confirmation_frame(&self) -> bool {
-        if self.state.terminals.waiting() {
+        if self.note_captures_input() || self.state.terminals.waiting() {
             return true;
         }
         // Only lists can paint a pointer target. Rename and delete replace
@@ -1596,6 +1598,7 @@ impl Host {
                         .painted(completed.area.as_size(), &self.state);
                     self.request_session_image();
                 }
+                self.state.note_barrier = false;
                 self.state.terminals.painted_chat();
                 // Mini's replay limit only affects loading history. A live turn in
                 // its private screen can still publish anonymous activity.
@@ -1706,6 +1709,14 @@ impl Host {
                             // PTY input is admitted only here, from the real
                             // foreground reader. CLI prompts and synthetic
                             // chat actions never pass through this route.
+                            if self.note_captures_input() && matches!(event,Event::Key(_)|Event::Mouse(_)|Event::Paste(_)){
+                                let physical=terminal.size()?;
+                                if let Some(note)=&mut self.state.permission_note{
+                                    if note.painted!=Some(physical){ note.painted=None; }
+                                }
+                                dirty|=self.handle_terminal_event(event).await;
+                                continue;
+                            }
                             if self.state.terminals.private()
                                 && self.terminal_input(&event, terminal.size()?, mouse_capture) {
                                 self.state.goal_hint = None;
@@ -1714,6 +1725,11 @@ impl Host {
                                 }
                                 dirty = true;
                                 continue;
+                            }
+                            if matches!(event, Event::Key(crossterm::event::KeyEvent{code:crossterm::event::KeyCode::Right,..})) {
+                                if let Some(typed) = self.state.command_input.as_mut() {
+                                    typed.check_size(terminal.size()?);
+                                }
                             }
                             if self.state.overlay.is_completion()
                                 && matches!(event, Event::Mouse(_) | Event::Key(crossterm::event::KeyEvent{code:crossterm::event::KeyCode::Enter|crossterm::event::KeyCode::Tab,..}))
@@ -2516,6 +2532,15 @@ impl Host {
             Event::FocusGained => self.state.directory_blurred = false,
             _ => {}
         }
+        if self.note_captures_input() {
+            if matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
+                self.handle_note_event(event);
+                return true;
+            }
+            if let Some(note) = &mut self.state.permission_note {
+                note.painted = None;
+            }
+        }
         let retired = if matches!(
             event,
             Event::FocusLost | Event::FocusGained | Event::Resize(..)
@@ -2541,6 +2566,15 @@ impl Host {
             self.typed_shell = None;
         }
         use crossterm::event::MouseEventKind;
+        if matches!(event, Event::Resize(_, _)) {
+            if let Some(typed) = self.state.command_input.as_mut() {
+                typed.clear_paint();
+            }
+        } else if !matches!(event, Event::Key(_))
+            && !matches!(event, Event::Mouse(mouse) if mouse.kind==MouseEventKind::Moved)
+        {
+            self.state.command_input = None;
+        }
         // Any other input or earlier consumer (including a transcript
         // selection) breaks a background gesture, even between frames.
         let background = self.background_pointer.take();
@@ -2564,6 +2598,9 @@ impl Host {
         ) {
             self.completion_pointer.invalidate();
             self.state.composer.clear_file_selection();
+        }
+        if !matches!(event, Event::Key(_)) && self.state.permission_selection.take().is_some() {
+            self.state.painted_tool = None;
         }
         let permission_press = self
             .state
@@ -2928,6 +2965,14 @@ impl Host {
                     self.state.reject_question_answer();
                     return true;
                 }
+                if !selected
+                    && !clipboard
+                    && permission_press.is_none()
+                    && (Box::pin(self.permission_choice_key(key)).await
+                        || self.open_permission_note(key))
+                {
+                    return true;
+                }
                 if self.state.tool_grant_key(key) && !self.can_grant_tool() {
                     self.state.painted_tool = None;
                     return true;
@@ -3078,6 +3123,9 @@ impl Host {
                     && !self.state.busy
                     && self.state.composer.plain_queue_input()
                     && !self.state.has_files();
+                let stroke = (local && !selected && !clipboard && completion_press.is_none())
+                    .then(|| self.command_stroke(key))
+                    .flatten();
                 let effects = self
                     .state
                     .handle_platform_key(key, Instant::now(), windows, || {
@@ -3086,6 +3134,7 @@ impl Host {
                         }
                         excerpt_host::reference_protection(&self.runtime, &self.secret_store)
                     });
+                self.remember_command(key, stroke);
                 if direct_key
                     && key.code == crossterm::event::KeyCode::Char('!')
                     && self.state.user_shell == UserShell::Editing
@@ -6414,6 +6463,26 @@ impl Host {
         self.state.apply_event_with(&event, || {
             excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
         });
+        if let AgentEvent::PermissionRequested { request } = &event {
+            if request.session_id == self.session_id
+                && self.active_job.is_some()
+                && self
+                    .runtime
+                    .permission_engine
+                    .can_deny_with_feedback(request.id, self.session_id)
+            {
+                self.state.feedback_offer = self.active_job.map(|job| (request.id, job));
+            }
+        }
+        if let AgentEvent::PermissionResolved { request_id, .. } = &event {
+            if self
+                .state
+                .feedback_offer
+                .is_some_and(|(id, _)| id == *request_id)
+            {
+                self.state.feedback_offer = None;
+            }
+        }
         if refresh {
             self.refresh_turn_diff();
         }
@@ -7078,6 +7147,7 @@ mod tests {
     mod buffered;
     mod clipboard_image;
     mod clipboard_text;
+    mod completion_choices;
     mod credentials;
     mod debug;
     mod diagnostics;
@@ -7115,6 +7185,8 @@ mod tests {
     mod open_chat;
     mod palette;
     mod paste_pointer;
+    mod permission_choices;
+    mod permission_feedback;
     mod permission_pointer;
     mod permission_view;
     mod pins;

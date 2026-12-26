@@ -396,3 +396,115 @@ async fn replaced_repository_with_identical_review_does_not_inherit_a_save() {
     assert!(!host.destination().exists());
     host.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn working_tree_ipc_requires_exact_commands_at_open_and_after_the_save_dialog() {
+    use opencode_tui::cli::committed::WORKTREE_UNAVAILABLE;
+    let host = Workbench::start().await;
+    fs::write(host.destination(), "untouched").unwrap();
+    let root = &host.fixture.workspace;
+    let initial = host.fixture.read_workspace_file("opencode.toml");
+    let head = t68_git(root, &["rev-parse", "HEAD"]);
+    let index = fs::read(root.join(".git/index")).unwrap();
+    for reference in ["HEAD", head.as_str()] {
+        let command = format!(
+            "git diff --no-color --no-ext-diff --no-textconv --ignore-submodules=all \
+             -M -C --find-copies-harder --relative --unified=3 --src-prefix=a/ --dst-prefix=b/ \
+             {reference} -- app.txt"
+        );
+        let denied = format!("{initial}\n[permissions]\nshell = {{ '{command}' = 'deny' }}\n");
+        let first = host.review();
+        let wire = first.to_string();
+        for private in [&head, &command, "--no-textconv", "core.longpaths", "issued"] {
+            assert!(!wire.contains(private), "{private}");
+        }
+        let ticket = host.all(&first);
+        let config = root.join("opencode.toml");
+        host.runtime
+            .after_review_read(move || fs::write(config, denied).unwrap())
+            .await;
+        assert_eq!(
+            host.save(&ticket).unwrap_err(),
+            "The review changed. Refresh Review and try again."
+        );
+        host.assert_untouched();
+        let failure =
+            invoke_ipc(&host.main, "review_changes", host.query("uncommitted")).unwrap_err();
+        assert_eq!(failure, WORKTREE_UNAVAILABLE);
+        assert!(!failure.to_string().contains(reference));
+        host.fixture.write_workspace_file("opencode.toml", &initial);
+    }
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn working_tree_export_rejects_identical_content_after_head_moves_during_or_after_review() {
+    let host = Workbench::start().await;
+    fs::write(host.destination(), "untouched").unwrap();
+    let root = &host.fixture.workspace;
+    let old = t68_git(root, &["rev-parse", "HEAD"]);
+    let new = t68_git(
+        root,
+        &[
+            "-c",
+            "user.name=Review Test",
+            "-c",
+            "user.email=review@example.invalid",
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "same tree",
+        ],
+    );
+    assert_ne!(old, new);
+    let first = host.review();
+    let ticket = host.all(&first);
+    t68_git(root, &["update-ref", "refs/heads/main", &new]);
+    assert_eq!(
+        host.save(&ticket).unwrap_err(),
+        "The review changed. Refresh Review and try again."
+    );
+    host.assert_untouched();
+    let second = host.review();
+    assert_eq!(first["files"], second["files"]);
+    let ticket = host.all(&second);
+    let change = root.clone();
+    host.runtime
+        .after_review_read(move || {
+            t68_git(&change, &["update-ref", "refs/heads/main", &old]);
+        })
+        .await;
+    assert_eq!(
+        host.save(&ticket).unwrap_err(),
+        "The review changed. Refresh Review and try again."
+    );
+    host.assert_untouched();
+    assert_eq!(first["files"], host.review()["files"]);
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn working_tree_legacy_explicit_owner_obeys_the_target_projects_local_denials() {
+    let host = Workbench::start().await;
+    let root = host.fixture.add_workspace("distinct-repo");
+    let config = root.join("opencode.toml");
+    fs::write(
+        &config,
+        "[permissions]\nread = { 'private.txt' = 'deny' }\n",
+    )
+    .unwrap();
+    init_git_workspace(&root);
+    fs::write(root.join("private.txt"), "confidential contents\n").unwrap();
+    fs::write(root.join("public.txt"), "intentional visibility\n").unwrap();
+    let other = create_history_session(&host.fixture, &workspace_key(&root), "Different checkout");
+    let query = json!({"source":"uncommitted","sessionId":other});
+    let displayed = invoke_ipc(&host.main, "review_changes", query).unwrap();
+    assert!(displayed.get("review_ticket").is_none());
+    let wire = displayed.to_string();
+    assert!(wire.contains("intentional visibility"));
+    assert!(!wire.contains("private.txt") && !wire.contains("confidential contents"));
+    host.close().await;
+}

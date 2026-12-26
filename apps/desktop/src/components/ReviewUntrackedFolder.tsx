@@ -1,12 +1,14 @@
 import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { ArrowLeft, ChevronLeft, ChevronRight, FolderSearch, Maximize2, Minimize2 } from 'lucide-react';
 import { reviewUntrackedFolder, type SessionReview } from '../contract';
-import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
+import type { EffectiveKeymap } from '../lib/keymap';
+import { reviewFileKeys, stepReviewFile } from '../lib/reviewKeys';
 import { watchReviewFiles, type ReviewFileWatch } from '../lib/reviewCommentQuotes';
 import { unavailableUntracked, untrackedPath } from '../lib/reviewUntracked';
 import { isTauri } from '../lib/tauri';
 import { getContextMenuRequest } from './ContextMenu';
 import { DiffView } from './DiffView';
+import { ReviewWrap, type ReviewWrapControl } from './ReviewWrap';
 import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
 
 function blocked() {
@@ -98,6 +100,7 @@ interface Props {
   onExpandedChange: (value: boolean) => void;
   back: () => void;
   readingKeys?: boolean;
+  layout?: ReviewWrapControl;
   keymap?: EffectiveKeymap;
 }
 
@@ -107,6 +110,7 @@ type Result = { request: Request; review: SessionReview | null; stale?: boolean 
  * file actions, export, or fallback to a wider comparison on error. */
 export function ReviewUntrackedFolder({
   workspace, sessionId, initial, choices, refreshKey, reviewWatch, expanded, onExpandedChange, back, readingKeys, keymap,
+  layout,
 }: Props) {
   // An initial choice belongs to one open review. Even if React reuses
   // this component, a different owner cannot inherit a pending result.
@@ -115,7 +119,8 @@ export function ReviewUntrackedFolder({
   const [request, setRequest] = useState(initial);
   const [result, setResult] = useState<Result | null>(null);
   const [selected, setIndex] = useState(0);
-  const pane = useRef<HTMLDivElement>(null);
+  const localPane = useRef<HTMLDivElement>(null);
+  const pane = layout?.pane ?? localPane;
   const heading = useRef<HTMLButtonElement>(null);
   const pending = useRef<{ request: Request; promise: Promise<SessionReview | null> } | null>(null);
   const current = result?.request === request ? result : null;
@@ -130,6 +135,7 @@ export function ReviewUntrackedFolder({
   const match = files && destination ? files.indexOf(destination) : -1;
   const index = match >= 0 ? match : selected;
   const file = review?.files[index];
+  const canCycle = !!file && total > 1 && !readingKeys && !find.open;
   const searching = useRef(false);
 
   useLayoutEffect(() => {
@@ -218,20 +224,8 @@ export function ReviewUntrackedFolder({
       if (!event.repeat) back();
       return;
     }
-    if (!file || total < 2 || event.target !== pane.current || document.activeElement !== pane.current ||
-        readingKeys || (keymap && resolveKeymapAction(event, keymap)) ||
-        document.getSelection()?.isCollapsed === false) return;
-    const bracket = event.key === '[' || event.key === ']';
-    if (bracket || event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-      const view = pane.current;
-      if (!view || (!bracket && Array.from(view.querySelectorAll<HTMLElement>('.diff-lines, .diff-hunk-head, .diff-raw'))
-        .some(line => line.scrollWidth > line.clientWidth + 1))) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const forward = bracket ? event.key === ']' :
-        (event.key === 'ArrowRight') !== (getComputedStyle(view).direction === 'rtl');
-      if (!event.repeat || !bracket) browse((index + total + (forward ? 1 : -1)) % total);
-    }
+    if (canCycle) stepReviewFile(event, pane.current, keymap,
+      forward => browse((index + total + (forward ? 1 : -1)) % total));
   }
   return (
     <section className={'dock-panel review-panel review-untracked' + (expanded ? ' is-expanded' : '')}
@@ -273,17 +267,18 @@ export function ReviewUntrackedFolder({
             </select>
             <button type="button" className="icon-button review-action" aria-label="Next untracked file"
               disabled={total < 2} onClick={() => browse((index + 1) % total)}><ChevronRight size={15} /></button>
+            {file.diff && !file.binary && layout && <ReviewWrap layout={layout} />}
             <ReviewFindButton find={find} />
           </div>
           <ReviewFindBar find={find} partial={review.totals.truncated || review.files.some(row => row.binary)} />
           <div className="review-diff-pane" ref={pane} tabIndex={0} role="region" aria-label={'Untracked changes in ' + file.path}
-            aria-keyshortcuts={!readingKeys && total > 1 ? '[ ]' : undefined}>
+            {...(canCycle && reviewFileKeys)}>
             <div className="review-diff-head">
               <bdi className="review-diff-path mono" title={file.path}>{file.path}</bdi>
               {!file.binary && <span className="review-row-stats">+{file.additions}</span>}
             </div>
             {file.truncated && <div className="review-diff-truncated">This file’s preview is incomplete.</div>}
-            {file.diff ? <div key={file.path} className="review-diff">
+            {file.diff ? <div key={file.path} className="review-diff" data-review-wrap={layout?.wrapped}>
               <DiffView diff={file.diff} hideFileHeader findMarks={match >= 0 ? find.position?.marks : undefined} />
             </div> :
               <div className="review-state">{file.binary ? 'Binary file' : file.truncated ? 'Preview unavailable' : 'Empty file'}</div>}

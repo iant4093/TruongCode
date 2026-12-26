@@ -36,6 +36,7 @@ impl AppState {
                 }
             }
         }
+        self.permission_selection = None;
         self.permission_view = None;
         self.permission_layout = self.pending_permission.as_ref().map(|modal| Layout {
             request: modal.request.clone(),
@@ -80,12 +81,15 @@ impl AppState {
     /// Other consent flows (including remote instructions, delegated
     /// requests, job controls and shell shortcuts) retain their own review.
     pub(in crate::tui) fn offers_permission_click(&self) -> bool {
+        self.view.mouse_capture && self.ordinary_permission()
+    }
+
+    fn ordinary_permission(&self) -> bool {
         use opencode_core::permission::{
             engine::{is_paid_classification, requires_one_time_consent},
             PermissionAction,
         };
         self.overlay.is_none()
-            && self.view.mouse_capture
             && !self.directory_blurred
             && !self.selection.active()
             && !self.cancelling
@@ -123,6 +127,7 @@ impl AppState {
     }
 
     pub(in crate::tui) fn invalidate_permission_frame(&mut self) {
+        self.permission_selection = None;
         self.painted_tool = None;
         self.prepare_permission_frame();
         if let Some(layout) = &mut self.permission_layout {
@@ -168,6 +173,69 @@ impl AppState {
                 MouseEventKind::ScrollUp => view.offset = view.offset.saturating_sub(rows),
                 _ => {}
             }
+        }
+    }
+}
+
+/// Horizontal navigation is opt-in per request. An untouched Enter can
+/// never approve a tool, even on a newly promoted permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum Choice {
+    Once,
+    Always,
+    Deny,
+    Confirm,
+}
+
+impl Choice {
+    pub(in crate::tui) fn step(self, right: bool) -> Self {
+        match (self, right) {
+            (Self::Once, true) | (Self::Deny, false) => Self::Always,
+            (Self::Always, true) | (Self::Once, false) => Self::Deny,
+            (Self::Always, false) | (Self::Deny, true) => Self::Once,
+            (Self::Confirm, _) => Self::Always,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct Menu {
+    pub(in crate::tui) screen: ratatui::layout::Size,
+    pub(in crate::tui) choice: Option<Choice>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct Selection {
+    frame: super::ToolFrame,
+    menu: Menu,
+}
+
+impl AppState {
+    pub(in crate::tui) fn permission_menu(&self, screen: ratatui::layout::Size) -> Option<Menu> {
+        if !self.ordinary_permission() || self.feedback_request().is_none() {
+            return None;
+        }
+        let choice = self
+            .permission_selection
+            .filter(|s| s.menu.screen == screen && self.tool_frame() == Some(s.frame))
+            .and_then(|s| s.menu.choice);
+        Some(Menu { screen, choice })
+    }
+
+    pub(in crate::tui) fn retain_permission_selection(&mut self) {
+        if let Some(selected) = self.permission_selection {
+            if self.permission_view.and_then(|v| v.menu) != Some(selected.menu)
+                || self.painted_tool != Some(selected.frame)
+            {
+                self.permission_selection = None;
+            }
+        }
+    }
+
+    pub(in crate::tui) fn select_permission(&mut self, mut menu: Menu, choice: Choice) {
+        if let Some(frame) = self.painted_tool.take() {
+            menu.choice = Some(choice);
+            self.permission_selection = Some(Selection { frame, menu });
         }
     }
 }

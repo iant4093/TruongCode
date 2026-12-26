@@ -17,6 +17,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { ReviewPanel, type ReviewPanelProps } from '../components/ReviewPanel';
+import { REVIEW_WRAP_KEY } from '../lib/reviewLayout';
 import type { ReviewFile, SessionReview } from '../contract';
 import { effectiveKeymap } from '../lib/keymap';
 import { normalizeQuoteDetail, type QuoteDraft } from '../lib/messageQuotes';
@@ -969,13 +970,13 @@ function clickRetry(): void {
 
 describe('ReviewPanel — last turn', () => {
   const workspace = '/work/app';
-  function data(suffix = 'latest') {
+  function data(suffix = 'latest', files = ['one.txt', 'two.txt']) {
     const turn = userMessage('aaaa0000-1111-4111-8111-111111111111', 'update');
     const message_id = 'bbbb0000-1111-4111-8111-111111111111';
     const result_id = 'cccc0000-1111-4111-8111-111111111111';
     const call_id = 'operation';
     const name = 'apply_patch';
-    const diff = ['one.txt', 'two.txt'].map(file =>
+    const diff = files.map(file =>
       '--- a/' + file + '\n+++ b/' + file + '\n@@ -1 +1 @@\n-old\n+' + file + ' ' + suffix + '\n').join('');
     return stateFromSnapshot(snapshot({ messages: [
       turn, assistantMessage(message_id, [toolCallPart(call_id, name, { path: 'ignore.txt' })]),
@@ -1010,6 +1011,159 @@ describe('ReviewPanel — last turn', () => {
     });
     return input;
   }
+
+  it('shares wrapping between saved and live changes, keeping the exact selection, Find and page', async () => {
+    const wrap = () => action('Wrap diff lines');
+    const body = () => savedBody().querySelector<HTMLElement>('[data-review-wrap]')!;
+    const line = savedBody().querySelector('.diff-line-add .diff-text')!;
+    expect(body().dataset.reviewWrap).toBe('false');
+    selectDiffLine(line);
+    const event = new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true });
+    act(() => { wrap().dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+    act(() => wrap().click());
+    expect(body().dataset.reviewWrap).toBe('true');
+    expect(localStorage.getItem(REVIEW_WRAP_KEY)).toBe('wrap');
+    expect(savedBody().querySelector('.diff-line-add .diff-text')).toBe(line);
+    expect(document.getSelection()?.toString()).toBe('one.txt latest');
+    document.getSelection()?.removeAllRanges();
+    act(() => action('Find in changes').click());
+    const input = search('latest');
+    key(input, 'Enter');
+    const hit = body().querySelector('[data-review-current]')!;
+    expect(hit.closest('.diff-text')?.textContent).toBe('two.txt latest');
+    act(() => wrap().click());
+    expect(body().dataset.reviewWrap).toBe('false');
+    expect(body().querySelector('[data-review-current]')).toBe(hit);
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('latest');
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    expect(onQuote).not.toHaveBeenCalled();
+    act(() => wrap().click());
+    act(() => sourceTab('session').click());
+    await settle();
+    expect(wrap().getAttribute('aria-pressed')).toBe('true');
+    act(() => wrap().click());
+    act(() => sourceTab('turn').click());
+    await settle();
+    expect(body().dataset.reviewWrap).toBe('false');
+    expect(reviewChanges).toHaveBeenCalledTimes(2);
+    localStorage.removeItem(REVIEW_WRAP_KEY);
+  });
+
+  it('keeps a visible historical line in place without focusing or scrolling outside the diff', () => {
+    const pane = savedBody();
+    const line = pane.querySelector<HTMLElement>('.diff-line-add')!;
+    const previous = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+    const viewport = new DOMRect(0, 12, 290, 190);
+    pane.style.overflowY = 'auto'; // The Last turn body owns its scrollbar in workbench.css.
+    pane.getBoundingClientRect = () => viewport;
+    Object.defineProperty(pane, 'offsetHeight', { value: 190 });
+    pane.scrollTop = 80;
+    line.getBoundingClientRect = () => new DOMRect(0,
+      105 - pane.scrollTop + (line.closest('[data-review-wrap=true]') ? 245 : 0), 230, 18);
+    Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => line });
+    try {
+      pane.focus();
+      act(() => action('Wrap diff lines').click());
+      expect(pane.scrollTop).toBe(325);
+      expect(last()?.scrollTop).toBe(0);
+      expect(document.activeElement).toBe(pane);
+      act(() => action('Wrap diff lines').click());
+      expect(pane.scrollTop).toBe(80);
+      expect(reviewChanges).toHaveBeenCalledTimes(1);
+    } finally {
+      localStorage.removeItem(REVIEW_WRAP_KEY);
+      if (previous) Object.defineProperty(document, 'elementFromPoint', previous);
+      else Reflect.deleteProperty(document, 'elementFromPoint');
+    }
+  });
+
+  it('cycles focused recorded files in picker order, preserving marks, focus and scrolling wide code', async () => {
+    await rerender({ lastTurns: data('latest', ['1.txt', '2.txt', '3.txt']) });
+    act(() => check().click());
+    const body = savedBody();
+    body.focus();
+    expect(body.getAttribute('aria-keyshortcuts')).toBe('ArrowLeft ArrowRight [ ]');
+    expect(key(body, '[')).toBe(true);
+    expect(body.textContent).toContain('3.txt latest');
+    expect(check().checked).toBe(false);
+    expect(key(body, 'ArrowRight')).toBe(true);
+    expect(body.textContent).toContain('1.txt latest');
+    expect(check().checked).toBe(true);
+    body.style.direction = 'rtl';
+    expect(key(body, 'ArrowLeft')).toBe(true);
+    expect(body.textContent).toContain('2.txt latest');
+    body.scrollLeft = -30;
+    body.scrollTop = 45;
+    expect(key(body, 'ArrowLeft')).toBe(false);
+    expect(body.scrollLeft).toBe(-30);
+    expect(key(body, ']')).toBe(true);
+    expect(body.scrollLeft).toBe(0);
+    expect(body.scrollTop).toBe(0);
+    expect(body.textContent).toContain('3.txt latest');
+    expect(document.activeElement).toBe(body);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    expect(onQuote).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('reserves saved diff browsing for uncovered, unselected, unmodified, focused code only', async () => {
+    const keymap = effectiveKeymap({}, false);
+    keymap.byChord[']'] = 'commandPalette';
+    await rerender({ keymap });
+    const body = savedBody();
+    const picker = container.querySelector<HTMLSelectElement>('[aria-label="Last turn file"]')!;
+    picker.focus();
+    expect(key(body, '[')).toBe(false);
+    expect(key(picker, 'ArrowLeft')).toBe(false);
+    body.focus();
+    expect(key(body, ']', { code: 'BracketRight' })).toBe(false);
+    for (const modifiers of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }, { metaKey: true },
+      { altKey: true }, { ctrlKey: true }, { shiftKey: true }]) expect(key(body, '[', modifiers)).toBe(false);
+    body.setAttribute('aria-hidden', 'true');
+    expect(key(body, 'ArrowRight')).toBe(false);
+    body.removeAttribute('aria-hidden');
+    const selection = document.getSelection()!;
+    selection.selectAllChildren(body.querySelector('.diff-text')!);
+    expect(key(body, '[')).toBe(false);
+    selection.removeAllRanges();
+    const lines = body.querySelector('.diff-lines')!;
+    Object.defineProperty(lines, 'scrollWidth', { value: 600 });
+    expect(key(body, 'ArrowRight')).toBe(false);
+    expect(body.textContent).toContain('one.txt latest');
+    expect(key(body, '[')).toBe(true);
+    expect(body.textContent).toContain('two.txt latest');
+    expect(key(body, 'f', { ctrlKey: true })).toBe(true);
+    const input = search('one.txt');
+    body.focus();
+    expect(key(body, '[')).toBe(false);
+    expect(findInput()).toBe(input);
+    expect(body.textContent).toContain('one.txt latest');
+    expect(body.hasAttribute('aria-keyshortcuts')).toBe(false);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not cycle with a single file, a paused keymap, a retired edit or stale focus', async () => {
+    await rerender({ lastTurns: data('saved', ['only.txt']) });
+    savedBody().focus();
+    expect(key(savedBody(), ']')).toBe(false);
+    expect(savedBody().hasAttribute('aria-keyshortcuts')).toBe(false);
+    const turns = data();
+    await rerender({ lastTurns: turns, readingKeys: true });
+    savedBody().focus();
+    expect(key(savedBody(), ']')).toBe(false);
+    await rerender({ readingKeys: false });
+    const body = savedBody();
+    body.focus();
+    turns[0].tools[0].changeChecked = undefined;
+    expect(key(body, ']')).toBe(false);
+    await rerender({ lastTurns: undefined });
+    expect(body.isConnected).toBe(false);
+    expect(key(body, 'ArrowRight')).toBe(false);
+    expect(last()?.textContent).not.toContain('two.txt');
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
 
   it.each([false, true])('handles local Find and Escape before the transcript on Mac=%s', async (mac) => {
     await rerender({ keymap: effectiveKeymap({}, mac) });

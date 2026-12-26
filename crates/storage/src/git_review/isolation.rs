@@ -113,7 +113,7 @@ fn refused() -> SnapshotError {
     SnapshotError::Git("Cannot verify read-only Git settings for this checkout.".to_owned())
 }
 
-impl GitRunner {
+impl GitRunner<'_> {
     /// Keep line-ending conversion in agreement with the checkout without
     /// enabling global filters, hooks, includes or arbitrary config values.
     pub(super) fn load_autocrlf(&self) -> Result<(), SnapshotError> {

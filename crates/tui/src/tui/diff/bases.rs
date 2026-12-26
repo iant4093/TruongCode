@@ -51,6 +51,7 @@ impl Base {
 #[derive(Clone, PartialEq)]
 pub(in crate::tui) struct OptionRow {
     pub(in crate::tui) label: String,
+    pub(in crate::tui) resolved: bool,
     base: Option<Base>,
 }
 
@@ -98,6 +99,7 @@ impl Menu {
         });
         picker.items.push(OptionRow {
             label: "Automatic".into(),
+            resolved: false,
             base: None,
         });
         for value in bases {
@@ -107,6 +109,11 @@ impl Menu {
             };
             picker.items.push(OptionRow {
                 label: base.label(),
+                resolved: self.base.is_none()
+                    && self
+                        .automatic
+                        .as_deref()
+                        .is_some_and(|(revision, _)| revision.matches_base(&base.value)),
                 base: Some(base),
             });
         }

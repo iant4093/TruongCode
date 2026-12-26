@@ -356,6 +356,316 @@ fn authorized_commit_comparison_never_guesses_an_ambiguous_name_or_uses_a_symbol
 }
 
 #[test]
+fn authorized_revision_rechecks_automatic_and_explicit_choices_without_file_reads() {
+    for committed in [false, true] {
+        let repo = branches();
+        let query = |label: Option<&str>| {
+            let allow = |_: &str| true;
+            let read = if committed {
+                review_committed_changes_guarded
+            } else {
+                review_branch_changes_guarded
+            };
+            read(
+                &repo.workspace,
+                Uuid::new_v4(),
+                label,
+                GitReviewOptions::default(),
+                allow,
+                allow,
+                allow,
+            )
+            .unwrap()
+            .1
+        };
+        let automatic = query(None);
+        let explicit = query(Some("refs/heads/main"));
+        let current = |proof: &CommittedRevision| {
+            proof.current(
+                &repo.workspace,
+                |name| {
+                    assert!(name == "." || name.starts_with("refs/"));
+                    true
+                },
+                |_| true,
+            )
+        };
+        repo.write("output.tmp", "staged export\n");
+        for proof in [&automatic, &explicit] {
+            assert!(current(proof));
+            assert!(!proof.current(&repo.root, |_| true, |_| true));
+            assert!(!proof.current(&repo.workspace, |name| name != "refs/heads/main", |_| true));
+            assert!(!proof.current(
+                &repo.workspace,
+                |_| true,
+                |cmd| !cmd.starts_with("git merge-base ")
+            ));
+        }
+        repo.git(&["branch", "release", "main"]);
+        repo.git(&["config", "init.defaultBranch", "release"]);
+        assert!(!current(&automatic));
+        assert!(current(&explicit));
+        repo.git(&["config", "--unset", "init.defaultBranch"]);
+        assert!(current(&automatic));
+        repo.git(&["branch", "-f", "main", "HEAD"]);
+        assert!(!current(&automatic));
+        assert!(!current(&explicit));
+    }
+}
+
+#[test]
+fn authorized_branch_keeps_only_fixed_non_git_and_unborn_diagnostics() {
+    let repo = RepoFixture::new();
+    let read = |path: &Path, deny: &str| {
+        review_branch_changes_guarded(
+            path,
+            Uuid::new_v4(),
+            None,
+            GitReviewOptions::default(),
+            |_| true,
+            |name| name != deny,
+            |_| true,
+        )
+        .err()
+        .unwrap()
+    };
+    assert!(
+        matches!(read(&repo.root, ""), SnapshotError::Other(msg) if msg == "Not a git repository.")
+    );
+    assert!(
+        matches!(read(&repo.workspace, ""), SnapshotError::Other(msg) if msg == "No commits yet — nothing to compare against a base branch.")
+    );
+    for deny in [".", "refs/heads/main"] {
+        assert!(
+            matches!(read(&repo.workspace, deny), SnapshotError::Other(msg) if msg == "Cannot verify the selected Git changes."),
+            "{deny}"
+        );
+    }
+}
+
+#[test]
+fn authorized_branch_rechecks_discovery_and_status_commands_without_choosing_another_base() {
+    let repo = branches();
+    repo.git(&["remote", "add", "origin", "."]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    let query = |deny: &str| {
+        review_branch_changes_guarded(
+            &repo.workspace,
+            Uuid::new_v4(),
+            None,
+            GitReviewOptions::default(),
+            |path| {
+                if !deny.is_empty() {
+                    assert_eq!(path, ".");
+                }
+                true
+            },
+            |_| true,
+            |cmd| cmd != deny,
+        )
+    };
+    let (review, proof) = query("").unwrap();
+    assert_eq!(review.base.as_deref(), Some("origin/main"));
+    for denied in [
+        "git symbolic-ref --quiet refs/remotes/origin/HEAD",
+        "git config --get init.defaultBranch",
+        "git for-each-ref --sort=refname --format=%(refname:short) refs/heads",
+        "git rev-parse --verify --quiet --end-of-options origin/main^{commit}",
+        "git status --porcelain=v1 --ignore-submodules=all -z --untracked-files=all --no-renames -- .",
+    ] {
+        assert!(query(denied).is_err(), "{denied}");
+        assert!(!proof.commands_permitted(|cmd|cmd != denied), "{denied}");
+    }
+}
+
+#[test]
+fn authorized_branch_preserves_local_edits_and_only_permitted_paths_and_refs() {
+    let repo = branches();
+    repo.git(&["branch", "secret-branch"]);
+    let session = Uuid::new_v4();
+    let expected = base(&repo);
+    for endpoint in ["old", "renamed"] {
+        let (review, revision) = review_branch_changes_guarded(
+            &repo.workspace,
+            session,
+            None,
+            GitReviewOptions {
+                ignore_whitespace: true,
+            },
+            |path| path != endpoint && path != "staged",
+            |name| name != "refs/heads/secret-branch",
+            |_| true,
+        )
+        .unwrap();
+        assert!(revision.matches_base(&expected));
+        assert_eq!(review.session_id, session);
+        assert_eq!(review.source, ReviewSource::Branch);
+        assert_eq!(review.label.as_deref(), Some("vs main"));
+        assert_eq!(review.base.as_deref(), Some("main"));
+        assert_eq!(review.current_branch.as_deref(), Some("topic"));
+        assert!(review.ignore_whitespace && review.is_git && !review.totals.truncated);
+        assert_eq!(paths(&review), ["gone", "image.bin", "scratch", "tracked"]);
+        let json = serde_json::to_string(&review).unwrap();
+        assert!(json.contains("+working copy") && json.contains("+untracked local note"));
+        assert!(!json.contains("secret-branch") && !json.contains("staged version"));
+        assert!(!revision.commands_permitted(|cmd| !cmd.starts_with("git merge-base ")));
+        assert!(!revision.permitted(|name| name != "refs/heads/main"));
+        assert!(!revision.permitted(|name| name != "refs/heads/topic"));
+    }
+    for denied in [".", "refs/heads/topic", "refs/heads/main", "command"] {
+        let result = review_branch_changes_guarded(
+            &repo.workspace,
+            session,
+            None,
+            GitReviewOptions::default(),
+            |path| {
+                assert_eq!(path, ".");
+                true
+            },
+            |name| name != denied,
+            |cmd| denied != "command" || !cmd.starts_with("git merge-base "),
+        );
+        assert!(result.is_err(), "{denied}");
+    }
+}
+
+#[test]
+fn authorized_branch_never_substitutes_a_fallback_or_carries_a_moved_ref_forward() {
+    let repo = RepoFixture::new();
+    repo.write("base", "original\n");
+    repo.commit("base");
+    let session = Uuid::new_v4();
+    let read = |base: Option<&str>| {
+        review_branch_changes_guarded(
+            &repo.workspace,
+            session,
+            base,
+            GitReviewOptions::default(),
+            |_| true,
+            |_| true,
+            |_| true,
+        )
+    };
+    let (clean, original) = read(None).unwrap();
+    assert!(clean.files.is_empty());
+    assert_eq!(clean.current_branch.as_deref(), Some("main"));
+    assert_eq!(clean.base, clean.current_branch);
+    repo.write("base", "modified\n");
+    let (edited, current) = read(None).unwrap();
+    assert_eq!(paths(&edited), ["base"]);
+    assert!(current == original && edited != clean);
+    repo.git(&["branch", "-m", "main", "trunk"]);
+    assert!(read(None).is_err());
+    let (manual, renamed) = read(Some("refs/heads/trunk")).unwrap();
+    assert_eq!(manual.files, edited.files);
+    assert!(renamed != current);
+
+    let repo = branches();
+    let expected = base(&repo);
+    let moved = std::cell::Cell::new(false);
+    let result = review_branch_changes_guarded(
+        &repo.workspace,
+        session,
+        None,
+        GitReviewOptions::default(),
+        |name| {
+            if name == "tracked" && !moved.replace(true) {
+                repo.git(&["branch", "-f", "main", "HEAD"]);
+            }
+            true
+        },
+        |_| true,
+        |_| true,
+    );
+    assert!(moved.get() && result.is_err());
+    let (_, proof) = review_branch_changes_guarded(
+        &repo.workspace,
+        session,
+        None,
+        GitReviewOptions::default(),
+        |_| true,
+        |_| true,
+        |_| true,
+    )
+    .unwrap();
+    assert!(!proof.matches_base(&expected));
+    assert!(proof.matches_base(&base(&repo)));
+}
+
+#[cfg(unix)]
+#[test]
+fn authorized_branch_includes_only_symlink_metadata() {
+    let repo = branches();
+    std::fs::write(repo.root.join("outside"), "sensitive external content").unwrap();
+    std::os::unix::fs::symlink("../outside", repo.workspace.join("pointer")).unwrap();
+    let (review, _) = review_branch_changes_guarded(
+        &repo.workspace,
+        Uuid::new_v4(),
+        None,
+        GitReviewOptions::default(),
+        |path| matches!(path, "." | "pointer"),
+        |_| true,
+        |_| true,
+    )
+    .unwrap();
+    assert_eq!(paths(&review), ["pointer"]);
+    assert!(review.files[0].diff.contains("120000"));
+    assert!(review.files[0].diff.contains("+../outside"));
+    assert!(!review.files[0].diff.contains("sensitive external content"));
+}
+
+#[test]
+fn authorized_reviews_never_infer_a_unique_short_ref_from_a_bounded_prefix() {
+    let repo = branches();
+    repo.git(&["branch", "origin/main", "main"]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let oid = repo.git(&["rev-parse", "HEAD"]);
+    // The matching remote-tracking ref comes after the listing cap. Write
+    // synthetic loose refs in this private fixture without 256 Git children.
+    for i in 0..256 {
+        repo.write(
+            &format!(".git/refs/remotes/filler/branch-{i:03}"),
+            &format!("{}\n", oid.trim()),
+        );
+    }
+    for committed in [false, true] {
+        let query = |label: &str, deny_target: bool| {
+            let command = |cmd: &str| !deny_target || !cmd.ends_with(" refs/remotes/origin/main");
+            let scope = |_: &str| true;
+            let read = if committed {
+                review_committed_changes_guarded
+            } else {
+                review_branch_changes_guarded
+            };
+            read(
+                &repo.workspace,
+                Uuid::new_v4(),
+                Some(label),
+                GitReviewOptions::default(),
+                scope,
+                scope,
+                command,
+            )
+        };
+        assert!(query("origin/main", false).is_err());
+        assert!(query("main", false).is_err());
+        let (local, _) = query("refs/heads/origin/main", false).unwrap();
+        assert_eq!(local.base.as_deref(), Some("refs/heads/origin/main"));
+        let (remote, proof) = query("refs/remotes/origin/main", false).unwrap();
+        assert_eq!(remote.base.as_deref(), Some("refs/remotes/origin/main"));
+        assert_ne!(local.files, remote.files);
+        assert!(proof.commands_permitted(|_| true));
+        assert!(!proof.commands_permitted(|cmd| !cmd.ends_with(" refs/remotes/origin/main")));
+        assert!(query("refs/remotes/origin/main", true).is_err());
+    }
+}
+
+#[test]
 fn authorized_commit_review_drops_a_stale_checkout_even_if_the_files_have_not_changed() {
     let repo = branches();
     let moved = std::cell::Cell::new(false);
@@ -374,4 +684,199 @@ fn authorized_commit_review_drops_a_stale_checkout_even_if_the_files_have_not_ch
         |_| true,
     );
     assert!(moved.get() && result.is_err());
+}
+
+#[test]
+fn committed_context_reads_exact_regular_blob_ignoring_index_disk_and_other_sources() {
+    let repo = branches();
+    let root = &repo.workspace;
+    let (review, revision) = review_committed_changes_guarded(
+        root,
+        Uuid::new_v4(),
+        None,
+        GitReviewOptions::default(),
+        |_| true,
+        |_| true,
+        |_| true,
+    )
+    .unwrap();
+    let file = review.files.iter().find(|f| f.path == "tracked").unwrap();
+    let read =
+        |file: &ReviewFile| revision.committed_text(root, file, |_| true, |_| true, |_| true);
+    let before = repo.git(&["status", "--porcelain=v1"]);
+    assert_eq!(read(file).as_deref(), Some("in the commit\n"));
+    assert_eq!(repo.git(&["status", "--porcelain=v1"]), before);
+    for other in review
+        .files
+        .iter()
+        .filter(|f| f.status != ReviewFileStatus::Modified || f.binary)
+    {
+        assert!(read(other).is_none());
+    }
+    let (_, branch) = review_branch_changes_guarded(
+        root,
+        Uuid::new_v4(),
+        None,
+        GitReviewOptions::default(),
+        |_| true,
+        |_| true,
+        |_| true,
+    )
+    .unwrap();
+    assert!(branch
+        .committed_text(root, file, |_| true, |_| true, |_| true)
+        .is_none());
+    for bad in [
+        "../tracked",
+        "/tracked",
+        "./tracked",
+        "a//b",
+        ".git/config",
+        "tracked\n",
+        "tracked:stream",
+        "tracked\\suffix",
+        "tracked/.env",
+        "",
+    ] {
+        let mut other = file.clone();
+        other.path = bad.into();
+        assert!(read(&other).is_none());
+    }
+    let mut stale = file.clone();
+    stale.diff = stale.diff.replace(" 100644\n", " 100755\n");
+    assert_ne!(&stale, file);
+    assert!(read(&stale).is_none());
+    let mut stale = file.clone();
+    stale.diff = stale.diff.replace("..", "..0000000000000000000000");
+    assert!(read(&stale).is_none());
+    repo.remove("tracked");
+    assert_eq!(read(file).as_deref(), Some("in the commit\n"));
+    repo.git(&["commit", "--allow-empty", "-qm", "next"]);
+    assert!(read(file).is_none());
+}
+
+#[test]
+fn committed_context_authorizes_exact_argv_and_refuses_late_revocation() {
+    use std::cell::Cell;
+    let repo = branches();
+    let root = &repo.workspace;
+    let (review, revision) = review_committed_changes_guarded(
+        root,
+        Uuid::new_v4(),
+        None,
+        GitReviewOptions::default(),
+        |_| true,
+        |_| true,
+        |_| true,
+    )
+    .unwrap();
+    let file = review.files.iter().find(|f| f.path == "tracked").unwrap();
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    let blob = repo.git(&["rev-parse", "HEAD:tracked"]);
+    let tree = format!("git ls-tree -l -z --full-tree {} -- tracked", head.trim());
+    let cat = format!("git cat-file blob {}", blob.trim());
+    for deny in [
+        "git ls-tree",
+        "git ls-tree -- tracked",
+        &tree,
+        "git cat-file",
+        &cat,
+    ] {
+        let denied = Cell::new(false);
+        let output = revision.committed_text(
+            root,
+            file,
+            |_| true,
+            |_| true,
+            |cmd| {
+                if cmd == deny {
+                    denied.set(true);
+                    return false;
+                }
+                assert!(!denied.get() || !cmd.contains(" cat-file blob "));
+                true
+            },
+        );
+        assert!(output.is_none() && denied.get(), "{deny}");
+    }
+    for denied in [".", "tracked"] {
+        assert!(revision
+            .committed_text(
+                root,
+                file,
+                |p| p != denied,
+                |_| true,
+                |_| panic!("authorization after denial")
+            )
+            .is_none());
+    }
+    assert!(revision
+        .committed_text(
+            root,
+            file,
+            |_| true,
+            |name| !name.ends_with("/main"),
+            |_| true
+        )
+        .is_none());
+    let revoked = Cell::new(false);
+    assert!(revision
+        .committed_text(
+            root,
+            file,
+            |_| !revoked.get(),
+            |_| true,
+            |cmd| {
+                if cmd == cat {
+                    revoked.set(true);
+                }
+                true
+            }
+        )
+        .is_none());
+    assert!(revoked.get());
+}
+
+#[test]
+fn committed_context_checks_dense_literal_paths_and_size_before_object_read() {
+    let repo = RepoFixture::new();
+    let name = "lib/notes [1] 東京.txt";
+    let big = format!("{}old\n", "bounded\n".repeat(8300));
+    repo.write(name, "old\n");
+    repo.write("large", &big);
+    repo.commit("initial");
+    repo.git(&["checkout", "-qb", "work"]);
+    repo.write(name, "new\n");
+    repo.write("large", &big.replace("old", "new"));
+    repo.commit("edit");
+    let (review, revision) = review_committed_changes_guarded(
+        &repo.workspace,
+        Uuid::new_v4(),
+        None,
+        GitReviewOptions::default(),
+        |_| true,
+        |_| true,
+        |_| true,
+    )
+    .unwrap();
+    let large = review.files.iter().find(|f| f.path == "large").unwrap();
+    let named = review.files.iter().find(|f| f.path == name).unwrap();
+    assert_eq!(
+        revision
+            .committed_text(&repo.workspace, named, |_| true, |_| true, |_| true)
+            .as_deref(),
+        Some("new\n")
+    );
+    assert!(revision
+        .committed_text(
+            &repo.workspace,
+            large,
+            |_| true,
+            |_| true,
+            |cmd| {
+                assert!(!cmd.contains(" cat-file blob "));
+                true
+            }
+        )
+        .is_none());
 }

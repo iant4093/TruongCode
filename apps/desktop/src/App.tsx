@@ -59,7 +59,9 @@ import {
   reloadWorkspace,
   cancelTurn,
   cancelReceivedTurn,
+  canDenyPermissionWithFeedback,
   checkPermissionPending,
+  denyPermissionWithFeedback,
   checkUpdateFeed,
   closeAllBrowserTabs,
   compactNow,
@@ -739,6 +741,7 @@ import {
 } from './lib/settings';
 import { movedFamily, type MoveReview } from './lib/moveReview';
 import { permissionActionLabel } from './lib/permission';
+import { permissionFeedback, visibleFeedbackRequest, type FeedbackOption } from './lib/permissionFeedback';
 import type { ProjectApprovalControls } from './lib/projectApprovals';
 import {
   ACCEPT_ALL_IN_CHAT_TOAST,
@@ -17354,9 +17357,29 @@ export function App() {
     }
   }
 
+  // Unlike an ordinary denial, a note goes to the assistant and into this
+  // chat's history. Never offer one for a background, local or unowned prompt.
+  function feedbackOwner(s: AppState, request: PermissionRequest): string | null {
+    const board = s.board;
+    const session = board.activeSession;
+    if (!isTauri() || s.phase !== 'ready' || s.view !== 'workbench' || s.setupReconfigure ||
+        s.pendingSessionId !== null || s.workspaceBusy || s.workspaceOpen || s.navigating || s.resyncing ||
+        s.secretReview || s.shellMode || s.sessionJobs?.copyPermission === request || isUpdateInFlight(s.update.phase) ||
+        currentPermission(board.permissions) !== request || automaticReplies.current.has(request.id) ||
+        permissionReplies.retired(request.id) || !visibleFeedbackRequest(request) ||
+        !session || session.id !== request.session_id || session.parent_id !== null ||
+        board.activeSessionId !== session.id || !board.busy || board.cancelling ||
+        s.stoppingSessionIds.includes(session.id) || s.pendingDelete?.hiddenIds.includes(session.id) ||
+        !runningSessionIdsOf(board).includes(session.id)) return null;
+    const owner = permissionScope(board, request.session_id);
+    if (owner?.root !== session.id || owner.workspace !== board.workspacePath) return null;
+    return JSON.stringify([s.composerOwner, owner.workspace, session.id, session.created_at]);
+  }
+
   async function handlePermissionDecision(
     request: PermissionRequest,
     choice: PermissionDecision | 'accept-all',
+    feedback?: string,
   ): Promise<{ ok: boolean; message?: string }> {
     const origin = ref.current;
     const mount = replyMount.current;
@@ -17382,9 +17405,13 @@ export function App() {
       }
     }
 
+    if (feedback !== undefined && choice !== 'deny') return { ok: false };
     if (decision === 'deny' && origin.sessionJobs?.copyPermission === request) revokeJobCopy();
     const result = await permissionReplies.submit(request,
-      () => replyPermission(request.id, decision), () => checkPermissionPending(request.id));
+      () => feedback !== undefined
+        ? denyPermissionWithFeedback(request.id, request.session_id, feedback)
+        : replyPermission(request.id, decision),
+      () => checkPermissionPending(request.id));
     if (result === 'discarded' || mount !== replyMount.current) return { ok: false };
     const current = ref.current;
     const head = currentPermission(current.board.permissions);
@@ -21689,6 +21716,24 @@ export function App() {
   const telemetry = useMemo(() => totalUsage(turns), [turns]);
   const diagnosticsCount = useMemo(() => countDiagnostics(board.diagnostics), [board.diagnostics]);
   const permissionRequest = currentPermission(board.permissions);
+  const noteOwner = permissionRequest ? feedbackOwner(state, permissionRequest) : null;
+  const feedbackOption = useMemo<FeedbackOption | undefined>(() => {
+    if (!permissionRequest || noteOwner === null) return;
+    const mount = replyMount.current;
+    const current = () => !document.hidden && replyMount.current === mount &&
+      feedbackOwner(ref.current, permissionRequest) === noteOwner;
+    return {
+      async check() {
+        return current() && await canDenyPermissionWithFeedback(permissionRequest.id, permissionRequest.session_id) === true &&
+          current();
+      },
+      async deny(value) {
+        const { text } = permissionFeedback(value);
+        if (!text || !current()) return { ok: false, message: 'Review the current request before responding.' };
+        return handlePermissionDecision(permissionRequest, 'deny', text);
+      },
+    };
+  }, [permissionRequest, noteOwner]);
   const workerLaunches = useWorkerLaunches(board,
     state.phase === 'ready' && !state.setupReconfigure && !state.workspaceBusy && !state.navigating &&
       !state.pendingSessionId && !state.resyncing && !permissionRequest && !state.questions.pending.length &&
@@ -25242,6 +25287,7 @@ export function App() {
             ? permissionProgress : automaticProgress.get(permissionRequest.id)}
           accessMode={permissionAccessMode}
           approvalBlocked={moveApprovalBlock(sessionReview(permissionRequest)?.move)}
+          feedback={feedbackOption}
           onceOnly={localShellRequest || permissionRoot === null}
           onAcceptAllInChat={localShellRequest || permissionRoot === null ? undefined : () => handlePermissionDecision(permissionRequest, 'accept-all')}
           onDecide={(decision) => handlePermissionDecision(permissionRequest, decision)}

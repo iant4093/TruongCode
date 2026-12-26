@@ -93,6 +93,7 @@ impl Surface {
         let Event::Key(key) = event else { return false };
         if key.kind == KeyEventKind::Release
             || !self.home(state)
+            || state.permission_note.is_some()
             || !state.prompt_available()
             || state.overlay.is_modal()
         {
@@ -188,6 +189,7 @@ impl Surface {
 
     fn eligible(&self, state: &AppState, size: Size) -> bool {
         self.home(state)
+            && state.permission_note.is_none()
             && !state.terminals.visible()
             && state.pip.is_none()
             && !self.review

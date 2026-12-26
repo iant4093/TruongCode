@@ -1991,6 +1991,15 @@ export function checkPermissionPending(requestId: string): Promise<boolean> {
   return invoke<boolean>('check_permission_pending', { requestId });
 }
 
+/** Probe one active tool call without submitting a decision or its preview. */
+export function canDenyPermissionWithFeedback(requestId: string, sessionId: string): Promise<boolean> {
+  return invoke<boolean>('can_deny_permission_with_feedback', { requestId, sessionId });
+}
+
+export function denyPermissionWithFeedback(requestId: string, sessionId: string, feedback: string): Promise<boolean> {
+  return invoke<boolean>('deny_permission_with_feedback', { requestId, sessionId, feedback });
+}
+
 /** A false delivery result can also mean a one-time prompt rejected Always. */
 export function replyPermission(
   requestId: string,
@@ -4432,10 +4441,24 @@ export function validNativeTicket(ticket: unknown): ticket is string {
 }
 
 /** One display-only context response. It cannot be submitted for export. */
-export async function readReviewContext(reviewTicket: string, path: string): Promise<string | null> {
+export function readReviewContext(reviewTicket: string, path: string): Promise<string | null> {
+  return readContext('read_review_context', reviewTicket, path);
+}
+
+/** The approved revision and path are resolved by the host. Never retry
+ * with a working file if the reviewed commit has moved or is unavailable. */
+export async function readCommittedReviewContext(reviewTicket: string, path: string): Promise<string | null> {
+  if (!isTauri() || !untrackedPath(path, false)) throw new Error(reviewChanged);
+  return readContext('read_committed_review_context', reviewTicket, path);
+}
+
+async function readContext(
+  command: 'read_review_context' | 'read_committed_review_context',
+  reviewTicket: string, path: string,
+): Promise<string | null> {
   if (!validNativeTicket(reviewTicket) || !path || path.length > 4096) throw new Error(reviewChanged);
   const result = await invoke<{ review_ticket: string; path: string; diff: string | null }>(
-    'read_review_context', { reviewTicket, path },
+    command, { reviewTicket, path },
   );
   if (result?.review_ticket !== reviewTicket || result.path !== path) throw new Error(reviewChanged);
   if (result.diff === null) return null;

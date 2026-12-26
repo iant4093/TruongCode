@@ -117,6 +117,7 @@ pub struct Menu {
     pub(in crate::tui) failed: bool,
     pub(in crate::tui) automatic:
         Option<Box<(opencode_storage::git_review::CommittedRevision, String)>>,
+    pub(in crate::tui) working: Option<std::sync::Arc<crate::cli::committed::WorkingReceipt>>,
     // Both local scopes share the same diff parser and authorization.
     // Only a visible prompt can delimit the most recent turn.
     pub(in crate::tui) last_turn: bool,
@@ -592,6 +593,7 @@ impl AppState {
             preferred: false,
             failed: false,
             automatic: None,
+            working: None,
             last_turn,
             choosing_turn: last_turn,
             turn_start: Menu::latest_prompt(&self.transcript),

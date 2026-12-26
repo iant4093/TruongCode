@@ -9,6 +9,7 @@ import { exactUntracked, untrackedChoices, untrackedPath } from '../lib/reviewUn
 import { resolveReviewQuoteSelection } from '../lib/messageQuotesDom';
 import { setFieldValue } from '../lib/fieldEdit';
 import { effectiveKeymap } from '../lib/keymap';
+import { REVIEW_WRAP_KEY } from '../lib/reviewLayout';
 
 const invoke = vi.hoisted(() => vi.fn<(name: string, args: Record<string, unknown>) => Promise<unknown>>());
 vi.mock('@tauri-apps/api/core', async load => ({ ...await load<typeof import('@tauri-apps/api/core')>(), invoke }));
@@ -113,6 +114,71 @@ it('uses only explicit selection, reviews visible file contents and returns to t
   expect(global().length).toBe(count + 1);
   expect(global().at(-1)?.[1].source).toBe('uncommitted');
   expect(pane()).toBeNull();
+});
+
+it('honors wrap settings without moving code during a drag or altering the active folder Find', async () => {
+  localStorage.setItem(REVIEW_WRAP_KEY, 'wrap');
+  await choose();
+  await key(input(), 'Enter');
+  const count = global().length;
+  const wrap = () => byLabel('Wrap diff lines');
+  const content = () => pane().querySelector<HTMLElement>('[data-review-wrap]')!;
+  expect(content().dataset.reviewWrap).toBe('true');
+  const line = content().querySelector('.diff-text')!;
+  const storage = () => {
+    localStorage.setItem(REVIEW_WRAP_KEY, 'scroll');
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: REVIEW_WRAP_KEY })); });
+  };
+  act(() => { line.dispatchEvent(new MouseEvent('pointerdown', { button: 0, bubbles: true })); });
+  storage();
+  expect(content().dataset.reviewWrap).toBe('true');
+  document.getSelection()?.selectAllChildren(line);
+  act(() => { window.dispatchEvent(new Event('pointerup')); });
+  expect(document.getSelection()?.toString()).toBe('content of a.txt');
+  expect(content().dataset.reviewWrap).toBe('true');
+  document.getSelection()?.removeAllRanges();
+  act(() => { document.dispatchEvent(new Event('selectionchange')); });
+  expect(content().dataset.reviewWrap).toBe('false');
+  expect(content().querySelector('.diff-text')).toBe(line);
+  await click(byLabel('Find in changes'));
+  type('b.txt');
+  const hit = match();
+  expect(hit?.textContent).toBe('b.txt');
+  await click(wrap());
+  expect(match()).toBe(hit);
+  expect(document.activeElement).toBe(find());
+  expect(find()?.value).toBe('b.txt');
+  expect(content().dataset.reviewWrap).toBe('true');
+  expect(reads()).toHaveLength(1);
+  expect(global()).toHaveLength(count);
+});
+
+it('preserves a scrolled folder pane and its active Find before cycling untracked files', async () => {
+  props.keymap = effectiveKeymap({}, false);
+  await choose();
+  await key(input(), 'Enter');
+  const diff = pane();
+  diff.focus();
+  expect(diff.getAttribute('aria-keyshortcuts')).toBe('ArrowLeft ArrowRight [ ]');
+  diff.scrollLeft = 40;
+  expect(await key(diff, 'ArrowLeft')).toBe(false);
+  expect(await key(diff, ']', { repeat: true })).toBe(false);
+  expect(diff.textContent).toContain('content of a.txt');
+  expect(await key(diff, ']')).toBe(true);
+  expect(diff.scrollLeft).toBe(0);
+  expect(diff.textContent).toContain('content of b.txt');
+  expect(await key(diff, 'f', { ctrlKey: true })).toBe(true);
+  type('a.txt');
+  diff.focus();
+  expect(diff.hasAttribute('aria-keyshortcuts')).toBe(false);
+  expect(await key(diff, 'ArrowRight')).toBe(false);
+  expect(await key(diff, '[')).toBe(false);
+  expect(find()?.value).toBe('a.txt');
+  expect(match()?.textContent).toBe('a.txt');
+  expect(await key(diff, 'Escape')).toBe(true);
+  expect(await key(diff, 'ArrowRight')).toBe(true);
+  expect(diff.textContent).toContain('content of b.txt');
+  expect(reads()).toHaveLength(1);
 });
 
 it('leaves an open line comment and selection intact when folder lookup is unavailable', async () => {
@@ -259,6 +325,9 @@ it('does not use raw fallback, binary data, headers or omitted content to match 
   expect(match()).toBeNull();
   expect(container.querySelector('.find-status')?.textContent).toContain('No matches');
   expect(container.querySelector('.find-status')?.textContent).toContain('partial');
+  await click(byLabel('Next untracked file'));
+  expect(pane().textContent).toContain('Binary file');
+  expect(byLabel('Wrap diff lines')).toBeNull();
   expect(reads()).toHaveLength(1);
 });
 

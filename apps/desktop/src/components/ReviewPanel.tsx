@@ -102,7 +102,6 @@ import {
   Search,
   SpellCheck,
   UnfoldVertical,
-  WrapText,
   X,
 } from 'lucide-react';
 import { isTauri } from '../lib/tauri';
@@ -221,10 +220,12 @@ import { useReviewContext } from '../lib/reviewContext';
 import { reviewImageMime, reviewImageTarget } from '../lib/reviewImage';
 import { ReviewImage } from './ReviewImage';
 import { ReviewTurn } from './ReviewTurn';
+import { ReviewWrap } from './ReviewWrap';
 import { reviewTurn } from '../lib/reviewTurn';
 import type { TurnView } from '../lib/ledger';
 import { MAX_REVIEW_PATH_QUERY, reviewPaths } from '../lib/reviewPaths';
 import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
+import { reviewFileKeys, stepReviewFile } from '../lib/reviewKeys';
 import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { hasCodeSelection, reviewSelectionAnchor, useReviewLayout } from '../lib/reviewLayoutView';
 import { firstFileIndices, type PrepareFileMention } from '../lib/fileMention';
@@ -338,22 +339,6 @@ const GROUP_ICONS: Record<ReviewFileStatus, typeof FilePen> = {
   deleted: FileMinus,
   renamed: FilePen,
 };
-
-// Preserve arrow scrolling at either edge of a wide diff. A held key used
-// to read code must never carry through to a different file.
-function horizontallyScrollable(pane: HTMLElement): boolean {
-  // WebKit can round a fitted 519px pane to a 520px scrollWidth at
-  // fractional app zoom. A real scroll offset always takes priority.
-  const zoom = pane.ownerDocument.documentElement.dataset.zoom;
-  const rounding = zoom && zoom !== '100' ? 1 : 0;
-  const scrolls = (box: HTMLElement) =>
-    box.scrollLeft !== 0 || box.scrollWidth > box.clientWidth + rounding;
-  if (scrolls(pane)) return true;
-  for (const box of pane.querySelectorAll<HTMLElement>('.diff-lines, .diff-hunk-head, .diff-raw')) {
-    if (scrolls(box)) return true;
-  }
-  return false;
-}
 
 export function ReviewPanel({
   open: displayed,
@@ -589,7 +574,10 @@ export function ReviewPanel({
     setConfirmDeleteId(null);
   }, [fileRequest, native]);
   const diffRef = useRef<HTMLDivElement | null>(null);
-  const layout = useReviewLayout(diffRef, open && phase === 'ready');
+  // Read-only diffs share presentation only, never the live file's ref,
+  // callback targets or comment and copy actions.
+  const savedDiffRef = useRef<HTMLDivElement | null>(null);
+  const layout = useReviewLayout(open ? diffRef : savedDiffRef, open && phase === 'ready', !open);
 
   useLayoutEffect(() => {
     if (fileMemory) retireReviewChoices(fileMemory, owner);
@@ -921,11 +909,12 @@ export function ReviewPanel({
   // Only display, line anchors and Find may see extra context.
   const context = useReviewContext(
     native && canOpenFile && loadedFor.current?.refreshKey === displayRefresh && loadedFor.current.reloadKey === reloadKey &&
-      !fileRequest && !selectedCollapsed && !whitespaceActive &&
+      !fileRequest && !selectedCollapsed && !whitespaceActive && (!historical || inList) &&
       review?.source === source && (view.base === null || review.base === view.base) ? review : null,
     selected,
     diffRef,
     !!(composer || confirmDeleteId || patchBusy || selectionQuote),
+    view,
   );
   const displayDiff = context.view?.diff ?? selected?.diff ?? '';
   const imageReady = !!imageCurrent && native && canOpenFile && inList && !fileRequest && !patchBusy &&
@@ -1723,19 +1712,20 @@ export function ReviewPanel({
     layout.preferred, layout.split, layout.wrapped, marks, visibleThreads, showComments, expandedResolved]);
   const lastWrap = useRef(layout.wrapped);
   useLayoutEffect(() => {
-    const pane = diffRef.current;
+    const pane = layout.pane.current;
     const reflow = layout.wrapped !== lastWrap.current;
     lastWrap.current = layout.wrapped;
-    if (!open || selectedCollapsed || !pane || (!marks && !reflow)) return;
+    if (!pane || (open && selectedCollapsed) || (!reflow && (!open || !marks))) return;
     // A display-only change keeps both the live range and comment caret.
     const selection = reflow ? reviewSelectionAnchor(pane, layout.wrapped) : undefined;
-    const editor = textareaRef.current;
+    const editor = open ? textareaRef.current : null;
     let hit = selection?.hit ?? null;
-    if (!hit && marks) hit = pane.querySelector<HTMLElement>('[data-review-anchor] [data-review-current]');
+    if (!hit && (!open || marks)) hit = pane.querySelector<HTMLElement>(open
+      ? '[data-review-anchor] [data-review-current]' : '[data-review-current]');
     if (!hit && editor === document.activeElement && pane.contains(editor)) hit = editor;
     if (!hit) return;
     const short = getComputedStyle(pane).overflowY === 'visible';
-    const frame = short ? panelRef.current : pane;
+    const frame = short ? pane.closest<HTMLElement>('.review-panel') : pane;
     if (!frame) return;
     // Only scroll the Review viewport and the current unified hunk. The
     // search field keeps focus, including in the short, single-scroller UI.
@@ -1745,7 +1735,7 @@ export function ReviewPanel({
     const bar = short ? frame.querySelector<HTMLElement>('.review-find-bar')?.offsetHeight ?? 0 : 0;
     const top = header + bar;
     const bounds = selection?.bounds ?? hit.getClientRects()[0] ?? hit.getBoundingClientRect();
-    if (marks || bounds.top < area.top + top * scale || bounds.bottom > area.bottom) {
+    if (hit.hasAttribute('data-review-current') || bounds.top < area.top + top * scale || bounds.bottom > area.bottom) {
       frame.scrollTop += (bounds.top - area.top) / scale - top -
         Math.max(0, frame.clientHeight - top - bounds.height / scale) / 2;
     }
@@ -1756,7 +1746,7 @@ export function ReviewPanel({
         lines.scrollLeft += (bounds.left - viewport.left - Math.max(8, (viewport.width - bounds.width) / 2)) / scale;
       }
     }
-  }, [open, marks, selectedCollapsed, layout.wrapped]);
+  }, [open, marks, selectedCollapsed, layout.wrapped, layout.pane]);
   const chooseFile = (path: string) => {
     if (pinnedComment) return;
     find.dismiss();
@@ -2060,28 +2050,7 @@ export function ReviewPanel({
     if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     if (!paths.files.length || pinnedComment || target?.closest('.review-path-tools')) return;
     if (target === diffRef.current && !paneKeysEnabled) return;
-    const bracket = event.key === '[' || event.key === ']';
-    if (bracket || event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-      const pane = diffRef.current;
-      if (!cycleDiffFiles || !pane || target !== pane || document.activeElement !== pane ||
-          (bracket && event.repeat) || event.nativeEvent.getModifierState?.('OS') ||
-          event.nativeEvent.getModifierState?.('Super') || event.nativeEvent.getModifierState?.('Hyper') ||
-          !pane.isConnected || pane.closest('[hidden], [inert], [aria-hidden="true"]') ||
-          getContextMenuRequest() || document.querySelector('[aria-modal="true"], dialog[open]') ||
-          (keymap && resolveKeymapAction(event, keymap))) return;
-      const selection = pane.ownerDocument.getSelection();
-      if (selection && !selection.isCollapsed) return;
-      if (!bracket && horizontallyScrollable(pane)) return;
-      // Brackets are literal previous/next commands. Only physical arrows
-      // follow the reading direction of the pane.
-      const forward = bracket
-        ? event.key === ']'
-        : (event.key === 'ArrowRight') !== (getComputedStyle(pane).direction === 'rtl');
-      event.preventDefault();
-      event.stopPropagation();
-      stepFile(forward);
-      return;
-    }
+    if (cycleDiffFiles && stepReviewFile(event, diffRef.current, keymap, stepFile)) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       if (!canBrowse) return;
       event.preventDefault();
@@ -2716,14 +2685,14 @@ export function ReviewPanel({
   );
   if (turnOpen) return (
     <ReviewTurn review={savedTurn} workspace={workspace} expanded={expanded} expand={changeExpanded} close={onClose}
-      keymap={keymap} readingKeys={readingKeys}>
+      keymap={keymap} readingKeys={readingKeys} layout={layout}>
       {sourceTabs}
     </ReviewTurn>
   );
   if (scoped) return (
     <ReviewUntrackedFolder initial={scoped.initial} choices={scoped.choices}
       workspace={workspace} sessionId={sessionId} refreshKey={refreshKey} reviewWatch={reviewWatch}
-      expanded={expanded} onExpandedChange={changeExpanded} keymap={keymap} readingKeys={readingKeys}
+      expanded={expanded} onExpandedChange={changeExpanded} keymap={keymap} readingKeys={readingKeys} layout={layout}
       back={() => {
         backFromFolder.current = true;
         setFolderScope(null);
@@ -3369,8 +3338,7 @@ export function ReviewPanel({
               tabIndex={0}
               role="group"
               aria-label={selected ? `Diff for ${selected.path}` : 'Diff'}
-              aria-keyshortcuts={cycleDiffFiles ? 'ArrowLeft ArrowRight [ ]' : undefined}
-              aria-description={cycleDiffFiles ? 'Use the left or right square bracket key for the previous or next file. Left and Right Arrow also work when the diff fits horizontally.' : undefined}
+              {...(cycleDiffFiles && reviewFileKeys)}
             >
               {selected !== null ? (
                 <>
@@ -3448,8 +3416,9 @@ export function ReviewPanel({
                           </button>
                         )}
                         {context.available && (
-                          <button type="button" className="icon-button review-diff-action review-context"
-                            aria-label={context.pending ? context.title : 'Show unchanged lines'}
+                          <button type="button"
+                            className={'icon-button review-diff-action ' + (historical ? 'review-commit-context' : 'review-context')}
+                            aria-label={context.pending ? context.title : historical ? 'Commit context' : 'Show unchanged lines'}
                             aria-pressed={!!context.view} aria-disabled={context.blocked || undefined}
                             aria-controls="review-diff-body" title={context.title}
                             onMouseDown={(event) => {
@@ -3461,7 +3430,7 @@ export function ReviewPanel({
                               context.toggle();
                             }}>
                             <UnfoldVertical size={13} strokeWidth={1.9} aria-hidden="true" />
-                            {context.pending ? 'Cancel' : 'Context'}
+                            {context.pending ? 'Cancel' : historical ? 'Commit context' : 'Context'}
                           </button>
                         )}
                         {selectedCollapsible && (
@@ -3472,23 +3441,7 @@ export function ReviewPanel({
                             <Columns2 size={13} strokeWidth={1.9} aria-hidden="true" /> Split
                           </button>
                         )}
-                        {selectedCollapsible && (
-                          <button type="button" className="icon-button review-diff-action review-wrap"
-                            aria-label="Wrap diff lines" aria-pressed={layout.wrapped}
-                            aria-disabled={layout.split || undefined}
-                            aria-description={layout.split ? 'Side-by-side diffs always wrap long lines.' : undefined}
-                            title={layout.split ? 'Side-by-side diffs always wrap long lines'
-                              : layout.wrapped ? 'Keep each diff line on one row' : 'Wrap long diff lines'}
-                            onMouseDown={(event) => {
-                              // A display change can keep a live selection, search or comment caret.
-                              if (event.button === 0 && (layout.split || hasCodeSelection(diffRef.current) ||
-                                  document.activeElement === textareaRef.current ||
-                                  document.activeElement === find.input.current)) event.preventDefault();
-                            }}
-                            onClick={layout.toggleWrap}>
-                            <WrapText size={14} strokeWidth={1.9} aria-hidden="true" />
-                          </button>
-                        )}
+                        {selectedCollapsible && <ReviewWrap layout={layout} />}
                         {selectedCollapsible && (
                           <button
                             type="button"
@@ -3596,7 +3549,8 @@ export function ReviewPanel({
                     {context.available && (
                       <div className={context.message && !context.pending ? 'review-layout-note' : 'sr-only'}
                         role="status" data-quote-ignore>
-                        {context.message ?? (context.view ? 'Unchanged lines shown. Patch actions keep the original diff.' : '')}
+                        {context.message ?? (context.view ? (historical ? 'Unchanged lines from the reviewed commit shown. ' :
+                          'Unchanged lines shown. ') + 'Patch actions keep the original diff.' : '')}
                       </div>
                     )}
                   </div>

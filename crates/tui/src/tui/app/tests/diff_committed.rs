@@ -21,6 +21,135 @@ fn frame(host: &mut Host) -> String {
     fork_picker::draw(host, 80, 24)
 }
 
+#[tokio::test]
+async fn automatic_branch_shows_the_verified_base_in_both_pickers_and_preserves_local_edits() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    feature(&f);
+    let mut host = test_host(&f).await;
+    open(&mut host, "/diff branch").await;
+    let shown = frame(&mut host);
+    assert!(shown.contains("Automatic · main"), "{shown}");
+    assert!(panel(&host)
+        .files
+        .iter()
+        .any(|file| file.path == "local-only.txt"));
+    host_key_plain(&mut host, KeyCode::Char('d')).await;
+    assert!(frame(&mut host).contains("Automatic · main"));
+    host_key_plain(&mut host, KeyCode::Char('B')).await;
+    let bases = finish(&mut host).await;
+    assert!(bases.contains("Local · main · automatic"), "{bases}");
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(frame(&mut host).contains("Change diff source"));
+    git(&f, &["branch", "-f", "main", "feature"]);
+    host_key_plain(&mut host, KeyCode::Char('B')).await;
+    let changed = finish(&mut host).await;
+    assert!(
+        changed.contains("Local · main") && !changed.contains("· automatic"),
+        "{changed}"
+    );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn branch_respects_both_refs_and_never_falls_back_to_an_unreviewed_worktree() {
+    let provider = MockAnthropic::start().await;
+    for denied in ["feature", "main", "remote", "missing"] {
+        let f = TuiFixture::new(&provider.base_url);
+        feature(&f);
+        if denied == "missing" {
+            git(&f, &["branch", "-m", "main", "release"]);
+        } else if denied == "remote" {
+            git(&f, &["remote", "add", "origin", "."]);
+            git(&f, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            git(
+                &f,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/main",
+                ],
+            );
+            f.write_global_config("[permissions]\nshell = { 'git symbolic-ref --quiet refs/remotes/origin/HEAD' = 'deny' }\n");
+        } else {
+            f.write_global_config(&format!(
+                "[permissions]\nread = {{ '**/.git/refs/heads/{denied}' = 'deny' }}\n"
+            ));
+        }
+        let mut host = test_host(&f).await;
+        open(&mut host, "/diff branch").await;
+        assert!(panel(&host).failed && panel(&host).files.is_empty());
+        let failed = frame(&mut host);
+        assert!(
+            failed.contains("B Choose base")
+                && !failed.contains("LOCAL_")
+                && !failed.contains(denied),
+            "{denied}: {failed}"
+        );
+        if denied == "missing" {
+            host_key_plain(&mut host, KeyCode::Char('B')).await;
+            let pick = finish(&mut host).await;
+            assert!(pick.contains("Local · release") && !pick.contains("· automatic"));
+            host_key_plain(&mut host, KeyCode::Down).await;
+            host_key_plain(&mut host, KeyCode::Enter).await;
+            assert!(panel(&host).loading.is_none() && panel(&host).bases.is_some());
+            assert!(frame(&mut host).contains("› Local · release"));
+            host_key_plain(&mut host, KeyCode::Enter).await;
+            let selected = finish(&mut host).await;
+            assert!(selected.contains("Base · Local · release"), "{selected}");
+            assert_eq!(panel(&host).source, ReviewSource::Branch);
+            assert!(panel(&host)
+                .files
+                .iter()
+                .any(|file| file.path == "local-only.txt"));
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn branch_delivery_rechecks_config_and_sensitive_labels_even_when_listing_bases() {
+    use opencode_integrations::env_secrets::EnvSecretScope;
+    let provider = MockAnthropic::start().await;
+    for change in ["config", "reference", "picker"] {
+        let f = TuiFixture::new(&provider.base_url);
+        feature(&f);
+        let mut host = test_host(&f).await;
+        if change == "picker" {
+            open(&mut host, "/diff branch").await;
+            assert!(frame(&mut host).contains("Automatic · main"));
+            host_key_plain(&mut host, KeyCode::Char('B')).await;
+        } else {
+            submit_draft(&mut host, "/diff branch").await;
+        }
+        let reply = response(&mut host).await;
+        if change == "config" {
+            f.write_global_config("[permissions]\nshell='deny'\n");
+        } else {
+            host.secret_store
+                .set(
+                    &host.runtime.workspace_root,
+                    "ROTATED_KEY",
+                    "refs/heads/main",
+                    EnvSecretScope::Project,
+                )
+                .unwrap();
+        }
+        host.handle_background(reply).await;
+        let shown = frame(&mut host);
+        assert!(
+            host.state.overlay.is_none()
+                && !shown.contains("Automatic · main")
+                && !shown.contains("LOCAL_"),
+            "{change}: {shown}"
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 fn save_source(f: &TuiFixture, source: &str) {
     std::fs::create_dir_all(&f.paths.data_dir).unwrap();
     std::fs::write(
@@ -603,6 +732,152 @@ async fn reviewed_committed_prompt_is_painted_scope_specific_and_never_submitted
         }
         assert!(host.active_job.is_none());
     }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+fn exact_diff(f: &TuiFixture, source: &str, flags: &str) -> String {
+    let mut reference = git(f, &["rev-parse", "main"]);
+    if source == "committed" {
+        reference.push_str("..");
+        reference.push_str(&git(f, &["rev-parse", "HEAD"]));
+    }
+    format!("git diff --no-color --no-ext-diff --no-textconv --ignore-submodules=all -M -C --find-copies-harder --relative {flags} {reference} -- tracked.txt")
+}
+
+fn veto_command(host: &Host, pattern: String) {
+    host.runtime
+        .permission_engine
+        .add_rule(opencode_core::PermissionRule {
+            action: opencode_core::PermissionAction::Shell,
+            pattern,
+            effect: opencode_core::PermissionEffect::Deny,
+            scope: opencode_core::PermissionScope::Project,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn exact_batch_denial_stops_both_automatic_and_painted_base_comparisons() {
+    let provider = MockAnthropic::start().await;
+    for source in ["branch", "committed"] {
+        let f = TuiFixture::new(&provider.base_url);
+        feature(&f);
+        let denied = exact_diff(&f, source, "--numstat -z");
+        f.write_global_config(&format!(
+            "[permissions]\nshell = {{ '{denied}' = 'deny' }}\n"
+        ));
+        let mut host = test_host(&f).await;
+        open(&mut host, &format!("/diff {source}")).await;
+        // /diff consumes its command. Explicit refusal must retain that
+        // empty composer and never paste a command, patch or diagnostic.
+        assert_eq!(host.state.composer.text(), "");
+        let failed = frame(&mut host);
+        assert!(
+            panel(&host).failed && panel(&host).files.is_empty(),
+            "{failed}"
+        );
+        assert!(!failed.contains("LOCAL_") && !failed.contains("PUBLISHED_ROW"));
+        host_key_plain(&mut host, KeyCode::Char('B')).await;
+        let picker = finish(&mut host).await;
+        assert!(picker.contains("Local · main"), "{picker}");
+        host_key_plain(&mut host, KeyCode::Down).await;
+        assert!(frame(&mut host).contains("› Local · main"));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        // Explicit refusal closes the picker and invalidates any earlier
+        // snapshot. It cannot leave the initial retry panel reusable.
+        let reply = response(&mut host).await;
+        host.handle_background(reply).await;
+        let denied = frame(&mut host);
+        assert!(
+            host.state.overlay.is_none() && host.state.displayed_diff().is_none(),
+            "{denied}"
+        );
+        assert_eq!(host.state.composer.text(), "");
+        assert!(host.active_job.is_none());
+        assert!(!denied.contains("LOCAL_") && !denied.contains("PUBLISHED_ROW"));
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn exact_patch_veto_after_read_blocks_delivery_and_before_draft_blocks_reuse() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    feature(&f);
+    let command = exact_diff(
+        &f,
+        "committed",
+        "--unified=3 --src-prefix=a/ --dst-prefix=b/",
+    );
+    for late in [false, true] {
+        let mut host = test_host(&f).await;
+        submit_draft(&mut host, "/review committed").await;
+        let reply = response(&mut host).await;
+        if !late {
+            veto_command(&host, command.clone());
+        }
+        host.handle_background(reply).await;
+        let shown = frame(&mut host);
+        if late {
+            assert!(shown.contains("PUBLISHED_ROW"), "{shown}");
+            host_key_plain(&mut host, KeyCode::Char('m')).await;
+            assert!(fork_picker::draw(&mut host, 110, 30).contains("A Draft review"));
+            host_key_plain(&mut host, KeyCode::Char('A')).await;
+            assert!(frame(&mut host).contains("D Create draft"));
+            veto_command(&host, command.clone());
+            host_key_plain(&mut host, KeyCode::Char('D')).await;
+        } else {
+            assert!(
+                host.state.overlay.is_none() && !shown.contains("PUBLISHED_ROW"),
+                "{shown}"
+            );
+        }
+        assert_eq!(host.state.composer.text(), "/review committed");
+        assert!(host.active_job.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn base_listing_rechecks_hardened_invocations_and_preserves_explicit_labels() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    feature(&f);
+    git(&f, &["branch", "-m", "main", "release"]);
+    let mut host = test_host(&f).await;
+    open(&mut host, "/diff committed").await;
+    assert!(panel(&host).failed);
+    frame(&mut host);
+    host_key_plain(&mut host, KeyCode::Char('B')).await;
+    let reply = response(&mut host).await;
+    veto_command(
+        &host,
+        "git -c core.longpaths=true * for-each-ref --sort=refname *".into(),
+    );
+    host.handle_background(reply).await;
+    let denied = frame(&mut host);
+    assert!(
+        host.state.overlay.is_none() && !denied.contains("release"),
+        "{denied}"
+    );
+    let mut host = test_host(&f).await;
+    open(&mut host, "/diff committed").await;
+    frame(&mut host);
+    host_key_plain(&mut host, KeyCode::Char('B')).await;
+    assert!(finish(&mut host).await.contains("Local · release"));
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert!(frame(&mut host).contains("› Local · release"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(finish(&mut host).await.contains("Base · Local · release"));
+    host_key_plain(&mut host, KeyCode::Char('B')).await;
+    let picker = finish(&mut host).await;
+    assert!(
+        picker.contains("Local · release") && !picker.contains("· automatic"),
+        "{picker}"
+    );
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }

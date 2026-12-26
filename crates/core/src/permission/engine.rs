@@ -122,6 +122,9 @@ use crate::permission::{
 };
 
 pub mod agent;
+mod feedback;
+pub use feedback::PermissionFeedback;
+type Reply = (PermissionDecision, Option<PermissionFeedback>);
 mod shell;
 pub use agent::{AgentPermissionPolicy, AgentPermissionRequester};
 
@@ -204,14 +207,16 @@ impl CompiledRule {
 /// A prompt waiting for its turn in the FIFO queue.
 struct QueuedPrompt {
     request: PermissionRequest,
-    sender: oneshot::Sender<PermissionDecision>,
+    for_tool: bool,
+    sender: oneshot::Sender<Reply>,
 }
 
 /// The prompt currently presented to responders.
 struct ActivePrompt {
     request: PermissionRequest,
     /// `None` once a responder has claimed the prompt by taking the sender.
-    sender: Option<oneshot::Sender<PermissionDecision>>,
+    sender: Option<oneshot::Sender<Reply>>,
+    for_tool: bool,
     /// `true` while a responder owns finalization of this prompt.
     claimed: bool,
 }
@@ -276,6 +281,7 @@ impl EngineState {
         queue.active = Some(ActivePrompt {
             request: queued.request,
             sender: Some(queued.sender),
+            for_tool: queued.for_tool,
             claimed: false,
         });
         self.events.publish(AgentEvent::PermissionRequested {
@@ -554,6 +560,14 @@ impl PermissionEngine {
         &self,
         request: PermissionRequest,
     ) -> Result<PermissionDecision, PermissionError> {
+        self.prompt_reply(request, false).await.map(|reply| reply.0)
+    }
+
+    async fn prompt_reply(
+        &self,
+        request: PermissionRequest,
+        for_tool: bool,
+    ) -> Result<Reply, PermissionError> {
         let consent = one_time_consent_description(request.action, &request.target);
         let classifier = paid_classification(request.action, &request.target);
         match self.mode {
@@ -568,7 +582,7 @@ impl PermissionEngine {
                             .as_deref()
                             .is_none_or(|value| value.trim().is_empty())
                         {
-                            return Ok(PermissionDecision::Deny);
+                            return Ok((PermissionDecision::Deny, None));
                         }
                     } else {
                         request.description = Some(description.into());
@@ -579,13 +593,13 @@ impl PermissionEngine {
                         "Send text or JSON to {model} for a separately billed classification. Always allow covers this model in this project."
                     ));
                 }
-                self.enqueue_and_wait(request).await
+                self.enqueue_and_wait(request, for_tool).await
             }
             PermissionMode::AutoApprove if consent.is_some() || classifier.is_some() => {
-                Ok(PermissionDecision::Deny)
+                Ok((PermissionDecision::Deny, None))
             }
-            PermissionMode::AutoApprove => Ok(PermissionDecision::Allow),
-            PermissionMode::NonInteractive => Ok(PermissionDecision::Deny),
+            PermissionMode::AutoApprove => Ok((PermissionDecision::Allow, None)),
+            PermissionMode::NonInteractive => Ok((PermissionDecision::Deny, None)),
         }
     }
 
@@ -635,11 +649,33 @@ impl PermissionEngine {
         decision: PermissionDecision,
         automatic: bool,
     ) -> bool {
+        self.resolve(request_id, decision, automatic, None)
+    }
+
+    fn resolve(
+        &self,
+        request_id: Uuid,
+        decision: PermissionDecision,
+        automatic: bool,
+        note: Option<(Uuid, PermissionFeedback)>,
+    ) -> bool {
         let claimed = {
             let mut queue = self.state.lock_queue();
             match queue.active.as_mut() {
                 Some(active) if active.request.id == request_id && !active.claimed => {
                     let request = &active.request;
+                    // A feature probe is advisory. Check the exact active
+                    // recipient again when claiming the one-use sender.
+                    if let Some((owner, _)) = &note {
+                        if automatic
+                            || decision != PermissionDecision::Deny
+                            || !active.for_tool
+                            || owner != &request.session_id
+                            || self.is_cancelled()
+                        {
+                            return false;
+                        }
+                    }
                     if automatic
                         && (decision != PermissionDecision::Allow
                             || paid_classification(request.action, &request.target).is_some())
@@ -664,7 +700,7 @@ impl PermissionEngine {
             return false;
         };
 
-        if sender.send(decision).is_err() {
+        if sender.send((decision, note.map(|(_, n)| n))).is_err() {
             // The waiting future (and its receiver) is gone. Finalize as a
             // withdrawn prompt so the queue can move on, and report that the
             // decision was not delivered.
@@ -750,7 +786,8 @@ impl PermissionEngine {
     async fn enqueue_and_wait(
         &self,
         request: PermissionRequest,
-    ) -> Result<PermissionDecision, PermissionError> {
+        for_tool: bool,
+    ) -> Result<Reply, PermissionError> {
         if self.is_cancelled() {
             return Err(PermissionError::Cancelled);
         }
@@ -760,7 +797,7 @@ impl PermissionEngine {
             .get()
             .map(|acquire| acquire(request.session_id));
         let request_id = request.id;
-        let (sender, mut receiver) = oneshot::channel::<PermissionDecision>();
+        let (sender, mut receiver) = oneshot::channel::<Reply>();
         {
             let mut queue = self.state.lock_queue();
             let duplicate = queue
@@ -776,7 +813,11 @@ impl PermissionEngine {
                     "duplicate permission request id {request_id}"
                 )));
             }
-            queue.waiting.push_back(QueuedPrompt { request, sender });
+            queue.waiting.push_back(QueuedPrompt {
+                request,
+                sender,
+                for_tool,
+            });
             self.state.promote_next_locked(&mut queue, true);
         }
 
@@ -827,10 +868,26 @@ impl PermissionRequester for PermissionEngine {
         &self,
         request: PermissionRequest,
     ) -> Result<PermissionDecision, PermissionError> {
+        self.request_reply(request, false)
+            .await
+            .map(|reply| reply.0)
+    }
+
+    async fn request_for_tool(&self, request: PermissionRequest) -> Result<Reply, PermissionError> {
+        self.request_reply(request, true).await
+    }
+}
+
+impl PermissionEngine {
+    async fn request_reply(
+        &self,
+        request: PermissionRequest,
+        for_tool: bool,
+    ) -> Result<Reply, PermissionError> {
         match self.evaluate(request.action, &request.target) {
-            PermissionEffect::Allow => Ok(PermissionDecision::Allow),
-            PermissionEffect::Deny => Ok(PermissionDecision::Deny),
-            PermissionEffect::Ask => self.prompt(request).await,
+            PermissionEffect::Allow => Ok((PermissionDecision::Allow, None)),
+            PermissionEffect::Deny => Ok((PermissionDecision::Deny, None)),
+            PermissionEffect::Ask => self.prompt_reply(request, for_tool).await,
         }
     }
 }

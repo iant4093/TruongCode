@@ -4640,6 +4640,44 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
   gap: 7px;
 }
 
+.permission-note-trigger {
+  grid-column: 1 / -1;
+  justify-self: start;
+  align-self: flex-start;
+}
+
+.permission-note {
+  display: grid;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.permission-note-head,
+.permission-note-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.permission-note-head { justify-content: space-between; }
+.permission-note-actions { justify-content: flex-end; }
+.permission-note-head label { font-weight: 600; }
+.permission-note-head span { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.permission-dialog .permission-note p { margin: 0; font-size: inherit; }
+.permission-note [role=alert] { color: var(--danger-text); }
+.permission-note textarea {
+  width: 100%;
+  resize: none;
+  padding: 8px 10px;
+  border: 1px solid var(--border-button);
+  border-radius: var(--radius-sm);
+  background: var(--surface-input);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.permission-note textarea[aria-invalid=true] { border-color: var(--danger-text); }
+
 .keycap {
   display: inline-flex;
   align-items: center;
@@ -33533,7 +33571,7 @@ html[data-resolved-scheme='light'] .browser-diag-error {
   }
 }
 
-.review-diff-actions .review-context,
+.review-diff-actions :is(.review-context, .review-commit-context),
 .review-diff-actions .review-layout {
   width: auto;
   gap: 4px;
@@ -33547,12 +33585,12 @@ html[data-resolved-scheme='light'] .browser-diag-error {
   border: 0;
 }
 
-.review-diff-actions .review-context[aria-disabled="true"] {
+.review-diff-actions :is(.review-context, .review-commit-context)[aria-disabled="true"] {
   opacity: 0.6;
 }
 
-.review-diff-actions .review-context[aria-pressed="true"],
-.review-diff-actions .review-wrap[aria-pressed="true"],
+.review-diff-actions :is(.review-context, .review-commit-context)[aria-pressed="true"],
+.review-panel .review-wrap[aria-pressed="true"],
 .review-diff-actions .review-layout[aria-pressed="true"] {
   background: color-mix(in srgb, var(--text-primary) 12%, transparent);
   color: var(--text-primary);
