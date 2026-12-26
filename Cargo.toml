@@ -141,7 +141,7 @@ keyring = "=4.2.0"
 ring = "=0.17.14"
 zeroize = "=1.9.2"
 # OAuth PKCE S256 (T67); already present in Cargo.lock via transitive deps
-sha2 = "=0.10.9"
+sha2 = "=0.11.3"
 thiserror = "=2.0.21"
 anyhow = "=1.0.105"
 tracing = "=0.1.45"
