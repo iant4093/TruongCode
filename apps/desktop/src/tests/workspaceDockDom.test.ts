@@ -406,6 +406,142 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     field.dispatchEvent(new Event('input', { bubbles: true }));
   });
 
+  async function splitFiles(recall = false) {
+    const resize = responsiveDock();
+    await mount(recall);
+    await activate('.dock-trigger[aria-label="Open Files tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    const body = element('.workspace-dock-body');
+    const measure = (width: number, height = 700) => {
+      Object.defineProperty(body, 'clientHeight', { configurable: true, value: height });
+      return resize(width);
+    };
+    await measure(1440);
+    await activate('.dock-split-toggle');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    return measure;
+  }
+
+  it('routes the working plan and panel close shortcuts to the lower Inspector without rereading Files', async () => {
+    await splitFiles();
+    const toggle = element('.dock-split-toggle');
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(document.activeElement).toBe(element('.dock-split-grip'));
+    expect(visiblePanels()).toEqual([panel('files')]);
+    expect(panel('inspector').getAttribute('role')).toBe('region');
+    expect(panel('inspector').hidden).toBe(false);
+    expect(tabButton('inspector').getAttribute('aria-selected')).toBe('false');
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(field, '/todos');
+    press(field, 'Enter');
+    await flushTimer();
+    expect(document.activeElement).toBe(element('.inspector-plan'));
+    expect(state()).toEqual(['open', 'files', 'false']);
+    press(element('.inspector-plan'), 'Escape');
+    await flushTimer();
+    expect(state()).toEqual(['open', 'files', 'false']);
+    expect(document.activeElement).toBe(toggle);
+    expect(panel('inspector').hidden).toBe(true);
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    await activate('.dock-split-toggle');
+    press(element('.dock-split-grip'), 'w', { code: 'KeyW', ctrlKey: true });
+    await flushTimer();
+    expect(document.activeElement).toBe(toggle);
+    expect(panel('inspector').hidden).toBe(true);
+    expect(state()).toEqual(['open', 'files', 'false']);
+    expect(listWorkspaceTree).toHaveBeenCalledTimes(1);
+    expect(reviewChanges).not.toHaveBeenCalled();
+    expect(native.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+  });
+
+  it('retains both panel owners through a Review selection until expanded, without dropping notes', async () => {
+    await splitFiles();
+    const inspector = panel('inspector');
+    click(tabButton('review'));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    expect(panel('inspector')).toBe(inspector);
+    expect(inspector.hidden).toBe(false);
+    expect(element('.dock-split-grip').getAttribute('aria-controls')).toBe('dock-panel-review');
+    expect(visiblePanels()).toEqual([panel('review')]);
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Finish this review');
+    await activate('[data-testid="review-expand-action"]');
+    expect(state()).toEqual(['open', 'review', 'true']);
+    expect(panel('inspector').hidden).toBe(true);
+    expect(element('.dock-split-toggle')).toBeNull();
+    expect(element('[data-review-comment-input]')).toBe(note);
+    expect(note.value).toBe('Finish this review');
+    await activate('[data-testid="review-expand-action"]');
+    expect(element('.dock-split-toggle').getAttribute('aria-pressed')).toBe('false');
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    expect(listWorkspaceTree).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the native Browser exclusive and never restores a focusable control in a compact dock', async () => {
+    const measure = await splitFiles();
+    expect(native.invoke.mock.calls.some(([name]) => name.startsWith('browser_'))).toBe(false);
+    click(tabButton('browser'));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(state()).toEqual(['open', 'browser', 'false']);
+    expect(panel('inspector').hidden).toBe(true);
+    expect(element('.dock-split-grip')).toBeNull();
+    expect(element('.dock-split-toggle')).toBeNull();
+    click(tabButton('files'));
+    await flushTimer();
+    const toggle = element('.dock-split-toggle');
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    toggle.focus();
+    await measure(1440, 350);
+    expect(document.activeElement).toBe(tabButton('files'));
+    expect(toggle.isConnected).toBe(false);
+    expect(element('.dock-split-toggle')).toBeNull();
+    await measure(1440);
+    expect(document.activeElement).toBe(tabButton('files'));
+    expect(panel('inspector').hidden).toBe(true);
+  });
+
+  it('discards the secondary view on overlay, compact height or chat transitions, leaving a dialog focused', async () => {
+    const measure = await splitFiles(true);
+    await measure(1100);
+    expect(element('.dock-split-toggle')).toBeNull();
+    expect(document.activeElement).toBe(tabButton('files'));
+    expect(panel('inspector').hidden).toBe(true);
+    await measure(1440);
+    expect(element('.dock-split-toggle').getAttribute('aria-pressed')).toBe('false');
+    await activate('.dock-split-toggle');
+    const modal = document.createElement('button');
+    modal.setAttribute('aria-modal', 'true');
+    container.append(modal);
+    modal.focus();
+    await measure(1440, 300);
+    expect(panel('inspector').hidden).toBe(true);
+    expect(document.activeElement).toBe(modal);
+    await measure(1440);
+    await activate('.dock-split-toggle');
+    expect(panel('inspector').hidden).toBe(true);
+    modal.remove();
+    await activate('.dock-split-toggle');
+    expect(panel('inspector').hidden).toBe(false);
+    const previous = element('.dock-split-toggle');
+    await choose(SESSION_ID_2);
+    expect(state()[0]).toBe('closed');
+    await choose(SESSION_ID);
+    await flushTimer();
+    expect(state()).toEqual(['open', 'files', 'false']);
+    expect(element('.dock-split-toggle')).not.toBe(previous);
+    click(previous);
+    expect(panel('inspector').hidden).toBe(true);
+    expect(element('.dock-split-grip')).toBeNull();
+    expect(readChatDocks().find(row => row.session === SESSION_ID)).toEqual({
+      workspace, session: SESSION_ID, tab: 'files', open: true,
+    });
+    expect(reviewChanges).not.toHaveBeenCalled();
+  });
+
   it('moves focus out of a covered chat on resize and reveals only the draft requested by Ctrl+L', async () => {
     const resize = responsiveDock();
     await mount(false);

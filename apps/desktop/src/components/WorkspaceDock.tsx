@@ -1,16 +1,9 @@
 // T72 — unified right-hand Workspace dock.
 //
-// One calm panel hosts the workbench tools as tabs: Files · Review · Browser ·
-// Inspector. It replaces four independent right-side drawers (and the old
-// left-hand Files slot) with a single right margin, a single header, a single
-// close control and one persisted width.
-//
-// The dock owns only its chrome + width preference: App owns the open/tab/
-// expanded state (and the native Browser webview's cleanup), and each tab
-// component (`FilesPanel`, `ReviewPanel`, `BrowserPanel`, `Inspector`) renders
-// a `role="tabpanel"` body. All four tab bodies stay mounted (hidden while
-// inactive) so the Browser keeps receiving backend state and the panels keep
-// their existing reset-on-close semantics driven by their `open` prop.
+// Files, Review, Browser and Inspector share one primary tab strip.
+// An optional lower Inspector uses the very same mounted component.
+// App owns visibility and native Browser cleanup. The dock owns its chrome,
+// persisted width and temporary split ratio.
 //
 // Resize: the separator on the dock's left edge uses pointer events (mouse,
 // pen and touch), keyboard ArrowLeft/Right/Home/End and double-click reset.
@@ -25,7 +18,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
-import { FileDiff, FolderTree, Globe2, Wrench, X } from 'lucide-react';
+import { FileDiff, FolderTree, Globe2, Rows2, Wrench, X } from 'lucide-react';
 import {
   DEFAULT_WORKSPACE_DOCK_WIDTH,
   MIN_WORKSPACE_DOCK_WIDTH,
@@ -36,11 +29,15 @@ import {
   dragWorkspaceDockWidth,
   maxWorkspaceDockWidth,
   readWorkspaceDockWidth,
+  splitsWithInspector,
   stepWorkspaceDockWidth,
   writeWorkspaceDockWidth,
   type WorkspaceDockTab,
 } from '../lib/workspaceDock';
 import { useWorkspaceDockLayout } from '../lib/workspaceDockLayout';
+import { splitSpace } from '../lib/dockSplit';
+import { DockSplit } from './DockSplit';
+import { getContextMenuRequest } from './ContextMenu';
 
 const TAB_ICONS: Record<WorkspaceDockTab, typeof FolderTree> = {
   files: FolderTree,
@@ -66,6 +63,11 @@ export interface WorkspaceDockProps {
   inspectorHasFocusTarget?: boolean;
   /** A tool/diff is selected and the Inspector tab is not the active one (dot). */
   inspectorReady?: boolean;
+  inspectorPanel?: ReactNode;
+  split?: boolean;
+  splitOwner?: string;
+  splitDisabled?: boolean;
+  onSplitChange?: (open: boolean) => void;
   /** Per-tab tooltip bodies (App appends the effective shortcut hints). */
   tabTitles?: Partial<Record<WorkspaceDockTab, string>>;
   onTabChange: (tab: WorkspaceDockTab) => void;
@@ -82,6 +84,11 @@ export function WorkspaceDock({
   reviewHasFocusTarget = false,
   inspectorHasFocusTarget = false,
   inspectorReady = false,
+  inspectorPanel,
+  split = false,
+  splitOwner,
+  splitDisabled,
+  onSplitChange,
   tabTitles,
   onTabChange,
   onClose,
@@ -93,10 +100,35 @@ export function WorkspaceDock({
   const [width, setWidth] = useState<number>(() => readWorkspaceDockWidth());
   const [dragWidth, setDragWidth] = useState<number | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const { viewport, room, scale } = useWorkspaceDockLayout(rootRef, 'dock');
+  const { viewport, room, scale, height } = useWorkspaceDockLayout(rootRef, 'dock');
   const effectiveWidth = clampWorkspaceDockWidth(dragWidth ?? width, viewport, room);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const tabRefs = useRef(new Map<WorkspaceDockTab, HTMLButtonElement>());
+  const splitToggle = useRef<HTMLButtonElement>(null);
+  const splitFocus = useRef(false);
+  const space = splitSpace(viewport, height);
+  const primary = open && !expanded && onSplitChange && splitsWithInspector(tab) ? tab : null;
+  const canShowSplit = !!primary && !!space;
+  const below = canShowSplit && split;
+  const priorSplit = useRef({ below, canShowSplit, owner: splitOwner });
+
+  useLayoutEffect(() => {
+    const previous = priorSplit.current;
+    priorSplit.current = { below, canShowSplit, owner: splitOwner };
+    if (split && !below) onSplitChange?.(false);
+    const root = rootRef.current;
+    if (!root || (previous.below === below && previous.canShowSplit === canShowSplit) ||
+        previous.owner !== splitOwner || !open || !tab ||
+        document.hidden || root.closest('[hidden], [inert]') || getContextMenuRequest() ||
+        document.querySelector('[aria-modal="true"], dialog[open]')) return;
+    const active = document.activeElement;
+    if (below && active === splitToggle.current) {
+      root.querySelector<HTMLElement>('.dock-split-grip')?.focus({ preventScroll: true });
+    } else if (!below && (previous.below || !canShowSplit) && splitFocus.current && (active === document.body ||
+        active?.closest('[data-dock-panel="inspector"], [data-dock-split-head]'))) {
+      (splitToggle.current ?? tabRefs.current.get(tab))?.focus({ preventScroll: true });
+    }
+  }, [split, below, splitOwner, canShowSplit, open, tab, onSplitChange]);
 
   const commitWidth = useCallback((next: number) => {
     setWidth(next);
@@ -248,6 +280,10 @@ export function WorkspaceDock({
       aria-label="Workspace dock"
       aria-hidden={!open}
       inert={!open}
+      onFocusCapture={event => {
+        splitFocus.current = event.target.matches('.dock-split-toggle') ||
+          (below && !!event.target.closest('[data-dock-panel="inspector"], [data-dock-split-head]'));
+      }}
       onKeyDown={(event) => {
         if (event.key !== 'Escape' || event.defaultPrevented || !open) return;
         const target = event.target instanceof HTMLElement ? event.target : null;
@@ -262,6 +298,11 @@ export function WorkspaceDock({
         }
         event.preventDefault();
         event.stopPropagation();
+        if (event.repeat) return;
+        if (below && target?.closest('[data-dock-panel="inspector"], [data-dock-split-head]')) {
+          onSplitChange?.(false);
+          return;
+        }
         onClose();
       }}
     >
@@ -294,7 +335,7 @@ export function WorkspaceDock({
               const Icon = TAB_ICONS[tabId];
               const active = activeTab === tabId;
               const count = tabId === 'review' ? reviewCount : null;
-              const dot = tabId === 'inspector' && inspectorReady && !active;
+              const dot = tabId === 'inspector' && inspectorReady && !active && !below;
               const baseTitle = tabTitles?.[tabId] ?? WORKSPACE_DOCK_TAB_TITLES[tabId];
               const title = dot ? `${baseTitle} — selected tool ready` : baseTitle;
               return (
@@ -331,6 +372,19 @@ export function WorkspaceDock({
             })}
           </div>
           <div className="workspace-dock-head-actions">
+            {primary && space && <button key={splitOwner} ref={splitToggle} type="button"
+              className="icon-button dock-split-toggle" disabled={!below && splitDisabled}
+              aria-label="Show Inspector below" aria-pressed={below} aria-controls="dock-panel-inspector"
+              title={below ? 'Hide lower Inspector' : 'Show Inspector below ' + WORKSPACE_DOCK_TAB_LABELS[primary]}
+              onClick={event => {
+                if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
+                    !event.currentTarget.isConnected || event.currentTarget.closest('[hidden], [inert]') ||
+                    getContextMenuRequest() || document.querySelector('[aria-modal="true"], dialog[open]')) return;
+                event.currentTarget.focus({ preventScroll: true });
+                onSplitChange?.(!below);
+              }}>
+              <Rows2 size={15} aria-hidden="true" />
+            </button>}
             <button
               type="button"
               className="icon-button dock-close"
@@ -343,7 +397,12 @@ export function WorkspaceDock({
             </button>
           </div>
         </header>
-        <div className="workspace-dock-body">{children}</div>
+        <div className="workspace-dock-body" data-inspector-below={below || undefined}>
+          {children}
+          {below && space && primary && <DockSplit key={splitOwner} primary={primary} space={space} scale={scale}
+            onClose={() => onSplitChange?.(false)} />}
+          {inspectorPanel}
+        </div>
       </div>
     </div>
   );

@@ -29792,17 +29792,20 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   gap: 2px;
 }
 
-.workspace-dock-head .dock-close {
+.workspace-dock-head :is(.dock-close, .dock-split-toggle) {
   width: 27px;
   height: 27px;
   min-height: 27px;
   color: var(--text-muted);
 }
 
-.workspace-dock-head .dock-close:hover {
+.workspace-dock-head :is(.dock-close, .dock-split-toggle):hover,
+.dock-split-toggle[aria-pressed=true] {
   background: rgba(255, 255, 255, 0.07);
   color: var(--text-primary);
 }
+
+.dock-split-toggle[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--border-strong); }
 
 .workspace-dock-body {
   position: relative;
@@ -29814,7 +29817,86 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   overflow: hidden;
 }
 
-/* Every tab body is a real tabpanel; inactive panels are `hidden` (+ inert). */
+.workspace-dock-body[data-inspector-below] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: var(--dock-top-height, 50%) auto minmax(0, 1fr);
+}
+
+.dock-split-head {
+  display: flex;
+  align-items: center;
+  border-block: 1px solid var(--border);
+  padding-inline-end: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--surface-inspector);
+}
+
+.dock-split-grip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 6px;
+  height: 100%;
+  padding-inline-start: 12px;
+  cursor: row-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.dock-split-grip::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  width: 34px;
+  height: 4px;
+  border-radius: 3px;
+  background: var(--border-strong);
+}
+
+.dock-split-grip:is(:hover, :focus-visible, [data-dragging])::after { background: var(--text-muted); }
+.dock-split-grip:focus-visible { outline: 1px solid var(--text-secondary); outline-offset: -2px; }
+.dock-split-head .icon-button { width: 24px; height: 24px; min-height: 24px; }
+
+/* A split can give Review less height than the compact window layout.
+   Keep its filter, comment editor, and code in one reachable scroller. */
+.workspace-dock-body[data-inspector-below] > .review-panel { overflow-y: auto; }
+
+.workspace-dock-body[data-inspector-below] .review-panel :is(.review-body, .review-diff-pane) {
+  flex: 1 0 auto;
+  overflow: visible;
+}
+
+.workspace-dock-body[data-inspector-below] .review-groups {
+  max-height: clamp(76px, calc(var(--dock-top-height, 340px) * 0.24), 152px);
+  padding-block: 2px;
+}
+
+.workspace-dock-body[data-inspector-below] :is(.review-toolbar, .review-diff-head, .review-path-tools) {
+  padding-block: 3px;
+  row-gap: 2px;
+}
+
+.workspace-dock-body[data-inspector-below] .review-draft-notice {
+  position: sticky;
+  bottom: 0;
+  order: 1;
+  z-index: 3;
+}
+
+.workspace-dock-body[data-inspector-below] > .review-panel:has(.review-draft-notice) {
+  scroll-padding-bottom: 42px;
+}
+
+.workspace-dock-body[data-inspector-below] .review-find-bar ~ .review-diff-pane .review-diff-head {
+  top: 36px;
+}
+
+/* The optional lower Inspector is a separate region. Inactive panels
+   remain `hidden` and inert. */
 .dock-panel {
   display: flex;
   flex-direction: column;

@@ -32,8 +32,10 @@ export const WORKSPACE_DOCK_TAB_TITLES: Record<WorkspaceDockTab, string> = {
 export interface WorkspaceDockState {
   /** Whether the dock is on screen. Closing keeps `tab` so the dock toggle can reopen it. */
   open: boolean;
-  /** The tab showing (or the last tab shown while the dock is closed). */
+  /** The primary tab (or the last tab shown while the dock is closed). */
   tab: WorkspaceDockTab | null;
+  /** Temporary for this displayed chat. Never restored from preferences. */
+  split?: true;
   /** T61: Review temporarily fills the whole workbench body; reset on close/tab/session change. */
   expanded: boolean;
 }
@@ -330,9 +332,30 @@ export function writeChatDocks(all: ChatDock[], storage: WorkspaceDockStorage | 
 
 // --- state transitions ------------------------------------------------------
 
-/** True only when the dock is open *and* showing `tab`. */
+/** True only when the dock is open and `tab` is the primary tab. */
 export function dockTabOpen(state: WorkspaceDockState, tab: WorkspaceDockTab): boolean {
   return state.open && state.tab === tab;
+}
+
+export function splitsWithInspector(tab: WorkspaceDockTab | null): tab is 'files' | 'review' {
+  return tab === 'files' || tab === 'review';
+}
+
+export function inspectorVisible(state: WorkspaceDockState) {
+  return dockTabOpen(state, 'inspector') ||
+    (state.split === true && state.open && !state.expanded && splitsWithInspector(state.tab));
+}
+
+export function setInspectorSplit(state: WorkspaceDockState, split: boolean): WorkspaceDockState {
+  const next = split && state.open && !state.expanded && splitsWithInspector(state.tab);
+  if (next === !!state.split) return state;
+  return next ? { ...state, split: true } : { open: state.open, tab: state.tab, expanded: state.expanded };
+}
+
+/** Tool and plan jumps should reuse a visible lower Inspector. Selecting
+ * the Inspector tab itself always requests the full dock. */
+export function revealInspector(state: WorkspaceDockState) {
+  return inspectorVisible(state) ? state : openWorkspaceDockTab(state, 'inspector');
 }
 
 /** Open the dock on `tab` (or switch to it). Opening a different tab resets T61 expansion. */
@@ -341,13 +364,16 @@ export function openWorkspaceDockTab(
   tab: WorkspaceDockTab,
 ): WorkspaceDockState {
   if (state.open && state.tab === tab) return state;
+  if (state.split && inspectorVisible(state) && splitsWithInspector(tab)) {
+    return { open: true, tab, expanded: false, split: true };
+  }
   return { open: true, tab, expanded: false };
 }
 
 /** Close the dock, remembering the tab so the dock toggle can reopen it. */
 export function closeWorkspaceDock(state: WorkspaceDockState): WorkspaceDockState {
   if (!state.open && !state.expanded) return state;
-  return { ...state, open: false, expanded: false };
+  return { tab: state.tab, open: false, expanded: false };
 }
 
 /** Dock trigger semantics: an inactive tab opens/switches; the active tab closes the dock. */
@@ -370,6 +396,7 @@ export function closeWorkspaceDockTab(
   state: WorkspaceDockState,
   tab: WorkspaceDockTab,
 ): WorkspaceDockState {
+  if (state.split && tab === 'inspector') return setInspectorSplit(state, false);
   return state.open && state.tab === tab ? closeWorkspaceDock(state) : state;
 }
 
@@ -380,7 +407,7 @@ export function closeWorkspaceDockTabs(
 ): WorkspaceDockState {
   return state.open && state.tab !== null && tabs.includes(state.tab)
     ? closeWorkspaceDock(state)
-    : state;
+    : state.split && tabs.includes('inspector') ? setInspectorSplit(state, false) : state;
 }
 
 /** T61: expand/restore only applies to an open Review tab; everything else is a no-op. */
@@ -390,7 +417,7 @@ export function setWorkspaceDockExpanded(
 ): WorkspaceDockState {
   if (!state.open || state.tab !== 'review') return state;
   if (state.expanded === expanded) return state;
-  return { ...state, expanded };
+  return { open: true, tab: 'review', expanded };
 }
 
 /** Accessible trigger label: states exactly what clicking does. */

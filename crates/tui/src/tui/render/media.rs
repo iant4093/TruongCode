@@ -5,12 +5,26 @@ use super::{
     Rect, Span, Style, Text, Theme,
 };
 use crate::tui::{
-    media::{MediaViewer, Preview, Source},
+    media::{ImageView, MediaViewer, Preview, Source},
     thumbnail::Thumbnail,
 };
 
 pub(super) fn fits(area: Rect) -> bool {
     area.width >= 44 && area.height >= 10
+}
+
+fn browser_area(area: Rect) -> Rect {
+    centered_rect(
+        area,
+        area.width.saturating_sub(2).min(100),
+        area.height.saturating_sub(2).min(38),
+    )
+}
+
+pub(super) fn preview_area(area: Rect) -> Rect {
+    let outer = browser_area(area);
+    // One border, two metadata rows above, and one hint below the image.
+    Rect::new(outer.x + 1, outer.y + 3, outer.width - 2, outer.height - 5)
 }
 
 fn size_label(bytes: Option<usize>) -> String {
@@ -24,11 +38,7 @@ fn size_label(bytes: Option<usize>) -> String {
 
 pub(super) fn render_browser(frame: &mut Frame, area: Rect, menu: &MediaViewer, theme: &Theme) {
     let Some(item) = menu.item() else { return };
-    let rect = centered_rect(
-        area,
-        area.width.saturating_sub(2).min(100),
-        area.height.saturating_sub(2).min(38),
-    );
+    let rect = browser_area(area);
     let block = modal_block(
         format!("Attachments · {} of {}", menu.selected + 1, menu.rows.len()),
         theme.accent,
@@ -48,11 +58,17 @@ pub(super) fn render_browser(frame: &mut Frame, area: Rect, menu: &MediaViewer, 
         Source::Tool(_, _) => "Tool result".to_owned(),
     };
     let title = format!("{source} · {}", item.name);
-    let dimensions = match &menu.preview {
-        Preview::Ready(image) => format!(" · {}×{}", image.original.0, image.original.1),
-        _ => String::new(),
+    let subtitle = match &menu.preview {
+        Preview::Ready(image) => format!(
+            "{} · {} · {}×{} · {}",
+            menu.view.label(),
+            item.mime,
+            image.original.0,
+            image.original.1,
+            size_label(item.bytes)
+        ),
+        _ => format!("{} · {}", item.mime, size_label(item.bytes)),
     };
-    let subtitle = format!("{}{} · {}", item.mime, dimensions, size_label(item.bytes));
     let lines = vec![
         Line::styled(
             truncate_display(&title, width),
@@ -66,10 +82,10 @@ pub(super) fn render_browser(frame: &mut Frame, area: Rect, menu: &MediaViewer, 
         Paragraph::new(Text::from(lines)),
         Rect { height: 2, ..inner },
     );
-    let preview = Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 3);
+    let preview = preview_area(area);
     let fallback = match &menu.preview {
         Preview::Ready(image) => {
-            render_thumbnail(frame, preview, image, theme);
+            render_view(frame, preview, image, theme, menu.view);
             None
         }
         Preview::Pending => Some("Preparing image…"),
@@ -91,17 +107,31 @@ pub(super) fn render_browser(frame: &mut Frame, area: Rect, menu: &MediaViewer, 
         );
     }
     let (hint, color) = if menu.removing() {
-        ("Del again to detach · Esc to keep", theme.warning)
+        ("Del again to detach · Esc to keep".into(), theme.warning)
+    } else if matches!(menu.preview, Preview::Ready(_)) {
+        let action = if matches!(item.source, Source::Staged(_)) {
+            "Del to detach"
+        } else {
+            "Saved · read only"
+        };
+        let controls = if width >= 70 {
+            "+/- zoom · F fit/fill · R reset · Shift+arrows pan"
+        } else if width >= 52 {
+            "+/- zoom · F fit/fill · ⇧↑↓←→ pan"
+        } else {
+            "+/- zoom · F fit/fill"
+        };
+        (format!("{action} · {controls}"), theme.secondary)
     } else if matches!(item.source, Source::Staged(_)) {
         (
-            "Del to detach · original file stays intact",
+            "Del to detach · original file stays intact".into(),
             theme.secondary,
         )
     } else {
-        ("Saved attachment · read only", theme.secondary)
+        ("Saved attachment · read only".into(), theme.secondary)
     };
     frame.render_widget(
-        Paragraph::new(truncate_display(hint, width)).style(Style::new().fg(color)),
+        Paragraph::new(truncate_display(&hint, width)).style(Style::new().fg(color)),
         Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
     );
 }
@@ -112,24 +142,28 @@ pub(super) fn render_thumbnail(
     image: &Thumbnail,
     theme: &Theme,
 ) -> Rect {
-    let (w, h) = image.pixels.dimensions();
-    if w == 0 || h == 0 || area.width == 0 || area.height == 0 {
+    render_view(frame, area, image, theme, ImageView::default())
+}
+
+fn render_view(
+    frame: &mut Frame,
+    area: Rect,
+    image: &Thumbnail,
+    theme: &Theme,
+    view: ImageView,
+) -> Rect {
+    let Some(layout) = view.layout(area.as_size(), image.pixels.dimensions()) else {
         return Rect::default();
-    }
-    let ratio =
-        (f64::from(area.width) / f64::from(w)).min(f64::from(area.height) * 2.0 / f64::from(h));
-    let cols = (f64::from(w) * ratio).round().max(1.0) as u16;
-    let height = (f64::from(h) * ratio).round().max(1.0) as u16;
-    let rect = centered_rect(area, cols, height.div_ceil(2));
+    };
+    let size = layout.size();
+    let rect = centered_rect(area, size.width, size.height);
     let Color::Rgb(r, g, b) = theme.surface else {
         return Rect::default();
     };
-    let pixel = |x: u16, y: u16| {
-        if y >= height {
+    let pixel = |x: u16, y: u32| {
+        let Some((src_x, src_y)) = layout.pixel(x, y) else {
             return theme.surface;
-        }
-        let src_x = u32::from(x) * w / u32::from(cols);
-        let src_y = u32::from(y) * h / u32::from(height);
+        };
         let Some(pixel) = image.pixels.get_pixel_checked(src_x, src_y) else {
             return theme.surface;
         };
@@ -142,6 +176,7 @@ pub(super) fn render_thumbnail(
     };
     let lines = (0..rect.height)
         .map(|y| {
+            let y = u32::from(y);
             let spans = (0..rect.width)
                 .map(|x| {
                     Span::styled(

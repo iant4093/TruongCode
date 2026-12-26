@@ -577,10 +577,13 @@ import {
   dockToggleLabel,
   dockTriggerLabel,
   initialWorkspaceDockState,
+  inspectorVisible,
   openWorkspaceDockTab,
   readChatDocks,
   recordChatDock,
   restoreChatDock,
+  revealInspector,
+  setInspectorSplit,
   setWorkspaceDockExpanded,
   toggleWorkspaceDock,
   writeChatDocks,
@@ -2798,10 +2801,14 @@ export function App() {
         next = { ...next, messageNavSession: rows.length ? { ...next.messageNavSession, rows } : null };
       }
     }
+    if (next.workspaceDock.split && (changedOwner || next.setupReconfigure || next.view !== 'workbench' ||
+        workspacePanelOwner(previous) !== workspacePanelOwner(next))) {
+      next = { ...next, workspaceDock: setInspectorSplit(next.workspaceDock, false) };
+    }
     const planJump = next.planJump;
     if (planJump && (changedOwner || previous.board.activeSession?.created_at !== next.board.activeSession?.created_at ||
         next.paletteOpen || !workbenchInputAvailable(next) ||
-        !dockTabOpen(next.workspaceDock, 'inspector') || planJump.tab !== next.preferences.activeTabId ||
+        !inspectorVisible(next.workspaceDock) || planJump.tab !== next.preferences.activeTabId ||
         planJump.owner !== next.composerOwner || (previous.planJump === planJump &&
           (next.draft !== previous.draft || next.focusSignal !== previous.focusSignal)))) {
       next = { ...next, planJump: undefined };
@@ -16814,7 +16821,7 @@ export function App() {
       board: selectTool(s.board, callId, tool),
       planJump: undefined,
       diffJump: undefined,
-      workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'inspector'),
+      workspaceDock: revealInspector(s.workspaceDock),
     }));
   }, [update]);
 
@@ -16830,7 +16837,7 @@ export function App() {
       if (workspacePanelOwner(s) !== scope || selectedTool(board) !== edit.tool) return s;
       return {
         ...s, board, planJump: undefined, diffJump: { scope, edit, anchor: new WeakRef(anchor), token: Symbol() },
-        workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'inspector'),
+        workspaceDock: revealInspector(s.workspaceDock),
       };
     });
   }, [update]);
@@ -16901,7 +16908,7 @@ export function App() {
       ...s,
       ...(consume ? { draft: '', historyCursor: null, historyDraft: '' } : {}),
       planJump: jump,
-      workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'inspector'),
+      workspaceDock: revealInspector(s.workspaceDock),
     }));
   }
 
@@ -16913,6 +16920,10 @@ export function App() {
   }, [update]);
 
   function toggleInspector(anchor?: HTMLElement | null) {
+    if (ref.current.workspaceDock.split) {
+      closeInspector();
+      return;
+    }
     if (dockTabOpen(ref.current.workspaceDock, 'inspector')) {
       closeDock();
       return;
@@ -18479,9 +18490,9 @@ export function App() {
 
     // A docked tool has its own visible text, including lines omitted from
     // transcript previews. Never open a hidden session search behind it.
-    if (dockTabOpen(cur.workspaceDock, 'inspector') && event.target instanceof HTMLElement &&
-        event.target.closest('[data-dock-panel="inspector"], [data-dock-tab-button="inspector"]')) {
-      const local = event.target.closest('.inspector-tool, [data-dock-tab-button="inspector"]')
+    if (inspectorVisible(cur.workspaceDock) && event.target instanceof HTMLElement &&
+        event.target.closest('[data-dock-panel="inspector"], [data-dock-tab-button="inspector"], [data-dock-split-head]')) {
+      const local = event.target.closest('.inspector-tool, [data-dock-tab-button="inspector"], [data-dock-split-head]')
         ? inspectorFind.current : null;
       if (action === 'findInSession' && (coveredWorkbench || local)) {
         event.preventDefault();
@@ -18593,6 +18604,10 @@ export function App() {
       if (action === 'closeTab' && terminalChrome) {
         onCloseTerminalPanelStable();
         if (cur.terminalOpen) panelClosedAt.current = performance.now();
+      } else if (action === 'closeTab' && cur.workspaceDock.split && event.target instanceof Element &&
+          event.target.closest('[data-dock-panel="inspector"], [data-dock-split-head]')) {
+        closeInspector();
+        panelClosedAt.current = performance.now();
       } else if (action === 'closeTab' && cur.workspaceDock.open) {
         closeDock();
         if (!ref.current.workspaceDock.open) panelClosedAt.current = performance.now();
@@ -21065,7 +21080,7 @@ export function App() {
     canNavigateMessages: state.view === 'workbench' && !state.findOpen && turns.some((turn) => turn.request && !turn.steerPending),
     hasSession: board.activeSessionId !== null,
     busy: board.busy,
-    inspectorOpen: dockTabOpen(state.workspaceDock, 'inspector'),
+    inspectorOpen: inspectorVisible(state.workspaceDock),
     canPrevious:
       adjacentSessionId(visibleSessions, family.rows[0]?.rootId ?? board.activeSessionId, 'previous', state.sessionUi.pinned) !==
       null,
@@ -21511,12 +21526,26 @@ export function App() {
     (usage.total > 0 || usage.cost > 0 || usage.last.status !== 'empty');
   const hasSelectedTool = toolSelected !== null;
   // T72: the unified dock's transient state, shared by the top-right controls
-  // and the dock itself (only one tab can ever be showing).
+  // and the dock itself. The lower Inspector shares the primary panel's owner.
   const filesDockActive = dockTabOpen(state.workspaceDock, 'files');
   const reviewDockActive = dockTabOpen(state.workspaceDock, 'review');
   const browserDockActive = dockTabOpen(state.workspaceDock, 'browser');
-  const inspectorDockActive = dockTabOpen(state.workspaceDock, 'inspector');
+  const inspectorDockActive = inspectorVisible(state.workspaceDock);
   const panelScope = workspacePanelOwner(state);
+  function canSplitDock(cur: AppState) {
+    return !selectionTransition(cur) &&
+      workbenchInputAvailable(cur.findOpen ? { ...cur, findOpen: false } : cur);
+  }
+  function toggleSplit(open: boolean) {
+    const cur = ref.current;
+    if (cur.workspaceDock !== state.workspaceDock || workspacePanelOwner(cur) !== panelScope) return;
+    if (open && (!canSplitDock(cur) || dockCoversWorkbench(cur.workspaceDock) ||
+        getContextMenuRequest() || streamDocumentHidden())) return;
+    update(s => {
+      const dock = setInspectorSplit(s.workspaceDock, open);
+      return dock === s.workspaceDock ? s : { ...s, workspaceDock: dock };
+    });
+  }
   const inspectorText = useMemo(() => ({
     scope: panelScope,
     workspace: board.workspacePath,
@@ -21532,7 +21561,7 @@ export function App() {
   function canInspectToolText(cur: AppState) {
     // A previously open transcript search can coexist with the dock's search.
     return !!cur.board.activeSessionId && cur.board.activeSession?.id === cur.board.activeSessionId &&
-      !selectionTransition(cur) && dockTabOpen(cur.workspaceDock, 'inspector') &&
+      !selectionTransition(cur) && inspectorVisible(cur.workspaceDock) &&
       workbenchInputAvailable(cur.findOpen ? { ...cur, findOpen: false } : cur);
   }
 
@@ -21547,7 +21576,7 @@ export function App() {
         const cur = ref.current;
         return !!cur.board.activeSessionId && cur.board.activeSession?.id === cur.board.activeSessionId &&
           cur.phase === 'ready' && !cur.resyncing && !cur.setupReconfigure && !selectionTransition(cur) &&
-          dockTabOpen(cur.workspaceDock, 'inspector') && workbenchInputAvailable(cur) && !getContextMenuRequest() &&
+          inspectorVisible(cur.workspaceDock) && workbenchInputAvailable(cur) && !getContextMenuRequest() &&
           sameFileOwner(origin, cur) && workspacePanelOwner(cur) === panelScope &&
           anchor.isConnected && !anchor.closest('[inert], [hidden]') &&
           diagnosticLocation(workspace, cur.board.diagnostics, issue)?.path === location?.path;
@@ -23366,6 +23395,23 @@ export function App() {
         reviewHasFocusTarget={!!state.reviewChange || !!state.reviewFile || !!reviewCommentRequest}
         inspectorHasFocusTarget={!!state.planJump || !!state.diffJump}
         inspectorReady={hasSelectedTool}
+        split={state.workspaceDock.split}
+        splitOwner={panelScope}
+        splitDisabled={(filesDockActive || reviewDockActive) && !state.workspaceDock.split && !canSplitDock(state)}
+        onSplitChange={toggleSplit}
+        inspectorPanel={<Inspector
+          open={inspectorDockActive}
+          below={state.workspaceDock.split}
+          tool={toolSelected}
+          textActions={toolSelected && canInspectToolText(state) ? inspectorText : undefined}
+          todos={board.todos}
+          todoSummary={board.todoInfo}
+          revealPlan={state.planJump?.reveal}
+          diffJump={state.diffJump}
+          warnings={board.warnings}
+          diagnostics={board.diagnostics}
+          diagnosticActions={diagnosticActions}
+        />}
         tabTitles={{
           files: shortcutTitle('Workspace files', shortcuts.files),
           review: shortcutTitle('Review changed files and diffs', shortcuts.review),
@@ -23425,18 +23471,6 @@ export function App() {
           onClose={onCloseBrowserStable}
         />
 
-        <Inspector
-          open={inspectorDockActive}
-          tool={toolSelected}
-          textActions={toolSelected && canInspectToolText(state) ? inspectorText : undefined}
-          todos={board.todos}
-          todoSummary={board.todoInfo}
-          revealPlan={state.planJump?.reveal}
-          diffJump={state.diffJump}
-          warnings={board.warnings}
-          diagnostics={board.diagnostics}
-          diagnosticActions={diagnosticActions}
-        />
       </WorkspaceDock>
     </div>
   );

@@ -51,12 +51,18 @@ struct CommandReview {
 }
 
 impl ShellAccess {
+    pub(super) fn root_identity(&self) -> (u64, u64) {
+        self.root.identity()
+    }
+
+    pub(super) fn locations_current(&self) -> bool {
+        self.root.is_current() && self.folder.is_current()
+    }
+
     fn files_current(&self) -> bool {
-        self.root.is_current()
-            && self.folder.is_current()
+        self.locations_current()
             && super::aside::settings_current(&self.loaded)
-            && self.root.is_current()
-            && self.folder.is_current()
+            && self.locations_current()
     }
 
     // A long-lived client does not necessarily have a denial just saved
@@ -73,7 +79,7 @@ impl ShellAccess {
         PermissionEngine::new(self.events.clone(), ordered, self.mode).ok()
     }
 
-    fn protected(&self) -> Option<Guard> {
+    pub(super) fn protected(&self) -> Option<Guard> {
         let paths = &self.loaded.paths;
         Guard::snapshot(
             &self.loaded,
@@ -83,8 +89,12 @@ impl ShellAccess {
         .ok()
     }
 
+    pub(super) fn approvals(&self) -> Option<Vec<ApprovalRecord>> {
+        self.repo.list_approvals(&self.owner.workspace_path).ok()
+    }
+
     fn command_current(&self, cmd: &CommandReview) -> bool {
-        let Ok(rules) = self.repo.list_approvals(&self.owner.workspace_path) else {
+        let Some(rules) = self.approvals() else {
             return false;
         };
         let Some(fresh) = self.policy(&rules) else {
@@ -117,8 +127,7 @@ impl ShellAccess {
                 rows == [(id, owner.workspace_path.clone(), owner.created_at)])
             // Reading configuration or waiting on SQLite may have let a
             // same-name replacement slip in after the first check.
-            && self.root.is_current()
-            && self.folder.is_current()
+            && self.locations_current()
     }
 }
 
@@ -186,6 +195,24 @@ fn valid_command(command: &str) -> bool {
         && !command.contains(['\u{2028}', '\u{2029}'])
 }
 
+pub(super) fn shell_context(runner: &AgentRunner, working_dir: PathBuf) -> ToolContext {
+    let config = runner.config();
+    ToolContext {
+        session_id: config.session_id,
+        message_id: Uuid::new_v4(),
+        call_id: format!("local-{}", Uuid::new_v4()),
+        workspace_root: config.workspace_root.clone(),
+        working_dir,
+        agent_mode: AgentMode::Build,
+        cancel: config.cancel.child_token(),
+        file_tracker: config.file_tracker.clone(),
+        snapshots: config.snapshots.clone(),
+        lsp_client: config.lsp_client.clone(),
+        permission_requester: config.permission_requester.clone(),
+        events: config.events.clone(),
+    }
+}
+
 impl super::Runtime {
     pub(super) fn local_access(
         &self,
@@ -197,6 +224,14 @@ impl super::Runtime {
     ) -> Result<(ShellAccess, PathBuf), &'static str> {
         let session = owner.id;
         let config = runner.config();
+        // A profile switch can leave a stale runner with the same model,
+        // session and workspace but different tools or a different requester.
+        // Check before retaining a draft or preparing any local operation.
+        if self.permission_engine.mode() == PermissionMode::Interactive
+            && !self.terminal_routes.owns(owner, agent, config)
+        {
+            return Err(STALE);
+        }
         if config.session_id != session
             || config.workspace_root != self.workspace_root
             || runner.is_cancelled()
@@ -331,20 +366,7 @@ impl super::Runtime {
         let secrets = EnvSecretStore::from_paths(&self.loaded.paths)
             .redaction_values(&config.workspace_root)
             .map_err(|_| "Cannot verify the workspace secret store. Command not run.")?;
-        let ctx = ToolContext {
-            session_id: session,
-            message_id: Uuid::new_v4(),
-            call_id: format!("local-{}", Uuid::new_v4()),
-            workspace_root: config.workspace_root.clone(),
-            working_dir,
-            agent_mode: AgentMode::Build,
-            cancel: config.cancel.child_token(),
-            file_tracker: config.file_tracker.clone(),
-            snapshots: config.snapshots.clone(),
-            lsp_client: config.lsp_client.clone(),
-            permission_requester: config.permission_requester.clone(),
-            events: config.events.clone(),
-        };
+        let ctx = shell_context(runner, working_dir);
         let dir = opencode_tools::path_guard::guard_workspace_path(&ctx, ".").map_err(|_| STALE)?;
         let target = Zeroizing::new(opencode_tools::bash::permission_target(
             &command,

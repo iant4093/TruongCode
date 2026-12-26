@@ -26,6 +26,8 @@ use uuid::Uuid;
 
 #[cfg(unix)]
 mod descendants;
+mod launch;
+pub use launch::ReviewedLaunch;
 mod scope;
 #[cfg(test)]
 mod tests;
@@ -241,13 +243,19 @@ struct ManagerState {
     next_title: u64,
 }
 
+struct Pending {
+    owner: String,
+    ready: mpsc::Sender<()>,
+    review: ReviewedLaunch,
+}
+
 struct Session {
     info: TerminalInfo,
     scope: Option<scope::Scope>,
     // Drop the one-shot sender before releasing the PTY. ConPTY shutdown can
     // itself wait for its reader to drain. The OS pipe provides backpressure
     // while the workbench installs the exact terminal id in its event router.
-    pending: Option<(String, mpsc::Sender<()>)>,
+    pending: Option<Pending>,
     /// Close the entire console job before releasing the ConPTY master.
     #[cfg(windows)]
     _job: Option<crate::bash::ProcessTree>,
@@ -420,16 +428,62 @@ impl TerminalManager {
     /// Release a waiting reader once for the exact owner. The caller must
     /// recheck the current session, workspace and working directory first.
     pub fn attach(&self, id: &str, workspace: &str) -> Result<(), String> {
+        const STALE: &str = "Terminal is no longer waiting for this project.";
+        let review = self
+            .shared
+            .lock_state()
+            .sessions
+            .iter()
+            .find(|s| s.info.id == id)
+            .and_then(|s| s.pending.as_ref())
+            .filter(|pending| pending.owner == workspace)
+            .map(|pending| pending.review.clone())
+            .ok_or(STALE)?;
+        if !review.current() {
+            return Err(launch::CHANGED.into());
+        }
         let mut state = self.shared.lock_state();
-        let (_, ready) = state
+        let pending = state
             .sessions
             .iter_mut()
             .find(|session| session.info.id == id)
-            .and_then(|session| session.pending.take_if(|(owner, _)| owner == workspace))
-            .ok_or("Terminal is no longer waiting for this project.")?;
-        ready
+            .and_then(|session| {
+                session
+                    .pending
+                    .take_if(|pending| pending.owner == workspace)
+            })
+            .ok_or(STALE)?;
+        pending
+            .ready
             .send(())
             .map_err(|_| "Terminal startup timed out.".to_owned())
+    }
+
+    /// Launch after the caller's one-shot approval. Supply a fresh private
+    /// owner key and explicitly attach within 15 seconds. The two callbacks
+    /// run synchronously under the session registry lock and must not call
+    /// back into this manager. A real spawn can change files even if stream
+    /// setup then fails, so it always triggers the second callback.
+    pub fn open_reviewed(
+        &self,
+        review: &ReviewedLaunch,
+        cols: u16,
+        rows: u16,
+        owner: &str,
+        check: impl FnOnce() -> bool,
+        launched: impl FnOnce(),
+    ) -> Result<TerminalInfo, String> {
+        if owner.trim().is_empty() {
+            return Err(launch::CHANGED.into());
+        }
+        self.start_reviewed(
+            review,
+            cols,
+            rows,
+            Some((owner, Duration::from_secs(15))),
+            check,
+            launched,
+        )
     }
 
     fn open_with_launch(
@@ -440,7 +494,26 @@ impl TerminalManager {
         launch: ShellLaunch,
         deferred: Option<(&str, Duration)>,
     ) -> Result<TerminalInfo, String> {
-        let cwd = canonicalize_terminal_cwd(cwd)?;
+        // For the low-level API the launch folder is the entire workspace.
+        // Chat hosts pass the actual project root to prepare_reviewed.
+        let review = ReviewedLaunch::new(cwd, cwd, launch)?;
+        self.start_reviewed(&review, cols, rows, deferred, || true, || {})
+    }
+
+    fn start_reviewed(
+        &self,
+        review: &ReviewedLaunch,
+        cols: u16,
+        rows: u16,
+        deferred: Option<(&str, Duration)>,
+        check: impl FnOnce() -> bool,
+        launched: impl FnOnce(),
+    ) -> Result<TerminalInfo, String> {
+        if !review.current() {
+            return Err(launch::CHANGED.into());
+        }
+        let cwd = review.physical_cwd().to_path_buf();
+        let launch = review.launch();
         let directory = opencode_core::background_shells::BackgroundShells::global()
             .claim_workdir(&cwd)
             .ok_or("This worktree is being removed.")?;
@@ -477,12 +550,21 @@ impl TerminalManager {
         let title = format!("Terminal {}", state.next_title);
         let id = Uuid::new_v4().to_string();
 
-        let cmd = build_shell_command(&launch, &cwd);
+        let cmd = build_shell_command(launch, &cwd);
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(size)
             .map_err(|error| format!("failed to open a PTY: {error}"))?;
         let PtyPair { slave, master } = pair;
+        // Both allocation and host authorization can take time. Never let
+        // a replaced shell or directory inherit the original approval.
+        if !review.current()
+            || !check()
+            || !review.current()
+            || self.retired.load(Ordering::Acquire)
+        {
+            return Err(launch::CHANGED.into());
+        }
         let mut child = match slave.spawn_command(cmd) {
             Ok(child) => child,
             Err(error) => return Err(format!("failed to start {}: {error}", launch.name)),
@@ -494,6 +576,10 @@ impl TerminalManager {
         let process_group = process_group_of(process_id);
         #[cfg(windows)]
         let job = crate::bash::ProcessTree::from_child(child.as_ref());
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(launched)) {
+            let _ = abort_spawned_child(&mut child, process_group, master);
+            std::panic::resume_unwind(panic);
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
         let (reader, writer) = match open_streams(master.as_ref(), &stop) {
@@ -520,12 +606,19 @@ impl TerminalManager {
             id: id.clone(),
             title,
             cwd: cwd_display,
-            shell: launch.name,
+            shell: launch.name.clone(),
         };
         let (pending, barrier) = match deferred {
             Some((workspace, timeout)) => {
                 let (ready, wait) = mpsc::channel();
-                (Some((workspace.to_owned(), ready)), Some((wait, timeout)))
+                (
+                    Some(Pending {
+                        owner: workspace.to_owned(),
+                        ready,
+                        review: review.clone(),
+                    }),
+                    Some((wait, timeout)),
+                )
             }
             None => (None, None),
         };
@@ -909,6 +1002,20 @@ fn is_executable_file(path: &Path) -> bool {
 
 #[cfg(not(unix))]
 fn is_executable_file(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        // Store aliases need an AppExecLink check before stat. An ordinary
+        // file at that name must not masquerade as the trusted alias.
+        if path.ends_with(r"Microsoft\WindowsApps\pwsh.exe") {
+            return crate::bash::trusted_pwsh_alias(path);
+        }
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            return false;
+        }
+    }
     path.is_file()
 }
 
@@ -1064,10 +1171,17 @@ fn resolve_shell_choice(
     override_launch: Option<&ShellLaunch>,
     env: &ShellEnvironment,
 ) -> Result<ShellLaunch, String> {
-    let Some(id) = requested else {
-        return Ok(default_shell_launch(override_launch, env));
-    };
+    let id = requested.unwrap_or(DEFAULT_SHELL_ID);
     if id == DEFAULT_SHELL_ID {
+        #[cfg(unix)]
+        if override_launch.is_none()
+            && env
+                .shell
+                .as_deref()
+                .is_some_and(|path| !path.is_empty() && !Path::new(path).is_absolute())
+        {
+            return Err("Choose an absolute login shell path.".into());
+        }
         return Ok(default_shell_launch(override_launch, env));
     }
     if !ALLOWED_SHELL_IDS.contains(&id) {
@@ -1122,8 +1236,9 @@ fn default_shell_info(
 /// determined by resolving an executable on `PATH` / `$SHELL`; labels and
 /// paths are control-character-stripped and length-bounded.
 pub fn discover_terminal_shells(env: &ShellEnvironment) -> Vec<TerminalShellInfo> {
-    let default_launch = resolve_default_shell(env);
-    let (default_label, default_available, default_path) = default_shell_info(&default_launch, env);
+    let (default_label, default_available, default_path) = resolve_shell_choice(None, None, env)
+        .map(|launch| default_shell_info(&launch, env))
+        .unwrap_or_else(|_| ("Default (invalid login shell)".to_owned(), false, None));
     let mut shells = Vec::with_capacity(ALLOWED_SHELL_IDS.len());
     shells.push(TerminalShellInfo {
         id: DEFAULT_SHELL_ID.to_owned(),

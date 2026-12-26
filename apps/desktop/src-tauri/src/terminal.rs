@@ -24,7 +24,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -135,19 +134,19 @@ pub async fn terminal_open<R: tauri::Runtime>(
     let chat = terminal_chat(cwd)?;
     runtime
         .with_terminal_directory(&expected_workspace, chat, |target, owner, project| {
-            let info = if defer_output == Some(true) {
-                terminals.open_deferred(
-                    target,
-                    cols,
-                    rows,
-                    shell.as_deref(),
-                    owner,
-                    Duration::from_secs(15),
-                )
-            } else {
-                terminals.open_with_shell(target, cols, rows, shell.as_deref())
-            }?;
+            let review =
+                terminals.prepare_reviewed(&project.workspace_root, target, shell.as_deref())?;
+            // with_terminal_directory keeps the displayed session locked
+            // until registration completes. Preserve immediate clients by
+            // releasing their reader once its navigation scope is bound.
+            let info = terminals.open_reviewed(&review, cols, rows, owner, || true, || {})?;
             terminals.bind_scope(&info.id, project, target);
+            if defer_output != Some(true) {
+                if let Err(error) = terminals.attach(&info.id, owner) {
+                    terminals.close(&info.id);
+                    return Err(error);
+                }
+            }
             Ok(info)
         })
         .await

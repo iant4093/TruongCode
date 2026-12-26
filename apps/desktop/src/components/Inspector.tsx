@@ -194,6 +194,7 @@ const DiagnosticSection = memo(function DiagnosticSection({
 
 export interface InspectorProps {
   open: boolean;
+  below?: boolean;
   tool: ToolStepView | null;
   textActions?: InspectorTextActions;
   todos: readonly TodoItem[];
@@ -206,7 +207,7 @@ export interface InspectorProps {
 }
 
 function InspectorImpl({
-  open, tool, textActions, todos, todoSummary, revealPlan, warnings, diagnostics, diagnosticActions, diffJump,
+  open, below, tool, textActions, todos, todoSummary, revealPlan, warnings, diagnostics, diagnosticActions, diffJump,
 }: InspectorProps) {
   const planRef = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
@@ -258,7 +259,7 @@ function InspectorImpl({
     <section
       className="dock-panel inspector-panel"
       id="dock-panel-inspector"
-      role="tabpanel"
+      role={below ? 'region' : 'tabpanel'}
       aria-labelledby="dock-tab-inspector"
       hidden={!open}
       inert={!open}

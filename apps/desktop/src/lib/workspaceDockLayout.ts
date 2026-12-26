@@ -13,12 +13,13 @@ function windowWidth() {
  * current sidebar. The overlay breakpoint still uses the window's width.
  */
 export function useWorkspaceDockLayout(ref: RefObject<HTMLElement | null>, rail: Rail, workbench?: boolean) {
-  const [layout, setLayout] = useState(() => ({ viewport: windowWidth(), room: windowWidth(), scale: 1 }));
+  const [layout, setLayout] = useState(() => ({ viewport: windowWidth(), room: windowWidth(), scale: 1, height: 0 }));
   useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return;
     const frame = element.closest<HTMLElement>('.app-window-frame');
     const column = element.closest<HTMLElement>('.workspace-body');
+    const dock = rail === 'dock' ? element.querySelector<HTMLElement>('.workspace-dock-body') : null;
     const measure = () => {
       const viewport = windowWidth();
       const root = frame ?? element;
@@ -34,13 +35,15 @@ export function useWorkspaceDockLayout(ref: RefObject<HTMLElement | null>, rail:
         ? available + (rail === 'sidebar' ? element.getBoundingClientRect().width : 0)
         : frame?.getBoundingClientRect().width || viewport;
       const room = Math.floor(width / scale + 0.001);
-      setLayout((last) => last.viewport === viewport && last.room === room && last.scale === scale
-        ? last : { viewport, room, scale });
+      const height = dock?.clientHeight ?? 0;
+      setLayout((last) => last.viewport === viewport && last.room === room && last.scale === scale && last.height === height
+        ? last : { viewport, room, scale, height });
     };
     measure();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
     if (frame) observer?.observe(frame);
     if (column) observer?.observe(column);
+    if (dock) observer?.observe(dock);
     window.addEventListener('resize', measure);
     return () => {
       observer?.disconnect();

@@ -53,3 +53,229 @@ fn default_sink_delivers_the_original_base64_envelope() {
     assert_eq!(event.data_base64, "AP+ADQ==");
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+#[cfg(unix)]
+fn an_explicit_relative_login_shell_does_not_select_a_different_interpreter() {
+    let env = ShellEnvironment::new(Some("./unknown-login-shell"), None);
+    assert!(resolve_shell_choice(None, None, &env).is_err());
+    assert!(resolve_shell_choice(Some("default"), None, &env).is_err());
+    let choices = discover_terminal_shells(&env);
+    assert!(!choices[0].available);
+    assert!(choices[0].path.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn discovery_skips_extensionless_files_and_spoofed_store_aliases() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spoofed = tmp.path().join(r"Microsoft\WindowsApps");
+    let installed = tmp.path().join("local");
+    std::fs::create_dir_all(&spoofed).unwrap();
+    std::fs::create_dir(&installed).unwrap();
+    std::fs::write(spoofed.join("pwsh.exe"), b"ordinary file").unwrap();
+    std::fs::write(installed.join("pwsh"), b"shadow").unwrap();
+    let search = std::env::join_paths([&spoofed, &installed]).unwrap();
+    assert!(find_shell_on_path("pwsh", Some(&search)).is_none());
+    std::fs::write(installed.join("pwsh.exe"), b"candidate").unwrap();
+    assert_eq!(
+        find_shell_on_path("pwsh", Some(&search)),
+        Some(installed.join("pwsh.exe"))
+    );
+}
+
+struct Quiet;
+impl TerminalEventSink for Quiet {
+    fn output(&self, _: &TerminalOutputEvent) {}
+    fn exit(&self, _: &TerminalExitEvent) {}
+}
+
+fn fixture() -> (tempfile::TempDir, TerminalManager, PathBuf, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("workspace");
+    let cwd = root.join("chat folder");
+    std::fs::create_dir_all(&cwd).unwrap();
+    #[cfg(unix)]
+    let shell = ShellLaunch::new("/bin/sh", &[], "sh");
+    #[cfg(windows)]
+    let shell = curated_shell_launch("cmd", &ShellEnvironment::from_process()).unwrap();
+    let manager = TerminalManager::new_with_options(
+        Arc::new(Quiet),
+        TerminalOptions {
+            shell: Some(shell),
+            ..Default::default()
+        },
+    );
+    (tmp, manager, root, cwd)
+}
+
+#[test]
+fn reviewed_launch_rejects_foreign_directories_and_workspace_shells_before_allocation() {
+    fn shareable<T: Send + Sync>() {}
+    shareable::<ReviewedLaunch>();
+    let (tmp, manager, root, cwd) = fixture();
+    assert!(manager
+        .prepare_reviewed(Path::new("."), &cwd, None)
+        .is_err());
+    assert!(manager
+        .prepare_reviewed(&root, Path::new("chat folder"), None)
+        .is_err());
+    assert!(manager.prepare_reviewed(&root, tmp.path(), None).is_err());
+    assert!(manager
+        .prepare_reviewed(&root, &root.join("chat folder/../chat folder"), None)
+        .is_err());
+    assert!(manager
+        .prepare_reviewed(&root, &cwd, Some("sh -c command"))
+        .is_err());
+    let local = root.join("shell.exe");
+    std::fs::write(&local, b"fixture").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for program in [&local, Path::new("shell.exe")] {
+        assert!(ReviewedLaunch::new(&root, &cwd, ShellLaunch::new(program, &[], "test")).is_err());
+    }
+    assert!(manager.list().is_empty());
+}
+
+#[test]
+fn reviewed_launch_checks_before_spawn_and_notifies_exactly_once_before_attach() {
+    use std::cell::Cell;
+    let (_tmp, manager, root, cwd) = fixture();
+    let review = manager.prepare_reviewed(&root, &cwd, None).unwrap();
+    assert_eq!(review.cwd(), cwd);
+    assert!(review.program().is_absolute() && !review.shell().is_empty());
+    assert!(review.current());
+    let stage = Cell::new(0);
+    let owner = Uuid::new_v4().to_string();
+    assert!(manager
+        .open_reviewed(
+            &review,
+            80,
+            24,
+            "",
+            || panic!("missing owner"),
+            || panic!("unauthorized launch")
+        )
+        .is_err());
+    assert!(manager
+        .open_reviewed(
+            &review,
+            80,
+            24,
+            &owner,
+            || {
+                stage.set(1);
+                false
+            },
+            || panic!("denied launch")
+        )
+        .is_err());
+    assert!(manager.list().is_empty());
+    assert_eq!(stage.get(), 1);
+    let info = manager
+        .open_reviewed(
+            &review,
+            80,
+            24,
+            &owner,
+            || {
+                stage.set(2);
+                true
+            },
+            || {
+                assert_eq!(stage.replace(3), 2);
+            },
+        )
+        .unwrap();
+    assert_eq!(stage.get(), 3);
+    assert!(manager.write(&info.id, "unreviewed").is_err());
+    assert!(manager.attach(&info.id, "different review").is_err());
+    manager.attach(&info.id, &owner).unwrap();
+    assert!(manager.attach(&info.id, &owner).is_err());
+    manager.write(&info.id, "exit 0\r").unwrap();
+    assert!(manager.wait_until_idle(Duration::from_secs(10)));
+    assert_eq!(stage.get(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn reviewed_launch_rejects_linked_workspace_shells_and_same_path_executable_replacement() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let (_tmp, manager, root, cwd) = fixture();
+    let outside = root.parent().unwrap();
+    let external = outside.join("local-shell");
+    let file = |path: &Path| {
+        std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let review =
+        |path: &Path| ReviewedLaunch::new(&root, &cwd, ShellLaunch::new(path, &[], "fixture"));
+    file(&external);
+    let local = root.join("shell");
+    file(&local);
+    let link = outside.join("outside-alias");
+    symlink(&local, &link).unwrap();
+    assert!(review(&link).is_err());
+    symlink(&external, root.join("inside-alias")).unwrap();
+    assert!(review(&root.join("inside-alias")).is_err());
+    symlink(&root, outside.join("mapped")).unwrap();
+    assert!(review(&outside.join("mapped/inside-alias")).is_err());
+    let checked = review(&external).unwrap();
+    assert!(checked.current());
+    let result = manager.open_reviewed(
+        &checked,
+        90,
+        10,
+        "one",
+        || {
+            std::fs::rename(&external, outside.join("original")).unwrap();
+            file(&external);
+            true
+        },
+        || panic!("executable changed"),
+    );
+    assert!(result.is_err() && !checked.current());
+    assert!(manager.list().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn same_name_directory_replacement_revokes_spawn_and_deferred_attach() {
+    for pending in [false, true] {
+        let (_tmp, manager, root, cwd) = fixture();
+        let review = manager.prepare_reviewed(&root, &cwd, None).unwrap();
+        let replaced = || {
+            std::fs::rename(&cwd, root.join("old")).unwrap();
+            std::fs::create_dir(&cwd).unwrap();
+        };
+        if pending {
+            let info = manager
+                .open_reviewed(&review, 80, 24, "private", || true, || {})
+                .unwrap();
+            replaced();
+            assert!(manager.attach(&info.id, "private").is_err());
+            assert!(manager.write(&info.id, "exit\r").is_err());
+            assert!(manager.close(&info.id));
+            assert!(manager.wait_until_idle(Duration::from_secs(10)));
+        } else {
+            assert!(manager
+                .open_reviewed(
+                    &review,
+                    80,
+                    24,
+                    "private",
+                    || {
+                        replaced();
+                        true
+                    },
+                    || panic!("directory changed")
+                )
+                .is_err());
+        }
+        assert!(!review.current());
+        assert!(manager.list().is_empty());
+    }
+}

@@ -40,6 +40,8 @@ mod supervision;
 
 use supervision::{Capture, Foreground, Process};
 
+#[cfg(windows)]
+pub(crate) use shell::trusted_pwsh_alias;
 use shell::Shell;
 pub(crate) use shell::ShellCommand;
 use std::collections::BTreeMap;

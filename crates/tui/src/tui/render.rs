@@ -664,11 +664,13 @@ fn draw_chat(
         }
     }
     if let Overlay::Media(menu) = &mut state.overlay {
-        menu.confirmation_visible = menu.removing()
-            && media::fits(frame.area())
+        let visible = media::fits(frame.area())
             && state.pending_permission.is_none()
             && state.pending_question.is_none()
             && state.pending_secret.is_none();
+        menu.confirmation_visible = menu.removing() && visible;
+        menu.view.painted = (visible && matches!(menu.preview, super::media::Preview::Ready(_)))
+            .then(|| media::preview_area(frame.area()).as_size());
     }
     let steer = state.queue_source();
     let append = state.queue_merge_frame(frame.area().as_size());

@@ -44,6 +44,169 @@ async fn finish_preview(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn image_view_controls_reuse_approved_pixels_and_clear_when_changing_items() {
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    for mini in [None, Some(0)] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini;
+        let path = fixture.workspace.join("private.png");
+        std::fs::write(&path, png(72, 54)).unwrap();
+        host.state.pending_files.append(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        fixture.write_workspace_file("notes.pdf", "%PDF-1.7\nprivate\n%%EOF");
+        host.state
+            .pending_files
+            .append(&fixture.workspace.join("notes.pdf"))
+            .unwrap();
+        host.state.composer.set_text("still editing");
+        workspace_shortcut(&mut host, 'i').await;
+        finish_preview(&mut host).await;
+        let screen = display(&mut host, 110, 28);
+        assert!(
+            screen.contains("Fit") && screen.contains("zoom"),
+            "{screen}"
+        );
+        let Overlay::Media(menu) = &host.state.overlay else {
+            panic!()
+        };
+        let Preview::Ready(image) = &menu.preview else {
+            panic!()
+        };
+        let (image, selection) = (image.clone(), menu.selection);
+        for (key, expected) in [
+            ('+', "Zoom 150%"),
+            ('=', "Zoom 225%"),
+            ('-', "Zoom 150%"),
+            ('r', "Fit"),
+            ('f', "Fill"),
+            ('f', "Fit"),
+            ('+', "Zoom 150%"),
+        ] {
+            assert!(press_key(&mut host.state, KeyCode::Char(key)).is_empty());
+            assert!(display(&mut host, 110, 28).contains(expected), "{key}");
+            assert!(host.active_preview.is_none());
+            let Overlay::Media(menu) = &host.state.overlay else {
+                panic!()
+            };
+            assert_eq!(selection, menu.selection);
+            assert!(matches!(&menu.preview, Preview::Ready(now) if Arc::ptr_eq(now, &image)));
+        }
+        for (next, previous) in [
+            (KeyCode::Char(']'), KeyCode::Char('[')),
+            (KeyCode::PageDown, KeyCode::PageUp),
+        ] {
+            host_key_plain(&mut host, next).await;
+            host_key_plain(&mut host, KeyCode::Char('+')).await;
+            let screen = display(&mut host, 110, 28);
+            assert!(screen.contains("PDF document") && !screen.contains("Zoom"));
+            assert!(host.active_preview.is_none());
+            host_key_plain(&mut host, previous).await;
+            finish_preview(&mut host).await;
+            let screen = display(&mut host, 110, 28);
+            assert!(screen.contains("Fit") && !screen.contains("Zoom 150%"));
+        }
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "still editing");
+        assert_eq!(host.state.pending_files.iter().len(), 2);
+        assert!(!path.exists());
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn zoom_and_pan_are_clamped_to_visible_pixels_and_do_not_consume_a_removal() {
+    use ratatui::style::Color;
+    fn pixels(host: &mut Host, width: u16, height: u16) -> Vec<Color> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| render::draw_interactive(frame, &mut host.state))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|cell| cell.symbol() == "▀")
+            .flat_map(|cell| [cell.fg, cell.bg])
+            .collect()
+    }
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.colors.choice = Some(crate::tui::theme::ColorMode::Always);
+    let file = fixture.workspace.join("gradient.png");
+    image::RgbaImage::from_fn(90, 40, |x, y| image::Rgba([x as u8, y as u8, 191, 255]))
+        .save(&file)
+        .unwrap();
+    host.state.pending_files.append(&file).unwrap();
+    std::fs::write(&file, png(3, 3)).unwrap();
+    host.state.pending_files.append(&file).unwrap();
+    std::fs::remove_file(file).unwrap();
+    workspace_shortcut(&mut host, 'i').await;
+    finish_preview(&mut host).await;
+    // A 90 by 20 cell viewport shows all 90 by 40 source pixels at fit.
+    let fit = pixels(&mut host, 94, 27);
+    assert_eq!(fit.len(), 90 * 40);
+    assert_eq!(fit[0], Color::Rgb(0, 0, 191));
+    assert_eq!(fit[3599], Color::Rgb(89, 39, 191));
+    host_key(&mut host, KeyCode::Char('+'), KeyModifiers::SHIFT).await;
+    assert_eq!(pixels(&mut host, 94, 27)[0], Color::Rgb(15, 6, 191));
+    host_key(&mut host, KeyCode::Right, KeyModifiers::SHIFT).await;
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert_eq!(pixels(&mut host, 94, 27)[0], Color::Rgb(23, 10, 191));
+    for _ in 0..8 {
+        host_key(&mut host, KeyCode::Right, KeyModifiers::SHIFT).await;
+        host_key(&mut host, KeyCode::Down, KeyModifiers::SHIFT).await;
+    }
+    let edge = pixels(&mut host, 94, 27);
+    assert_eq!(edge[0], Color::Rgb(30, 13, 191));
+    assert_eq!(edge[3599], Color::Rgb(89, 39, 191));
+    for _ in 0..8 {
+        host_key(&mut host, KeyCode::Left, KeyModifiers::SHIFT).await;
+        host_key_plain(&mut host, KeyCode::Up).await;
+    }
+    assert_eq!(pixels(&mut host, 94, 27)[0], Color::Rgb(0, 0, 191));
+    host_key_plain(&mut host, KeyCode::Char('r')).await;
+    assert_eq!(pixels(&mut host, 94, 27), fit);
+    let narrower = pixels(&mut host, 64, 27);
+    assert!(narrower.len() < 60 * 40);
+    host_key_plain(&mut host, KeyCode::Char('f')).await;
+    assert_eq!(pixels(&mut host, 64, 27).len(), 60 * 40);
+    assert_eq!(pixels(&mut host, 94, 27), fit);
+    host.handle_terminal_event(Event::Resize(43, 9)).await;
+    assert!(pixels(&mut host, 43, 9).is_empty());
+    host_key_plain(&mut host, KeyCode::Char('r')).await;
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert!(host.active_preview.is_none());
+    assert!(display(&mut host, 94, 27).contains("Fill"));
+    for _ in 0..18 {
+        host_key_plain(&mut host, KeyCode::Char('+')).await;
+    }
+    assert!(display(&mut host, 94, 27).contains("Zoom 3200%"));
+    host_key_plain(&mut host, KeyCode::Delete).await;
+    assert!(display(&mut host, 94, 27).contains("Del again to detach"));
+    let stale = press_key(&mut host.state, KeyCode::Delete).pop().unwrap();
+    host_key_plain(&mut host, KeyCode::Char('r')).await;
+    host.execute_effect(stale).await;
+    assert_eq!(host.state.pending_files.iter().len(), 2);
+    assert!(display(&mut host, 94, 27).contains("Zoom 3200%"));
+    host_key_plain(&mut host, KeyCode::Delete).await;
+    assert!(display(&mut host, 94, 27).contains("Del again to detach"));
+    host_key_plain(&mut host, KeyCode::Delete).await;
+    finish_preview(&mut host).await;
+    let screen = display(&mut host, 94, 27);
+    assert!(screen.contains("Fit") && screen.contains("3×3"));
+    assert_eq!(host.state.pending_files.iter().len(), 1);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
 async fn staged_browsing_uses_snapshots_and_visible_confirmations_without_losing_edits() {
     let _media = MEDIA_TEST.lock().await;
     let endpoint = MockAnthropic::start().await;

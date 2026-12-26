@@ -786,6 +786,97 @@ fn session_thumbnails_only_render_inside_the_opted_in_regular_alternate_screen()
 }
 
 #[test]
+fn terminal_image_view_keeps_zoom_pan_and_navigation_out_of_native_scrollback() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(
+                root.path(),
+                url,
+                &["--quiet", "--no-replay", "--color=always"],
+            )
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui", "--color=always"], None, None)
+        };
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        for (name, w, h) in [("private-grid.png", 90, 40), ("second-shot.png", 8, 6)] {
+            let file = root.path().join("project").join(name);
+            image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([x as u8, y as u8, 181, 255]))
+                .save(&file)
+                .unwrap();
+            term.send(format!("/attach {name}\r").as_bytes());
+            term.wait_for_draft_frame(if w == 90 { "1 staged" } else { name });
+        }
+        term.send(b"\x1b[200~PRIVATE_IMAGE_DRAFT\x1b[201~");
+        term.wait_for_draft_frame("PRIVATE_IMAGE_DRAFT");
+        // Inspect a complete frame, since a cell diff can split the file
+        // labels at characters shared with the previous draft.
+        term.resize(33, 124);
+        term.wait("2 staged");
+        term.wait("private-grid.png");
+        term.wait("second-shot.png");
+        term.wait_for_draft_frame("PRIVATE_IMAGE_DRAFT");
+        for name in ["private-grid.png", "second-shot.png"] {
+            fs::remove_file(root.path().join("project").join(name)).unwrap();
+        }
+        term.send(b"\x18i");
+        term.wait("Attachments · 1 of 2");
+        term.wait("90×40");
+        term.wait("▀");
+        term.wait("\x1b[?25l");
+        term.send(b"=");
+        term.wait("\x1b[?25l");
+        term.resize(34, 120);
+        term.wait("Zoom 150%");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[1;2C\x1b[B");
+        term.wait("\x1b[?25l");
+        term.resize(35, 122);
+        term.wait("Attachments · 1 of 2");
+        term.wait("Zoom 150%");
+        term.wait("\x1b[?25l");
+        term.send(b"f");
+        term.wait("Fill");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[6~");
+        term.wait("8×6");
+        term.wait("\x1b[?25l");
+        term.send(b"[");
+        term.wait("90×40");
+        term.wait("\x1b[?25l");
+        term.resize(34, 126);
+        term.wait("Attachments · 1 of 2");
+        term.wait("Fit");
+        term.wait("90×40");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        term.resize(32, 124);
+        term.wait_for_draft_frame("PRIVATE_IMAGE_DRAFT");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "private-grid",
+            "second-shot",
+            "PRIVATE_IMAGE_DRAFT",
+            "90×40",
+            "8×6",
+            "Zoom 150%",
+            "Shift+arrows",
+            "▀",
+        ] {
+            assert!(!public.contains(hidden), "mini={mini}: {hidden}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("iVBOR"));
+    }
+}
+
+#[test]
 fn terminal_staged_thumbnail_click_keeps_the_draft_and_cached_pixels_private_after_file_removal() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

@@ -1,5 +1,8 @@
 //! Media comes from the displayed transcript or the in-memory staged files.
 //! Never look up a filename, load omitted history, or reopen an attachment.
+mod view;
+pub(super) use view::ImageView;
+
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -271,6 +274,7 @@ pub struct MediaViewer {
     pub(super) rows: Vec<Item>,
     pub(super) selected: usize,
     pub(super) preview: Preview,
+    pub(super) view: ImageView,
     removing: Option<Removal>,
     pub(super) confirmation_visible: bool,
 }
@@ -300,6 +304,7 @@ impl MediaViewer {
         self.selected = index;
         self.selection = Uuid::new_v4();
         self.preview = Preview::Pending;
+        self.view = ImageView::default();
     }
 
     pub(super) fn cancel_remove(&mut self) {
@@ -442,6 +447,7 @@ impl AppState {
             rows,
             selected,
             preview,
+            view: ImageView::default(),
             removing: None,
             confirmation_visible: false,
         });
@@ -556,6 +562,7 @@ impl AppState {
             menu.selected = index.min(menu.rows.len() - 1);
             menu.selection = Uuid::new_v4();
             menu.preview = Preview::Pending;
+            menu.view = ImageView::default();
         }
     }
 
@@ -596,6 +603,8 @@ impl AppState {
         } else if menu.removing() {
             menu.cancel_remove();
             self.suppress_repeat = true;
+        } else if menu.view.handle(key, &menu.preview) {
+            return Vec::new();
         } else if plain {
             let last = menu.rows.len().saturating_sub(1);
             let target = match key.code {
@@ -605,8 +614,10 @@ impl AppState {
                 }
                 KeyCode::Home => 0,
                 KeyCode::End => last,
-                KeyCode::Left | KeyCode::Up => menu.selected.checked_sub(1).unwrap_or(last),
-                KeyCode::Right | KeyCode::Down => {
+                KeyCode::Left | KeyCode::Up | KeyCode::Char('[') | KeyCode::PageUp => {
+                    menu.selected.checked_sub(1).unwrap_or(last)
+                }
+                KeyCode::Right | KeyCode::Down | KeyCode::Char(']') | KeyCode::PageDown => {
                     if menu.selected == last {
                         0
                     } else {
@@ -615,6 +626,9 @@ impl AppState {
                 }
                 _ => return Vec::new(),
             };
+            if target == menu.selected {
+                return Vec::new();
+            }
             menu.select(target);
             return vec![Effect::Media {
                 session,

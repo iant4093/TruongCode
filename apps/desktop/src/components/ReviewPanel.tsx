@@ -3186,7 +3186,7 @@ export function ReviewPanel({
               ref={diffRef}
               className="review-diff-pane"
               onFocus={event => {
-                if (!byFolder || event.target !== event.currentTarget) return;
+                if (event.target !== event.currentTarget || (!byFolder && !event.currentTarget.closest('[data-inspector-below]'))) return;
                 const head = event.currentTarget.querySelector('.review-diff-head');
                 if (head) revealReviewTarget(head);
               }}

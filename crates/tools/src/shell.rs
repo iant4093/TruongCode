@@ -12,6 +12,13 @@ mod windows;
 #[cfg(windows)]
 use windows::Interpreter;
 
+/// The only Windows execution alias accepted for a reviewed terminal.
+/// The interpreter validates the exact known folder and reparse tag.
+#[cfg(windows)]
+pub(crate) fn trusted_pwsh_alias(path: &Path) -> bool {
+    path.ends_with(r"Microsoft\WindowsApps\pwsh.exe") && Interpreter::PowerShell.installed(path)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Shell {
     pub program: PathBuf,

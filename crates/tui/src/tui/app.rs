@@ -2351,6 +2351,7 @@ impl Host {
             }
             if let Overlay::Media(menu) = &mut self.state.overlay {
                 menu.cancel_remove();
+                menu.view.painted = None;
             }
             self.state.invalidate_local_scope();
             if let Overlay::Update(menu) = &mut self.state.overlay {

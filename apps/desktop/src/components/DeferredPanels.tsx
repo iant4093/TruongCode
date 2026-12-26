@@ -83,7 +83,7 @@ export function Inspector(props: ComponentProps<typeof import('./Inspector').Ins
   }, [props.open, props.revealPlan]);
   if (Component) return <Component {...props} />;
   return <section ref={pending} tabIndex={-1} className="dock-panel inspector-panel"
-    id="dock-panel-inspector" role="tabpanel"
+    id="dock-panel-inspector" role={props.below ? 'region' : 'tabpanel'}
     aria-labelledby="dock-tab-inspector" hidden={!props.open} inert={!props.open} data-dock-panel="inspector">
     {props.open && <PanelStatus name="Inspector" {...loading} />}
   </section>;

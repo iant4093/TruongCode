@@ -122,6 +122,8 @@ use chat_models::ChatModels;
 mod child_models;
 mod decisions;
 mod history;
+pub mod interactive_terminal;
+pub use interactive_terminal::TerminalAccess;
 pub(crate) mod interrupt;
 mod language_tools;
 mod live_provider;
@@ -542,6 +544,7 @@ pub fn session_date_range(
 /// before the process exits so MCP and LSP children are cleaned up.
 pub struct Runtime {
     change_root: Option<(u64, u64)>,
+    terminal_routes: Arc<interactive_terminal::Routes>,
     /// Canonical workspace root the runtime operates in.
     pub workspace_root: PathBuf,
     /// Normalized (`/`-separated) workspace root used as the approval key and
@@ -746,6 +749,7 @@ impl Runtime {
         )?;
         Ok(Self {
             change_root: self.change_root,
+            terminal_routes: Arc::default(),
             workspace_root: self.workspace_root.clone(),
             workspace_key: self.workspace_key.clone(),
             loaded: self.loaded.clone(),
@@ -1060,6 +1064,7 @@ impl Runtime {
         let tool_output_dir = loaded.paths.data_dir.join(TOOL_OUTPUT_DIRNAME);
         Ok(Self {
             change_root,
+            terminal_routes: Arc::default(),
             workspace_root,
             workspace_key,
             loaded,
@@ -1576,7 +1581,19 @@ impl Runtime {
     ) -> AgentRunner {
         let runtime_override =
             force_runtime_model.then(|| (Arc::clone(&self.provider), self.model.clone()));
-        self.runner_for_agent_inner(session, agent, runtime_override)
+        let runner = self.runner_for_agent_inner(session, agent, runtime_override);
+        // The desktop represents the default primary as "build", while
+        // persisted session selections use None. Unknown names remain invalid.
+        let selected = agent.filter(|name| *name != "build");
+        if !force_runtime_model
+            && self.permission_engine.mode() == PermissionMode::Interactive
+            && session.parent_id.is_none()
+            && selected.is_none_or(|name| self.custom_primary_agent(name).is_some())
+        {
+            self.terminal_routes
+                .register(session, selected, runner.config());
+        }
+        runner
     }
 
     /// T98: build a per-invocation main-chat runner for a typed custom command.
