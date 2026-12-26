@@ -284,6 +284,139 @@ async fn links_policy_denials_unsafe_or_oversize_contents_and_private_folders_ar
     provider.shutdown();
 }
 #[tokio::test]
+async fn directory_context_omits_ignored_children_but_preserves_an_explicit_file_read() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nread='allow'\n");
+    f.write_workspace_file(".gitignore", "/docs/field notes/private.txt\n*.log\n");
+    f.write_workspace_file("docs/.ignore", "scratch/\n");
+    f.write_workspace_file("docs/field notes/.gitignore", "!published.log\n");
+    for name in [
+        "private.txt",
+        "published.log",
+        "other.log",
+        "scratch/note",
+        "visible/child",
+    ] {
+        f.write_workspace_file(&format!("docs/field notes/{name}"), "PRIVATE_FILE_BODY");
+    }
+    let mut host = test_host(&f).await;
+    preview(&mut host, "/context dir \"docs/field notes\"").await;
+    let shown = display(&mut host, 114, 30);
+    assert!(shown.contains("published.log") && shown.contains("visible/"));
+    for hidden in ["private.txt", "other.log", "scratch/", "PRIVATE_FILE_BODY"] {
+        assert!(!shown.contains(hidden), "{hidden}");
+    }
+    insert(&mut host).await;
+    let expected = LocalContext::directory(
+        "field notes",
+        [
+            ("published.log".to_owned(), false),
+            ("visible".to_owned(), true),
+        ],
+    )
+    .unwrap()
+    .formatted();
+    assert_eq!(host.state.composer.text(), format!("{expected}\n\n"));
+    preview(&mut host, "/context file \"docs/field notes/private.txt\"").await;
+    assert!(display(&mut host, 114, 30).contains("PRIVATE_FILE_BODY"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn directory_context_rechecks_included_and_excluded_names_on_insert() {
+    let provider = MockAnthropic::start().await;
+    for (picked, pattern) in [(false, "hidden.txt\nshown.txt\n"), (true, "")] {
+        let f = TuiFixture::new(&provider.base_url);
+        f.write_global_config("[permissions]\nread='allow'\n");
+        f.write_workspace_file(".ignore", "hidden.txt\n");
+        f.write_workspace_file("listing/hidden.txt", "PRIVATE_BODY");
+        f.write_workspace_file("listing/shown.txt", "PRIVATE_BODY");
+        f.write_workspace_file("listing/kept.txt", "PRIVATE_BODY");
+        let mut host = test_host(&f).await;
+        if picked {
+            context_options(&mut host, "/context dir @listing").await;
+            press(&mut host, KeyCode::Enter).await;
+            display(&mut host, 110, 27);
+            press(&mut host, KeyCode::Enter).await;
+            read(&mut host).await;
+            finish(&mut host).await;
+        } else {
+            preview(&mut host, "/context dir listing").await;
+        }
+        let shown = display(&mut host, 110, 27);
+        assert!(shown.contains("shown.txt") && shown.contains("kept.txt"));
+        assert!(!shown.contains("hidden.txt"));
+        f.write_workspace_file(".ignore", pattern);
+        insert(&mut host).await;
+        assert!(matches!(review(&host).phase, Phase::Failed(_)));
+        assert_eq!(host.state.composer.text(), "/context dir listing");
+        context_idle(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn directory_context_rejects_filtered_only_and_ignored_folders() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nread='allow'\n");
+    f.write_workspace_file(".gitignore", "blocked/\nprivate.txt\n");
+    f.write_workspace_file("blocked/sub/one.txt", "PRIVATE_BODY");
+    f.write_workspace_file("filtered/private.txt", "PRIVATE_BODY");
+    let mut host = test_host(&f).await;
+    for argument in ["blocked/sub", "filtered"] {
+        let command = format!("/context dir {argument}");
+        start(&mut host, &command).await;
+        read(&mut host).await;
+        finish(&mut host).await;
+        assert!(matches!(review(&host).phase, Phase::Failed(_)));
+        let shown = display(&mut host, 110, 27);
+        assert!(!shown.contains("one.txt") && !shown.contains("private.txt"));
+        assert_eq!(host.state.composer.text(), command);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn directory_context_rejects_oversized_and_linked_ignore_rules() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nread='allow'\n");
+    f.write_workspace_file("docs/visible.txt", "PRIVATE_BODY");
+    let mut host = test_host(&f).await;
+    let command = "/context dir docs";
+    start(&mut host, command).await;
+    f.write_workspace_file(
+        "docs/.ignore",
+        &"#".repeat(crate::local_context::MAX_CONTEXT_BYTES + 1),
+    );
+    read(&mut host).await;
+    finish(&mut host).await;
+    assert!(matches!(review(&host).phase, Phase::Failed(_)));
+    assert_eq!(host.state.composer.text(), command);
+    #[cfg(unix)]
+    {
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        std::fs::remove_file(f.workspace.join("docs/.ignore")).unwrap();
+        let external = f._root.path().join("external");
+        std::fs::write(&external, "kept.txt\n").unwrap();
+        std::os::unix::fs::symlink(&external, f.workspace.join(".gitignore")).unwrap();
+        start(&mut host, command).await;
+        read(&mut host).await;
+        finish(&mut host).await;
+        assert!(matches!(review(&host).phase, Phase::Failed(_)));
+        assert_eq!(host.state.composer.text(), command);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn empty_directory_uses_the_shared_placeholder_and_dot_uses_the_workspace_root() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);

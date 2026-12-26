@@ -696,6 +696,7 @@ impl OpenAiCompatProvider {
         }
         match &mut protocol {
             Protocol::DeepSeek(scope) => scope.bind(request),
+            Protocol::Google(scope) => scope.bind(request),
             Protocol::Mistral(scope) => scope.bind(request),
             Protocol::OpenRouter(scope) => scope.bind(request),
             Protocol::Responses { scope, .. } => {
@@ -1197,9 +1198,9 @@ fn convert_message(
             // Google verifier's single-record invariant for typed streams.
             let mut original = message.clone();
             original.parts.retain(|part| !content::is_origin(part));
-            scope.restore(&original)
+            scope.restore(previous, &original)
         }
-        Some(ChatWire::Google(scope)) => scope.restore(message),
+        Some(ChatWire::Google(scope)) => scope.restore(previous, message),
         _ => None,
     };
     let scoped = matches!(
@@ -1596,7 +1597,7 @@ impl ResponseState {
             }
             Protocol::Google(scope) => {
                 self.native_chat = Some(PrivateHistory::Google);
-                self.google = Some(google::Capture::new(scope));
+                self.google = google::Capture::new(scope);
             }
             Protocol::Mistral(scope) => {
                 self.native_chat = Some(PrivateHistory::Mistral);

@@ -121,9 +121,17 @@ fn reviewed_launch_rejects_foreign_directories_and_workspace_shells_before_alloc
         .prepare_reviewed(&root, Path::new("chat folder"), None)
         .is_err());
     assert!(manager.prepare_reviewed(&root, tmp.path(), None).is_err());
-    assert!(manager
-        .prepare_reviewed(&root, &root.join("chat folder/../chat folder"), None)
-        .is_err());
+    // Windows canonicalization returns a verbatim prefix. PathBuf::join
+    // removes parent segments there, turning this into the *valid* cwd.
+    // Preserve the actual spelling submitted for review on both platforms.
+    let mut traversal = cwd.clone().into_os_string();
+    let sep = std::path::MAIN_SEPARATOR;
+    traversal.push(format!("{sep}..{sep}chat folder"));
+    let traversal = Path::new(&traversal);
+    assert!(traversal
+        .components()
+        .any(|c| c == std::path::Component::ParentDir));
+    assert!(manager.prepare_reviewed(&root, traversal, None).is_err());
     assert!(manager
         .prepare_reviewed(&root, &cwd, Some("sh -c command"))
         .is_err());

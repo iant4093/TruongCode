@@ -5,12 +5,15 @@ pub(in crate::tui) use crate::local_context::file::Stamp;
 use crate::local_context::file::{open, stamp, verify, IdentityError};
 use opencode_core::{PermissionAction, ToolContext, ToolError};
 use opencode_tools::path_guard::{guard_workspace_path, DenyFilter, GuardedPath};
-use std::{fs::File, path::Path};
+use std::{fs::File, path::Path, time::Instant};
 
 use super::{
     format_lines, valid_relative, Snippet, Source, DRAFT_LIMIT, STALE, TOO_LONG, UNSUPPORTED,
 };
-use crate::local_context::{is_link, LocalContext, MAX_CONTEXT_BYTES, MAX_LISTED_ENTRIES};
+use crate::local_context::{
+    is_link, LocalContext, MAX_CONTEXT_BYTES, MAX_LISTED_ENTRIES, MAX_SCANNED,
+};
+use crate::tui::completions::{context_children, MAX_SEARCH_CANDIDATES, METADATA_CHECK_BUDGET};
 
 const FILE_LIMIT: usize = 4 * 1024 * 1024;
 const TOO_MUCH: &str = "Text must fit a 64 KiB, 1,000-line draft. Choose a smaller folder or use @file#2-8 for a range.";
@@ -136,6 +139,93 @@ fn visible_child(entry: &std::fs::DirEntry) -> Result<Option<(String, bool)>, &'
     Ok(Some((name, kind.is_dir())))
 }
 
+/// Ignore files are opened by the walker, not by visible_child. Reject
+/// linked and special policy files and detect changes during enumeration.
+fn policy_snapshot(
+    ctx: &ToolContext,
+    path: &Path,
+    deadline: Instant,
+) -> Result<Vec<Option<Stamp>>, &'static str> {
+    let mut policies = Vec::new();
+    let mut remaining = MAX_CONTEXT_BYTES as u64;
+    for folder in path
+        .ancestors()
+        .take_while(|p| p.starts_with(&ctx.workspace_root))
+    {
+        for name in [
+            ".ignore",
+            ".gitignore",
+            ".git",
+            ".git/info",
+            ".git/info/exclude",
+        ] {
+            if Instant::now() >= deadline || ctx.cancel.is_cancelled() {
+                return Err(STALE);
+            }
+            let rule = folder.join(name);
+            let meta = match rule.symlink_metadata() {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    policies.push(None);
+                    continue;
+                }
+                other => other.map_err(|_| FOLDER)?,
+            };
+            if is_link(&meta) {
+                return Err(FOLDER);
+            }
+            if meta.is_dir() && matches!(name, ".git" | ".git/info") {
+                continue;
+            }
+            if !meta.is_file() {
+                return Err(FOLDER);
+            }
+            let file = stamp(&rule, false).map_err(report)?;
+            remaining = remaining.checked_sub(file.length).ok_or(FOLDER)?;
+            policies.push(Some(file));
+        }
+    }
+    Ok(policies)
+}
+
+/// The ignore walker suppresses entries before yielding them. Count the
+/// raw names first, including ignored and hidden ones, and bound siblings
+/// on ancestor levels too. Do not descend into any sibling folder.
+fn raw_entries(
+    ctx: &ToolContext,
+    path: &Path,
+    deadline: Instant,
+) -> Result<Vec<std::fs::DirEntry>, &'static str> {
+    let mut entries = Vec::new();
+    let mut visited = 0;
+    for folder in path
+        .ancestors()
+        .take_while(|p| p.starts_with(&ctx.workspace_root))
+    {
+        for result in std::fs::read_dir(folder).map_err(|_| FOLDER)? {
+            if ctx.cancel.is_cancelled() {
+                return Err(DENIED);
+            }
+            if Instant::now() >= deadline
+                || visited >= MAX_SEARCH_CANDIDATES
+                || (folder == path && entries.len() >= MAX_SCANNED)
+            {
+                return Err(TOO_MUCH);
+            }
+            visited += 1;
+            let entry = result.map_err(|_| STALE)?;
+            if folder == path {
+                entries.push(entry);
+            }
+        }
+    }
+    Ok(entries)
+}
+
 fn listing(
     ctx: &ToolContext,
     path: &Path,
@@ -143,22 +233,30 @@ fn listing(
     expected: Stamp,
 ) -> Result<Snippet, &'static str> {
     let filter = DenyFilter::new(ctx, PermissionAction::Glob).map_err(|_| STALE)?;
-    let entries = std::fs::read_dir(path).map_err(|_| FOLDER)?;
+    let deadline = Instant::now() + METADATA_CHECK_BUDGET;
+    let entries = raw_entries(ctx, path, deadline)?;
     // Keep the no-follow descriptor open across enumeration and reject
     // changes to the named folder before using any of the names.
     verify(path, opened, expected).map_err(report)?;
+    let policies = policy_snapshot(ctx, path, deadline)?;
+    let mut included = context_children(&ctx.workspace_root, path, deadline, || {
+        ctx.cancel.is_cancelled()
+    })
+    .ok_or(FOLDER)?;
+    verify(path, opened, expected).map_err(report)?;
     let mut names = Vec::new();
-    let mut found = false;
+    let found = !entries.is_empty();
     let mut children = Vec::new();
-    for (index, result) in entries.enumerate() {
+    for entry in entries {
         if ctx.cancel.is_cancelled() {
             return Err(DENIED);
         }
-        if index >= 8192 {
+        if Instant::now() >= deadline {
             return Err(TOO_MUCH);
         }
-        found = true;
-        let entry = result.map_err(|_| STALE)?;
+        if !included.remove(&entry.file_name()) {
+            continue;
+        }
         let Some((name, folder)) = visible_child(&entry)? else {
             continue;
         };
@@ -176,6 +274,9 @@ fn listing(
         }
         children.push(child);
         names.push((name, folder));
+    }
+    if !included.is_empty() || policies != policy_snapshot(ctx, path, deadline)? {
+        return Err(STALE);
     }
     // A truly empty folder has an explicit representation. If everything
     // was filtered, do not attach a misleading listing or leak names.

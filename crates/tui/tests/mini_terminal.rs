@@ -1342,6 +1342,62 @@ fn terminal_folder_context_selects_a_directory_among_many_files_without_reading_
 }
 
 #[test]
+fn terminal_folder_review_honors_ignored_names_and_revokes_a_stale_listing() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--quiet", "--replay-limit", "8"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(path, "http://127.0.0.1:1", args, None, None, None, None);
+        let project = path.join("project");
+        fs::create_dir(project.join("library")).unwrap();
+        for name in [
+            "VISIBLE_NAME.txt",
+            "GIT_HIDDEN_NAME.txt",
+            "NESTED_HIDDEN_NAME.txt",
+        ] {
+            fs::write(project.join("library").join(name), "PRIVATE_BODY").unwrap();
+        }
+        fs::write(project.join(".gitignore"), "GIT_HIDDEN_NAME.txt\n").unwrap();
+        fs::write(project.join("library/.ignore"), "NESTED_HIDDEN_NAME.txt\n").unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait(if mini { "Type to edit" } else { "\x1b[?25h" });
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"/context dir library\r");
+        screen.wait(&mut term, &["List this folder?"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["permission required"]);
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("VISIBLE_NAME"));
+        term.send(b"y");
+        screen.wait(
+            &mut term,
+            &["Preview local context", "VISIBLE_NAME.txt", "Ctrl+Y"],
+        );
+        fs::write(project.join(".gitignore"), "*.txt\n").unwrap();
+        term.send(b"\x19");
+        screen.check(
+            &mut term,
+            &["No text added", "/context dir library"],
+            &["VISIBLE_NAME"],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &["/context dir library"], &["No text added"]);
+        term.shutdown();
+        let bytes = String::from_utf8_lossy(&term.bytes);
+        for marker in ["GIT_HIDDEN_NAME", "NESTED_HIDDEN_NAME", "PRIVATE_BODY"] {
+            assert!(!bytes.contains(marker), "{marker}");
+        }
+        let primary = Pty::primary(&term.bytes);
+        for marker in ["/context dir", "VISIBLE_NAME", "No text added"] {
+            assert!(!primary.contains(marker), "{marker}");
+        }
+    }
+}
+
+#[test]
 fn terminal_local_context_inserts_only_into_the_private_draft_after_review_and_permission() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();
@@ -13086,6 +13142,10 @@ fn reviewed_terminal_keeps_commands_local_across_tabs_and_both_private_layouts()
             None,
             None,
         );
+        // "Running" means PTY attachment succeeded. A login shell can
+        // still be setting up its line discipline. Wait for each prompt
+        // before typing, even on a busy runner with a long hostname.
+        fs::write(root.path().join(".profile"), "PS1='PRIVATE_SH_READY> '\n").unwrap();
         cmd.env("SHELL", "/bin/sh")
             .env("SYNTHETIC_PTY_API_KEY", "private-provider-value");
         let mut term = Pty::attach(cmd, false);
@@ -13107,7 +13167,10 @@ fn reviewed_terminal_keeps_commands_local_across_tabs_and_both_private_layouts()
         );
         term.send(b"\x1b[200~OPEN\x1b[201~\r");
         screen.confirm(&mut term, "OPEN");
-        screen.wait(&mut term, &["Terminal 1", "Running", "F2 List"]);
+        screen.wait(
+            &mut term,
+            &["Terminal 1", "Running", "F2 List", "PRIVATE_SH_READY>"],
+        );
         term.send(b"\x1b[200~echo bad > never-run\n\x1b[201~");
         screen.wait(&mut term, &["Paste a single line"]);
         term.send(b"printf 'LOCAL_%s_%s\\n' 'PANE' \"$\x7bSYNTHETIC_PTY_API_KEY-scrubbed\x7d\"\r");
@@ -13123,7 +13186,7 @@ fn reviewed_terminal_keeps_commands_local_across_tabs_and_both_private_layouts()
         screen.wait(&mut term, &["Local terminals", "n New"]);
         term.send(b"n");
         screen.confirm(&mut term, "OPEN");
-        screen.wait(&mut term, &["Terminal 2", "Running"]);
+        screen.wait(&mut term, &["Terminal 2", "Running", "PRIVATE_SH_READY>"]);
         term.send(b"printf 'OTHER_%s\\n' 'PANE'\r");
         screen.wait(&mut term, &["OTHER_PANE"]);
         // Only the child output contains this grapheme. Its terminal
@@ -13181,6 +13244,7 @@ fn reviewed_terminal_keeps_commands_local_across_tabs_and_both_private_layouts()
             "LOCAL_PANE",
             "OTHER_PANE",
             "GLYPH_OK",
+            "PRIVATE_SH_READY>",
             "👩‍💻",
             "Working directory",
             "CLOSE  ↵",

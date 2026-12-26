@@ -1267,6 +1267,41 @@ fn workspace_walk_builder(root: &Path) -> ignore::WalkBuilder {
     builder
 }
 
+/// A folder preview needs the complete set of visible names, without the
+/// fuzzy matcher's sample or truncation. Start at the workspace for parent
+/// exclusions, visit just the path to the folder and stop at its children.
+/// The caller bounds raw directory sizes *before* filtering takes place.
+pub(super) fn context_children(
+    root: &Path,
+    folder: &Path,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Option<std::collections::HashSet<std::ffi::OsString>> {
+    let depth = folder.strip_prefix(root).ok()?.components().count();
+    let target = folder.to_owned();
+    let mut walk = workspace_walk_builder(root);
+    walk.max_depth(Some(depth + 1)).filter_entry(move |entry| {
+        target.starts_with(entry.path()) || entry.path().parent() == Some(&target)
+    });
+    let mut found = false;
+    let mut visible = std::collections::HashSet::new();
+    for item in walk.build() {
+        let entry = item.ok()?;
+        if cancelled() || Instant::now() >= deadline || entry.error().is_some() {
+            return None;
+        }
+        if entry.path() == folder {
+            found = entry.file_type().is_some_and(|kind| kind.is_dir());
+        } else if entry.path().parent() == Some(folder) {
+            if !found || visible.len() >= crate::local_context::MAX_SCANNED {
+                return None;
+            }
+            visible.insert(entry.file_name().to_owned());
+        }
+    }
+    (found && !cancelled() && Instant::now() < deadline).then_some(visible)
+}
+
 /// Collect up to `budget` workspace-relative file paths, stopping as soon as
 /// the candidate or time budget is hit.
 ///

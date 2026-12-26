@@ -6456,6 +6456,36 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
   font-size: 12.5px;
 }
 
+.search-project-matches {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 4px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.search-project-matches > span {
+  margin-right: 3px;
+}
+
+.search-project-match {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.search-project-match span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.search-more .button {
+  scroll-margin-block: 6px;
+}
+
+.search-more,
 .search-reference {
   display: flex;
   align-items: center;

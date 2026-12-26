@@ -5,6 +5,7 @@ use crate::openai_compat::{
     usage, OpenAiCompatConfig, OpenAiCompatProvider, PrivateHistory, Protocol, ResponseState,
 };
 use opencode_core::{image::encode_base64, ReasoningEffort, ToolDefinition, ToolResultImage};
+use uuid::Uuid;
 
 const MODEL: &str = "gemini-4-neon";
 const CHAT: &str = "https://generativelanguage.googleapis.com/v1beta/openai/";
@@ -545,6 +546,163 @@ async fn signed_parallel_calls_use_step_order_and_stateless_local_replay() {
         "provider_replay",
     ] {
         assert!(!body.to_string().contains(leak));
+    }
+}
+
+async fn add_signed_round(req: &mut CompletionRequest) {
+    let chunks = decode(req, &frames().concat())
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let record = chunks
+        .into_iter()
+        .find_map(|chunk| match chunk {
+            StreamChunk::ProviderReplay(record) => Some(record),
+            _ => None,
+        })
+        .unwrap();
+    let metadata = record.data.to_string();
+    for private in [KEY, "Read both", "Listen", &wave(), &pdf(), "instructions"] {
+        assert!(!metadata.contains(private));
+    }
+    results(req, record);
+}
+
+#[tokio::test]
+async fn interaction_replay_requires_the_exact_media_prompt_after_reopening() {
+    let mut leaked = Vec::new();
+    for mut req in [request(), recording_request()] {
+        add_signed_round(&mut req).await;
+        req.messages = serde_json::from_slice(&serde_json::to_vec(&req.messages).unwrap()).unwrap();
+        let original = prepare(&req);
+        assert_eq!(original["input"][1]["signature"], "opaque-thought+/==");
+        assert_eq!(original["input"][3]["signature"], "opaque-call+/==");
+        for change in ["prompt", "media", "replaced", "fork", "mixed", "nil"] {
+            let mut changed = req.clone();
+            let owner = Uuid::new_v4();
+            let prompt = &mut changed.messages[0];
+            match change {
+                "prompt" => prompt.parts[0] = MessagePart::text("Different task"),
+                "media" => match &mut prompt.parts[1] {
+                    MessagePart::Document { data, .. } => {
+                        *data = encode_base64(b"%PDF-1.7\nedited\n%%EOF")
+                    }
+                    MessagePart::Recording { data, .. } => {
+                        let mut bytes = opencode_core::image::decode_base64(data).unwrap();
+                        *bytes.last_mut().unwrap() = 1;
+                        *data = encode_base64(&bytes);
+                    }
+                    _ => panic!("expected PDF or audio"),
+                },
+                "replaced" => prompt.id = Uuid::new_v4(),
+                "fork" | "nil" => {
+                    for row in &mut changed.messages {
+                        row.session_id = if change == "nil" { Uuid::nil() } else { owner };
+                        row.id = Uuid::new_v4();
+                    }
+                }
+                "mixed" => prompt.session_id = owner,
+                _ => unreachable!(),
+            }
+            let body = prepare(&changed);
+            if change == "media" {
+                assert_ne!(
+                    body["input"][0]["content"][1]["data"],
+                    original["input"][0]["content"][1]["data"]
+                );
+            }
+            let wire = body.to_string();
+            assert!(
+                wire.contains("See 図面 📑")
+                    && wire.contains("function_call")
+                    && wire.contains("screenshot")
+            );
+            assert!(!wire.contains("private.") && !wire.contains("provider_replay"));
+            if wire.contains("opaque")
+                || wire.contains("signature")
+                || wire.contains("Read diagrams")
+            {
+                leaked.push(change);
+            }
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "replayed private Interactions after {leaked:?}"
+    );
+}
+
+#[tokio::test]
+async fn interaction_replay_tracks_the_preceding_tool_result_and_preserves_call_ownership() {
+    let mut req = request();
+    let owner = req.messages[0].session_id;
+    req.messages.push(Message::new(
+        owner,
+        Role::Assistant,
+        vec![MessagePart::tool_call(
+            "first",
+            "read",
+            json!({"path":"index.txt"}),
+        )],
+        1,
+    ));
+    req.messages.push(Message::new(
+        owner,
+        Role::Tool,
+        vec![MessagePart::tool_result(
+            "first",
+            "read",
+            "instructions",
+            false,
+            false,
+        )],
+        2,
+    ));
+    add_signed_round(&mut req).await;
+    let signed = prepare(&req);
+    assert_eq!(signed["input"][3]["signature"], "opaque-thought+/==");
+    assert_eq!(signed["input"][5]["signature"], "opaque-call+/==");
+    req.messages[2].parts[0] = MessagePart::tool_result("first", "read", "updated", false, false);
+    let plain = prepare(&req);
+    assert_eq!(plain["input"][2]["result"], "updated");
+    assert!(!plain.to_string().contains("signature"));
+    assert_eq!(plain["input"][4]["id"], "right");
+    assert_eq!(plain["input"][6]["call_id"], "right");
+    req.messages[2].session_id = Uuid::new_v4();
+    assert!(direct().prepare(&req, false).is_err());
+}
+
+#[tokio::test]
+async fn nil_and_mixed_interactions_keep_output_without_authorizing_private_replay() {
+    let mut nil = request();
+    nil.messages[0].session_id = Uuid::nil();
+    let mut mixed = request();
+    mixed
+        .messages
+        .insert(0, Message::text(Uuid::new_v4(), Role::User, "Earlier", 0));
+    for req in [nil, mixed] {
+        let chunks = decode(&req, &frames().concat())
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::Done { stop_reason }) if stop_reason == "tool_calls")
+        );
+        assert_eq!(
+            chunks
+                .iter()
+                .filter(|chunk| matches!(chunk, StreamChunk::ToolCallStart { .. }))
+                .count(),
+            2
+        );
+        assert!(chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::Usage(usage) if usage.output_tokens == 84)));
+        assert!(!chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::ProviderReplay(_))));
     }
 }
 

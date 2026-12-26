@@ -125,6 +125,98 @@ describe('project-scoped session search', () => {
   const historyBoard = { workspacePath: here, sessions: [a!], activeSession: a! };
   const references = { historyOverview, historyBoard, initialQuery: '@session:' + b!.id };
 
+  const named = projects.map((p, i) => ({ ...p, name: i ? '雪 Café' : 'Here', session_count: i ? 3 : 1 }));
+  const suggestions = {
+    historyOverview: { ...historyOverview, projects: named, sessions: [a!] },
+    sessions: [a!], historyBoard, projects: named, initialQuery: '雪 CAFE',
+  };
+  const suggestion = () => document.querySelector<HTMLButtonElement>('.search-project-match');
+  const scopedReads = () => invoke.mock.calls.filter(([name]) => name === 'get_home_overview');
+
+  it('browses older project sessions only after a deliberate pick, preserving keyboard focus and exclusions', async () => {
+    find.mockResolvedValue([]);
+    await show(suggestions);
+    expect(suggestion()).toBeNull();
+    await settle();
+    expect(scope().value).toBe('');
+    expect(suggestion()?.textContent).toBe('雪 Café');
+    expect(document.querySelector('.search-no-results')).toBeNull();
+    expect(document.querySelector('.search-summary')?.textContent).toBe('No text matches');
+    expect(scopedReads()).toEqual([]);
+    await key(query(), 'ArrowDown', {});
+    expect(document.activeElement).toBe(suggestion());
+    await key(suggestion()!, 'ArrowUp', {});
+    expect(document.activeElement).toBe(query());
+    invoke.mockResolvedValueOnce({ workspace_path: here, projects: [named[1]], sessions: [b, hidden, archived] });
+    await click('.search-project-match');
+    expect(scopedReads()).toEqual([['get_home_overview', { workspace: other }]]);
+    expect(searchCalls()).toEqual([{ query: suggestions.initialQuery, limit: SEARCH_RESULT_LIMIT }]);
+    expect(query().value).toBe('');
+    expect(scope().value).toBe(other);
+    expect(document.activeElement).toBe(query());
+    expect(titles()).toEqual(['Away']);
+    await key(query(), 'ArrowDown', {});
+    expect(document.activeElement).toBe(document.querySelector('.session-result-row'));
+    await key(document.activeElement!, 'ArrowUp', {});
+    expect(document.activeElement).toBe(query());
+  });
+
+  it('keeps real text hits ahead of project suggestions, without implicit filtering or a second read', async () => {
+    find.mockResolvedValueOnce([a!]);
+    await show(suggestions);
+    await settle();
+    await key(query(), 'ArrowDown', {});
+    expect(document.activeElement).toBe(document.querySelector('.session-result-row'));
+    await key(document.activeElement!, 'End', {});
+    expect(document.activeElement).toBe(suggestion());
+    expect(titles()).toEqual(['Here']);
+    expect(scopedReads()).toEqual([]);
+    expect(query().value).toBe(suggestions.initialQuery);
+    await click('.search-hidden-toggle');
+    await settle();
+    expect(suggestion()).toBeNull();
+  });
+
+  it.each(['menu', 'modified', 'query', 'date', 'project', 'alias', 'retired'])(
+    'refuses a stale project shortcut on %s', async reason => {
+      find.mockResolvedValue([]);
+      await show({ ...suggestions, projectNames: new Map() });
+      await settle();
+      const button = suggestion()!;
+      if (reason === 'menu') host.setAttribute('inert', '');
+      if (reason === 'query') query().value = 'changed';
+      if (reason === 'project') scope().value = here;
+      if (reason === 'date') field('since').value = '2025-11-30';
+      if (reason === 'alias') localStorage.setItem(PROJECT_NAMES_KEY, JSON.stringify([[other, 'Renamed']]));
+      if (reason === 'retired') await show({ ...suggestions, pendingSessionId: a!.id });
+      await act(async () => {
+        button.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: reason === 'modified' }));
+      });
+      expect(scopedReads()).toEqual([]);
+      expect(query().value).not.toBe('');
+    },
+  );
+
+  it('does not offer a project shortcut for a scoped, dated or sorted search', async () => {
+    find.mockResolvedValue({ hits: [], archived_count: 0, hidden_count: 0 });
+    await show(suggestions);
+    await settle();
+    expect(suggestion()).not.toBeNull();
+    await click(filters);
+    await edit('sort', 'updated');
+    await settle();
+    expect(suggestion()).toBeNull();
+    await edit('since', '2023-10-01');
+    await edit('sort', 'relevance');
+    await settle();
+    expect(suggestion()).toBeNull();
+    await click('.search-criteria-reset');
+    await change(other);
+    await settle();
+    expect(suggestion()).toBeNull();
+    expect(scopedReads()).toEqual([]);
+  });
+
   const filters = '.search-criteria-trigger';
   const field = (name: string) =>
     document.querySelector<HTMLInputElement | HTMLSelectElement>('.search-criteria [name="' + name + '"]')!;
@@ -976,6 +1068,124 @@ describe('local project names on verified project rows', () => {
     await click(save);
     expect(document.querySelector('#project-name-error')?.textContent).toContain('project changed');
     expect(loadProjectNames().size).toBe(0);
+  });
+});
+
+describe('explicitly expanding session search', () => {
+  const hits = Array.from({ length: 100 }, (_, i) => ({
+    ...b!, id: '70000000-1111-4111-8111-' + String(i + 1).padStart(12, '0'),
+    title: 'Chat ' + (i + 1), archived: false,
+  }));
+  const page = (size: number) => ({ hits: hits.slice(0, size), hidden_count: 1, archived_count: 2 });
+  const more = () => document.querySelector<HTMLButtonElement>('.search-more button')!;
+  const summary = () => document.querySelector('.search-summary')!.textContent;
+  const props = { initialWorkspace: other, initialQuery: 'match', pinnedIds: [hits[0]!.id] };
+  async function full() {
+    find.mockResolvedValueOnce(page(50));
+    await show(props);
+    await settle();
+    expect(titles()).toHaveLength(50);
+    expect(searches()).toHaveLength(1);
+    expect(summary()).toContain('50-result limit');
+    expect(more().textContent).toContain('100');
+  }
+
+  it('preserves the selected scope, filters and host ranking, then focuses the first extra result', async () => {
+    await full();
+    await key(query(), 'ArrowDown', {});
+    await key(document.activeElement!, 'End', {});
+    expect(document.activeElement).toBe(more());
+    find.mockResolvedValueOnce(page(100));
+    await click('.search-more button');
+    const [base, expanded] = searches();
+    expect(expanded).toEqual({ ...base, limit: 100, request: {
+      consumer: base.request.consumer, sequence: base.request.sequence + 1,
+    } });
+    expect(more()).toBeNull();
+    expect(titles()).toEqual(hits.map(hit => hit.title));
+    expect(summary()).toContain('100-result limit');
+    expect(document.activeElement?.querySelector('.session-result-title')?.textContent).toBe('Chat 51');
+    expect(query().value).toBe(props.initialQuery);
+    expect(scope().value).toBe(other);
+    expect(cancellations()).toHaveLength(0);
+  });
+
+  it('keeps date and ordering criteria during a refresh and respects a changed result order', async () => {
+    await show(props);
+    await click('.search-criteria-trigger');
+    const sort = document.querySelector<HTMLSelectElement>('.search-criteria [name=sort]')!;
+    await act(async () => {
+      sort.value = 'updated';
+      sort.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    find.mockResolvedValueOnce(page(50));
+    await settle();
+    find.mockResolvedValueOnce({ ...page(100), hits: hits.slice(10, 75) });
+    await click('.search-more button');
+    expect(searches()[1].visibility.criteria).toEqual({ since: null, until: null, sort: 'updated' });
+    expect(titles()).toEqual(hits.slice(10, 75).map(hit => hit.title));
+    expect(summary()).toContain('results updated');
+    expect(document.activeElement).toBe(query());
+  });
+
+  it.each(['legacy', 'partial', 'busy'])('offers no additional request for a %s page', async state => {
+    find.mockResolvedValueOnce(state === 'legacy' ? page(50).hits : page(state === 'busy' ? 50 : 49));
+    await show({ ...props, pendingSessionId: state === 'busy' ? b!.id : null });
+    await settle();
+    expect(searches()).toHaveLength(1);
+    expect(more()).toBeNull();
+  });
+
+  it.each(['hidden', 'scope', 'pending', 'escape', 'focus', 'cancel', 'unmount'])(
+    'cancels stale expansion on %s, retaining the original page for local cancellation', async changeKind => {
+      await full();
+      let finish!: (data: unknown) => void;
+      find.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      await click('.search-more button');
+      expect(more().textContent).toContain('Cancel');
+      expect(titles()).toHaveLength(50);
+      if (changeKind === 'hidden') await click('.search-hidden-toggle');
+      if (changeKind === 'scope') await change(here);
+      if (changeKind === 'pending') await show({ ...props, pendingDeletedIds: [hits[2]!.id] });
+      if (changeKind === 'escape') await key(more(), 'Escape', {});
+      if (changeKind === 'focus') act(() => query().focus());
+      if (changeKind === 'cancel') await click('.search-more button');
+      if (changeKind === 'unmount') act(() => root.render(null));
+      expect(cancellations()).toEqual([{ request: searches()[1].request }]);
+      await act(async () => finish(page(100)));
+      expect(titles()).toHaveLength(['cancel', 'escape', 'focus'].includes(changeKind) ? 50 : 0);
+      expect(searches()).toHaveLength(2);
+    },
+  );
+
+  it('keeps a successful retry when an earlier cancelled page finishes late', async () => {
+    await full();
+    let complete!: (data: unknown) => void;
+    find.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    await click('.search-more button');
+    await key(more(), 'Escape', {});
+    find.mockResolvedValueOnce(page(72));
+    await click('.search-more button');
+    await act(async () => complete(page(100)));
+    expect(titles()).toHaveLength(72);
+    expect(searches()[2].request.sequence).toBeGreaterThan(searches()[1].request.sequence);
+    expect(cancellations()).toEqual([{ request: searches()[1].request }]);
+  });
+
+  it('preserves usable rows on failure, hides details, and returns focus when no extra results exist', async () => {
+    await full();
+    find.mockRejectedValueOnce(new Error('sensitive server details'));
+    await click('.search-more button');
+    expect(titles()).toHaveLength(50);
+    expect(host.textContent).not.toContain('sensitive server details');
+    expect(host.textContent).toContain('Could not load more results');
+    expect(document.activeElement).toBe(more());
+    find.mockResolvedValueOnce(page(50));
+    await click('.search-more button');
+    expect(titles()).toHaveLength(50);
+    expect(summary()).toContain('checked up to 100');
+    expect(more()).toBeNull();
+    expect(document.activeElement).toBe(query());
   });
 });
 

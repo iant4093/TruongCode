@@ -14,8 +14,8 @@
 //   "Show hidden (N)" includes them with a Hidden badge and an Unhide action;
 //   pending-delete rows are always omitted. Hits render match count +
 //   plain-text snippets with safe highlighted segments.
-import { namedProjects, type ProjectNames } from '../lib/projectNames';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { loadProjectNames, namedProjects, type ProjectNames } from '../lib/projectNames';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Archive, Eye, Search, X } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
 import type { HomeOverview, HomeSession, ProjectDto, SessionSearchHit, SessionSearchVisibility } from '../contract';
@@ -23,14 +23,18 @@ import { cancelSessionSearch, searchVisibleSessions } from '../contract';
 import { describeError } from '../lib/format';
 import { searchConsumerId } from '../lib/searchConsumer';
 import { useSearchRecents } from '../lib/searchRecents';
-import { useResultKeys } from '../lib/sessionResultKeys';
+import { resultFieldBlocked, useResultKeys } from '../lib/sessionResultKeys';
 import { searchHomeSessions } from '../lib/home';
 import type { HomeBoard } from '../lib/homeQuick';
 import { normalizeSessionId, parseSessionMention } from '../lib/sessionMentions';
 import { mentionSearchHits, parseSessionReference, referenceMatch, unresolvedReference } from '../lib/sessionReference';
 import { SearchReference, type OpenReference } from './SearchReference';
+import { searchProjects, type SearchProject } from '../lib/searchProjects';
+import { SearchProjects } from './SearchProjects';
+import { SearchMore } from './SearchMore';
 import {
   SEARCH_DEBOUNCE_MS,
+  SEARCH_EXPANDED_LIMIT,
   SEARCH_QUERY_MAX_CHARS,
   SEARCH_RESULT_LIMIT,
   archivedSearchHitCount,
@@ -51,7 +55,7 @@ import { Spinner } from './ui';
 
 type SearchOutcome = { query: string; workspace: string; filterKey: string | null } & (
   | { status: 'loading' }
-  | ({ status: 'ready' } & ReturnType<typeof checkedSearchPage>)
+  | ({ status: 'ready'; expanded?: boolean; changed?: boolean } & ReturnType<typeof checkedSearchPage>)
   | { status: 'error'; message: string }
 );
 
@@ -170,6 +174,8 @@ export function SearchView({
   const [retryNonce, setRetryNonce] = useState(0);
   const [historyRetry, setHistoryRetry] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const resultsRef = useRef<HTMLDivElement>(null);
+  const expandedFocus = useRef<{ page: SearchState; seen: Set<string> } | null>(null);
   const scopeRef = useRef<HTMLSelectElement>(null);
   const statusId = useId();
   const resultKeys = useResultKeys();
@@ -364,6 +370,21 @@ export function SearchView({
     hit.workspace_path === direct?.workspace_path && hit.created_at === direct.created_at ? hit : null;
   const visibleHits: (HomeSession | SessionSearchHit)[] = direct
     ? [...(reference ? [reference] : []), ...textHits.filter((row) => row.id !== direct.id)] : textHits;
+  const firstPage = searchReady && !searchReady.expanded && searchReady.hits.length === SEARCH_RESULT_LIMIT;
+  const more = firstPage && searchReady.counts && pendingSessionId === null;
+  useLayoutEffect(() => {
+    const pending = expandedFocus.current;
+    if (!pending) return;
+    expandedFocus.current = null;
+    const input = inputRef.current;
+    if (!input || document.activeElement !== document.body || resultFieldBlocked(input) ||
+        !searchReady || searchReady !== pending.page) return;
+    const index = searchReady.changed ? -1 : visibleHits.findIndex(row => !pending.seen.has(row.id));
+    const row = resultsRef.current?.querySelectorAll<HTMLButtonElement>('[data-result-item]')[index];
+    const target = row && !resultFieldBlocked(row) ? row : input;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [searchReady, visibleHits]);
   // Only offer a lookup after a settled search. Do not present an ID
   // action for a conflicting row, a filtered result or a hidden owner.
   const lookup = id && onOpenReference && !direct && historyBoard && historyOverview && !loading && !error &&
@@ -371,6 +392,13 @@ export function SearchView({
     pendingSessionId === null && searchReady &&
     ![recent, sessions, searchReady.hits].some((rows) => rows.some((row) => normalizeSessionId(row.id) === id)) &&
     unresolvedReference(id, workspace, historyBoard, historyOverview);
+  const projectMatches = useMemo(() =>
+    !workspace && !id && !loading && !error && !criteria && !showArchived && !showHidden &&
+      pendingSessionId === null && searchReady
+      ? searchProjects(trimmed, projects, historyOverview, historyBoard, projectNames)
+        .filter((row) => options.get(row.path) === row.name)
+      : [], [workspace, id, loading, error, criteria, showArchived, showHidden, pendingSessionId, searchReady,
+        trimmed, projects, historyOverview, historyBoard, projectNames, options]);
   // Read the actual controls too. Pointer and key events can arrive
   // between a native edit and React replacing its previous result rows.
   function currentSearch() {
@@ -380,6 +408,22 @@ export function SearchView({
   function currentRow(row: HomeSession) {
     return currentSearch() &&
       (!workspace || row.workspace_path === workspace) && (canActivate?.(row) ?? true);
+  }
+  function browseProject(project: SearchProject) {
+    const scope = scopeRef.current;
+    // A rename from another window can precede the storage event. Verify
+    // the visible shortcut still has one owner and one selectable option.
+    if (!currentSearch() || !scope?.isConnected || !projectMatches.includes(project) ||
+        Array.from(scope.options).filter(option =>
+          !option.disabled && option.value === project.path && option.textContent === project.name).length !== 1) return;
+    const latest = searchProjects(trimmed, projects, historyOverview, historyBoard,
+      projectNames ? loadProjectNames() : undefined);
+    if (!latest.some(row => row.path === project.path && row.name === project.name)) {
+      inputRef.current?.focus();
+      return;
+    }
+    setWorkspace(project.path);
+    clearSearch();
   }
   function choose(row: HomeSession | SessionSearchHit, snippet = 0) {
     const sequence = searchSeq.current;
@@ -397,7 +441,8 @@ export function SearchView({
     onOpenMatch(target, current);
   }
 
-  const hasResults = !!lookup || (!unavailable && (filtering ? visibleHits : recents).some((row) => row.id !== pendingSessionId));
+  const hasResults = !!lookup || !!more || projectMatches.length > 0 ||
+    (!unavailable && (filtering ? visibleHits : recents).some((row) => row.id !== pendingSessionId));
   const initialLoading = loading && sessions.length === 0 && queryState === 'empty';
   const allSessionsPending =
     sessions.length > 0 && sessions.every((session) => pendingSet.has(session.id));
@@ -426,6 +471,8 @@ export function SearchView({
     ((!showArchived && hitsArchivedCount > 0) || (!showHidden && hitsHiddenCount > 0)) &&
     !allSearchMatchesArchived &&
     !allSearchMatchesHidden;
+  const onlyProjects = projectMatches.length > 0 && !visibleHits.length &&
+    !allSearchMatchesArchived && !allSearchMatchesHidden && !allSearchMatchesFiltered;
 
   let summary = '';
   if (queryState === 'empty') {
@@ -435,13 +482,19 @@ export function SearchView({
     if (history?.status === 'ready' && history.truncated) summary += ' · most recent 200';
   } else if (reference) {
     summary = `${sessionCountLabel(visibleHits.length)} · exact ID first${searchLoading ? ' · searching…' : ''}`;
-  } else if (lookup && !visibleHits.length) {
+  } else if (onlyProjects || (lookup && !visibleHits.length)) {
     summary = 'No text matches';
   } else if (searchReady !== null) {
     summary =
       visibleHits.length === 0 ? 'No matches' : sessionCountLabel(visibleHits.length);
   } else if (searchLoading) {
     summary = 'Searching…';
+  }
+  if (firstPage) summary += ' · ' + SEARCH_RESULT_LIMIT + '-result limit';
+  else if (searchReady?.expanded) {
+    if (searchReady.changed) summary += ' · results updated';
+    summary += searchReady.hits.length === SEARCH_EXPANDED_LIMIT
+      ? ' · ' + SEARCH_EXPANDED_LIMIT + '-result limit' : ' · checked up to ' + SEARCH_EXPANDED_LIMIT;
   }
 
   // Keep one live node mounted across requests. The field can describe a
@@ -457,6 +510,7 @@ export function SearchView({
   else if (!filtering && (initialLoading || history?.status === 'pending')) announcement = 'Loading…';
   else if (!filtering && (!sessions.length || allSessionsPending)) announcement = noRecents;
   else if (lookup) announcement = summary + '. Open chat by ID available.';
+  else if (onlyProjects) announcement = summary;
   else if (filtering ? searchReady && !visibleHits.length : !recents.length) {
     if (filtering ? allSearchMatchesHidden : allSessionsHidden) {
       announcement = 'All hidden. Turn on Show hidden to restore a session.';
@@ -466,6 +520,8 @@ export function SearchView({
       announcement = 'Turn on Show archived and Show hidden to see these sessions.';
     } else announcement = 'No matches. Try another word or clear search.';
   }
+
+  if (projectMatches.length) announcement += ' Browse recent chats in matching projects.';
 
   const filterToggles = (
     <span className="search-filter-toggles">
@@ -692,7 +748,7 @@ export function SearchView({
                 return onOpenReference(id, workspace, () => active() && searchSeq.current === seq && currentSearch());
               }} />
             )}
-            {(lookup && !visibleHits.length) || (searchError && !reference) ? null : !reference && searchReady === null ? (
+            {onlyProjects || (lookup && !visibleHits.length) || (searchError && !reference) ? null : !reference && searchReady === null ? (
               <div className="search-loading">
                 <Spinner size={15} />
                 <span>Searching…</span>
@@ -729,7 +785,7 @@ export function SearchView({
                 </div>
               )
             ) : (
-              <div key={workspace} className="search-results" role="list" aria-label="Search results">
+              <div key={workspace} ref={resultsRef} className="search-results" role="list" aria-label="Search results">
                 {visibleHits.map((hit) => (
                   <div role="listitem" key={JSON.stringify([hit.id, hit.workspace_path, hit.created_at])}>
                     <SessionResultRow
@@ -756,6 +812,21 @@ export function SearchView({
                   </div>
                 ))}
               </div>
+            )}
+            {more && (
+              <SearchMore key={JSON.stringify([focusSignal, historyBoard?.workspacePath, workspace, query])}
+                page={searchReady}
+                current={(request) => currentSearch() && (!request || request.sequence === searchSeq.current)}
+                begin={() => ({ consumer, sequence: ++searchSeq.current })}
+                accept={(next) => {
+                  const page = { ...searchReady, ...next };
+                  expandedFocus.current = { page, seen: new Set(visibleHits.map(row => row.id)) };
+                  setSearch(page);
+                }} />
+            )}
+            {projectMatches.length > 0 && (
+              <SearchProjects key={JSON.stringify([focusSignal, historyBoard?.workspacePath, query])}
+                projects={projectMatches} onBrowse={browseProject} />
             )}
           </>
         )}

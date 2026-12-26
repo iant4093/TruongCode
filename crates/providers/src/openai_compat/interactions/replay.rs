@@ -107,9 +107,9 @@ impl Visible {
 }
 
 impl Scope {
-    fn tag(&self, marks: &[Mark], visible: &Visible) -> Option<blake3::Hash> {
-        let mut hash = blake3::Hasher::new_keyed(&self.key);
-        serde_json::to_writer(&mut hash, &(self.session?, marks, visible)).ok()?;
+    fn tag(anchor: [u8; 32], marks: &[Mark], visible: &Visible) -> Option<blake3::Hash> {
+        let mut hash = blake3::Hasher::new_keyed(&anchor);
+        serde_json::to_writer(&mut hash, &(marks, visible)).ok()?;
         Some(hash.finalize())
     }
 
@@ -127,7 +127,9 @@ impl Scope {
         }) {
             return None;
         }
-        let tag = self.tag(&marks, visible)?.to_hex().to_string();
+        let tag = Self::tag(self.binding.request_anchor()?, &marks, visible)?
+            .to_hex()
+            .to_string();
         let data = serde_json::to_value(Replay { marks, tag }).ok()?;
         Some(StreamChunk::ProviderReplay(ProviderReplay {
             provider: PROVIDER.into(),
@@ -135,14 +137,19 @@ impl Scope {
         }))
     }
 
-    pub(super) fn restore(&self, message: &Message) -> Option<Vec<Value>> {
-        if message.role != Role::Assistant || Some(message.session_id) != self.session {
-            return None;
-        }
+    pub(super) fn restore(
+        &self,
+        previous: Option<&Message>,
+        message: &Message,
+    ) -> Option<Vec<Value>> {
         let (record, visible) = Visible::extract(message)?;
+        // The previous user input or tool result includes its media bytes.
+        // A replacement with the same name cannot authorize an old thought.
+        let anchor = self.binding.replay_anchor(previous?, message)?;
         let replay: Replay = serde_json::from_value(record.data.clone()).ok()?;
         if replay.marks.len() > MAX_STEP_COUNT
-            || blake3::Hash::from_hex(&replay.tag).ok()? != self.tag(&replay.marks, &visible)?
+            || blake3::Hash::from_hex(&replay.tag).ok()?
+                != Self::tag(anchor, &replay.marks, &visible)?
         {
             return None;
         }

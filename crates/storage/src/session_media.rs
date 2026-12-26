@@ -1,5 +1,5 @@
-//! Reclaimable attachment thumbnails. The host records the exact user
-//! image it displayed, then may retrieve that one part after its payload
+//! Reclaimable attachments. The host records the exact user image or
+//! recording it displayed, then may retrieve that one part after its payload
 //! leaves memory. Neither an arbitrary path nor a query for older sessions
 //! is accepted. This uses the existing message and ordered-part indexes.
 
@@ -7,6 +7,9 @@ use crate::repository::{SqliteRepository, StorageError};
 use opencode_core::{document::MAX_MESSAGE_IMAGE_BYTES, Message, MessagePart, Role};
 use rusqlite::{params, OptionalExtension};
 use uuid::Uuid;
+
+mod recording;
+pub use recording::VisibleRecording;
 
 const MAX_ENCODED: usize = MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4;
 const MAX_NAME: usize = 4096;

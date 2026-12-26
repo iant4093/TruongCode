@@ -3,11 +3,13 @@
 //! The ordinary Chat endpoint remains the default. PDFs and recordings
 //! need native steps. Use full local history and no retained remote session.
 
-use super::{google, CompletionRequest, Message, MessagePart, ProviderError, Role, StreamChunk};
+use super::{
+    google, routes::Binding, CompletionRequest, Message, MessagePart, ProviderError, Role,
+    StreamChunk,
+};
 use opencode_core::{ProviderReplay, TokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use uuid::Uuid;
 
 mod replay;
 mod request;
@@ -24,24 +26,23 @@ const PROVIDER: &str = "google_interactions";
 
 pub(super) struct Scope {
     capabilities: google::Scope,
-    key: [u8; 32],
-    session: Option<Uuid>,
+    binding: Binding,
 }
 
 impl Scope {
     pub(super) fn new(provider: &str, key: &str, request: &CompletionRequest) -> Option<Self> {
         let capabilities = google::Scope::new(provider, google::ENDPOINT, &request.model_id, key)?;
-        let session = request.messages.last().map(|message| message.session_id);
+        let mut binding = Binding::new(
+            "TruongCode Google Interactions replay key v2",
+            provider,
+            ENDPOINT,
+            &request.model_id,
+            key,
+        );
+        binding.bind(request);
         Some(Self {
             capabilities,
-            key: crate::replay_key(
-                "TruongCode Google Interactions replay key v1",
-                provider,
-                ENDPOINT,
-                &request.model_id,
-                key,
-            ),
-            session,
+            binding,
         })
     }
 }

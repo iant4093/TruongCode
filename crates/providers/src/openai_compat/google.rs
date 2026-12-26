@@ -3,7 +3,8 @@
 //! call. A replay record can never supply a tool name or arguments.
 
 use super::{
-    replay_key, Message, MessagePart, PendingToolCall, ReasoningEffort, Role, StreamChunk,
+    routes::Binding, CompletionRequest, Message, MessagePart, PendingToolCall, ReasoningEffort,
+    StreamChunk,
 };
 use opencode_core::ProviderReplay;
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,7 @@ struct Replay {
 }
 
 pub(super) struct Scope {
-    key: [u8; 32],
+    binding: Binding,
     minimal: bool,
     xhigh: bool,
 }
@@ -54,8 +55,8 @@ impl Scope {
             _ => return None,
         };
         Some(Self {
-            key: replay_key(
-                "TruongCode Google Chat replay key v1",
+            binding: Binding::new(
+                "TruongCode Google Chat replay key v2",
                 provider,
                 endpoint,
                 model,
@@ -64,6 +65,10 @@ impl Scope {
             minimal,
             xhigh,
         })
+    }
+
+    pub(super) fn bind(&mut self, request: &CompletionRequest) {
+        self.binding.bind(request);
     }
 
     pub(super) fn effort(&self, effort: ReasoningEffort) -> ReasoningEffort {
@@ -77,11 +82,11 @@ impl Scope {
     }
 
     fn tag(
-        &self,
+        anchor: [u8; 32],
         signatures: &BTreeMap<String, String>,
         parts: &[MessagePart],
     ) -> Option<blake3::Hash> {
-        let mut mac = blake3::Hasher::new_keyed(&self.key);
+        let mut mac = blake3::Hasher::new_keyed(&anchor);
         serde_json::to_writer(&mut mac, signatures).ok()?;
         for part in parts {
             match part {
@@ -107,10 +112,11 @@ impl Scope {
         Some(mac.finalize())
     }
 
-    pub(super) fn restore(&self, message: &Message) -> Option<BTreeMap<String, String>> {
-        if message.role != Role::Assistant {
-            return None;
-        }
+    pub(super) fn restore(
+        &self,
+        previous: Option<&Message>,
+        message: &Message,
+    ) -> Option<BTreeMap<String, String>> {
         let mut records = message.parts.iter().filter_map(|part| match part {
             MessagePart::ProviderReplay(record) => Some(record),
             _ => None,
@@ -119,9 +125,11 @@ impl Scope {
         if record.provider != PROVIDER || records.next().is_some() {
             return None;
         }
+        let anchor = self.binding.replay_anchor(previous?, message)?;
         let replay: Replay = serde_json::from_value(record.data.clone()).ok()?;
         let expected = blake3::Hash::from_hex(&replay.tag).ok()?;
-        (expected == self.tag(&replay.signatures, &message.parts)?).then_some(replay.signatures)
+        (expected == Self::tag(anchor, &replay.signatures, &message.parts)?)
+            .then_some(replay.signatures)
     }
 }
 
@@ -136,20 +144,20 @@ struct Call {
 /// original tool positions even when arguments stream out of order. Failure
 /// to capture metadata must not discard the ordinary completion.
 pub(super) struct Capture {
-    scope: Scope,
+    anchor: [u8; 32],
     parts: Vec<MessagePart>,
     calls: BTreeMap<u64, Call>,
     remaining: usize,
 }
 
 impl Capture {
-    pub(super) fn new(scope: Scope) -> Self {
-        Self {
-            scope,
+    pub(super) fn new(scope: Scope) -> Option<Self> {
+        Some(Self {
+            anchor: scope.binding.request_anchor()?,
             parts: Vec::new(),
             calls: BTreeMap::new(),
             remaining: MAX_BYTES,
-        }
+        })
     }
 
     pub(super) fn text(&mut self, value: &str, reasoning: bool) -> Option<()> {
@@ -229,9 +237,7 @@ impl Capture {
         if signatures.is_empty() {
             return None;
         }
-        let tag = self
-            .scope
-            .tag(&signatures, &self.parts)?
+        let tag = Scope::tag(self.anchor, &signatures, &self.parts)?
             .to_hex()
             .to_string();
         Some(StreamChunk::ProviderReplay(ProviderReplay {

@@ -14,14 +14,14 @@ impl Scope {
     ) -> Result<Value, ProviderError> {
         let mut steps = Vec::new();
         let mut pending = BTreeMap::new();
-        for message in &request.messages {
+        for (index, message) in request.messages.iter().enumerate() {
             if message.role != Role::Tool && !pending.is_empty() {
                 return Err(invalid());
             }
             match message.role {
                 Role::User | Role::System => user(message, &mut steps)?,
                 Role::Assistant => {
-                    let projected = match self.restore(message) {
+                    let projected = match self.restore(request.messages[..index].last(), message) {
                         Some(verified) => verified,
                         None => plain_assistant(message)?,
                     };

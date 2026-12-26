@@ -32,6 +32,8 @@ export const SEARCH_MIN_QUERY_CHARS = 2;
 export const SEARCH_QUERY_MAX_CHARS = 200;
 /** Number of ranked session hits requested from `search_sessions`. */
 export const SEARCH_RESULT_LIMIT = 50;
+/** Matches the desktop host's maximum, only requested by Show more. */
+export const SEARCH_EXPANDED_LIMIT = 100;
 /** Debounce before a keystroke becomes a host search request. */
 export const SEARCH_DEBOUNCE_MS = 180;
 
@@ -281,6 +283,7 @@ export function searchFilterKey(
 export function checkedSearchPage(
   page: VisibleSessionSearch | SessionSearchHit[],
   filters: SessionSearchVisibility,
+  limit: typeof SEARCH_RESULT_LIMIT | typeof SEARCH_EXPANDED_LIMIT = SEARCH_RESULT_LIMIT,
 ) {
   if (Array.isArray(page)) {
     // A bounded legacy page cannot be re-ranked or date-filtered locally.
@@ -289,7 +292,7 @@ export function checkedSearchPage(
   }
   const invalid = () => new Error('The search results changed. Try again.');
   const count = (value: number) => Number.isSafeInteger(value) && value >= 0 && value <= 500;
-  if (!page || !Array.isArray(page.hits) || page.hits.length > SEARCH_RESULT_LIMIT ||
+  if (!page || !Array.isArray(page.hits) || page.hits.length > limit ||
       !count(page.hidden_count) || !count(page.archived_count)) throw invalid();
   const excluded = new Set(filters.omitted);
   const hidden = new Set(filters.hidden);

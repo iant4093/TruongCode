@@ -54,10 +54,31 @@ impl Host {
         if review.ticket.id != id || review.armed != Some(Action::Insert) {
             return false;
         }
-        let Some((_, check)) = self.picked_check(&review.ticket) else {
-            return true;
+        let picked = self.picked_check(&review.ticket);
+        // A parent ignore rule may change without affecting this folder's
+        // identity or mtime. Rebuild the authorized listing off the event
+        // loop, and require the exact same reviewed names in both directions.
+        let current = if review.ticket.source.directory() && !review.ticket.named() {
+            let (Ok(ctx), Phase::Preview(snippet)) =
+                (self.excerpt_context(&review.ticket), &review.phase)
+            else {
+                self.fail_excerpt(id, STALE);
+                return false;
+            };
+            let ticket = review.ticket.clone();
+            let snippet = snippet.clone();
+            super::search_host::run_metadata(move || {
+                picked.is_none_or(|(_, check)| check())
+                    && file::read(&ctx, &ticket.path, ticket.source, snippet.stamp)
+                        .is_ok_and(|now| now.content == snippet.content)
+            })
+            .await
+        } else if let Some((_, check)) = picked {
+            super::search_host::run_metadata(check).await
+        } else {
+            true
         };
-        if !super::search_host::run_metadata(check).await {
+        if !current {
             self.fail_excerpt(id, STALE);
             return false;
         }

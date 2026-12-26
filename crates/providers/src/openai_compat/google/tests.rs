@@ -3,12 +3,24 @@ use crate::openai_compat::{
     responses_request, CompletionRequest, OpenAiCompatConfig, OpenAiCompatProvider, PrivateHistory,
     Protocol, ProviderError, ResponseState,
 };
+use opencode_core::Role;
 use serde_json::json;
 use uuid::Uuid;
 
 const KEY: &str = "private-test-credential";
 const MODEL: &str = "gemini-4-neon";
 const SIGNATURE: &str = "  opaque+/signature==  ";
+const OWNER: Uuid = Uuid::from_u128(90);
+
+fn prompt() -> Message {
+    Message {
+        id: Uuid::from_u128(1),
+        session_id: OWNER,
+        role: Role::User,
+        parts: vec![MessagePart::text("Inspect the files")],
+        created_at: 90,
+    }
+}
 
 fn client(provider: &str, base_url: &str, key: &str) -> OpenAiCompatProvider {
     OpenAiCompatProvider::new(OpenAiCompatConfig {
@@ -31,7 +43,15 @@ fn request(model: &str, messages: Vec<Message>) -> CompletionRequest {
         model_id: model.to_owned(),
         system_prompt: "Test".into(),
         messages,
-        tools: Vec::new(),
+        tools: ["read", "list"]
+            .map(|name| {
+                opencode_core::ToolDefinition::new(
+                    name,
+                    name,
+                    json!({"type":"object","properties":{}}),
+                )
+            })
+            .into(),
         max_tokens: 512,
         temperature: None,
         reasoning_effort: Some(ReasoningEffort::Max),
@@ -43,9 +63,7 @@ fn encode(
     client: &OpenAiCompatProvider,
     request: &CompletionRequest,
 ) -> (Value, Option<PrivateHistory>) {
-    let endpoint = client.endpoint();
-    let protocol = client.protocol(&endpoint, &request.model_id);
-    let body = protocol.encode(request, &endpoint).unwrap();
+    let (_, protocol, body) = client.prepare(request, false).unwrap();
     let private = protocol.private_history(&body);
     (body, private)
 }
@@ -63,15 +81,26 @@ fn done(reason: &str) -> String {
 // The network is deliberately bypassed. Exercise the production route gate
 // and frame decoder with the public endpoint and fragmented in-memory SSE.
 async fn decode(frames: String) -> Vec<Result<StreamChunk, ProviderError>> {
+    decode_for(frames, vec![prompt()]).await
+}
+
+async fn decode_for(
+    frames: String,
+    history: Vec<Message>,
+) -> Vec<Result<StreamChunk, ProviderError>> {
     let client = google();
-    assert_eq!(client.endpoint(), ENDPOINT);
+    let req = request(MODEL, history);
+    let (endpoint, protocol, _) = client.prepare(&req, false).unwrap();
+    assert_eq!(endpoint, ENDPOINT);
+    assert!(matches!(protocol, Protocol::Google(_)));
     let bytes = frames
         .as_bytes()
         .chunks(23)
         .map(|chunk| Ok(chunk.to_vec()))
         .collect::<Vec<_>>();
     let mut state = ResponseState::new(Box::pin(futures::stream::iter(bytes)), KEY.into());
-    state.set_protocol(client.protocol(ENDPOINT, MODEL));
+    state.configure(&client, protocol);
+    state.tools_requested = !req.tools.is_empty();
     let mut chunks = Vec::new();
     while let Some(result) = state.next_item().await {
         chunks.push(result);
@@ -130,7 +159,7 @@ async fn signed_history() -> Vec<Message> {
         matches!(&chunks[chunks.len()-2], StreamChunk::Usage(usage) if usage.output_tokens==23)
     );
     let assistant = Message::new(
-        Uuid::nil(),
+        OWNER,
         Role::Assistant,
         vec![
             MessagePart::reasoning("Examine.", None),
@@ -148,10 +177,10 @@ async fn signed_history() -> Vec<Message> {
             .unwrap()
             .contains(SIGNATURE)
     );
-    let mut history = vec![assistant];
+    let mut history = vec![prompt(), assistant];
     for (id, name) in [("c1", "read"), ("c2", "list"), ("c3", "list")] {
         history.push(Message::new(
-            Uuid::nil(),
+            OWNER,
             Role::Tool,
             vec![MessagePart::tool_result(id, name, "ok", false, false)],
             101,
@@ -169,7 +198,7 @@ async fn google_parallel_calls_restore_only_their_own_signatures_after_reopening
     let req = request(MODEL, history);
     let (body, private) = encode(&google(), &req);
     assert!(matches!(private, Some(PrivateHistory::Google)));
-    let assistant = &body["messages"][1];
+    let assistant = &body["messages"][2];
     assert_eq!(assistant["content"], "Check files.");
     assert!(assistant.get("reasoning_content").is_none());
     let calls = assistant["tool_calls"].as_array().unwrap();
@@ -187,10 +216,160 @@ async fn google_parallel_calls_restore_only_their_own_signatures_after_reopening
         calls[2]["extra_content"],
         json!({"google":{"thought_signature":"last-signature"}})
     );
-    assert_eq!(body["messages"][4]["tool_call_id"], "c3");
+    assert_eq!(body["messages"][5]["tool_call_id"], "c3");
     assert_eq!(body["reasoning_effort"], "xhigh");
     assert!(body.get("service_tier").is_none());
     assert_eq!(body.to_string().matches(SIGNATURE).count(), 1);
+}
+
+#[tokio::test]
+async fn google_signatures_stay_with_the_issuing_session_and_preceding_message() {
+    let req = request(MODEL, signed_history().await);
+    let (body, private) = encode(&google(), &req);
+    assert!(matches!(private, Some(PrivateHistory::Google)));
+    assert_eq!(
+        body["messages"][2]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+        SIGNATURE
+    );
+    let foreign = Uuid::from_u128(91);
+    let mut leaked = Vec::new();
+    for change in [
+        "fork",
+        "nil",
+        "mixed",
+        "edited",
+        "replacement",
+        "missing",
+        "inserted",
+    ] {
+        let mut changed = req.clone();
+        match change {
+            "fork" | "nil" => {
+                for row in &mut changed.messages {
+                    row.session_id = if change == "fork" {
+                        foreign
+                    } else {
+                        Uuid::nil()
+                    };
+                }
+            }
+            "mixed" => changed.messages[3].session_id = foreign,
+            "edited" => changed.messages[0].parts[0] = MessagePart::text("A different task"),
+            "replacement" => changed.messages[0].id = Uuid::from_u128(42),
+            "missing" => {
+                changed.messages.remove(0);
+            }
+            "inserted" => changed
+                .messages
+                .insert(1, Message::text(OWNER, Role::User, "Again", 91)),
+            _ => unreachable!(),
+        }
+        let (body, private) = encode(&google(), &changed);
+        let raw = body.to_string();
+        assert!(raw.contains("Check files.") && raw.contains("c1") && raw.contains("ok"));
+        assert!(
+            !raw.contains(KEY) && !raw.contains("provider_replay") && !raw.contains("Examine.")
+        );
+        if private.is_some()
+            || raw.contains(SIGNATURE)
+            || raw.contains("last-signature")
+            || raw.contains("thought_signature")
+        {
+            leaked.push(change);
+        }
+    }
+    assert!(leaked.is_empty(), "replayed signatures after {leaked:?}");
+}
+
+#[tokio::test]
+async fn google_rechecks_each_signed_round_against_its_own_tool_result() {
+    let mut history = signed_history().await;
+    let mut call = signed_call(json!("fourth-signature"));
+    call["id"] = json!("c4");
+    let frames = delta(json!({"tool_calls":[call]})) + &done("tool_calls");
+    let chunks = decode_for(frames, history.clone())
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let record = chunks
+        .into_iter()
+        .find_map(|chunk| match chunk {
+            StreamChunk::ProviderReplay(record) => Some(record),
+            _ => None,
+        })
+        .unwrap();
+    history.push(Message::new(
+        OWNER,
+        Role::Assistant,
+        vec![
+            MessagePart::tool_call("c4", "read", json!({})),
+            MessagePart::ProviderReplay(record),
+        ],
+        102,
+    ));
+    history.push(Message::new(
+        OWNER,
+        Role::Tool,
+        vec![MessagePart::tool_result("c4", "read", "OK", false, false)],
+        103,
+    ));
+    let mut req = request(MODEL, history);
+    for edited in [false, true] {
+        if edited {
+            req.messages[4].parts[0] =
+                MessagePart::tool_result("c3", "list", "revised", false, false);
+        }
+        let (body, private) = encode(&google(), &req);
+        assert!(matches!(private, Some(PrivateHistory::Google)));
+        let rows = &body["messages"];
+        assert_eq!(
+            rows[2]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            SIGNATURE
+        );
+        assert_eq!(rows[5]["tool_call_id"], "c3");
+        assert_eq!(rows[5]["content"], if edited { "revised" } else { "ok" });
+        let next = &rows[6]["tool_calls"][0];
+        assert_eq!(next["id"], "c4");
+        assert_eq!(rows[7]["tool_call_id"], "c4");
+        if edited {
+            assert!(next.get("extra_content").is_none());
+            assert!(!body.to_string().contains("fourth-signature"));
+        } else {
+            assert_eq!(
+                next["extra_content"]["google"]["thought_signature"],
+                "fourth-signature"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn google_unowned_streams_still_emit_calls_and_usage_without_receipts() {
+    let mut other = prompt();
+    other.session_id = Uuid::from_u128(91);
+    let mut nil = prompt();
+    nil.session_id = Uuid::nil();
+    let frames = delta(json!({"tool_calls":[signed_call(json!(SIGNATURE))]})) + &done("tool_calls");
+    for history in [vec![nil], vec![other, prompt()], vec![]] {
+        let chunks = decode_for(frames.clone(), history)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(chunks.iter().any(
+            |chunk| matches!(chunk, StreamChunk::ToolCallStart { call_id, .. } if call_id == "c1")
+        ));
+        assert!(chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::Usage(usage) if usage.output_tokens == 23)));
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::Done { stop_reason }) if stop_reason == "tool_calls")
+        );
+        assert!(!chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::ProviderReplay(_))));
+    }
 }
 
 #[tokio::test]
@@ -235,12 +414,12 @@ async fn google_null_signature_on_an_unsigned_sibling_preserves_only_the_signed_
             continue;
         }
         assert_eq!(records.len(), 1);
-        let owner = Uuid::new_v4();
         let mut req = request(
             MODEL,
             vec![
+                prompt(),
                 Message::new(
-                    owner,
+                    OWNER,
                     Role::Assistant,
                     vec![
                         MessagePart::tool_call("c1", "read", json!({})),
@@ -250,7 +429,7 @@ async fn google_null_signature_on_an_unsigned_sibling_preserves_only_the_signed_
                     1,
                 ),
                 Message::new(
-                    owner,
+                    OWNER,
                     Role::Tool,
                     vec![
                         MessagePart::tool_result("c1", "read", "ok", false, false),
@@ -262,7 +441,7 @@ async fn google_null_signature_on_an_unsigned_sibling_preserves_only_the_signed_
         );
         let (body, private) = encode(&google(), &req);
         assert!(matches!(private, Some(PrivateHistory::Google)));
-        let calls = &body["messages"][1]["tool_calls"];
+        let calls = &body["messages"][2]["tool_calls"];
         assert_eq!(
             calls[0]["extra_content"]["google"]["thought_signature"],
             SIGNATURE
@@ -270,7 +449,7 @@ async fn google_null_signature_on_an_unsigned_sibling_preserves_only_the_signed_
         assert!(calls[1].get("extra_content").is_none());
         let (body, private) = encode(&client("proxy", ENDPOINT, KEY), &req);
         assert!(private.is_none() && !body.to_string().contains(SIGNATURE));
-        req.messages[0].parts[1] = MessagePart::tool_call("c2", "edit", json!({}));
+        req.messages[1].parts[1] = MessagePart::tool_call("c2", "edit", json!({}));
         let (body, private) = encode(&google(), &req);
         assert!(private.is_none() && !body.to_string().contains(SIGNATURE));
     }
@@ -315,7 +494,7 @@ async fn google_replay_binds_route_credential_model_summary_and_all_calls() {
     assert_ordinary(&google(), &other_model);
     for variant in 0..8 {
         let mut altered = req.clone();
-        let parts = &mut altered.messages[0].parts;
+        let parts = &mut altered.messages[1].parts;
         match variant {
             0 => parts[0] = MessagePart::reasoning("Changed.", None),
             1 => parts[1] = MessagePart::text("Changed."),

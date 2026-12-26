@@ -109,6 +109,20 @@ impl Binding {
         self.session
     }
 
+    /// Limit a new completion to the final message of the bound request.
+    pub(super) fn request_anchor(&self) -> Option<[u8; 32]> {
+        self.previous
+    }
+
+    /// Rebuild the same binding from persisted history. A copied assistant
+    /// reply may never borrow an anchor from another owner.
+    pub(super) fn replay_anchor(&self, previous: &Message, message: &Message) -> Option<[u8; 32]> {
+        if message.role != Role::Assistant || message.session_id != self.session? {
+            return None;
+        }
+        self.anchor(previous)
+    }
+
     fn anchor(&self, previous: &Message) -> Option<[u8; 32]> {
         if previous.session_id != self.session? {
             return None;
@@ -124,9 +138,6 @@ impl Binding {
         previous: &Message,
         message: &'a Message,
     ) -> Option<(&'a [MessagePart], &'a [Value])> {
-        if message.role != Role::Assistant || message.session_id != self.session? {
-            return None;
-        }
         let parts = match message.parts.split_last()? {
             (MessagePart::StepMeta { .. }, earlier) => earlier,
             _ => &message.parts,
@@ -146,7 +157,7 @@ impl Binding {
             return None;
         }
         let expected = blake3::Hash::from_hex(record.data["tag"].as_str()?).ok()?;
-        if expected != tag(self.anchor(previous)?, raw, visible)? {
+        if expected != tag(self.replay_anchor(previous, message)?, raw, visible)? {
             return None;
         }
         Some((visible, raw))
@@ -194,7 +205,7 @@ pub(super) struct Transcript {
 impl Transcript {
     pub(super) fn new(binding: Binding) -> Option<Self> {
         Some(Self {
-            anchor: binding.previous?,
+            anchor: binding.request_anchor()?,
             visible: Vec::new(),
             calls: HashMap::new(),
             bytes: MAX_BYTES,
