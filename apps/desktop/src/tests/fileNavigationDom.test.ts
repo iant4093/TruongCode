@@ -192,6 +192,197 @@ async function localInput(field: HTMLInputElement, text: string) {
   });
 }
 
+const otherSource = 'src/树 café.rs';
+const dockCell = (path: string) => '[data-tree-path="' + path + '"]';
+const eye = (path: string) => dockCell(path) + ' [data-files-preview]';
+const tabLabel = (i: number) => '.dock-file-tab:nth-child(' + i + ') .dock-file-label';
+const readCalls = () => bridge.invoke.mock.calls.filter(([name]) => /read_workspace|workspace_file|list_workspace_tree|send_prompt/.test(name));
+
+async function openDockFiles(saved: string[] = []) {
+  if (saved.length) localStorage.setItem(FILE_TABS_KEY, JSON.stringify([{
+    workspace: '/work/demo', root: SESSION_ID, paths: saved, active: saved[0], closed: [],
+  }]));
+  const original = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (cmd: string, args: unknown) => {
+    if (cmd === 'list_workspace_tree') return {
+      files: [snapPath, otherSource, 'src/pic.png'].map(path => ({ name: path.slice(4), dir: 'src', path })),
+      limit: 2000, truncated: false,
+    };
+    return original(cmd, args);
+  });
+  bridge.read.mockImplementation(async (path: string) => ({ ...source(path), copy_ticket: snapshotTicket }));
+  await mount('Files');
+  await activate('.dock-trigger[aria-label="Open Files tab"]');
+  await act(async () => { await vi.dynamicImportSettled(); });
+  await activate(dockCell('src'));
+  expect(readCalls().map(([name]) => name)).toEqual(['list_workspace_tree']);
+}
+
+async function dockClick(selector: string) {
+  await activate(selector);
+  await act(async () => { await vi.dynamicImportSettled(); });
+}
+
+it('opens one temporary source beside chat, saves just a path on Keep, and rereads on explicit activation', async () => {
+  await openDockFiles();
+  expect(container.querySelector(eye('src/pic.png'))).toBeNull();
+  expect(container.querySelector(eye('src'))).toBeNull();
+  const row = container.querySelector<HTMLElement>(dockCell(otherSource))!;
+  expect(row.getAttribute('aria-keyshortcuts')).toContain('Alt+Enter');
+  expect(row.getAttribute('aria-keyshortcuts')).toContain('Shift+Enter');
+  await act(async () => row.focus());
+  for (const init of [{ repeat: true }, { isComposing: true }]) {
+    await localKey(row, 'Enter', { altKey: true, ...init });
+  }
+  await activate(eye(otherSource), 'click', { ctrlKey: true });
+  expect(bridge.read).not.toHaveBeenCalled();
+  expect(await localKey(row, 'Enter', { altKey: true })).toBe(true);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path: otherSource, viewerWorkspace: '/work/demo' });
+  expect(container.querySelector(dockedSource)?.textContent).toContain('three');
+  expect(container.querySelector('.file-viewer-layer')).toBeNull();
+  expect(container.querySelector('.dock-file-tab[data-temporary]')).not.toBeNull();
+  expect(loadFileTabs()).toEqual([]);
+  await activate('.dock-file-keep');
+  expect(loadFileTabs()[0]?.paths).toEqual([otherSource]);
+  expect(container.querySelector('.dock-file-keep')).toBeNull();
+  await activate(tabLabel(1));
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  await dockClick('.source-snapshot [aria-label="Show file tree"]');
+  await activate(dockCell('src'));
+  await dockClick(eye(snapPath));
+  expect(container.querySelectorAll('.dock-file-tab')).toHaveLength(2);
+  expect(loadFileTabs()[0]?.paths).toEqual([otherSource]);
+  const temporary = container.querySelector<HTMLButtonElement>(tabLabel(2))!;
+  await act(async () => temporary.focus());
+  expect(await localKey(temporary, 'ArrowRight')).toBe(true);
+  const saved = container.querySelector<HTMLButtonElement>(tabLabel(1))!;
+  expect(document.activeElement).toBe(saved);
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+  bridge.read.mockResolvedValueOnce({ ...source(otherSource), copy_ticket: snapshotTicket, content: 'fresh', size: 5 });
+  expect(await localKey(saved, 'Enter')).toBe(true);
+  expect(container.querySelector(dockedSource)?.textContent).toContain('fresh');
+  expect(container.querySelectorAll('.dock-file-tab')).toHaveLength(1);
+  expect(loadFileTabs()[0]?.closed).toEqual([]);
+  expect(JSON.stringify(localStorage)).not.toContain(snapPath);
+  expect(JSON.stringify(localStorage)).not.toContain(snapshotTicket);
+  expect(JSON.stringify(localStorage)).not.toContain('fresh');
+  expect(readCalls().map(([name]) => name)).toEqual([
+    'list_workspace_tree', 'read_workspace_file', 'list_workspace_tree', 'read_workspace_file', 'read_workspace_file',
+  ]);
+});
+
+it('previews the exact path from the keyboard menu, without retaining hidden menu or tab actions', async () => {
+  await openDockFiles([otherSource]);
+  const row = container.querySelector<HTMLElement>(dockCell(snapPath))!;
+  await act(async () => row.focus());
+  expect(await localKey(row, 'F10', { shiftKey: true })).toBe(true);
+  const action = document.querySelector<HTMLButtonElement>('[data-menu-item="file-preview-source"]')!;
+  expect(action.textContent).toContain('Preview beside chat');
+  expect(bridge.read).not.toHaveBeenCalled();
+  await act(async () => { action.click(); });
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(snapPath);
+  const keep = container.querySelector<HTMLButtonElement>('.dock-file-keep')!;
+  const saved = container.querySelector<HTMLButtonElement>(tabLabel(1))!;
+  await activate(tabLabel(1), 'click', { ctrlKey: true });
+  await activate(tabLabel(1), 'auxclick', { shiftKey: true, button: 1 });
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  await changeSource(snapPath);
+  await act(async () => { action.click(); keep.click(); saved.click(); });
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  expect(loadFileTabs()[0]?.paths).toEqual([otherSource]);
+  expect(container.querySelector(dockedSource)).toBeNull();
+  expect(container.querySelector('.dock-file-tabs')).toBeNull();
+});
+
+it('opens saved paths in the normal viewer on compact layouts and keeps temporary preview controls hidden', async () => {
+  vi.stubGlobal('matchMedia', (q: string) => ({
+    matches: q.includes('max-width: 1100px'), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  }));
+  await openDockFiles([otherSource]);
+  const row = container.querySelector<HTMLElement>(dockCell(snapPath))!;
+  expect(container.querySelector(eye(snapPath))).toBeNull();
+  expect(row.getAttribute('aria-keyshortcuts')).not.toContain('Alt+Enter');
+  await act(async () => row.focus());
+  await localKey(row, 'Enter', { altKey: true });
+  expect(bridge.read).not.toHaveBeenCalled();
+  await dockClick(tabLabel(1));
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(otherSource);
+  expect(container.querySelector('.file-viewer-layer')).not.toBeNull();
+  expect(container.querySelector(dockedSource)).toBeNull();
+});
+
+it('keeps ordinary row activation in the modal and closes saved tabs without reading siblings', async () => {
+  await openDockFiles([snapPath, otherSource]);
+  const saved = container.querySelector<HTMLButtonElement>(tabLabel(1))!;
+  await act(async () => saved.focus());
+  await localKey(saved, 'End');
+  expect(await localKey(document.activeElement as HTMLElement, 'Delete')).toBe(true);
+  expect(document.activeElement).toBe(saved);
+  expect(loadFileTabs()[0]?.paths).toEqual([snapPath]);
+  expect(bridge.read).not.toHaveBeenCalled();
+  await dockClick(dockCell(otherSource));
+  expect(container.querySelector('.file-viewer-layer')).not.toBeNull();
+  expect(container.querySelector(dockedSource)).toBeNull();
+  expect(loadFileTabs()[0]?.paths).toEqual([snapPath, otherSource]);
+  await dockClick('.file-keep-source');
+  // The normal modal checks the displayed file's stat before handing off.
+  expect(readCalls().map(([cmd]) => cmd)).toEqual(['list_workspace_tree', 'read_workspace_file', 'workspace_file_stat']);
+  bridge.invoke.mockClear();
+  await activate(tabLabel(2), 'auxclick', { button: 1 });
+  expect(container.querySelector(dockedSource)).toBeNull();
+  expect(container.querySelector('.dock-read-status')?.textContent).toContain('Show file tree');
+  expect(loadFileTabs()[0]?.closed).toEqual([otherSource]);
+  expect(readCalls()).toEqual([]);
+});
+
+it.each(['watch', 'switch', 'hidden', 'permission', 'close', 'panel'] as const)(
+  'discards pending previews on %s without revealing stale text or adding tab history', async reason => {
+    await openDockFiles([otherSource]);
+    let finish!: (file: WorkspaceFileContent) => void;
+    bridge.read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await activate(eye(snapPath));
+    expect(container.querySelector('.dock-read-status')?.textContent).toContain('Reading');
+    expect(container.querySelector('.dock-file-keep')).toBeNull();
+    if (reason === 'watch') await changeSource(snapPath);
+    if (reason === 'switch') await dockClick(tabLabel(1));
+    if (reason === 'hidden') {
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+      try { await act(async () => { document.dispatchEvent(new Event('visibilitychange')); }); }
+      finally { hidden.mockRestore(); }
+    }
+    if (reason === 'permission') {
+      await act(async () => bridge.agent!({ payload: { type: 'permission_requested', request: {
+        id: 'read', action: 'read', session_id: SESSION_ID, target: '/work/demo/private', description: 'Read a different file.',
+      } } }));
+      expect(container.querySelector('.permission-dialog')).not.toBeNull();
+    }
+    if (reason === 'close') await activate('.dock-file-tab[data-temporary] .dock-file-close');
+    if (reason === 'panel') await dockClick('[data-dock-tab-button="inspector"]');
+    await act(async () => finish({ ...source(snapPath), content: 'stale', size: 5, copy_ticket: snapshotTicket }));
+    expect(container.textContent).not.toContain('stale');
+    if (reason === 'switch') expect(container.querySelector('.source-snapshot-title')?.textContent).toContain(otherSource);
+    else expect(container.querySelector(dockedSource)).toBeNull();
+    expect(loadFileTabs()[0]?.paths).toEqual([otherSource]);
+    expect(loadFileTabs()[0]?.closed).toEqual([]);
+    expect(bridge.read).toHaveBeenCalledTimes(reason === 'switch' ? 2 : 1);
+    expect(readCalls().filter(([name]) => name !== 'read_workspace_file').map(([name]) => name)).toEqual(['list_workspace_tree']);
+  });
+
+it('keeps preview failure private with only an explicit route to open the full viewer', async () => {
+  await openDockFiles();
+  bridge.read.mockRejectedValueOnce(new Error('/private/file'));
+  await activate(eye(snapPath));
+  expect(container.querySelector('.dock-read-status')?.textContent).toContain('could not be previewed');
+  expect(container.textContent).not.toContain('/private/file');
+  expect(loadFileTabs()).toEqual([]);
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  await dockClick('.dock-read-status button:last-child');
+  expect(container.querySelector('.file-viewer-layer')).not.toBeNull();
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+});
+
 it('owns snapshot Find only inside the visible source or its active Files tab', async () => withSourceSearch(async () => {
   await displaySnapshot();
   const code = container.querySelector<HTMLElement>('.source-snapshot .file-viewer-code')!;

@@ -1059,7 +1059,7 @@ impl Tool for SubagentTool {
         true
     }
 
-    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, mut args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         // An ordinary titled research task can run alongside its parent.
         // Recognize the narrow form before deserializing: explicit false
         // and all native controls (e.g. thread or include_session_ids)
@@ -1075,6 +1075,20 @@ impl Tool for SubagentTool {
                     )
                 })
         });
+        // Some providers fill every field of the OpenCode call shape.
+        // Only an exact empty string means omitted here. Native selectors
+        // (including the session_id alias) must still be checked as sent,
+        // so an invalid follow-up cannot silently launch a fresh worker.
+        if let Some(fields) = args
+            .as_object_mut()
+            .filter(|fields| titled && !fields.contains_key("session_id"))
+        {
+            for key in ["model", "sessionID"] {
+                if fields.get(key).and_then(Value::as_str) == Some("") {
+                    fields.remove(key);
+                }
+            }
+        }
         let mut args: SubagentArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
         if ctx.agent_mode == AgentMode::Explore {

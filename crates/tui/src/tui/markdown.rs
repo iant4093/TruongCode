@@ -16,6 +16,7 @@
 //! a tool may have printed) are removed before anything reaches the terminal
 //! buffer.
 
+mod math;
 pub(super) mod table;
 
 use std::sync::OnceLock;
@@ -473,6 +474,14 @@ pub fn inline_spans(text: &str, base: Style, theme: &Theme) -> Vec<Span<'static>
     let mut index = 0usize;
     while index < chars.len() {
         let ch = chars[index];
+        if matches!(ch, '$' | '\\') {
+            if let Some((next, formula)) = math::inline(&chars, index) {
+                flush_plain(&mut spans, &mut plain, base);
+                spans.push(Span::styled(formula, base.fg(theme.secondary)));
+                index = next;
+                continue;
+            }
+        }
         if ch == '`' {
             if let Some(close) = find_char(&chars, index + 1, '`') {
                 flush_plain(&mut spans, &mut plain, base);
@@ -878,8 +887,9 @@ pub(super) fn search_text(text: &str, source: bool) -> std::borrow::Cow<'_, str>
     } else {
         Cow::Borrowed(text)
     };
-    let inline =
-        |text: &str| text.contains(['*', '`']) || text.contains("~~") || text.contains("](");
+    let inline = |text: &str| {
+        text.contains(['*', '`', '$', '\\']) || text.contains("~~") || text.contains("](")
+    };
     if source
         || !clean.lines().any(|line| {
             let trimmed = line.trim_start();
@@ -907,6 +917,10 @@ pub(super) fn search_text(text: &str, source: bool) -> std::borrow::Cow<'_, str>
             } else {
                 shown.push_str(raw);
             }
+            continue;
+        }
+        if let Some(display) = math::display(trimmed, &mut lines) {
+            shown.push_str(&display);
             continue;
         }
         if let Some((marker, language)) = fence_open(trimmed) {
@@ -988,6 +1002,17 @@ pub(super) fn render_markdown_with(
             } else {
                 code_buffer.push(raw.to_owned());
             }
+            continue;
+        }
+        if let Some(display) = math::display(trimmed, &mut lines) {
+            let line = Line::styled(display, Style::new().fg(theme.secondary));
+            if width >= 8 {
+                let bar = [Span::styled("│ ", Style::new().fg(theme.border_focus))];
+                out.extend(wrap_prefixed(line, width, WrapMode::Word, &bar, &bar));
+            } else {
+                out.extend(wrap_line(line, width, WrapMode::Word, &[]));
+            }
+            previous_blank = false;
             continue;
         }
         if let Some((marker, lang)) = fence_open(trimmed) {

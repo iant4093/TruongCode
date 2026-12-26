@@ -900,6 +900,24 @@ fn terminal_image_view_keeps_zoom_pan_and_navigation_out_of_native_scrollback() 
         term.wait("Fit");
         term.wait("90×40");
         term.wait("\x1b[?25l");
+        term.resize(35, 130);
+        term.wait("Attachments · 1 of 2");
+        term.wait("#1 PNG");
+        term.wait("#2 PNG");
+        term.wait("90×40");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[<0;100;3M\x1b[<0;100;3m");
+        term.wait("8×6");
+        term.wait("\x1b[?25l");
+        term.resize(34, 126);
+        term.wait("Attachments · 2 of 2");
+        term.wait("Staged #2 · second-shot.png");
+        term.wait("#1 PNG");
+        term.wait("8×6");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[<0;80;3M\x1b[<0;80;3m");
+        term.wait("90×40");
+        term.wait("\x1b[?25l");
         term.send(b"\x1b");
         term.wait("\x1b[?25h");
         term.resize(32, 124);
@@ -909,6 +927,8 @@ fn terminal_image_view_keeps_zoom_pan_and_navigation_out_of_native_scrollback() 
         for hidden in [
             "private-grid",
             "second-shot",
+            "#1 PNG",
+            "#2 PNG",
             "PRIVATE_IMAGE_DRAFT",
             "90×40",
             "8×6",

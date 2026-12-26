@@ -63,8 +63,7 @@ export function FileViewer(props: ViewerProps) {
 
 type FilesProps = ComponentProps<typeof import('./FilesPanel').FilesPanel>;
 
-// A source snapshot can only be made in an already loaded FileViewer.
-// Reuse that entry without loading the tree or starting another file read.
+// Reuse the viewer entry without loading the tree or starting another read.
 export function SourceSnapshot(props: import('./SourceSnapshot').SnapshotProps) {
   const { Component: Readers, ...loading } = useLocalFeature(readers);
   return Readers ? <Readers.SourceSnapshot {...props} /> :

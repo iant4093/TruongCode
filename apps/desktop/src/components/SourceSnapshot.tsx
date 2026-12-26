@@ -5,6 +5,7 @@ import { matchesFixedFindNext, matchesFixedFindPrevious, type EffectiveKeymap } 
 import { windowVisible } from '../lib/visibility';
 import { getContextMenuRequest } from './ContextMenu';
 import { FileSource } from './FileSource';
+import { DockFileTabs, type DockFiles } from './DockFileTabs';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
 import type { OutlineJump } from './FileOutline';
 
@@ -16,6 +17,7 @@ export interface SnapshotFindHandle {
 }
 
 export interface SnapshotProps {
+  files?: DockFiles;
   snapshot: FileSnapshot;
   keymap: EffectiveKeymap;
   findRef: RefObject<SnapshotFindHandle | null>;
@@ -26,7 +28,7 @@ export interface SnapshotProps {
 
 /** Inert text only. The tree and the live viewer (including its stat poll,
  * definition shortcuts and quote actions) are both unmounted while reading. */
-export function SourceSnapshot({ snapshot, keymap, findRef, active, showTree, reopen }: SnapshotProps) {
+export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showTree, reopen }: SnapshotProps) {
   const panel = useRef<HTMLElement>(null);
   const [wrap, setWrap] = useState(true);
   const [line, setLine] = useState<string | null>(null);
@@ -106,6 +108,7 @@ export function SourceSnapshot({ snapshot, keymap, findRef, active, showTree, re
         event.stopPropagation();
       }
     }}>
+    {files && <DockFileTabs {...files} />}
     <header className="source-snapshot-tools">
       <button type="button" className="icon-button" aria-label="Show file tree" title="Show file tree"
         onClick={() => { if (current()) showTree(); }}><FolderTree size={15} aria-hidden="true" /></button>

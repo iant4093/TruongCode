@@ -64,6 +64,32 @@ impl Host {
             .open_media_at(session, false, Some((source, image)));
     }
 
+    /// Same approval boundary as keyboard navigation. A card with an
+    /// admitted staged thumbnail can open it without decoding again.
+    pub(super) fn open_media_card(&mut self, index: usize) {
+        if !self.state.media_visible() || !self.media_owner(self.session_id) {
+            return;
+        }
+        let Overlay::Media(menu) = &self.state.overlay else {
+            return;
+        };
+        if menu.panel.is_some()
+            || menu.removing()
+            || index == menu.selected
+            || index >= menu.rows.len()
+        {
+            return;
+        }
+        let cached = crate::tui::media::strip::cached(&self.state, menu, index).cloned();
+        if let Overlay::Media(menu) = &mut self.state.overlay {
+            menu.select(index);
+            if let Some(image) = cached {
+                menu.preview = Preview::Ready(image);
+            }
+        }
+        self.start_preview();
+    }
+
     pub(super) fn media_action(&mut self, session: Uuid, action: MediaAction) {
         if !self.media_owner(session) {
             if self.state.session_id == Some(session) {

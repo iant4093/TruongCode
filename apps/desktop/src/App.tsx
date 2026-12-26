@@ -391,7 +391,9 @@ import {
   recentFileMatches, rememberFilePosition, saveFileTabs, validTabPath,
   type FilePosition, type FileTabAction, type FileTabs,
 } from './lib/fileTabs';
-import type { FileSnapshot } from './lib/fileSnapshot';
+import { canPreviewSource, sourceFromRead, type DockRead, type FileSnapshot } from './lib/fileSnapshot';
+import { filePaths } from './lib/filePathCopy';
+import { DockReadPanel, type DockFiles } from './components/DockFileTabs';
 import { diagnosticLocation, diagnosticSource, type DiagnosticTarget } from './lib/lspDiagnostic';
 import type { QuickOpenScope, TabScope } from './lib/quickOpen';
 import { FindBar } from './components/FindBar';
@@ -1510,8 +1512,9 @@ interface AppState {
   fileViewerSearch?: string;
   /** T17 read-only workspace file viewer (opened from Quick Open). */
   fileViewerOpen: boolean;
-  /** An explicit, display-only handoff from the modal to Files. Never persist. */
+  /** Either one displayed source or a path-only request. Neither is saved. */
   sourceSnapshot?: FileSnapshot;
+  sourceRead?: DockRead;
   fileViewerPath: string;
   fileViewerLine?: number;
   fileViewerColumn?: number;
@@ -1828,9 +1831,14 @@ function snapshotAllowed(s: AppState) {
     !s.sessionUi.archived.includes(session.id) && !s.sessionUi.hidden.includes(session.id);
 }
 
+function dockSource(s: AppState) {
+  return s.sourceSnapshot ?? s.sourceRead;
+}
+
 // Losing the preview must never cause an automatic Files tree listing.
 function retireSnapshot(s: AppState): AppState {
-  return { ...s, sourceSnapshot: undefined, workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'files') };
+  return { ...s, sourceSnapshot: undefined, sourceRead: undefined,
+    workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'files') };
 }
 
 // At the recovery limit, keep the draft (including in-memory attachments)
@@ -2125,7 +2133,7 @@ function reconcileChatDock(previous: AppState, next: AppState): AppState {
   }
   const same = sameComposerOrigin(previous.board, next.board) &&
     previous.board.activeSession?.id === next.board.activeSession?.id;
-  if (next.sourceSnapshot && same && wasEnabled) return next;
+  if (dockSource(next) && same && wasEnabled) return next;
   const here = next.phase === 'ready' && next.view === 'workbench' && !next.setupReconfigure;
   const wasHere = previous.phase === 'ready' && previous.view === 'workbench' && !previous.setupReconfigure;
   const changed = next.workspaceDock !== previous.workspaceDock;
@@ -3216,7 +3224,7 @@ export function App() {
         next.preferences.openTabs.some((tab) => tab.id === row.tabId && tab.sessionId === row.id));
       if (waiting.length !== next.backgroundTabs.length) next = { ...next, backgroundTabs: waiting };
     }
-    if (next.sourceSnapshot && (!dockTabOpen(next.workspaceDock, 'files') || next.fileViewerOpen ||
+    if (dockSource(next) && (!dockTabOpen(next.workspaceDock, 'files') || next.fileViewerOpen ||
         next.quickOpenOpen || next.paletteOpen || !snapshotAllowed(next) || streamDocumentHidden() ||
         !sameFileOwner(previous, next) || previous.board.agent !== next.board.agent ||
         previous.preferences.rememberChatPanels !== next.preferences.rememberChatPanels)) {
@@ -7714,8 +7722,9 @@ export function App() {
         changedRead.current = fileViewerRequestRef.current;
         if (cur.fileViewerFile) changedSources.current.add(cur.fileViewerFile);
       }
-      if (cur.sourceSnapshot && matchWorkspaceChange(event, cur.sourceSnapshot.file.path)) {
-        update(s => s.sourceSnapshot === cur.sourceSnapshot ? retireSnapshot(s) : s);
+      const displayed = cur.sourceSnapshot?.file.path ?? cur.sourceRead?.path;
+      if (displayed && matchWorkspaceChange(event, displayed)) {
+        update(s => dockSource(s) === dockSource(cur) ? retireSnapshot(s) : s);
       }
     }
     if (reviewWatch.current?.workspace === cur.board.workspacePath &&
@@ -7731,7 +7740,7 @@ export function App() {
       currentWorkspace: cur.board.workspacePath,
       viewerOpen: cur.view === 'workbench' && cur.fileViewerOpen,
       viewerPath: cur.fileViewerPath,
-      filesTabOpen: cur.view === 'workbench' && !cur.sourceSnapshot && dockTabOpen(cur.workspaceDock, 'files'),
+      filesTabOpen: cur.view === 'workbench' && !dockSource(cur) && dockTabOpen(cur.workspaceDock, 'files'),
       quickOpenOpen: cur.quickOpenOpen,
       paletteOpen: cur.paletteOpen,
       event,
@@ -19660,7 +19669,7 @@ export function App() {
 
   // T72 shared mode still starts closed. Per-chat recall and a temporary
   // source snapshot must not replace the user's last shared tab.
-  const sharedTab = !state.preferences.rememberChatPanels && !state.sourceSnapshot && state.workspaceDock.open
+  const sharedTab = !state.preferences.rememberChatPanels && !dockSource(state) && state.workspaceDock.open
     ? state.workspaceDock.tab : null;
   useEffect(() => {
     if (sharedTab) writeWorkspaceDockTab(sharedTab);
@@ -20007,33 +20016,37 @@ export function App() {
     closeFileViewer(false, snapshot);
   }
 
-  function activeSnapshot() {
+  function activeFileDock() {
     const cur = ref.current;
-    return !!cur.sourceSnapshot && cur.sourceSnapshot === state.sourceSnapshot && snapshotAllowed(cur) &&
+    return dockSource(cur) === dockSource(state) && snapshotAllowed(cur) && cur.board.agent === state.board.agent &&
       cur.preferences.keymapOverrides === state.preferences.keymapOverrides && sameFileOwner(cur, state) &&
       dockTabOpen(cur.workspaceDock, 'files') && workbenchInputAvailable(cur.findOpen ? { ...cur, findOpen: false } : cur) &&
-      !streamDocumentHidden() && !dockCoversWorkbench(cur.workspaceDock) && !getContextMenuRequest();
+      !streamDocumentHidden() && !getContextMenuRequest() && !document.querySelector('[aria-modal="true"], dialog[open]');
+  }
+  function activeSnapshot() {
+    return !!state.sourceSnapshot && activeFileDock() && !dockCoversWorkbench(ref.current.workspaceDock);
   }
   function showSnapshotTarget(line?: number) {
-    const snapshot = state.sourceSnapshot;
-    if (!snapshot || !activeSnapshot()) return;
+    if (!dockSource(state) || !activeFileDock() || dockCoversWorkbench(ref.current.workspaceDock)) return;
     if (line !== undefined) {
+      const path = state.sourceSnapshot?.file.path ?? state.sourceRead?.path;
+      if (!path) return;
       fileViewerReturnFocusRef.current = filesButtonRef.current;
-      void loadFileViewer(snapshot.file.path, line);
+      void loadFileViewer(path, line);
       return;
     }
     // A deliberate return, unlike revocation, requests the project tree.
-    update(s => ({ ...s, sourceSnapshot: undefined, workspaceDock: { ...s.workspaceDock } }));
+    update(s => ({ ...s, sourceSnapshot: undefined, sourceRead: undefined, workspaceDock: { ...s.workspaceDock } }));
     document.getElementById('dock-tab-files')?.focus({ preventScroll: true });
   }
 
   useLayoutEffect(() => {
-    const snapshot = state.sourceSnapshot;
+    const snapshot = dockSource(state);
     if (!snapshot) return;
     const retire = () => {
       const cur = ref.current;
-      if (cur.sourceSnapshot === snapshot && (streamDocumentHidden() || dockCoversWorkbench(cur.workspaceDock))) {
-        update(s => s.sourceSnapshot === snapshot ? retireSnapshot(s) : s);
+      if (dockSource(cur) === snapshot && (streamDocumentHidden() || dockCoversWorkbench(cur.workspaceDock))) {
+        update(s => dockSource(s) === snapshot ? retireSnapshot(s) : s);
       }
     };
     const stop = watchVisibility(retire);
@@ -20043,7 +20056,81 @@ export function App() {
       stop();
       window.removeEventListener('resize', retire);
     };
-  }, [state.sourceSnapshot, update]);
+  }, [state.sourceSnapshot, state.sourceRead, update]);
+
+  // Never start a read in an effect. Only an action in the visible Files
+  // panel can create this exact token and pass it to the native reader.
+  const readDockFile = useCallback(async (workspace: string, path: string, request: DockRead) => {
+    if (ref.current.sourceRead !== request) return;
+    let snapshot: FileSnapshot | null = null;
+    try {
+      const file = await readViewerSnapshot(path, workspace);
+      if (ref.current.sourceRead !== request) return;
+      snapshot = sourceFromRead(workspace, path, file);
+    } catch { /* Native error details can contain private local paths. */ }
+    update(s => {
+      if (s.sourceRead !== request) return s;
+      const panel = document.getElementById('dock-panel-files');
+      if (s.board.workspacePath !== workspace || !snapshotAllowed(s) || !panel || panel.closest('[inert],[hidden]') ||
+          !workbenchInputAvailable(s.findOpen ? { ...s, findOpen: false } : s) || !windowVisible() ||
+          !dockTabOpen(s.workspaceDock, 'files') || dockCoversWorkbench(s.workspaceDock) ||
+          document.querySelector('[aria-modal="true"],dialog[open]') || getContextMenuRequest()) return retireSnapshot(s);
+      if (!snapshot) return { ...s, sourceRead: { path, phase: 'failed' } };
+      // Reopening a saved path may update its active marker. A preview of a
+      // new file must not change either the saved paths or the closed stack.
+      const tabs = filesForBoard(s.fileTabs, s.board);
+      const fileTabs = tabs.paths.includes(path) && tabs.active !== path ?
+        putFileTabs(s.fileTabs, changeFileTabs(tabs, { type: 'open', path })) : s.fileTabs;
+      return { ...s, fileTabs, sourceRead: undefined, sourceSnapshot: snapshot };
+    });
+  }, [update]);
+
+  const dockFilesAvailable = dockTabOpen(state.workspaceDock, 'files') && snapshotAllowed(state);
+  const dockFiles = useMemo<DockFiles | undefined>(() => {
+    if (!dockFilesAvailable) return undefined;
+    const current = state.sourceSnapshot?.file.path ?? state.sourceRead?.path ?? null;
+    const workspace = openFiles.workspace;
+    const available = () => {
+      const cur = ref.current;
+      const panel = document.getElementById('dock-panel-files');
+      return panel && !panel.closest('[hidden],[inert]') && activeFileDock() &&
+        cur.fileTabs === state.fileTabs && cur.filesWatchTick === state.filesWatchTick &&
+        coveredWorkbench === dockCoversWorkbench(cur.workspaceDock) && cur.board.workspacePath === workspace;
+    };
+    return {
+      tabs: openFiles, compact: coveredWorkbench, current,
+      preview(path) {
+        if (!available() || !validTabPath(path) || !filePaths(workspace, path)) return;
+        if (path === current) {
+          document.querySelector<HTMLElement>('.source-snapshot .file-viewer-code')?.focus({ preventScroll: true });
+          return;
+        }
+        // The compact dock covers chat. It and known media use the regular
+        // viewer only when the user explicitly opens a saved tab there.
+        if (coveredWorkbench || !canPreviewSource(workspace, path)) {
+          if (openFiles.paths.includes(path)) filePanelActions.onOpenFile(path);
+          return;
+        }
+        const request: DockRead = { path, phase: 'loading' };
+        update(s => ({ ...s, sourceSnapshot: undefined, sourceRead: request }));
+        void readDockFile(workspace, path, request);
+      },
+      keep: state.sourceSnapshot && current && !openFiles.paths.includes(current) ? () => {
+        if (!available() || coveredWorkbench || !canPreviewSource(workspace, current)) return;
+        const saved = changeFileTabs(openFiles, { type: 'open', path: current });
+        update(s => ({ ...s, fileTabs: putFileTabs(s.fileTabs, saved) }));
+      } : undefined,
+      close(path) {
+        if (!available() || (path !== current && !openFiles.paths.includes(path))) return;
+        const next = changeFileTabs(openFiles, { type: 'close', path });
+        update(s => ({
+          ...s, fileTabs: next === openFiles ? s.fileTabs : putFileTabs(s.fileTabs, next),
+          ...(path === current ? { sourceSnapshot: undefined, sourceRead: { phase: 'closed' as const, path: null } } : {}),
+        }));
+      },
+    };
+  }, [dockFilesAvailable, coveredWorkbench, openFiles, state.fileTabs, state.sourceSnapshot, state.sourceRead,
+    state.preferences.keymapOverrides, filePanelActions, readDockFile, update]);
 
   async function openPreviewLink(url: string, current: () => boolean) {
     const target = terminalBrowserDestination(url);
@@ -23508,7 +23595,7 @@ export function App() {
         tab={state.workspaceDock.tab}
         expanded={state.workspaceDock.expanded}
         reviewCount={state.reviewChangedFiles}
-        filesHasFocusTarget={!!state.sourceSnapshot}
+        filesHasFocusTarget={!!dockSource(state)}
         reviewHasFocusTarget={!!state.reviewChange || !!state.reviewFile || !!reviewCommentRequest}
         inspectorHasFocusTarget={!!state.planJump || !!state.diffJump}
         inspectorReady={hasSelectedTool}
@@ -23538,10 +23625,13 @@ export function App() {
         onTabChange={handleDockTabChange}
         onClose={() => closeDock(true)}
       >
-        {state.sourceSnapshot ? <SourceSnapshot snapshot={state.sourceSnapshot}
+        {state.sourceSnapshot ? <SourceSnapshot snapshot={state.sourceSnapshot} files={dockFiles}
           keymap={currentKeymap} findRef={snapshotFind} active={activeSnapshot}
-          showTree={() => showSnapshotTarget()} reopen={showSnapshotTarget} /> : <FilesPanel
+          showTree={() => showSnapshotTarget()} reopen={showSnapshotTarget} /> : state.sourceRead ?
+          (dockFiles && <DockReadPanel files={dockFiles} read={state.sourceRead}
+            showTree={() => showSnapshotTarget()} viewer={() => showSnapshotTarget(1)} />) : <FilesPanel
           key={dockScope && 'files-' + dockScope}
+          dockFiles={dockFiles}
           open={filesDockActive}
           statusScope={JSON.stringify([board.activeSessionId, board.agent])}
           prepareMention={prepareFileMention}

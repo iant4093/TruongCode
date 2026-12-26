@@ -1,6 +1,6 @@
 //! Only the private alternate screen ever receives this view. Child output
 //! stays inside the body. All framing and controls belong to the workbench.
-use super::{Mode, Panel, Phase, Session, Size};
+use super::{MenuFrame, Mode, Panel, Phase, Session, Size};
 use crate::tui::theme::Theme;
 use ratatui::{
     layout::Rect,
@@ -127,7 +127,7 @@ impl Panel {
                 let session = self.current()?;
                 if !wrap(
                     &mut lines,
-                    &format!("Terminal {} · {}", self.active + 1, session.shell()),
+                    &format!("Terminal {} · {}", self.selected + 1, session.shell()),
                     t.text,
                     width,
                 ) || !wrap(
@@ -141,15 +141,20 @@ impl Panel {
                 "Close terminal"
             }
             Mode::Menu => {
-                for (index, session) in self.sessions.iter().enumerate() {
-                    let selected = index == self.active;
-                    let label = format!(
-                        "{} {}   {} · {}",
-                        if selected { "›" } else { " " },
-                        index + 1,
-                        session.shell(),
-                        phase(session)
-                    );
+                for index in 0..self.menu_rows() {
+                    let selected = index == self.selected;
+                    let marker = if selected { "›" } else { " " };
+                    let label = if let Some(session) = self.sessions.get(index) {
+                        format!(
+                            "{marker} {} {}  {} · {}",
+                            index + 1,
+                            if index == self.active { "*" } else { " " },
+                            session.shell(),
+                            phase(session)
+                        )
+                    } else {
+                        format!("{marker} + New terminal")
+                    };
                     let style = if selected {
                         t.base().bg(t.surface_alt).fg(t.accent)
                     } else {
@@ -157,9 +162,13 @@ impl Panel {
                     };
                     lines.push(Line::styled(label, style));
                 }
-                lines.push(Line::default());
-                lines.push(row("↑↓ Select   Enter Focus   1–4 Switch", t.secondary));
-                lines.push(row("n New   x Close   Esc Hide", t.secondary));
+                lines.push(row("↑↓ Move   Enter / click   1–4 Focus", t.secondary));
+                let help = if self.can_add() {
+                    "n New   x Close   Esc Hide   * Active"
+                } else {
+                    "x Close   Esc Hide   * Active"
+                };
+                lines.push(row(help, t.secondary));
                 lines.push(row("Shift+PgUp/PgDn scrolls output.", t.muted));
                 return Some(("Local terminals", lines));
             }
@@ -186,13 +195,14 @@ impl Panel {
         Some((title, lines))
     }
 
-    fn review(&self, frame: &mut Frame, t: Theme) -> bool {
+    fn review(&mut self, frame: &mut Frame, t: Theme) -> bool {
         let area = frame.area();
         let width = area.width.saturating_sub(2).min(78);
         if width < 42 {
             return false;
         }
         let inner = width - 4;
+        let phases = (self.mode == Mode::Menu).then(|| self.menu_phases());
         let Some((title, lines)) = self.lines(t, usize::from(inner)) else {
             return false;
         };
@@ -220,6 +230,20 @@ impl Panel {
             Paragraph::new(lines).style(t.base()),
             Rect::new(card.x + 2, card.y + 2, inner, height - 4),
         );
+        if let Some(phases) = phases {
+            let rows = Rect::new(card.x + 2, card.y + 2, inner, self.menu_rows() as u16);
+            let pressed = self
+                .menu
+                .take()
+                .filter(|previous| previous.rows == rows && previous.phases == phases)
+                .and_then(|previous| previous.pressed);
+            self.menu = Some(MenuFrame {
+                rows,
+                phases,
+                selected: self.selected,
+                pressed,
+            });
+        }
         true
     }
 
@@ -290,6 +314,9 @@ impl Panel {
             self.hide();
         }
         self.barrier = false;
+        if self.painted != Some(area.as_size()) {
+            self.menu = None;
+        }
         self.painted = Some(area.as_size());
         let t = Theme::default();
         self.armed = match self.mode {
@@ -303,6 +330,7 @@ impl Panel {
         };
         if self.visible() && !self.armed {
             self.typed = 0;
+            self.menu = None;
             frame.render_widget(Clear, area);
             frame.render_widget(
                 Paragraph::new("F12 Hide · Enlarge the window to use the terminal.")

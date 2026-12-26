@@ -5,7 +5,7 @@ use super::{
     Rect, Span, Style, Text, Theme,
 };
 use crate::tui::{
-    media::{ImageView, Item, MediaViewer, Panel, PanelFrame, Preview, Source},
+    media::{strip, ImageView, Item, MediaViewer, Panel, PanelFrame, Preview, Source},
     state::AppState,
     thumbnail::Thumbnail,
 };
@@ -139,6 +139,7 @@ pub(super) fn render_browser(
         dialog: rect,
         page: usize::from(inner.height - 1),
         last: 0,
+        strip: None,
     };
     if let Some(panel) = menu.panel {
         if !state.media_visible() {
@@ -192,10 +193,17 @@ pub(super) fn render_browser(
         ),
         Line::styled(truncate_display(&subtitle, width), theme.muted_style()),
     ];
+    let used = lines.iter().map(Line::width).max().unwrap_or_default();
     frame.render_widget(
         Paragraph::new(Text::from(lines)),
         Rect { height: 2, ..inner },
     );
+    if strip::visible(state, menu) {
+        page.strip = strip::Strip::new(inner, used, menu.selected, menu.rows.len());
+        if let Some(strip) = page.strip {
+            render_strip(frame, state, menu, strip, theme);
+        }
+    }
     let preview = preview_area(area);
     let fallback = match &menu.preview {
         Preview::Ready(image) => {
@@ -251,6 +259,52 @@ pub(super) fn render_browser(
         Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
     );
     Some(page)
+}
+
+fn render_strip(
+    frame: &mut Frame,
+    state: &AppState,
+    menu: &MediaViewer,
+    strip: strip::Strip,
+    theme: &Theme,
+) {
+    for (index, area) in strip.cards() {
+        let item = &menu.rows[index];
+        let label = format!(" #{} {}", index + 1, strip::kind(item.mime));
+        let (marker, style) = if index == menu.selected {
+            (
+                " Selected",
+                Style::new()
+                    .fg(theme.accent_soft)
+                    .bg(theme.selection_bg)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            let source = match item.source {
+                Source::Staged(_) => " Staged",
+                Source::User(_) => " Prompt",
+                Source::Tool(_, _) => " Tool",
+            };
+            (
+                source,
+                Style::new().fg(theme.secondary).bg(theme.surface_alt),
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(vec![Line::raw(label), Line::raw(marker)]).style(style),
+            area,
+        );
+        if area.width >= 16 {
+            if let Some(image) = strip::cached(state, menu, index) {
+                render_thumbnail(
+                    frame,
+                    Rect::new(area.right() - 5, area.y, 4, 2),
+                    image,
+                    theme,
+                );
+            }
+        }
+    }
 }
 
 pub(super) fn render_thumbnail(

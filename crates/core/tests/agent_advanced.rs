@@ -6597,6 +6597,95 @@ mod background_explore {
     }
 
     #[tokio::test]
+    async fn titled_research_omits_only_exact_empty_placeholders_and_keeps_worker_identity() {
+        let gate = Arc::new(Gate::default());
+        let permissions = Arc::new(Permissions::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold", "gate", json!({})),
+            answer("source findings"),
+        ]));
+        let h = harness(
+            Options::new(vec![
+                call("busy", "gate", json!({"park":true})),
+                answer("parent answer"),
+            ])
+            .with_tools(vec![gate.clone()])
+            .with_subagent(SubagentConfig::new(child.clone(), cheap_model())),
+        );
+        let ctx = direct_context(
+            h.session_id,
+            h.workspace.clone(),
+            AgentMode::Build,
+            h.cancel.clone(),
+            permissions.clone(),
+        );
+        let tool = h
+            .runner
+            .config()
+            .tools
+            .iter()
+            .find(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+            .unwrap();
+        let controls = async {
+            gate.parked.notified().await;
+            let mut launch = json!({
+                "agent":"explore","description":"Read source","prompt":"investigate",
+                "model":"", "sessionID":""
+            });
+            for invalid in [
+                json!({"sessionID":" "}),
+                json!({"model":" "}),
+                json!({"sessionID":null}),
+                json!({"session_id":h.session_id}),
+                json!({"session_id":""}),
+                json!({"sessionID":h.session_id}),
+                json!({"action":"run"}),
+                json!({"thread":"named"}),
+                json!({"background":false}),
+            ] {
+                let mut task = launch.clone();
+                task.as_object_mut()
+                    .unwrap()
+                    .extend(invalid.as_object().unwrap().clone());
+                assert!(tool.execute(task, &ctx).await.is_err(), "{invalid}");
+            }
+            assert!(permissions.0.lock().unwrap().is_empty());
+            launch["prompt"] = json!("forbidden");
+            assert!(tool.execute(launch.clone(), &ctx).await.is_err());
+            assert_eq!(permissions.0.lock().unwrap().len(), 1);
+            assert!(h.store.created_sessions().is_empty());
+            launch["prompt"] = json!("investigate");
+            let first = tool.execute(launch.clone(), &ctx).await.unwrap();
+            let id = first.metadata["sessionID"].as_str().unwrap();
+            assert_eq!(first.metadata["status"], "running");
+            gate.started.notified().await;
+            launch["sessionID"] = json!(id);
+            launch["prompt"] = json!("focus on the parser");
+            let steer = tool.execute(launch, &ctx).await.unwrap();
+            assert!(steer.content.contains("Steered"));
+            gate.release.notify_one();
+            let result = tool
+                .execute(json!({"sessionID":id,"action":"wait"}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(result.content, "source findings");
+            assert_eq!(h.store.created_sessions().len(), 1);
+            assert_eq!(h.store.created_sessions()[0].id.to_string(), id);
+            assert!(child.requests()[1]
+                .messages
+                .iter()
+                .any(|row| text_of(row) == "focus on the parser"));
+            gate.resume.notify_one();
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(h.runner.run_turn("coordinate"), controls)
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.unwrap().reason, TurnStopReason::Completed);
+    }
+
+    #[tokio::test]
     async fn titled_research_can_steer_collect_resume_and_cancel_by_session_id() {
         let gate = Arc::new(Gate::default());
         let child = Arc::new(ScriptedProvider::new(vec![

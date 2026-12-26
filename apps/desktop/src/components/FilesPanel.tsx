@@ -14,6 +14,7 @@ import type {
 } from 'react';
 import {
   ChevronRight,
+  Eye,
   FileText,
   Folder,
   FolderOpen,
@@ -30,6 +31,8 @@ import { describeError, pluralize } from '../lib/format';
 import { workspaceBasename } from '../lib/view';
 import type { PrepareFileMention } from '../lib/fileMention';
 import { useFileMention } from './FileMention';
+import { DockFileTabs, type DockFiles } from './DockFileTabs';
+import { canPreviewSource } from '../lib/fileSnapshot';
 import { FileTreeFilter } from './FileTreeFilter';
 import { changedFolder, fileActionKeys, fileActionsKey, gitTicket, treeGitStatus, type FileGitBadge, type TreeGitStatus } from '../lib/fileTreeGit';
 import {
@@ -81,6 +84,7 @@ function isTreeKey(key: string): boolean {
 }
 
 interface FilesPanelProps {
+  dockFiles?: DockFiles;
   open: boolean;
   workspacePath: string;
   /** Change of active chat or agent invalidates opt-in and any pending badges. */
@@ -112,6 +116,7 @@ export function FilesPanel(props: FilesPanelProps) {
 
 function WorkspaceFiles({
   open,
+  dockFiles,
   workspacePath,
   statusScope,
   activePath,
@@ -170,6 +175,17 @@ function WorkspaceFiles({
   } | null>(null);
   const disclose = open && !showGit && answer?.request === request && answer.shared && !error;
   const git = open && showGit && answer?.request === request ? answer.git : null;
+  const preview = open && !dockFiles?.compact ? dockFiles?.preview : undefined;
+  const previewable = useMemo(() => {
+    if (!preview || loading || error || answer?.request !== request || filter.trim()) return null;
+    return new Set(files.filter(file => matchesFileLabel(file) &&
+      canPreviewSource(workspacePath, file.path)).map(file => file.path));
+  }, [preview, request, answer, files, workspacePath, loading, error, filter]);
+  const previewRow = useCallback((path: string, anchor: HTMLElement) => {
+    if (previewable?.has(path) && copyListingRef.current === copyListing &&
+        anchor.isConnected && !anchor.closest('[hidden],[inert]') &&
+        rowRefs.current.get(path) === anchor && anchor.dataset.treePath === path) preview?.(path);
+  }, [previewable, copyListing, preview]);
 
   // Clear markers synchronously through the request identity, including
   // A → B → A and a hidden pane reopening. Coalesce watcher bursts while
@@ -326,6 +342,10 @@ function WorkspaceFiles({
       (filtered ? query === filterRef.current?.value && anchor.dataset.filterPath === row.path
         : rowRefs.current.get(row.path) === anchor && anchor.dataset.treePath === row.path);
     const copy = filePathMenu(listed ? filePaths(workspacePath, row.path) : null, current, focus);
+    const peek: ContextMenuItem | null = isFile && listed && preview && canPreviewSource(workspacePath, row.path)
+      ? { id: 'file-preview-source', label: 'Preview beside chat', icon: Eye,
+          shortcut: filtered ? undefined : 'Alt+Enter', onSelect: () => { if (current()) preview(row.path); } }
+      : null;
     const inspect: ContextMenuItem | null = isFile && focus && review && git?.files.has(row.path)
       ? {
         id: 'file-review', label: 'Review uncommitted change', icon: GitCompareArrows,
@@ -378,11 +398,12 @@ function WorkspaceFiles({
       label: `File actions for ${row.name}`,
       menuId: 'files-tree-context-menu',
       testId: 'context-menu-files-tree',
-      width: inspect ? 270 : 236,
-      estimatedHeight: copy.length * 82 + (inspect ? 40 : 0) + (isFile ? (mention ? 200 : 160) : 220) + (terminalOptions[0]?.items.length ?? 0) * 36,
+      width: inspect || peek ? 270 : 236,
+      estimatedHeight: copy.length * 82 + (peek ? 40 : 0) + (inspect ? 40 : 0) + (isFile ? (mention ? 200 : 160) : 220) + (terminalOptions[0]?.items.length ?? 0) * 36,
       anchor: filtered ? filterRef.current : anchor,
       header: { title: row.name, meta: isFile ? 'File' : 'Folder' },
       sections: [
+        ...(peek ? [{ id: 'preview', items: [peek] }] : []),
         ...(inspect ? [{ id: 'review', items: [inspect] }] : []),
         ...(mention ? [{ id: 'prompt', items: [mention] }] : []),
         ...toContextSections(specs, TREE_ICONS, handlers),
@@ -390,7 +411,7 @@ function WorkspaceFiles({
       ],
     });
   }, [selectTreePath, editors, revealLabel, onOpenInEditor, onOpenFile, onReveal, terminalOptions, mentions, git, review,
-    request, answer, files, copyListing, loading, error, open, workspacePath, canCopyPath]);
+    request, answer, files, copyListing, loading, error, open, workspacePath, canCopyPath, preview]);
 
   function openProjectTerminalMenu(anchor: HTMLButtonElement) {
     const bounds = anchor.getBoundingClientRect();
@@ -453,6 +474,7 @@ function WorkspaceFiles({
         } else if (!event.repeat) closeRef.current();
       }}
     >
+      {open && dockFiles && <DockFileTabs {...dockFiles} />}
       <div className="files-toolbar">
         <span className="files-toolbar-path" title={workspacePath}>
           <Folder size={13} strokeWidth={1.7} aria-hidden="true" />
@@ -570,6 +592,7 @@ function WorkspaceFiles({
                     status={row.kind === 'file' ? git?.files.get(row.path)
                       : git?.folders.has(row.path) ? changedFolder : undefined}
                     selected={row.path === activePath} nodes={rowRefs}
+                    preview={row.kind === 'file' && previewable?.has(row.path) ? previewRow : undefined}
                     review={row.kind === 'file' && git?.files.has(row.path) ? review : undefined}
                     mentions={prepareMention && row.kind === 'file' ? mentions : undefined}
                     onFocus={selectTreePath} onActivate={activateRow} onMenu={openRowMenu} />
@@ -584,8 +607,9 @@ function WorkspaceFiles({
 
 // Roving focus and viewer changes affect at most two rows. Keep the remaining
 // icons and refs intact, including while the file filter is being edited.
-const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus, onActivate, onMenu, mentions, status, review }: {
+const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus, onActivate, onMenu, mentions, status, review, preview }: {
   status?: FileGitBadge;
+  preview?: (path: string, anchor: HTMLElement) => void;
   review?: (path: string, anchor: HTMLElement) => void;
   mentions?: ReturnType<typeof useFileMention>;
   row: FileTreeRow;
@@ -597,6 +621,7 @@ const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus,
   onMenu: (event: ReactMouseEvent<HTMLDivElement> | ReactKeyboardEvent<HTMLDivElement>, row: FileTreeRow) => void;
 }) {
   const isDirectory = row.kind === 'directory';
+  const keys = fileActionKeys(!!mentions, !!review);
   return (
     <div
       ref={(node) => {
@@ -618,11 +643,20 @@ const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus,
       data-tree-expanded={
         isDirectory ? (row.expanded ? 'true' : 'false') : undefined
       }
-      {...fileActionKeys(!!mentions, !!review)}
+      aria-keyshortcuts={preview ? keys['aria-keyshortcuts'] + ' Alt+Enter' : keys['aria-keyshortcuts']}
+      aria-description={preview ? keys['aria-description'] + ' Alt+Enter previews beside chat.' : keys['aria-description']}
       onPointerDown={mentions && ((event) => {
-        if (!(event.target as Element).closest('[data-files-review]')) mentions.start(event, row.path);
+        if (!(event.target as Element).closest('[data-files-review],[data-files-preview]')) mentions.start(event, row.path);
       })}
       onKeyDown={(event) => {
+        if (preview && event.key === 'Enter' && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+            !event.defaultPrevented && !event.getModifierState('AltGraph') && !event.nativeEvent.isComposing &&
+            event.nativeEvent.keyCode !== 229 && event.currentTarget === document.activeElement) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.repeat) preview(row.path, event.currentTarget);
+          return;
+        }
         if (fileActionsKey(event) && !event.defaultPrevented &&
             !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
           event.preventDefault();
@@ -634,7 +668,10 @@ const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus,
       }}
       onFocus={() => onFocus(row.path)}
       onClick={(event) => {
-        if (review && (event.target as Element).closest('[data-files-review]')) review(row.path, event.currentTarget);
+        if ((event.target as Element).closest('[data-files-preview]')) {
+          if (event.button === 0 && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey)
+            preview?.(row.path, event.currentTarget);
+        } else if (review && (event.target as Element).closest('[data-files-review]')) review(row.path, event.currentTarget);
         else onActivate(row);
       }}
       onContextMenu={(event) => onMenu(event, row)}
@@ -660,6 +697,8 @@ const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus,
         )}
       </span>
       <span className="files-row-name">{row.name}</span>
+      {preview && <span className="files-row-preview" aria-hidden="true" data-files-preview=""
+        title="Preview beside chat · Alt+Enter"><Eye size={13} /></span>}
       {status && <span className="files-git-mark" aria-hidden="true" data-git={status.tone}
         data-files-review={review ? '' : undefined}
         title={review ? status.label + ' · Review uncommitted change' : status.label}>{status.mark}</span>}

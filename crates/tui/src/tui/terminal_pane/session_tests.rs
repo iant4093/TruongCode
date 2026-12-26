@@ -20,6 +20,14 @@ fn setup(cap: usize) -> (Session, Receiver<Command>) {
     (session, receive)
 }
 
+impl Session {
+    pub(in crate::tui::terminal_pane) fn fixture() -> (Self, impl Sized) {
+        let (session, receiver) = setup(8);
+        session.sink.activate();
+        (session, receiver)
+    }
+}
+
 fn enter() -> KeyEvent {
     KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
 }

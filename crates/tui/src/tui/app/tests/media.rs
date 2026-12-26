@@ -1314,6 +1314,188 @@ mod thumbnail_click {
     }
 
     #[tokio::test]
+    async fn gallery_strip_does_not_select_through_stale_or_unmatched_pointer_events() {
+        let _permit = MEDIA_TEST.lock().await;
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = true;
+        let image = fixture.workspace.join("pixels.png");
+        std::fs::write(&image, png(20, 12)).unwrap();
+        host.state.pending_files.append(&image).unwrap();
+        fixture.write_workspace_file("other.pdf", "%PDF-1.7\nSECRET\n%%EOF");
+        host.state
+            .pending_files
+            .append(&fixture.workspace.join("other.pdf"))
+            .unwrap();
+        workspace_shortcut(&mut host, 'i').await;
+        finish_preview(&mut host).await;
+        for (width, height) in [(43, 10), (62, 25), (100, 23)] {
+            assert!(!display(&mut host, width, height).contains("#2 PDF"));
+        }
+        let screen = display(&mut host, 100, 30);
+        assert!(
+            screen.contains("#2 PDF")
+                && !screen.contains("other.pdf")
+                && !screen.contains("SECRET")
+        );
+        let Overlay::Media(menu) = &host.state.overlay else {
+            panic!()
+        };
+        let selection = menu.selection;
+        let (_, rect) = menu.frame.unwrap().strip.unwrap().cards().nth(1).unwrap();
+        let at = (rect.x, rect.y);
+        let release = mouse(Up(Left), at);
+        assert!(!host.handle_terminal_event(release.clone()).await);
+        for cause in [
+            "drag",
+            "moved",
+            "different cell",
+            "resize",
+            "geometry",
+            "blur",
+            "disabled",
+            "modified",
+            "repeated",
+            "owner",
+            "epoch",
+            "keys",
+            "remove",
+        ] {
+            display(&mut host, 100, 30);
+            host.handle_terminal_event(mouse(Down(Left), at)).await;
+            let session = host.state.session_id;
+            let epoch = host.state.transcript_epoch;
+            match cause {
+                "drag" => {
+                    host.handle_terminal_event(mouse(Drag(Left), at)).await;
+                }
+                "moved" => {
+                    host.handle_terminal_event(mouse(MouseEventKind::Moved, at))
+                        .await;
+                }
+                "different cell" => {
+                    host.handle_terminal_event(mouse(Up(Left), (at.0 + 1, at.1)))
+                        .await;
+                }
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(99, 30)).await;
+                }
+                "geometry" => {
+                    display(&mut host, 99, 30);
+                    display(&mut host, 100, 30);
+                }
+                "blur" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                    host.handle_terminal_event(Event::FocusGained).await;
+                }
+                "disabled" => host.state.view.mouse_capture = false,
+                "modified" => {
+                    let Event::Mouse(mut up) = release.clone() else {
+                        panic!()
+                    };
+                    up.modifiers = KeyModifiers::SHIFT;
+                    host.handle_terminal_event(Event::Mouse(up)).await;
+                }
+                "repeated" => {
+                    host.handle_terminal_event(mouse(Down(Left), at)).await;
+                }
+                "owner" => host.state.session_id = Some(Uuid::new_v4()),
+                "epoch" => host.state.transcript_epoch = epoch.wrapping_add(1),
+                "keys" => {
+                    host_key_plain(&mut host, KeyCode::Char('?')).await;
+                    assert!(!display(&mut host, 100, 30).contains("#2 PDF"));
+                    host_key_plain(&mut host, KeyCode::Esc).await;
+                }
+                "remove" => {
+                    host_key_plain(&mut host, KeyCode::Delete).await;
+                    assert!(!display(&mut host, 100, 30).contains("#2 PDF"));
+                    host_key_plain(&mut host, KeyCode::Esc).await;
+                }
+                _ => unreachable!(),
+            }
+            host.handle_terminal_event(release.clone()).await;
+            host.state.view.mouse_capture = true;
+            host.state.session_id = session;
+            host.state.transcript_epoch = epoch;
+            let Overlay::Media(menu) = &host.state.overlay else {
+                panic!("{cause}")
+            };
+            assert_eq!(menu.selection, selection, "{cause}");
+            assert!(host.active_preview.is_none() && host.bg_rx.try_recv().is_err());
+        }
+        display(&mut host, 100, 30);
+        host.handle_terminal_event(mouse(Down(Left), at)).await;
+        host.handle_terminal_event(release).await;
+        let screen = display(&mut host, 100, 30);
+        assert!(
+            screen.contains("other.pdf")
+                && screen.contains("PDF document")
+                && !screen.contains("SECRET")
+        );
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn numbered_gallery_cards_reuse_only_approved_staged_pixels_in_both_layouts() {
+        let _permit = MEDIA_TEST.lock().await;
+        let provider = MockAnthropic::start().await;
+        for mini in [None, Some(0)] {
+            let fixture = TuiFixture::new(&provider.base_url);
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini;
+            host.state.view.mouse_capture = true;
+            for (name, width) in [("first.png", 12), ("private-second.png", 20)] {
+                let path = fixture.workspace.join(name);
+                std::fs::write(&path, png(width, 6)).unwrap();
+                host.state.pending_files.append(&path).unwrap();
+                std::fs::remove_file(path).unwrap();
+            }
+            host.state.composer.set_text("private unsent");
+            staged(&mut host, 2).await;
+            let approved = host.state.staged_thumbnail(1).unwrap().clone();
+            workspace_shortcut(&mut host, 'i').await;
+            finish_preview(&mut host).await;
+            let screen = display(&mut host, 90, 32);
+            assert!(screen.contains("#1 PNG") && screen.contains("#2 PNG"));
+            assert!(!screen.contains("private-second") && !screen.contains("20×6"));
+            assert!(host.active_preview.is_none() && host.bg_rx.try_recv().is_err());
+            let cells = frame(&mut host);
+            let item = cells
+                .content()
+                .chunks(90)
+                .take(4)
+                .enumerate()
+                .find_map(|(y, row)| {
+                    row.windows(6)
+                        .position(|range| {
+                            range.iter().map(|cell| cell.symbol()).collect::<String>() == "#2 PNG"
+                        })
+                        .map(|x| (x as u16, y as u16))
+                })
+                .unwrap();
+            host.handle_terminal_event(mouse(Down(Left), item)).await;
+            assert!(!display(&mut host, 90, 32).contains("private-second"));
+            assert!(host.handle_terminal_event(mouse(Up(Left), item)).await);
+            let screen = display(&mut host, 90, 32);
+            assert!(screen.contains("private-second.png") && screen.contains("20×6"));
+            assert!(!screen.contains("first.png") && !screen.contains("12×6"));
+            let Overlay::Media(menu) = &host.state.overlay else {
+                panic!()
+            };
+            assert_eq!(menu.selected, 1);
+            assert!(matches!(&menu.preview, Preview::Ready(image) if Arc::ptr_eq(image,&approved)));
+            assert!(host.active_preview.is_none() && host.bg_rx.try_recv().is_err());
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.state.composer.text(), "private unsent");
+            assert_eq!(host.state.pending_files.iter().len(), 2);
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
     async fn gallery_panel_keeps_scroll_and_confirmation_local_across_resize_and_focus() {
         let _permit = MEDIA_TEST.lock().await;
         let provider = MockAnthropic::start().await;

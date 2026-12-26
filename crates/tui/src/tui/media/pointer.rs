@@ -18,10 +18,42 @@ impl PartialEq for Pixels {
 #[derive(Clone, PartialEq)]
 struct Owner {
     session: Uuid,
+    epoch: u64,
     parent: Option<Uuid>,
     selection: Uuid,
     source: Source,
     pixels: Option<Pixels>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Card {
+    index: usize,
+    rect: Rect,
+    source: Source,
+    mime: &'static str,
+    pixels: Option<Pixels>,
+}
+
+impl Card {
+    fn new(state: &AppState, index: usize, rect: Rect) -> Option<Self> {
+        let Overlay::Media(menu) = &state.overlay else {
+            return None;
+        };
+        let row = menu.rows.get(index)?;
+        if index == menu.selected
+            || matches!(row.source, Source::Tool(..)) && state.view.hide_tool_details
+        {
+            return None;
+        }
+        Some(Self {
+            index,
+            rect,
+            source: row.source,
+            mime: row.mime,
+            pixels: super::strip::cached(state, menu, index)
+                .map(|image| Pixels(Arc::downgrade(image))),
+        })
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -32,6 +64,7 @@ struct Painted {
     stage: Rect,
     view: ImageView,
     cells: Vec<(u16, u16)>,
+    cards: Vec<Card>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -46,12 +79,14 @@ pub(in crate::tui) struct Pointer {
     blurred: bool,
     frame: Option<Box<Painted>>,
     drag: Option<Box<DragStart>>,
+    card: Option<(Position, usize)>,
 }
 
 impl Pointer {
     pub(in crate::tui) fn clear(&mut self) {
         self.frame = None;
         self.drag = None;
+        self.card = None;
     }
 
     pub(in crate::tui) fn interrupt(&mut self, event: &Event) {
@@ -101,6 +136,7 @@ impl AppState {
         }
         Some(Owner {
             session: menu.session,
+            epoch: self.transcript_epoch,
             parent: self.worker_parent,
             selection: menu.selection,
             source: menu.item()?.source,
@@ -119,6 +155,16 @@ impl AppState {
         cells: impl FnOnce() -> Vec<(u16, u16)>,
     ) {
         let owner = self.media_pointer_owner();
+        let cards = match &self.overlay {
+            Overlay::Media(menu) if owner.is_some() => menu
+                .frame
+                .and_then(|frame| frame.strip)
+                .into_iter()
+                .flat_map(super::strip::Strip::cards)
+                .filter_map(|(index, rect)| Card::new(self, index, rect))
+                .collect(),
+            _ => Vec::new(),
+        };
         let Overlay::Media(menu) = &mut self.overlay else {
             return;
         };
@@ -128,13 +174,17 @@ impl AppState {
             return;
         };
         if pointer.frame.as_ref().is_none_or(|frame| {
-            frame.owner != owner || frame.stage != stage || frame.screen != screen
+            frame.owner != owner
+                || frame.stage != stage
+                || frame.screen != screen
+                || frame.cards != cards
         }) || pointer
             .drag
             .as_ref()
             .is_some_and(|drag| drag.expected != menu.view)
         {
             pointer.drag = None;
+            pointer.card = None;
         }
         let cells = if owner.pixels.is_some() {
             cells()
@@ -148,7 +198,57 @@ impl AppState {
             stage,
             view: menu.view,
             cells,
+            cards,
         }));
+    }
+
+    /// A press belongs only to the exact painted card under that cell.
+    /// A drag, key, changed frame or unrelated mouse event consumes it.
+    pub(in crate::tui) fn media_card_click(
+        &mut self,
+        mouse: MouseEvent,
+        blocked: bool,
+    ) -> Option<usize> {
+        let Overlay::Media(menu) = &mut self.overlay else {
+            return None;
+        };
+        let pending = menu.pointer.card.take();
+        if blocked
+            || !matches!(mouse.kind, Down(Left) | Up(Left))
+            || !mouse.modifiers.is_empty()
+            || menu.pointer.drag.is_some()
+            || menu.panel.is_some()
+        {
+            return None;
+        }
+        let owner = self.media_pointer_owner()?;
+        let Overlay::Media(menu) = &self.overlay else {
+            return None;
+        };
+        let frame = menu.pointer.frame.as_ref()?;
+        if frame.owner != owner || frame.view != menu.view || !super::strip::visible(self, menu) {
+            return None;
+        }
+        let point = Position::new(mouse.column, mouse.row);
+        let card = frame.cards.iter().find(|card| card.rect.contains(point))?;
+        if Card::new(self, card.index, card.rect).as_ref() != Some(card) {
+            return None;
+        }
+        let index = card.index;
+        if mouse.kind == Up(Left) {
+            if pending != Some((point, index))
+                || self.media_items().get(index) != menu.rows.get(index)
+            {
+                return None;
+            }
+            return Some(index);
+        }
+        if pending.is_none() {
+            if let Overlay::Media(menu) = &mut self.overlay {
+                menu.pointer.card = Some((point, index));
+            }
+        }
+        None
     }
 
     /// Only an explicit wheel over the gallery's own chrome can pass through

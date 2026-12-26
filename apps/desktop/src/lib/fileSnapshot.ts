@@ -1,11 +1,31 @@
 import { validNativeTicket, type WorkspaceFileContent } from '../contract';
-import { previewKindByExtension, type FilePreviewKind } from './fileKind';
-import { completeFileText, matchesFileLabel } from './filePathCopy';
+import { isMediaPreviewKind, previewKindByExtension, type FilePreviewKind } from './fileKind';
+import { completeFileText, filePaths, matchesFileLabel } from './filePathCopy';
 import { validTabPath } from './fileTabs';
 
 export interface FileSnapshot {
   file: WorkspaceFileContent;
   line: number;
+}
+
+/** The identity of this object, not the path, determines which request may
+ * publish. A close leaves a pathless placeholder until an explicit choice. */
+export type DockRead =
+  | { phase: 'loading' | 'failed'; path: string }
+  | { phase: 'closed'; path: null };
+
+export function canPreviewSource(workspace: string, path: string) {
+  if (!validTabPath(path) || !filePaths(workspace, path)) return false;
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  return !/\.(?:docx?|xlsx?|pptx?|od[pts]|rtf)$/i.test(name) &&
+    !isMediaPreviewKind(previewKindByExtension({ name, binary: false, extension: null }));
+}
+
+export function sourceFromRead(workspace: string, path: string, file: WorkspaceFileContent): FileSnapshot | null {
+  if (!canPreviewSource(workspace, path) || file?.path !== path || !matchesFileLabel(file) ||
+      (file.extension !== null && typeof file.extension !== 'string')) return null;
+  const source = snapshotFile(file, previewKindByExtension(file));
+  return source ? { file: source, line: 1 } : null;
 }
 
 // The modal already paid for one full set of source rows. Bound the second

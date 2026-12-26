@@ -2847,6 +2847,10 @@ impl Host {
                         || self.active_job.is_some()
                         || self.turn_runner.is_some()
                         || self.subtask.is_some();
+                    if let Some(index) = self.state.media_card_click(mouse, blocked) {
+                        self.open_media_card(index);
+                        return true;
+                    }
                     if let Some(changed) = self.state.media_pointer(mouse, blocked) {
                         return changed;
                     }

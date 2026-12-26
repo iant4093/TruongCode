@@ -1,6 +1,213 @@
 use super::*;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{backend::TestBackend, Terminal};
+
+fn menu(count: usize) -> (Panel, impl Sized) {
+    let mut panel = Panel::default();
+    let mut receivers = Vec::new();
+    for _ in 0..count {
+        let (session, receiver) = Session::fixture();
+        panel.sessions.push(session);
+        receivers.push(receiver);
+    }
+    panel.poll();
+    panel.switch(Mode::Menu);
+    (panel, receivers)
+}
+
+fn pointer(kind: MouseEventKind, point: Position) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column: point.x,
+        row: point.y,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+fn choice(panel: &Panel, index: u16) -> Position {
+    let rows = panel.menu.as_ref().unwrap().rows;
+    assert!(index < rows.height);
+    Position::new(rows.x + 2, rows.y + index)
+}
+
+const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
+
+#[tokio::test]
+async fn terminal_list_only_selects_a_fully_painted_row_and_new_only_requests_review() {
+    let w = Window::new(84, 20);
+    let (mut panel, _receivers) = menu(2);
+    assert!(paint_panel(&mut panel, w).contains("+ New terminal"));
+    panel.input(&key(KeyCode::Up), w);
+    assert_eq!(panel.selected, 2);
+    assert_eq!(panel.input(&key(KeyCode::Enter), w), Intent::Taken);
+    assert_eq!(panel.mode, Mode::Menu);
+    assert!(paint_panel(&mut panel, w).contains("› + New terminal"));
+    panel.input(&key(KeyCode::Char('x')), w);
+    assert_eq!(panel.mode, Mode::Menu);
+    assert_eq!(panel.input(&key(KeyCode::Enter), w), Intent::New);
+    assert_eq!(panel.input(&key(KeyCode::Enter), w), Intent::Taken);
+    assert!(panel.waiting());
+    assert_eq!(panel.sessions.len(), 2);
+    assert_eq!(panel.active, 0);
+    assert!(panel.prepared.is_none());
+    assert!(panel.shutdown().await);
+
+    let (mut full, _receivers) = menu(LIMIT);
+    let screen = paint_panel(&mut full, w);
+    assert!(!screen.contains("+ New terminal"));
+    assert_eq!(full.input(&key(KeyCode::Char('n')), w), Intent::Taken);
+    full.input(&key(KeyCode::Up), w);
+    assert_eq!(full.selected, LIMIT - 1);
+    paint_panel(&mut full, w);
+    full.input(&key(KeyCode::Enter), w);
+    assert!(full.focused());
+    assert_eq!(full.active, LIMIT - 1);
+    assert!(full.shutdown().await);
+}
+
+#[tokio::test]
+async fn menu_hover_and_exact_click_preserve_focus_until_release_and_never_approve() {
+    for w in [Window::new(44, 12), Window::new(130, 26)] {
+        let (mut panel, _receivers) = menu(2);
+        paint_panel(&mut panel, w);
+        let second = choice(&panel, 1);
+        panel.input(&pointer(MouseEventKind::Moved, second), w);
+        assert_eq!((panel.active, panel.selected), (0, 1));
+        assert_eq!(panel.input(&pointer(UP, second), w), Intent::Taken);
+        assert_eq!(panel.mode, Mode::Menu);
+        panel.input(&pointer(DOWN, second), w);
+        assert_eq!(panel.active, 0);
+        assert!(paint_panel(&mut panel, w).contains("› 2"));
+        assert_eq!(panel.input(&pointer(UP, second), w), Intent::Taken);
+        assert!(panel.focused() && panel.waiting());
+        assert_eq!(panel.active, 1);
+        assert_eq!(panel.input(&key(KeyCode::Enter), w), Intent::Taken);
+        panel.command(Some("list")).unwrap();
+        paint_panel(&mut panel, w);
+        let new = choice(&panel, 2);
+        assert_eq!(panel.input(&pointer(DOWN, new), w), Intent::Taken);
+        assert_eq!(panel.input(&pointer(UP, new), w), Intent::New);
+        assert_eq!(panel.input(&pointer(UP, new), w), Intent::Taken);
+        assert_eq!(panel.sessions.len(), 2);
+        assert_eq!(panel.active, 1);
+        assert!(panel.prepared.is_none());
+        assert!(panel.shutdown().await);
+    }
+}
+
+#[tokio::test]
+async fn terminal_list_rejects_interrupted_pointer_gestures_and_expired_rows() {
+    let w = Window::new(90, 22);
+    let (mut panel, _receivers) = menu(2);
+    paint_panel(&mut panel, w);
+    let second = choice(&panel, 1);
+    let first = choice(&panel, 0);
+    let new = choice(&panel, 2);
+    for interruption in [
+        pointer(UP, first),
+        pointer(MouseEventKind::Drag(MouseButton::Left), new),
+        pointer(MouseEventKind::Moved, Position::new(0, 0)),
+        key(KeyCode::Down),
+        Event::Paste("CLOSE".into()),
+        Event::Resize(w.width, w.height),
+    ] {
+        panel.input(&pointer(DOWN, second), w);
+        panel.input(&interruption, w);
+        paint_panel(&mut panel, w);
+        assert_eq!(panel.input(&pointer(UP, second), w), Intent::Taken);
+        assert_eq!((panel.active, &panel.mode), (0, &Mode::Menu));
+    }
+    panel.input(&pointer(DOWN, second), w);
+    assert!(panel.sessions[1].close().unwrap().await.unwrap());
+    assert_eq!(panel.input(&pointer(UP, second), w), Intent::Taken);
+    assert!(panel.waiting());
+    assert_eq!(panel.active, 0);
+    paint_panel(&mut panel, w);
+    panel.input(&pointer(DOWN, new), w);
+    let small = Window::new(20, 6);
+    assert!(paint_panel(&mut panel, small).contains("Enlarge"));
+    assert!(panel.menu.is_none());
+    assert_eq!(panel.input(&pointer(UP, new), small), Intent::Taken);
+    paint_panel(&mut panel, w);
+    panel.input(&pointer(DOWN, new), w);
+    panel.input(&Event::FocusLost, w);
+    assert!(!panel.visible());
+    assert_eq!(panel.input(&pointer(UP, new), w), Intent::Taken);
+    assert!(panel.shutdown().await);
+}
+
+#[tokio::test]
+async fn cancelled_and_confirmed_close_reviews_target_only_the_highlighted_terminal() {
+    let w = Window::new(130, 26);
+    let (mut panel, _receivers) = menu(3);
+    panel.command(Some("3")).unwrap();
+    for confirm in [false, true] {
+        panel.command(Some("list")).unwrap();
+        paint_panel(&mut panel, w);
+        panel.input(&key(KeyCode::Up), w);
+        panel.input(&key(KeyCode::Char('x')), w);
+        assert_eq!(panel.mode, Mode::Menu);
+        paint_panel(&mut panel, w);
+        panel.input(&key(KeyCode::Char('x')), w);
+        assert!(paint_panel(&mut panel, w).contains("Terminal 2 · sh"));
+        assert_eq!(panel.active, 2);
+        if !confirm {
+            panel.input(&key(KeyCode::Esc), w);
+            assert!(!panel.visible());
+            assert_eq!((panel.active, panel.sessions.len()), (2, 3));
+            continue;
+        }
+        enter(&mut panel, w, "CLOSE");
+        panel.input(&key(KeyCode::Enter), w);
+        assert_eq!(panel.sessions.len(), 3);
+        assert!(paint_panel(&mut panel, w).contains("CLOSE  ↵"));
+        panel.input(&key(KeyCode::Enter), w);
+        assert_eq!(panel.mode, Mode::Menu);
+        assert_eq!(
+            (panel.active, panel.selected, panel.sessions.len()),
+            (1, 1, 2)
+        );
+    }
+    assert!(panel.shutdown().await);
+}
+
+#[tokio::test]
+async fn docked_focus_round_trip_requires_a_new_frame_in_both_directions() {
+    let w = Window::new(130, 26);
+    let (mut panel, _receivers) = menu(2);
+    panel.command(Some("2")).unwrap();
+    assert!(paint_panel(&mut panel, w).contains("F3 Chat"));
+    let focus = key(KeyCode::F(3));
+    assert_eq!(panel.input(&focus, w), Intent::Taken);
+    assert_eq!(panel.input(&focus, w), Intent::Taken);
+    assert_eq!(panel.mode, Mode::Docked);
+    assert!(paint_panel(&mut panel, w).contains("F3 Terminal"));
+    assert_eq!(panel.input(&focus, w), Intent::Taken);
+    assert_eq!(panel.input(&focus, w), Intent::Taken);
+    assert!(panel.focused());
+    assert_eq!(panel.active, 1);
+    assert!(panel.shutdown().await);
+}
+
+#[tokio::test]
+async fn navigating_then_dismissing_a_terminal_list_does_not_switch_shells() {
+    let window = Window::new(130, 26);
+    let (mut panel, _receivers) = menu(2);
+    assert!(paint_panel(&mut panel, window).contains("Local terminals"));
+    panel.input(&key(KeyCode::Down), window);
+    paint_panel(&mut panel, window);
+    panel.input(&key(KeyCode::Esc), window);
+    assert!(!panel.visible());
+    paint_panel(&mut panel, window);
+    assert_eq!(panel.command(None), Ok(false));
+    let screen = paint_panel(&mut panel, window);
+    assert!(panel.focused() && screen.contains("Terminal 1"), "{screen}");
+    assert_eq!(panel.active, 0);
+    assert!(panel.shutdown().await);
+}
 
 fn key(code: KeyCode) -> Event {
     Event::Key(KeyEvent::new(code, KeyModifiers::NONE))

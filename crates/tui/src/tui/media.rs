@@ -1,6 +1,7 @@
 //! Media comes from the displayed transcript or the in-memory staged files.
 //! Never look up a filename, load omitted history, or reopen an attachment.
 mod pointer;
+pub(super) mod strip;
 mod view;
 pub(super) use view::ImageView;
 
@@ -294,6 +295,7 @@ pub(super) struct PanelFrame {
     pub(super) dialog: Rect,
     pub(super) page: usize,
     pub(super) last: usize,
+    pub(super) strip: Option<strip::Strip>,
 }
 
 /// Modal metadata is safe to clone. Never expose the current pixels or
@@ -302,6 +304,7 @@ pub(super) struct PanelFrame {
 pub struct MediaViewer {
     pub(super) session: Uuid,
     pub(super) selection: Uuid,
+    opened_epoch: u64,
     staged_batch: Uuid,
     pub(super) rows: Vec<Item>,
     pub(super) selected: usize,
@@ -516,6 +519,7 @@ impl AppState {
         self.overlay = Overlay::Media(MediaViewer {
             session,
             selection: Uuid::new_v4(),
+            opened_epoch: self.transcript_epoch,
             staged_batch: self.pending_files.batch_id(),
             rows,
             selected,

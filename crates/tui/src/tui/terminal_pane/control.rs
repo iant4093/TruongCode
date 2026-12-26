@@ -78,24 +78,64 @@ impl Panel {
         Intent::Taken
     }
 
+    fn select_row(&mut self, row: usize) -> Intent {
+        if row < self.sessions.len() {
+            self.focus(row);
+        } else if row == self.sessions.len() && self.can_add() {
+            self.invalidate();
+            return Intent::New;
+        }
+        Intent::Taken
+    }
+
     fn on_menu(&mut self, key: KeyEvent) -> Intent {
         if key.kind != Kind::Press || !key.modifiers.is_empty() {
             return Intent::Taken;
         }
-        let count = self.sessions.len();
+        let Some(menu) = &self.menu else {
+            return Intent::Taken;
+        };
+        let count = usize::from(menu.rows.height);
+        let shown = menu.selected == self.selected;
         match key.code {
-            Key::Char('n') => return Intent::New,
             _ if count == 0 => self.hide(),
-            Key::Char('x') => self.switch(Mode::Close),
-            Key::Down | Key::Char('j') => self.active = (self.active + 1) % count,
-            Key::Up | Key::Char('k') => self.active = (self.active + count - 1) % count,
-            Key::Enter | Key::F(2) => self.focus(self.active),
+            Key::Char('n') => return self.select_row(self.sessions.len()),
+            Key::Char('x') if shown && self.selected < self.sessions.len() => {
+                self.switch(Mode::Close)
+            }
+            Key::Down | Key::Char('j') => self.selected = (self.selected + 1) % count,
+            Key::Up | Key::Char('k') => self.selected = (self.selected + count - 1) % count,
+            Key::Enter if shown => return self.select_row(self.selected),
+            Key::F(2) if shown && self.selected < self.sessions.len() => self.focus(self.selected),
             Key::Char(ch) => {
                 if let Some(i) = ch.to_digit(10).and_then(|n| n.checked_sub(1)) {
-                    if (i as usize) < count {
+                    if (i as usize) < self.sessions.len() {
                         self.focus(i as usize);
                     }
                 }
+            }
+            _ => {}
+        }
+        Intent::Taken
+    }
+
+    fn menu_pointer(&mut self, mouse: MouseEvent, point: Position) -> Intent {
+        let Some(menu) = &mut self.menu else {
+            return Intent::Taken;
+        };
+        let pressed = menu.pressed.take();
+        if !mouse.modifiers.is_empty() || !menu.rows.contains(point) {
+            return Intent::Taken;
+        }
+        let row = usize::from(point.y - menu.rows.y);
+        match mouse.kind {
+            MouseEventKind::Moved => self.selected = row,
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.selected = row;
+                menu.pressed = Some(point);
+            }
+            MouseEventKind::Up(MouseButton::Left) if pressed == Some(point) => {
+                return self.select_row(row);
             }
             _ => {}
         }
@@ -131,6 +171,9 @@ impl Panel {
 
     fn pointer(&mut self, mouse: MouseEvent, area: Rect) -> Intent {
         let point = Position::new(mouse.column, mouse.row);
+        if self.mode == Mode::Menu {
+            return self.menu_pointer(mouse, point);
+        }
         if !matches!(self.mode, Mode::Focused | Mode::Docked) {
             return Intent::Taken;
         }
@@ -203,6 +246,9 @@ impl Panel {
         let area = Rect::new(0, 0, window.width, window.height);
         if let Event::Mouse(mouse) = event {
             return self.pointer(*mouse, area);
+        }
+        if let Some(menu) = self.menu.as_mut() {
+            menu.pressed = None;
         }
         if self.mode == Mode::Docked {
             if matches!(event,Event::Key(key) if key.kind==Kind::Press && key.code==Key::F(3) && key.modifiers.is_empty())

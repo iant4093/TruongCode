@@ -13,7 +13,7 @@ mod tests;
 
 use crate::runtime::TerminalAccess;
 use opencode_core::{agent::AgentRunner, FileTracker};
-use ratatui::layout::{Rect, Size as Window};
+use ratatui::layout::{Position, Rect, Size as Window};
 use screen::Size;
 use session::{Phase, Prepared, Session};
 use std::{
@@ -46,11 +46,22 @@ pub(super) enum Intent {
     Open,
 }
 
+/// Only rows actually shown in the last complete list are selectable.
+/// Layout, attachment and exit changes invalidate an in-flight click.
+struct MenuFrame {
+    rows: Rect,
+    phases: [Option<Phase>; LIMIT],
+    selected: usize,
+    pressed: Option<Position>,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     owner: Option<Weak<dyn FileTracker>>,
     sessions: Vec<Session>,
     active: usize,
+    selected: usize,
+    menu: Option<MenuFrame>,
     mode: Mode,
     prepared: Option<Box<Prepared>>,
     typed: usize,
@@ -105,11 +116,28 @@ impl Panel {
     }
 
     fn current(&self) -> Option<&Session> {
-        self.sessions.get(self.active)
+        self.sessions.get(if self.mode == Mode::Close {
+            self.selected
+        } else {
+            self.active
+        })
+    }
+
+    fn can_add(&self) -> bool {
+        self.sessions.len() < LIMIT && self.sessions.len() + self.closing.len() < LIMIT * 2
+    }
+
+    fn menu_rows(&self) -> usize {
+        self.sessions.len() + usize::from(self.can_add())
+    }
+
+    fn menu_phases(&self) -> [Option<Phase>; LIMIT] {
+        std::array::from_fn(|i| self.sessions.get(i).map(Session::phase))
     }
 
     fn invalidate(&mut self) {
         self.typed = 0;
+        self.menu = None;
         self.painted = None;
         self.armed = false;
         self.barrier = true;
@@ -118,6 +146,11 @@ impl Panel {
     fn switch(&mut self, mode: Mode) {
         if let Some(session) = self.current() {
             session.blur();
+        }
+        // A close review targets the highlighted row. Cancelling it must
+        // leave the previously focused terminal unchanged.
+        if mode != Mode::Close || self.mode != Mode::Menu {
+            self.selected = self.active;
         }
         self.mode = mode;
         self.prepared = None;
@@ -146,12 +179,15 @@ impl Panel {
     }
 
     fn remove(&mut self) {
-        if self.current().is_none() {
+        if self.mode != Mode::Close || self.current().is_none() {
             self.hide();
             return;
         }
-        let session = self.sessions.remove(self.active);
+        let session = self.sessions.remove(self.selected);
         self.stop(session);
+        if self.selected < self.active {
+            self.active -= 1;
+        }
         self.active = self.active.min(self.sessions.len().saturating_sub(1));
         if self.sessions.is_empty() {
             self.hide();
@@ -190,7 +226,10 @@ impl Panel {
             }
         }
         let phase = self.current().map(Session::phase);
-        if self.phase != phase {
+        let changed_menu = self.menu.as_ref().is_some_and(|menu| {
+            menu.phases != self.menu_phases() || usize::from(menu.rows.height) != self.menu_rows()
+        });
+        if self.phase != phase || changed_menu {
             self.phase = phase;
             if self.visible() {
                 self.invalidate();
@@ -207,7 +246,7 @@ impl Panel {
         root: &Path,
         shell: Option<&str>,
     ) -> Result<(), &'static str> {
-        if self.sessions.len() >= LIMIT || self.sessions.len() + self.closing.len() >= LIMIT * 2 {
+        if !self.can_add() {
             return Err("Close a terminal and wait for it to finish before starting another.");
         }
         if self.bound() && !self.owns(runner) {
