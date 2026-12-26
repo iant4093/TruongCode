@@ -261,7 +261,7 @@ impl Host {
                 .next()
                 .is_some_and(|verb| verb.eq_ignore_ascii_case("/cd"));
         let command = !directory && draft.trim_start().starts_with(['/', '!']);
-        self.state.handle_paste(text);
+        self.state.handle_paste_from(text, false);
         if command || !directory && text.trim_start().starts_with(['/', '!']) {
             self.state.composer.mark_clipboard_command();
         }

@@ -1,14 +1,15 @@
 use super::{
-    centered_rect, markdown, modal_block, AppState, Block, Clear, Frame, Line, Paragraph, Span,
-    Style, Theme, WrapMode,
+    centered_rect, compact_prompts::Chrome, markdown, AppState, Block, Clear, Frame, Line,
+    Paragraph, Span, Style, Theme, WrapMode,
 };
 use crate::tui::state::feedback::Form;
 
 // Preserve whitespace at hard wraps. Word-wrapping a correction can hide a
 // meaningful space in a filename. The cursor occupies one real column.
-fn rows(note: &Form, width: usize, theme: &Theme) -> (Vec<Line<'static>>, usize) {
+fn rows(note: &Form, width: usize, theme: &Theme, chrome: Chrome) -> (Vec<Line<'static>>, usize) {
     let (left, right) = note.parts();
-    let text = zeroize::Zeroizing::new(format!("{left}▌{right}"));
+    let marker = chrome.choose("▌", "|");
+    let text = zeroize::Zeroizing::new(format!("{left}{marker}{right}"));
     let mut caret = 0;
     let rows = markdown::wrap_ranges(&text, width, WrapMode::Hard)
         .into_iter()
@@ -18,8 +19,8 @@ fn rows(note: &Form, width: usize, theme: &Theme) -> (Vec<Line<'static>>, usize)
                 caret = i;
                 Line::from(vec![
                     Span::raw(text[range.start..left.len()].to_owned()),
-                    Span::styled("▌", Style::new().fg(theme.accent)),
-                    Span::raw(text[left.len() + '▌'.len_utf8()..range.end].to_owned()),
+                    Span::styled(marker, Style::new().fg(theme.accent)),
+                    Span::raw(text[left.len() + marker.len()..range.end].to_owned()),
                 ])
             } else {
                 Line::raw(text[range].to_owned())
@@ -32,6 +33,7 @@ fn rows(note: &Form, width: usize, theme: &Theme) -> (Vec<Line<'static>>, usize)
 pub(super) fn draw(frame: &mut Frame, state: &mut AppState) {
     let screen = frame.area();
     let theme = Theme::default();
+    let chrome = Chrome::new(state, screen);
     frame.render_widget(Clear, screen);
     frame.render_widget(Block::new().style(theme.base()), screen);
     let current = state
@@ -56,16 +58,19 @@ pub(super) fn draw(frame: &mut Frame, state: &mut AppState) {
     };
     if let Some(message) = hint {
         let rect = centered_rect(screen, screen.width.min(40), 1);
-        frame.render_widget(Paragraph::new(message).style(theme.base()), rect);
+        frame.render_widget(
+            Paragraph::new(chrome.label(message)).style(theme.base()),
+            rect,
+        );
         return;
     }
     let width = screen.width.min(78);
-    let (rows, caret) = rows(note, usize::from(width - 2), &theme);
+    let (rows, caret) = rows(note, usize::from(width - 2), &theme, chrome);
     let height = screen
         .height
         .min(u16::try_from(rows.len() + 6).unwrap_or(u16::MAX));
     let rect = centered_rect(screen, width, height);
-    let block = modal_block("Deny with note".into(), theme.warning, &theme);
+    let block = chrome.block("Deny with note".into(), theme.warning, &theme);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let space = usize::from(inner.height - 4);
@@ -81,7 +86,7 @@ pub(super) fn draw(frame: &mut Frame, state: &mut AppState) {
     let offset = (caret + 1).saturating_sub(space);
     lines.extend(rows.into_iter().skip(offset).take(space));
     let status = if let Some(error) = note.error {
-        Line::styled(error, Style::new().fg(theme.error))
+        Line::styled(chrome.label(error), Style::new().fg(theme.error))
     } else if !fits {
         Line::styled(
             "Shorten or resize to review all text",
@@ -89,7 +94,10 @@ pub(super) fn draw(frame: &mut Frame, state: &mut AppState) {
         )
     } else {
         Line::styled(
-            format!("{}/512 bytes · Ctrl+U Clear", left.len() + right.len()),
+            chrome.label(&format!(
+                "{}/512 bytes · Ctrl+U Clear",
+                left.len() + right.len()
+            )),
             Style::new().fg(theme.muted),
         )
     };
@@ -101,6 +109,9 @@ pub(super) fn draw(frame: &mut Frame, state: &mut AppState) {
         } else {
             "Esc Back"
         };
-    lines.push(Line::styled(controls, Style::new().fg(theme.accent)));
+    lines.push(Line::styled(
+        chrome.label(controls),
+        Style::new().fg(theme.accent),
+    ));
     frame.render_widget(Paragraph::new(lines), inner);
 }

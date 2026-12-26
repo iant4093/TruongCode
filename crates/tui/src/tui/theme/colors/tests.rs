@@ -207,3 +207,61 @@ fn concurrent_terminal_edits_preserve_explicit_color_and_resets() {
     let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&prefs).unwrap()).unwrap();
     assert!(raw.get("colors").is_none());
 }
+
+#[test]
+fn compact_mono_permission_uses_ascii_controls_without_changing_unicode_targets() {
+    let mut state = AppState::new(".");
+    state.colors.choice = Some(ColorMode::Never);
+    let owner = Uuid::new_v4();
+    state.session_id = Some(owner);
+    state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: owner,
+        action: PermissionAction::Shell,
+        target: "printf 'é→✓ · ☑'".to_owned(),
+        description: Some("Keep ▲ and ▼ intact".into()),
+    });
+    let mut terminal = Terminal::new(TestBackend::new(50, 14)).unwrap();
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut state))
+        .unwrap();
+    let text = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    for value in [
+        "+ permission required ",
+        "printf 'é→✓ · ☑'",
+        "Keep ▲ and ▼ intact",
+        "allow once",
+        "allow always",
+        "deny",
+        "Ctrl+F",
+    ] {
+        assert!(text.contains(value), "{value} {text}");
+    }
+    let (_, delegated) = compare(&mut state, true);
+    let large = delegated
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    assert!(large.contains("◆ permission required"));
+}
+
+#[test]
+fn automatic_mono_reflows_prompts_only_in_the_live_terminal() {
+    use ColorMode::*;
+    let mut colors = LaunchColors::from_env(Some(OsStr::new("1")));
+    assert!(colors.monochrome(Auto));
+    assert!(!colors.compact_chrome(Auto));
+    assert!(colors.compact_chrome(Never));
+    colors.interactive = true;
+    assert!(colors.compact_chrome(Auto));
+    assert!(!colors.compact_chrome(Always));
+    colors.choice = Some(Always);
+    assert!(!colors.compact_chrome(Never));
+}

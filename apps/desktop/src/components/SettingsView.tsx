@@ -61,6 +61,7 @@ import type { RemoteStatus } from '../contract';
 import { providerModelLinks, SETTINGS_TABS, type ModelGroupReview, type SettingsTabId } from '../lib/settings';
 import { ServerPanel } from './ServerPanel';
 import type { SaveShortcuts, UiPreferences } from '../lib/preferences';
+import type { EditorPreference } from '../lib/editorPreference';
 import type { EffectiveKeymap } from '../lib/keymap';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import type { ShellPhase } from './Sidebar';
@@ -161,6 +162,7 @@ export function SettingsView({
   generalModelError,
   preferences,
   sidebarShortcut,
+  externalEditor,
   onChangePreferences,
   onSaveShortcuts,
   notificationsPermission,
@@ -298,6 +300,7 @@ export function SettingsView({
   generalModelPending: boolean;
   generalModelError: string | null;
   preferences: UiPreferences;
+  externalEditor?: EditorPreference;
   /** T50: effective toggle-sidebar hint (`''` when unbound). */
   sidebarShortcut?: string;
   onChangePreferences: (patch: Partial<UiPreferences>) => void;
@@ -653,6 +656,7 @@ export function SettingsView({
               locked={inFlight}
               preferences={preferences}
               sidebarShortcut={sidebarShortcut}
+              externalEditor={externalEditor}
               onChangePreferences={onChangePreferences}
               autoResume={overview?.auto_resume ?? true}
               autoResumeReady={overview !== null}

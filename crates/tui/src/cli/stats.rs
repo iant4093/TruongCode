@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::{print_json_listing, print_listing, runtime, CliError};
 
+mod calendar;
 pub(super) mod layout;
 mod local;
 mod targets;
@@ -87,6 +88,10 @@ pub struct StatsArgs {
 }
 
 impl StatsArgs {
+    fn models_only(&self) -> bool {
+        (self.models || self.cost) && !self.full && !self.tools && !self.json
+    }
+
     fn custom_window(&self) -> bool {
         self.since.is_some() || self.until.is_some()
     }
@@ -223,6 +228,11 @@ pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
         let (from, to) = args.bounds(now)?;
         (from, to, None, StatsScan::default())
     };
+    let scan = if args.models_only() {
+        scan.without_tool_outcomes()
+    } else {
+        scan
+    };
     let workspace = runtime::current_workspace_root()?;
     let path = runtime::database_path(&runtime::config_paths(&workspace)?);
     let selected = args.project.as_deref().unwrap_or(&workspace);
@@ -354,100 +364,7 @@ fn tool_notice(stats: &Stats) -> Option<&'static str> {
     }
 }
 
-// A column is a Monday-first calendar week. Clip only the picture, never the
-// totals, streak or JSON rows. Piped output gets a predictable width.
-fn calendar(out: &mut impl Write, report: &Report, width: usize) -> io::Result<()> {
-    if width < 20 {
-        return Ok(());
-    }
-    let Some(&(first_reply, _)) = report.stats.activity.first() else {
-        return writeln!(out, "No replies recorded.");
-    };
-    let first = if report.from_ms == 0 {
-        first_reply
-    } else if let Some(labels) = &report.local {
-        labels.first.div_euclid(DAY)
-    } else {
-        report.from_ms / DAY
-    };
-    let last = report
-        .local
-        .as_ref()
-        .map_or(report.to_ms_exclusive - 1, |labels| labels.last)
-        .div_euclid(DAY);
-    // An explicit offset range can cross midnight backwards. Include the
-    // entire ordered span of reply days even if the endpoint dates reverse.
-    let first = first.min(first_reply);
-    let last = last.max(
-        report
-            .stats
-            .activity
-            .last()
-            .map_or(first_reply, |row| row.0),
-    );
-    let monday = |day: i64| day - (day + 3).rem_euclid(7);
-    let end = monday(last);
-    let weeks = (width - 4).min(53);
-    let start = monday(first).max(end - 7 * (weeks - 1) as i64);
-    if start > monday(first) {
-        if width < 32 {
-            writeln!(out, "Replies · last {weeks}w")?;
-        } else {
-            writeln!(out, "Replies by day · last {weeks} weeks")?;
-        }
-    } else {
-        writeln!(out, "Replies by day")?;
-    }
-    let shades = levels(&report.stats.activity);
-    let mut months = "    ".to_owned();
-    let mut previous = None;
-    for (i, week) in (start..=end).step_by(7).enumerate() {
-        let middle = (week + 3).clamp(first, last);
-        let month = date(middle * DAY)
-            .get(5..7)
-            .and_then(|s| s.parse::<usize>().ok());
-        let position = 4 + i;
-        if month != previous && months.len() <= position && position + 3 <= 4 + weeks {
-            const MONTHS: [&str; 12] = [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-            ];
-            if let Some(label) = month.and_then(|m| MONTHS.get(m.saturating_sub(1))) {
-                months.push_str(&" ".repeat(position - months.len()));
-                months.push_str(label);
-            }
-        }
-        previous = month;
-    }
-    writeln!(out, "{months}")?;
-    for (offset, name) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-        .iter()
-        .enumerate()
-    {
-        write!(out, "{name} ")?;
-        for week in (start..=end).step_by(7) {
-            let day = week + offset as i64;
-            let cell = if day < first || day > last {
-                ' '
-            } else {
-                let level = shades
-                    .binary_search_by_key(&day, |entry| entry.0)
-                    .map_or(0, |index| shades[index].1);
-                ['·', '░', '▒', '▓', '█'][level]
-            };
-            write!(out, "{cell}")?;
-        }
-        writeln!(out)?;
-    }
-    writeln!(out, "    less ·░▒▓█ more")
-}
-
-fn summary(
-    out: &mut impl Write,
-    args: &StatsArgs,
-    report: &Report,
-    width: usize,
-) -> io::Result<()> {
-    let stats = &report.stats;
+fn heading(args: &StatsArgs, report: &Report) -> String {
     let endpoint = |ms: i64| {
         if args.custom_window() {
             let timestamp = super::format_utc_millis(ms);
@@ -468,19 +385,16 @@ fn summary(
             start.push_str(&local::offset(labels.first, report.from_ms));
             last.push_str(&local::offset(labels.last, end));
         }
-        writeln!(
-            out,
-            "Usage · {} · {start} to {last} system local",
-            report.scope
-        )?;
+        format!("Usage · {} · {start} to {last} system local", report.scope)
     } else {
         let start = endpoint(report.from_ms);
         let last = endpoint(end);
-        writeln!(out, "Usage · {} · {start} to {last} UTC", report.scope)?;
+        format!("Usage · {} · {start} to {last} UTC", report.scope)
     }
-    if !(args.models || args.tools || args.cost || args.full) {
-        calendar(out, report, width)?;
-    }
+}
+
+fn summary(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result<()> {
+    let stats = &report.stats;
     writeln!(
         out,
         "Sessions {} · Subagents {} · Active days {}",
@@ -499,7 +413,7 @@ fn summary(
         "User messages {} · Assistant messages {} · Steps {} · Tool calls {}",
         stats.user_messages, stats.assistant_messages, stats.usage.steps, stats.tool_calls
     )?;
-    if stats.tool_calls > 0 {
+    if stats.tool_calls > 0 && !args.models_only() {
         let counts = stats.tool_outcomes.totals;
         if counts.calls() == stats.tool_calls {
             writeln!(out, "Tool outcomes · {}", outcome_text(counts))?;
@@ -547,11 +461,36 @@ fn render(
 ) -> io::Result<()> {
     let stats = &report.stats;
     let limit = usize::from(args.limit);
+    let width = columns.unwrap_or(usize::MAX);
+    layout::line(out, width, &heading(args, report))?;
+    if !(args.models || args.tools || args.cost || args.full) {
+        // A missing reply is not evidence of an empty report. Include
+        // unanswered prompts, auxiliary-only usage and requested targets.
+        if stats.user_messages == 0
+            && stats.assistant_messages == 0
+            && stats.sessions == 0
+            && stats.subagents == 0
+            && stats.models.is_empty()
+            && stats.tool_calls == 0
+            && report.targets.is_none()
+        {
+            layout::line(
+                out,
+                width,
+                "No activity in this range. No replies recorded.",
+            )?;
+            layout::line(out, width, "Sessions 0 · Subagents 0 · Active days 0")?;
+            layout::line(out, width, "Primary prompts 0 · Steps 0 · Tool calls 0")?;
+            return layout::line(out, width, "Tokens 0 · Recorded cost · $0.000000");
+        }
+        // The calendar clips by weeks before adding any terminal styles.
+        calendar::render(out, report, columns)?;
+    }
     if let Some(width) = columns {
         // Only the fixed-size summary is buffered. Stream detail rows even
         // when --limit requests the entire inventory.
         let mut head = Vec::new();
-        summary(&mut head, args, report, width)?;
+        summary(&mut head, args, report)?;
         for line in std::str::from_utf8(&head)
             .map_err(io::Error::other)?
             .lines()
@@ -559,7 +498,7 @@ fn render(
             layout::line(out, width, line)?;
         }
     } else {
-        summary(out, args, report, 80)?;
+        summary(out, args, report)?;
     }
     if args.models || args.cost || args.full {
         layout::section(out, columns, "Models", limit, stats.models.len())?;
@@ -596,9 +535,13 @@ fn render(
             }
             layout::item(out, columns, &model.model_id, &detail)?;
         }
+        let more = stats.models.len().saturating_sub(limit);
+        if more > 0 {
+            let noun = if more == 1 { "model" } else { "models" };
+            layout::line(out, width, &format!("  +{more} more {noun}"))?;
+        }
     }
     if args.tools || args.full {
-        let width = columns.unwrap_or(usize::MAX);
         if stats.tools.is_empty() && stats.tool_calls > 0 {
             writeln!(out)?;
             layout::line(out, width, "Tools")?;
@@ -674,7 +617,7 @@ mod tests {
         };
         for width in [8, 19, 20, 31, 32, 57, 80, 500] {
             let mut bytes = Vec::new();
-            calendar(&mut bytes, &report, width).unwrap();
+            calendar::draw(&mut bytes, &report, width, None).unwrap();
             let shown = String::from_utf8(bytes).unwrap();
             assert!(shown
                 .lines()

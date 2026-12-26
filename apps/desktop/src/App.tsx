@@ -62,7 +62,6 @@ import {
   canDenyPermissionWithFeedback,
   checkPermissionPending,
   denyPermissionWithFeedback,
-  checkUpdateFeed,
   closeAllBrowserTabs,
   compactNow,
   createWorktree,
@@ -134,6 +133,8 @@ import {
   listEmptySessions,
   pruneEmptySessions,
   openInEditor,
+  openFileInProject,
+  validNativeTicket,
   openInTerminal,
   openSessionAnywhere,
   moveSession,
@@ -236,7 +237,6 @@ import {
   type McpServerInput,
   type McpServerSetting,
   type MessageDto,
-  type OpenInEditor,
   type PermissionDecision,
   type PermissionRequest,
   type PendingQuestion,
@@ -1001,6 +1001,10 @@ import {
   FALLBACK_OPEN_IN_EDITORS,
   OPEN_IN_INVALID_EDITOR_TOAST,
   defaultOpenInEditor,
+  isExternalEditor,
+  projectEditor,
+  type EditorOption,
+  type ExternalEditorId,
   openInFailureToast,
   isExternalTerminal,
   platformKind,
@@ -1008,6 +1012,7 @@ import {
   selectionNotice,
   revealLabel,
 } from './lib/openIn';
+import { editorInventory, savedExternalEditor, saveExternalEditor } from './lib/editorPreference';
 import {
   providerLabel,
   shortcutAria,
@@ -1063,8 +1068,10 @@ import {
   isUpdateInFlight,
   updateErrorMessage,
   updateReducer,
+  versionLabel,
   type UpdateState,
 } from './lib/update';
+import { startupCheckEnabled, useStartupUpdate } from './lib/appVersionCheck';
 import { currentUpdateWork, liveTerminalPanes, reviewUpdateWork } from './lib/updateReview';
 import {
   adoptSentSession,
@@ -1164,6 +1171,7 @@ interface NotificationTarget {
 }
 
 interface ToastAction {
+  startupUpdate?: true;
   terminalLink?: { anchor: HTMLElement; current: () => boolean };
   queueReview?: true;
   queueUndo?: { key: string; index: number };
@@ -1558,7 +1566,8 @@ interface AppState {
   /** T28 integrated terminal panel visibility (shells persist while hidden). */
   terminalOpen: boolean;
   /** T32 installed open-in editors (`system` fallback until the host answers). */
-  openInEditors: OpenInEditor[];
+  openInEditors: EditorOption[];
+  preferredEditor: ExternalEditorId | null;
   /** T17 Quick Open file picker (⌘P). */
   quickOpenOpen: boolean;
   quickOpenScope: QuickOpenScope;
@@ -2413,6 +2422,7 @@ function initialAppState(): AppState {
     findPreviewRows: [],
     terminalOpen: false,
     openInEditors: [...FALLBACK_OPEN_IN_EDITORS],
+    preferredEditor: savedExternalEditor(),
     quickOpenOpen: false,
     quickOpenScope: 'workspace',
     fileViewerOpen: false,
@@ -2797,6 +2807,11 @@ export function App() {
     const previous = ref.current;
     const workspace = next.board.workspacePath;
     const changedWorkspace = workspace !== previous.board.workspacePath;
+    // Retire menus and choices before painting the next project. An editor
+    // installed under the workspace cannot be launched on Windows.
+    if (changedWorkspace || previous.phase !== next.phase) {
+      next = { ...next, openInEditors: [...FALLBACK_OPEN_IN_EDITORS] };
+    }
     // Project the incoming owner's pending buckets before the first paint.
     // Named chats keep their globally unique ids through moves and switches.
     if (changedWorkspace) {
@@ -3121,6 +3136,10 @@ export function App() {
       next = { ...next, update: updateReducer(next.update, {
         type: 'install-cancelled', changed: reviewingUpdates(next),
       }) };
+    }
+    if ((next.update !== previous.update || next.view === 'settings' || next.phase !== 'ready' || next.setupReconfigure) &&
+        next.toasts.some(item => item.action?.startupUpdate)) {
+      next = { ...next, toasts: next.toasts.filter(item => !item.action?.startupUpdate) };
     }
     // Invalidate even an A → B → A transition within a single React commit.
     // Never restore a stale review after a draft edit, resync or another modal.
@@ -3981,6 +4000,7 @@ export function App() {
   const fileViewerRequestRef = useRef(0);
   const pendingViewerJump = useRef<AbortController | null>(null);
   const changedSources = useRef(new WeakSet<WorkspaceFileContent>());
+  const launchingProject = useRef(false);
   const changedRead = useRef<number | null>(null);
   const pendingSource = useRef<{ workspace: string; path: string; changed: boolean } | null>(null);
   const filePositions = useRef(new Map<string, FilePosition>());
@@ -4120,16 +4140,14 @@ export function App() {
     openSessionChipMenu,
   });
 
-  // An editor installed under the workspace cannot be launched on Windows.
-  // Forget the old workspace's choices even if the new probe fails.
   useEffect(() => {
     if (state.phase !== 'ready') return;
     let cancelled = false;
-    update((current) => ({ ...current, openInEditors: [...FALLBACK_OPEN_IN_EDITORS] }));
+    const workspace = state.board.workspacePath;
     void listOpenInEditors(true)
       .then((editors) => {
-        if (cancelled || editors.length === 0) return;
-        update((current) => ({ ...current, openInEditors: editors }));
+        if (cancelled || ref.current.phase !== 'ready' || ref.current.board.workspacePath !== workspace) return;
+        update((current) => ({ ...current, openInEditors: editorInventory(editors, current.preferredEditor) }));
       })
       .catch(() => undefined);
     return () => {
@@ -17002,11 +17020,44 @@ export function App() {
     }
   }
 
+  function updateDiscoveryIdle(cur: AppState) {
+    return !providerSetupBusy(cur) && !applicationMenuLocked(cur) && !settingsWindowLocked(cur) &&
+      !cur.shellMode && !cur.compacting && !cur.workspaceDock.expanded && !cur.mcpPickerOpen &&
+      !cur.messageNavSession && !cur.usageSession && !cur.diagnostics && !cur.artifactLibrary;
+  }
+
+  const requestUpdateFeed = useStartupUpdate(
+    state.appVersion,
+    state.update.phase === 'idle' && updateDiscoveryIdle(state),
+    () => ref.current.update.phase === 'idle' && updateDiscoveryIdle(ref.current),
+    (offer) => {
+      if (!offer.feed?.version) return;
+      update(s => ({ ...s, update: offer }));
+      if (ref.current.view === 'settings') return;
+      const version = versionLabel(offer.feed.version);
+      const id = pushToast('info', 'TruongCode ' + version + ' is available', {
+        duration: 12000,
+        action: {
+          startupUpdate: true, label: 'Review update', ariaLabel: 'Review update to TruongCode ' + version,
+          onClick: () => {
+            const cur = ref.current;
+            if (!cur.toasts.some(item => item.id === id) || cur.update !== offer ||
+                !startupCheckEnabled() || !updateDiscoveryIdle(cur) || !windowVisible() || !document.hasFocus() ||
+                document.querySelector('[aria-modal="true"], dialog[open]')) return;
+            dismissToast(id);
+            openSettingsView('about');
+          },
+        },
+      });
+      return () => dismissToast(id);
+    },
+  );
+
   async function handleCheckUpdates() {
     if (!canCheckForUpdates(ref.current.update.phase)) return;
     update((s) => ({ ...s, update: updateReducer(s.update, { type: 'check-started' }) }));
     try {
-      const feed = await checkUpdateFeed();
+      const feed = await requestUpdateFeed();
       update((s) => ({
         ...s,
         update: updateReducer(s.update, { type: 'check-succeeded', feed }),
@@ -19023,6 +19074,18 @@ export function App() {
       sameFileOwner(state, cur);
   }
 
+  function handleSetExternalEditor(value: string) {
+    const cur = ref.current;
+    if (cur.view !== 'settings' || cur.settingsTab !== 'preferences' || settingsActionLocked(cur) ||
+        !openInCurrent() || cur.openInEditors !== state.openInEditors) return;
+    if (!saveExternalEditor(cur.openInEditors, value)) {
+      pushToast('error', 'Could not save the default external editor on this device.');
+      return;
+    }
+    const preferredEditor = isExternalEditor(value) ? value : null;
+    update((s) => ({ ...s, preferredEditor, openInEditors: editorInventory(s.openInEditors, preferredEditor) }));
+  }
+
   async function handleOpenInEditor(path: string | null, editorId: string | null) {
     const workspace = state.board.workspacePath;
     const current = () => openInCurrent() && ref.current.openInEditors === state.openInEditors;
@@ -20692,6 +20755,27 @@ export function App() {
       cur.fileViewerFile === state.fileViewerFile && cur.fileViewerPath === state.fileViewerPath &&
       cur.fileViewerWatch.seq === state.fileViewerWatch.seq && sameFileOwner(cur, state) &&
       filesForBoard(cur.fileTabs, cur.board) === openFiles && openFiles.active === cur.fileViewerPath;
+  }
+
+  async function openFileAndProject(file: WorkspaceFileContent, editor: string) {
+    const workspace = state.board.workspacePath;
+    const id = projectEditor(state.openInEditors);
+    const { path, copy_ticket: ticket } = file;
+    const current = () => currentFileLink() && currentFileContext() && openInCurrent() &&
+      snapshotAllowed(ref.current) && !ref.current.fileViewerDiagnosticWorkspace &&
+      ref.current.openInEditors === state.openInEditors && windowVisible() &&
+      !changedSources.current.has(file) && !file.binary && !file.truncated && !file.office &&
+      file === ref.current.fileViewerFile && file.path === path && file.copy_ticket === ticket;
+    if (!id || id !== editor || !validNativeTicket(ticket) || !visibleWorkspacePath(workspace, path) ||
+        launchingProject.current || !document.hasFocus() || !current()) return;
+    launchingProject.current = true;
+    try {
+      await openFileInProject(ticket, path, id, workspace);
+    } catch {
+      if (current()) pushToast('error', 'Could not open this file with its project. Check the editor and reopen the file.');
+    } finally {
+      launchingProject.current = false;
+    }
   }
 
   async function showInFiles(path: string, kind: 'file' | 'directory', visible: () => boolean) {
@@ -23734,6 +23818,11 @@ export function App() {
     <div className="content-viewport">
       <SettingsView
         pickerKeymap={currentKeymap}
+        externalEditor={{
+          editors: state.openInEditors,
+          selected: state.preferredEditor,
+          onChange: handleSetExternalEditor,
+        }}
         appVersion={state.appVersion}
         phase={state.phase}
         activeTab={state.settingsTab}
@@ -25172,6 +25261,9 @@ export function App() {
               onOpenInEditor={(path, editorId) => {
                 if (currentFileLink() && path === state.fileViewerFile?.path) void handleOpenInEditor(path, editorId);
               }}
+              onOpenFileAndProject={snapshotAllowed(state) && !state.fileViewerDiagnosticWorkspace &&
+                state.fileViewerFile && !changedSources.current.has(state.fileViewerFile)
+                ? openFileAndProject : undefined}
               onReveal={(path) => {
                 if (currentFileLink() && path === state.fileViewerFile?.path) void handleRevealInFiles(path);
               }}
@@ -25796,7 +25888,8 @@ export function App() {
                   data-queue-undo={toast.action.queueUndo ? toast.id : undefined}
                   data-terminal-link={toast.action.terminalLink ? toast.id : undefined}
                   aria-label={toast.action.ariaLabel ?? toast.action.label}
-                  disabled={toast.action.queueUndo ? !queueRemovalAvailable(state)
+                  disabled={toast.action.startupUpdate ? !updateDiscoveryIdle(state) || modalOpen
+                    : toast.action.queueUndo ? !queueRemovalAvailable(state)
                     : toast.action.archive ? archiveBlocked(state)
                     : toast.action.windowUndo && (state.paletteOpen || !!windowActionBlocked(state))}
                   onMouseDown={toast.action.terminalLink ? event => event.preventDefault() : undefined}
@@ -25804,7 +25897,7 @@ export function App() {
                     if (event.relatedTarget !== toast.action?.terminalLink?.anchor) dismissToast(toast.id);
                   } : undefined}
                   onBlur={toast.action.terminalLink ? () => dismissToast(toast.id) : undefined}
-                  onKeyDown={toast.action.terminalLink || toast.action.queueUndo ? event => {
+                  onKeyDown={toast.action.terminalLink || toast.action.queueUndo || toast.action.startupUpdate ? event => {
                     if ((event.key === 'Enter' || event.key === ' ') &&
                         (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
                     if (toast.action?.queueUndo && event.key === 'Escape') {

@@ -118,6 +118,11 @@ impl Keymap {
 }
 
 impl AppState {
+    pub(in crate::tui) fn attachment_review_key(&self) -> Option<String> {
+        let prefix = self.leader_label();
+        (prefix != "Unbound" && self.keymap.free_suffix("-")).then(|| format!("{prefix} -"))
+    }
+
     /// Pick one complete, usable accelerator or a command that is still available.
     pub(in crate::tui) fn short_hint(
         &self,

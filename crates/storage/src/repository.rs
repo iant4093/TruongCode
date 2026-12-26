@@ -79,7 +79,7 @@ pub use search_projection::{
 pub use session_delete::{DeleteReplacement, SessionDeleteReview};
 pub use timeline_projection::TimelineProjection;
 pub use tool_changes::{SavedChangeKey, SavedToolChange};
-pub use workers::{WorkerInventory, WorkerRecord};
+pub use workers::{WorkerHistory, WorkerInventory, WorkerLine, WorkerRecord};
 
 // Read-modify-write transactions reserve the writer slot before their
 // first SELECT. A deferred transaction upgrading a stale WAL snapshot

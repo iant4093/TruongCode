@@ -2760,6 +2760,24 @@ pub async fn open_in_editor(
         .await
 }
 
+/// Open only a complete text preview and its own active checkout together.
+#[tauri::command]
+pub(crate) async fn open_file_in_project<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::open_in::ProjectEditor,
+) -> Result<(), String> {
+    state
+        .inner()
+        .open_file_in_project(
+            request,
+            move || visible_main_document(&webview),
+            crate::open_in::prepare_project_editor,
+            crate::open_in::Prepared::launch_project,
+        )
+        .await
+}
+
 /// T27: read the system clipboard as text for the right-click **Paste** action.
 ///
 /// WKWebView cannot read the clipboard from frontend JS, so the host runs the

@@ -160,11 +160,24 @@ impl Host {
         if !self.state.prompt_available() {
             return false;
         }
+        // Snapshot the already reviewed row as this menu opens. A later
+        // edit, navigation or partial paint must not grant a new choice.
+        let restore = if key.code == KeyCode::Char('/')
+            && key.modifiers.is_empty()
+            && key.kind == KeyEventKind::Press
+        {
+            self.state
+                .visible_timeline_review()
+                .filter(|r| r.visible && r.page.complete() && r.can_search() && r.actions.is_none())
+                .and_then(|r| r.source.restore_action(&self.state))
+        } else {
+            None
+        };
         let choice = match self
             .state
             .timeline_menu_mut()
             .and_then(|menu| menu.review.as_mut())
-            .map(|review| review.filter_key(key))
+            .map(|review| review.filter_key(key, restore))
         {
             Some(Route::Consumed) => return true,
             Some(Route::Choose(action)) => Some(action),
@@ -199,7 +212,13 @@ impl Host {
                     .is_some_and(|r| r.fork.is_none() && r.source.message.is_some());
         let confirm = menu.review.is_some() && DirectoryCopy::confirms(key);
         let rewind = matches!(choice, Some(MessageAction::Undo | MessageAction::Rewind));
-        if !open && !jump && !fork && !confirm && !rewind {
+        if !open
+            && !jump
+            && !fork
+            && !confirm
+            && !rewind
+            && !matches!(choice, Some(MessageAction::Restore { .. }))
+        {
             return false;
         }
         if key.kind != KeyEventKind::Press {
@@ -222,6 +241,29 @@ impl Host {
                 NoticeKind::Warning,
                 "Timeline changed or unavailable. No action taken.",
             );
+            return true;
+        }
+        if let Some(MessageAction::Restore { message, created }) = choice {
+            let saved = source.restore_action(&self.state) == choice
+                && self.prompt_owner(self.session_id).is_some_and(|owner| {
+                    self.runtime
+                        .repository
+                        .matches_saved_prompt(&owner, message, created, &source.text)
+                        .is_ok_and(|valid| valid)
+                })
+                && self.timeline_revision_current();
+            let draft = saved.then(|| source.text.clone());
+            self.state.close_overlay();
+            self.state.suppress_repeat = true;
+            if let Some(text) = draft {
+                self.unsent_rewind_prompt(&text);
+                self.state.picker_barrier = true;
+            } else {
+                self.state.push_notice(
+                    NoticeKind::Warning,
+                    "Could not restore that prompt. Your draft was kept.",
+                );
+            }
             return true;
         }
         if rewind {

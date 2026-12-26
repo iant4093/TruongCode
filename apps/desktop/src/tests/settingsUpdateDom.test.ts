@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, WorkspaceSnapshot } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
+import { STARTUP_UPDATE_CHECK } from '../lib/appVersionCheck';
 import { saveQueueStore } from '../lib/followups';
 import { MESSAGE_ID, SESSION_ID, SESSION_ID_2, snapshot, userMessage } from './fixtures';
 
@@ -88,6 +89,7 @@ async function mount(overrides: Partial<WorkspaceSnapshot> = {}) {
   });
   await act(async () => root.render(createElement(App)));
   await act(async () => { await vi.dynamicImportSettled(); });
+  return workspace;
 }
 
 afterEach(() => {
@@ -95,10 +97,106 @@ afterEach(() => {
   container.remove();
   Element.prototype.scrollIntoView = scroll;
   localStorage.clear();
+  sessionStorage.clear();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   expect(host.invoke.mock.calls.some(([name]) =>
     ['new_session', 'load_session', 'send_prompt', 'steer_prompt', 'cancel_turn', 'reply_permission',
       'terminal_close', 'stop_session_worker'].includes(name))).toBe(false);
+});
+
+const optIn = '.update-card [role="switch"][aria-label="Check for updates at startup"]';
+const notice = '.toast-action[aria-label="Review update to TruongCode v3.0.8"]';
+function enableStartup(enabled = true) {
+  vi.stubGlobal('__TAURI_INTERNALS__', {
+    metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+  });
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  if (enabled) localStorage.setItem(STARTUP_UPDATE_CHECK, 'on');
+}
+
+it('saves only the device preference and starts no check when opting in from About', async () => {
+  enableStartup(false);
+  await mount();
+  await open();
+  await about();
+  expect(get(optIn)?.getAttribute('aria-checked')).toBe('false');
+  const failed = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw Error('storage details'); });
+  await click(optIn);
+  expect(get(optIn)?.getAttribute('aria-checked')).toBe('false');
+  expect(get('.update-card')?.textContent).toContain('Could not save this choice');
+  expect(get('.update-card')?.textContent).not.toContain('storage details');
+  failed.mockRestore();
+  await click(optIn);
+  expect(localStorage.getItem(STARTUP_UPDATE_CHECK)).toBe('on');
+  await click('#settings-tab-preferences');
+  await about();
+  expect(get(optIn)?.getAttribute('aria-checked')).toBe('true');
+  await click(optIn);
+  expect(localStorage.getItem(STARTUP_UPDATE_CHECK)).toBeNull();
+  expect(host.check).not.toHaveBeenCalled();
+  expect(host.install).not.toHaveBeenCalled();
+});
+
+it('reveals the reviewed version without installing, navigating away from a prompt or exposing drafts', async () => {
+  enableStartup();
+  await mount();
+  expect(host.invoke.mock.calls.filter(([name]) => name === 'check_update_feed')).toEqual([['check_update_feed']]);
+  const field = get<HTMLTextAreaElement>('.composer-input')!;
+  await edit('.composer-input', 'Private draft');
+  expect(document.activeElement).toBe(field);
+  expect(get(notice)).not.toBeNull();
+  expect(get('.toast-stack')?.textContent ?? '').not.toContain('Local fixture');
+  await click(notice);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(get(notice)).toBeNull();
+  expect(get('#settings-tab-about')?.getAttribute('aria-selected')).toBe('true');
+  expect(get(offer)).not.toBeNull();
+  expect(get(restart)).toBeNull();
+  await click(offer);
+  expect(get('.update-work')?.textContent).toContain('1 draft to review');
+  expect(get('.update-card')?.textContent).not.toContain('Private draft');
+  expect(get<HTMLButtonElement>(restart)?.disabled).toBe(true);
+  expect(host.check).toHaveBeenCalledTimes(1);
+  expect(host.install).not.toHaveBeenCalled();
+});
+
+it('does not restore a late offer after the user turned off startup checks', async () => {
+  enableStartup();
+  let finish!: (value: unknown) => void;
+  host.check.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await mount();
+  await open();
+  await about();
+  await click(optIn);
+  await click(optIn);
+  await act(async () => { finish({ available: true, version: '3.0.8' }); });
+  expect(get(notice)).toBeNull();
+  expect(get(offer)).toBeNull();
+  expect(host.check).toHaveBeenCalledTimes(1);
+  await click(check);
+  expect(host.check).toHaveBeenCalledTimes(2);
+  expect(get(offer)).not.toBeNull();
+});
+
+it('waits for the native refresh to confirm that a background turn is idle', async () => {
+  enableStartup();
+  const workspace = await mount({ running_session_id: SESSION_ID_2, running_session_ids: [SESSION_ID_2] });
+  expect(host.check).not.toHaveBeenCalled();
+  // The first bootstrap can still be busy after the event. Only the
+  // native retry that observes the released run may trigger the check.
+  await act(async () => {
+    host.event!({ payload: { type: 'turn_finished', session_id: SESSION_ID_2, reason: 'completed', steps: 1 } });
+  });
+  expect(host.check).not.toHaveBeenCalled();
+  workspace.running_session_id = null;
+  workspace.running_session_ids = [];
+  await act(async () => {
+    await vi.waitFor(() =>
+      expect(host.invoke.mock.calls.filter(([name]) => name === 'bootstrap').length).toBeGreaterThanOrEqual(3));
+  });
+  expect(host.check).toHaveBeenCalledTimes(1);
+  expect(host.install).not.toHaveBeenCalled();
 });
 
 it('retires a confirmation across Settings tabs and a return to the chat, even in the same commit', async () => {

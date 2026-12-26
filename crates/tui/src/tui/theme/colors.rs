@@ -37,6 +37,7 @@ impl ColorMode {
 pub(crate) struct LaunchColors {
     pub(crate) choice: Option<ColorMode>,
     no_color: bool,
+    pub(in crate::tui) interactive: bool,
 }
 
 impl LaunchColors {
@@ -48,7 +49,16 @@ impl LaunchColors {
         Self {
             choice: None,
             no_color: value.is_some_and(|v| !v.is_empty()),
+            interactive: false,
         }
+    }
+
+    /// NO_COLOR controls palette alone in off-screen views. Reflow
+    /// prompts for automatic monochrome only in the terminal event loop.
+    /// An explicit monochrome layout applies to previews as well.
+    pub(in crate::tui) fn compact_chrome(self, saved: ColorMode) -> bool {
+        self.monochrome(saved)
+            && (self.interactive || self.choice.unwrap_or(saved) == ColorMode::Never)
     }
 
     pub(in crate::tui) fn monochrome(self, saved: ColorMode) -> bool {

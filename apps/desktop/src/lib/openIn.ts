@@ -10,6 +10,18 @@ export const SYSTEM_EDITOR_ID = 'system';
 
 /** Editor ids this build can open a workspace file/folder in (matches `open_in.rs`). */
 export const OPEN_IN_EDITOR_IDS = ['system', 'vscode', 'cursor', 'zed', 'sublime'] as const;
+export type ExternalEditorId = Exclude<typeof OPEN_IN_EDITOR_IDS[number], 'system'>;
+export const EDITOR_NAMES: Record<ExternalEditorId, string> = {
+  vscode: 'VS Code', cursor: 'Cursor', zed: 'Zed', sublime: 'Sublime Text',
+};
+
+export function isExternalEditor(id: unknown): id is ExternalEditorId {
+  return typeof id === 'string' && Object.hasOwn(EDITOR_NAMES, id);
+}
+
+// The preference belongs to a particular visible inventory. Menus and their
+// callbacks must keep using that same snapshot, even across a Settings edit.
+export type EditorOption = OpenInEditor & { readonly preferred?: true };
 
 /**
  * Shown until `open_in_editors` resolves (or when the host call fails): the
@@ -59,12 +71,28 @@ export function offeredEditors(editors: readonly OpenInEditor[]): OpenInEditor[]
 }
 
 /**
- * Default editor for the primary "Open in editor" action: the first installed
- * IDE in allowlist order (VS Code → Cursor → Zed → Sublime Text), falling back
- * to the system default handler, even if detection failed.
+ * Use the chosen installed IDE. Automatic picks the first installed IDE in
+ * allowlist order, falling back to the system default if detection failed.
  */
-export function defaultOpenInEditor(editors: readonly OpenInEditor[]): string {
-  for (const id of ['vscode', 'cursor', 'zed', 'sublime'] as const) {
+export function defaultOpenInEditor(editors: readonly EditorOption[]): string {
+  return preferredEditor(editors)?.id ?? automaticEditor(editors);
+}
+
+function preferredEditor(editors: readonly EditorOption[]) {
+  return editors.find((entry) => entry.preferred && entry.available && isExternalEditor(entry.id));
+}
+
+/** Only the displayed default can open a file together with its project.
+ * Do not quietly substitute another IDE if that editor lacks this action. */
+export function projectEditor(editors: readonly OpenInEditor[]) {
+  const id = defaultOpenInEditor(editors);
+  return (id === 'vscode' || id === 'cursor' || id === 'zed') &&
+    editors.filter((editor) => editor.id === id).length === 1 ? id : null;
+}
+
+export function automaticEditor(editors: readonly OpenInEditor[]): string {
+  for (const id of OPEN_IN_EDITOR_IDS) {
+    if (id === SYSTEM_EDITOR_ID) continue;
     if (editors.some((editor) => editor.id === id && editor.available)) return id;
   }
   return SYSTEM_EDITOR_ID;
@@ -206,7 +234,7 @@ export function quickOpenMenuSections(options: QuickOpenMenuOptions): MenuSectio
         },
         {
           id: 'file-open-editor',
-          label: 'Open in editor',
+          label: preferredEditor(options.editors) ? quickOpenEditorLabel(options.editors) : 'Open in editor',
           description:
             defaultId === SYSTEM_EDITOR_ID
               ? 'Open in the system default editor'

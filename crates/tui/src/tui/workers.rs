@@ -1,5 +1,6 @@
-//! The worker picker stores only verified metadata. Cancellation handles
-//! and the authority to load a session never enter a rendered frame.
+//! The worker picker lists only verified metadata. Opening a bounded
+//! text snapshot needs a separate action from the details screen.
+//! Cancellation handles and session authority never enter the display.
 use super::{AppState, Effect, NoticeKind, Overlay};
 use crate::tui::completions::{BuiltinCommand, SlashCommandKind};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -13,6 +14,7 @@ pub(in crate::tui) enum Action {
     List,
     Open(Uuid),
     Inspect(Uuid),
+    History(Uuid),
     Stop(Uuid),
 }
 
@@ -38,6 +40,23 @@ pub(in crate::tui) struct Details {
     pub(in crate::tui) descendants: usize,
     pub(in crate::tui) running: usize,
     pub(in crate::tui) unknown: usize,
+    pub(in crate::tui) history: Option<History>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::tui) struct History {
+    pub(in crate::tui) lines: Vec<(&'static str, zeroize::Zeroizing<String>)>,
+    pub(in crate::tui) limited: bool,
+    pub(in crate::tui) from_bottom: usize,
+    pub(in crate::tui) max: usize,
+}
+
+impl std::fmt::Debug for History {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("History")
+            .field("count", &self.lines.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +137,7 @@ impl Menu {
             descendants: 0,
             running: 0,
             unknown: 0,
+            history: None,
         };
         // Inventory guarantees parent-first order, including a truncated
         // prefix. Count only verified descendants, not siblings or events.
@@ -147,6 +167,14 @@ impl Menu {
         self.disarm();
         let delta = if page { self.page.max(1) } else { 1 };
         if let Some(details) = &mut self.details {
+            if let Some(history) = &mut details.history {
+                history.from_bottom = if down {
+                    history.from_bottom.saturating_sub(delta)
+                } else {
+                    history.from_bottom.saturating_add(delta).min(history.max)
+                };
+                return;
+            }
             details.offset = if down {
                 details
                     .offset
@@ -264,6 +292,17 @@ impl AppState {
             return Vec::new();
         }
         if press && (plain && key.code == KeyCode::Esc || cancel) {
+            if !cancel
+                && menu
+                    .details
+                    .as_mut()
+                    .and_then(|d| d.history.take())
+                    .is_some()
+            {
+                menu.pending = None;
+                menu.disarm();
+                return Vec::new();
+            }
             if !cancel && menu.details.take().is_some() {
                 menu.pending = None;
                 menu.disarm();
@@ -297,6 +336,26 @@ impl AppState {
             menu.selected = 0;
             menu.disarm();
             return Vec::new();
+        }
+        if let Some(details) = &mut menu.details {
+            if details.history.is_some() {
+                if plain && key.code == KeyCode::Tab {
+                    details.history = None;
+                    menu.disarm();
+                    return Vec::new();
+                }
+                if plain && key.code == KeyCode::F(5) {
+                    let id = details.id;
+                    return menu.action(Action::History(id));
+                }
+                // Do not let a key in the text viewer open a session
+                // or arm a stop request for a worker in the background.
+                return Vec::new();
+            }
+            if plain && key.code == KeyCode::Char('t') {
+                let id = details.id;
+                return menu.action(Action::History(id));
+            }
         }
         if plain && key.code == KeyCode::F(5) {
             let action = menu

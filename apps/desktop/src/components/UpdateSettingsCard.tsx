@@ -3,7 +3,7 @@
 // download, signature verification, install lock and relaunch; this component
 // renders the pure `UpdateState` reducer from `lib/update.ts` and adds an inline
 // restart confirmation (installing cancels any active turn).
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   CircleAlert,
@@ -28,6 +28,7 @@ import { Badge, Spinner } from './ui';
 export const RELEASES_URL = 'https://github.com/iant4093/TruongCode/releases';
 
 export function UpdateSettingsCard({
+  children,
   appVersion,
   update,
   busy,
@@ -36,6 +37,7 @@ export function UpdateSettingsCard({
   onCancelInstall,
   onConfirmInstall,
 }: {
+  children?: ReactNode;
   appVersion: string | null;
   update: UpdateState;
   /** True while an agent turn is running (it would be cancelled by a restart). */
@@ -135,6 +137,8 @@ export function UpdateSettingsCard({
             </button>
           </div>
         </div>
+
+        {children}
 
         {linkError && (
           <div className="error-banner update-banner" role="alert">

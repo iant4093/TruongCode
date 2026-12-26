@@ -14,6 +14,8 @@ mod auth_picker;
 #[path = "mini_terminal/debug_channel.rs"]
 mod debug_channel;
 
+#[path = "mini_terminal/compact_prompts.rs"]
+mod compact_prompts;
 #[path = "mini_terminal/composer_drag.rs"]
 mod composer_drag;
 
@@ -46,10 +48,13 @@ mod failure;
 mod fence;
 #[path = "mini_terminal/image_captions.rs"]
 mod image_captions;
+#[path = "mini_terminal/keyboard.rs"]
+mod keyboard;
 #[path = "mini_terminal/launch_chat.rs"]
 mod launch_chat;
 #[path = "mini_terminal/launch_session.rs"]
 mod launch_session;
+
 #[path = "mini_terminal/leader_editor.rs"]
 mod leader_editor;
 #[path = "mini_terminal/link_references.rs"]
@@ -88,6 +93,8 @@ mod proposal;
 mod reply_link;
 #[path = "mini_terminal/run_progress.rs"]
 mod run_progress;
+#[path = "mini_terminal/session_listing.rs"]
+mod session_listing;
 #[path = "mini_terminal/settings_keys.rs"]
 mod settings_keys;
 #[path = "mini_terminal/shell_rows.rs"]
@@ -117,6 +124,9 @@ mod usage;
 mod version;
 #[path = "mini_terminal/wizard.rs"]
 mod wizard;
+#[path = "mini_terminal/worker_history.rs"]
+mod worker_history;
+
 #[path = "mini_terminal/worker_mentions.rs"]
 mod worker_mentions;
 

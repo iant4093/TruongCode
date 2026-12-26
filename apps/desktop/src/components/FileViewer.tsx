@@ -101,7 +101,7 @@ import {
 import type {
   OpenedDefinition, OpenInEditor, PermissionRequest, WorkspaceFileContent, WorkspaceMedia, workspaceFileLocations,
 } from '../contract';
-import { readWorkspaceMedia, workspaceFileStat } from '../contract';
+import { readWorkspaceMedia, validNativeTicket, workspaceFileStat } from '../contract';
 import { copyFilePath, filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
 import { visibleWorkspacePath } from '../lib/visiblePath';
 import { saveCopyAction } from '../lib/fileCopy';
@@ -171,6 +171,8 @@ import {
 } from '../lib/files';
 import {
   defaultOpenInEditor,
+  EDITOR_NAMES,
+  projectEditor,
   editorIdFromMenuId,
   editorMenuId,
   openInButtonLabel,
@@ -280,6 +282,7 @@ export function FileViewer({
   watchEvent,
   initialWatchSeq,
   onOpenInEditor,
+  onOpenFileAndProject,
   onReveal,
   onOpenFile,
   fileContext,
@@ -339,6 +342,7 @@ export function FileViewer({
   initialWatchSeq?: number;
   /** Open the loaded file in an editor (`null` = the host's default choice). */
   onOpenInEditor: (path: string, editorId: string | null) => void;
+  onOpenFileAndProject?: (file: WorkspaceFileContent, editorId: string) => void;
   /** Reveal the loaded file in Finder / File Explorer / the file manager. */
   onReveal: (path: string) => void;
   /** T59: open a workspace-relative link from a Markdown preview in the viewer. */
@@ -1210,6 +1214,28 @@ export function FileViewer({
       };
     }
     const sections = toContextSections(specs, icons, handlers);
+    const group = sections.find(section => section.id === 'editors');
+    const ticket = file?.copy_ticket;
+    const project = group && onOpenFileAndProject && currentFile && paths && tabs && file &&
+      visibleWorkspacePath(tabs.tabs.workspace, paths.relative) && validNativeTicket(ticket) &&
+      !file.binary && !file.truncated && !file.office && Number.isSafeInteger(file.size) &&
+      file.size >= 0 && file.size <= 512 * 1024 && current() && available() ? projectEditor(editors) : null;
+    if (group && project && file && onOpenFileAndProject) {
+      let used = false;
+      group.items.push({
+        id: 'open-file-in-project', label: `Open file and project in ${EDITOR_NAMES[project]}`, icon: FolderOpen,
+        description: 'Open the current workspace folder and this file together',
+        onSelect: () => {
+          if (used || !dispatch() || !current() || !available()) return;
+          used = true;
+          anchor.focus({ preventScroll: true });
+          restore?.();
+          if (document.activeElement === anchor && current() && available() && file.copy_ticket === ticket) {
+            onOpenFileAndProject(file, project);
+          }
+        },
+      });
+    }
     const system = sections.find(section => section.id === 'system');
     const show = system && onShowInFiles && currentFile && paths && tabs &&
       visibleWorkspacePath(tabs.tabs.workspace, paths.relative) && current() && available();
@@ -1227,13 +1253,13 @@ export function FileViewer({
       });
     }
     showContextMenu({
-      x: Math.round(rect.right - 220),
+      x: Math.round(rect.right - (project ? 258 : 220)),
       y: Math.round(rect.bottom + 4),
       label: copy.length ? 'File actions' : 'Open in options',
       menuId: 'file-viewer-open-in-menu',
       testId: 'context-menu-open-in',
-      width: 236,
-      estimatedHeight: 220 + (show ? 38 : 0) + (copy[0]?.items.length ?? 0) * 38 +
+      width: project ? 274 : 236,
+      estimatedHeight: 220 + (project ? 38 : 0) + (show ? 38 : 0) + (copy[0]?.items.length ?? 0) * 38 +
         (specs.find((s) => s.id === 'terminals')?.items.length ?? 0) * 36,
       anchor,
       fallbackFocus: closeRef.current,

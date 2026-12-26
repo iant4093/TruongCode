@@ -378,6 +378,7 @@ impl ReviewScreen {
 }
 
 pub(in crate::tui) mod attachment_pointer;
+mod attachment_review;
 mod background_pointer;
 pub(in crate::tui) mod composer_pointer;
 pub(in crate::tui) mod paste_pointer;
@@ -985,7 +986,7 @@ impl Host {
     pub(crate) async fn submit_piped(&mut self, text: String, piped_bytes: usize) {
         if self.state.needs_command_review(&text)
             || self.state.direct_prompt_warning(&text).is_some()
-            || super::attachments::recording_command(&text).is_some()
+            || super::attachments::attachment_command(&text).is_some()
             || self.state.worker_parent.is_some()
         {
             self.state.push_notice(NoticeKind::Warning,"Mini did not send a command from redirected input. Enter commands directly in the terminal.");
@@ -1012,12 +1013,12 @@ impl Host {
 
     async fn submit_launch(&mut self, prompt: &str, reviewed: bool) {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        if super::attachments::recording_command(prompt).is_some()
+        if super::attachments::attachment_command(prompt).is_some()
             || self.state.pending_files.has_recordings()
         {
             self.state.push_notice(
                 NoticeKind::Warning,
-                "Use /attach in the terminal to stage recordings, then press Enter to send.",
+                "Type /attach and one path directly in the terminal, then press Enter to stage a file.",
             );
             return;
         }
@@ -1361,6 +1362,7 @@ impl Host {
             Overlay::Media(menu) if menu.removing() => !menu.confirmation_visible,
             Overlay::TurnRedo(menu) => menu.screen.is_none(),
             Overlay::DirectoryCopy(menu) => menu.screen.is_none(),
+            Overlay::AttachmentReview(menu) => menu.screen.is_none(),
             Overlay::Jobs(menu) => menu.output.is_some() && menu.screen.is_none(),
             Overlay::Credentials(form) => !form.visible,
             Overlay::Export(menu) => {
@@ -1430,6 +1432,7 @@ impl Host {
             .debug
             .startup_bar(std::env::var_os("OPENCODE_CHANNEL").as_deref());
         let mut preferences = super::display::live::Watch::new();
+        let keyboard = super::terminal::keyboard::Keyboard::detect();
         let mut terminals = tokio::time::interval(Duration::from_millis(33));
         terminals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut live = tokio::time::interval(TICK_INTERVAL);
@@ -1499,6 +1502,7 @@ impl Host {
                 false
             };
             if dirty && !buffered {
+                self.state.colors.interactive = true;
                 colors.apply(self.state.colors, self.state.view.colors);
                 self.prepare_file_search(true);
                 self.refresh_worker_launches();
@@ -1528,6 +1532,9 @@ impl Host {
                 } else {
                     false
                 };
+                // Mini may just have changed screens. Kitty keeps a
+                // separate keyboard stack for each screen.
+                keyboard.sync(terminal.backend_mut(), self.state.monochrome())?;
                 let mut startup_ready = false;
                 if native {
                     self.state.debug.mark_local_bar(false);
@@ -1761,6 +1768,11 @@ impl Host {
                             }
                             if let Overlay::DirectoryCopy(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
+                            }
+                            if let Overlay::AttachmentReview(menu) = &mut self.state.overlay {
+                                if menu.screen != Some(terminal.size()?) {
+                                    menu.screen = None;
+                                }
                             }
                             // A key can arrive before the terminal's resize event.
                             if let Overlay::Goal(menu) = &mut self.state.overlay {
@@ -2652,6 +2664,9 @@ impl Host {
             if let Overlay::DirectoryCopy(menu) = &mut self.state.overlay {
                 menu.disarm();
             }
+            if let Overlay::AttachmentReview(menu) = &mut self.state.overlay {
+                menu.screen = None;
+            }
             if let Overlay::Export(menu) = &mut self.state.overlay {
                 menu.screen = None;
                 menu.armed = None;
@@ -2736,6 +2751,7 @@ impl Host {
             }
         }
         if matches!(event, Event::FocusLost) {
+            self.state.close_attachment_review();
             // A buffered acceptance of a dismissed result must not send
             // the draft that was hidden underneath the list.
             if matches!(self.state.overlay, Overlay::Navigation { .. })
@@ -2872,6 +2888,28 @@ impl Host {
             self.state.selection.clear();
             if self.state.debug_input(&event, interrupted) {
                 return true;
+            }
+        }
+        if matches!(self.state.overlay, Overlay::AttachmentReview(_)) {
+            // A modal attachment review never shares Ctrl+Y with clipboard
+            // actions, and clicks cannot activate the transcript behind it.
+            if clipboard || selected || !self.state.prompt_available() {
+                self.state.selection.clear();
+                self.state.close_attachment_review();
+                return true;
+            }
+            match &event {
+                Event::Key(key)
+                    if key.modifiers == crossterm::event::KeyModifiers::CONTROL
+                        && matches!(key.code, crossterm::event::KeyCode::Char('y' | 'Y')) =>
+                {
+                    if key.kind == crossterm::event::KeyEventKind::Press {
+                        Box::pin(self.confirm_attachment_review()).await;
+                    }
+                    return true;
+                }
+                Event::Mouse(_) => return false,
+                _ => {}
             }
         }
         if clipboard
@@ -3180,6 +3218,9 @@ impl Host {
                         }
                         Effect::ReviewInterruption(session) if direct_key => {
                             self.review_interruption(session);
+                        }
+                        Effect::ReviewAttachment(session) if direct_key => {
+                            Box::pin(self.review_attachment(session)).await;
                         }
                         Effect::ShowStatus if show_folder => Box::pin(self.status_from_key()).await,
                         Effect::PasteClipboard(session)
@@ -3654,6 +3695,7 @@ impl Host {
                 | Overlay::TurnRedo(_)
                 | Overlay::PendingSteers(_)
                 | Overlay::DirectoryCopy(_)
+                | Overlay::AttachmentReview(_)
                 | Overlay::ToolOutput(_)
         ) && !matches!(effect, Effect::Quit | Effect::CancelTurn)
         {
@@ -3965,6 +4007,7 @@ impl Host {
             // Only handle_terminal_event carries proof of a physical key.
             Effect::AsideAnswer(_)
             | Effect::CopyDirectory(_)
+            | Effect::ReviewAttachment(_)
             | Effect::PendingSteer(_)
             | Effect::ReviewInterruption(_)
             | Effect::ReviewTurnRedo(_) => {}
@@ -4029,33 +4072,31 @@ impl Host {
             Effect::PasteImage { session, slash } => {
                 self.start_clipboard(session, slash, super::clipboard::image::read);
             }
-            Effect::AttachFile { session, path } => {
-                if self.session_id == session
-                    && !self.state.busy
-                    && !crate::cli::attachments::recording_path(&path)
-                {
-                    Box::pin(self.stage_attachment(path)).await;
-                }
+            Effect::AttachFile {
+                session,
+                command,
+                batch,
             }
-            Effect::AttachRecording {
+            | Effect::AttachRecording {
                 session,
                 command,
                 batch,
             } => {
-                if let Some(path) = self
-                    .state
-                    .recording_selection(session, command)
-                    .filter(|_| {
-                        self.state.pending_files.batch_id() == batch
-                            && self.runtime.workspace_root == self.state.workspace_root
-                            && self.prompt_owner(session).is_some()
-                    })
+                let recording = matches!(effect, Effect::AttachRecording { .. });
+                if let Some(path) =
+                    self.state
+                        .attachment_selection(session, command)
+                        .filter(|path| {
+                            self.state.pending_files.batch_id() == batch
+                                && recording == crate::cli::attachments::recording_path(path)
+                                && self.directory_owner()
+                        })
                 {
                     Box::pin(self.stage_attachment(path)).await;
                 } else {
                     self.state.push_notice(
                         NoticeKind::Warning,
-                        "Recording selection changed. Use /attach again.",
+                        "Attachment selection changed. Retype /attach and the path.",
                     );
                 }
             }
@@ -5073,6 +5114,7 @@ impl Host {
                     | Overlay::Aside(_)
                     | Overlay::Goal(_)
                     | Overlay::DirectoryCopy(_)
+                    | Overlay::AttachmentReview(_)
                     | Overlay::ToolOutput(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Todos(_)
@@ -6779,6 +6821,7 @@ impl Host {
                         | Overlay::TurnRedo(_)
                         | Overlay::PendingSteers(_)
                         | Overlay::DirectoryCopy(_)
+                        | Overlay::AttachmentReview(_)
                         | Overlay::ToolOutput(_)
                 ) {
                     self.deferred_shell = Some(session_id);

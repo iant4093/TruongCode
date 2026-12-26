@@ -1108,7 +1108,7 @@ async fn dispatch(
             result
         }
         Command::References { json } => references::list(json),
-        Command::Sessions(args) => sessions_command(args, false).await,
+        Command::Sessions(args) => sessions_command(args, SessionInventory::Global).await,
         Command::Session(args) => session::command(args).await,
         Command::Artifact(args) => artifact::command(args),
         Command::Stats(args) => stats::command(args),
@@ -2419,7 +2419,17 @@ fn print_json_listing(value: &impl Serialize) -> Result<i32, CliError> {
     print_listing(|out| writeln!(out, "{json}"))
 }
 
-async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i32, CliError> {
+enum SessionInventory {
+    Global,
+    Workspace,
+    /// Only an explicit session list -n or --max-count, never --limit.
+    CountedWorkspace,
+}
+
+async fn sessions_command(
+    args: SessionsArgs,
+    inventory: SessionInventory,
+) -> Result<i32, CliError> {
     use opencode_storage::recall::RecallRange;
 
     if args.sort == Some(SessionSort::Relevance) && args.search.is_none() {
@@ -2438,6 +2448,7 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
         Some(repository) => repository,
         None => SqliteRepository::open_in_memory()?,
     };
+    let workspace_only = !matches!(inventory, SessionInventory::Global);
     let archive = (args.archived || workspace_only).then_some(args.archived);
     let mut sessions = if args.search.is_some() && bounded {
         let workspace = archive.map(|_| normalize_path(&workspace_root));
@@ -2550,14 +2561,16 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
             }
         });
     }
-    if session_pager::enabled(&args) {
+    let direct =
+        matches!(inventory, SessionInventory::CountedWorkspace) && io::stdout().is_terminal();
+    if !direct && session_pager::enabled(&args) {
         drop(repository);
         return session_pager::show(
             &paths,
             sessions.iter().map(|s| session_pager::row(s, args.full)),
         );
     }
-    let table = format_sessions_table(&sessions, args.full);
+    let table = format_sessions_table(&sessions, args.full, direct.then_some(&paths));
     print_listing(|out| out.write_all(table.as_bytes()))
 }
 
@@ -2619,11 +2632,23 @@ fn display_session_id(id: Uuid, full: bool) -> String {
     }
 }
 
-fn format_sessions_table(sessions: &[SessionRecord], full: bool) -> String {
+fn format_sessions_table(
+    sessions: &[SessionRecord],
+    full: bool,
+    protected: Option<&ConfigPaths>,
+) -> String {
+    let check = protected.map(session_pager::row_check);
     let headers = ["ID", "MODE", "MODEL", "UPDATED", "TITLE"];
     let rows: Vec<Vec<String>> = sessions
         .iter()
         .map(|session| {
+            // Apply the same check as the pager before sizing any columns.
+            // A hidden row must reveal neither its ID nor its model width.
+            if check.as_ref().is_some_and(|allowed| {
+                !allowed(&session_pager::row(session, full)) || !allowed(&session.title)
+            }) {
+                return vec!["(private row)".to_owned()];
+            }
             vec![
                 display_session_id(session.id, full),
                 session.mode.as_str().to_owned(),

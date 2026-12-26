@@ -227,34 +227,39 @@ impl Composer {
 impl AppState {
     pub(in crate::tui) fn recall_prompt(
         &mut self,
-        next: bool,
+        key: crossterm::event::KeyEvent,
         protect: impl FnOnce() -> Result<ProtectedValues, &'static str>,
     ) {
+        use crossterm::event::{KeyCode, KeyEventKind};
+        let next = key.code == KeyCode::Down;
         if self.worker_parent.is_some()
             || !self.prompt_available()
             || !self.overlay.is_none()
-            || self.composer.history().is_empty()
             || (next && self.composer.history_pos.is_none())
         {
             return;
         }
-        let protected = match protect() {
-            Ok(value) => value,
-            Err(message) => {
-                self.push_notice(NoticeKind::Warning, message);
-                return;
-            }
+        let changed = if self.composer.history().is_empty() {
+            false
+        } else {
+            let protected = match protect() {
+                Ok(value) => value,
+                Err(message) => {
+                    self.push_notice(NoticeKind::Warning, message);
+                    return;
+                }
+            };
+            let redactor = protected.output_redactor();
+            self.composer.move_history(next, |text, local| {
+                local
+                    && !text.trim_start().starts_with(['/', '!'])
+                    && !text.chars().any(unsafe_character)
+                    && !opencode_core::agent::contains_background_result(text)
+                    && !text.lines().any(credentials::reserved)
+                    && !protected.contains(text)
+                    && (!redactor.is_active() || redactor.redact(text) == text)
+            })
         };
-        let redactor = protected.output_redactor();
-        let changed = self.composer.move_history(next, |text, local| {
-            local
-                && !text.trim_start().starts_with(['/', '!'])
-                && !text.chars().any(unsafe_character)
-                && !opencode_core::agent::contains_background_result(text)
-                && !text.lines().any(credentials::reserved)
-                && !protected.contains(text)
-                && (!redactor.is_active() || redactor.redact(text) == text)
-        });
         if changed {
             // A recalled @reference is literal text. Never arm completion,
             // a hidden review, an automatic file read or a slash command.
@@ -264,6 +269,14 @@ impl AppState {
             // that draft, including staged files. Drain buffered submission
             // shortcuts until the new selection has reached the terminal.
             self.picker_barrier |= !self.composer.is_empty() || self.has_files();
+        } else if key.code == KeyCode::Up
+            && key.kind == KeyEventKind::Press
+            && key.modifiers.is_empty()
+        {
+            // Projected vertical motion already handled multi-row drafts
+            // and selections. The first row of a wrapped draft can reach
+            // here only when its cursor is already at the source start.
+            self.move_to_draft_edge(false);
         }
     }
 }

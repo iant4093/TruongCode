@@ -655,6 +655,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             list_workspace_tree,
             open_in_editors,
             open_in_editor,
+            commands::open_file_in_project,
             open_in_terminal,
             reveal_in_file_manager,
             read_clipboard_text,

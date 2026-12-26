@@ -4905,6 +4905,11 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
   gap: 8px;
 }
 
+.update-card .settings-pref-row {
+  padding: 0;
+  border-bottom: 0;
+}
+
 .update-result {
   margin-top: 12px;
   padding-top: 12px;
@@ -12864,6 +12869,13 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   min-width: 0;
   max-width: 62%;
 }
+
+.settings-external-editor .settings-select { max-width: 100%; }
+.settings-view.is-compact .settings-external-editor {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.settings-view.is-compact .settings-external-editor .settings-pref-control { max-width: 100%; }
 
 .settings-view.is-compact :is(.settings-classification, .settings-language-switch) {
   display: grid;

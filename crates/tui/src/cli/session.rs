@@ -13,7 +13,7 @@ mod create;
 
 use super::{
     export_command, import_command, runtime, sessions_command, CliError, ExportArgs, ImportArgs,
-    SessionsArgs, EXIT_SUCCESS,
+    SessionInventory, SessionsArgs, EXIT_SUCCESS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -27,6 +27,7 @@ struct ListArgs {
     #[command(flatten)]
     options: SessionsArgs,
     /// Maximum rows after workspace and archive filtering. Defaults to 100 outside search.
+    /// An explicit count prints the table directly. Search still uses the pager.
     #[arg(short = 'n', long, conflicts_with = "limit", value_parser = clap::value_parser!(u32).range(1..))]
     max_count: Option<u32>,
     /// Output format. Defaults to a table.
@@ -147,7 +148,12 @@ pub(super) async fn command(args: SessionArgs) -> Result<i32, CliError> {
                 .max_count
                 .or(options.limit)
                 .or_else(|| options.search.is_none().then_some(100));
-            return sessions_command(options, true).await;
+            let inventory = if args.max_count.is_some() {
+                SessionInventory::CountedWorkspace
+            } else {
+                SessionInventory::Workspace
+            };
+            return sessions_command(options, inventory).await;
         }
         Operation::Lineage { id, json } => return lineage_command(id, json),
         Operation::Export(args) => return export_command(args).await,

@@ -9,6 +9,7 @@ pub(in crate::tui) enum Action {
     Fork,
     Undo,
     Rewind,
+    Restore { message: uuid::Uuid, created: i64 },
 }
 
 impl Action {
@@ -19,6 +20,7 @@ impl Action {
             Self::Fork => "Fork before prompt",
             Self::Undo => "Review turn undo",
             Self::Rewind => "Review permanent rewind",
+            Self::Restore { .. } => "Restore as draft",
         }
     }
 }
@@ -27,6 +29,7 @@ impl Action {
 pub(in crate::tui) struct Menu {
     pub(in crate::tui) query: String,
     pub(in crate::tui) index: usize,
+    restore: Option<Action>,
 }
 
 impl Menu {
@@ -40,6 +43,7 @@ impl Menu {
             Action::Rewind,
         ]
         .into_iter()
+        .chain(self.restore)
         .filter(move |action| action.label().to_ascii_lowercase().contains(&query))
     }
 
@@ -80,14 +84,17 @@ impl Review {
             && !self.paste_blocked
     }
 
-    pub(in crate::tui) fn filter_key(&mut self, key: KeyEvent) -> Route {
+    pub(in crate::tui) fn filter_key(&mut self, key: KeyEvent, restore: Option<Action>) -> Route {
         let ready = self.visible && self.page.complete() && self.can_search();
         let Some(menu) = &mut self.actions else {
             if key.code != KeyCode::Char('/') || !key.modifiers.is_empty() {
                 return Route::Shortcut;
             }
             if ready && key.kind == KeyEventKind::Press {
-                self.actions = Some(Menu::default());
+                self.actions = Some(Menu {
+                    restore,
+                    ..Menu::default()
+                });
                 self.visible = false;
             }
             return Route::Consumed;

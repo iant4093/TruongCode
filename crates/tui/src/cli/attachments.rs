@@ -84,6 +84,14 @@ pub(crate) struct ClipboardImage {
     size: usize,
 }
 
+/// File selection and byte validation happen off the input loop. Only the
+/// original attachment batch can accept the verified, bounded result.
+pub(crate) struct ReviewedFile {
+    batch: uuid::Uuid,
+    file: UserAttachment,
+    size: usize,
+}
+
 impl ClipboardImage {
     pub(crate) fn from_png(png: &[u8]) -> Result<Self, &'static str> {
         if png.len() > MAX_MESSAGE_IMAGE_BYTES || image_mime_for_bytes(png) != Some("image/png") {
@@ -258,16 +266,56 @@ impl PendingFiles {
     }
 
     pub(crate) fn append(&mut self, path: &Path) -> Result<(), CliError> {
+        if recording_path(path) {
+            if self.files.len() >= MAX_MESSAGE_ATTACHMENTS {
+                return Err(too_many());
+            }
+            return self.append_recording(path, self.remaining_budget().0.min(MAX_RECORDING_BYTES));
+        }
+        let (mime, limit) = self.image_or_document(path)?;
+        let bytes = read_bounded(path, limit)
+            .map_err(|error| CliError::Message(format!("cannot attach {path:?}: {error}")))?;
+        let file = Self::validate_file(path, mime, &bytes)?;
+        self.stage(file, bytes.len());
+        Ok(())
+    }
+
+    /// Read only a previously authorized handle. No path is reopened and
+    /// no attachment is staged until the host has rechecked the review.
+    pub(crate) fn prepare_review(
+        &self,
+        path: &Path,
+    ) -> Option<impl FnOnce(&File) -> Option<ReviewedFile> + Send + 'static> {
+        let (mime, limit) = self.image_or_document(path).ok()?;
+        let batch = self.batch;
+        let path = path.to_owned();
+        Some(move |file: &File| {
+            let bytes = read_opened(file, limit).ok()?;
+            Some(ReviewedFile {
+                batch,
+                file: Self::validate_file(&path, mime, &bytes).ok()?,
+                size: bytes.len(),
+            })
+        })
+    }
+
+    pub(crate) fn accept_review(&mut self, result: ReviewedFile) -> bool {
+        if self.batch != result.batch {
+            return false;
+        }
+        self.stage(result.file, result.size);
+        true
+    }
+
+    pub(crate) fn image_or_document(&self, path: &Path) -> Result<(&'static str, usize), CliError> {
         if self.files.len() >= MAX_MESSAGE_ATTACHMENTS {
             return Err(too_many());
         }
         let (remaining, image_remaining, images) = self.remaining_budget();
-        if recording_path(path) {
-            return self.append_recording(path, remaining.min(MAX_RECORDING_BYTES));
-        }
         let invalid =
             |message: &str| CliError::Message(format!("cannot attach {path:?}: {message}"));
         let mime = media_type(path)
+            .filter(|mime| recording_kind(mime).is_none())
             .ok_or_else(|| invalid("expected a PNG, JPEG, WebP, GIF, PDF, audio or video file"))?;
         let limit = if mime == PDF_MEDIA_TYPE {
             MAX_DOCUMENT_BYTES
@@ -279,30 +327,33 @@ impl PendingFiles {
             }
             MAX_MESSAGE_IMAGE_BYTES.min(image_remaining)
         };
-        let bytes = read_bounded(path, limit.min(remaining))
-            .map_err(|error| invalid(&error.to_string()))?;
+        Ok((mime, limit.min(remaining)))
+    }
+
+    fn validate_file(path: &Path, mime: &str, bytes: &[u8]) -> Result<UserAttachment, CliError> {
+        let invalid =
+            |message: &str| CliError::Message(format!("cannot attach {path:?}: {message}"));
         let name = path.file_name().and_then(|s| s.to_str());
         let attachment = if mime == PDF_MEDIA_TYPE {
-            if !is_pdf_bytes(&bytes) {
+            if !is_pdf_bytes(bytes) {
                 return Err(invalid("missing a valid PDF header"));
             }
             UserAttachment::Document(DocumentAttachment {
                 media_type: mime.to_owned(),
-                data: encode_base64(&bytes),
+                data: encode_base64(bytes),
                 name: Some(sanitize_document_name(name)),
             })
         } else {
-            if image_mime_for_bytes(&bytes) != Some(mime) {
+            if image_mime_for_bytes(bytes) != Some(mime) {
                 return Err(invalid("image data does not match the file extension"));
             }
             UserAttachment::Image(ImageAttachment {
                 media_type: mime.to_owned(),
-                data: encode_base64(&bytes),
+                data: encode_base64(bytes),
                 name: sanitize_image_name(name),
             })
         };
-        self.stage(attachment, bytes.len());
-        Ok(())
+        Ok(attachment)
     }
 
     // No filesystem path or file contents in diagnostics. Reuse the

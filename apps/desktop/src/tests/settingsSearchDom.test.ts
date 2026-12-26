@@ -23,8 +23,14 @@ it('indexes each real settings page and groups partial keyword matches', () => {
   expect(searchSettings('test search')[0]?.[0]?.label).toBe('Test search');
   expect(searchSettings('sidebar')[0]?.[0]?.label).toBe('Sidebar');
   expect(searchSettings('return tomorrow')[0]?.[0]).toMatchObject({ tab: 'preferences', label: 'Snooze tabs' });
+  for (const query of ['default external editor', 'open in VS Code', 'sublime text', 'cursor editor', 'zed ide']) {
+    expect(searchSettings(query)[0]?.[0]).toMatchObject({ tab: 'preferences', label: 'Default external editor' });
+  }
   expect(searchSettings('exa key')[0]?.[0]?.label).toBe('Web search');
   expect(searchSettings('model title')[0]?.[0]?.label).toBe('Title generation model');
+  for (const query of ['startup updates', 'automatic check', 'check at launch', 'Check for updates at startup']) {
+    expect(searchSettings(query)[0]?.[0]).toMatchObject({ tab: 'about', label: 'Updates' });
+  }
   expect(searchSettings('---')).toEqual([]);
   expect(searchSettings('private-token-value')).toEqual([]);
 });

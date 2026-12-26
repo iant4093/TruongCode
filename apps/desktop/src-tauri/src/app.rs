@@ -6567,6 +6567,16 @@ impl AppRuntime {
         prepare: impl FnOnce(&Path) -> Result<P, String> + Send + 'static,
         launch: impl FnOnce(P) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
+        self.dispatch_bound_open_in(workspace, prepare, move |plan, _| launch(plan))
+            .await
+    }
+
+    async fn dispatch_bound_open_in<P: Send + 'static, T: Send + 'static>(
+        &self,
+        workspace: String,
+        prepare: impl FnOnce(&Path) -> Result<P, String> + Send + 'static,
+        launch: impl FnOnce(P, &Inner) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
         const CHANGED: &str = "The project changed. Open the menu again.";
         let (display, root) = {
             let state = self.inner.lock().await;
@@ -6591,10 +6601,53 @@ impl AppRuntime {
             {
                 return Err(CHANGED.to_owned());
             }
-            launch(plan)
+            launch(plan, &state)
         })
         .await
         .map_err(|_| "Could not open the selected item.".to_owned())?
+    }
+
+    /// File + project is a distinct gesture. Check the displayed file and
+    /// project separately. A file path or a ticket for a sibling is insufficient.
+    pub(crate) async fn open_file_in_project<P: Send + 'static>(
+        self: &Arc<Self>,
+        request: crate::open_in::ProjectEditor,
+        visible: impl Fn() -> bool + Send + 'static,
+        prepare: impl FnOnce(&Path, &str, &str) -> Result<P, String> + Send + 'static,
+        launch: impl FnOnce(P) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        use crate::open_in::{project_editor, PROJECT_UNAVAILABLE};
+        let unavailable = |_| PROJECT_UNAVAILABLE.to_owned();
+        if !visible() || !project_editor(&request.editor) {
+            return Err(PROJECT_UNAVAILABLE.into());
+        }
+        let ticket = request.ticket;
+        let source = self
+            .copy_source(&*self.inner.lock().await, ticket)
+            .map_err(unavailable)?;
+        if !source.editor_file(&request.path) {
+            return Err(PROJECT_UNAVAILABLE.into());
+        }
+        let app = Arc::clone(self);
+        self.dispatch_bound_open_in(
+            request.expected_workspace,
+            move |root| {
+                let plan = prepare(root, &request.path, &request.editor)?;
+                if !source.verify_editor_file(&request.path) || !visible() {
+                    return Err(PROJECT_UNAVAILABLE.into());
+                }
+                Ok((source, plan))
+            },
+            move |(source, plan), state| {
+                let current = app.copy_source(state, ticket)?;
+                if !Arc::ptr_eq(&current, &source) {
+                    return Err(PROJECT_UNAVAILABLE.into());
+                }
+                launch(plan)
+            },
+        )
+        .await
+        .map_err(unavailable)
     }
 
     pub(crate) async fn open_in_terminal(

@@ -89,6 +89,10 @@ impl AppState {
     /// Insert pasted text into the focused editor. A paste cannot confirm a
     /// request, invoke a shortcut, or submit a turn.
     pub fn handle_paste(&mut self, text: &str) {
+        self.handle_paste_from(text, true);
+    }
+
+    pub(super) fn handle_paste_from(&mut self, text: &str, original: bool) {
         self.reset_interrupt();
         if let Some(review) = self
             .timeline_menu_mut()
@@ -110,6 +114,10 @@ impl AppState {
         if let super::state::Overlay::DirectoryCopy(menu) = &mut self.overlay {
             menu.paste_blocked = true;
             menu.disarm();
+            return;
+        }
+        if let super::state::Overlay::AttachmentReview(menu) = &mut self.overlay {
+            menu.block();
             return;
         }
         if matches!(self.overlay, super::state::Overlay::Credentials(_)) {
@@ -350,6 +358,7 @@ impl AppState {
         } else {
             None
         };
+        let raw = text;
         let Some(text) = normalize(plain.as_ref().map_or(text, |s| s.as_str())) else {
             self.push_notice(
                 NoticeKind::Error,
@@ -377,7 +386,7 @@ impl AppState {
                 self.composer.typed_context = None;
                 self.composer.copy_intent = None;
                 if !self.view.paste_summary || !self.composer.reveal_matching_paste(&text) {
-                    self.composer.insert_paste(&text);
+                    self.paste_prompt(&text, original && raw == text.as_str());
                 }
                 self.discard_inline_credentials();
                 if directory_path {

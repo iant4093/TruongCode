@@ -27,6 +27,9 @@ import type { WorkbenchState } from '../lib/workbench';
 import type { ShellPhase } from './Sidebar';
 import { Badge, SectionTitle, SegmentedControl, Spinner } from './ui';
 import { UpdateSettingsCard } from './UpdateSettingsCard';
+import { useStartupCheckPreference } from '../lib/appVersionCheck';
+import type { EditorPreference } from '../lib/editorPreference';
+import { automaticEditor, editorLabel, EDITOR_NAMES, isExternalEditor, SYSTEM_EDITOR_ID } from '../lib/openIn';
 import { versionLabel } from '../lib/update';
 import type { UpdateState } from '../lib/update';
 import { modelDisplayName } from '../lib/format';
@@ -801,6 +804,29 @@ export function LayoutOptions({
   );
 }
 
+function ExternalEditorRow({ choice, locked }: { choice: EditorPreference; locked: boolean }) {
+  const { editors, selected, onChange } = choice;
+  const installed = editors.filter(({ id, available }) => available && isExternalEditor(id));
+  const fallback = automaticEditor(editors);
+  const automatic = fallback === SYSTEM_EDITOR_ID ? 'the system default app' : editorLabel(editors, fallback);
+  const missing = selected && !installed.some(({ id }) => id === selected) ? selected : null;
+  return (
+    <Row title="Default external editor" className="settings-external-editor"
+      descriptionId="external-editor-note" description={missing
+        ? `${EDITOR_NAMES[missing]} is unavailable here. “Open in editor” uses ${automatic} for now.`
+        : `For Files and Quick Open on this device. Automatic uses ${automatic}.`}>
+      <select className="settings-select" aria-label="Default external editor"
+        aria-describedby="external-editor-note" value={selected ?? 'auto'}
+        disabled={locked || (!selected && !installed.length)}
+        onChange={(event) => onChange(event.currentTarget.value)}>
+        <option value="auto">Automatic</option>
+        {missing && <option value={missing} disabled>{EDITOR_NAMES[missing]} (unavailable)</option>}
+        {installed.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+      </select>
+    </Row>
+  );
+}
+
 export function PreferencesPanel({
   phase,
   board,
@@ -811,6 +837,7 @@ export function PreferencesPanel({
   onOpenSetup,
   canChangeSetup,
   sidebarShortcut = '',
+  externalEditor,
   autoResume,
   autoResumeReady,
   autoResumePending,
@@ -853,6 +880,7 @@ export function PreferencesPanel({
   onOpenWorkspace: () => void;
   onOpenSetup: () => void;
   canChangeSetup: boolean;
+  externalEditor?: EditorPreference;
   /** T50: effective toggle-sidebar hint (`''` when unbound). */
   sidebarShortcut?: string;
   /** T90: saved `auto_resume` preference (default on). */
@@ -923,6 +951,7 @@ export function PreferencesPanel({
       <SectionTitle>Interface</SectionTitle>
       <LayoutOptions preferences={preferences} onChangePreferences={onChangePreferences}
         sidebarShortcut={sidebarShortcut}>
+        {externalEditor && <ExternalEditorRow choice={externalEditor} locked={locked || !board.workspacePath} />}
         <Row title="Snooze tabs" description={preferences.snoozedTabs.length
           ? 'Turning this off cancels all scheduled returns. Those tabs stay closed.'
           : 'Right-click a chat tab to close it temporarily. Tabs return while this window is in focus, without switching chats.'}>
@@ -2938,6 +2967,9 @@ export function AboutPanel({
   onConfirmInstall: (acknowledged: boolean) => void;
 }) {
   const version = versionLabel(appVersion);
+  const startup = useStartupCheckPreference();
+  const startupHint = useId();
+  const startupLabel = 'Check for updates at startup';
   const links = [
     { label: 'GitHub', url: REPO_URL },
     { label: 'Releases', url: RELEASES_URL },
@@ -2992,7 +3024,18 @@ export function AboutPanel({
         onRequestInstall={onRequestInstall}
         onCancelInstall={onCancelInstall}
         onConfirmInstall={onConfirmInstall}
-      />
+      >
+        {startup.supported && (
+          <Row title={startupLabel} descriptionId={startupHint}
+            description="Check GitHub Releases once when TruongCode opens on this device. You choose when to download and install.">
+            <ToggleSwitch checked={startup.enabled} disabled={locked} onChange={startup.change}
+              label={startupLabel} descriptionId={startupHint} />
+          </Row>
+        )}
+        {startup.error && <div role="alert" className="error-banner update-banner">
+          Could not save this choice. Check that app storage is available and try again.
+        </div>}
+      </UpdateSettingsCard>
       {locked && (
         <p className="muted settings-footnote">
           Update installing — locked until relaunch.

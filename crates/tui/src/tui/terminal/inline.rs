@@ -37,6 +37,7 @@ pub(super) fn active() -> bool {
 }
 
 pub(in crate::tui) fn begin(terminal: &mut TuiTerminal) -> io::Result<()> {
+    super::keyboard::restore(terminal.backend_mut())?;
     super::cursor::restore(terminal.backend_mut())?;
     execute!(terminal.backend_mut(), ResetColor, LeaveAlternateScreen)?;
     ACTIVE.store(true, Ordering::Release);
@@ -58,6 +59,7 @@ pub(in crate::tui) fn fullscreen(terminal: &mut TuiTerminal) -> io::Result<()> {
         return Ok(());
     }
     let writer = terminal.backend_mut();
+    super::keyboard::restore(writer)?;
     writer.write_all(ERASE.as_bytes())?;
     execute!(writer, EnterAlternateScreen)?;
     ACTIVE.store(false, Ordering::Release);

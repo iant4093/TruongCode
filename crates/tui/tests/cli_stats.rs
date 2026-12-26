@@ -8,6 +8,10 @@ use opencode_tui::runtime::{canonicalize_workspace, database_path};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
+#[cfg(unix)]
+#[path = "cli_stats/calendar.rs"]
+mod calendar;
+
 struct Lab {
     root: TempDir,
     paths: ConfigPaths,
@@ -33,6 +37,10 @@ impl Lab {
     }
 
     fn run_in(&self, args: &[&str], zone: Option<&str>) -> Output {
+        self.command(args, zone).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str], zone: Option<&str>) -> Command {
         let root = self.root.path();
         let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rs"));
         if let Some(zone) = zone {
@@ -49,9 +57,8 @@ impl Lab {
             .env("HOME", root)
             .env("USERPROFILE", root)
             .env("APPDATA", root.join("cfg"))
-            .env("LOCALAPPDATA", root.join("data"))
-            .output()
-            .unwrap()
+            .env("LOCALAPPDATA", root.join("data"));
+        command
     }
 
     fn json(&self, args: &[&str]) -> Value {
@@ -1568,4 +1575,103 @@ fn seven_day_stats_start_at_midnight_six_days_ago_and_include_the_current_millis
     assert_eq!(last - first + 1, 7 * DAY);
     assert!(last >= before && last - DAY < after);
     assert!(!database_path(&lab.paths).exists());
+}
+
+#[test]
+fn empty_stats_keep_the_scope_dates_and_facts_but_never_hide_a_prompt_or_auxiliary_request() {
+    use opencode_core::agent::{AuxiliaryKind, AuxiliaryUsage, MessageStore};
+    let lab = Lab::new();
+    let text = |year: &str| {
+        let out = lab.run(&["--year", year]);
+        assert!(out.status.success() && out.stderr.is_empty());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let empty = text("2000");
+    assert_eq!(empty.lines().count(), 5);
+    for line in [
+        "Usage · current workspace · 2000-01-01 to 2000-12-31 UTC",
+        "No activity in this range. No replies recorded.",
+        "Sessions 0 · Subagents 0 · Active days 0",
+        "Primary prompts 0 · Steps 0 · Tool calls 0",
+        "Tokens 0 · Recorded cost · $0.000000",
+    ] {
+        assert!(empty.lines().any(|x| x == line), "{empty}");
+    }
+    assert!(!database_path(&lab.paths).exists());
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let session = db
+        .create_session(&NewSession::new(
+            normalize_path(&lab.paths.workspace_root),
+            "local",
+        ))
+        .unwrap();
+    db.append_message(&Message::text(
+        session.id,
+        Role::User,
+        "PRIVATE_PROMPT",
+        946_684_800_000,
+    ))
+    .unwrap();
+    db.record_auxiliary_usage(&AuxiliaryUsage {
+        id: uuid::Uuid::new_v4(),
+        session_id: session.id,
+        kind: AuxiliaryKind::Aside,
+        model_id: "local".into(),
+        usage: opencode_core::TokenUsage {
+            input_tokens: 9,
+            ..Default::default()
+        },
+        cost_usd: 0.125,
+        created_at: 978_307_200_000,
+    })
+    .unwrap();
+    let prompt = text("2000");
+    let aside = text("2001");
+    for report in [&prompt, &aside] {
+        assert!(report.contains("No replies recorded."));
+        assert!(!report.contains("No activity") && !report.contains("PRIVATE"));
+    }
+    assert!(prompt.contains("Primary prompts 1"));
+    assert!(aside.contains("Side questions 1") && aside.contains("Recorded cost · $0.125000"));
+}
+
+#[test]
+fn limited_model_reports_show_how_many_more_and_only_count_unrequested_tools() {
+    let lab = Lab::new();
+    lab.seed();
+    let run = |flags: &[&str]| {
+        let out = lab.run(flags);
+        assert!(out.status.success() && out.stderr.is_empty());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let args = ["--days", "2", "--models", "--cost", "--limit", "1"];
+    let selected = run(&args);
+    assert!(selected.contains("Models · showing 1 of 2") && selected.contains("  +1 more model\n"));
+    assert!(selected.contains("Tool calls 3") && selected.contains("Recorded cost · $0.375000"));
+    for hidden in [
+        "Tool outcomes",
+        "Tool details",
+        "Tools ·",
+        "  read ·",
+        "grep",
+        "private-",
+    ] {
+        assert!(!selected.contains(hidden), "{selected}");
+    }
+    let details = run(&[&args[..], &["--tools"]].concat());
+    assert!(
+        details.contains("Tool outcomes · 3 succeeded")
+            && details.contains("Tools · showing 1 of 2")
+    );
+    assert!(details.contains("  +1 more model\n") && !details.contains("  +1 more models"));
+    let all = run(&["--all", "--cost", "--limit", "2"]);
+    assert!(all.contains("Models · showing 2 of 5") && all.contains("  +3 more models\n"));
+    assert!(!run(&["--days", "2", "--models", "--limit", "2"]).contains("more model"));
+    // A model-only JSON request always includes complete outcome data.
+    let year = lab.json(&["--year", "2000"]);
+    assert_eq!(
+        year,
+        lab.json(&["--year", "2000", "--models", "--cost", "--limit", "1"])
+    );
+    assert_eq!(year["tool_outcomes"]["totals"]["succeeded"], 1);
 }

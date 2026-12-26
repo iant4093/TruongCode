@@ -1731,3 +1731,38 @@ args = ["-c", 'printf started > "$1"', "marker", {}]
     assert!(!lab.paths.workspace_root.join("marker").exists());
     assert!(!lab.paths.auth_file.exists());
 }
+
+#[test]
+fn explicit_session_counts_validate_without_state_and_preserve_redirected_tables() {
+    let lab = Lab::new();
+    for value in ["0", "-1", "one", "4294967296", ""] {
+        for flag in ["-n", "--max-count"] {
+            let result = lab.offline(&["session", "list", flag, value]);
+            assert_eq!(result.status.code(), Some(2));
+            assert!(result.stdout.is_empty() && !result.stderr.is_empty());
+        }
+    }
+    let empty = lab.offline(&["session", "list", "-n", "5"]);
+    assert!(empty.status.success() && empty.stderr.is_empty());
+    assert!(empty.stdout.starts_with(b"No sessions yet."));
+    for name in ["cfg", "state", "data"] {
+        assert!(!lab.root.path().join(name).exists());
+    }
+
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let first = seed(&db, &key, None);
+    let last = seed(&db, &key, None);
+    db.update_session_title(last, "Latest title").unwrap();
+    let args = ["session", "list", "--full"];
+    let table = lab.offline(&[&args[..], &["--limit", "1"]].concat());
+    assert!(table.status.success() && table.stderr.is_empty());
+    let text = std::str::from_utf8(&table.stdout).unwrap();
+    assert!(text.contains(&last.to_string()) && text.contains("Latest title"));
+    assert!(!text.contains(&first.to_string()));
+    for flag in ["-n", "--max-count"] {
+        let result = lab.offline(&[&args[..], &[flag, "1"]].concat());
+        assert!(result.status.success() && result.stderr.is_empty());
+        assert_eq!(result.stdout, table.stdout);
+    }
+}

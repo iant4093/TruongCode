@@ -19,6 +19,122 @@ fn browse(state: &mut AppState, next: bool) {
 }
 
 #[test]
+fn plain_up_moves_to_the_source_start_if_no_local_prompt_is_eligible() {
+    use KeyCode::*;
+    for filtered in [false, true] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        if filtered {
+            state.composer.inherit_prompt("from a different session");
+            state.composer.record_prompt("!printf only");
+            state.composer.record_prompt("/review parser");
+            state.composer.record_prompt("a\u{202e}b");
+        }
+        let draft = "界e\u{301}👩‍🔬";
+        state.composer.set_text(draft);
+        let count = draft.chars().count();
+        assert_eq!(state.composer.cursor(), count);
+        key(&mut state, Up, KeyModifiers::NONE);
+        assert_eq!(state.composer.cursor(), 0);
+        assert_eq!(state.composer.text(), draft);
+        assert!(state.composer.history_pos.is_none());
+        assert!(state.composer.selection().is_none());
+        assert!(state.overlay.is_none() && !state.busy);
+        key(&mut state, Up, KeyModifiers::NONE);
+        key(&mut state, Char('X'), KeyModifiers::NONE);
+        assert_eq!(state.composer.text(), format!("X{draft}"));
+        key(&mut state, Down, KeyModifiers::NONE);
+        assert_eq!(state.composer.cursor(), count + 1);
+    }
+}
+
+#[test]
+fn plain_up_respects_shortcuts_selection_modal_focus_and_failed_protection() {
+    use KeyCode::*;
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.composer.set_text("draft");
+    for mods in [
+        KeyModifiers::ALT,
+        KeyModifiers::SUPER,
+        KeyModifiers::CONTROL,
+    ] {
+        key(&mut state, Up, mods);
+        assert_eq!(state.composer.cursor(), 5, "{mods:?}");
+    }
+    state.worker_parent = Some(Uuid::new_v4());
+    key(&mut state, Up, KeyModifiers::NONE);
+    assert_eq!(state.composer.cursor(), 5);
+    state.worker_parent = None;
+    state.keymap = serde_json::from_str(r#"{"input.move.up":"f7"}"#).unwrap();
+    key(&mut state, F(7), KeyModifiers::NONE);
+    assert_eq!(state.composer.cursor(), 5);
+    state.keymap = Default::default();
+    key(&mut state, Up, KeyModifiers::SHIFT);
+    assert_eq!(state.composer.selection(), Some(0..5));
+    assert_eq!(state.composer.text(), "draft");
+    state.composer.set_text("/rev");
+    state.refresh_completion_overlay();
+    key(&mut state, Up, KeyModifiers::NONE);
+    assert_eq!(state.composer.cursor(), 4);
+    assert!(matches!(state.overlay, Overlay::Slash { .. }));
+    state.close_overlay();
+    state.composer.set_text("draft");
+    state.composer.record_prompt("stored value");
+    let up = KeyEvent::new(Up, KeyModifiers::NONE);
+    assert!(state
+        .handle_key_with_recall(up, Instant::now(), || Err("unavailable"))
+        .is_empty());
+    assert_eq!(state.composer.cursor(), 5);
+    assert!(state
+        .handle_key_with_recall(up, Instant::now(), || Ok(ProtectedValues::from_values(
+            vec!["stored value".into()]
+        )))
+        .is_empty());
+    assert_eq!(state.composer.cursor(), 0);
+    assert_eq!(state.composer.text(), "draft");
+    key(&mut state, Up, KeyModifiers::NONE);
+    assert_eq!(state.composer.text(), "stored value");
+    key(&mut state, Up, KeyModifiers::NONE);
+    assert_eq!(state.composer.cursor(), 12);
+    key(&mut state, Down, KeyModifiers::NONE);
+    assert_eq!(state.composer.text(), "draft");
+    assert_eq!(state.composer.cursor(), 0);
+}
+
+#[test]
+fn plain_up_moves_one_visual_row_before_any_fallback_and_preserves_a_folded_draft() {
+    use KeyCode::*;
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.composer_width = 4;
+    state.composer.set_text("abcdefghij");
+    key(&mut state, Up, KeyModifiers::NONE);
+    assert_eq!(state.composer.cursor(), 6);
+    key(&mut state, Up, KeyModifiers::NONE);
+    assert_eq!(state.composer.cursor(), 2);
+    key(&mut state, Up, KeyModifiers::NONE);
+    assert_eq!(state.composer.cursor(), 0);
+    state.composer.clear();
+    state.composer_width = 80;
+    let paste = "one\ntwo\nthree\nfour";
+    state.handle_paste(paste);
+    assert_eq!(state.editor_layout(80).rows.len(), 1);
+    let up = KeyEvent::new(Up, KeyModifiers::NONE);
+    assert!(state
+        .handle_key_with_recall(up, Instant::now(), || panic!(
+            "empty history cannot require credentials"
+        ))
+        .is_empty());
+    assert_eq!(state.composer.cursor(), 0);
+    assert_eq!(
+        state.projected_draft().chars.iter().collect::<String>(),
+        "[Pasted 4 lines]"
+    );
+    assert_eq!(state.composer.take_prompt().as_deref(), Some(paste));
+}
+
+#[test]
 fn single_line_down_preserves_one_key_history_and_does_not_change_modified_motion() {
     use KeyCode::*;
     let mut state = AppState::new(".");

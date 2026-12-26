@@ -55,6 +55,7 @@ pub(super) struct Proof {
     modified: SystemTime,
     size: usize,
     preview: Fingerprint,
+    complete_text: bool,
 }
 
 impl Proof {
@@ -101,6 +102,11 @@ impl Proof {
             stamp: stamp.to_owned(),
             modified,
             size,
+            complete_text: !file.binary
+                && !file.truncated
+                && file.office.is_none()
+                && size <= crate::workspace_files::MAX_READ_BYTES
+                && size == preview.len,
             preview,
         })
     }
@@ -109,6 +115,16 @@ impl Proof {
         Instant::now() < self.expires
             && self.owner.document == app.review_window.load(Ordering::Acquire)
             && self.owner.matches(state)
+    }
+
+    // Editor dispatch must be for the complete document shown in the
+    // preview. A partial download ticket alone does not authorize that.
+    pub(super) fn editor_file(&self, path: &str) -> bool {
+        self.complete_text && self.path == path
+    }
+
+    pub(super) fn verify_editor_file(&self, path: &str) -> bool {
+        self.editor_file(path) && self.bytes().is_ok()
     }
 
     // The first complete read, including the undisplayed tail of a capped
@@ -159,7 +175,7 @@ impl Tickets {
 }
 
 impl AppRuntime {
-    fn copy_source(&self, state: &Inner, id: Uuid) -> Result<Arc<Proof>, String> {
+    pub(super) fn copy_source(&self, state: &Inner, id: Uuid) -> Result<Arc<Proof>, String> {
         state
             .copies
             .get(id)

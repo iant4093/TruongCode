@@ -2,7 +2,8 @@
 //! character vector, never byte offsets, terminal columns or preview offsets.
 use super::{marks::Marks, AppState, Composer, NoticeKind};
 use crate::tui::tabs::Identity;
-use std::{collections::VecDeque, fmt, ops::Range};
+use std::{collections::VecDeque, fmt, ops::Range, sync::Weak};
+use uuid::Uuid;
 
 mod layout;
 
@@ -37,6 +38,14 @@ impl Change {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct PathPaste {
+    pub(super) span: Range<usize>,
+    pub(super) session: Uuid,
+    pub(super) batch: Uuid,
+    revision: Weak<()>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Editor {
     pub(super) selection: Selection,
@@ -45,6 +54,10 @@ pub(super) struct Editor {
     undo: VecDeque<Change>,
     redo: Vec<Change>,
     typing: bool,
+    // Only a contiguous run of character keys can precede a path paste.
+    // Neither the run nor the paste is copied into the undo journal.
+    typed_end: usize,
+    path_paste: Option<Box<PathPaste>>,
     pub(super) private: bool,
     pub(super) external_input: bool,
 }
@@ -113,6 +126,7 @@ impl Composer {
 
     pub(super) fn place(&mut self, to: usize, extend: bool) {
         self.clear_file_selection();
+        self.edit.path_paste = None;
         let anchor = extend.then(|| self.edit.selection.anchor.unwrap_or(self.cursor));
         self.cursor = to.min(self.chars.len());
         self.edit.selection = Selection {
@@ -162,6 +176,8 @@ impl Composer {
         }
         let start = span.start;
         let end = start + inserted.len();
+        self.edit.typed_end = 0;
+        self.edit.path_paste = None;
         let marks = self.marks.clone();
         // An undo must recover the original clipboard restriction. Only
         // replacing the entire draft can remove it, and privacy marks on
@@ -169,6 +185,7 @@ impl Composer {
         if span.start == 0 && span.end == self.chars.len() {
             self.marks.native_command = false;
             self.marks.no_queue_merge = false;
+            self.marks.mixed_path = false;
         } else if self.history_pos.is_some()
             || self.edit.external_input
             || self.restored_steer.is_some()
@@ -223,6 +240,8 @@ impl Composer {
             self.edit.undo.pop_back()
         };
         let Some(change) = next else { return };
+        self.edit.typed_end = 0;
+        self.edit.path_paste = None;
         // Capture the inverse here, after a picker or paste has added marks.
         let inverse = Change {
             span: change.span.start..change.span.start + change.removed.len(),
@@ -256,8 +275,75 @@ impl Composer {
     /// Insert one character or replace the selected range.
     pub fn insert_char(&mut self, ch: char) {
         let span = self.replace_range();
+        let direct = self.edit.typed_end == self.chars.len()
+            && self.cursor == self.chars.len()
+            && self.edit.selection.anchor.is_none()
+            && !ch.is_control();
         let typing = !ch.is_whitespace();
         self.replace(span, std::iter::once(ch), typing);
+        if direct {
+            self.edit.typed_end = self.cursor;
+        }
+    }
+
+    pub(super) fn directly_typed_prefix(&self) -> bool {
+        self.edit.typed_end == self.chars.len()
+            && self.cursor == self.chars.len()
+            && self.edit.selection.anchor.is_none()
+            && self.chars.last() == Some(&' ')
+    }
+
+    pub(super) fn note_path_paste(&mut self, start: usize, session: Uuid, batch: Uuid) {
+        self.edit.path_paste = Some(Box::new(PathPaste {
+            span: start..self.cursor,
+            session,
+            batch,
+            revision: self.projection_revision(),
+        }));
+    }
+
+    pub(super) fn path_paste(&self) -> Option<&PathPaste> {
+        let paste = self.edit.path_paste.as_deref()?;
+        let span = &paste.span;
+        let change = self.edit.undo.back()?;
+        (span.end == self.cursor
+            && self.cursor == self.chars.len()
+            && self.edit.selection.anchor.is_none()
+            && paste.revision.ptr_eq(&self.projection_revision())
+            && self.edit.redo.is_empty()
+            && change.span == *span
+            && change.cursor == span.start
+            && change.selection.anchor.is_none()
+            && change.removed.is_empty()
+            && change.appended.is_none())
+        .then_some(paste)
+    }
+
+    /// Consume exactly one verified append on successful staging. Ordinary
+    /// undo would expose the path again via redo or restore a parked draft.
+    pub(in crate::tui) fn stage_path_paste(
+        &mut self,
+        span: &Range<usize>,
+        stage: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.path_paste().is_none_or(|paste| &paste.span != span) {
+            return false;
+        }
+        let Some(change) = self.edit.undo.pop_back() else {
+            return false;
+        };
+        if !stage() {
+            self.edit.undo.push_back(change);
+            return false;
+        }
+        self.chars.truncate(change.cursor);
+        self.cursor = change.cursor;
+        self.edit.selection = change.selection;
+        self.marks = change.marks;
+        self.marks.invalidate_projection();
+        self.edit.typed_end = self.cursor;
+        self.edit.path_paste = None;
+        true
     }
 
     /// Insert a string or replace the selection in one undoable edit.

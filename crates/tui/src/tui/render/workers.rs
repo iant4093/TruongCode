@@ -6,6 +6,8 @@ use super::{
 };
 use crate::tui::state::workers::{Details, Menu, Row};
 
+mod history;
+
 const DETAIL_FIXED_LINES: u16 = 8;
 
 fn status(row: &Row) -> &'static str {
@@ -86,7 +88,7 @@ fn detail_lines(
         lines.push(Line::from(format!("{label:<10}{id}")));
     }
     lines.push(Line::styled(
-        "↑↓ PgUp/Dn  Parents    F5  Refresh    Tab/Esc  Back",
+        "↑↓ Parents   T Transcript   F5 Refresh   Tab/Esc  Back",
         theme.muted_style(),
     ));
     lines
@@ -108,6 +110,14 @@ pub(super) fn prepare(area: Rect, menu: &mut Menu, clear: bool) {
         return;
     };
     if let Some(details) = &mut menu.details {
+        if let Some(view) = &mut details.history {
+            let width = usize::from(rect.width.saturating_sub(2));
+            menu.page = usize::from(rect.height.saturating_sub(5)).max(1);
+            view.max = history::rows(view, width).len().saturating_sub(menu.page);
+            view.from_bottom = view.from_bottom.min(view.max);
+            menu.visible = menu.pending.is_none();
+            return;
+        }
         menu.page = usize::from(rect.height.saturating_sub(2 + DETAIL_FIXED_LINES)).max(1);
         details.offset = details
             .offset
@@ -128,15 +138,18 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
         return;
     };
     frame.render_widget(Clear, rect);
-    let heading = if menu.details.is_some() && menu.confirm.is_none() {
-        if menu.truncated {
-            "Worker details · read-only · counts limited"
+    let heading =
+        if menu.details.as_ref().is_some_and(|d| d.history.is_some()) && menu.confirm.is_none() {
+            "Worker transcript · saved only"
+        } else if menu.details.is_some() && menu.confirm.is_none() {
+            if menu.truncated {
+                "Worker details · read-only · counts limited"
+            } else {
+                "Worker details · read-only"
+            }
         } else {
-            "Worker details · read-only"
-        }
-    } else {
-        "Workers · current chat"
-    };
+            "Workers · current chat"
+        };
     let block = modal_block(heading.into(), theme.accent, theme);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -156,7 +169,11 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
         lines.push(Line::styled("Ctrl+Y  Request stop    Esc  Back", warn));
     } else if let Some(details) = &menu.details {
         if let Some(row) = menu.row().filter(|row| row.id == details.id) {
-            lines = detail_lines(menu, details, row, title, theme);
+            lines = if let Some(view) = &details.history {
+                history::lines(view, row, menu.page, width, theme)
+            } else {
+                detail_lines(menu, details, row, title, theme)
+            };
         }
     } else {
         let running = menu.rows.iter().filter(|row| row.active).count();

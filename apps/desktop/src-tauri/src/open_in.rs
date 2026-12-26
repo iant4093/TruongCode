@@ -57,6 +57,24 @@ pub struct OpenInEditor {
     pub available: bool,
 }
 
+pub(crate) const PROJECT_UNAVAILABLE: &str =
+    "Could not open this file with its project. Check the editor and reopen the file.";
+
+/// A viewer can name its own file and an installed editor. The project
+/// directory and launch arguments come exclusively from the host.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProjectEditor {
+    pub ticket: uuid::Uuid,
+    pub path: String,
+    pub editor: String,
+    pub expected_workspace: String,
+}
+
+pub(crate) fn project_editor(id: &str) -> bool {
+    matches!(id, "vscode" | "cursor" | "zed")
+}
+
 /// Host platform for launch planning. Kept as a value (instead of `cfg!` at
 /// the call site) so every platform's argv can be unit-tested on any host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +103,7 @@ pub enum Launcher {
     System,
     /// macOS bundled app opened with `open -a <bundle name>`.
     MacApp(&'static str),
-    /// Resolved executable launched directly with the target as its only arg.
+    /// Resolved executable launched directly with literal path arguments.
     Executable(PathBuf),
 }
 
@@ -638,6 +656,35 @@ pub fn launch_plan(
     }
 }
 
+/// All three supported IDEs accept a folder followed by a file. Retain
+/// separate argv entries even for whitespace, Unicode and shell punctuation.
+fn project_plan(
+    platform: Platform,
+    root: &WorkspaceTarget,
+    file: &WorkspaceTarget,
+    editor: &str,
+    detected: &[DetectedEditor],
+) -> Result<LaunchPlan, String> {
+    if !project_editor(editor)
+        || !root.is_dir
+        || !root.relative.is_empty()
+        || file.is_dir
+        || !root.absolute.is_absolute()
+        || !file.absolute.starts_with(&root.absolute)
+        || file.absolute == root.absolute
+    {
+        return Err(PROJECT_UNAVAILABLE.into());
+    }
+    let mut plan = launch_plan(platform, file, editor, detected)?;
+    if platform == Platform::Macos && plan.program == "open" {
+        plan.program = OsString::from("/usr/bin/open");
+    }
+    let file_arg = plan.args.pop().ok_or(PROJECT_UNAVAILABLE)?;
+    plan.args.push(root.absolute.as_os_str().to_owned());
+    plan.args.push(file_arg);
+    Ok(plan)
+}
+
 fn skip_launcher_env(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case("ELECTRON_RUN_AS_NODE")
         || name
@@ -908,6 +955,35 @@ impl Prepared {
         Ok(())
     }
 
+    pub(crate) fn launch_project(self) -> Result<(), String> {
+        let root = resolve_literal(&self.root, None)?;
+        if current_platform() == Platform::Macos && macos_package(&root) {
+            return Err(PROJECT_UNAVAILABLE.into());
+        }
+        let (editor, detected) = self.editor.as_ref().ok_or(PROJECT_UNAVAILABLE)?;
+        #[cfg(windows)]
+        let (root, file) = (windows_target(&root)?, windows_target(&self.target)?);
+        #[cfg(not(windows))]
+        let file = self.target.clone();
+        let plan = project_plan(current_platform(), &root, &file, editor, detected)?;
+        #[cfg(windows)]
+        let plan = LaunchPlan::new(
+            verified_windows_program(Path::new(&plan.program), &self.root)?,
+            plan.args,
+        );
+        #[cfg(not(windows))]
+        {
+            let program = Path::new(&plan.program)
+                .canonicalize()
+                .map_err(|_| PROJECT_UNAVAILABLE)?;
+            if !program.is_file() || program.starts_with(&root.absolute) {
+                return Err(PROJECT_UNAVAILABLE.into());
+            }
+        }
+        self.check()?;
+        spawn_plan(&plan)
+    }
+
     pub(crate) fn launch(self) -> Result<Option<LaunchNotice>, String> {
         self.check()?;
         let target = self.target;
@@ -944,6 +1020,21 @@ pub(crate) fn prepare_reveal(root: &Path, raw: Option<&str>) -> Result<Prepared,
         identity,
         editor: None,
     })
+}
+
+pub(crate) fn prepare_project_editor(
+    root: &Path,
+    path: &str,
+    editor: &str,
+) -> Result<Prepared, String> {
+    if !project_editor(editor) {
+        return Err(PROJECT_UNAVAILABLE.into());
+    }
+    let prepared = prepare_editor(root, Some(path), Some(editor))?;
+    if prepared.target.is_dir || prepared.target.relative != path {
+        return Err(PROJECT_UNAVAILABLE.into());
+    }
+    Ok(prepared)
 }
 
 pub(crate) fn prepare_editor(
@@ -1477,6 +1568,64 @@ mod tests {
         let windows = launch_plan(Platform::Windows, &file, "system", &[]).expect("windows");
         assert_eq!(windows.program, "explorer");
         assert_eq!(windows.args, vec![readme.into_os_string()]);
+    }
+
+    #[test]
+    fn project_editor_plans_keep_folder_and_file_separate_on_every_platform() {
+        let root = fixture_root();
+        let name = "src/--資料 & $(echo); one.txt";
+        fs::write(root.path().join(name), "text").unwrap();
+        let file = target(root.path(), Some(name));
+        let folder = target(root.path(), None);
+        let outside = fixture_root();
+        let program = outside.path().join("Editor.exe");
+        for id in ["vscode", "cursor", "zed"] {
+            for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
+                let launcher = if platform == Platform::Macos {
+                    Launcher::MacApp("Approved App")
+                } else {
+                    Launcher::Executable(program.clone())
+                };
+                let editors = [DetectedEditor {
+                    id,
+                    label: "Editor",
+                    available: true,
+                    launcher: Some(launcher),
+                }];
+                let plan = project_plan(platform, &folder, &file, id, &editors).unwrap();
+                let mut expected = vec![];
+                if platform == Platform::Macos {
+                    assert_eq!(plan.program, "/usr/bin/open");
+                    expected.extend([OsString::from("-a"), OsString::from("Approved App")]);
+                } else {
+                    assert_eq!(plan.program, program.as_os_str());
+                }
+                expected.push(folder.absolute.as_os_str().to_owned());
+                expected.push(file.absolute.as_os_str().to_owned());
+                assert_eq!(plan.args, expected);
+                let single = launch_plan(platform, &file, id, &editors).unwrap();
+                assert_eq!(single.args.len() + 1, plan.args.len());
+                assert_eq!(single.args.last(), plan.args.last());
+            }
+        }
+        let installed = [DetectedEditor {
+            id: "cursor",
+            label: "Cursor",
+            available: true,
+            launcher: Some(Launcher::Executable(program)),
+        }];
+        let plan =
+            |item, editor| project_plan(Platform::Windows, &folder, item, editor, &installed);
+        let foreign = target(outside.path(), Some("README.md"));
+        assert!(plan(&foreign, "cursor").is_err());
+        assert!(plan(&folder, "cursor").is_err());
+        let subfolder = target(root.path(), Some("src"));
+        assert!(plan(&subfolder, "cursor").is_err());
+        for id in [
+            "vscode", "system", "sublime", " cursor", "terminal", "", "myapp",
+        ] {
+            assert!(plan(&file, id).is_err());
+        }
     }
 
     #[test]

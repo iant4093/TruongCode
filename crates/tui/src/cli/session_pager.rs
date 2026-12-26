@@ -44,22 +44,28 @@ pub(super) fn row(session: &SessionRecord, full: bool) -> String {
     )
 }
 
+pub(super) fn row_check(paths: &ConfigPaths) -> impl Fn(&str) -> bool {
+    let check = runtime::reference_text_check(paths);
+    move |line| {
+        line.is_empty()
+            || check.as_ref().is_some_and(|allowed| {
+                let text = display::label(line);
+                allowed(line) && (line == text || allowed(&text))
+            })
+    }
+}
+
 pub(super) fn show(
     paths: &ConfigPaths,
     rows: impl Iterator<Item = String>,
 ) -> Result<i32, CliError> {
-    let check = runtime::reference_text_check(paths);
+    let allowed = row_check(paths);
     let lines = rows
         .map(|line| {
-            let text = display::label(&line);
-            if !line.is_empty()
-                && check
-                    .as_ref()
-                    .is_none_or(|allowed| !allowed(&line) || (line != text && !allowed(&text)))
-            {
-                "(private row)".to_owned()
+            if allowed(&line) {
+                display::label(&line).into_owned()
             } else {
-                text.into_owned()
+                "(private row)".to_owned()
             }
         })
         .collect();

@@ -176,9 +176,10 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X M or /model", "Find a model · Ctrl+F favorite · Ctrl+A connect"),
     ("Ctrl+X I or /media", "Gallery · click a preview or use ← / →"),
     ("Ctrl+X Y or /paste-image", "Image only · /detach · Ctrl+V text or image"),
+    ("Ctrl+X -", "Review one pasted or recalled project image or PDF path"),
     ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),
     ("Ctrl+X B or /fork", "/fork N copies through N · Ctrl+X S recover prompt"),
-    ("/timeline", "Enter jumps · Tab previews · Ctrl+Y copies · F forks · R reviews a rewind"),
+    ("/timeline", "Enter jump · Tab preview · / actions to restore as draft · Ctrl+Y copy · F fork · R rewind"),
     ("/undo turn", "Tab previews · U reviews turn undo · R permanently rewinds"),
     ("/redo turn", "Review inverse changes · Ctrl+P keeps your draft · /redo alone is file-only"),
     ("/copy", "Copy the last reply · /copy id or /copy chat"),
@@ -596,6 +597,17 @@ impl AppState {
         if matches!(self.overlay, Overlay::Credentials(_)) {
             return self.credential_key(key);
         }
+        if matches!(self.overlay, Overlay::AttachmentReview(_)) && self.prompt_available() {
+            // Confirmation is handled only by the host's physical key path.
+            if key.kind == KeyEventKind::Press
+                && (key.code == KeyCode::Esc && key.modifiers.is_empty()
+                    || matches!(key.code, KeyCode::Char('c' | 'C'))
+                        && key.modifiers == KeyModifiers::CONTROL)
+            {
+                self.close_attachment_review();
+            }
+            return Vec::new();
+        }
         if self.prompt_available() && !self.overlay.is_modal() {
             if self.composer.rejected_setup {
                 if key.kind == KeyEventKind::Press
@@ -892,7 +904,7 @@ impl AppState {
         if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Up | KeyCode::Down)
         {
             if self.overlay.is_none() {
-                self.recall_prompt(key.code == KeyCode::Down, protect);
+                self.recall_prompt(key, protect);
             }
             return Vec::new();
         }
@@ -1341,11 +1353,11 @@ impl AppState {
                     }
                 } else if !self.composer.is_empty()
                     && (self.vertical(down, false)
-                        || down && key.modifiers.is_empty() && self.down_to_draft_end())
+                        || down && key.modifiers.is_empty() && self.move_to_draft_edge(true))
                 {
                     self.refresh_completion_overlay();
                 } else if key.modifiers.is_empty() {
-                    self.recall_prompt(down, protect);
+                    self.recall_prompt(key, protect);
                 }
             }
             KeyCode::PageUp => self.scroll_page_up(),
@@ -1471,6 +1483,17 @@ impl AppState {
                 return self.request_activity();
             }
             KeyCode::Char('y' | 'Y') => return self.request_paste_image(false),
+            KeyCode::Char('-')
+                if key.modifiers.is_empty() && self.attachment_review_key().is_some() =>
+            {
+                if let Some(session) = self
+                    .session_id
+                    .filter(|id| self.overlay.is_none() && self.workspace_idle(*id))
+                {
+                    return vec![Effect::ReviewAttachment(session)];
+                }
+                return Vec::new();
+            }
             KeyCode::Char(ch @ ('a' | 'A' | 'n' | 'N' | 'h' | 'H'))
                 if key.kind == KeyEventKind::Press =>
             {

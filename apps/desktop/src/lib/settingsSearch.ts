@@ -10,6 +10,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Sidebar', 'visible toggle navigation'],
     ['Close to tray', 'windows minimize hide background taskbar notification area'],
     ['Snooze tabs', 'temporarily close return later wake tomorrow morning snoozed tabs'],
+    ['Default external editor', 'open in automatic IDE VS Code vscode cursor zed sublime text'],
     ['Remember panels per chat', 'shared side panel right dock files review separate sessions tabs restore'],
     ['Follow-up behavior', 'composer steer queue follow up messages'],
     ['Submit question answers with', 'enter keyboard return shortcut'],
@@ -90,7 +91,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
   ],
   about: [
     ['About', 'version release license github'],
-    ['Updates', 'check install upgrade updater'],
+    ['Updates', 'check for updates at startup install upgrade updater automatic launch github releases'],
     ['Diagnostics', 'inspect open save copy offline capture tcdiag troubleshooting runtime provider check key source'],
   ],
   server: [['Server', 'connection local runtime status']],

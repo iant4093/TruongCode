@@ -326,8 +326,15 @@ pub enum Effect {
         session: Uuid,
         action: super::media::MediaAction,
     },
-    /// Stage a local image or PDF without starting a turn.
-    AttachFile { session: Uuid, path: PathBuf },
+    /// Stage a local image or PDF. Like recordings, never carry a selected
+    /// path past the lifetime of the exact command that authorized it.
+    AttachFile {
+        session: Uuid,
+        command: Uuid,
+        batch: Uuid,
+    },
+    /// Only an explicit leader key can start a one-path local review.
+    ReviewAttachment(Uuid),
     /// The selected path stays in the composer until explicit admission.
     AttachRecording {
         session: Uuid,
@@ -1178,6 +1185,49 @@ impl Composer {
         self.history_pos.is_some() && self.parked.as_ref().is_some_and(|draft| !draft.is_empty())
     }
 
+    /// An ordinary paste, recalled path or reviewed Timeline draft is
+    /// untrusted text. No command authority transfers with this selection.
+    pub(super) fn attachment_draft(
+        &self,
+        session: Uuid,
+        batch: Uuid,
+    ) -> Option<(String, Option<std::ops::Range<usize>>)> {
+        if self.chars.is_empty()
+            || self.chars.len() > 2080
+            || self.cursor != self.chars.len()
+            || self.edit.selection.anchor.is_some()
+            || self.edit.private
+            || self.rejected_setup
+            || self.marks.memory_only
+            || self.marks.mcp_pin.is_some()
+            || self.has_recall_draft()
+            || self
+                .restored_steer
+                .is_some_and(|row| !row.rewind || row.uncertain)
+        {
+            return None;
+        }
+        let text = zeroize::Zeroizing::new(self.text());
+        if !self.marks.occupied(&text).is_empty() {
+            return None;
+        }
+        if !self.marks.mixed_path {
+            return Some((self.text(), None));
+        }
+        let paste = self.path_paste()?;
+        if paste.session != session
+            || paste.batch != batch
+            || text.chars().any(crate::reference::lines::unsafe_character)
+            || super::editor::sensitive_line(&text)
+        {
+            return None;
+        }
+        Some((
+            self.chars.get(paste.span.clone())?.iter().collect(),
+            Some(paste.span.clone()),
+        ))
+    }
+
     /// Current text.
     pub fn text(&self) -> String {
         self.chars.iter().collect()
@@ -1933,6 +1983,8 @@ pub enum Overlay {
     Goal(Box<super::goal::Menu>),
     /// Local working directory for an explicit /copy dir.
     DirectoryCopy(Box<super::clipboard::DirectoryCopy>),
+    /// Review the exact untrusted path on a private screen before staging.
+    AttachmentReview(Box<super::attachments::Review>),
     /// Visible attachments only, with a local first-frame thumbnail.
     Media(super::media::MediaViewer),
     /// Search current-session diagnostics without changing the draft.
@@ -2105,6 +2157,7 @@ impl Overlay {
                 | Overlay::Aside(_)
                 | Overlay::Goal(_)
                 | Overlay::DirectoryCopy(_)
+                | Overlay::AttachmentReview(_)
                 | Overlay::Diagnostics(_)
                 | Overlay::ToolOutput(_)
                 | Overlay::Overview(_)
@@ -5641,6 +5694,7 @@ impl AppState {
                 | Overlay::Aside(_)
                 | Overlay::Goal(_)
                 | Overlay::DirectoryCopy(_)
+                | Overlay::AttachmentReview(_)
                 | Overlay::Settings(_)
                 | Overlay::Export(_)
                 | Overlay::Fork(_)
@@ -5679,6 +5733,7 @@ impl AppState {
                 Overlay::Aside(_)
                     | Overlay::Goal(_)
                     | Overlay::DirectoryCopy(_)
+                    | Overlay::AttachmentReview(_)
                     | Overlay::Skills { .. }
                     | Overlay::Agent { .. }
             );
@@ -5960,6 +6015,7 @@ impl AppState {
             | Overlay::Aside(_)
             | Overlay::Goal(_)
             | Overlay::DirectoryCopy(_)
+            | Overlay::AttachmentReview(_)
             | Overlay::PendingSteers(_)
             | Overlay::TurnRedo(_) => {}
             Overlay::Media(menu) => {
@@ -6210,6 +6266,7 @@ impl AppState {
             | Overlay::Aside(_)
             | Overlay::Goal(_)
             | Overlay::DirectoryCopy(_)
+            | Overlay::AttachmentReview(_)
             | Overlay::Diagnostics(_)
             | Overlay::Todos(_)
             | Overlay::ToolOutput(_)

@@ -37531,6 +37531,7 @@ mod model_setup;
 mod move_review;
 mod notification_activation;
 mod open_in;
+mod open_in_project;
 mod opencode_settings;
 mod permission_feedback;
 mod permission_settings;

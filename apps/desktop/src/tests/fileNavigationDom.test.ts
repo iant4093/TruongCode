@@ -12,6 +12,7 @@ import { FILE_TABS_KEY, loadFileTabs, type FileTabs } from '../lib/fileTabs';
 import { REVIEW_LAYOUT_KEY } from '../lib/reviewLayout';
 import { readWorkspaceDockTab, writeWorkspaceDockTab } from '../lib/workspaceDock';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { EXTERNAL_EDITOR_KEY } from '../lib/editorPreference';
 import type { AgentEvent, PendingSecretRequest, SessionReview, WorkspaceFileContent, WorkspaceSnapshot } from '../contract';
 import type { WorkspaceFilesChangedEvent } from '../contract';
 import type { TerminalLeaderConfig } from '../lib/terminalLeader';
@@ -1387,6 +1388,74 @@ async function showFileInTree() {
   await act(async () => { item.focus(); item.click(); });
   await act(async () => { await vi.dynamicImportSettled(); });
 }
+
+const launchProject = '[data-menu-item="open-file-in-project"]';
+
+function projectEditorFixture(preferred = 'zed', invokeLaunch: () => Promise<void> = async () => {}) {
+  localStorage.setItem(EXTERNAL_EDITOR_KEY, preferred);
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation((command: string, args: unknown) => {
+    if (command === 'open_in_editors') return Promise.resolve(['vscode', 'zed', 'sublime'].map((id) => ({
+      id, label: id, available: true,
+    })));
+    if (command === 'open_file_in_project') return invokeLaunch();
+    return invoke(command, args);
+  });
+  return () => bridge.invoke.mock.calls.filter(([name]) => ['open_file_in_project', 'open_in_editor',
+    'open_in_terminal', 'save_workspace_copy', 'send_prompt'].includes(name));
+}
+
+it('opens only the selected preview and its verified project after a fresh menu activation', async () => {
+  let finish!: () => void;
+  const launch = projectEditorFixture('zed', () => new Promise<void>((resolve) => { finish = resolve; }));
+  await displaySnapshot(false);
+  await activate('[data-open-in-menu]');
+  const item = () => document.querySelector<HTMLButtonElement>(launchProject)!;
+  expect(item().textContent).toContain('Open file and project in Zed');
+  expect(launch()).toEqual([]);
+  await act(async () => { item().focus(); item().click(); });
+  expect(launch()).toEqual([['open_file_in_project', { request: {
+    ticket: snapshotTicket, path: snapPath, editor: 'zed', expectedWorkspace: '/work/demo',
+  } }]]);
+  expect(document.activeElement).toBe(container.querySelector('[data-open-in-menu]'));
+  await activate('[data-open-in-menu]');
+  await act(async () => { item().focus(); item().click(); });
+  expect(launch()).toHaveLength(1);
+  await act(async () => finish());
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(snapPath);
+  expect(JSON.stringify(localStorage)).not.toContain(snapshotTicket);
+});
+
+it.each(['unsupported', 'unticketed', 'malformed', 'binary', 'truncated', 'oversized', 'label'])(
+  'withholds project launch from a %s source but preserves file actions', async (reason) => {
+    const launch = projectEditorFixture(reason === 'unsupported' ? 'sublime' : 'zed');
+    const file = source(snapPath);
+    file.copy_ticket = reason === 'unticketed' ? undefined : reason === 'malformed' ? 'other' : snapshotTicket;
+    if (reason === 'binary') file.binary = true;
+    if (reason === 'truncated') file.truncated = true;
+    if (reason === 'oversized') file.size = 512 * 1024 + 1;
+    if (reason === 'label') file.name = 'other.rs';
+    bridge.read.mockResolvedValueOnce(file);
+    await mount('[Source](src/lines.rs)');
+    await activate(link);
+    await activate('[data-open-in-menu]');
+    expect(document.querySelector(launchProject)).toBeNull();
+    expect(document.querySelector('[data-menu-item="editor:zed"]')).not.toBeNull();
+    expect(document.querySelector('[data-menu-item="reveal"]')).not.toBeNull();
+    expect(launch()).toEqual([]);
+  },
+);
+
+it('rejects a project menu that outlives its source revision', async () => {
+  const launch = projectEditorFixture();
+  await displaySnapshot(false);
+  await activate('[data-open-in-menu]');
+  const item = document.querySelector<HTMLButtonElement>(launchProject)!;
+  expect(item).not.toBeNull();
+  await changeSource(snapPath);
+  await act(async () => { item.focus(); item.click(); });
+  expect(launch()).toEqual([]);
+});
 
 it('reveals the full active source path and keeps its tab without a second read or native reveal', async () => {
   folderListing(async () => treeListing(['other/lines.rs', snapPath], true));

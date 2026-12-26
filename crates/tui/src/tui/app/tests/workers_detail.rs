@@ -311,3 +311,6 @@ async fn large_worker_tree_labels_partial_counts_and_never_invents_missing_activ
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[path = "workers_history.rs"]
+mod history;

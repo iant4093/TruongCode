@@ -1,6 +1,10 @@
 //! Bounded metadata for the active chat's worker picker. No titles, tool
-//! details, prompts, replies, attachments or thread names leave this query.
+//! details, prompts, replies, attachments or thread names leave the inventory.
+//! Inspecting a worker's saved transcript requires a separate verified read.
+
+mod history;
 use super::{parse_uuid, AgentMode, OptionalExtension, SqliteRepository, StorageError};
+pub use history::{WorkerHistory, WorkerLine};
 use rusqlite::Transaction;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -42,81 +46,92 @@ impl SqliteRepository {
     ) -> Result<Option<WorkerInventory>, StorageError> {
         let mut db = self.lock()?;
         let tx = db.transaction()?;
-        let Some(root_created_at) = tx
-            .query_row(
-                "SELECT created_at FROM sessions WHERE id=?1 AND workspace_path=?2
-             AND parent_id IS NULL AND NOT EXISTS(SELECT 1 FROM session_archives
-             WHERE session_id=?1 AND archived=1)",
-                (root.to_string(), workspace),
-                |row| row.get(0),
-            )
-            .optional()?
-        else {
+        let Some(mut view) = inventory(&tx, root, workspace)? else {
             return Ok(None);
         };
-        let mut rows = Vec::new();
-        let mut seen = HashSet::from([root]);
-        let mut truncated = false;
-        {
-            let mut children = tx.prepare_cached(
-                "SELECT id,created_at,mode FROM sessions WHERE parent_id=?1 AND workspace_path=?2
-                 AND NOT EXISTS(SELECT 1 FROM session_archives WHERE session_id=sessions.id AND archived=1)
-                 ORDER BY rowid DESC LIMIT ?3",
-            )?;
-            let mut parent = root;
-            let mut next = 0;
-            'family: loop {
-                let mut result = children.query((
-                    parent.to_string(),
-                    workspace,
-                    (MAX_WORKERS + 1 - rows.len()) as i64,
-                ))?;
-                while let Some(row) = result.next()? {
-                    if rows.len() == MAX_WORKERS {
-                        truncated = true;
-                        break 'family;
-                    }
-                    let raw = row.get::<_, String>(0)?;
-                    let id = parse_uuid("sessions.id", &raw)?;
-                    if raw != id.to_string() || !seen.insert(id) {
-                        return Err(StorageError::InvalidData {
-                            column: "sessions.id",
-                            value: raw,
-                        });
-                    }
-                    let mode = row.get::<_, String>(2)?;
-                    rows.push(WorkerRecord {
-                        id,
-                        parent_id: parent,
-                        created_at: row.get(1)?,
-                        mode: mode.parse().map_err(|_| StorageError::InvalidData {
-                            column: "sessions.mode",
-                            value: mode,
-                        })?,
-                        recorded_usd: None,
-                    });
-                }
-                let Some(row) = rows.get(next) else {
-                    break;
-                };
-                parent = row.id;
-                next += 1;
-            }
-        }
         let mut budget = MAX_COST_ROWS;
-        for row in &mut rows {
+        for row in &mut view.rows {
             if budget == 0 {
                 break;
             }
             row.recorded_usd = recorded_cost(&tx, row.id, &mut budget)?;
         }
         tx.commit()?;
-        Ok(Some(WorkerInventory {
-            root_created_at,
-            rows,
-            truncated,
-        }))
+        Ok(Some(view))
     }
+}
+
+fn inventory(
+    tx: &Transaction<'_>,
+    root: Uuid,
+    workspace: &str,
+) -> Result<Option<WorkerInventory>, StorageError> {
+    let Some(root_created_at) = tx
+        .query_row(
+            "SELECT created_at FROM sessions WHERE id=?1 AND workspace_path=?2
+             AND parent_id IS NULL AND NOT EXISTS(SELECT 1 FROM session_archives
+             WHERE session_id=?1 AND archived=1)",
+            (root.to_string(), workspace),
+            |row| row.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut rows = Vec::new();
+    let mut seen = HashSet::from([root]);
+    let mut truncated = false;
+    {
+        let mut children = tx.prepare_cached(
+                "SELECT id,created_at,mode FROM sessions WHERE parent_id=?1 AND workspace_path=?2
+                 AND NOT EXISTS(SELECT 1 FROM session_archives WHERE session_id=sessions.id AND archived=1)
+                 ORDER BY rowid DESC LIMIT ?3",
+            )?;
+        let mut parent = root;
+        let mut next = 0;
+        'family: loop {
+            let mut result = children.query((
+                parent.to_string(),
+                workspace,
+                (MAX_WORKERS + 1 - rows.len()) as i64,
+            ))?;
+            while let Some(row) = result.next()? {
+                if rows.len() == MAX_WORKERS {
+                    truncated = true;
+                    break 'family;
+                }
+                let raw = row.get::<_, String>(0)?;
+                let id = parse_uuid("sessions.id", &raw)?;
+                if raw != id.to_string() || !seen.insert(id) {
+                    return Err(StorageError::InvalidData {
+                        column: "sessions.id",
+                        value: raw,
+                    });
+                }
+                let mode = row.get::<_, String>(2)?;
+                rows.push(WorkerRecord {
+                    id,
+                    parent_id: parent,
+                    created_at: row.get(1)?,
+                    mode: mode.parse().map_err(|_| StorageError::InvalidData {
+                        column: "sessions.mode",
+                        value: mode,
+                    })?,
+                    recorded_usd: None,
+                });
+            }
+            let Some(row) = rows.get(next) else {
+                break;
+            };
+            parent = row.id;
+            next += 1;
+        }
+    }
+    Ok(Some(WorkerInventory {
+        root_created_at,
+        rows,
+        truncated,
+    }))
 }
 
 #[derive(serde::Deserialize)]

@@ -109,6 +109,9 @@ pub(super) struct Marks {
     // Even a short paste that needs no folding stays distinct from
     // ordinary typing for a queue merge. Travels with the undo journal.
     pub(super) no_queue_merge: bool,
+    // Never reinterpret a combination of existing prose and clipboard
+    // text as one filename if their boundary can no longer be proven.
+    pub(super) mixed_path: bool,
     entries: Vec<Mark>,
     attachments: Option<Box<Anchors>>,
     expand_new_pastes: bool,
@@ -458,8 +461,10 @@ impl Composer {
             return;
         }
         let start = self.selection().map_or(self.cursor, |span| span.start);
+        let mixed = !self.chars.is_empty() && !self.command_prefix();
         self.insert_str(text);
         self.marks.no_queue_merge = true;
+        self.marks.mixed_path |= mixed;
         let lines = text.split('\n').count();
         if lines >= 3 || self.cursor - start > 150 {
             self.marks.add(
@@ -693,6 +698,35 @@ impl Composer {
 }
 
 impl AppState {
+    /// A file label is virtual. Its batch identity, not its screen
+    /// position or filename, binds an append while the terminal reflows.
+    pub(in crate::tui) fn paste_prompt(&mut self, text: &str, original: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let draft = &mut self.composer;
+        let start = draft.cursor;
+        let batch = self.pending_files.batch_id();
+        let owner = self.session_id.filter(|session| {
+            original
+                && draft.directly_typed_prefix()
+                && draft.plain_queue_input()
+                && draft.edit.selected_file.is_none()
+                && !draft.command_prefix()
+                && draft.chars.iter().any(|c| !c.is_whitespace())
+                && draft.marks.attachments.as_ref().is_none_or(|marks| {
+                    marks.session == *session
+                        && marks.batch == batch
+                        && marks.points.len() == self.pending_files.iter().len()
+                })
+        });
+        draft.insert_paste(text);
+        draft.marks.mixed_path |= !original;
+        if let Some(session) = owner {
+            draft.note_path_paste(start, session, batch);
+        }
+    }
+
     /// Called only by the two successful local append paths. A command
     /// consumes its own text, so those labels precede the next typed draft.
     pub(in crate::tui) fn staged_append(&mut self, session: Uuid, previous: Uuid, command: bool) {

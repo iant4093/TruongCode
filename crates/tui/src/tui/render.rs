@@ -54,8 +54,10 @@ use crate::tui::theme::Theme;
 
 mod approvals;
 mod aside;
+mod attachment_review;
 pub(super) mod background_report;
 mod checkout;
+mod compact_prompts;
 pub(super) mod credentials;
 mod diagnostics;
 mod diff;
@@ -105,7 +107,9 @@ const MAX_COMPACTION_LINES: usize = 16;
 
 /// Render one complete frame of the TUI.
 pub fn draw(frame: &mut Frame, state: &AppState) {
-    if let Some(menu) = state.displayed_tool_output() {
+    if matches!(state.overlay, Overlay::AttachmentReview(_)) && state.prompt_available() {
+        frame.render_widget(Clear, frame.area());
+    } else if let Some(menu) = state.displayed_tool_output() {
         tool_output::draw(frame, &mut menu.clone());
     } else if let Some(menu) = state.visible_turn_redo() {
         timeline::draw_redo(frame, menu);
@@ -340,6 +344,23 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
         super::theme::colors::finish(frame, state.monochrome());
         state.debug.painted(start.elapsed());
         return;
+    }
+    if let Overlay::AttachmentReview(menu) = &state.overlay {
+        let ready = state.prompt_available();
+        let current = ready && menu.current(state);
+        let painted = ready && attachment_review::draw(frame, current.then_some(menu));
+        if let Overlay::AttachmentReview(menu) = &mut state.overlay {
+            if current {
+                menu.screen = painted.then(|| frame.area().as_size());
+            } else {
+                menu.block();
+            }
+        }
+        if ready {
+            super::theme::colors::finish(frame, state.monochrome());
+            state.debug.painted(start.elapsed());
+            return;
+        }
     }
     let directory = state
         .displayed_directory_copy()
@@ -664,6 +685,7 @@ fn draw_chat(
                         usize::from(bounds.width.saturating_sub(2)),
                         false,
                         &Theme::default(),
+                        Default::default(),
                     )
                     .len()
                         <= usize::from(bounds.height.saturating_sub(2))
@@ -3902,6 +3924,7 @@ fn footer_with_hint(
         | Overlay::Aside(_)
         | Overlay::Goal(_)
         | Overlay::DirectoryCopy(_)
+        | Overlay::AttachmentReview(_)
         | Overlay::TurnRedo(_)
         | Overlay::PendingSteers(_)
         | Overlay::Credentials(_) => {}
@@ -5208,6 +5231,7 @@ fn render_modal_overlays(
         | Overlay::Aside(_)
         | Overlay::Goal(_)
         | Overlay::DirectoryCopy(_)
+        | Overlay::AttachmentReview(_)
         | Overlay::TurnRedo(_)
         | Overlay::PendingSteers(_) => {}
         Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
@@ -8081,7 +8105,12 @@ fn render_permission_modal(
     let allow_always = state.user_shell != UserShell::Running
         && !matches!(state.overlay, Overlay::Excerpt(_) | Overlay::Jobs(_));
     let expanded = state.permission_fullscreen();
-    let bounds = permission_bounds(area, expanded);
+    let chrome = compact_prompts::Chrome::new(state, area);
+    let bounds = if chrome.compact() {
+        area
+    } else {
+        permission_bounds(area, expanded)
+    };
     let width = bounds.width;
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let content = permission_content(
@@ -8090,6 +8119,7 @@ fn render_permission_modal(
         inner_width,
         allow_always,
         theme,
+        chrome,
     );
     if jobs && (too_small || content.len() > usize::from(bounds.height.saturating_sub(2))) {
         frame.render_widget(Clear, area);
@@ -8128,7 +8158,7 @@ fn render_permission_modal(
             allow_always && !requires_one_time_consent(modal.request.action, &modal.request.target),
         )
     };
-    let mut block = modal_block(title, theme.warning, theme);
+    let mut block = chrome.block(title, theme.warning, theme);
     let inner = block.inner(rect);
     let rows = usize::from(inner.height).saturating_sub(buttons);
     if rows == 0 || inner.width == 0 {
@@ -8191,6 +8221,13 @@ fn render_permission_modal(
         }
         if menu.is_some() && choice.is_none() && shortcuts.width() + 13 <= inner_width {
             shortcuts.push_span("· ← → Select ");
+        }
+        if chrome.compact() {
+            if menu.is_some() && choice.is_none() {
+                shortcuts = Line::raw(" Ctrl+F | R Note | < > Select ");
+            } else {
+                shortcuts = Line::raw(chrome.label(&shortcuts.to_string()));
+            }
         }
         block = block.title_bottom(shortcuts.style(Style::new().fg(theme.warning)));
     }
@@ -8334,7 +8371,14 @@ pub fn permission_modal_lines(
     inner_width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    permission_content(request, answered, inner_width, true, theme)
+    permission_content(
+        request,
+        answered,
+        inner_width,
+        true,
+        theme,
+        Default::default(),
+    )
 }
 
 fn permission_content(
@@ -8343,6 +8387,7 @@ fn permission_content(
     inner_width: usize,
     allow_always: bool,
     theme: &Theme,
+    chrome: compact_prompts::Chrome,
 ) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let action = request.action;
@@ -8365,7 +8410,9 @@ fn permission_content(
                 .add_modifier(Modifier::BOLD),
         ),
     ]));
-    lines.push(Line::default());
+    if !chrome.compact() {
+        lines.push(Line::default());
+    }
     lines.push(Line::from(Span::styled(
         "target",
         Style::new().fg(theme.muted).add_modifier(Modifier::BOLD),
@@ -8385,7 +8432,9 @@ fn permission_content(
     }
     if let Some(description) = &request.description {
         if !description.trim().is_empty() {
-            lines.push(Line::default());
+            if !chrome.compact() {
+                lines.push(Line::default());
+            }
             if file_proposal(request) {
                 lines.extend(proposal::lines(description, inner_width, theme));
                 lines.extend(render_text_block(
@@ -8408,7 +8457,9 @@ fn permission_content(
             }
         }
     }
-    lines.push(Line::default());
+    if !chrome.compact() {
+        lines.push(Line::default());
+    }
     match answered {
         Some(decision) => {
             let (text, color) = match decision {
@@ -8419,7 +8470,7 @@ fn permission_content(
                 PermissionDecision::Deny => ("answered: deny — closing…", theme.error),
             };
             lines.push(Line::from(Span::styled(
-                format!("  {text}"),
+                format!("  {}", chrome.label(text)),
                 Style::new().fg(color).add_modifier(Modifier::BOLD),
             )));
         }
@@ -8892,7 +8943,12 @@ fn render_question_modal(
     if area.width < 12 || area.height < 5 {
         return None;
     }
-    let width = area.width.saturating_sub(4).clamp(24, 88).min(area.width);
+    let chrome = compact_prompts::Chrome::new(state, area);
+    let width = if chrome.compact() {
+        area.width.min(88)
+    } else {
+        area.width.saturating_sub(4).clamp(24, 88).min(area.width)
+    };
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let review = state.reviewing_questions();
     // The origin stays above the scrollable server-controlled text, with
@@ -8923,14 +8979,17 @@ fn render_question_modal(
     }
     let mut ranges = Vec::new();
     let (content, focus, required) = if review {
-        let rows = question_review_lines(modal, inner_width, theme);
+        let rows = question_review_lines(modal, inner_width, theme, chrome);
         let required = rows.len();
         (rows, (0, 1), required)
     } else {
         let (mut rows, mut focus, mut required) =
-            question_modal_layout(modal, inner_width, theme, &mut ranges);
+            question_modal_layout(modal, inner_width, theme, &mut ranges, chrome);
         if let Some(tab) = state.question_tab() {
-            rows.insert(0, question_tabs_line(modal, tab, inner_width, theme));
+            rows.insert(
+                0,
+                question_tabs_line(modal, tab, inner_width, theme, chrome),
+            );
             for range in &mut ranges {
                 range.start += 1;
                 range.end += 1;
@@ -8940,7 +8999,11 @@ fn render_question_modal(
         }
         (rows, focus, required)
     };
-    let max_height = area.height.saturating_sub(2).max(4).min(area.height);
+    let max_height = if chrome.compact() {
+        area.height
+    } else {
+        area.height.saturating_sub(2).max(4).min(area.height)
+    };
     let fixed = u16::try_from(origin.len()).ok()?;
     let desired = u16::try_from(content.len() + origin.len() + 2).unwrap_or(u16::MAX);
     let height = desired.min(max_height).max(4.min(area.height));
@@ -8952,7 +9015,9 @@ fn render_question_modal(
             || inner_width < 22
             || origin.iter().any(|line| line.width() > inner_width))
     {
-        let block = modal_block("MCP form".into(), theme.warning, theme).title_bottom("Esc skip");
+        let block = chrome
+            .block("MCP form".into(), theme.warning, theme)
+            .title_bottom("Esc skip");
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
         frame.render_widget(Paragraph::new("Resize to answer"), inner);
@@ -9056,7 +9121,9 @@ fn render_question_modal(
     } else {
         "Enter to continue"
     };
-    let block = modal_block(title, theme.accent, theme).title_bottom(hint);
+    let block = chrome
+        .block(title, theme.accent, theme)
+        .title_bottom(chrome.label(hint));
     let mut inner = block.inner(rect);
     frame.render_widget(block, rect);
     if fixed != 0 {
@@ -9101,14 +9168,15 @@ fn question_tabs_line(
     tab: usize,
     width: usize,
     theme: &Theme,
+    chrome: compact_prompts::Chrome,
 ) -> Line<'static> {
     for labels in [true, false] {
         let mut spans = Vec::new();
         for (index, question) in modal.questions.iter().enumerate() {
             let check = if modal.drafts.get(index).is_some_and(|d| d.has_answer()) {
-                "✓"
+                chrome.choose("✓", "x")
             } else {
-                "○"
+                chrome.choose("○", "o")
             };
             let number = (index + 1).to_string();
             let name = if let Some(header) = question.header.as_deref().filter(|_| labels) {
@@ -9140,7 +9208,10 @@ fn question_tabs_line(
         .filter(|draft| draft.has_answer())
         .count();
     Line::styled(
-        format!("{complete}/{} done · Tab fields", modal.questions.len()),
+        chrome.label(&format!(
+            "{complete}/{} done · Tab fields",
+            modal.questions.len()
+        )),
         theme.muted_style(),
     )
 }
@@ -9168,12 +9239,18 @@ fn exact_answer_rows(
 /// The final page contains only the answers the tool will receive, with
 /// their prompts and any selected option descriptions. Wrapping never
 /// collapses the whitespace in a user's typed answer.
-fn question_review_lines(modal: &QuestionModal, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+fn question_review_lines(
+    modal: &QuestionModal,
+    width: usize,
+    theme: &Theme,
+    chrome: compact_prompts::Chrome,
+) -> Vec<Line<'static>> {
     let mut lines = vec![question_tabs_line(
         modal,
         modal.questions.len(),
         width,
         theme,
+        chrome,
     )];
     if let Some(error) = modal.error.as_deref() {
         lines.extend(render_text_block(
@@ -9184,7 +9261,9 @@ fn question_review_lines(modal: &QuestionModal, width: usize, theme: &Theme) -> 
         ));
     }
     for (index, (question, draft)) in modal.questions.iter().zip(&modal.drafts).enumerate() {
-        lines.push(Line::default());
+        if !chrome.compact() {
+            lines.push(Line::default());
+        }
         let prefix = [Span::styled(
             format!("{}. ", index + 1),
             theme.muted_style(),
@@ -9210,7 +9289,10 @@ fn question_review_lines(modal: &QuestionModal, width: usize, theme: &Theme) -> 
                 &option.label,
                 width,
                 Style::new().fg(theme.accent_soft),
-                &[Span::styled("   ✓ ", Style::new().fg(theme.accent))],
+                &[Span::styled(
+                    chrome.choose("   ✓ ", "   x "),
+                    Style::new().fg(theme.accent),
+                )],
             ));
             if let Some(detail) = option.description.as_deref() {
                 lines.extend(render_text_block(
@@ -9241,7 +9323,14 @@ pub fn question_modal_lines(
     inner_width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    question_modal_layout(modal, inner_width, theme, &mut Vec::new()).0
+    question_modal_layout(
+        modal,
+        inner_width,
+        theme,
+        &mut Vec::new(),
+        Default::default(),
+    )
+    .0
 }
 
 /// Layout result: the full wrapped content and the inclusive/exclusive line
@@ -9252,6 +9341,7 @@ fn question_modal_layout(
     inner_width: usize,
     theme: &Theme,
     ranges: &mut Vec<std::ops::Range<usize>>,
+    chrome: compact_prompts::Chrome,
 ) -> (Vec<Line<'static>>, (usize, usize), usize) {
     let width = inner_width.max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -9277,7 +9367,10 @@ fn question_modal_layout(
             ];
             if question.multiple {
                 spans.push(Span::styled(
-                    "  multi-select · Space toggles",
+                    chrome.choose(
+                        "  multi-select · Space toggles",
+                        "  multi-select | Space toggles",
+                    ),
                     Style::new().fg(theme.muted),
                 ));
             }
@@ -9290,7 +9383,7 @@ fn question_modal_layout(
             )];
             if question.multiple {
                 spans.push(Span::styled(
-                    " · multi-select",
+                    chrome.choose(" · multi-select", " | multi-select"),
                     Style::new().fg(theme.muted),
                 ));
             }
@@ -9307,7 +9400,10 @@ fn question_modal_layout(
         &question.question,
         width,
         Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
-        &[Span::styled("▎ ", Style::new().fg(theme.accent))],
+        &[Span::styled(
+            chrome.choose("▎ ", "> "),
+            Style::new().fg(theme.accent),
+        )],
     ));
 
     // Inline validation error. It is inserted immediately above the currently
@@ -9327,13 +9423,17 @@ fn question_modal_layout(
                     ),
                 ],
             );
-            out.push(Line::default());
+            if !chrome.compact() {
+                out.push(Line::default());
+            }
             out
         }
         None => Vec::new(),
     };
     let mut error_inserted = error_lines.is_empty();
-    lines.push(Line::default());
+    if !chrome.compact() {
+        lines.push(Line::default());
+    }
 
     // Use the existing two-cell indent so wrapped labels, descriptions
     // and the custom editor keep their positions.
@@ -9359,12 +9459,7 @@ fn question_modal_layout(
         }
         let hit_start = lines.len();
         let selected = draft.selected.contains(&index);
-        let marker = match (question.multiple, selected) {
-            (true, true) => "☑",
-            (true, false) => "☐",
-            (false, true) => "◉",
-            (false, false) => "○",
-        };
+        let marker = chrome.marker(question.multiple, selected);
         let marker_color = if selected || highlighted {
             theme.accent
         } else {
@@ -9428,11 +9523,11 @@ fn question_modal_layout(
             let mut title = Line::from(vec![
                 Span::styled("  ", Style::new()),
                 Span::styled(
-                    "✎ ",
+                    chrome.choose("✎ ", "> "),
                     Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    "Other…",
+                    chrome.choose("Other…", "Other:"),
                     Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
@@ -9450,14 +9545,17 @@ fn question_modal_layout(
             let placeholder_style = field_bg.fg(theme.muted).add_modifier(Modifier::ITALIC);
             let mut spans: Vec<Span<'static>> = vec![Span::styled("    ", Style::new())];
             if field_width == 0 {
-                spans.push(Span::styled("▏", caret_style));
+                spans.push(Span::styled(chrome.choose("▏", "|"), caret_style));
             } else {
                 let cursor = draft.cursor.min(draft.custom.len());
                 let (start_char, end_char, leading, trailing) =
                     custom_window(&draft.custom, cursor, field_width);
                 custom_preview = leading || trailing;
                 if leading {
-                    spans.push(Span::styled("…", field_bg.fg(theme.muted)));
+                    spans.push(Span::styled(
+                        chrome.choose("…", "~"),
+                        field_bg.fg(theme.muted),
+                    ));
                 }
                 if cursor > start_char {
                     spans.push(Span::styled(
@@ -9465,9 +9563,12 @@ fn question_modal_layout(
                         text_style,
                     ));
                 }
-                spans.push(Span::styled("▏", caret_style));
+                spans.push(Span::styled(chrome.choose("▏", "|"), caret_style));
                 if draft.custom.is_empty() {
-                    spans.push(Span::styled("Type your answer…", placeholder_style));
+                    spans.push(Span::styled(
+                        chrome.choose("Type your answer…", "Type your answer"),
+                        placeholder_style,
+                    ));
                 } else if end_char > cursor {
                     spans.push(Span::styled(
                         draft.custom[cursor..end_char].iter().collect::<String>(),
@@ -9475,7 +9576,10 @@ fn question_modal_layout(
                     ));
                 }
                 if trailing {
-                    spans.push(Span::styled("…", field_bg.fg(theme.muted)));
+                    spans.push(Span::styled(
+                        chrome.choose("…", "~"),
+                        field_bg.fg(theme.muted),
+                    ));
                 }
                 let mut field = Line::from(spans);
                 let padding = width.saturating_sub(field.width());
@@ -9489,12 +9593,7 @@ fn question_modal_layout(
         } else {
             let custom_text = draft.custom_answer();
             let selected = custom_text.is_some();
-            let marker = match (question.multiple, selected) {
-                (true, true) => "☑",
-                (true, false) => "☐",
-                (false, true) => "◉",
-                (false, false) => "○",
-            };
+            let marker = chrome.marker(question.multiple, selected);
             let marker_color = if selected || highlighted {
                 theme.accent
             } else {
@@ -9512,7 +9611,7 @@ fn question_modal_layout(
                     Style::new().fg(marker_color).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(" ", Style::new()),
-                Span::styled("Other…", label_style),
+                Span::styled(chrome.choose("Other…", "Other:"), label_style),
                 Span::styled(
                     "  type your own answer",
                     Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
@@ -9529,7 +9628,11 @@ fn question_modal_layout(
             }
             lines.extend(row_lines);
             if let Some(text) = custom_text {
-                let quoted = format!("“{text}”");
+                let quoted = if chrome.compact() {
+                    format!("\"{text}\"")
+                } else {
+                    format!("“{text}”")
+                };
                 let mut preview = exact_answer_rows(
                     &quoted,
                     width,
@@ -9552,9 +9655,11 @@ fn question_modal_layout(
     }
 
     if modal.submitting {
-        lines.push(Line::default());
+        if !chrome.compact() {
+            lines.push(Line::default());
+        }
         lines.push(Line::from(Span::styled(
-            "  submitting answer…",
+            chrome.choose("  submitting answer…", "  submitting answer..."),
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         )));
     }

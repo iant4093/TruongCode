@@ -38,6 +38,238 @@ async fn filter(host: &mut Host, phrase: &str) {
 }
 
 #[tokio::test]
+async fn restore_one_fully_read_prompt_into_the_current_empty_composer_without_sending() {
+    let provider = MockAnthropic::start().await;
+    let prompt = "ORIGINAL 東京 e\u{301}  content";
+    for mini in [false, true] {
+        let (_fixture, mut host, row) = source(&provider, prompt).await;
+        host.state.mini_replay = mini.then_some(8);
+        let session = host.session_id;
+        actions(&mut host).await;
+        for _ in 0..5 {
+            physical(&mut host, KeyCode::Down).await;
+        }
+        // No selection until this exact lower action has been painted.
+        physical(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        let menu = draw(&mut host, 44, 8);
+        assert!(
+            menu.contains("› Restore as draft") && menu.contains("Esc Back"),
+            "{menu}"
+        );
+        assert!(!menu.contains("ORIGINAL"));
+        let mut repeat = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        repeat.kind = KeyEventKind::Repeat;
+        host.handle_terminal_event(Event::Key(repeat)).await;
+        assert!(host.state.composer.is_empty());
+        physical(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), prompt);
+        assert_eq!(host.state.composer.cursor(), prompt.chars().count());
+        assert!(host.state.overlay.is_none() && !host.state.composer.plain_queue_input());
+        physical(&mut host, KeyCode::Enter).await;
+        assert!(draw(&mut host, 96, 24).contains("Restored prompt"));
+        host.handle_terminal_event(Event::Key(repeat)).await;
+        assert_eq!(host.state.composer.text(), prompt);
+        assert!(host.state.composer.history().is_empty());
+        assert_eq!(host.session_id, session);
+        assert_eq!(
+            host.runtime.repository.load_messages(session).unwrap(),
+            vec![row]
+        );
+        assert!(host.active_job.is_none() && host.state.pending_jump.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn draft_restore_rechecks_the_exact_saved_text_and_leaves_newer_work_alone() {
+    let provider = MockAnthropic::start().await;
+    for change in [
+        "owner",
+        "archive",
+        "timestamp",
+        "missing",
+        "text",
+        "rotation",
+        "revision",
+        "rules",
+        "worker",
+        "draft",
+        "undo",
+        "queue",
+        "files",
+        "resize",
+        "unread",
+        "focus",
+        "paste",
+        "permission",
+    ] {
+        let (f, mut host, row) = source(&provider, "ORIGINAL saved").await;
+        let owner = host.session_id;
+        actions(&mut host).await;
+        filter(&mut host, "draft").await;
+        if change != "unread" {
+            assert!(
+                draw(&mut host, 44, 8).contains("› Restore as draft"),
+                "{change}"
+            );
+        }
+        match change {
+            "owner" => host.state.workspace_root = f.workspace.join("other"),
+            "archive" => {
+                host.runtime
+                    .repository
+                    .set_session_archived(owner, true)
+                    .unwrap();
+            }
+            "timestamp" => host.state.prompt_times.get_mut(&row.id).unwrap().1 += 1,
+            "missing" => {
+                host.state.prompt_times.remove(&row.id);
+            }
+            "text" => {
+                host.state.transcript[0] = TranscriptEntry::User {
+                    text: "Other text".into(),
+                }
+            }
+            "rotation" => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "TEST_API_KEY",
+                        "ORIGINAL saved",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            "revision" => {
+                host.runtime.repository.save_message(&row).unwrap();
+            }
+            "rules" => f.write_global_config("[permissions]\nread='deny'\n"),
+            "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "draft" => host.state.composer.set_text("unsent newer text"),
+            "undo" => {
+                host.state.composer.insert_char('x');
+                host.state.composer.backspace();
+                assert!(host.state.composer.has_draft_edits());
+            }
+            "queue" => {
+                // Queueing through an open modal is already forbidden.
+                // Install an earlier paused queue after the review instead.
+                let mut prior = AppState::new(".");
+                prior.session_id = Some(owner);
+                prior.followups.begin(owner, 1, false);
+                prior.composer.set_text("keep queued");
+                prior.queue_draft(owner, 1);
+                prior.followups.pause();
+                host.state.followups = prior.followups;
+                assert_eq!(host.state.queued().unwrap()[0], "keep queued");
+                assert!(host.state.composer.is_empty());
+            }
+            "files" => {
+                f.write_workspace_file("input.pdf", "%PDF-1.7\nlocal\n%%EOF");
+                host.state
+                    .pending_files
+                    .append(&f.workspace.join("input.pdf"))
+                    .unwrap();
+            }
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(40, 7)).await;
+            }
+            "unread" => {}
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("draft\r".into()))
+                    .await;
+            }
+            "permission" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: owner,
+                action: PermissionAction::Read,
+                target: "waiting".into(),
+                description: None,
+            }),
+            _ => unreachable!(),
+        }
+        let before = host.state.composer.text();
+        physical(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), before, "{change}");
+        assert!(host.state.composer.restored_steer.is_none(), "{change}");
+        assert!(host.active_job.is_none(), "{change}");
+        assert_eq!(host.session_id, owner);
+        if change == "undo" {
+            assert!(host.state.composer.has_draft_edits());
+        }
+        if change == "queue" {
+            assert_eq!(host.state.queued().unwrap()[0], "keep queued");
+        }
+        if change == "files" {
+            assert!(host.state.has_files());
+        }
+        if change == "permission" {
+            assert!(host.state.pending_permission.is_some());
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn restore_is_absent_for_unverified_or_active_text_and_cannot_replace_an_existing_editor() {
+    let provider = MockAnthropic::start().await;
+    for text in [
+        "ORIGINAL @general",
+        "ORIGINAL $skill",
+        "[Forwarded from chat two] ORIGINAL",
+        "ORIGINAL\n! run",
+        "ORIGINAL\n/plan",
+        "ORIGINAL <background-result status>",
+        "ORIGINAL api_key=private",
+        "ORIGINAL \u{202e}unsafe",
+        "ORIGINAL editor",
+        "ORIGINAL missing",
+        "ORIGINAL clock",
+    ] {
+        let (_f, mut host, row) = source(&provider, text).await;
+        if text == "ORIGINAL editor" {
+            host.state.composer.set_text("newer editor");
+        }
+        if text == "ORIGINAL missing" {
+            host.state.prompt_times.remove(&row.id);
+        }
+        if text == "ORIGINAL clock" {
+            host.state.prompt_times.get_mut(&row.id).unwrap().1 += 1;
+        }
+        seek(&mut host, "original");
+        draw(&mut host, 96, 24);
+        physical(&mut host, KeyCode::Tab).await;
+        draw(&mut host, 96, 24);
+        physical(&mut host, KeyCode::Char('/')).await;
+        let screen = draw(&mut host, 96, 24);
+        if text == "ORIGINAL clock" {
+            // The stale local timestamp must fail an independent database check.
+            filter(&mut host, "draft").await;
+            assert!(draw(&mut host, 96, 24).contains("› Restore as draft"));
+            physical(&mut host, KeyCode::Enter).await;
+        } else {
+            assert!(!screen.contains("Restore as draft"), "{text}: {screen}");
+        }
+        assert_eq!(
+            host.state.composer.text(),
+            if text == "ORIGINAL editor" {
+                "newer editor"
+            } else {
+                ""
+            }
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn filtered_message_actions_own_text_and_leave_the_original_draft_and_query_intact() {
     let provider = MockAnthropic::start().await;
     for mini in [false, true] {

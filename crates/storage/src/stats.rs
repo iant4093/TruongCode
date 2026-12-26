@@ -117,6 +117,7 @@ pub struct StatsScan {
     cancelled: AtomicBool,
     interrupt: OnceLock<rusqlite::InterruptHandle>,
     local_days: bool,
+    omit_tool_outcomes: bool,
 }
 
 /// Coverage of retained local usage. Positive costs can be provider charges
@@ -140,6 +141,13 @@ enum Detail<'a> {
 }
 
 impl StatsScan {
+    /// Keep the total call count, but do not read tool names or match results.
+    /// The returned tools and tool_outcomes are empty even when calls occurred.
+    pub fn without_tool_outcomes(mut self) -> Self {
+        self.omit_tool_outcomes = true;
+        self
+    }
+
     /// Cancel a queued or running workspace report.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
@@ -514,7 +522,23 @@ fn read(
     }
 
     scan.check()?;
-    outcomes::read(scan, &tx, window, scope, join, original, &mut stats)?;
+    if scan.omit_tool_outcomes {
+        // Count every original call part, even when its ID or name is
+        // missing or reused. No result payload is needed for this tally.
+        stats.tool_calls = tx.query_row(
+            &format!(
+                "WITH RECURSIVE {scope}
+                 SELECT count(*) FROM scope s {join} messages m ON m.session_id=s.id
+                 {join} message_parts p ON p.message_id=m.id
+                 WHERE m.created_at>=?2 AND m.created_at<?3
+                 AND m.role='assistant' AND p.kind='tool_call' {original}"
+            ),
+            window,
+            |row| count(row, 0),
+        )?;
+    } else {
+        outcomes::read(scan, &tx, window, scope, join, original, &mut stats)?;
+    }
     scan.check()?;
     snapshot.verify(&tx)?;
     Ok(stats)
@@ -937,5 +961,87 @@ mod tests {
                 .unwrap(),
             version
         );
+    }
+
+    #[test]
+    fn counting_tool_calls_without_outcomes_keeps_repeats_workers_bad_parts_and_fork_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("history.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let root = db
+            .create_session(&NewSession::new("/scope", "base"))
+            .unwrap();
+        let worker = db
+            .create_session(&NewSession::new("/scope", "base").with_parent_id(root.id))
+            .unwrap();
+        let other = db
+            .create_session(&NewSession::new("/scope", "base"))
+            .unwrap();
+        let foreign = db
+            .create_session(&NewSession::new("/away", "base"))
+            .unwrap();
+        let call = || MessagePart::tool_call("reused", "read", serde_json::json!({}));
+        db.append_message(&Message::new(
+            root.id,
+            Role::Assistant,
+            vec![call(), call()],
+            10,
+        ))
+        .unwrap();
+        let root = db.get_session(root.id).unwrap().unwrap();
+        let fork = db
+            .fork_session_copy(&root, "private copy", None, false)
+            .unwrap();
+        for (session, time) in [
+            (other.id, 10),
+            (foreign.id, 10),
+            (worker.id, 10),
+            (root.id, 20),
+        ] {
+            let msg = Message::new(
+                session,
+                Role::Assistant,
+                vec![call(), MessagePart::step_meta("local", 2, 1, 0, 0, 0.2)],
+                time,
+            );
+            db.append_message(&msg).unwrap();
+            if session == worker.id {
+                let n = db
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE message_parts SET payload_json='invalid'
+                     WHERE kind='tool_call' AND message_id=?1",
+                        [msg.id.to_string()],
+                    )
+                    .unwrap();
+                assert_eq!(n, 1);
+            }
+        }
+        for (workspace, session, count) in [
+            (Some("/scope"), Some(root.id), 3),
+            (Some("/scope"), Some(fork.session.id), 0),
+            (Some("/scope"), None, 4),
+            (None, None, 5),
+        ] {
+            let read = |scan: StatsScan| {
+                scan.read_checked(&path, workspace, session, 10, 20)
+                    .unwrap()
+                    .0
+            };
+            let mut detailed = read(StatsScan::default());
+            let total = read(StatsScan::default().without_tool_outcomes());
+            assert_eq!(detailed.tool_outcomes.totals.calls(), count);
+            assert_eq!(total.tool_calls, count);
+            assert!(total.tools.is_empty() && total.tool_outcomes.by_tool.is_empty());
+            assert_eq!(total.tool_outcomes.totals.calls(), 0);
+            assert_eq!(total.activity, detailed.activity);
+            detailed.tools.clear();
+            detailed.tool_outcomes = ToolOutcomes::default();
+            assert_eq!(
+                serde_json::to_value(total).unwrap(),
+                serde_json::to_value(detailed).unwrap()
+            );
+        }
     }
 }

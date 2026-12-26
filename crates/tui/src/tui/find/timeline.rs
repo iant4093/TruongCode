@@ -126,6 +126,32 @@ impl Source {
         reusable_prompt_text(&self.text)
     }
 
+    /// A saved user-role row is not proof of authorship. Only a reviewed
+    /// single text part with a persisted timestamp may enter an empty
+    /// composer, and it always keeps the external input restrictions.
+    pub(in crate::tui) fn restore_action(&self, state: &AppState) -> Option<actions::Action> {
+        let message = self.message?;
+        let &(index, created) = state.prompt_times.get(&message)?;
+        if self.index != index
+            || !self.current(state)
+            || !self.reusable_prompt()
+            || self.text.contains(['@', '$'])
+            || self
+                .text
+                .lines()
+                .any(|line| line.trim_start().starts_with(['/', '!']))
+            || state.tab_has_draft(state.session_id?)
+            || state.composer.has_draft_edits()
+            || state.composer.has_recall_draft()
+            || !state.composer.plain_queue_input()
+            || state.selection.active()
+            || state.directory_blurred
+        {
+            return None;
+        }
+        Some(actions::Action::Restore { message, created })
+    }
+
     fn visible(state: &AppState) -> Option<(usize, &str)> {
         let Overlay::Navigation {
             prompts_only: true,

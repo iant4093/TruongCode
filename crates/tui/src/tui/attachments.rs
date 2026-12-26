@@ -6,6 +6,9 @@ use std::path::Path;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod review;
+pub(super) use review::{Review, Selection};
+
 fn unquote(value: &str) -> &str {
     match value.chars().next() {
         Some(quote @ ('"' | '\'')) => value[1..].strip_suffix(quote).unwrap_or(""),
@@ -13,10 +16,9 @@ fn unquote(value: &str) -> &str {
     }
 }
 
-pub(super) fn recording_command(draft: &str) -> Option<&str> {
-    let (cmd, value) = draft.trim().split_once(char::is_whitespace)?;
-    let path = unquote(value.trim());
-    (cmd == "/attach" && recording_path(Path::new(path))).then_some(path)
+pub(super) fn attachment_command(draft: &str) -> Option<&str> {
+    let value = draft.trim_start().strip_prefix("/attach")?;
+    (value.is_empty() || value.starts_with(char::is_whitespace)).then(|| unquote(value.trim()))
 }
 
 /// Keep the original text and staged files untouched while checking the
@@ -70,21 +72,22 @@ impl AppState {
         }))]
     }
 
-    pub(super) fn recording_selection(
+    pub(super) fn attachment_selection(
         &self,
         session: Uuid,
         command: Uuid,
     ) -> Option<std::path::PathBuf> {
         if !self.workspace_idle(session)
             || !self.prompt_available()
-            || !self.composer.copy_origin()
+            || self.directory_blurred
+            // Includes the exact text, transcript epoch and end cursor.
             || self.direct_command_id() != Some(command)
         {
             return None;
         }
         let draft = self.composer.text();
-        let path = recording_command(&draft)?;
-        (!path.chars().any(super::palette::unsafe_character))
+        let path = attachment_command(&draft)?;
+        (!path.is_empty() && !draft.chars().any(super::palette::unsafe_character))
             .then(|| self.workspace_root.join(path))
     }
 
@@ -277,48 +280,55 @@ impl AppState {
             return None;
         }
         let value = value.trim();
-        let mut effects = Vec::new();
         if self.busy {
             self.push_notice(
                 NoticeKind::Warning,
                 "Wait for the turn to finish before changing attachments.",
             );
         } else if cmd == "/attach" {
-            let path = unquote(value);
-            if recording_path(Path::new(path)) {
-                self.suppress_repeat = true;
-                if let (true, Some(session), Some(command)) =
-                    (pressed, self.session_id, self.direct_command_id())
-                {
-                    if self.recording_selection(session, command).is_some() {
-                        return Some(vec![Effect::AttachRecording {
+            self.suppress_repeat = true;
+            if let (true, Some(session), Some(command)) =
+                (pressed, self.session_id, self.direct_command_id())
+            {
+                if let Some(path) = self.attachment_selection(session, command) {
+                    let batch = self.pending_files.batch_id();
+                    return Some(vec![if recording_path(&path) {
+                        Effect::AttachRecording {
                             session,
                             command,
-                            batch: self.pending_files.batch_id(),
-                        }]);
-                    }
+                            batch,
+                        }
+                    } else {
+                        Effect::AttachFile {
+                            session,
+                            command,
+                            batch,
+                        }
+                    }]);
                 }
-                self.push_notice(
-                    NoticeKind::Warning,
-                    "Type /attach with one recording path in an idle chat and press Enter.",
-                );
-                return Some(Vec::new());
             }
-            if path.is_empty() || path.contains(char::is_control) {
-                self.push_notice(
-                    NoticeKind::Warning,
-                    "Use /attach followed by one image, PDF, audio or video path.",
-                );
-            } else if let Some(session) = self.session_id {
-                effects.push(Effect::AttachFile {
-                    session,
-                    path: self.workspace_root.join(path),
-                });
+            let message = if self.session_id.is_none() {
+                "Start a session before attaching files."
+            } else if unquote(value).is_empty()
+                || draft.chars().any(super::palette::unsafe_character)
+            {
+                "Use /attach followed by one image, PDF, audio or video path."
+            } else if recording_path(Path::new(unquote(value))) {
+                "Type /attach with one recording path in an idle chat and press Enter."
             } else {
+                "Retype /attach and one path directly, then press Enter in an idle chat."
+            };
+            if let Some(key) = self.attachment_review_key().filter(|_| {
+                self.pending_files
+                    .image_or_document(Path::new(unquote(value)))
+                    .is_ok()
+            }) {
                 self.push_notice(
                     NoticeKind::Warning,
-                    "Start a session before attaching files.",
+                    format!("{message} {key} reviews a pasted project path."),
                 );
+            } else {
+                self.push_notice(NoticeKind::Warning, message);
             }
         } else if value == "all" {
             self.pending_files = Default::default();
@@ -337,7 +347,7 @@ impl AppState {
             );
         }
         self.overlay = Overlay::None;
-        Some(effects)
+        Some(Vec::new())
     }
 
     pub(super) fn show_staged_files(&mut self) {

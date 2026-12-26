@@ -41,8 +41,11 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
         let block = modal_block(title, theme.accent, &theme);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let mut lines = Vec::with_capacity(6);
-        for (i, action) in menu.matches().enumerate() {
+        let count = menu.matches().count();
+        let rows = usize::from(inner.height.saturating_sub(1)).min(6);
+        let start = super::visible_window(menu.index, count, rows);
+        let mut lines = Vec::with_capacity(rows + 1);
+        for (i, action) in menu.matches().enumerate().skip(start).take(rows) {
             lines.push(if menu.index == i {
                 Line::styled(
                     format!("› {}", action.label()),
@@ -55,9 +58,13 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
         if lines.is_empty() {
             lines.push(Line::styled("No matching actions", theme.muted_style()));
         }
-        lines.resize(5, Line::default());
+        lines.resize(rows, Line::default());
         lines.push(Line::styled(
-            "↑↓ Select · Enter Open · Esc Back",
+            if start + rows < count {
+                "↑↓ Select · Enter Open · Esc Back · ↓ More"
+            } else {
+                "↑↓ Select · Enter Open · Esc Back"
+            },
             theme.muted_style(),
         ));
         frame.render_widget(Paragraph::new(lines), inner);

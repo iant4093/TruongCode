@@ -113,6 +113,68 @@ fn palette(term: &mut Pty, screen: &mut WorkbenchScreen, search: &str, title: &s
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeline_restore_is_an_explicit_review_and_remains_an_unsent_private_draft() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let bench = Workbench::new(root.path(), mode).await;
+        let before = bench.db.load_messages(bench.session).unwrap();
+        let (mut term, mut screen) = bench.launch();
+        term.send(b"/timeline followup\r");
+        screen.wait(&mut term, &["Timeline", "Tab Preview"]);
+        term.send(b"\t");
+        screen.wait(
+            &mut term,
+            &[
+                "Timeline · Prompt",
+                "private_followup",
+                "/ Actions",
+                "Ctrl+Y Copy",
+            ],
+        );
+        term.send(b"/");
+        screen.check(
+            &mut term,
+            &["Message actions", "Restore as draft"],
+            &["private_followup"],
+        );
+        term.send(b"draft");
+        screen.wait(&mut term, &["Search actions · draft", "› Restore as draft"]);
+        term.send(b"\r\r");
+        screen.check(
+            &mut term,
+            &["Restored prompt", "private_followup"],
+            &["Search actions", "Timeline · Prompt"],
+        );
+        bench.idle();
+        term.send(b" edited");
+        screen.wait(&mut term, &["private_followup edited"]);
+        bench.idle();
+        finish(term, &["private_followup", "edited", "Restore as draft"]);
+        assert_eq!(bench.db.load_messages(bench.session).unwrap(), before);
+        assert_eq!(bench.server.request_count(), 0);
+        bench.server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_arrows_reach_draft_edges_without_turning_replayed_prompts_into_edits() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let bench = Workbench::new(root.path(), mode).await;
+        let (mut term, mut screen) = bench.launch();
+        term.send("draft界".as_bytes());
+        screen.wait(&mut term, &["draft界"]);
+        term.send(b"\x1b[AX");
+        screen.wait(&mut term, &["Xdraft界"]);
+        term.send(b"\x1b[BY");
+        screen.wait(&mut term, &["Xdraft界Y"]);
+        bench
+            .send(term, screen, "Xdraft界Y", &["draft界", "Xdraft"])
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn painted_agent_switch_survives_escape_and_resume_then_owns_the_next_real_turn() {
     for mode in ["mini", "tui"] {
         let root = tempfile::tempdir().unwrap();

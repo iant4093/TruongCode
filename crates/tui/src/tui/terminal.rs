@@ -26,6 +26,7 @@ pub(super) mod attention;
 pub(super) mod cursor;
 pub(super) mod inline;
 pub(super) mod input;
+pub(super) mod keyboard;
 pub(super) mod program_status;
 pub(super) mod title;
 
@@ -326,6 +327,7 @@ fn leave_screen() -> io::Result<()> {
     // On native Windows consoles Crossterm restores the mode captured when
     // mouse reporting was enabled. That mode was raw. Always restore cooked
     // input last, even if one of the display operations failed.
+    let keys = keyboard::restore(&mut stdout);
     let cursor = cursor::restore(&mut stdout);
     let mouse = set_mouse_capture(&mut stdout, false);
     let screen = if inline::active() {
@@ -338,7 +340,7 @@ fn leave_screen() -> io::Result<()> {
         execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show)
     };
     let cooked = restore_input();
-    cursor.and(mouse).and(screen).and(cooked)
+    keys.and(cursor).and(mouse).and(screen).and(cooked)
 }
 
 pub(super) fn set_mouse_capture(writer: &mut impl Write, enabled: bool) -> io::Result<()> {

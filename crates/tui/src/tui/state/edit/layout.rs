@@ -226,15 +226,14 @@ impl AppState {
         self.move_row(down, extend, true)
     }
 
-    /// Plain Down has no forward history destination on a fresh draft.
-    /// Use the source end, including any folded ranges, never the display
-    /// column. Up and Down while browsing retain one-key history access.
-    pub(in crate::tui) fn down_to_draft_end(&mut self) -> bool {
-        if self.composer.history_pos.is_some() || self.composer.cursor == self.composer.chars.len()
-        {
+    /// Outside history, land on the source boundary, including any folded
+    /// ranges. Up tries eligible prompts first. Down has no forward entry.
+    pub(in crate::tui) fn move_to_draft_edge(&mut self, end: bool) -> bool {
+        let edge = if end { self.composer.chars.len() } else { 0 };
+        if self.composer.history_pos.is_some() || self.composer.cursor == edge {
             return false;
         }
-        self.composer.buffer_edge(true, false);
+        self.composer.buffer_edge(end, false);
         true
     }
 

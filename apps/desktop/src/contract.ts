@@ -5188,6 +5188,16 @@ export function openInEditor(
   return invoke<FileLaunchNotice>('open_in_editor', { path, editor, expectedWorkspace });
 }
 
+/** The project path is resolved by the host from a live main preview. */
+export async function openFileInProject(
+  ticket: string, path: string, editor: 'vscode' | 'cursor' | 'zed', expectedWorkspace: string,
+): Promise<void> {
+  if (!validNativeTicket(ticket) || !path || !expectedWorkspace || !['vscode', 'cursor', 'zed'].includes(editor)) {
+    throw new Error('Reopen this file and choose an available editor.');
+  }
+  await invoke<void>('open_file_in_project', { request: { ticket, path, editor, expectedWorkspace } });
+}
+
 // ---------------------------------------------------------------------------
 // T28 — real terminal panel (PTY + xterm)
 // ---------------------------------------------------------------------------

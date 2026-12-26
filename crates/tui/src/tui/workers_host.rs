@@ -1,5 +1,8 @@
 //! Authorize actions against the exact worker and parent shown to the user.
 //! No model output, thread label or title is an authority to switch or stop.
+#[path = "workers_host/history.rs"]
+mod history;
+
 use super::{load_replay, Host, Overlay};
 use crate::tui::state::workers::{Action, Row, STALE};
 use opencode_core::AgentMode;
@@ -18,35 +21,6 @@ pub(super) struct Active {
     snapshot: WorkerInventory,
     observed_children: usize,
     cancel: HashMap<Uuid, Cancel>,
-}
-
-fn same_path(
-    previous: &WorkerInventory,
-    current: &WorkerInventory,
-    root: Uuid,
-    mut target: Uuid,
-) -> bool {
-    if previous.root_created_at != current.root_created_at || root == target {
-        return false;
-    }
-    for _ in 0..previous.rows.len() {
-        let Some(first) = previous.rows.iter().find(|row| row.id == target) else {
-            return false;
-        };
-        if !current.rows.iter().any(|next| {
-            next.id == first.id
-                && next.parent_id == first.parent_id
-                && next.created_at == first.created_at
-                && next.mode == first.mode
-        }) {
-            return false;
-        }
-        target = first.parent_id;
-        if target == root {
-            return true;
-        }
-    }
-    false
 }
 
 fn cost(value: f64) -> String {
@@ -188,7 +162,7 @@ impl Host {
             && review.job == self.active_job
             && review.mode == self.state.mode
             && review.agent == self.active_agent
-            && same_path(&review.snapshot, snapshot, review.parent, target)
+            && review.snapshot.same_worker(snapshot, review.parent, target)
             && matches!(self.runtime.repository.get_session_agent(review.parent), Ok(agent) if agent == review.agent)
     }
 
@@ -245,6 +219,10 @@ impl Host {
             }
             return Ok(());
         }
+        let review = self.worker_review.as_ref().ok_or(STALE)?;
+        if !self.worker_history_allowed(&review.snapshot, record.id) {
+            return Err("Worker transcript unavailable.");
+        }
         let repository = &self.runtime.repository;
         let worker = repository
             .get_session(record.id)
@@ -266,6 +244,7 @@ impl Host {
             .worker_review
             .as_ref()
             .is_some_and(|review| self.worker_review_current(review, worker.id, &current))
+            || !self.worker_history_allowed(&current, worker.id)
         {
             return Err(STALE);
         }
@@ -313,11 +292,14 @@ impl Host {
                 self.install_workers(snapshot);
                 return Ok(());
             }
-            Action::Stop(id) | Action::Open(id) | Action::Inspect(id) => id,
+            Action::Stop(id) | Action::Open(id) | Action::Inspect(id) | Action::History(id) => id,
         };
         let review = self.worker_review.as_ref().ok_or(STALE)?;
         if !self.worker_review_current(review, target, &snapshot) {
             return Err(STALE);
+        }
+        if matches!(action, Action::History(_)) {
+            return self.worker_history(target);
         }
         if matches!(action, Action::Inspect(_)) {
             return self.refreshed_workers(snapshot, Some(target));
