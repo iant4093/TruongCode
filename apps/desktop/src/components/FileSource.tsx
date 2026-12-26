@@ -298,12 +298,14 @@ function selectedRange(root: HTMLElement): SourceRange | null {
 
 export function FileSource({
   file, context, initialLine, initialColumn, initialEndLine, suspended, find, wrapLines = false, commentsReady,
-  onSelectionCommands, symbolJump, onCommentOpen,
+  onSelectionCommands, symbolJump, onCommentOpen, passiveJump,
 }: {
   file: WorkspaceFileContent;
   context?: FileContextActions;
   symbolJump?: OutlineJump;
   onCommentOpen?: (open: boolean) => void;
+  /** In the dock, scroll to the source but let the caller transfer focus. */
+  passiveJump?: boolean;
   onSelectionCommands?: (command: FileSelectionCommand | null) => void;
   commentsReady?: () => boolean;
   initialLine?: number;
@@ -372,7 +374,7 @@ export function FileSource({
     const row = root.current?.querySelector<HTMLElement>('[data-line="' + jump + '"]');
     if (!row) return;
     row.scrollIntoView?.({ block: 'center', inline: 'nearest' });
-    if (!context?.comments?.reveal || !document.activeElement?.closest('[data-source-reveal]')) {
+    if (!passiveJump && (!context?.comments?.reveal || !document.activeElement?.closest('[data-source-reveal]'))) {
       (row.querySelector('button') ?? row).focus({ preventScroll: true });
     }
   }, []);

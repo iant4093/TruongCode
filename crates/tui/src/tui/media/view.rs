@@ -54,9 +54,23 @@ impl Axis {
 
     fn pan(self, direction: i32) -> f64 {
         let step = f64::from(self.visible.div_ceil(8));
-        let start = (f64::from(self.start) + f64::from(direction) * step)
-            .clamp(0.0, f64::from(self.scaled - self.visible));
+        self.center_at(f64::from(self.start) + f64::from(direction) * step)
+    }
+
+    fn center_at(self, start: f64) -> f64 {
+        let start = start.clamp(0.0, f64::from(self.scaled - self.visible));
         (start + f64::from(self.visible) / 2.0) / f64::from(self.scaled)
+    }
+
+    fn anchor(self, next: Axis, cell: u16, limit: u16, unit: u32) -> f64 {
+        // The image is centered on whole cells. Account for both the old
+        // and the new letterbox, including an odd last half-block.
+        let offset = |axis: Axis| {
+            let margin = (u32::from(limit) - axis.visible.div_ceil(unit)) / 2;
+            (f64::from(cell) + 0.5 - f64::from(margin)) * f64::from(unit)
+        };
+        let source = (f64::from(self.start) + offset(self)) / f64::from(self.scaled);
+        next.center_at(source * f64::from(next.scaled) - offset(next))
     }
 
     fn sample(self, cell: u32, source: u32) -> u32 {
@@ -116,6 +130,43 @@ impl ImageView {
             Mode::Fill => "Fill".into(),
             Mode::Zoom(scale) => format!("Zoom {:.0}%", scale * 100.0),
         }
+    }
+
+    pub(super) fn wheel(self, source: (u32, u32), point: (u16, u16), inward: bool) -> Option<Self> {
+        let area = self.painted?;
+        let before = self.layout(area, source)?;
+        let zoom = (before.zoom * if inward { 1.25 } else { 0.8 }).min(MAX_ZOOM);
+        if zoom <= 1.0 {
+            return Some(Self {
+                painted: self.painted,
+                ..Self::default()
+            });
+        }
+        let mut next = Self {
+            mode: Mode::Zoom(zoom),
+            ..self
+        };
+        let after = next.layout(area, source)?;
+        next.center = (
+            before.x.anchor(after.x, point.0, area.width, 1),
+            before.y.anchor(after.y, point.1, area.height, 2),
+        );
+        Some(next)
+    }
+
+    pub(super) fn drag(self, source: (u32, u32), dx: i32, dy: i32) -> Option<Self> {
+        let layout = self.layout(self.painted?, source)?;
+        Some(Self {
+            center: (
+                layout
+                    .x
+                    .center_at(f64::from(layout.x.start) - f64::from(dx)),
+                layout
+                    .y
+                    .center_at(f64::from(layout.y.start) - 2.0 * f64::from(dy)),
+            ),
+            ..self
+        })
     }
 
     pub(super) fn handle(&mut self, key: KeyEvent, preview: &Preview) -> bool {

@@ -29911,6 +29911,55 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
 }
 
 /* --- Files tab ---------------------------------------------------------- */
+@media (max-width: 1100px) {
+  .file-viewer-actions .file-keep-source { display: none; }
+}
+
+.source-snapshot-tools {
+  display: flex;
+  align-items: center;
+  flex: none;
+  min-width: 0;
+  gap: 5px;
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.source-snapshot-title {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.source-snapshot-title strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 500;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.source-snapshot .file-viewer-code-wrap {
+  overscroll-behavior: contain;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.source-snapshot .file-viewer-code-wrap:focus-within {
+  outline: 1px solid var(--text-secondary);
+  outline-offset: -1px;
+}
+
+.source-snapshot-tools [aria-pressed='true'] { background: var(--surface-input); color: var(--text-primary); }
+
+.source-snapshot .file-viewer-line { gap: 9px; padding-inline-end: 10px; }
+.source-snapshot .file-viewer-ln { width: 38px; }
+
 .files-toolbar {
   flex: none;
   display: flex;

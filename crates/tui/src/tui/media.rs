@@ -1,5 +1,6 @@
 //! Media comes from the displayed transcript or the in-memory staged files.
 //! Never look up a filename, load omitted history, or reopen an attachment.
+mod pointer;
 mod view;
 pub(super) use view::ImageView;
 
@@ -271,10 +272,12 @@ struct Removal {
 pub struct MediaViewer {
     pub(super) session: Uuid,
     pub(super) selection: Uuid,
+    staged_batch: Uuid,
     pub(super) rows: Vec<Item>,
     pub(super) selected: usize,
     pub(super) preview: Preview,
     pub(super) view: ImageView,
+    pub(super) pointer: pointer::Pointer,
     removing: Option<Removal>,
     pub(super) confirmation_visible: bool,
 }
@@ -305,6 +308,7 @@ impl MediaViewer {
         self.selection = Uuid::new_v4();
         self.preview = Preview::Pending;
         self.view = ImageView::default();
+        self.pointer.clear();
     }
 
     pub(super) fn cancel_remove(&mut self) {
@@ -444,10 +448,12 @@ impl AppState {
         self.overlay = Overlay::Media(MediaViewer {
             session,
             selection: Uuid::new_v4(),
+            staged_batch: self.pending_files.batch_id(),
             rows,
             selected,
             preview,
             view: ImageView::default(),
+            pointer: pointer::Pointer::default(),
             removing: None,
             confirmation_visible: false,
         });
@@ -549,6 +555,7 @@ impl AppState {
             return;
         }
         if self.pending_files.remove(index) {
+            menu.staged_batch = self.pending_files.batch_id();
             menu.rows.remove(index);
             if menu.rows.is_empty() {
                 self.close_media();
@@ -563,6 +570,7 @@ impl AppState {
             menu.selection = Uuid::new_v4();
             menu.preview = Preview::Pending;
             menu.view = ImageView::default();
+            menu.pointer.clear();
         }
     }
 

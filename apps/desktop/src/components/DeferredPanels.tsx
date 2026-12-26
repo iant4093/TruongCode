@@ -63,6 +63,15 @@ export function FileViewer(props: ViewerProps) {
 
 type FilesProps = ComponentProps<typeof import('./FilesPanel').FilesPanel>;
 
+// A source snapshot can only be made in an already loaded FileViewer.
+// Reuse that entry without loading the tree or starting another file read.
+export function SourceSnapshot(props: import('./SourceSnapshot').SnapshotProps) {
+  const { Component: Readers, ...loading } = useLocalFeature(readers);
+  return Readers ? <Readers.SourceSnapshot {...props} /> :
+    <section className="dock-panel" id="dock-panel-files" role="tabpanel" aria-labelledby="dock-tab-files"
+      data-dock-panel="files"><PanelStatus name="the source snapshot" {...loading} back={props.showTree} /></section>;
+}
+
 // Even a hidden tree can contain thousands of rows. A composer or transcript
 // update should neither rebuild those rows nor detach every tree item ref.
 export const FilesPanel = memo(function FilesPanel(props: FilesProps) {

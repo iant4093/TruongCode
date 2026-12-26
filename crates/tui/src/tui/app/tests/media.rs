@@ -1226,6 +1226,211 @@ mod thumbnail_click {
     }
 
     #[tokio::test]
+    async fn direct_gallery_gestures_require_current_cells_focus_and_draft_identity() {
+        let _permit = MEDIA_TEST.lock().await;
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.colors.choice = Some(crate::tui::theme::ColorMode::Always);
+        host.state.view.mouse_capture = true;
+        let path = fixture.workspace.join("padded.png");
+        image::RgbaImage::from_fn(50, 50, |x, y| {
+            image::Rgba([x as u8, y as u8, 242, if x == 0 { 0 } else { 255 }])
+        })
+        .save(&path)
+        .unwrap();
+        host.state.pending_files.append(&path).unwrap();
+        host.state.pending_files.append(&path).unwrap();
+        workspace_shortcut(&mut host, 'i').await;
+        finish_preview(&mut host).await;
+        let center = (45, 17);
+        let wheel = |p| mouse(MouseEventKind::ScrollUp, p);
+        let Overlay::Media(menu) = &host.state.overlay else {
+            panic!()
+        };
+        let selection = menu.selection;
+        assert!(!host.handle_terminal_event(wheel(center)).await);
+        let fit = frame(&mut host);
+        for p in [(0, 0), (u16::MAX, u16::MAX), (13, 12), (20, 4), (70, 28)] {
+            assert!(!host.handle_terminal_event(wheel(p)).await);
+            assert_eq!(frame(&mut host), fit);
+        }
+        // Last painted pixel, touching the bottom and right edges.
+        assert!(host.handle_terminal_event(wheel((69, 28))).await);
+        frame(&mut host);
+        assert!(host.handle_terminal_event(wheel(center)).await);
+        let zoom = frame(&mut host);
+        for reason in [
+            "resize",
+            "missed resize",
+            "redraw",
+            "focus",
+            "disabled",
+            "busy",
+            "foreign",
+            "outside",
+            "modified",
+            "keyboard",
+            "replacement",
+            "draft",
+        ] {
+            host.handle_terminal_event(mouse(Down(Left), center)).await;
+            let session = host.state.session_id;
+            match reason {
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(90, 32)).await;
+                }
+                "missed resize" => {
+                    let Overlay::Media(menu) = &mut host.state.overlay else {
+                        panic!()
+                    };
+                    assert!(!menu.pointer.check_screen(Size::new(91, 32)));
+                }
+                "redraw" => {
+                    display(&mut host, 89, 32);
+                    frame(&mut host);
+                }
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                    frame(&mut host);
+                    assert!(!host.handle_terminal_event(wheel(center)).await);
+                    host.handle_terminal_event(Event::FocusGained).await;
+                }
+                "disabled" => host.state.view.mouse_capture = false,
+                "busy" => host.state.busy = true,
+                "foreign" => host.state.session_id = Some(Uuid::new_v4()),
+                "outside" => {
+                    host.handle_terminal_event(mouse(Drag(Left), (0, 0))).await;
+                }
+                "modified" => {
+                    let Event::Mouse(mut event) = mouse(Drag(Left), (40, 12)) else {
+                        panic!()
+                    };
+                    event.modifiers = KeyModifiers::ALT;
+                    host.handle_terminal_event(Event::Mouse(event)).await;
+                }
+                "keyboard" => {
+                    host.handle_terminal_event(Event::Key(KeyEvent::new(
+                        KeyCode::Char('v'),
+                        KeyModifiers::NONE,
+                    )))
+                    .await;
+                }
+                "replacement" => {
+                    let Overlay::Media(menu) = &mut host.state.overlay else {
+                        panic!()
+                    };
+                    let Preview::Ready(image) = &menu.preview else {
+                        panic!()
+                    };
+                    menu.preview = Preview::Ready(Arc::new(crate::tui::thumbnail::Thumbnail {
+                        original: image.original,
+                        pixels: image.pixels.clone(),
+                    }));
+                }
+                "draft" => {
+                    assert!(host.state.pending_files.remove(0));
+                    host.state.pending_files.append(&path).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                !host
+                    .handle_terminal_event(mouse(Drag(Left), (40, 12)))
+                    .await,
+                "{reason}"
+            );
+            host.state.view.mouse_capture = true;
+            host.state.busy = false;
+            host.state.session_id = session;
+            let screen = frame(&mut host);
+            let Overlay::Media(menu) = &host.state.overlay else {
+                panic!()
+            };
+            assert_eq!(menu.selection, selection);
+            assert_eq!(menu.view.label(), "Zoom 156%");
+            assert_eq!(screen[center].fg, zoom[center].fg, "{reason}");
+            assert!(host.active_preview.is_none());
+        }
+        // Even repainting cannot transfer approval to a restaged batch.
+        assert!(!host.handle_terminal_event(wheel(center)).await);
+        assert_eq!(frame(&mut host)[center].fg, zoom[center].fg);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn wheel_over_image_zooms_at_cursor_and_drag_pans_without_another_preview() {
+        use ratatui::style::Color;
+        let _permit = MEDIA_TEST.lock().await;
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.colors.choice = Some(crate::tui::theme::ColorMode::Always);
+        host.state.view.mouse_capture = true;
+        let path = fixture.workspace.join("gradient.png");
+        image::RgbaImage::from_fn(86, 50, |x, y| image::Rgba([x as u8, y as u8, 191, 255]))
+            .save(&path)
+            .unwrap();
+        host.state.pending_files.append(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        fixture.write_workspace_file("next.pdf", "%PDF-1.7\nnext\n%%EOF");
+        host.state
+            .pending_files
+            .append(&fixture.workspace.join("next.pdf"))
+            .unwrap();
+        workspace_shortcut(&mut host, 'i').await;
+        finish_preview(&mut host).await;
+        let anchor = (60, 20);
+        let before = frame(&mut host);
+        assert_eq!(before[anchor].fg, Color::Rgb(58, 32, 191));
+        let Overlay::Media(menu) = &host.state.overlay else {
+            panic!()
+        };
+        let selection = menu.selection;
+        host.handle_terminal_event(mouse(MouseEventKind::ScrollUp, anchor))
+            .await;
+        let zoom = frame(&mut host);
+        let Overlay::Media(menu) = &host.state.overlay else {
+            panic!()
+        };
+        assert_eq!(menu.selection, selection);
+        assert_eq!(menu.view.label(), "Zoom 125%");
+        let Color::Rgb(x, y, 191) = zoom[anchor].fg else {
+            panic!()
+        };
+        assert!(x.abs_diff(58) <= 1 && y.abs_diff(32) <= 1);
+        host.handle_terminal_event(mouse(Down(Left), anchor)).await;
+        host.handle_terminal_event(mouse(Drag(Left), (70, 25)))
+            .await;
+        let panned = frame(&mut host);
+        let Color::Rgb(px, py, 191) = panned[anchor].fg else {
+            panic!()
+        };
+        assert!(px < x && py < y);
+        host.handle_terminal_event(mouse(Up(Left), (70, 25))).await;
+        host.handle_terminal_event(mouse(Drag(Left), anchor)).await;
+        assert_eq!(frame(&mut host), panned);
+        host.handle_terminal_event(mouse(MouseEventKind::ScrollDown, anchor))
+            .await;
+        assert_eq!(frame(&mut host)[anchor].fg, before[anchor].fg);
+        assert!(host.active_preview.is_none());
+        host_key_plain(&mut host, KeyCode::Delete).await;
+        assert!(display(&mut host, 90, 32).contains("Del again to detach"));
+        let stale = press_key(&mut host.state, KeyCode::Delete).pop().unwrap();
+        host.handle_terminal_event(mouse(MouseEventKind::ScrollDown, anchor))
+            .await;
+        host.execute_effect(stale).await;
+        assert_eq!(host.state.pending_files.iter().len(), 2);
+        assert_eq!(frame(&mut host)[anchor].fg, before[anchor].fg);
+        host.handle_terminal_event(mouse(MouseEventKind::ScrollDown, (12, 2)))
+            .await;
+        assert!(display(&mut host, 90, 32).contains("PDF document"));
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
     async fn staged_pixels_open_the_chosen_original_from_an_empty_chat_in_both_layouts() {
         let _permit = MEDIA_TEST.lock().await;
         let provider = MockAnthropic::start().await;

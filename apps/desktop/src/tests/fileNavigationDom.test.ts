@@ -7,8 +7,10 @@ import { ToolTimeline } from '../components/ToolTimeline';
 import type { ToolStepView } from '../lib/ledger';
 import { FILE_TABS_KEY, loadFileTabs, type FileTabs } from '../lib/fileTabs';
 import { REVIEW_LAYOUT_KEY } from '../lib/reviewLayout';
+import { readWorkspaceDockTab, writeWorkspaceDockTab } from '../lib/workspaceDock';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import type { AgentEvent, PendingSecretRequest, SessionReview, WorkspaceFileContent, WorkspaceSnapshot } from '../contract';
+import type { WorkspaceFilesChangedEvent } from '../contract';
 import type { TerminalLeaderConfig } from '../lib/terminalLeader';
 import type { TerminalPanelProps } from '../components/TerminalPanel';
 import {
@@ -22,6 +24,7 @@ const bridge = vi.hoisted(() => ({
   web: undefined as TerminalPanelProps['onOpenWebLink'],
   secret: null as null | ((event: { payload: PendingSecretRequest }) => void),
   agent: null as null | ((event: { payload: AgentEvent }) => void),
+  watch: null as null | ((event: { payload: WorkspaceFilesChangedEvent }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
@@ -37,8 +40,9 @@ vi.mock('../lib/tauri', async (importOriginal) => ({
   ...await importOriginal<typeof import('../lib/tauri')>(), openExternalUrl: bridge.external,
 }));
 vi.mock('@tauri-apps/api/event', () => ({
-  listen: async (name: string, receive: typeof bridge.agent | typeof bridge.secret) => {
+  listen: async (name: string, receive: typeof bridge.agent | typeof bridge.secret | typeof bridge.watch) => {
     if (name === 'agent-event') bridge.agent = receive as typeof bridge.agent;
+    if (name === 'workspace-files-changed') bridge.watch = receive as typeof bridge.watch;
     if (name === 'secret-requested') bridge.secret = receive as typeof bridge.secret;
     return () => {};
   },
@@ -65,6 +69,7 @@ beforeEach(() => {
   vi.stubGlobal('open', vi.fn());
   Element.prototype.scrollIntoView = vi.fn();
   bridge.agent = null;
+  bridge.watch = null;
   bridge.secret = null;
   bridge.leader = undefined;
   bridge.web = undefined;
@@ -139,6 +144,118 @@ async function pickerKey(key: string, init: KeyboardEventInit = {}) {
   });
   await act(async () => { await vi.dynamicImportSettled(); });
 }
+
+const snapshotTicket = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+const dockedSource = '[data-source-snapshot]';
+const snapPath = 'src/lines.rs';
+async function displaySnapshot(pin = true) {
+  bridge.read.mockImplementation(async (path: string) => ({
+    ...source(path), copy_ticket: snapshotTicket, outline_ticket: snapshotTicket,
+  }));
+  await mount('[Source](src/lines.rs#L2)');
+  await activate(link);
+  if (pin) {
+    await activate('.file-keep-source');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(container.querySelector(dockedSource)).toBeTruthy();
+  }
+}
+
+async function changeSource(path: string, workspace = '/work/demo') {
+  await act(async () => bridge.watch!({ payload: {
+    workspace, paths: [{ path, kind: 'changed' }], seq: 1, count: 1, truncated: false,
+  } }));
+}
+
+it('keeps a read-only source snapshot beside the draft and only reads the current file again on request', async () => {
+  writeWorkspaceDockTab('review');
+  await displaySnapshot(false);
+  await activate('.file-keep-source', 'click', { ctrlKey: true });
+  expect(container.querySelector(dockedSource)).toBeNull();
+  expect(container.querySelector('.file-viewer-layer')).not.toBeNull();
+  const before = bridge.invoke.mock.calls.length;
+  await activate('.file-keep-source');
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(container.querySelector('.file-viewer-layer')).toBeNull();
+  const kept = container.querySelector<HTMLElement>(dockedSource)!;
+  expect(kept.querySelector('.source-snapshot-title')?.textContent).toContain(snapPath);
+  expect(kept.querySelector('[data-line="2"] .file-viewer-text')?.textContent).toBe('two');
+  expect(document.activeElement).toBe(kept.querySelector('.file-viewer-code'));
+  expect(kept.querySelector('.file-context-bar, .file-outline, button.file-viewer-ln, [data-source-editor]')).toBeNull();
+  expect(container.querySelector('.composer-quote')).toBeNull();
+  expect(bridge.invoke.mock.calls.slice(before).some(([cmd]) =>
+    /read_workspace|workspace_file|list_workspace_tree|send_prompt/.test(cmd))).toBe(false);
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  expect(readWorkspaceDockTab()).toBe('review');
+  expect(JSON.stringify(localStorage)).not.toContain(snapshotTicket);
+  expect(JSON.stringify(localStorage)).not.toContain('one\\ntwo\\nthree');
+  await activate('[aria-label="Wrap snapshot lines"]');
+  expect(kept.querySelector('.file-viewer-code')?.classList.contains('is-wrapped')).toBe(false);
+  await changeSource('elsewhere.rs');
+  await changeSource(snapPath, '/other');
+  expect(kept.isConnected).toBe(true);
+  bridge.read.mockResolvedValueOnce({ ...source(snapPath), content: 'one\nsix\nthree\n' });
+  await activate('[aria-label="Open current file"]');
+  expect(kept.isConnected).toBe(false);
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+  expect(bridge.read).toHaveBeenLastCalledWith(snapPath);
+  expect(readWorkspaceDockTab()).toBe('review');
+  expect(container.querySelector('.file-viewer-layer [data-line="2"] .file-viewer-text')?.textContent).toBe('six');
+  expect(container.querySelector('.file-keep-source')).toBeNull();
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'list_workspace_tree')).toBe(false);
+});
+
+it.each(['watch', 'permission', 'hidden', 'tab'])(
+  'revokes an approved source snapshot on %s without falling back to a file listing', async reason => {
+    await displaySnapshot();
+    const old = container.querySelector<HTMLButtonElement>('[aria-label="Open current file"]')!;
+    if (reason === 'watch') await changeSource(snapPath);
+    else if (reason === 'permission') {
+      await act(async () => bridge.agent!({ payload: { type: 'permission_requested', request: {
+        id: 'read', action: 'read', session_id: SESSION_ID,
+        target: '/work/demo/private', description: 'Read a different file.',
+      } } }));
+      expect(container.querySelector('.permission-dialog')).not.toBeNull();
+    } else if (reason === 'tab') {
+      await activate('[data-dock-tab-button="inspector"]');
+      expect(container.querySelector('#dock-panel-inspector[hidden]')).toBeNull();
+    } else {
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+      try { await act(async () => { document.dispatchEvent(new Event('visibilitychange')); }); }
+      finally { hidden.mockRestore(); }
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    }
+    await act(async () => { await vi.dynamicImportSettled(); old.click(); });
+    expect(old.isConnected).toBe(false);
+    expect(container.querySelector(dockedSource)).toBeNull();
+    expect(bridge.read).toHaveBeenCalledTimes(1);
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'list_workspace_tree' || name === 'send_prompt')).toBe(false);
+  });
+
+it('blocks snapshot handoff after a filesystem event even before the modal has reconciled its stat', async () => {
+  await displaySnapshot(false);
+  await changeSource(snapPath);
+  await activate('.file-keep-source');
+  expect(container.querySelector(dockedSource)).toBeNull();
+  expect(container.querySelector('.file-viewer-layer')).not.toBeNull();
+});
+
+it('rejects a snapshot request when the file changed during its read, then permits a fresh modal read', async () => {
+  const valid = () => ({ ...source(snapPath), copy_ticket: snapshotTicket });
+  let resolve!: (file: WorkspaceFileContent) => void;
+  bridge.read.mockImplementationOnce(() => new Promise<WorkspaceFileContent>(done => { resolve = done; }));
+  await mount('[Source](src/lines.rs)');
+  await activate(link);
+  await changeSource(snapPath);
+  await act(async () => resolve(valid()));
+  await activate('.file-keep-source');
+  expect(container.querySelector(dockedSource)).toBeNull();
+  bridge.read.mockResolvedValueOnce(valid());
+  await activate('[data-refresh-file]');
+  await activate('.file-keep-source');
+  expect(container.querySelector(dockedSource)).toBeTruthy();
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+});
 
 it.each(['allow', 'deny', 'unrelated'])(
   'keeps an idle viewer lookup alive only for its own read approval (%s)', async mode => {

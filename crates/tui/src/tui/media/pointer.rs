@@ -1,0 +1,234 @@
+//! The gallery can only manipulate pixels from its last unobscured frame.
+//! Keep a weak identity so a stale gesture cannot retain a closed preview.
+use super::{AppState, ImageView, Overlay, Preview, Source, Thumbnail};
+use crossterm::event::{Event, MouseButton::Left, MouseEvent, MouseEventKind::*};
+use ratatui::layout::{Position, Rect, Size};
+use std::sync::{Arc, Weak};
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct Pixels(Weak<Thumbnail>);
+
+impl PartialEq for Pixels {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Owner {
+    session: Uuid,
+    parent: Option<Uuid>,
+    selection: Uuid,
+    source: Source,
+    pixels: Option<Pixels>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Painted {
+    owner: Owner,
+    screen: Size,
+    dialog: Rect,
+    stage: Rect,
+    view: ImageView,
+    cells: Vec<(u16, u16)>,
+}
+
+#[derive(Clone, PartialEq)]
+struct DragStart {
+    point: (u16, u16),
+    initial: ImageView,
+    expected: ImageView,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(in crate::tui) struct Pointer {
+    blurred: bool,
+    frame: Option<Box<Painted>>,
+    drag: Option<Box<DragStart>>,
+}
+
+impl Pointer {
+    pub(in crate::tui) fn clear(&mut self) {
+        self.frame = None;
+        self.drag = None;
+    }
+
+    pub(in crate::tui) fn interrupt(&mut self, event: &Event) {
+        match event {
+            Event::Mouse(_) => return,
+            Event::FocusLost => self.blurred = true,
+            Event::FocusGained => self.blurred = false,
+            _ => {}
+        }
+        self.clear();
+    }
+
+    pub(in crate::tui) fn check_screen(&mut self, size: Size) -> bool {
+        if self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.screen != size)
+        {
+            self.clear();
+            return false;
+        }
+        true
+    }
+}
+
+impl AppState {
+    fn media_pointer_owner(&self) -> Option<Owner> {
+        let Overlay::Media(menu) = &self.overlay else {
+            return None;
+        };
+        if !self.view.mouse_capture
+            || !self.tab_idle()
+            || self.selection.active()
+            || self.session_id != Some(menu.session)
+            || self.pending_files.batch_id() != menu.staged_batch
+            || menu.removing()
+            || menu.pointer.blurred
+        {
+            return None;
+        }
+        let source = menu.item()?.source;
+        if matches!(source, Source::Tool(..)) && self.view.hide_tool_details {
+            return None;
+        }
+        Some(Owner {
+            session: menu.session,
+            parent: self.worker_parent,
+            selection: menu.selection,
+            source,
+            pixels: match &menu.preview {
+                Preview::Ready(image) => Some(Pixels(Arc::downgrade(image))),
+                _ => None,
+            },
+        })
+    }
+
+    pub(in crate::tui) fn paint_media_pointer(
+        &mut self,
+        screen: Size,
+        dialog: Rect,
+        stage: Rect,
+        cells: impl FnOnce() -> Vec<(u16, u16)>,
+    ) {
+        let owner = self.media_pointer_owner();
+        let Overlay::Media(menu) = &mut self.overlay else {
+            return;
+        };
+        let pointer = &mut menu.pointer;
+        let Some(owner) = owner.filter(|_| !stage.is_empty()) else {
+            pointer.clear();
+            return;
+        };
+        if pointer.frame.as_ref().is_none_or(|frame| {
+            frame.owner != owner || frame.stage != stage || frame.screen != screen
+        }) || pointer
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.expected != menu.view)
+        {
+            pointer.drag = None;
+        }
+        let cells = if owner.pixels.is_some() {
+            cells()
+        } else {
+            Vec::new()
+        };
+        pointer.frame = Some(Box::new(Painted {
+            owner,
+            screen,
+            dialog,
+            stage,
+            view: menu.view,
+            cells,
+        }));
+    }
+
+    /// Only an explicit wheel over the gallery's own chrome can pass through
+    /// to the existing item navigator. All other gestures stop at the modal.
+    pub(in crate::tui) fn media_pointer(
+        &mut self,
+        mouse: MouseEvent,
+        blocked: bool,
+    ) -> Option<bool> {
+        let current = self.media_pointer_owner();
+        let Overlay::Media(menu) = &mut self.overlay else {
+            return Some(false);
+        };
+        if menu.removing() && matches!(mouse.kind, Down(_) | ScrollUp | ScrollDown) {
+            menu.cancel_remove();
+            menu.pointer.clear();
+            return Some(true);
+        }
+        let pointer = &mut menu.pointer;
+        let drag = pointer.drag.take();
+        if !matches!(mouse.kind, ScrollUp | ScrollDown | Down(Left) | Drag(Left)) {
+            return Some(false);
+        }
+        let Some(frame) = pointer.frame.as_ref().filter(|frame| {
+            !blocked && current.as_ref() == Some(&frame.owner) && frame.view == menu.view
+        }) else {
+            pointer.clear();
+            return Some(false);
+        };
+        let point = (mouse.column, mouse.row);
+        let position = Position::new(point.0, point.1);
+        if !mouse.modifiers.is_empty() || !frame.dialog.contains(position) {
+            return Some(false);
+        }
+        if drag.is_none()
+            && matches!(mouse.kind, ScrollUp | ScrollDown)
+            && (frame.owner.pixels.is_none() || !frame.stage.contains(position))
+        {
+            return None;
+        }
+        let Preview::Ready(image) = &menu.preview else {
+            return Some(false);
+        };
+        // Cells are collected in row-major order after blending. Letterbox
+        // margins and transparent padding must not receive pointer input.
+        if frame
+            .cells
+            .binary_search_by_key(&(point.1, point.0), |&(x, y)| (y, x))
+            .is_err()
+        {
+            return Some(false);
+        }
+        let source = image.pixels.dimensions();
+        let next = match mouse.kind {
+            ScrollUp | ScrollDown if drag.is_none() => {
+                let local = (point.0 - frame.stage.x, point.1 - frame.stage.y);
+                menu.view.wheel(source, local, mouse.kind == ScrollUp)
+            }
+            Down(Left) if drag.is_none() => {
+                pointer.drag = Some(Box::new(DragStart {
+                    point,
+                    initial: menu.view,
+                    expected: menu.view,
+                }));
+                None
+            }
+            Drag(Left) => {
+                let Some(mut drag) = drag else {
+                    return Some(false);
+                };
+                let dx = i32::from(mouse.column) - i32::from(drag.point.0);
+                let dy = i32::from(mouse.row) - i32::from(drag.point.1);
+                let next = drag.initial.drag(source, dx, dy);
+                drag.expected = next.unwrap_or(menu.view);
+                pointer.drag = Some(drag);
+                next
+            }
+            _ => None,
+        };
+        if let Some(next) = next.filter(|view| *view != menu.view) {
+            menu.view = next;
+            return Some(true);
+        }
+        Some(false)
+    }
+}

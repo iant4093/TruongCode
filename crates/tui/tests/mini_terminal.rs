@@ -853,6 +853,23 @@ fn terminal_image_view_keeps_zoom_pan_and_navigation_out_of_native_scrollback() 
         term.wait("Attachments · 1 of 2");
         term.wait("Fit");
         term.wait("90×40");
+        term.wait("wheel zoom");
+        term.wait("drag pan");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[<64;63;17M");
+        term.wait("\x1b[?25l");
+        term.resize(36, 126);
+        term.wait("Attachments · 1 of 2");
+        term.wait("Zoom 125%");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[<0;63;17M\x1b[<32;67;20M\x1b[<0;67;20m");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[<65;63;17M");
+        term.wait("\x1b[?25l");
+        term.resize(34, 126);
+        term.wait("Attachments · 1 of 2");
+        term.wait("Fit");
+        term.wait("90×40");
         term.wait("\x1b[?25l");
         term.send(b"\x1b");
         term.wait("\x1b[?25h");
@@ -867,6 +884,9 @@ fn terminal_image_view_keeps_zoom_pan_and_navigation_out_of_native_scrollback() 
             "90×40",
             "8×6",
             "Zoom 150%",
+            "Zoom 125%",
+            "wheel zoom",
+            "drag pan",
             "Shift+arrows",
             "▀",
         ] {

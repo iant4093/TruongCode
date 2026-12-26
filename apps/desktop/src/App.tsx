@@ -391,6 +391,7 @@ import {
   recentFileMatches, rememberFilePosition, saveFileTabs, validTabPath,
   type FilePosition, type FileTabAction, type FileTabs,
 } from './lib/fileTabs';
+import type { FileSnapshot } from './lib/fileSnapshot';
 import { diagnosticLocation, diagnosticSource, type DiagnosticTarget } from './lib/lspDiagnostic';
 import type { QuickOpenScope, TabScope } from './lib/quickOpen';
 import { FindBar } from './components/FindBar';
@@ -433,7 +434,7 @@ import { RenameSessionModal } from './components/RenameSessionModal';
 import { RewindConfirmModal } from './components/RewindConfirmModal';
 import { TurnUndoBar } from './components/TurnUndoBar';
 import { TodoIndicator } from './components/TodoIndicator';
-import { FilesPanel, FileViewer, Inspector, ReviewPanel, SettingsView, SetupView, TerminalPanel } from './components/DeferredPanels';
+import { FilesPanel, FileViewer, Inspector, ReviewPanel, SettingsView, SetupView, SourceSnapshot, TerminalPanel } from './components/DeferredPanels';
 import type { InspectorFindHandle } from './components/InspectorFind';
 import type { InspectRecorded, InspectorDiffJump } from './lib/inspectorDiff';
 import { PinFolderDialog, type PinControls, type PinDialog } from './components/PinFolders';
@@ -1508,6 +1509,8 @@ interface AppState {
   fileViewerSearch?: string;
   /** T17 read-only workspace file viewer (opened from Quick Open). */
   fileViewerOpen: boolean;
+  /** An explicit, display-only handoff from the modal to Files. Never persist. */
+  sourceSnapshot?: FileSnapshot;
   fileViewerPath: string;
   fileViewerLine?: number;
   fileViewerColumn?: number;
@@ -1816,6 +1819,19 @@ function sameFileOwner(a: AppState, b: AppState) {
       filesForBoard(a.fileTabs, a.board).root === filesForBoard(b.fileTabs, b.board).root);
 }
 
+function snapshotAllowed(s: AppState) {
+  const session = s.board.activeSession;
+  return !!session && session.id === s.board.activeSessionId && session.parent_id === null &&
+    !!s.board.workspacePath && !selectionTransition(s) && !s.permissionPending &&
+    !s.questions.pending.length && !s.secretRequests.pending.length && !s.secretEditor &&
+    !s.sessionUi.archived.includes(session.id) && !s.sessionUi.hidden.includes(session.id);
+}
+
+// Losing the preview must never cause an automatic Files tree listing.
+function retireSnapshot(s: AppState): AppState {
+  return { ...s, sourceSnapshot: undefined, workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'files') };
+}
+
 // At the recovery limit, keep the draft (including in-memory attachments)
 // in this chat until the host accepts or rejects the request. Ordinary sends
 // may continue in another tab as before.
@@ -2108,6 +2124,7 @@ function reconcileChatDock(previous: AppState, next: AppState): AppState {
   }
   const same = sameComposerOrigin(previous.board, next.board) &&
     previous.board.activeSession?.id === next.board.activeSession?.id;
+  if (next.sourceSnapshot && same && wasEnabled) return next;
   const here = next.phase === 'ready' && next.view === 'workbench' && !next.setupReconfigure;
   const wasHere = previous.phase === 'ready' && previous.view === 'workbench' && !previous.setupReconfigure;
   const changed = next.workspaceDock !== previous.workspaceDock;
@@ -3198,6 +3215,12 @@ export function App() {
         next.preferences.openTabs.some((tab) => tab.id === row.tabId && tab.sessionId === row.id));
       if (waiting.length !== next.backgroundTabs.length) next = { ...next, backgroundTabs: waiting };
     }
+    if (next.sourceSnapshot && (!dockTabOpen(next.workspaceDock, 'files') || next.fileViewerOpen ||
+        next.quickOpenOpen || next.paletteOpen || !snapshotAllowed(next) || streamDocumentHidden() ||
+        !sameFileOwner(previous, next) || previous.board.agent !== next.board.agent ||
+        previous.preferences.rememberChatPanels !== next.preferences.rememberChatPanels)) {
+      next = retireSnapshot(next);
+    }
     next = reconcileChatDock(previous, next);
     // A transient blocker or edit can disappear before the native reply.
     // Once interrupted, the queued keyboard switch must stay cancelled.
@@ -3829,6 +3852,8 @@ export function App() {
   const browserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const reviewWasBusyRef = useRef(false);
   const fileViewerRequestRef = useRef(0);
+  const changedSources = useRef(new WeakSet<WorkspaceFileContent>());
+  const changedRead = useRef<number | null>(null);
   const pendingSource = useRef<{ workspace: string; path: string; changed: boolean } | null>(null);
   const filePositions = useRef(new Map<string, FilePosition>());
   // T105: debounce scheduler for `workspace-files-changed` matches. Created once;
@@ -7680,6 +7705,17 @@ export function App() {
     const event = parseWorkspaceFilesChangedEvent(rawEvent);
     if (event === null) return;
     const cur = ref.current;
+    if (workspacePathMatches(event.workspace, cur.board.workspacePath)) {
+      // Revoke even before the viewer's debounced stat. A fresh read gets a
+      // different identity even when a file is replaced under the same name.
+      if (cur.fileViewerOpen && matchWorkspaceChange(event, cur.fileViewerPath)) {
+        changedRead.current = fileViewerRequestRef.current;
+        if (cur.fileViewerFile) changedSources.current.add(cur.fileViewerFile);
+      }
+      if (cur.sourceSnapshot && matchWorkspaceChange(event, cur.sourceSnapshot.file.path)) {
+        update(s => s.sourceSnapshot === cur.sourceSnapshot ? retireSnapshot(s) : s);
+      }
+    }
     if (reviewWatch.current?.workspace === cur.board.workspacePath &&
         workspacePathMatches(event.workspace, cur.board.workspacePath)) reviewWatch.current.record(event);
     if (cur.sourceChecks.size && workspacePathMatches(event.workspace, cur.board.workspacePath)) {
@@ -7693,7 +7729,7 @@ export function App() {
       currentWorkspace: cur.board.workspacePath,
       viewerOpen: cur.view === 'workbench' && cur.fileViewerOpen,
       viewerPath: cur.fileViewerPath,
-      filesTabOpen: cur.view === 'workbench' && dockTabOpen(cur.workspaceDock, 'files'),
+      filesTabOpen: cur.view === 'workbench' && !cur.sourceSnapshot && dockTabOpen(cur.workspaceDock, 'files'),
       quickOpenOpen: cur.quickOpenOpen,
       paletteOpen: cur.paletteOpen,
       event,
@@ -15198,6 +15234,7 @@ export function App() {
     try {
       const file = await readViewerFile(path, cur.board.workspacePath, diagnosticWorkspace);
       if (!current()) return;
+      if (changedRead.current === token) changedSources.current.add(file);
       update((s) => ({
         ...s,
         fileViewerHeading: jump && s.fileViewerHeading === jump ? { ...jump, file } : undefined,
@@ -15415,6 +15452,7 @@ export function App() {
       }
       if (hasDraft() && (file.path !== path || file.binary !== false ||
         file.office !== undefined || typeof file.content !== 'string')) return 'keep-draft';
+      if (changedRead.current === token) changedSources.current.add(file);
       update((s) => ({
         ...s,
         fileViewerLoading: false,
@@ -15441,14 +15479,16 @@ export function App() {
     }
   }
 
-  function closeFileViewer(restoreFocus = true) {
+  function closeFileViewer(restoreFocus = true, snapshot?: FileSnapshot) {
     if (!ref.current.fileViewerOpen || editingSourceComment()) return;
     watchSchedulerRef.current?.cancelViewer();
     fileViewerRequestRef.current += 1;
     const anchor = fileViewerReturnFocusRef.current;
     fileViewerReturnFocusRef.current = null;
+    if (snapshot) rememberPanel('dock', anchor);
     update((s) => ({
       ...s,
+      ...(snapshot ? { sourceSnapshot: snapshot, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files') } : {}),
       fileViewerOpen: false,
       fileViewerPath: '',
       fileViewerLine: undefined,
@@ -19597,11 +19637,13 @@ export function App() {
     })();
   }, [state.phase, state.setupReconfigure]);
 
-  // T72 shared mode still starts closed. Per-chat recall has a separate
-  // store and never replaces the last shared tab with a chat's choice.
+  // T72 shared mode still starts closed. Per-chat recall and a temporary
+  // source snapshot must not replace the user's last shared tab.
+  const sharedTab = !state.preferences.rememberChatPanels && !state.sourceSnapshot && state.workspaceDock.open
+    ? state.workspaceDock.tab : null;
   useEffect(() => {
-    if (!state.preferences.rememberChatPanels) writeWorkspaceDockTab(state.workspaceDock.tab);
-  }, [state.workspaceDock.tab, state.preferences.rememberChatPanels]);
+    if (sharedTab) writeWorkspaceDockTab(sharedTab);
+  }, [sharedTab]);
   useEffect(() => {
     if (state.preferences.rememberChatPanels) writeChatDocks(state.chatDocks);
   }, [state.chatDocks, state.preferences.rememberChatPanels]);
@@ -19928,6 +19970,56 @@ export function App() {
       cur.fileViewerWatch.seq === state.fileViewerWatch.seq && sameFileOwner(cur, state) &&
       filesForBoard(cur.fileTabs, cur.board) === openFiles && openFiles.active === cur.fileViewerPath;
   }
+
+  function keepSource(snapshot: FileSnapshot) {
+    const cur = ref.current;
+    const file = cur.fileViewerFile;
+    if (!file || !currentFileLink() || !snapshotAllowed(cur) || cur.fileViewerDiagnosticWorkspace ||
+        file.path !== snapshot.file.path || file.content !== snapshot.file.content ||
+        file.size !== snapshot.file.size || file.mtime_ms !== snapshot.file.mtime_ms ||
+        getContextMenuRequest() || streamDocumentHidden() ||
+        dockCoversWorkbench(openWorkspaceDockTab(cur.workspaceDock, 'files')) || reviewCommentBlocksFiles()) return;
+    if (changedSources.current.has(file)) {
+      pushToast('info', 'Refresh the file before keeping a snapshot.');
+      return;
+    }
+    closeFileViewer(false, snapshot);
+  }
+
+  function showSnapshotTarget(line?: number) {
+    const cur = ref.current;
+    const snapshot = cur.sourceSnapshot;
+    if (!snapshot || snapshot !== state.sourceSnapshot || !snapshotAllowed(cur) || !sameFileOwner(cur, state) ||
+        !dockTabOpen(cur.workspaceDock, 'files') || !workbenchInputAvailable(cur.findOpen ? { ...cur, findOpen: false } : cur) ||
+        streamDocumentHidden() ||
+        dockCoversWorkbench(cur.workspaceDock) || getContextMenuRequest()) return;
+    if (line !== undefined) {
+      fileViewerReturnFocusRef.current = filesButtonRef.current;
+      void loadFileViewer(snapshot.file.path, line);
+      return;
+    }
+    // A deliberate return, unlike revocation, requests the project tree.
+    update(s => ({ ...s, sourceSnapshot: undefined, workspaceDock: { ...s.workspaceDock } }));
+    document.getElementById('dock-tab-files')?.focus({ preventScroll: true });
+  }
+
+  useLayoutEffect(() => {
+    const snapshot = state.sourceSnapshot;
+    if (!snapshot) return;
+    const retire = () => {
+      const cur = ref.current;
+      if (cur.sourceSnapshot === snapshot && (streamDocumentHidden() || dockCoversWorkbench(cur.workspaceDock))) {
+        update(s => s.sourceSnapshot === snapshot ? retireSnapshot(s) : s);
+      }
+    };
+    const stop = watchVisibility(retire);
+    window.addEventListener('resize', retire);
+    retire();
+    return () => {
+      stop();
+      window.removeEventListener('resize', retire);
+    };
+  }, [state.sourceSnapshot, update]);
 
   async function openPreviewLink(url: string, current: () => boolean) {
     const target = terminalBrowserDestination(url);
@@ -23392,6 +23484,7 @@ export function App() {
         tab={state.workspaceDock.tab}
         expanded={state.workspaceDock.expanded}
         reviewCount={state.reviewChangedFiles}
+        filesHasFocusTarget={!!state.sourceSnapshot}
         reviewHasFocusTarget={!!state.reviewChange || !!state.reviewFile || !!reviewCommentRequest}
         inspectorHasFocusTarget={!!state.planJump || !!state.diffJump}
         inspectorReady={hasSelectedTool}
@@ -23421,7 +23514,8 @@ export function App() {
         onTabChange={handleDockTabChange}
         onClose={() => closeDock(true)}
       >
-        <FilesPanel
+        {state.sourceSnapshot ? <SourceSnapshot snapshot={state.sourceSnapshot}
+          showTree={() => showSnapshotTarget()} reopen={showSnapshotTarget} /> : <FilesPanel
           key={dockScope && 'files-' + dockScope}
           open={filesDockActive}
           statusScope={JSON.stringify([board.activeSessionId, board.agent])}
@@ -23432,7 +23526,7 @@ export function App() {
           editors={state.openInEditors}
           revealLabel={REVEAL_LABEL}
           {...filePanelActions}
-        />
+        />}
 
         <ReviewPanel
           key={dockScope && 'review-' + dockScope}
@@ -23767,6 +23861,7 @@ export function App() {
               initialEndLine={state.fileViewerEndLine}
               initialHeading={state.fileViewerHeading?.file ? state.fileViewerHeading.heading : undefined}
               currentFile={currentFileLink}
+              onKeepSource={snapshotAllowed(state) && !state.fileViewerDiagnosticWorkspace ? keepSource : undefined}
               findLocations={workspaceFileLocations}
               onOpenDefinition={({ file, line, column }) => {
                 if (!currentFileLink() || editingSourceComment()) return;

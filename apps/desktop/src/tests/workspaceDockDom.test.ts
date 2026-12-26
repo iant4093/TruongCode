@@ -424,6 +424,64 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     return measure;
   }
 
+  it.each(['tree', 'different chat', 'resize', 'Escape'])(
+    'keeps source in sight with Inspector until %s and never resurrects it on return', async reason => {
+      const measure = await splitFiles();
+      const normal = native.invoke.getMockImplementation()!;
+      const content = '# A local note\nReview me\n';
+      native.invoke.mockImplementation(async (name, args) => {
+        if (name === 'read_workspace_file') return {
+          path: 'README.md', name: 'README.md', dir: '', content, size: content.length, binary: false,
+          truncated: false, mtime_ms: 1, extension: 'md', language: 'Markdown',
+          copy_ticket: '88888888-1111-4111-8111-111111111111',
+        };
+        if (name === 'workspace_file_stat') return { size: content.length, mtime_ms: 1 };
+        return normal(name, args);
+      });
+      await activate('[data-tree-path="README.md"]');
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(element('.file-keep-source')).toBeNull();
+      await activate('[data-file-view-mode="source"]');
+      await activate('.file-keep-source');
+      await flushTimer();
+      const source = element('[data-source-snapshot]');
+      expect(source.textContent).toContain('Review me');
+      expect(panel('inspector').hidden).toBe(false);
+      expect(document.activeElement).toBe(source.querySelector('.file-viewer-code'));
+      const field = element('.composer-input') as HTMLTextAreaElement;
+      await typeDraft(field, 'Keep only my draft');
+      expect(source.isConnected).toBe(true);
+      expect(field.value).toBe('Keep only my draft');
+      expect(element('.composer-quote')).toBeNull();
+      const old = element('[aria-label="Open current file"]');
+      if (reason === 'tree') {
+        await activate('[aria-label="Show file tree"]');
+        expect(document.activeElement).toBe(tabButton('files'));
+        expect(panel('inspector').hidden).toBe(false);
+        expect(element('[data-tree-path="README.md"]')).not.toBeNull();
+      } else if (reason === 'different chat') {
+        await choose(SESSION_ID_2);
+        expect(source.isConnected).toBe(false);
+        await choose(SESSION_ID);
+      } else if (reason === 'Escape') {
+        const code = element('.source-snapshot .file-viewer-code');
+        code.focus();
+        press(code, 'Escape');
+      } else {
+        await measure(980);
+        await measure(1440);
+      }
+      await flushTimer();
+      expect(source.isConnected).toBe(false);
+      expect(element('[data-source-snapshot]')).toBeNull();
+      click(old);
+      expect(state()[0]).toBe(reason === 'tree' ? 'open' : 'closed');
+      expect(listWorkspaceTree).toHaveBeenCalledTimes(reason === 'tree' ? 2 : 1);
+      expect(native.invoke.mock.calls.filter(([name]) => name === 'read_workspace_file')).toHaveLength(1);
+      expect(native.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+      expect(JSON.stringify(localStorage)).not.toContain('Review me');
+    });
+
   it('routes the working plan and panel close shortcuts to the lower Inspector without rereading Files', async () => {
     await splitFiles();
     const toggle = element('.dock-split-toggle');

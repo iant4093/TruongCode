@@ -1586,6 +1586,17 @@ impl Host {
                                 }
                             }
                             if let Event::Mouse(mouse) = &event {
+                                if let Overlay::Media(menu) = &mut self.state.overlay {
+                                    if !mouse_capture {
+                                        menu.pointer.clear();
+                                    } else if mouse.kind != crossterm::event::MouseEventKind::Moved
+                                        && !menu.pointer.check_screen(terminal.size()?)
+                                    {
+                                        menu.view.painted = None;
+                                        dirty = true;
+                                        continue;
+                                    }
+                                }
                                 // The backend may have changed size before the
                                 // corresponding resize event reached this stream.
                                 use crossterm::event::MouseEventKind::{Down, Drag, Up, ScrollUp, ScrollDown, ScrollLeft, ScrollRight};
@@ -2204,6 +2215,9 @@ impl Host {
             .latest_pointer
             .as_mut()
             .and_then(|p| p.pressed.take());
+        if let Overlay::Media(menu) = &mut self.state.overlay {
+            menu.pointer.interrupt(&event);
+        }
         if !matches!(event, Event::Mouse(_)) {
             self.state.latest_pointer = None;
         }
@@ -2792,6 +2806,23 @@ impl Host {
                     || self.terminal_action.is_some()
                     || self.state.session_id != Some(self.session_id)
                     || self.state.workspace_root != self.runtime.workspace_root;
+                if matches!(self.state.overlay, Overlay::Media(_))
+                    && self.state.pending_permission.is_none()
+                {
+                    self.state.tab_pointer.clear();
+                    self.state.scrollbar_input = None;
+                    let blocked = blocked
+                        || selected
+                        || self.active_job.is_some()
+                        || self.turn_runner.is_some()
+                        || self.subtask.is_some();
+                    if let Some(changed) = self.state.media_pointer(mouse, blocked) {
+                        return changed;
+                    }
+                    self.state.handle_mouse(mouse.kind);
+                    self.start_preview();
+                    return true;
+                }
                 if matches!(
                     self.state.overlay,
                     Overlay::Tabs { .. } | Overlay::Sessions { .. }

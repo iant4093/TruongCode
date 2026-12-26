@@ -709,6 +709,13 @@ fn draw_chat(
     }
     state.question_page = prior_question;
     let (viewport, modals) = draw_frame(frame, state, true);
+    if matches!(state.overlay, Overlay::Media(_)) {
+        let area = frame.area();
+        let stage = media::preview_area(area);
+        state.paint_media_pointer(area.as_size(), media::browser_area(area), stage, || {
+            session_images::painted_cells(frame, stage, &Theme::default())
+        });
+    }
     state.question_page = modals.question;
     state.question_pointer = modals.question_pointer;
     if modals.delete_visible {
@@ -4507,7 +4514,9 @@ fn render_modal_overlays(
         | Overlay::PendingSteers(_) => {}
         Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
-        Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),
+        Overlay::Media(menu) => {
+            media::render_browser(frame, area, menu, theme, state.view.mouse_capture)
+        }
         Overlay::Jobs(menu) => jobs::draw(frame, area, menu, theme),
         Overlay::Workers(menu) => workers::draw(frame, area, menu, theme),
         Overlay::ToolOutput(_) => {}

@@ -59,6 +59,8 @@ export interface WorkspaceDockProps {
   reviewCount?: number | null;
   /** A tool jump transfers focus directly to Review as its diff loads. */
   reviewHasFocusTarget?: boolean;
+  /** Keeping a source snapshot transfers focus to the text. */
+  filesHasFocusTarget?: boolean;
   /** The working plan takes focus directly, including on a cold open. */
   inspectorHasFocusTarget?: boolean;
   /** A tool/diff is selected and the Inspector tab is not the active one (dot). */
@@ -82,6 +84,7 @@ export function WorkspaceDock({
   chatScope,
   reviewCount = null,
   reviewHasFocusTarget = false,
+  filesHasFocusTarget = false,
   inspectorHasFocusTarget = false,
   inspectorReady = false,
   inspectorPanel,
@@ -148,14 +151,14 @@ export function WorkspaceDock({
     const recalled = previousScope.current !== chatScope;
     previousScope.current = chatScope;
     if (!open || wasOpen || tab === null || recalled) return undefined;
-    if ((tab === 'review' && reviewHasFocusTarget) ||
+    if ((tab === 'files' && filesHasFocusTarget) || (tab === 'review' && reviewHasFocusTarget) ||
         (tab === 'inspector' && inspectorHasFocusTarget)) return undefined;
     const origin = document.activeElement;
     const timer = window.setTimeout(() => {
       if (document.activeElement === origin) tabRefs.current.get(tab)?.focus();
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [open, tab, chatScope, reviewHasFocusTarget, inspectorHasFocusTarget]);
+  }, [open, tab, chatScope, reviewHasFocusTarget, filesHasFocusTarget, inspectorHasFocusTarget]);
 
   // The workbench shell's `margin-right` reads `--workspace-dock-width` from
   // `.workspace-body`, so the single dock margin follows the same variable as

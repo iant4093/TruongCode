@@ -3,5 +3,6 @@
 // that a fresh URL for the parent would be unable to retry.
 import { FileViewer } from './FileViewer';
 import { ReviewPanel } from './ReviewPanel';
+import { SourceSnapshot } from './SourceSnapshot';
 
-export const WorkspaceReaders = { FileViewer, ReviewPanel };
+export const WorkspaceReaders = { FileViewer, ReviewPanel, SourceSnapshot };

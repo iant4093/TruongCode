@@ -13,7 +13,7 @@ pub(super) fn fits(area: Rect) -> bool {
     area.width >= 44 && area.height >= 10
 }
 
-fn browser_area(area: Rect) -> Rect {
+pub(super) fn browser_area(area: Rect) -> Rect {
     centered_rect(
         area,
         area.width.saturating_sub(2).min(100),
@@ -22,6 +22,9 @@ fn browser_area(area: Rect) -> Rect {
 }
 
 pub(super) fn preview_area(area: Rect) -> Rect {
+    if !fits(area) {
+        return Rect::default();
+    }
     let outer = browser_area(area);
     // One border, two metadata rows above, and one hint below the image.
     Rect::new(outer.x + 1, outer.y + 3, outer.width - 2, outer.height - 5)
@@ -36,7 +39,13 @@ fn size_label(bytes: Option<usize>) -> String {
     }
 }
 
-pub(super) fn render_browser(frame: &mut Frame, area: Rect, menu: &MediaViewer, theme: &Theme) {
+pub(super) fn render_browser(
+    frame: &mut Frame,
+    area: Rect,
+    menu: &MediaViewer,
+    theme: &Theme,
+    mouse: bool,
+) {
     let Some(item) = menu.item() else { return };
     let rect = browser_area(area);
     let block = modal_block(
@@ -114,7 +123,9 @@ pub(super) fn render_browser(frame: &mut Frame, area: Rect, menu: &MediaViewer, 
         } else {
             "Saved · read only"
         };
-        let controls = if width >= 70 {
+        let controls = if mouse && width >= 90 {
+            "+/- or wheel zoom · F fit/fill · R reset · Shift+arrows or drag pan"
+        } else if width >= 70 {
             "+/- zoom · F fit/fill · R reset · Shift+arrows pan"
         } else if width >= 52 {
             "+/- zoom · F fit/fill · ⇧↑↓←→ pan"
