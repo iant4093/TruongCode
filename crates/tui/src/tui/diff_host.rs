@@ -30,6 +30,15 @@ impl Host {
             );
             return;
         };
+        if let Overlay::Diff(menu) = &mut self.state.overlay {
+            if menu.preferred {
+                let saved = crate::tui::display::live::saved_diff_source(
+                    &self.runtime.loaded.paths.data_dir,
+                    &self.runtime.workspace_root,
+                );
+                menu.check_preference(self.state.view.diff_source, saved);
+            }
+        }
         if let Some(source) = self
             .state
             .displayed_diff()

@@ -75,7 +75,12 @@ pub(super) fn approved_paths(
     ignore_whitespace: bool,
 ) -> HashSet<blake3::Hash> {
     let mut paths = HashMap::new();
-    if !ignore_whitespace && !review.ignore_whitespace {
+    // These paths are expanded against current files. A committed review
+    // must never borrow content from the working tree.
+    if review.source != super::ReviewSource::Committed
+        && !ignore_whitespace
+        && !review.ignore_whitespace
+    {
         for file in &review.files {
             paths
                 .entry(blake3::hash(file.path.as_bytes()))
@@ -265,7 +270,8 @@ impl AppRuntime {
             }
             let approved = slot.loaded.clone().ok_or(CHANGED)?;
             approved.plan.valid_display(self, &state)?;
-            if !visible_path(path)
+            if approved.plan.source == super::ReviewSource::Committed
+                || !visible_path(path)
                 || !approved
                     .context_paths
                     .contains(&blake3::hash(path.as_bytes()))
@@ -299,4 +305,25 @@ impl AppRuntime {
             diff,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn committed_review_never_approves_paths_for_working_tree_context() {
+    use opencode_storage::review::{ReviewFile, ReviewFileStatus, ReviewSource};
+    let mut review = SessionReview::empty(Uuid::nil(), None);
+    review.files.push(ReviewFile {
+        path: "app.txt".into(),
+        status: ReviewFileStatus::Modified,
+        old_path: None,
+        additions: 1,
+        deletions: 1,
+        diff: "diff --git a/app.txt b/app.txt\nindex aaaaaaa..bbbbbbb 100644\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-old\n+new\n".into(),
+        binary: false,
+        truncated: false,
+    });
+    review.source = ReviewSource::Branch;
+    assert_eq!(approved_paths(&review, false).len(), 1);
+    review.source = ReviewSource::Committed;
+    assert!(approved_paths(&review, false).is_empty());
 }

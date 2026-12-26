@@ -9,6 +9,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
 import { isTauri } from './lib/tauri';
 import { exactUntracked, unavailableUntracked, untrackedPath } from './lib/reviewUntracked';
+import { committedReview, reviewRef, reviewUsesBase } from './lib/review';
 import type { ImageMime } from './lib/attachments';
 import { RECORDING_EXTENSIONS, type RecordingMime } from './lib/recordings';
 import { captureJson, checkedCapture, type DiagnosticCapture } from './lib/diagnostics';
@@ -958,8 +959,9 @@ export type ReviewFileStatus = 'added' | 'modified' | 'deleted' | 'renamed';
  * - `uncommitted` — the Git working tree (staged + unstaged + untracked) vs `HEAD`.
  * - `branch` — the Git working tree vs the merge base of a base ref and `HEAD`
  *   (committed branch changes plus current uncommitted work).
+ * - `committed` — only changes between the merge base and HEAD.
  */
-export type ReviewSource = 'session' | 'uncommitted' | 'branch';
+export type ReviewSource = 'session' | 'uncommitted' | 'branch' | 'committed';
 
 /** Baseline metadata: the earliest snapshot row of the reviewed session. */
 export interface ReviewBaseline {
@@ -1009,20 +1011,20 @@ export interface SessionReview {
    * consumers default to the T30 session review (`source: 'session'`, no Git).
    */
   source?: ReviewSource;
-  /** Base ref label for the Branch source (`vs <base>` is in `label`). */
+  /** Base ref label for Branch or Committed comparisons. */
   base?: string | null;
-  /** Human scope label: `Session`, `Working tree`, or `vs <base>`. */
+  /** Human scope label from the current review. */
   label?: string | null;
   /** Current branch of the reviewed workspace's Git repo, when known. */
   current_branch?: string | null;
-  /** Candidate base refs for the Branch selector (auto base first). */
+  /** Candidate bases for both comparisons (auto base first). */
   bases?: string[];
   /** Whether the reviewed workspace is a Git repository with a working tree. */
   is_git?: boolean;
   /**
    * T102: true when the host produced this review with
    * `git diff --ignore-all-space` (`-w`). Only the Git sources
-   * (`uncommitted`, `branch`) support it; the `session` snapshot source always
+   * (`uncommitted`, `branch`, `committed`) support it. The `session` snapshot source always
    * reports false. Older payloads/mocks omit the field → treated as false.
    */
   ignore_whitespace?: boolean;
@@ -4368,11 +4370,12 @@ export function reviewSession(sessionId: string | null = null): Promise<SessionR
  * T68: source-aware review. `source` defaults to `session` (the T30 snapshot
  * review); `uncommitted` reviews the Git working tree vs `HEAD`; `branch`
  * reviews the working tree vs the merge base of `base` (or the auto-detected
- * base when `null`) and `HEAD`. `base` is ignored for non-branch sources and
+ * base when `null`) and `HEAD`. `committed` compares `HEAD` with the same merge
+ * base. `base` is ignored for `session` and `uncommitted` reviews, and
  * `sessionId` defaults to the active session.
  *
  * T102: `ignoreWhitespace` (optional, default `false`) asks the host for
- * `git diff --ignore-all-space` on the Git sources (`uncommitted`, `branch`);
+ * `git diff --ignore-all-space` on the Git sources (`uncommitted`, `branch`, `committed`).
  * the session snapshot source has no whitespace filter and rejects the flag
  * cleanly (the UI disables the toggle for Session).
  */
@@ -4384,7 +4387,8 @@ export function reviewChanges(
   filesTarget?: FilesReviewTarget,
   expectedWorkspace?: string,
 ): Promise<SessionReview> {
-  if (expectedWorkspace !== undefined && (!expectedWorkspace || filesTarget)) {
+  if ((expectedWorkspace !== undefined && (!expectedWorkspace || filesTarget)) ||
+      (source === 'committed' && (filesTarget || (base !== null && !reviewRef(base))))) {
     return Promise.reject(new Error(reviewChanged));
   }
   const response = invoke<SessionReview>('review_changes', {
@@ -4402,7 +4406,8 @@ export function reviewChanges(
       throw new Error('This result belongs to a different review. Refresh Review and try again.');
     }
     if (review.ignore_whitespace !== ignoreWhitespace || !validNativeTicket(review.review_ticket) ||
-        (source === 'branch' && base !== null && review.base !== base)) {
+        (reviewUsesBase(source) && base !== null && review.base !== base) ||
+        (source === 'committed' && !committedReview(review, base, ignoreWhitespace))) {
       throw new Error(reviewChanged);
     }
     return review;

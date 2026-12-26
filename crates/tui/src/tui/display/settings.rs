@@ -27,6 +27,9 @@ impl Setting {
             Self::Markdown => "render raw text plain source",
             Self::Diffs => "patch edit word line wrap",
             Self::DiffLayout => "diffs view side by side columns split unified auto comparison",
+            Self::DiffSource => {
+                "git changes /diff session working tree worktree uncommitted branch committed base"
+            }
             Self::DiffTree => "diffs files list panel navigator",
             Self::ReviewWrap => "diff review wrap long lines word horizontal pan",
             Self::DiffContinuous => "diffs continuous scroll single patch all changes",
@@ -122,6 +125,7 @@ impl TranscriptDisplay {
             Setting::Markdown => self.markdown_source = initial.markdown_source,
             Setting::Diffs => self.diff_wrap = initial.diff_wrap,
             Setting::DiffLayout => self.diff_layout = initial.diff_layout,
+            Setting::DiffSource => self.diff_source = initial.diff_source,
             Setting::DiffTree => self.diff_tree = initial.diff_tree,
             Setting::ReviewWrap => self.review_wrap = initial.review_wrap,
             Setting::DiffContinuous => self.diff_continuous = initial.diff_continuous,

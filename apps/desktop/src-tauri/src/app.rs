@@ -9538,7 +9538,10 @@ impl AppRuntime {
     }
 
     /// T68: source-aware review — session snapshots (default), the Git working
-    /// tree ("uncommitted"), or the current branch since a base ref ("branch").
+    /// tree ("uncommitted"), the working tree since a base ref ("branch"),
+    /// or the commits from a branch merge base to HEAD ("committed").
+    /// The committed source stays on the active project, checks both sides
+    /// of renames and pins the checkout and compared commits for export.
     ///
     /// * Session compares the same snapshot baseline as review_session.
     /// * `uncommitted` / `branch` run read-only Git commands against the
@@ -9549,7 +9552,7 @@ impl AppRuntime {
     ///   or index (see `opencode_storage::git_review`).
     ///
     /// T102: `ignore_whitespace` applies `git diff --ignore-all-space` to the
-    /// Git-backed sources (Uncommitted / Branch): whitespace-only tracked
+    /// Git-backed sources (Uncommitted / Branch / Committed): whitespace-only tracked
     /// files disappear, mixed files keep only real changes with new-file line
     /// numbers, and counts/status reflect the filtered view. The Session
     /// snapshot source has no whitespace filter, so asking for it there is a

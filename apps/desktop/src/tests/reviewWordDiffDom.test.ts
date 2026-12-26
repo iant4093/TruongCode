@@ -833,10 +833,10 @@ describe('T102 Ignore whitespace — Session disabled hint + Git toggle wiring',
       'false',
     );
     expect(q('[data-review-whitespace-toggle]').getAttribute('title')).toBe(
-      'Ignore whitespace applies to Uncommitted and Branch reviews.',
+      'Ignore whitespace applies to Uncommitted, Branch and Committed reviews.',
     );
     expect(q('[data-review-whitespace-hint]').textContent).toBe(
-      'Ignore whitespace applies to Uncommitted and Branch reviews.',
+      'Ignore whitespace applies to Uncommitted, Branch and Committed reviews.',
     );
     expect(q('.review-panel').getAttribute('data-review-whitespace-supported')).toBe('false');
     expect(q('.review-panel').getAttribute('data-review-whitespace-ignored')).toBe('false');
@@ -867,7 +867,7 @@ describe('T102 Ignore whitespace — Session disabled hint + Git toggle wiring',
     expect(whitespaceToggle().disabled).toBe(true);
     expect(whitespaceToggle().checked).toBe(false);
     expect(q('[data-review-whitespace-hint]').textContent).toBe(
-      'Ignore whitespace applies to Uncommitted and Branch reviews.',
+      'Ignore whitespace applies to Uncommitted, Branch and Committed reviews.',
     );
     expect(vi.mocked(reviewChanges)).toHaveBeenLastCalledWith('session', null, SESSION_ID);
   });

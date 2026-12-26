@@ -543,6 +543,7 @@ fn help_and_parse_cover_every_new_subcommand() {
             session: Some(session_id),
             source: CliReviewSource::Branch,
             base: Some("main".to_owned()),
+            ignore_whitespace: false,
             json: true,
         }))
     );
@@ -553,6 +554,7 @@ fn help_and_parse_cover_every_new_subcommand() {
             session: None,
             source: CliReviewSource::Session,
             base: None,
+            ignore_whitespace: false,
             json: false,
         }))
     );
@@ -4309,4 +4311,307 @@ retired_replacement="ordinary"
         .run_json(&["models", "--json", "--provider", "local"], &[])
         .await;
     assert_eq!(json["models"].as_array().unwrap().len(), 5);
+}
+
+mod committed_review {
+    use super::*;
+
+    fn feature() -> CliEnv {
+        let env = CliEnv::new();
+        let root = &env.workspace;
+        git(root, &["init", "-q", "-b", "main"]);
+        env.write_workspace_file("text.txt", "old line\n");
+        env.write_workspace_file("spacing.txt", "a b\n");
+        env.write_workspace_file("gone.txt", "deleted from feature\n");
+        env.write_workspace_file("old/name.txt", "rename marker\n");
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "base"]);
+        git(root, &["checkout", "-qb", "feature"]);
+        git(root, &["mv", "old/name.txt", "moved.txt"]);
+        git(root, &["rm", "-q", "gone.txt"]);
+        env.write_workspace_file("text.txt", "new line\n");
+        env.write_workspace_file("spacing.txt", "a    b\n");
+        env.write_workspace_file(".env.local", "never publish\n");
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "comparison"]);
+        env.write_workspace_file("text.txt", "index marker\n");
+        git(root, &["add", "text.txt"]);
+        env.write_workspace_file("text.txt", "dirty marker\n");
+        env.write_workspace_file("loose.txt", "untracked marker\n");
+        env
+    }
+
+    fn assert_unavailable(output: &Output) {
+        assert_clean_failure(
+            output,
+            "committed review",
+            "cannot compare committed changes",
+        );
+        assert_eq!(
+            stderr_of(output).trim(),
+            format!("error: {}", opencode_tui::cli::committed::UNAVAILABLE)
+        );
+    }
+
+    #[tokio::test]
+    async fn review_committed_compares_the_named_or_default_branch_without_local_edits_or_history()
+    {
+        let env = feature();
+        let root = &env.workspace;
+        let before = git(root, &["status", "--porcelain"]);
+        let index = std::fs::read(root.join(".git/index")).unwrap();
+        let report = env
+            .run_json(&["review", "--source", "committed", "--json"], &[])
+            .await;
+        assert_eq!(report["source"], "committed");
+        assert_eq!(report["session_id"], json!(Uuid::nil()));
+        assert_eq!(report["is_git"], true);
+        assert_eq!(report["current_branch"], "feature");
+        assert_eq!(report["base"], "main");
+        assert_eq!(report["label"], "Commits vs main");
+        assert!(report["baseline"].is_null());
+        assert_eq!(report["ignore_whitespace"], false);
+        assert_eq!(report["totals"]["files"], 4);
+        assert_eq!(find_file(&report, "moved.txt")["old_path"], "old/name.txt");
+        assert_eq!(find_file(&report, "gone.txt")["status"], "deleted");
+        assert!(find_file(&report, "text.txt")["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+new line"));
+        for omitted in [
+            "index marker",
+            "dirty marker",
+            "loose.txt",
+            "never publish",
+            ".env.local",
+        ] {
+            assert!(!report.to_string().contains(omitted), "{omitted}");
+        }
+        let flags = [
+            "review",
+            "--source",
+            "committed",
+            "--base",
+            "refs/heads/main",
+            "--ignore-whitespace",
+        ];
+        let human = env.run(&flags, &[]).await;
+        assert_success(&human, "committed human text");
+        for text in [
+            "Review source: committed",
+            "Commits vs refs/heads/main",
+            "ignoring whitespace",
+            "gone.txt",
+        ] {
+            assert!(stdout_of(&human).contains(text));
+        }
+        assert!(!stdout_of(&human).contains("spacing.txt"));
+        let filtered = env.run_json(&[&flags[..], &["--json"]].concat(), &[]).await;
+        assert_eq!(filtered["base"], "refs/heads/main");
+        assert_eq!(filtered["ignore_whitespace"], true);
+        assert_eq!(filtered["totals"]["files"], 3);
+        let same = env
+            .run_json(
+                &[
+                    "review",
+                    "--source",
+                    "committed",
+                    "--base",
+                    "feature",
+                    "--json",
+                ],
+                &[],
+            )
+            .await;
+        assert_eq!(same["files"], json!([]));
+        let invalid = env
+            .run(
+                &["review", "--source", "committed", "--base", "HEAD~private"],
+                &[],
+            )
+            .await;
+        assert_unavailable(&invalid);
+        assert!(!env.db_path().exists());
+        assert_eq!(std::fs::read_dir(&env.data_home).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&env.state_home).unwrap().count(), 0);
+        assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+        assert_eq!(env.read_workspace_file("text.txt"), "dirty marker\n");
+        assert_eq!(git(root, &["status", "--porcelain"]), before);
+        for source in ["branch", "uncommitted"] {
+            let report = env
+                .run_json(
+                    &[
+                        "review",
+                        "--source",
+                        source,
+                        "--ignore-whitespace",
+                        "--json",
+                    ],
+                    &[],
+                )
+                .await;
+            assert_eq!(report["ignore_whitespace"], true);
+            assert!(find_file(&report, "text.txt")["diff"]
+                .as_str()
+                .unwrap()
+                .contains("dirty marker"));
+        }
+        assert_clean_failure(
+            &env.run(&["review", "--ignore-whitespace"], &[]).await,
+            "snapshot whitespace",
+            "only to Git",
+        );
+    }
+
+    #[tokio::test]
+    async fn review_committed_obeys_denied_rename_endpoints_refs_and_commands() {
+        let env = feature();
+        git(&env.workspace, &["branch", "private-base", "main"]);
+        let args = ["review", "--source", "committed", "--json"];
+        for (action, pattern) in [
+            ("read", "old".to_owned()),
+            ("glob", "moved.txt".to_owned()),
+            ("read", normalize_path(&env.workspace.join("old/name.txt"))),
+            ("glob", normalize_path(&env.workspace.join("moved.txt"))),
+        ] {
+            env.write_workspace_file("opencode.toml", &format!(
+                "[permissions]\n{action} = {{ '{pattern}' = 'deny', '.git/refs/heads/private-base' = 'deny' }}\n"
+            ));
+            let report = env.run_json(&args, &[]).await;
+            assert_eq!(report["totals"]["files"], 3);
+            for hidden in ["old/name.txt", "moved.txt", "rename marker", "private-base"] {
+                assert!(!report.to_string().contains(hidden), "{hidden}");
+            }
+            assert_eq!(find_file(&report, "gone.txt")["status"], "deleted");
+        }
+        let head = git(&env.workspace, &["rev-parse", "HEAD"]);
+        let base = git(&env.workspace, &["rev-parse", "main"]);
+        let command = format!("git merge-base {} {}", base.trim(), head.trim());
+        for (action, pattern) in [
+            ("glob", ".git/HEAD"),
+            ("read", ".git/refs/heads/main"),
+            ("read", "refs/heads/feature"),
+            ("shell", "git diff"),
+            ("shell", &command),
+        ] {
+            env.write_workspace_file(
+                "opencode.toml",
+                &format!("[permissions]\n{action} = {{ '{pattern}' = 'deny' }}\n"),
+            );
+            assert_unavailable(&env.run(&args, &[]).await);
+        }
+        env.write_workspace_file("opencode.toml", "private config [");
+        assert_unavailable(&env.run(&args, &[]).await);
+        assert!(!env.db_path().exists());
+    }
+
+    #[tokio::test]
+    async fn review_committed_never_inherits_an_unreviewed_parent_repository() {
+        let env = feature();
+        let folder = env.workspace.join("private-subproject-marker");
+        std::fs::create_dir(&folder).unwrap();
+        let output = env
+            .command(&["review", "--source", "committed", "--json"])
+            .current_dir(&folder)
+            .output()
+            .await
+            .unwrap();
+        assert_unavailable(&output);
+        let error = stderr_of(&output);
+        assert!(error.contains("Open the repository root"));
+        for hidden in [
+            "private-subproject-marker",
+            "feature",
+            "main",
+            env.workspace.to_str().unwrap(),
+        ] {
+            assert!(!error.contains(hidden));
+        }
+        assert!(!env.db_path().exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_committed_refuses_redirected_git_metadata_without_opening_a_live_change() {
+        use std::os::unix::fs::symlink;
+
+        let env = feature();
+        let root = &env.workspace;
+        let args = ["review", "--source", "committed", "--json"];
+        let outside = env.root.path().join("outside.txt");
+        std::fs::write(&outside, "working tree substitute").unwrap();
+        // Recreating a deleted path as a link must not let it supply the
+        // contents or the identity of the historical file.
+        symlink(&outside, root.join("gone.txt")).unwrap();
+        let report = env.run_json(&args, &[]).await;
+        assert!(find_file(&report, "gone.txt")["diff"]
+            .as_str()
+            .unwrap()
+            .contains("-deleted from feature"));
+        assert!(!report.to_string().contains("working tree substitute"));
+
+        for name in [".git/refs", ".git/config", ".git"] {
+            let logical = root.join(name);
+            let physical = env.root.path().join("redirected");
+            std::fs::rename(&logical, &physical).unwrap();
+            symlink(&physical, &logical).unwrap();
+            assert_unavailable(&env.run(&args, &[]).await);
+            std::fs::remove_file(&logical).unwrap();
+            std::fs::rename(&physical, &logical).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(outside).unwrap(),
+            "working tree substitute"
+        );
+        assert!(!env.db_path().exists());
+    }
+
+    #[tokio::test]
+    async fn review_committed_validates_the_local_active_primary_and_agent_before_git() {
+        let env = feature();
+        let args = |id: Uuid| {
+            [
+                "review".to_owned(),
+                id.to_string(),
+                "--source".into(),
+                "committed".into(),
+                "--json".into(),
+            ]
+        };
+        let run = async |id| {
+            let args = args(id);
+            env.run(&args.each_ref().map(String::as_str), &[]).await
+        };
+        assert_unavailable(&run(Uuid::new_v4()).await);
+        assert!(!env.db_path().exists());
+        let session = env.seed_session("Visible", TEST_MODEL);
+        let foreign = env.seed_session_in("Private", TEST_MODEL, "/private-project-marker");
+        let db = env.open_repository();
+        let child = db
+            .create_session(
+                &NewSession::new(&session.workspace_path, TEST_MODEL).with_parent_id(session.id),
+            )
+            .unwrap();
+        let ok = run(session.id).await;
+        assert_success(&ok, "matching session owner");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&ok.stdout).unwrap()["session_id"],
+            session.id.to_string()
+        );
+        for id in [child.id, foreign.id] {
+            assert_unavailable(&run(id).await);
+        }
+        db.set_session_archived(session.id, true).unwrap();
+        assert_unavailable(&run(session.id).await);
+        db.set_session_archived(session.id, false).unwrap();
+        db.set_session_agent(session.id, Some("locked")).unwrap();
+        assert_unavailable(&run(session.id).await);
+        env.write_workspace_file(".opencode/agents/locked.md", "---\ndescription: Restricted\nmode: primary\npermission:\n  read: deny\n---\nprivate prompt\n");
+        assert_unavailable(&run(session.id).await);
+        env.write_workspace_file(
+            ".opencode/agents/locked.md",
+            "---\ndescription: Restricted\nmode: primary\n---\nprivate prompt\n",
+        );
+        assert_success(&run(session.id).await, "valid unrestricted primary");
+    }
 }

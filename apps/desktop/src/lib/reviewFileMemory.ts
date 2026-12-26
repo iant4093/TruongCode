@@ -1,5 +1,6 @@
 import type { ReviewFile, ReviewSource, SessionReview } from '../contract';
 import { validTabPath } from './fileTabs';
+import { committedReview, reviewUsesBase } from './review';
 import { validAccessWorkspace } from './workspaceAccess';
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -52,7 +53,8 @@ export function reviewLocation(view: ReviewView, review: SessionReview, draft = 
       review.session_id !== (sessionId ?? NIL) || (review.source ?? 'session') !== source ||
       (review.ignore_whitespace ?? false) !== whitespace) return null;
   const base = review.base ?? null;
-  if (source === 'branch' ? !base || (view.base !== null && view.base !== base) : base !== null) return null;
+  if (reviewUsesBase(source) ? !base || (view.base !== null && view.base !== base) : base !== null) return null;
+  if (source === 'committed' && !committedReview(review, view.base, whitespace)) return null;
   const branch = source === 'session' ? null : review.current_branch ?? null;
   if ((source !== 'session' && review.is_git !== true) ||
       [base, branch].some(ref => ref !== null && (typeof ref !== 'string' || ref.length > 1024))) return null;

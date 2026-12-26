@@ -72,11 +72,16 @@ fn shell_scripts_cover_nested_commands_and_visible_flags_without_setup() {
             "--steps",
             "--log-level=",
             "--log-level=debug",
+            "--source=committed",
         ] {
             assert!(script.contains(expected), "{name} lacks {expected}");
         }
         for (scope, flags) in [
             ("/mcp/add/", &["--skills"][..]),
+            (
+                "/review/",
+                &["--source", "--base", "--ignore-whitespace"][..],
+            ),
             ("/auth/login/", &["--answer", "--profile", "--method"][..]),
             ("/login/", &["--answer", "--profile", "--method"][..]),
             ("/sessions/", &["--search-offset", "--match-offset"][..]),

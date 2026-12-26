@@ -9655,7 +9655,7 @@ async fn review_changes_ignore_whitespace_is_real_for_git_sources_and_honest_for
         .expect_err("session cannot ignore whitespace");
     assert_eq!(
         error,
-        "Ignore whitespace applies to Uncommitted and Branch reviews."
+        "Ignore whitespace applies to Uncommitted, Branch and Committed reviews."
     );
     let session = runtime
         .review_changes("session", None, Some(&active_id), false)
@@ -9946,7 +9946,7 @@ async fn ignore_whitespace_ipc_is_camel_case_optional_and_backward_compatible() 
     .expect_err("session ignoreWhitespace rejected");
     assert_eq!(
         session_error.as_str(),
-        Some("Ignore whitespace applies to Uncommitted and Branch reviews.")
+        Some("Ignore whitespace applies to Uncommitted, Branch and Committed reviews.")
     );
     // And `review_session` still works unchanged.
     let old_session = invoke_ipc(&webview, "review_session", json!({"sessionId": null}))
@@ -10008,7 +10008,7 @@ async fn ignore_whitespace_ipc_is_camel_case_optional_and_backward_compatible() 
     .expect_err("session export with flag rejected");
     assert_eq!(
         export_session_error.as_str(),
-        Some("Ignore whitespace applies to Uncommitted and Branch reviews.")
+        Some("Ignore whitespace applies to Uncommitted, Branch and Committed reviews.")
     );
     assert!(!out_dir.path().join("never.patch").exists());
 
@@ -37540,6 +37540,7 @@ mod references;
 mod reload;
 mod remote_target;
 mod request_draft;
+mod review_committed;
 mod review_export;
 mod review_image;
 mod review_untracked;

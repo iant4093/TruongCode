@@ -340,6 +340,58 @@ fn display_preferences_reject_symlinked_data_and_lock_files() {
 }
 
 #[test]
+fn diff_source_defaults_are_local_explicit_and_merge_without_changing_other_options() {
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path();
+    let path = dir.join(SETTINGS);
+    std::fs::write(&path, r#"{"animations":false}"#).unwrap();
+    let old = TranscriptDisplay::load(dir);
+    assert_eq!(old.diff_source, ReviewSource::Session);
+    let mut first = old;
+    for (source, label) in [
+        (ReviewSource::Uncommitted, "Worktree"),
+        (ReviewSource::Branch, "Branch"),
+        (ReviewSource::Committed, "Committed"),
+        (ReviewSource::Session, "Session"),
+    ] {
+        first.change(Setting::DiffSource, false);
+        assert_eq!(first.diff_source, source);
+        assert_eq!(first.value(Setting::DiffSource), label);
+    }
+    first.change(Setting::DiffSource, true);
+    first.save(dir, Some(old)).unwrap();
+    let mut second = old;
+    second.change(Setting::DiffTree, false);
+    second.save(dir, Some(old)).unwrap();
+    assert_eq!(
+        TranscriptDisplay::load(dir),
+        TranscriptDisplay {
+            diff_source: ReviewSource::Committed,
+            ..second
+        }
+    );
+    old.save(dir, Some(first)).unwrap();
+    assert_eq!(TranscriptDisplay::load(dir), second);
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("diff_source"));
+    for bad in [
+        r#"{"diff_source":"future"}"#,
+        r#"{"diff_source":" committed"}"#,
+        r#"{"diff_source":true}"#,
+        r#"{"diff_source":"committed","diff_source":"branch"}"#,
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        assert_eq!(
+            TranscriptDisplay::load(dir).diff_source,
+            ReviewSource::Session
+        );
+        assert!(first.save(dir, Some(old)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+    }
+}
+
+#[test]
 fn diff_defaults_merge_disjoint_updates_without_losing_resets_or_unknown_data() {
     let folder = tempfile::tempdir().unwrap();
     let dir = folder.path();

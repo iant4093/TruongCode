@@ -1,11 +1,14 @@
 //! A right-hand column inside the transcript only. The main viewport
 //! keeps responsibility for wrapping, tool selection and the real scrollbar.
 use super::{AppState, Frame, Rect, Theme};
-use crate::tui::sidebar::TaskCounts;
+use crate::tui::{
+    markdown::{wrap_line, WrapMode},
+    sidebar::{Overview, TaskCounts},
+};
 use ratatui::{
     style::{Modifier, Style},
     text::Line,
-    widgets::{Block, Borders, Padding, Paragraph},
+    widgets::{Block, Borders, Clear, Padding, Paragraph},
 };
 
 const WIDTH: u16 = 42;
@@ -32,12 +35,22 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
     }
     let panel = Rect::new(area.right() - WIDTH, area.y, WIDTH, area.height);
     let style = Style::new().fg(theme.text).bg(theme.surface);
-    let heading = style.fg(theme.accent).add_modifier(Modifier::BOLD);
-    let muted = style.fg(theme.muted);
     let block = Block::new()
         .borders(Borders::LEFT)
         .border_style(style.fg(theme.border))
         .padding(Padding::horizontal(2));
+    frame.render_widget(
+        Paragraph::new(rows(state, theme, style))
+            .style(style)
+            .block(block),
+        panel,
+    );
+    Rect { width, ..area }
+}
+
+fn rows(state: &AppState, theme: &Theme, style: Style) -> Vec<Line<'static>> {
+    let heading = style.fg(theme.accent).add_modifier(Modifier::BOLD);
+    let muted = style.fg(theme.muted);
     let mut rows = vec![Line::styled("Session usage", heading)];
     if let Some(meter) = state.meter() {
         let context = if meter.context.ends_with('%') {
@@ -134,6 +147,62 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
         None => rows.push(Line::styled("Status unavailable", muted)),
     }
     rows.push(Line::styled("/mcps · Manage connections", muted));
-    frame.render_widget(Paragraph::new(rows).style(style).block(block), panel);
-    Rect { width, ..area }
+    rows
+}
+
+/// Return the page and maximum scroll for this exact frame. Do not
+/// change the transcript width when inspecting a narrow chat.
+pub(super) fn drawer(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    menu: &Overview,
+    theme: &Theme,
+) -> (usize, usize) {
+    if !menu.current(state) || area.is_empty() {
+        return (0, 0);
+    }
+    let width = WIDTH.min(area.width);
+    let panel = Rect::new(area.right() - width, area.y, width, area.height);
+    let style = Style::new().fg(theme.text).bg(theme.surface);
+    frame
+        .buffer_mut()
+        .set_style(area, Style::new().add_modifier(Modifier::DIM));
+    frame.render_widget(Clear, panel);
+    if width < 12 || area.height < 3 {
+        frame.render_widget(Paragraph::new("Esc · Close").style(style), panel);
+        return (0, 0);
+    }
+    let block = Block::bordered()
+        .border_style(style.fg(theme.border))
+        .style(style)
+        .padding(Padding::horizontal(u16::from(width >= 24)))
+        .title(if width >= 24 {
+            " Session overview "
+        } else {
+            " Session "
+        });
+    let body = block.inner(panel);
+    let page = usize::from(body.height);
+    let lines: Vec<_> = rows(state, theme, style)
+        .into_iter()
+        .flat_map(|line| wrap_line(line, usize::from(body.width), WrapMode::Word, &[]))
+        .collect();
+    let end = lines.len().saturating_sub(page);
+    let first = menu.offset.min(end);
+    let hint = if end != 0 && width >= 34 {
+        format!(" ↑↓ {}/{} · Esc close ", first + page, lines.len())
+    } else if end != 0 && width >= 16 {
+        " ↑↓ · Esc ".into()
+    } else if width >= 16 {
+        " Esc close ".into()
+    } else {
+        " Esc ".into()
+    };
+    frame.render_widget(block.title_bottom(hint), panel);
+    frame.render_widget(
+        Paragraph::new(lines).style(style).scroll((first as u16, 0)),
+        body,
+    );
+    (page, end)
 }

@@ -81,6 +81,8 @@ pub enum ReviewFileStatus {
 /// * [`ReviewSource::Branch`] — the workspace's current branch since the merge
 ///   base of a base ref (`base...working tree`, i.e. committed branch changes
 ///   plus uncommitted work, matching OpenCode's Branch source).
+/// * [`ReviewSource::Committed`] — the same merge base through the checked
+///   out commit, excluding staged, unstaged and untracked changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewSource {
@@ -91,6 +93,8 @@ pub enum ReviewSource {
     Uncommitted,
     /// Git working tree vs the merge base of a base ref and `HEAD`.
     Branch,
+    /// Git merge base through the exact HEAD commit, excluding local edits.
+    Committed,
 }
 
 /// Baseline metadata for a review (the earliest snapshot of the session).
@@ -155,7 +159,7 @@ pub struct SessionReview {
     /// field decode as [`ReviewSource::Session`].
     #[serde(default)]
     pub source: ReviewSource,
-    /// T68: base ref label for the Branch source (`vs <base>` in `label`);
+    /// Base ref label for the Branch and Committed comparisons;
     /// `None` for Session and Uncommitted.
     #[serde(default)]
     pub base: Option<String>,

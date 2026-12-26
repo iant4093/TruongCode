@@ -63,10 +63,21 @@ pub(in crate::tui) struct Picker {
 impl Menu {
     pub(in crate::tui) fn requested_source(&self) -> ReviewSource {
         if self.bases.is_some() {
-            ReviewSource::Branch
+            match self.choice.unwrap_or(self.source) {
+                ReviewSource::Committed => ReviewSource::Committed,
+                _ => ReviewSource::Branch,
+            }
         } else {
             self.source
         }
+    }
+
+    pub(in crate::tui) fn base_label(&self) -> Option<String> {
+        self.base.as_ref().map(Base::label).or_else(|| {
+            self.automatic
+                .as_deref()
+                .map(|(_, name)| format!("Automatic · {name}"))
+        })
     }
 
     pub(in crate::tui) fn install_bases(
@@ -140,7 +151,7 @@ impl AppState {
             {
                 return None;
             }
-            if !idle || menu.page == 0 {
+            if !idle || menu.page == 0 || menu.visible_choice != menu.choice {
                 return Some(Vec::new());
             }
             let ticket = Uuid::new_v4();
@@ -169,7 +180,8 @@ impl AppState {
                 return Some(Vec::new());
             };
             let selected = item.base.clone();
-            return Some(self.change_diff_source(ReviewSource::Branch, selected));
+            let source = menu.requested_source();
+            return Some(self.change_diff_source(source, selected));
         }
         if !picker.items.is_empty() {
             picker.filter.key(

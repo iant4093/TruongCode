@@ -13,6 +13,7 @@ import {
   clearReviewComments,
   clearReviewCommentsForWorkspace,
   collectReviewAnchors,
+  commentComparison,
   commentsForPath,
   commentsForWorkspace,
   countCommentsForPath,
@@ -176,6 +177,23 @@ function mustAdd(
   if (!result.ok) throw new Error(`add failed: ${result.message}`);
   return result.comments;
 }
+
+it('round trips committed metadata and rejects forged or stripped scopes', () => {
+  const comparison = commentComparison('committed', 'origin/main', 'topic/中文', false);
+  const scope = { ...SCOPE, source: 'committed' as const, ...comparison };
+  const anchor = anchorsFor()[0];
+  const row = mustAdd([], anchor, 'A note', { scope })[0];
+  expect(validateStoredReviewComment(JSON.parse(JSON.stringify(row)))).toEqual(row);
+  const missing = { ...SCOPE, source: 'committed' as const };
+  expect(add([], anchor, 'x', { scope: missing }).ok).toBe(false);
+  for (const mutation of [{ source: 'session' }, { committedBase: '' }, { committedBranch: '../other' },
+    { committedWhitespace: 0 }, { committedBranch: undefined }, { committedBase: 'main\u0000' }]) {
+    expect(validateStoredReviewComment({ ...row, ...mutation })).toBeNull();
+  }
+  for (const wrong of [SCOPE, { ...scope, committedBranch: 'moved' }, { ...scope, committedBase: 'upstream/main' }]) {
+    expect(resolveReviewComments([row], PATH, anchorsFor(), { ...wrong, truncated: false })).toEqual([]);
+  }
+});
 
 function storedComment(overrides: Partial<ReviewComment> = {}): ReviewComment {
   return {

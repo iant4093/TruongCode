@@ -23,7 +23,7 @@
 //! opencode-rs redo [--session <uuid>] [--json]
 //! opencode-rs export [session | --pick] [-o <file>] [--include-recordings] [--json]
 //! opencode-rs import <file> [--json]
-//! opencode-rs review [session] [--source session|uncommitted|branch] [--base <ref>] [--json]
+//! opencode-rs review [session] [--source session|uncommitted|branch|committed] [--base <ref>] [--ignore-whitespace] [--json]
 //! opencode-rs mcp list [--json]
 //! opencode-rs mcp auth <server> [--no-browser] [--timeout <seconds>]
 //! opencode-rs mcp logout <server>
@@ -103,7 +103,7 @@ use opencode_integrations::config::{
     MissingApiKey,
 };
 use opencode_integrations::mcp::{McpServerOutcome, OAuthError};
-use opencode_storage::git_review::review_git_changes;
+use opencode_storage::git_review::{review_git_changes_with_options, GitReviewOptions};
 use opencode_storage::repository::{SessionRecord, SqliteRepository, StorageError};
 use opencode_storage::review::{ReviewFileStatus, ReviewSource, SessionReview};
 use opencode_storage::snapshots::GitSnapshotManager;
@@ -118,6 +118,7 @@ pub(crate) mod attachments;
 pub mod auth;
 mod auth_backup;
 mod auth_picker;
+pub mod committed;
 pub mod config;
 mod context;
 pub mod debug;
@@ -260,7 +261,7 @@ pub enum Command {
     Export(ExportArgs),
     /// Import an exported session JSON file as a new session in this workspace.
     Import(ImportArgs),
-    /// Review changed files (session snapshots, uncommitted work or a branch).
+    /// Review session snapshots, uncommitted work, a branch or committed changes.
     Review(ReviewArgs),
     /// Register and inspect MCP servers or sign in/out with OAuth.
     Mcp(McpArgs),
@@ -587,7 +588,7 @@ pub struct ImportArgs {
     pub json: bool,
 }
 
-/// `opencode-rs review [session] [--source session|uncommitted|branch] [--base <ref>] [--json]`.
+/// `opencode-rs review [session] [--source session|uncommitted|branch|committed] [--base <ref>] [--ignore-whitespace] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ReviewArgs {
     /// Session UUID to review (session source default: the most recently
@@ -595,12 +596,15 @@ pub struct ReviewArgs {
     /// validated and carried into the JSON `session_id`).
     pub session: Option<Uuid>,
     /// What to compare: session snapshots (default), the Git working tree, or
-    /// the current branch since a base ref.
+    /// a comparison against a base branch with or without local edits.
     #[arg(long, value_enum, default_value_t = CliReviewSource::Session)]
     pub source: CliReviewSource,
-    /// Base ref for `--source branch` (default: auto-detected main branch).
+    /// Base for branch or committed reviews. Committed accepts an exact local or remote branch name and defaults to the detected main branch.
     #[arg(long, value_name = "REF")]
     pub base: Option<String>,
+    /// Ignore whitespace changes when comparing Git sources.
+    #[arg(long)]
+    pub ignore_whitespace: bool,
     /// Emit the full SessionReview JSON, including bounded unified diffs.
     #[arg(long)]
     pub json: bool,
@@ -615,15 +619,18 @@ pub enum CliReviewSource {
     Uncommitted,
     /// Git working tree vs the merge base of a base ref and HEAD (T68).
     Branch,
+    /// Committed changes only, from the merge base to HEAD.
+    Committed,
 }
 
 impl CliReviewSource {
-    /// Wire/storage spelling (`session`, `uncommitted`, `branch`).
+    /// Wire and storage spelling of this review source.
     pub const fn as_str(self) -> &'static str {
         match self {
             CliReviewSource::Session => "session",
             CliReviewSource::Uncommitted => "uncommitted",
             CliReviewSource::Branch => "branch",
+            CliReviewSource::Committed => "committed",
         }
     }
 
@@ -632,6 +639,7 @@ impl CliReviewSource {
             CliReviewSource::Session => ReviewSource::Session,
             CliReviewSource::Uncommitted => ReviewSource::Uncommitted,
             CliReviewSource::Branch => ReviewSource::Branch,
+            CliReviewSource::Committed => ReviewSource::Committed,
         }
     }
 }
@@ -1045,6 +1053,7 @@ pub async fn run(cli: Cli) -> i32 {
             _ => false,
         };
         let explicit_log_only = matches!(&command, Command::Stats(_) | Command::Sessions(_))
+            || matches!(&command, Command::Review(args) if args.source == CliReviewSource::Committed)
             || matches!(&command, Command::Session(args) if args.explicit_log_only());
         if !check_agent
             && !matches!(&command, Command::Run(args) if args.ephemeral)
@@ -3236,9 +3245,14 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
     let paths = runtime::config_paths(&workspace_root)?;
     let db_path = runtime::database_path(&paths);
 
-    if args.base.is_some() && args.source != CliReviewSource::Branch {
+    if args.base.is_some()
+        && !matches!(
+            args.source,
+            CliReviewSource::Branch | CliReviewSource::Committed
+        )
+    {
         return Err(CliError::Message(
-            "`--base` can only be used with `--source branch`".to_owned(),
+            "`--base` can only be used with `--source branch` or `--source committed`".to_owned(),
         ));
     }
     if args
@@ -3249,25 +3263,43 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
         return Err(CliError::Message("`--base` must not be empty".to_owned()));
     }
 
-    let repository = SqliteRepository::open(&db_path)?;
-    let explicit = match args.session {
-        Some(id) => {
-            let session = repository
-                .get_session(id)?
-                .ok_or_else(|| CliError::Message(format!("session `{id}` was not found")))?;
-            if session.workspace_path != workspace_key {
-                return Err(CliError::Message(format!(
-                    "session `{}` belongs to a different workspace (`{}`)",
-                    session.id, session.workspace_path
-                )));
+    let options = GitReviewOptions {
+        ignore_whitespace: args.ignore_whitespace,
+    };
+    if args.ignore_whitespace && args.source == CliReviewSource::Session {
+        return Err(CliError::Message(
+            "Ignore whitespace applies only to Git reviews.".into(),
+        ));
+    }
+    let history = || -> Result<_, CliError> {
+        let repository = SqliteRepository::open(&db_path)?;
+        let explicit = match args.session {
+            Some(id) => {
+                let session = repository
+                    .get_session(id)?
+                    .ok_or_else(|| CliError::Message(format!("session `{id}` was not found")))?;
+                if session.workspace_path != workspace_key {
+                    return Err(CliError::Message(format!(
+                        "session `{}` belongs to a different workspace (`{}`)",
+                        session.id, session.workspace_path
+                    )));
+                }
+                Some(session)
             }
-            Some(session)
-        }
-        None => None,
+            None => None,
+        };
+        Ok((repository, explicit))
     };
 
     let review = match args.source {
+        CliReviewSource::Committed => tokio::task::spawn_blocking(move || {
+            committed::for_cli(&paths, args.session, args.base.as_deref(), options)
+        })
+        .await
+        .map_err(|_| CliError::Message(committed::UNAVAILABLE.into()))?
+        .map_err(|message| CliError::Message(message.into()))?,
         CliReviewSource::Session => {
+            let (repository, explicit) = history()?;
             let session = match explicit {
                 Some(session) => session,
                 None => {
@@ -3299,6 +3331,7 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
                 .map_err(|error| clean_snapshot_error("failed to review session changes", error))?
         }
         CliReviewSource::Uncommitted | CliReviewSource::Branch => {
+            let (_, explicit) = history()?;
             let source = args.source.as_storage_source();
             let session_id = explicit
                 .as_ref()
@@ -3307,7 +3340,7 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
             let base = args.base.as_deref().map(str::trim).map(str::to_owned);
             let root = workspace_root.clone();
             let joined = tokio::task::spawn_blocking(move || {
-                review_git_changes(&root, session_id, source, base.as_deref())
+                review_git_changes_with_options(&root, session_id, source, base.as_deref(), options)
             })
             .await
             .map_err(|error| CliError::Message(format!("failed to review changes: {error}")))?;
@@ -3360,10 +3393,11 @@ fn format_review(
                 }
             }
         }
-        CliReviewSource::Uncommitted | CliReviewSource::Branch => {
+        CliReviewSource::Uncommitted | CliReviewSource::Branch | CliReviewSource::Committed => {
             let default_label = match source {
                 CliReviewSource::Uncommitted => "Working tree",
                 CliReviewSource::Branch => "vs base",
+                CliReviewSource::Committed => "Commits vs base",
                 CliReviewSource::Session => "Session",
             };
             let label = review
@@ -3377,6 +3411,9 @@ fn format_review(
             let mut fields = vec![source.as_str().to_owned(), label, branch];
             if let Some(base) = &review.base {
                 fields.push(format!("base {base}"));
+            }
+            if review.ignore_whitespace {
+                fields.push("ignoring whitespace".into());
             }
             if let Some(session) = explicit_session {
                 fields.push(format!("session {}", short_id(session)));

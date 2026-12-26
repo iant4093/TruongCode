@@ -939,7 +939,7 @@ function gitReview(overrides: Partial<SessionReview> = {}): SessionReview {
   };
 }
 
-function sourceTab(source: 'session' | 'uncommitted' | 'branch' | 'turn'): HTMLButtonElement {
+function sourceTab(source: 'session' | 'uncommitted' | 'branch' | 'committed' | 'turn'): HTMLButtonElement {
   const node = container.querySelector<HTMLButtonElement>(`[data-review-source="${source}"]`);
   if (node === null) throw new Error(`Missing review source tab ${source}`);
   return node;
@@ -994,6 +994,112 @@ describe('ReviewPanel — last turn', () => {
     await settle();
   });
   afterEach(() => { vi.unstubAllGlobals(); });
+
+  const findInput = () => container.querySelector<HTMLInputElement>('.review-turn .review-find-bar .find-input');
+  const savedBody = () => container.querySelector<HTMLElement>('.review-turn-body')!;
+  function key(target: HTMLElement, key: string, modifiers?: KeyboardEventInit) {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...modifiers });
+    act(() => { target.dispatchEvent(event); });
+    return event.defaultPrevented;
+  }
+  function search(value: string) {
+    const input = findInput()!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    return input;
+  }
+
+  it.each([false, true])('handles local Find and Escape before the transcript on Mac=%s', async (mac) => {
+    await rerender({ keymap: effectiveKeymap({}, mac) });
+    const mod = mac ? { metaKey: true } : { ctrlKey: true };
+    act(() => check().click());
+    savedBody().focus();
+    expect(key(savedBody(), 'f', { ...mod, isComposing: true })).toBe(false);
+    expect(findInput()).toBeNull();
+    expect(key(savedBody(), 'f', mod)).toBe(true);
+    expect(document.activeElement).toBe(findInput());
+    const input = search('LATEST');
+    const text = () => savedBody().querySelector('[data-review-current]')?.closest('.diff-text');
+    expect(text()?.textContent).toBe('one.txt latest');
+    expect(key(input, 'Enter', { isComposing: true })).toBe(false);
+    expect(text()?.textContent).toBe('one.txt latest');
+    expect(key(input, 'Enter')).toBe(true);
+    expect(text()?.textContent).toBe('two.txt latest');
+    expect(check().checked).toBe(false);
+    expect(key(input, 'g', { ...mod, shiftKey: true })).toBe(true);
+    expect(text()?.textContent).toBe('one.txt latest');
+    expect(check().checked).toBe(true);
+    expect(key(input, 'F3')).toBe(true);
+    expect(text()?.textContent).toBe('two.txt latest');
+    selectDiffLine(text()!);
+    expect(window.getSelection()?.toString()).toBe('two.txt latest');
+    expect(container.querySelector('[data-testid="review-quote-action"]')).toBeNull();
+    expect(key(input, 'Escape', { repeat: true })).toBe(true);
+    expect(findInput()).toBe(input);
+    expect(key(input, 'Escape')).toBe(true);
+    expect(findInput()).toBeNull();
+    expect(document.activeElement).toBe(savedBody());
+    expect(savedBody().textContent).toContain('two.txt latest');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onQuote).not.toHaveBeenCalled();
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('retires Find for manual navigation, replacement, hidden edits and changed sessions', async () => {
+    const open = () => act(() => action('Find in changes').click());
+    open();
+    search('do not display');
+    expect(last()?.querySelector('.find-status')?.textContent).toContain('No matches');
+    search('latest');
+    act(() => action('Next file').click());
+    expect(savedBody().textContent).toContain('two.txt latest');
+    expect(findInput()).toBeNull();
+    open();
+    const stale = search('latest');
+    await rerender({ lastTurns: data('updated') });
+    expect(findInput()).toBeNull();
+    expect(stale.isConnected).toBe(false);
+    expect(savedBody().textContent).toContain('one.txt updated');
+    open();
+    expect(findInput()?.value).toBe('');
+    search('updated');
+    await rerender({ lastTurns: undefined });
+    expect(findInput()).toBeNull();
+    expect(last()?.querySelector('[data-review-current]')).toBeNull();
+    expect(action('Find in changes').disabled).toBe(true);
+    await rerender({ lastTurns: data() });
+    open();
+    search('latest');
+    await rerender({ sessionId: '44444444-1111-4111-8111-111111111111' });
+    expect(findInput()).toBeNull();
+    expect(last()?.textContent).not.toContain('latest');
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('honors the effective keyboard binding, covered controls and an in-place retired operation', async () => {
+    const bindings = effectiveKeymap({}, false);
+    bindings.byChord['['] = 'findInSession';
+    const turns = data();
+    await rerender({ lastTurns: turns, keymap: bindings });
+    savedBody().focus();
+    const popup = document.createElement('dialog');
+    popup.setAttribute('open', '');
+    container.append(popup);
+    expect(key(savedBody(), '[', { code: 'BracketLeft' })).toBe(false);
+    expect(findInput()).toBeNull();
+    popup.remove();
+    expect(key(savedBody(), '[', { code: 'BracketLeft' })).toBe(true);
+    const input = search('latest');
+    expect(last()?.querySelector('.review-find-match')).not.toBeNull();
+    turns[0].tools[0].changeChecked = undefined;
+    search('old');
+    expect(input.isConnected).toBe(false);
+    expect(last()?.querySelector('.review-turn-body')).toBeNull();
+    expect(action('Find in changes').disabled).toBe(true);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
 
   it('shows only the selected approved operation and returns directly to a chosen live source', async () => {
     expect(last()?.textContent).toContain('one.txt latest');
@@ -1050,6 +1156,65 @@ describe('ReviewPanel — last turn', () => {
 });
 
 describe('ReviewPanel — review sources (T68)', () => {
+  it('loads committed changes on a separate receipt with base, filter, marks and no working-file actions', async () => {
+    const file = { ...FILES[0], diff: 'index abc..def 100644\n' + MODIFIED_DIFF };
+    const files = [file, FILES[1]];
+    const workspace = '/work/app';
+    vi.mocked(reviewChanges).mockImplementation(async (source = 'session', base = null, _session, whitespace = false) =>
+      gitReview({ source, files, base: source === 'committed' || source === 'branch' ? base ?? 'main' : null,
+        ignore_whitespace: whitespace, review_ticket: SESSION_ID }));
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    try {
+      await renderPanel({ workspacePath: workspace, sessionCreatedAt: 17, prepareMention: vi.fn(),
+        navigation: { workspace, open: vi.fn() } });
+      const mark = () => container.querySelector<HTMLInputElement>('[aria-label="Mark file reviewed"]')!;
+      act(() => sourceTab('committed').click());
+      await settle();
+      expect(reviewChanges).toHaveBeenLastCalledWith('committed', null, SESSION_ID, false, undefined, workspace);
+      expect(baseSelect().value).toBe('main');
+      expect(container.querySelector('.review-open-file, .review-context, .review-image')).toBeNull();
+      expect(container.querySelector('.review-groups')?.getAttribute('aria-keyshortcuts')).toBeNull();
+      act(() => mark().click());
+      expect(mark().checked).toBe(true);
+      expect(mark().getAttribute('aria-description')).toBe('1 of 2 files reviewed');
+      expect(container.querySelector('[data-review-checked]')?.getAttribute('data-review-path')).toBe(file.path);
+      chooseBase('release');
+      await settle();
+      expect(reviewChanges).toHaveBeenLastCalledWith('committed', 'release', SESSION_ID, false, undefined, workspace);
+      expect(mark().checked).toBe(false);
+      act(() => mark().click());
+      await rerender({ refreshKey: 1 });
+      expect(mark().checked).toBe(false);
+      act(() => container.querySelector<HTMLInputElement>('[data-testid="review-ignore-whitespace"]')!.click());
+      await settle();
+      expect(reviewChanges).toHaveBeenLastCalledWith('committed', 'release', SESSION_ID, true, undefined, workspace);
+      act(() => mark().click());
+      act(() => sourceTab('branch').click());
+      await settle();
+      expect(reviewChanges).toHaveBeenLastCalledWith('branch', 'release', SESSION_ID, true, undefined, workspace);
+      expect(mark().checked).toBe(false);
+      expect(container.querySelector('.review-open-file')).not.toBeNull();
+      expect(readReviewImage).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('blocks missing bases and refuses a working tree fallback for committed results', async () => {
+    vi.mocked(reviewChanges).mockResolvedValue(gitReview({ source: 'session', bases: [] }));
+    await renderPanel();
+    expect(sourceTab('committed').disabled).toBe(true);
+    vi.mocked(reviewChanges).mockResolvedValue(gitReview({ source: 'branch', base: 'main' }));
+    await rerender({ refreshKey: 2 });
+    act(() => sourceTab('committed').click());
+    await settle();
+    expect(container.textContent).toContain('Cannot compare committed changes.');
+    expect(container.querySelector('[role="alert"]')?.textContent)
+      .toBe('Cannot compare committed changes. Open the repository root and choose an available base branch.');
+    expect(container.querySelector('.review-state-detail')).toBeNull();
+    expect(container.querySelector('.review-diff-pane, .review-mark-file, .review-open-file')).toBeNull();
+  });
+
   it('offers explicit current image loading only for a live working tree review and ignores synthetic clicks', async () => {
     const workspace = '/work/app';
     vi.stubGlobal('__TAURI_INTERNALS__', {});
@@ -1160,7 +1325,7 @@ describe('ReviewPanel — review sources (T68)', () => {
 
   it('shows per-source empty copy and resets source/base on close, reopen and session change', async () => {
     const emptyReview = (
-      source: 'session' | 'uncommitted' | 'branch',
+      source: 'session' | 'uncommitted' | 'branch' | 'committed',
       base: string | null,
       label: string,
     ): SessionReview => ({

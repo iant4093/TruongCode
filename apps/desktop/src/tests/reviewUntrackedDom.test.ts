@@ -3,10 +3,12 @@ import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ReviewPanel, type ReviewPanelProps } from '../components/ReviewPanel';
+import { ReviewUntrackedFolder } from '../components/ReviewUntrackedFolder';
 import { reviewUntrackedFolder, type SessionReview } from '../contract';
 import { exactUntracked, untrackedChoices, untrackedPath } from '../lib/reviewUntracked';
 import { resolveReviewQuoteSelection } from '../lib/messageQuotesDom';
 import { setFieldValue } from '../lib/fieldEdit';
+import { effectiveKeymap } from '../lib/keymap';
 
 const invoke = vi.hoisted(() => vi.fn<(name: string, args: Record<string, unknown>) => Promise<unknown>>());
 vi.mock('@tauri-apps/api/core', async load => ({ ...await load<typeof import('@tauri-apps/api/core')>(), invoke }));
@@ -33,6 +35,10 @@ const global = () => invoke.mock.calls.filter(([name]) => name === 'review_chang
 const button = (text: string) => Array.from(container.querySelectorAll('button')).find(b => b.textContent === text)!;
 const input = () => container.querySelector<HTMLInputElement>('[aria-label="Workspace folder"]')!;
 const pane = () => container.querySelector<HTMLElement>('.review-untracked .review-diff-pane')!;
+const find = () => container.querySelector<HTMLInputElement>('.review-untracked .review-find-bar .find-input');
+const match = () => pane()?.querySelector<HTMLElement>('[data-review-current]');
+const type = (value: string) => act(() => setFieldValue(find()!, value, value.length));
+const byLabel = (label: string) => container.querySelector<HTMLButtonElement>('button[aria-label="' + label + '"]')!;
 const click = async (target: HTMLElement) => { await act(async () => { target.click(); }); };
 const key = async (target: HTMLElement, key: string, args: KeyboardEventInit = {}) => {
   const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...args });
@@ -121,6 +127,139 @@ it('leaves an open line comment and selection intact when folder lookup is unava
   expect(comment.value).toBe('unfinished note');
   expect(comment.selectionStart).toBe(4);
   expect(document.activeElement).toBe(comment);
+});
+
+it.each([false, true])('keeps focused Find in the chosen folder even if paths also occur in Uncommitted, Mac=%s', async mac => {
+  props.keymap = effectiveKeymap({}, mac);
+  const mod = mac ? { metaKey: true } : { ctrlKey: true };
+  await choose();
+  const count = global().length;
+  await key(input(), 'Enter');
+  pane().focus();
+  expect(await key(pane(), 'f', { ...mod, isComposing: true })).toBe(false);
+  expect(find()).toBeNull();
+  expect(await key(pane(), 'f', mod)).toBe(true);
+  expect(document.activeElement).toBe(find());
+  type(folder);
+  expect(container.querySelector('.find-status')?.textContent).toContain('No matches');
+  type('CONTENT');
+  const status = () => container.querySelector('.find-status')!.textContent;
+  expect(status()).toContain('1 of 2');
+  expect(status()).toContain('partial');
+  expect(match()?.textContent).toBe('content');
+  expect(match()?.closest('.diff-text')?.textContent).toBe('content of a.txt');
+  expect(await key(find()!, 'Enter')).toBe(true);
+  expect(match()?.closest('.diff-text')?.textContent).toBe('content of b.txt');
+  expect(document.activeElement).toBe(find());
+  expect(await key(find()!, 'g', { ...mod, shiftKey: true })).toBe(true);
+  expect(status()).toContain('1 of 2');
+  await click(byLabel('Next match'));
+  const selection = document.getSelection()!;
+  selection.selectAllChildren(match()!.closest('.diff-text')!);
+  expect(selection.toString()).toBe('content of b.txt');
+  expect(resolveReviewQuoteSelection(selection)).toBeNull();
+  selection.removeAllRanges();
+  expect(await key(find()!, 'Escape', { repeat: true })).toBe(true);
+  expect(find()).not.toBeNull();
+  expect(await key(find()!, 'Escape')).toBe(true);
+  expect(find()).toBeNull();
+  expect(document.activeElement).toBe(pane());
+  expect(pane().textContent).toContain('content of b.txt');
+  expect(match()).toBeNull();
+  expect(global()).toHaveLength(count);
+  expect(reads()).toHaveLength(1);
+  expect(await key(pane(), 'Escape')).toBe(true);
+  expect(global()).toHaveLength(count + 1);
+  // The dock returns to the broad source tab while its folder chooser reloads.
+  expect(document.activeElement).toBe(container.querySelector('[data-review-source="uncommitted"][aria-pressed="true"]'));
+  expect(button('Untracked folder').disabled).toBe(false);
+  expect(container.querySelector('.review-find-bar, [data-review-current]')).toBeNull();
+});
+
+it('drops the previous query before a changed folder, same-folder refresh, manual selection or watcher notice', async () => {
+  await choose();
+  const count = global().length;
+  await click(button('Review folder'));
+  const start = async () => {
+    await click(byLabel('Find in changes'));
+    expect(find()?.value).toBe('');
+    type('b.txt');
+    expect(match()?.textContent).toBe('b.txt');
+  };
+  await start();
+  await click(byLabel('Previous untracked file'));
+  expect(find()).toBeNull();
+  expect(pane().textContent).toContain('a.txt');
+  await start();
+  const retired = find()!;
+  await click(button('Change folder'));
+  expect(document.activeElement).toBe(input());
+  act(() => setFieldValue(input(), 'next', 4));
+  let finish!: (value: SessionReview) => void;
+  response = () => new Promise(resolve => { finish = resolve; });
+  await click(button('Review folder'));
+  expect(retired.isConnected).toBe(false);
+  expect(container.textContent).not.toContain('content of');
+  expect(reads()).toHaveLength(2);
+  expect(reads()[1][1].folder).toBe('next');
+  const next = reply('next');
+  await act(async () => finish(next));
+  expect(pane().getAttribute('aria-label')).toContain('next/a.txt');
+  await start();
+  response = async () => next;
+  await click(button('Refresh'));
+  expect(find()).toBeNull();
+  expect(match()).toBeNull();
+  await start();
+  act(() => props.reviewWatch?.current?.record({ paths: [{ path: 'next/b.txt', kind: 'changed' }], truncated: false }));
+  expect(container.textContent).toContain('out of date');
+  expect(document.activeElement).toBe(button('Back to Uncommitted'));
+  expect(find()).toBeNull();
+  expect(pane()).toBeNull();
+  expect(reads()).toHaveLength(3);
+  expect(global()).toHaveLength(count);
+});
+
+it.each(['session', 'workspace', 'initial'])('cannot reuse a mounted search when its %s owner changes', async owner => {
+  const initial = { folder, revision: 0 };
+  const scope = { workspace, initial, sessionId: session };
+  const renderFolder = async () => {
+    await act(async () => root.render(createElement(StrictMode, null, createElement(ReviewUntrackedFolder,
+      { ...scope, refreshKey: 0, choices: [folder], back: vi.fn(), expanded: false, onExpandedChange: vi.fn() }))));
+  };
+  await renderFolder();
+  await click(byLabel('Find in changes'));
+  type('b.txt');
+  const old = find()!;
+  expect(match()?.textContent).toBe('b.txt');
+  if (owner === 'session') scope.sessionId = ticket;
+  else if (owner === 'workspace') scope.workspace = '/work/other';
+  else scope.initial = { ...initial, folder: 'sibling' };
+  await renderFolder();
+  expect(old.isConnected).toBe(false);
+  expect(container.textContent).not.toContain(folder);
+  expect(container.textContent).not.toContain('content of');
+  expect(container.querySelector('.review-find-bar, [data-review-current], .untracked-files')).toBeNull();
+  expect(reads()).toHaveLength(1);
+  expect(global()).toHaveLength(0);
+});
+
+it('does not use raw fallback, binary data, headers or omitted content to match a term', async () => {
+  response = async path => {
+    const result = reply(path);
+    result.files[0].diff = 'invalid raw fallback';
+    result.files[1] = { ...result.files[1], binary: true, diff: '', additions: 0 };
+    result.totals.additions = 1;
+    return result;
+  };
+  await choose();
+  await click(button('Review folder'));
+  await click(byLabel('Find in changes'));
+  type('fallback');
+  expect(match()).toBeNull();
+  expect(container.querySelector('.find-status')?.textContent).toContain('No matches');
+  expect(container.querySelector('.find-status')?.textContent).toContain('partial');
+  expect(reads()).toHaveLength(1);
 });
 
 it('keeps the demo free of native actions and never widens a read after bridge loss', async () => {

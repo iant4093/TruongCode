@@ -6,15 +6,15 @@ import { reviewSplitRows } from './reviewLayout';
 
 export const MAX_REVIEW_FIND_QUERY = 256;
 
-export interface ReviewFindRow {
-  file: ReviewFile;
+export interface ReviewFindRow<File = ReviewFile> {
+  file: File;
   key: string;
   side: 'old' | 'new';
   line: number;
 }
 
-export interface ReviewFindIndex {
-  rows: ReviewFindRow[];
+export interface ReviewFindIndex<File = ReviewFile> {
+  rows: ReviewFindRow<File>[];
   text: string[];
   partial: boolean;
 }
@@ -74,22 +74,22 @@ export function indexReview(
   return { rows, text, partial };
 }
 
-export interface ReviewFindLocation {
-  row: ReviewFindRow;
+export interface ReviewFindLocation<File = ReviewFile> {
+  row: ReviewFindRow<File>;
   start: number;
 }
 
-export function reviewFindResults(index: ReviewFindIndex, query: string) {
+export function reviewFindResults<File>(index: ReviewFindIndex<File>, query: string) {
   const hits = searchFile(index.text, query.slice(0, MAX_REVIEW_FIND_QUERY));
   return {
     count: hits.count,
-    at(i: number): ReviewFindLocation | null {
+    at(i: number): ReviewFindLocation<File> | null {
       const hit = hits.at(i);
       return hit ? { row: index.rows[hit.line - 1]!, start: hit.start } : null;
     },
     /** A width/layout change can reorder adjacent deletions and additions.
      * Keep the exact occurrence, even on a repeated or renamed line. */
-    current(location: ReviewFindLocation | null): number {
+    current(location: ReviewFindLocation<File> | null): number {
       if (!location) return 0;
       // The hunk/row key changes when unchanged lines become visible.
       const { file, side, line: number } = location.row;
@@ -108,7 +108,7 @@ export function reviewFindResults(index: ReviewFindIndex, query: string) {
 
 /** Keep every occurrence navigable with packed offsets. Bound markup for
  * very common terms and only create it for the active file. */
-function nearbyMarks(rows: ReviewFindRow[], hits: FileHits, current: number): ReviewFindMarks {
+function nearbyMarks<File>(rows: ReviewFindRow<File>[], hits: FileHits, current: number): ReviewFindMarks {
   const marks = new Map<string, ReviewFindMark[]>();
   const active = hits.at(current);
   if (!active) return marks;

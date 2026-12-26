@@ -22484,6 +22484,8 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
 .review-base-select {
   min-width: 0;
   max-width: 150px;
+  /* WebKit includes the intrinsic width of long options in the scroll area. */
+  overflow: hidden;
   height: 24px;
   min-height: 24px;
   padding: 0 22px 0 6px;
@@ -22875,7 +22877,7 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
 
 /* Keep the query readable beside a large editable count, even in a dock
    narrower than the app's minimum window. Only the active bar needs it. */
-:is(.file-viewer-panel, .review-body):has(> .find-bar .find-jump-control input) {
+:is(.file-viewer-panel, .review-body, .review-turn, .review-untracked):has(> .find-bar .find-jump-control input) {
   container-type: inline-size;
 }
 
@@ -22889,7 +22891,7 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
 }
 
 @container (max-width: 248px) {
-  :is(.file-viewer-panel.has-tabs:has(.file-find-bar), .file-viewer-panel, .review-body) >
+  :is(.file-viewer-panel.has-tabs:has(.file-find-bar), .file-viewer-panel, .review-body, .review-turn, .review-untracked) >
   :is(.file-find-bar, .review-find-bar):has(.find-jump-control input) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
@@ -23059,7 +23061,7 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   font-size: 11.5px;
 }
 
-.review-turn .review-expand-action { margin-left: auto; }
+.review-turn .review-action[aria-expanded] { margin-left: auto; }
 
 .review-turn-controls {
   flex: none;
@@ -23106,6 +23108,19 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   outline: 1px solid var(--border-strong);
   outline-offset: -1px;
 }
+
+.review-mark-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.review-mark-file input { margin: 0; }
+.review-row-stats svg[aria-label="Reviewed"] { color: var(--text-secondary); }
 
 .review-image {
   display: grid;
@@ -30749,7 +30764,7 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
 .untracked-chooser .review-path-field { flex: 1 1 130px; }
 .untracked-chooser .muted { flex: 1 0 100%; }
 .untracked-chooser .review-base-select { max-width: min(135px, 100%); }
-.untracked-files .review-base-select { flex: 1; max-width: none; }
+.untracked-files .review-base-select { flex: 1 1 0; width: 0; max-width: 100%; }
 .untracked-files { padding: 2px 8px 6px; border-bottom: 1px solid var(--border); }
 .untracked-scope,
 .untracked-stats {
@@ -30759,8 +30774,9 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
 }
 .untracked-scope { max-height: 20%; overflow: auto; }
 .untracked-stats { padding-top: 0; }
-.review-untracked .review-diff-pane { min-height: 86px; }
+.review-untracked .review-diff-pane { min-height: 86px; scroll-padding-top: 36px; }
 .review-untracked { overflow: auto; }
+.review-untracked:has(.review-find-bar) { scroll-padding-top: 80px; }
 .review-untracked .review-diff-path { overflow-wrap: anywhere; }
 
 .review-toolbar-end {
@@ -31289,6 +31305,8 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
   .review-toolbar .review-expand-action {
     display: none;
   }
+
+  .review-turn .review-source-tab { padding-inline: 5px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

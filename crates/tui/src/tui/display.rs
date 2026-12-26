@@ -4,6 +4,7 @@
 use super::preference_store::{self, StoreLock};
 use super::state::{AppState, Overlay, ToolStatus, TranscriptEntry};
 use super::theme::ColorMode;
+use opencode_storage::review::ReviewSource;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
@@ -157,6 +158,7 @@ pub(super) struct TranscriptDisplay {
     pub hide_tool_details: bool,
     pub markdown_source: bool,
     pub diff_wrap: DiffWrap,
+    pub diff_source: ReviewSource,
     pub diff_layout: DiffLayout,
     pub diff_tree: bool,
     pub diff_continuous: bool,
@@ -211,6 +213,7 @@ impl Default for TranscriptDisplay {
             hide_tool_details: false,
             markdown_source: false,
             diff_wrap: DiffWrap::default(),
+            diff_source: ReviewSource::Session,
             diff_layout: DiffLayout::default(),
             diff_tree: true,
             diff_continuous: false,
@@ -286,6 +289,7 @@ pub(super) enum Setting {
     TurnSummary,
     Colors,
     DiffLayout,
+    DiffSource,
     DiffTree,
     DiffContinuous,
     ReviewWrap,
@@ -298,7 +302,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 48] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -344,6 +348,7 @@ impl Setting {
         Self::TerminalStatus,
         Self::DesktopAlerts,
         Self::CompactTabPreview,
+        Self::DiffSource,
         // Keep the original Mini controls anchored to End and End, Up.
         Self::TurnSummary,
         Self::Colors,
@@ -360,6 +365,7 @@ impl Setting {
             Self::Markdown => "Markdown",
             Self::Diffs => "Diff wrapping",
             Self::DiffLayout => "Diff layout",
+            Self::DiffSource => "Default diff source",
             Self::DiffTree => "Diff file tree",
             Self::DiffContinuous => "Continuous diff",
             Self::ReviewWrap => "Review wrap",
@@ -420,6 +426,12 @@ impl Setting {
             Self::Markdown => "Switch replies between rendered Markdown and source.",
             Self::Diffs => "Wrap inline tool diffs at words or columns, or clip lines with an ellipsis.",
             Self::ReviewWrap => "Wrap long lines in /diff. Press w in a review to toggle wrapping for that review.",
+            Self::DiffSource => match view.diff_source {
+                ReviewSource::Session => "Type /diff to see this chat’s edits. Choose a Git source to compare local files or commits.",
+                ReviewSource::Uncommitted => "Type /diff to review staged, unstaged and untracked files. /diff session shows chat edits.",
+                ReviewSource::Branch => "Type /diff to review branch and local edits since the merge base. /diff session shows chat edits.",
+                ReviewSource::Committed => "Type /diff for commits since the merge base, excluding local edits. /diff session shows chat edits.",
+            },
             Self::DiffLayout => match view.diff_layout {
                 DiffLayout::Unified => "Open /diff in one column. Press v to switch for this review.",
                 DiffLayout::Auto => "Split wide reviews when both columns and the file list fit.",
@@ -540,6 +552,9 @@ impl TranscriptDisplay {
             }
             if values.get("diff_layout").is_some_and(|v| v == "unified") {
                 values.remove("diff_layout");
+            }
+            if values.get("diff_source").is_some_and(|v| v == "session") {
+                values.remove("diff_source");
             }
             if values.get("terminal_status").and_then(|v| v.as_bool()) == Some(false) {
                 values.remove("terminal_status");
@@ -662,6 +677,12 @@ impl TranscriptDisplay {
                 DiffLayout::Split => "Split",
             },
             Setting::DiffTree => toggle(self.diff_tree),
+            Setting::DiffSource => match self.diff_source {
+                ReviewSource::Session => "Session",
+                ReviewSource::Uncommitted => "Worktree",
+                ReviewSource::Branch => "Branch",
+                ReviewSource::Committed => "Committed",
+            },
             Setting::DiffContinuous => toggle(self.diff_continuous),
             Setting::ReviewWrap => toggle(self.review_wrap),
             Setting::Diffs => match self.diff_wrap {
@@ -827,6 +848,11 @@ impl TranscriptDisplay {
                 reverse,
             ),
             Setting::DiffTree => self.diff_tree = !self.diff_tree,
+            Setting::DiffSource => cycle(
+                &mut self.diff_source,
+                super::state::diff::Menu::SOURCES,
+                reverse,
+            ),
             Setting::DiffContinuous => self.diff_continuous = !self.diff_continuous,
             Setting::ReviewWrap => self.review_wrap = !self.review_wrap,
             Setting::Diffs => cycle(

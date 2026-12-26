@@ -1,6 +1,6 @@
 //! T68 — read-only Git review sources beyond session snapshots.
 //!
-//! Two real-Git comparisons are built here on top of the same bounded
+//! Three real-Git comparisons are built here on top of the same bounded
 //! [`SessionReview`] shape as the T30 snapshot review:
 //!
 //! * **Uncommitted** — the workspace's working tree against `HEAD`: staged and
@@ -17,6 +17,10 @@
 //!   ref when given, otherwise the auto-detected default (primary remote's
 //!   `HEAD`, configured `init.defaultBranch`, local `main`/`master`,
 //!   remote-tracking `main`/`master`, then the current branch's upstream).
+//!
+//! * **Committed** — the same merge base through the commit checked out at
+//!   the start of the review. Both endpoints are full Git object IDs for
+//!   every name, statistic and patch query. There is no working tree scan.
 //!
 //! Rename and copy detection (`-M -C`) runs on the tracked diff: renames carry
 //! [`ReviewFileStatus::Renamed`] and `old_path`, copies are reported as added
@@ -46,7 +50,8 @@ mod folder;
 pub use folder::UntrackedFolder;
 mod guarded;
 pub use guarded::{
-    git_base_commands_allowed, review_git_bases_guarded, review_git_changes_guarded, GitReviewBase,
+    git_base_commands_allowed, review_committed_changes_guarded, review_git_bases_guarded,
+    review_git_changes_guarded, CommittedRevision, GitReviewBase,
 };
 mod isolation;
 mod untracked;
@@ -459,7 +464,7 @@ pub fn review_git_metadata(workspace_root: &Path) -> ReviewGitInfo {
 ///
 /// `session_id` is carried through to the DTO (Git reviews are not tied to a
 /// snapshot session, so the caller may pass `Uuid::nil()` when none is active).
-/// `base` is only honored for [`ReviewSource::Branch`].
+/// `base` applies to [`ReviewSource::Branch`] and [`ReviewSource::Committed`].
 pub fn review_git_changes(
     workspace_root: &Path,
     session_id: Uuid,
@@ -534,6 +539,7 @@ fn review_in_repo(
     review.ignore_whitespace = options.ignore_whitespace;
     let ignore_whitespace = options.ignore_whitespace;
 
+    let mut committed = None;
     let (pending, truncated, diff_ref) = match source {
         ReviewSource::Uncommitted => {
             review.label = Some("Working tree".to_owned());
@@ -564,26 +570,39 @@ fn review_in_repo(
                 }
             }
         }
-        ReviewSource::Branch => {
-            if head_commit(runner)?.is_none() {
-                return Err(SnapshotError::Other(
+        ReviewSource::Branch | ReviewSource::Committed => {
+            let head = head_commit(runner)?.ok_or_else(|| {
+                SnapshotError::Other(
                     "No commits yet — nothing to compare against a base branch.".to_owned(),
-                ));
-            }
+                )
+            })?;
             let (label, base_sha) = resolve_branch_base(runner, &info, base)?;
             if !review.bases.iter().any(|candidate| candidate == &label) {
                 review.bases.insert(0, label.clone());
                 review.bases.truncate(MAX_REVIEW_BASES);
             }
-            let merge_base = merge_base(runner, &base_sha, &label)?;
+            let start = merge_base(runner, &base_sha, &head, &label)?;
             review.base = Some(label.clone());
-            review.label = Some(format!("vs {label}"));
-            let tracked = collect_tracked(runner, &merge_base, ignore_whitespace, policy)?;
-            let (untracked, untracked_truncated) =
-                collect_worktree_paths(runner, repo, true, policy)?;
+            let reference = if source == ReviewSource::Committed {
+                review.label = Some(format!("Commits vs {label}"));
+                // Never evaluate a user's ref expression as a revision range.
+                // Both IDs were verified by Git and checked by is_hex_oid.
+                let range = format!("{start}..{head}");
+                committed = Some((head, label, base_sha));
+                range
+            } else {
+                review.label = Some(format!("vs {label}"));
+                start
+            };
+            let tracked = collect_tracked(runner, &reference, ignore_whitespace, policy)?;
+            let (untracked, untracked_truncated) = if source == ReviewSource::Committed {
+                (Vec::new(), false)
+            } else {
+                collect_worktree_paths(runner, repo, true, policy)?
+            };
             let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
             let truncated = tracked.truncated || untracked_truncated;
-            (pending, truncated, Some(merge_base))
+            (pending, truncated, Some(reference))
         }
         ReviewSource::Session => {
             return Err(SnapshotError::Other(
@@ -601,6 +620,14 @@ fn review_in_repo(
         ignore_whitespace,
         policy,
     )?;
+    if let Some((head, label, base_sha)) = committed {
+        guarded::root(policy)?;
+        // A coherent historical patch should not be attributed to a branch
+        // that has moved while collecting per-file patches.
+        if head_commit(runner)? != Some(head) || resolve_commit(runner, &label) != Some(base_sha) {
+            return Err(guarded::unavailable());
+        }
+    }
     review.totals = review_totals(&files, any_truncated);
     review.files = files;
     Ok(review)
@@ -1059,9 +1086,14 @@ fn resolve_branch_base(
     }
 }
 
-/// `git merge-base <base> HEAD`; a clean error when the histories are unrelated.
-fn merge_base(runner: &GitRunner, base_sha: &str, label: &str) -> Result<String, SnapshotError> {
-    let output = runner.run_output(&["merge-base", base_sha, "HEAD"], 4096)?;
+/// Compute the common ancestor of the two resolved commits.
+fn merge_base(
+    runner: &GitRunner,
+    base_sha: &str,
+    head: &str,
+    label: &str,
+) -> Result<String, SnapshotError> {
+    let output = runner.run_output(&["merge-base", base_sha, head], 4096)?;
     if !output.success || output.truncated {
         return Err(SnapshotError::Other(format!(
             "No merge base available for {label}."
@@ -1077,7 +1109,7 @@ fn merge_base(runner: &GitRunner, base_sha: &str, label: &str) -> Result<String,
     }
 }
 
-/// Tracked changes between `diff_ref` (`HEAD` or a merge-base SHA) and the
+/// Tracked changes for a committed range or between a single ref and the
 /// working tree, with rename/copy detection.
 struct TrackedChanges {
     entries: Vec<StatusEntry>,
@@ -1533,6 +1565,7 @@ mod records_tests;
 #[cfg(test)]
 mod tests {
     mod base_tests;
+    mod committed;
     mod isolation_tests;
     use super::*;
     use tempfile::TempDir;

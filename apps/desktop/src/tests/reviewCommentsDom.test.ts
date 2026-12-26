@@ -248,7 +248,7 @@ function recoveryButton(label: string): HTMLButtonElement {
   return action;
 }
 
-function sourceTab(source: 'session' | 'uncommitted' | 'branch'): HTMLButtonElement {
+function sourceTab(source: 'session' | 'uncommitted' | 'branch' | 'committed'): HTMLButtonElement {
   const node = container.querySelector<HTMLButtonElement>(`[data-review-source="${source}"]`);
   if (node === null) throw new Error(`Missing source tab ${source}`);
   return node;
@@ -990,6 +990,59 @@ describe('ReviewPanel — comments toggle, persistence, scoping (T77)', () => {
     expect(thread('new:2')?.textContent).toContain('survives reload');
   });
 
+  it('isolates committed threads by base, current branch, whitespace and exact historical hunk', async () => {
+    let branch = 'topic';
+    let diff = APP_DIFF;
+    vi.mocked(reviewChanges).mockImplementation(async (source = 'session', base, _id, whitespace = false) =>
+      source !== 'committed' ? REVIEW : makeReview([{ ...APP_FILE, diff }], {
+        source, baseline: null, is_git: true, base: base ?? 'main', current_branch: branch, bases: ['main', 'other'],
+        ignore_whitespace: whitespace,
+      }));
+    await renderPanel();
+    await addComment('new:2', 'workspace note');
+    click(sourceTab('committed'));
+    await settle();
+    expect(articles()).toHaveLength(0);
+    const id = await addComment('new:2', 'saved comparison note');
+    expect(thread('new:2')?.textContent).toContain('saved comparison note');
+    click(commentAction(id, 'reply'));
+    await settle();
+    typeInto(textarea(), 'comparison reply');
+    click(composerAction('save-comment'));
+    await settle();
+    expect(stored().slice(1)).toMatchObject([0, 1].map(() => ({
+      source: 'committed', committedBase: 'main', committedBranch: 'topic', committedWhitespace: false,
+    })));
+    const basePicker = async (name: string) => {
+      const control = container.querySelector<HTMLSelectElement>('[data-testid="review-base-select"]')!;
+      act(() => { control.value = name; control.dispatchEvent(new Event('change', { bubbles: true })); });
+      await settle();
+    };
+    await basePicker('other');
+    expect(articles()).toHaveLength(0);
+    await basePicker('main');
+    expect(articles()).toHaveLength(2);
+    branch = 'other-topic';
+    await rerender({ refreshKey: 1 });
+    expect(articles()).toHaveLength(0);
+    branch = 'topic';
+    await rerender({ refreshKey: 2 });
+    expect(thread('new:2')?.textContent).toContain('comparison reply');
+    click(container.querySelector<HTMLInputElement>('[data-testid="review-ignore-whitespace"]')!);
+    await settle();
+    expect(articles()).toHaveLength(0);
+    diff = APP_DIFF.replace('@@ -1,4 +1,5 @@', '@@ -1,4 +1,5 @@ other');
+    click(container.querySelector<HTMLInputElement>('[data-testid="review-ignore-whitespace"]')!);
+    await settle();
+    expect(thread('new:2')).toBeNull();
+    expect(container.querySelector('[data-review-comments-detached]')?.textContent).toContain('saved comparison note');
+    click(sourceTab('session'));
+    await settle();
+    expect(articles()).toHaveLength(1);
+    expect(thread('new:2')?.textContent).toContain('workspace note');
+    expect(stored()).toHaveLength(3);
+  });
+
   it('survives session switches and source switches; workspaces stay isolated', async () => {
     vi.mocked(reviewChanges).mockImplementation((source = 'session') => {
       if (source === 'uncommitted' || source === 'branch') {
@@ -1280,7 +1333,7 @@ describe('ReviewPanel — outdated comments after a diff change (T77)', () => {
 
 /** Build a source-flavoured review payload with a base label. */
 function whereSource(
-  source: 'session' | 'uncommitted' | 'branch',
+  source: 'session' | 'uncommitted' | 'branch' | 'committed',
   base: string | null,
   label: string,
 ): Partial<SessionReview> {

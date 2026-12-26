@@ -113,6 +113,10 @@ impl File {
 pub struct Menu {
     origin: Origin,
     pub(in crate::tui) source: ReviewSource,
+    pub(in crate::tui) preferred: bool,
+    pub(in crate::tui) failed: bool,
+    pub(in crate::tui) automatic:
+        Option<Box<(opencode_storage::git_review::CommittedRevision, String)>>,
     // Both local scopes share the same diff parser and authorization.
     // Only a visible prompt can delimit the most recent turn.
     pub(in crate::tui) last_turn: bool,
@@ -160,6 +164,14 @@ impl std::fmt::Debug for Menu {
 }
 
 impl Menu {
+    pub(in crate::tui) fn check_preference(&mut self, current: ReviewSource, saved: ReviewSource) {
+        self.preferred = false;
+        if self.source != current || self.source != saved {
+            self.source = ReviewSource::Session;
+            self.draft = None;
+        }
+    }
+
     pub(in crate::tui) fn current(&self) -> Option<&File> {
         self.files.get(self.selected)
     }
@@ -291,10 +303,11 @@ impl Menu {
         }
     }
 
-    pub(in crate::tui) const SOURCES: [ReviewSource; 3] = [
+    pub(in crate::tui) const SOURCES: [ReviewSource; 4] = [
         ReviewSource::Session,
         ReviewSource::Uncommitted,
         ReviewSource::Branch,
+        ReviewSource::Committed,
     ];
 
     pub(in crate::tui) fn sources(&self) -> impl Iterator<Item = (ReviewSource, bool)> {
@@ -322,7 +335,15 @@ impl Menu {
                 .position(|row| row == (source, self.choosing_turn))
                 .unwrap_or(0);
             let len = self.sources().count();
-            let next = (index + if prev { len - 1 } else { 1 }) % len;
+            let step = if prev { len - 1 } else { 1 };
+            let mut next = (index + step) % len;
+            // Preserve the quick Tab cycle for existing review scopes.
+            // Arrows and j/k visit every row, including committed history.
+            if matches!(key.code, Tab | BackTab)
+                && self.sources().nth(next) == Some((ReviewSource::Committed, false))
+            {
+                next = (next + step) % len;
+            }
             let row = self.sources().nth(next);
             if let Some((source, last)) = row {
                 self.choice = Some(source);
@@ -341,6 +362,9 @@ impl Menu {
         let g = std::mem::take(&mut self.first_g);
         if self.choice.is_some() {
             self.choose(key);
+            return;
+        }
+        if self.failed && action != Some(DiffChoose) {
             return;
         }
         if self.help && plain && keys.custom_review_keys() {
@@ -440,6 +464,29 @@ impl AppState {
                 .any(|cmd| cmd.kind == SlashCommandKind::Builtin(BuiltinCommand::Diff))
     }
 
+    /// The default only applies to the full, directly typed verb. A palette
+    /// action, pasted command or abbreviation still opens the session.
+    pub(in crate::tui) fn preferred_diff(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        let source = self.view.diff_source;
+        if source == ReviewSource::Session
+            || !(self.overlay.is_none() || self.command_selected(BuiltinCommand::Diff))
+            || !self.composer.text().eq_ignore_ascii_case("/diff")
+            || self.direct_command_id().is_none()
+            || !self.native_diff("/diff")
+        {
+            return None;
+        }
+        if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+            return Some(Vec::new());
+        }
+        self.overlay = Overlay::None;
+        let effects = self.request_diff_source(true, source);
+        if let Overlay::Diff(menu) = &mut self.overlay {
+            menu.preferred = true;
+        }
+        Some(effects)
+    }
+
     pub(in crate::tui) fn typed_diff(&mut self) -> Option<Vec<Effect>> {
         let text = self.composer.text();
         if !self.native_diff(&text) {
@@ -448,6 +495,9 @@ impl AppState {
         let mut args = text.split_whitespace().skip(1);
         match (args.next(), args.next()) {
             (None, None) => Some(self.request_diff(true)),
+            (Some(scope), None) if scope.eq_ignore_ascii_case("session") => {
+                Some(self.request_diff(true))
+            }
             (Some(scope), None) if scope.eq_ignore_ascii_case("turn") => {
                 Some(self.request_diff_scope(true, ReviewSource::Session, true))
             }
@@ -457,10 +507,13 @@ impl AppState {
             (Some(scope), None) if scope.eq_ignore_ascii_case("branch") => {
                 Some(self.request_diff_source(true, ReviewSource::Branch))
             }
+            (Some(scope), None) if scope.eq_ignore_ascii_case("committed") => {
+                Some(self.request_diff_source(true, ReviewSource::Committed))
+            }
             _ => {
                 self.push_notice(
                     NoticeKind::Warning,
-                    "Use /diff, /diff turn, /diff worktree or /diff branch.",
+                    "Use /diff, /diff session, /diff turn, /diff worktree, /diff branch or /diff committed.",
                 );
                 Some(Vec::new())
             }
@@ -536,6 +589,9 @@ impl AppState {
             preview: None,
             image_press: None,
             source,
+            preferred: false,
+            failed: false,
+            automatic: None,
             last_turn,
             choosing_turn: last_turn,
             turn_start: Menu::latest_prompt(&self.transcript),
@@ -598,13 +654,17 @@ impl AppState {
         let Overlay::Diff(menu) = &mut self.overlay else {
             return Vec::new();
         };
-        if source == menu.source && menu.last_turn == menu.choosing_turn {
+        if !menu.failed && source == menu.source && menu.last_turn == menu.choosing_turn {
             menu.choice = None;
             menu.visible_choice = None;
             return Vec::new();
         }
         let last = menu.choosing_turn;
-        self.change_diff_scope(source, None, last)
+        let base = match source {
+            ReviewSource::Branch | ReviewSource::Committed => menu.base.clone(),
+            _ => None,
+        };
+        self.change_diff_scope(source, base, last)
     }
 
     fn change_diff_source(

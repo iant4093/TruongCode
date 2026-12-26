@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getContextMenuRequest } from './ContextMenu';
 import { reviewCommentLineLabel } from '../lib/reviewComments';
+import { REVIEW_SOURCE_LABELS, reviewUsesBase } from '../lib/review';
 import { belongsTo, canResume, restoreDraft, type ReviewDraft, type ReviewDraftFrame } from '../lib/reviewDrafts';
 import type { ReviewOwner } from '../lib/reviewFileMemory';
 import type { ReviewComposerState } from '../lib/reviewDraftUndo';
@@ -14,8 +15,7 @@ interface Props {
 }
 
 function label(row: ReviewDraft) {
-  const source = row.single ? 'One file' :
-    { session: 'Session', uncommitted: 'Uncommitted', branch: 'Branch' }[row.source];
+  const source = row.single ? 'One file' : REVIEW_SOURCE_LABELS[row.source];
   const action = { new: 'Comment', edit: 'Edit', reply: 'Reply' }[row.mode];
   return [action, row.base ? source + ' vs ' + row.base : source,
     row.whitespace ? 'Ignore whitespace' : null, reviewCommentLineLabel(row)].filter(Boolean).join(' · ');
@@ -25,7 +25,9 @@ export function ReviewDraftTray({ entries, owner, frame, onResume, onDiscard }: 
   const rows = useMemo(() => entries.filter(row => belongsTo(row, owner)), [entries, owner]);
   const [choice, choose] = useState<ReviewDraft | null>(null);
   const row = (choice && rows.includes(choice) ? choice : null) ?? rows.find(item =>
-    item.path === frame?.file.path && item.source === frame.view.source && item.single === frame.single) ?? rows[0];
+    item.path === frame?.file.path && item.source === frame.view.source && item.single === frame.single &&
+    item.whitespace === frame.view.whitespace &&
+    (!reviewUsesBase(item.source) || item.base === frame.review.base)) ?? rows[0];
   const identity = useMemo(() => ({}), [row, frame]);
   const [match, setMatch] = useState<{ identity: object; current: boolean } | null>(null);
   const [shown, show] = useState<ReviewDraft | null>(null);

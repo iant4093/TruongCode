@@ -95,6 +95,7 @@ actions! {
     NextPrompt => ("session.message.user.next","Next prompt (additional key)","none"),
     PreviousPrompt => ("session.message.user.previous","Previous prompt (additional key)","none"),
     LastPrompt => ("session.messages_last_user","Last prompt","alt+end"),
+    Overview => ("session.overview","Open session overview","<leader>="),
     Sidebar => ("session.sidebar.toggle","Toggle session sidebar","none"),
     Scrollbar => ("session.toggle.scrollbar","Toggle scrollbar","none"),
     Exploration => ("session.toggle.exploration_grouping","Group related tool calls","none"),

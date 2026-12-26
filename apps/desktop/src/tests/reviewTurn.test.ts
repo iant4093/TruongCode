@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { MessageDto } from '../contract';
 import { stateFromSnapshot } from '../lib/workbench';
-import { PAGE_ROWS, reviewEdit, reviewTurn } from '../lib/reviewTurn';
+import { indexTurn, PAGE_ROWS, reviewEdit, reviewTurn } from '../lib/reviewTurn';
+import { reviewFindResults } from '../lib/reviewFind';
 import {
   assistantMessage, MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, snapshot, toolCallPart, toolMessage,
   toolResultPart, userMessage,
@@ -44,6 +45,51 @@ describe('Review last turn', () => {
     const texts = summary.files.flatMap(row => row.edits.map(edit =>
       reviewEdit(edit, workspace)?.pages[0].hunk.lines[1].text));
     expect(texts).toEqual(['second', 'first', 'also']);
+  });
+
+  it('searches only admitted lines in picker order and never marks the same line in another edit', () => {
+    const summary = review(request, ...one, report, ...two)!;
+    const index = indexTurn(summary, workspace);
+    expect(index.text).toEqual(['before', 'second', 'before', 'first', 'before', 'also']);
+    expect(index.partial).toBe(false);
+    const hits = reviewFindResults(index, 'Before');
+    expect(hits.count).toBe(3);
+    expect(hits.at(0)?.row).toMatchObject({ file: { path, file: 0, edit: 0, page: 0 }, line: 1, side: 'old' });
+    expect(hits.at(1)?.row).toMatchObject({ file: { path, file: 0, edit: 1, page: 0 }, line: 1, side: 'old' });
+    expect(hits.at(2)?.row).toMatchObject({ file: { path: 'z.txt', file: 1, edit: 0, page: 0 } });
+    expect(hits.current(hits.at(1))).toBe(1);
+    expect(hits.marks(1).get('0')).toEqual([{ start: 0, end: 6, current: true }]);
+    for (const value of [path, 'irrelevant', 'ignore', '@@', 'background-result', 'Change it']) {
+      expect(reviewFindResults(index, value).count).toBe(0);
+    }
+    summary.files[1].edits[0].tool.diff = diff('z.txt', 'different');
+    expect(summary.current()).toBe(false);
+    expect(indexTurn(summary, workspace)).toEqual({ text: [], rows: [], partial: true });
+  });
+
+  it('retains page ordinals, real line numbers, literal source offsets and the original edit before and after search', () => {
+    const body = 'Đổi Straße';
+    const lines = Array.from({ length: PAGE_ROWS + 2 }, (_, i) => '+' + (i === PAGE_ROWS ? body : 'x')).join('\n');
+    const patch = '--- /dev/null\n+++ b/list.txt\n@@ -0,0 +1,' + (PAGE_ROWS + 2) + ' @@\n' + lines + '\n';
+    const summary = review(request, ...pair(MESSAGE_ID, first, patch))!;
+    const index = indexTurn(summary, workspace);
+    const found = reviewFindResults(index, 'STRASSE');
+    expect(found.count).toBe(1);
+    expect(found.at(0)?.row).toMatchObject({ key: '0', line: PAGE_ROWS + 1, side: 'new', file: { page: 1 } });
+    const hit = found.marks(0).get('0')![0];
+    expect(body.slice(hit.start, hit.end)).toBe('Straße');
+    expect(summary.files[0].edits[0].tool.diff).toBe(patch);
+  });
+
+  it('bounds search separately from the saved operation and labels an omitted tail', () => {
+    const lines = Array.from({ length: 600 }, () => '+' + 'x'.repeat(1024)).join('\n');
+    const patch = '--- /dev/null\n+++ b/log.txt\n@@ -0,0 +1,600 @@\n' + lines + '\n';
+    const summary = review(request, ...pair(MESSAGE_ID, first, patch))!;
+    const index = indexTurn(summary, workspace);
+    expect(index.partial).toBe(true);
+    expect(index.text).toHaveLength(512);
+    expect(index.rows.at(-1)?.line).toBe(512);
+    expect(reviewEdit(summary.files[0].edits[0], workspace)?.pages[1].hunk.lines.at(-1)?.newLine).toBe(600);
   });
 
   it('requires the exact saved owner, visible name and paired result, never live hints', () => {

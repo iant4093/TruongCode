@@ -3,6 +3,10 @@
 //! per-file stat, untracked read, public result or error.
 use super::*;
 
+#[path = "authorized.rs"]
+mod authorized;
+pub use authorized::{review_committed_changes_guarded, CommittedRevision};
+
 pub(super) type Policy<'a> = Option<&'a dyn Fn(&str) -> bool>;
 
 pub(super) fn unavailable() -> SnapshotError {
@@ -166,6 +170,10 @@ pub fn git_base_commands_allowed(
                 "git rev-parse --verify --quiet --end-of-options {}^{{commit}}",
                 base.commit
             )) && allow(&format!("git merge-base {} HEAD", base.commit))
+                && allow(&format!(
+                    "git merge-base {} {}",
+                    base.commit, base.checkout.head
+                ))
         })
 }
 
@@ -177,6 +185,16 @@ fn candidates(
     scope: &str,
     owner: Arc<Checkout>,
     allow: &dyn Fn(&str) -> bool,
+) -> Result<Vec<GitReviewBase>, SnapshotError> {
+    list_references(repo, scope, owner, allow, false)
+}
+
+fn list_references(
+    repo: &RepoContext,
+    scope: &str,
+    owner: Arc<Checkout>,
+    allow: &dyn Fn(&str) -> bool,
+    include_current: bool,
 ) -> Result<Vec<GitReviewBase>, SnapshotError> {
     root(Some(allow))?;
     let output = repo.runner.run_output(&ref_args(scope), 256 * 1024)?;
@@ -200,7 +218,7 @@ fn candidates(
         };
         if !name.starts_with(scope)
             || !is_hex_oid(oid)
-            || owner.branch.as_deref() == Some(name)
+            || (!include_current && owner.branch.as_deref() == Some(name))
             || !permitted_ref(name, allow)
         {
             continue;
@@ -210,7 +228,7 @@ fn candidates(
             commit: oid.into(),
             checkout: owner.clone(),
         });
-        if items.len() >= MAX_REVIEW_BASES {
+        if !include_current && items.len() >= MAX_REVIEW_BASES {
             break;
         }
     }
@@ -285,6 +303,41 @@ impl GitReviewBase {
         allow_ref: impl Fn(&str) -> bool,
         allow_path: impl Fn(&str) -> bool,
     ) -> Result<SessionReview, SnapshotError> {
+        self.compare(
+            workspace_root,
+            session_id,
+            ReviewSource::Branch,
+            allow_ref,
+            allow_path,
+        )
+    }
+
+    /// Compare only committed changes against the exact selected ref.
+    /// The same ref and checkout must be authorized at both boundaries.
+    pub fn review_committed_guarded(
+        &self,
+        workspace_root: &Path,
+        session_id: Uuid,
+        allow_ref: impl Fn(&str) -> bool,
+        allow_path: impl Fn(&str) -> bool,
+    ) -> Result<SessionReview, SnapshotError> {
+        self.compare(
+            workspace_root,
+            session_id,
+            ReviewSource::Committed,
+            allow_ref,
+            allow_path,
+        )
+    }
+
+    fn compare(
+        &self,
+        workspace_root: &Path,
+        session_id: Uuid,
+        source: ReviewSource,
+        allow_ref: impl Fn(&str) -> bool,
+        allow_path: impl Fn(&str) -> bool,
+    ) -> Result<SessionReview, SnapshotError> {
         let policy: Policy<'_> = Some(&allow_path);
         root(policy)?;
         if !self.permitted(&allow_ref) {
@@ -298,7 +351,7 @@ impl GitReviewBase {
         let review = review_in_repo(
             &repo,
             session_id,
-            ReviewSource::Branch,
+            source,
             Some(&self.commit),
             GitReviewOptions::default(),
             policy,

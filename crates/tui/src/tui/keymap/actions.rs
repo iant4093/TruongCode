@@ -148,6 +148,7 @@ impl AppState {
             LineDown => TranscriptMotion::LineDown.apply(self),
             First => TranscriptMotion::First.apply(self),
             Latest => TranscriptMotion::Latest.apply(self),
+            Overview => self.open_overview(),
             Sidebar => self.change_view(Setting::Sidebar, false),
             Scrollbar => self.change_view(Setting::Scrollbar, false),
             Exploration => self.change_view(Setting::Exploration, false),

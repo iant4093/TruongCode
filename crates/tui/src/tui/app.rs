@@ -3559,8 +3559,10 @@ impl Host {
         {
             return;
         }
-        if matches!(self.state.overlay, Overlay::Highlights(_))
-            && !matches!(effect, Effect::Quit | Effect::CancelTurn)
+        if matches!(
+            self.state.overlay,
+            Overlay::Highlights(_) | Overlay::Overview(_)
+        ) && !matches!(effect, Effect::Quit | Effect::CancelTurn)
         {
             return;
         }
@@ -5025,6 +5027,7 @@ impl Host {
                     | Overlay::ToolOutput(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Todos(_)
+                    | Overlay::Overview(_)
                     | Overlay::Highlights(_)
                     | Overlay::Stats(_)
                     | Overlay::Debug(_)
@@ -7079,6 +7082,7 @@ mod tests {
     mod debug;
     mod diagnostics;
     mod diff;
+    mod diff_committed;
     mod diff_image;
     mod directory_owner;
     mod display;

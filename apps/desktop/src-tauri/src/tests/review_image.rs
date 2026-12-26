@@ -15,22 +15,22 @@ fn raster(format: ImageFormat, width: u32) -> Vec<u8> {
     bytes.into_inner()
 }
 
-fn png() -> Vec<u8> {
+pub(super) fn png() -> Vec<u8> {
     raster(ImageFormat::Png, 3)
 }
 
-struct Host {
+pub(super) struct Host {
     fixture: WorkspaceFixture,
     provider: MockProvider,
-    runtime: Arc<AppRuntime>,
-    main: WebviewWindow<MockRuntime>,
+    pub(super) runtime: Arc<AppRuntime>,
+    pub(super) main: WebviewWindow<MockRuntime>,
     app: tauri::App<MockRuntime>,
-    session: Uuid,
-    workspace: String,
+    pub(super) session: Uuid,
+    pub(super) workspace: String,
 }
 
 impl Host {
-    async fn start(setup: impl FnOnce(&Path)) -> Self {
+    pub(super) async fn start(setup: impl FnOnce(&Path)) -> Self {
         let provider = MockProvider::start(vec![]).await;
         let fixture = WorkspaceFixture::new(&provider.base_url);
         setup(&fixture.workspace);
@@ -56,7 +56,7 @@ impl Host {
         }
     }
 
-    fn query(&self, source: &str) -> Value {
+    pub(super) fn query(&self, source: &str) -> Value {
         json!({"source":source, "sessionId":self.session,"expectedWorkspace":self.workspace})
     }
 
@@ -72,7 +72,7 @@ impl Host {
         )
     }
 
-    fn refused(&self, review: &Value, path: &str) {
+    pub(super) fn refused(&self, review: &Value, path: &str) {
         assert_eq!(
             self.preview(review, path).expect_err("no image"),
             IMAGE_UNAVAILABLE,
@@ -80,15 +80,15 @@ impl Host {
         );
     }
 
-    fn path(&self, path: &str) -> PathBuf {
+    pub(super) fn path(&self, path: &str) -> PathBuf {
         self.fixture.workspace.join(path)
     }
 
-    fn db(&self) -> SqliteRepository {
+    pub(super) fn db(&self) -> SqliteRepository {
         SqliteRepository::open(import_file_path(&self.fixture)).unwrap()
     }
 
-    async fn close(self) {
+    pub(super) async fn close(self) {
         assert_eq!(self.provider.request_count(), 0);
         self.runtime.shutdown().await;
         self.provider.shutdown().await;

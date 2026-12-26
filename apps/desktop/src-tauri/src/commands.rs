@@ -1867,7 +1867,9 @@ pub async fn review_session(
 
 /// T68: source-aware review — `source` is `session` (default snapshot review),
 /// `uncommitted` (Git working tree vs HEAD) or `branch` (working tree vs the
-/// merge base of `base`/auto base and HEAD). `base` is only used by `branch`;
+/// merge base of the chosen or default branch and HEAD), or
+/// "committed" (that merge base to HEAD, without local edits).
+/// Branch and Committed accept a base.
 /// `sessionId` is optional and defaults to the active session.
 ///
 /// T102: `ignoreWhitespace` (optional, default `false`) applies

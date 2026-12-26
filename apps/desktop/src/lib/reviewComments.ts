@@ -28,7 +28,7 @@ import {
   type DiffLineKind,
 } from './diff';
 import { MAX_QUOTE_DETAIL_CHARS, normalizeQuoteDetail, type QuoteDraft } from './messageQuotes';
-import { normalizeReviewSource } from './review';
+import { normalizeReviewSource, reviewRef } from './review';
 import { indexReviewRanges, MAX_REVIEW_COMMENT_LINE_TEXT, validReviewRange } from './reviewRanges';
 
 // ---------------------------------------------------------------------------
@@ -85,14 +85,21 @@ const SNIPPET_ELLIPSIS = '…';
 // Shape + anchors
 // ---------------------------------------------------------------------------
 
+interface Comparison {
+  /** Historical anchors may only reattach to this exact comparison. */
+  committedBase?: string;
+  committedBranch?: string | null;
+  committedWhitespace?: boolean;
+}
+
 /** One stored review comment (local-only, single local author). */
-export interface ReviewComment {
+export interface ReviewComment extends Comparison {
   id: string;
   /** Normalized absolute workspace path this comment belongs to. */
   workspacePath: string;
   /** Session that was active when the comment was written (provenance only). */
   sessionId: string | null;
-  /** Review source that was showing when the comment was written (provenance only). */
+  /** Committed comments are isolated from all working-tree views. */
   source: ReviewSource;
   /** Current file path (Review row path, `/` separators). */
   path: string;
@@ -150,10 +157,37 @@ export interface ReviewAnchorMeta {
   hunkKey?: string | null;
 }
 
-export interface ReviewCommentScope {
+export interface ReviewCommentScope extends Comparison {
   workspacePath: string;
   sessionId: string | null;
   source: ReviewSource;
+}
+
+export function commentComparison(source: ReviewSource, base: string | null | undefined,
+  branch: string | null | undefined, whitespace: boolean): Comparison {
+  return source === 'committed' && reviewRef(base) && (branch == null || reviewRef(branch))
+    ? { committedBase: base, committedBranch: branch ?? null, committedWhitespace: whitespace } : {};
+}
+
+function checkedComparison(row: {
+  source?: unknown; committedBase?: unknown; committedBranch?: unknown; committedWhitespace?: unknown;
+}): Comparison | null {
+  const { committedBase, committedBranch, committedWhitespace } = row;
+  if (row.source === 'committed') {
+    return reviewRef(committedBase) && (committedBranch === null || reviewRef(committedBranch)) &&
+      typeof committedWhitespace === 'boolean' ? { committedBase, committedBranch, committedWhitespace } : null;
+  }
+  return committedBase === undefined && committedBranch === undefined && committedWhitespace === undefined ? {} : null;
+}
+
+type Scope = Comparison & { source: ReviewSource };
+
+/** A normal workspace thread may span sources. A committed hunk never
+ * borrows a comment from a checkout, snapshot or different branch pair. */
+export function sameReviewComparison(a: Scope, b: Scope) {
+  if (a.source !== 'committed' && b.source !== 'committed') return true;
+  return a.source === b.source && !!checkedComparison(a) && a.committedBase === b.committedBase &&
+    a.committedBranch === b.committedBranch && a.committedWhitespace === b.committedWhitespace;
 }
 
 /** Normalize an absolute workspace path for storage keys/comparison. */
@@ -364,6 +398,8 @@ export function validateStoredReviewComment(raw: unknown): ReviewComment | null 
   const updatedAt = rawUpdatedAt === null ? createdAt : Math.max(createdAt, rawUpdatedAt);
   const oldPathRaw = typeof raw.oldPath === 'string' ? normalizeCommentPath(raw.oldPath) : '';
   const sessionId = normalizeSessionId(raw.sessionId);
+  const comparison = checkedComparison(raw);
+  if (!comparison) return null;
   const parentResult = normalizeParentId(raw.parentId);
   if (!parentResult.ok) return null;
   const parentId = parentResult.value;
@@ -386,6 +422,7 @@ export function validateStoredReviewComment(raw: unknown): ReviewComment | null 
     workspacePath: normalizeWorkspacePath(raw.workspacePath),
     sessionId,
     source: normalizeReviewSource(raw.source),
+    ...comparison,
     path,
     oldPath: oldPathRaw.length > 0 ? oldPathRaw : null,
     side: raw.side,
@@ -482,6 +519,9 @@ function validatedList(
     if (root.id === comment.id) continue;
     if (
       root.workspacePath !== comment.workspacePath ||
+      !sameReviewComparison(root, comment) ||
+      (root.source === 'committed' && (root.hunkKey !== comment.hunkKey ||
+        root.lineText !== comment.lineText || root.oldPath !== comment.oldPath)) ||
       root.path !== comment.path ||
       root.side !== comment.side ||
       root.line !== comment.line ||
@@ -871,7 +911,7 @@ export function resolveReviewComments(
   comments: readonly ReviewComment[],
   path: string,
   anchors: readonly ReviewAnchorLine[],
-  rangeScope?: { source: ReviewSource; sessionId: string | null; truncated: boolean },
+  rangeScope?: Scope & { sessionId: string | null; truncated: boolean },
 ): ResolvedReviewComment[] {
   const filePath = normalizeCommentPath(path);
   const exact = new Map<string, ReviewAnchorLine>();
@@ -882,6 +922,13 @@ export function resolveReviewComments(
   ): Pick<ResolvedReviewComment, 'anchor' | 'status' | 'originalLine' | 'originalSide'> => {
     const originalSide = comment.side;
     const originalLine = comment.line;
+    if (comment.source === 'committed') {
+      const row = exact.get(reviewAnchorKey(originalSide, originalLine));
+      if (!row || row.snippetOnly || row.oldPath !== comment.oldPath || row.hunkKey !== comment.hunkKey ||
+          rangeScope?.truncated || (comment.endLine === undefined && row.text !== comment.lineText)) {
+        return { anchor: null, status: 'detached', originalLine, originalSide };
+      }
+    }
     if (comment.endLine !== undefined) {
       if (rangeScope && (rangeScope.truncated || rangeScope.source !== comment.source ||
           (comment.source === 'session' && rangeScope.sessionId !== comment.sessionId))) {
@@ -889,7 +936,8 @@ export function resolveReviewComments(
       }
       ranges ??= indexReviewRanges(anchors);
       const span = ranges(reviewAnchorKey(comment.side, comment.line), reviewAnchorKey(comment.side, comment.endLine));
-      if (!span || span === 'limit' || span.oldPath !== comment.oldPath || span.path !== comment.path) {
+      if (!span || span === 'limit' || span.oldPath !== comment.oldPath || span.path !== comment.path ||
+          (comment.source === 'committed' && span.text !== comment.lineText)) {
         return { anchor: null, status: 'detached', originalLine, originalSide };
       }
       return { anchor: span, status: span.text === comment.lineText ? 'current' : 'changed', originalLine, originalSide };
@@ -937,6 +985,7 @@ export function resolveReviewComments(
   const resolved: ResolvedReviewComment[] = [];
   // Pass 1: roots (in input order; sorted chronologically at the end).
   for (const comment of comments) {
+    if (rangeScope && !sameReviewComparison(comment, rangeScope)) continue;
     if (normalizeCommentPath(comment.path) !== filePath) continue;
     if (isReviewReply(comment)) continue;
     const item: ResolvedReviewComment = {
@@ -951,12 +1000,13 @@ export function resolveReviewComments(
   }
   // Pass 2: replies follow their root's current anchor/status.
   for (const comment of comments) {
+    if (rangeScope && !sameReviewComparison(comment, rangeScope)) continue;
     if (normalizeCommentPath(comment.path) !== filePath) continue;
     if (!isReviewReply(comment)) continue;
     const rootId = comment.parentId as string;
     if (!roots.has(rootId)) continue;
     const rootItem = rootItems.get(rootId);
-    if (rootItem === undefined) continue;
+    if (rootItem === undefined || !sameReviewComparison(rootItem.comment, comment)) continue;
     resolved.push({
       comment,
       anchor: rootItem.anchor,
@@ -1149,7 +1199,9 @@ export function addReviewComment(
       comments,
     };
   }
-  if (!validAnchor(input.anchor) || input.scope === null || input.scope === undefined) {
+  const comparison = input.scope && checkedComparison(input.scope);
+  if (!validAnchor(input.anchor) || !comparison ||
+      (input.scope.source === 'committed' && input.anchor.snippetOnly)) {
     return {
       ok: false,
       reason: 'invalid',
@@ -1190,6 +1242,7 @@ export function addReviewComment(
     workspacePath: normalizeWorkspacePath(input.scope.workspacePath),
     sessionId: normalizeSessionId(input.scope.sessionId),
     source: normalizeReviewSource(input.scope.source),
+    ...comparison,
     path: normalizeCommentPath(anchor.path),
     oldPath: normalizeCommentPath(anchor.oldPath) || null,
     side: anchor.side,
@@ -1272,6 +1325,7 @@ export function replyToComment(
       if (
         parent !== undefined &&
         !isReviewReply(parent) &&
+        sameReviewComparison(parent, target) &&
         parent.workspacePath === target.workspacePath &&
         parent.path === target.path &&
         parent.side === target.side &&
@@ -1286,6 +1340,7 @@ export function replyToComment(
   if (
     target === undefined ||
     root === null ||
+    (scope !== null && !sameReviewComparison(root, scope)) ||
     (scopeWorkspace !== null &&
       scopeWorkspace !== normalizeWorkspacePath(root.workspacePath))
   ) {
@@ -1358,6 +1413,7 @@ export function replyToComment(
     workspacePath: root.workspacePath,
     sessionId: scope === null ? root.sessionId : normalizeSessionId(scope.sessionId),
     source: scope === null ? root.source : normalizeReviewSource(scope.source),
+    ...checkedComparison(root),
     path: root.path,
     oldPath: root.oldPath ?? null,
     side: root.side,

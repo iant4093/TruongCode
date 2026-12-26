@@ -57,7 +57,9 @@ pub(super) fn prepare(area: Rect, menu: &mut Menu, idle: bool) {
         menu.flow = flow;
     }
     menu.visible_choice = menu.choice.filter(|s| {
-        menu.page != 0 && (idle || (*s == menu.source && menu.last_turn == menu.choosing_turn))
+        menu.bases.is_none()
+            && menu.page != 0
+            && (idle || (*s == menu.source && menu.last_turn == menu.choosing_turn))
     });
 }
 
@@ -603,18 +605,18 @@ fn sources(
             ReviewSource::Session => ("Session", "Completed edits in this chat"),
             ReviewSource::Uncommitted => ("Worktree", "Local changes against HEAD"),
             ReviewSource::Branch => ("Branch", "Branch and local changes since the merge base"),
+            ReviewSource::Committed => (
+                "Committed",
+                "Commits since the merge base, excluding local edits",
+            ),
         };
         let mut name = format!("{} {label}", if chosen { "›" } else { " " });
         if source == menu.source && turn == menu.last_turn {
             name.push_str(" · current");
         }
-        if let Some(base) = menu
-            .base
-            .as_ref()
-            .filter(|_| source == ReviewSource::Branch)
-        {
+        if let Some(base) = menu.base_label().filter(|_| source == menu.source) {
             name.push_str("   Base · ");
-            name.push_str(&base.label());
+            name.push_str(&base);
         } else if inner.width >= 52 {
             name.push_str("   ");
             name.push_str(info);
@@ -634,14 +636,16 @@ fn sources(
     } else {
         "Read-only review"
     };
-    lines.push(Line::styled(
-        note,
-        if marked || !idle {
-            Style::new().fg(theme.warning)
-        } else {
-            theme.muted_style()
-        },
-    ));
+    if usize::from(inner.height) >= lines.len() + 2 {
+        lines.push(Line::styled(
+            note,
+            if marked || !idle {
+                Style::new().fg(theme.warning)
+            } else {
+                theme.muted_style()
+            },
+        ));
+    }
     if usize::from(inner.height) <= lines.len() + 1 {
         lines.push(Line::styled(
             "↑↓ Enter  Esc Back",
@@ -696,7 +700,12 @@ fn filtered_list(
     let mut lines = vec![
         Line::styled(
             if let Some(picker) = bases {
-                format!("Compare base · {total}/{}", picker.items.len())
+                let scope = if menu.requested_source() == ReviewSource::Committed {
+                    " · Committed"
+                } else {
+                    ""
+                };
+                format!("Compare base · {total}/{}{scope}", picker.items.len())
             } else {
                 format!("Find file · {total}/{}", menu.files.len())
             },
@@ -848,6 +857,11 @@ pub(super) fn draw(
             "Changes since the merge base · includes local edits and untracked files",
             "Read-only · filtered files hidden · reopen /diff branch to refresh",
         ),
+        ReviewSource::Committed => (
+            "Git committed changes",
+            "Commits from the merge base to HEAD · local edits excluded",
+            "Read-only · filtered files hidden · reopen /diff committed to refresh",
+        ),
     };
     let git = menu.source != ReviewSource::Session;
     let block = modal_block(title.to_owned(), theme.accent, theme);
@@ -888,6 +902,27 @@ pub(super) fn draw(
         frame.render_widget(Paragraph::new("Reading Git changes… · Esc Cancel"), inner);
         return painted;
     }
+    if menu.failed {
+        let mut lines = vec![Line::styled(
+            "Could not load diff",
+            Style::new().fg(theme.warning).bold(),
+        )];
+        if menu.source == ReviewSource::Committed && width >= 32 {
+            lines.push(Line::styled(
+                "Committed comparison unavailable",
+                theme.muted_style(),
+            ));
+        }
+        if matches!(menu.source, ReviewSource::Branch | ReviewSource::Committed) {
+            lines.push(Line::styled(
+                "B Choose base",
+                Style::new().fg(theme.accent_soft),
+            ));
+        }
+        lines.push(Line::styled("Esc Close", theme.muted_style()));
+        frame.render_widget(Paragraph::new(lines), inner);
+        return painted;
+    }
     if let Some(filter) = &menu.filter {
         return filtered_list(frame, inner, menu, filter, theme);
     }
@@ -908,8 +943,8 @@ pub(super) fn draw(
     } else {
         summary.to_owned()
     };
-    let summary = if let Some(base) = &menu.base {
-        format!("Base · {} · {summary}", base.label())
+    let summary = if let Some(base) = menu.base_label() {
+        format!("Base · {base} · {summary}")
     } else {
         summary
     };

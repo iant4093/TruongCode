@@ -251,3 +251,158 @@ async fn session_sidebar_uses_the_actual_scrollbar_and_reanchors_on_resize() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+async fn overview(host: &mut Host) {
+    host_key(host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+    press(host, KeyCode::Char('=')).await;
+    assert!(matches!(host.state.overlay, Overlay::Overview(_)));
+    assert!(host.state.overlay.is_modal());
+}
+
+#[tokio::test]
+async fn overview_tracks_narrow_frames_without_changing_the_draft_sidebar_or_scrollback() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("review 界 draft");
+    host.state.composer.select_all();
+    let range = host.state.composer.selection();
+    assert!(range.is_some());
+    let before = fork_picker::draw(&mut host, 70, 21);
+    let width = host.state.composer_width;
+    overview(&mut host).await;
+    let full = fork_picker::draw(&mut host, 70, 21);
+    assert!(
+        full.contains("Session overview")
+            && full.contains("Session usage")
+            && full.contains("MCP servers"),
+        "{full}"
+    );
+    assert_eq!(width, host.state.composer_width);
+    assert!(!host.state.view.sidebar);
+    for (w, h) in [(1, 1), (10, 4), (25, 7), (90, 9)] {
+        let view = fork_picker::draw(&mut host, w, h);
+        if w >= 25 {
+            assert!(view.contains("Session usage"), "{view}");
+            assert!(!view.contains("MCP servers"));
+            press(&mut host, KeyCode::End).await;
+            let lower = fork_picker::draw(&mut host, w, h);
+            assert!(lower.contains("/mcps"), "{lower}");
+            assert!(!lower.contains("Session usage"));
+            press(&mut host, KeyCode::Home).await;
+        }
+    }
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+        MouseEventKind::ScrollDown,
+    ] {
+        host.handle_terminal_event(Event::Mouse(MouseEvent {
+            kind,
+            column: 2,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        }))
+        .await;
+    }
+    assert!(matches!(&host.state.overlay,Overlay::Overview(menu) if menu.offset==1));
+    press(&mut host, KeyCode::Char('k')).await;
+    assert!(matches!(&host.state.overlay,Overlay::Overview(menu) if menu.offset==0));
+    press(&mut host, KeyCode::PageDown).await;
+    assert!(matches!(&host.state.overlay,Overlay::Overview(menu) if menu.offset>1));
+    host.handle_terminal_event(Event::Paste("/clear".into()))
+        .await;
+    press(&mut host, KeyCode::Enter).await;
+    assert!(matches!(host.state.overlay, Overlay::Overview(_)));
+    assert!(fork_picker::draw(&mut host, 70, 21).contains("Session usage"));
+    press(&mut host, KeyCode::Esc).await;
+    assert!(!host.state.overlay.is_modal());
+    assert_eq!(host.state.composer.text(), "review 界 draft");
+    assert_eq!(host.state.composer.selection(), range);
+    assert_eq!(before, fork_picker::draw(&mut host, 70, 21));
+    assert!(!TranscriptDisplay::load(&fixture.paths.data_dir).sidebar);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn overview_palette_enforces_owner_and_yields_to_decisions_while_streaming() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.busy = true;
+    host.state.composer.set_text("remain unsent");
+    host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+    host_type(&mut host, "open session overview").await;
+    press(&mut host, KeyCode::Enter).await;
+    assert!(draw(&mut host).contains("Session overview"));
+    host_key(&mut host, KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+    assert!(!host.state.overlay.is_modal() && !host.state.cancelling);
+    assert!(host.state.busy);
+    host.state.busy = false;
+    let original = host.state.workspace_root.clone();
+    overview(&mut host).await;
+    host.state.workspace_root = original.join("private-target");
+    assert!(!draw(&mut host).contains("Session overview"));
+    assert!(!host.state.overlay.is_modal());
+    host.state.workspace_root = original;
+    overview(&mut host).await;
+    host.state.session_id = Some(Uuid::new_v4());
+    press(&mut host, KeyCode::Enter).await;
+    assert!(!host.state.overlay.is_modal());
+    host.state.session_id = Some(host.session_id);
+    host.state.worker_parent = Some(Uuid::new_v4());
+    host.state.open_overview();
+    assert!(!host.state.overlay.is_modal());
+    host.state.worker_parent = None;
+    overview(&mut host).await;
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: host.session_id,
+        action: PermissionAction::Read,
+        target: "ask-first".into(),
+        description: None,
+    });
+    let view = draw(&mut host);
+    assert!(view.to_ascii_lowercase().contains("permission required"));
+    assert!(!view.contains("Session overview"));
+    assert!(!matches!(host.state.overlay, Overlay::Overview(_)));
+    assert!(host.state.pending_permission.is_some());
+    assert_eq!(host.state.composer.text(), "remain unsent");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn overview_and_welcome_report_live_connection_totals_only_for_the_active_workspace() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(
+        &(mcp::entry("private-server", true) + &mcp::entry("private-inactive", false)),
+    );
+    let mut host = test_host(&fixture).await;
+    let welcome = fork_picker::draw(&mut host, 90, 28);
+    assert!(welcome.contains("1 MCP connected · /mcps ·"), "{welcome}");
+    assert!(welcome.contains(crate::cli::CLI_VERSION));
+    overview(&mut host).await;
+    let view = fork_picker::draw(&mut host, 72, 22);
+    assert!(view.contains("1 of 2 connected") && view.contains("Tools 1 · Prompts 1"));
+    for hidden in [
+        "private-server",
+        "private-inactive",
+        "picker_stdio_peer",
+        "local-transport-only",
+    ] {
+        assert!(!welcome.contains(hidden) && !view.contains(hidden));
+    }
+    press(&mut host, KeyCode::Esc).await;
+    let original = host.state.workspace_root.clone();
+    host.state.workspace_root = original.join("new");
+    assert!(!draw(&mut host).contains("MCP connected"));
+    host.state.workspace_root = original;
+    assert!(host.runtime.mcp.disconnect("private-server").await);
+    assert!(host.sync_mcp_picker());
+    assert!(!draw(&mut host).contains("MCP connected"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

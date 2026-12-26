@@ -247,6 +247,45 @@ function enableContext(body: () => Promise<unknown>, change: Partial<SessionRevi
 const contexts = () => native.invoke.mock.calls.filter(([name]) => name === 'read_review_context');
 const diffText = () => container.querySelector('.review-diff-view')?.textContent ?? '';
 
+it('exports only the committed display receipt without making a working-tree context request', async () => {
+  const ticket = '44444444-2222-4111-8111-111111111111';
+  enableContext(async () => response, { bases: ['main'] });
+  await render();
+  expect(container.querySelector('button.review-context')).not.toBeNull();
+  native.invoke.mockResolvedValueOnce({ ...source, files: contextual, review_ticket: ticket,
+    source: 'committed', baseline: null, base: 'main', bases: ['main'], current_branch: 'feature' });
+  await click('[data-review-source="committed"]');
+  expect(native.invoke).toHaveBeenLastCalledWith('review_changes', {
+    source: 'committed', base: null, sessionId: session, ignoreWhitespace: false, expectedWorkspace: workspace,
+  });
+  expect(container.querySelector('button.review-context')).toBeNull();
+  expect(contexts()).toEqual([]);
+  await click(allExport);
+  await vi.waitFor(() => expect(committed()).toHaveLength(1));
+  expect(approvals()).toEqual([['prepare_review_export', { reviewTicket: ticket, scope: { kind: 'all' } }]]);
+  expect(native.save).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: workspace + '/review-committed.patch' }));
+  expect(committed()).toEqual([['export_reviewed_patch', { saveTicket, path: destination }]]);
+  expect(contexts()).toEqual([]);
+});
+
+it('rejects stale or unsupported committed replies and never retries with Branch', async () => {
+  const current = { ...source, source: 'committed', baseline: null, base: 'origin/main', current_branch: 'topic' };
+  const run = (base: string | null) => reviewChanges('committed', base, session, false, undefined, workspace);
+  for (const update of [{ source: 'branch' }, { baseline: source.baseline }, { is_git: false },
+    { session_id: saveTicket }, { review_ticket: undefined }, { ignore_whitespace: true },
+    { base: 'different' }, { base: '' }, { base: null }, { current_branch: 'bad\\path' }]) {
+    native.invoke.mockResolvedValueOnce({ ...current, ...update });
+    await expect(run('origin/main')).rejects.toThrow('Refresh Review');
+  }
+  native.invoke.mockResolvedValueOnce({ ...current, base: null });
+  await expect(run(null)).rejects.toThrow('Refresh Review');
+  const calls = native.invoke.mock.calls.length;
+  await expect(run('bad/../main')).rejects.toThrow('Refresh Review');
+  expect(native.invoke).toHaveBeenCalledTimes(calls);
+  expect(native.invoke.mock.calls.every(([command, args]) =>
+    command === 'review_changes' && args.source === 'committed')).toBe(true);
+});
+
 it('expands only on demand and preserves Find, line numbers and the original export approval', async () => {
   enableContext(async () => response);
   await render();

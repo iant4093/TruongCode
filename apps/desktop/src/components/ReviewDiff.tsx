@@ -47,6 +47,7 @@
 import { Fragment, useEffect, useMemo, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { Check, MessageSquare, MessageSquarePlus } from 'lucide-react';
+import { markText } from './DiffView';
 import { parseUnifiedDiff } from '../lib/diff';
 import { diffFileHeading, diffLineLabel, numberedHunks } from '../lib/diffAccessibility';
 import type { ReviewFindMark, ReviewFindMarks } from '../lib/reviewFind';
@@ -85,36 +86,6 @@ const SIGN = {
   add: '+',
   remove: '-',
 } as const;
-
-// Walk each line once, slicing only at rendered token / word boundaries.
-// A single occurrence can cross several spans. Never change the characters
-// used by selection, copying, comment anchors or quoting.
-function markText(marks?: readonly ReviewFindMark[]) {
-  let offset = 0;
-  let index = 0;
-  return (text: string): ReactNode => {
-    if (!marks?.length) return text;
-    const start = offset;
-    offset += text.length;
-    let cursor = 0;
-    const parts: ReactNode[] = [];
-    while (index < marks.length) {
-      const hit = marks[index]!;
-      if (hit.start >= offset) break;
-      const from = Math.max(0, hit.start - start);
-      const to = Math.min(text.length, hit.end - start);
-      if (cursor < from) parts.push(text.slice(cursor, from));
-      parts.push(<mark key={index} className="review-find-match"
-        data-review-current={hit.current || undefined}>{text.slice(from, to)}</mark>);
-      cursor = to;
-      if (hit.end > offset) break;
-      index++;
-    }
-    if (!parts.length) return text;
-    if (cursor < text.length) parts.push(text.slice(cursor));
-    return parts;
-  };
-}
 
 function tokenLine(
   segments: readonly ReviewHighlightSegment[], side: 'old' | 'new', marks?: readonly ReviewFindMark[],

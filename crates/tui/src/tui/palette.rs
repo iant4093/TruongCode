@@ -37,6 +37,7 @@ enum Action {
     Debug(&'static str),
     Locate(Uuid),
     OpenChats,
+    Overview,
     McpPrompts,
     UndoTurn,
     RedoTurn(Option<Uuid>),
@@ -196,6 +197,7 @@ impl Row {
             Action::Native(Builtin::Terminal) => "terminal.toggle",
             Action::Terminal(control) => control.id(),
             Action::Native(Builtin::Todos) => "todos.list",
+            Action::Overview => "session.overview",
             Action::Native(Builtin::Highlights) => "highlights.list",
             Action::Native(Builtin::Lineage) => "session.lineage",
             Action::Native(Builtin::Sessions) => "session.list",
@@ -347,6 +349,7 @@ impl Row {
                     | Action::Previous
                     | Action::Setting(_)
                     | Action::Debug(_)
+                    | Action::Overview
                     | Action::Native(
                         Help | Find
                             | Timeline
@@ -477,6 +480,7 @@ impl Row {
             Action::RestorePrompt => "Move the latest stash to the empty composer for editing.",
             Action::Setting(_) => "Open the setting without changing it.",
             Action::Locate(_) => "Find this exact session ID in the current workspace.",
+            Action::Overview => "Inspect session usage, tasks and MCP connections without changing your layout.",
             Action::OpenChats => "Search recent primary chats by title, ID or folder.",
             Action::McpPrompts => "Browse connected servers. Fetch and send require separate confirmation.",
             Action::Native(Builtin::Review) => "Compare worktree changes. Mark one file with m, then A to prepare a review draft.",
@@ -493,6 +497,7 @@ impl Row {
             Action::Native(Builtin::Diff) => "Review live and saved edits from this chat without changing the draft.",
             Action::LastDiff => "Review completed edits since the latest prompt. Your draft stays in place.",
             Action::GitDiff(ReviewSource::Branch) => "Compare the branch and local edits with the merge base. Your draft stays in place.",
+            Action::GitDiff(ReviewSource::Committed) => "Compare committed changes from the merge base to HEAD. Your draft stays in place.",
             Action::GitDiff(_) => "Review staged, unstaged and untracked files. Your draft stays in place.",
             Action::Native(Builtin::Workers) => {
                 "Check worker status and recorded cost. Opening an idle worker needs an empty draft."
@@ -693,6 +698,11 @@ impl AppState {
                             "Review Git branch changes",
                             "diff branch",
                         ),
+                        (
+                            ReviewSource::Committed,
+                            "Review Git committed changes",
+                            "diff committed",
+                        ),
                     ] {
                         let mut row = Row::new(Action::GitDiff(source), title, "Workspace", "");
                         row.command = command.into();
@@ -725,6 +735,12 @@ impl AppState {
             Action::McpPrompts,
             "Browse MCP prompts",
             "Assistant",
+            "",
+        ));
+        add(Row::new(
+            Action::Overview,
+            "Open session overview",
+            "Session",
             "",
         ));
         add(Row::new(
@@ -1240,6 +1256,7 @@ impl AppState {
             }
             Action::Locate(id) => return vec![Effect::FindSession { session, id }],
             Action::McpPrompts => self.open_mcp_prompts(None),
+            Action::Overview => self.open_overview(),
             Action::OpenChats => {
                 return self.workspace_command(
                     Some(WorkspaceList::Chats { focus: None }),

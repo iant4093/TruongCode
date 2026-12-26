@@ -8,6 +8,7 @@ import { sameCommentRows } from './reviewCommentStorage';
 import { draftThread, type ReviewCaret, type ReviewComposerState } from './reviewDraftUndo';
 import { reviewLocation, uniqueReviewFile, validReviewOwner, type ReviewOwner, type ReviewView } from './reviewFileMemory';
 import { indexReviewRanges } from './reviewRanges';
+import { reviewUsesBase } from './review';
 
 export const MAX_REVIEW_DRAFTS = 24;
 // Leave room for normal over-limit validation and edits before save.
@@ -109,7 +110,8 @@ export function saveDraft(memory: ReviewDraftMemory, previous: ReviewDraft | nul
   const base = frame.review.base;
   const row: ReviewDraft = {
     owner, source, path, single: frame.single, mode, commentId, parentId, replyToId, targetKey, body, caret,
-    base: source === 'branch' && base && base.length <= 1024 ? base : null, whitespace: frame.view.whitespace,
+    base: reviewUsesBase(source) && base && base.length <= 1024 ? base : null,
+    whitespace: frame.view.whitespace,
     proof, side: line.side, line: line.line, endLine: line.endLine,
   };
   memory.entries = [row, ...memory.entries.filter(item => item !== previous)];

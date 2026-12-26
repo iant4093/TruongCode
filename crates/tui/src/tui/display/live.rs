@@ -18,7 +18,7 @@ impl Setting {
         match self {
             Mouse | CopySelection | NewChatLocation | RememberTabs | Title | TerminalStatus
             | DesktopAlerts | FileContext | MiniReplay | MiniReplies | Bell | ImagePreviews
-            | SessionImages | CompactTabPreview => false,
+            | SessionImages | CompactTabPreview | DiffSource => false,
             Verbosity | Scrollbar | Exploration | Summaries | Thinking | Tools | Markdown
             | Diffs | OnSend | Animations | Hints | Tabs | OutputRate | FoldPrompts | Speed
             | Acceleration | Leader | ExtraLeader | LeaderDigits | AltArrows | TabLayout
@@ -26,6 +26,14 @@ impl Setting {
             | Colors | DiffLayout | DiffTree | DiffContinuous | ReviewWrap | Sidebar => true,
         }
     }
+}
+
+// Unlike presentation changes, a default Git comparison must still
+// match owned settings outside the active workspace when requested.
+pub(in crate::tui) fn saved_diff_source(directory: &Path, root: &Path) -> super::ReviewSource {
+    read(directory, root)
+        .map(|view| view.diff_source)
+        .unwrap_or_default()
 }
 
 fn read(directory: &Path, root: &Path) -> Option<TranscriptDisplay> {
@@ -211,6 +219,7 @@ mod tests {
         let latest = TranscriptDisplay {
             vertical_tabs: true,
             compact_tab_preview: true,
+            diff_source: opencode_storage::review::ReviewSource::Committed,
             leader_ms: 750,
             f11_leader: true,
             mouse_capture: true,

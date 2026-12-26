@@ -211,12 +211,13 @@ function renameLast(files: readonly ReviewFile[]): string[] {
 }
 
 describe('review sources (T68)', () => {
-  it('exposes Session / Uncommitted / Branch in a fixed order with labels', () => {
-    expect(REVIEW_SOURCES).toEqual(['session', 'uncommitted', 'branch']);
+  it('exposes Session / Uncommitted / Branch / Committed in a fixed order with labels', () => {
+    expect(REVIEW_SOURCES).toEqual(['session', 'uncommitted', 'branch', 'committed']);
     expect(REVIEW_SOURCE_LABELS).toEqual({
       session: 'Session',
       uncommitted: 'Uncommitted',
       branch: 'Branch',
+      committed: 'Committed',
     });
   });
 
@@ -226,6 +227,7 @@ describe('review sources (T68)', () => {
     expect(reviewSourceOf(review({ source: 'uncommitted' }))).toBe('uncommitted');
     expect(reviewSourceOf(review({ source: 'branch' }))).toBe('branch');
     expect(normalizeReviewSource('branch')).toBe('branch');
+    expect(normalizeReviewSource('committed')).toBe('committed');
     expect(normalizeReviewSource('uncommitted')).toBe('uncommitted');
     expect(normalizeReviewSource('session')).toBe('session');
     expect(normalizeReviewSource('everything')).toBe('session');
@@ -240,6 +242,9 @@ describe('review sources (T68)', () => {
     expect(reviewEmptyMessage('session')).toBe('No session changes yet.');
     expect(reviewEmptyMessage('uncommitted')).toBe('Working tree is clean.');
     expect(reviewEmptyMessage('branch', 'main')).toBe('No changes against main.');
+    expect(reviewEmptyMessage('committed', 'main')).toBe('No changes committed against main.');
+    expect(reviewEmptyMessage('committed', 'main', true)).toBe('No non-whitespace changes committed against main.');
+    expect(reviewEmptyMessage('committed')).toBe('Committed comparison unavailable. Choose a base branch.');
     expect(reviewEmptyMessage('branch', 'origin/main')).toBe('No changes against origin/main.');
     expect(reviewEmptyMessage('branch', null)).toBe('No changes against the base branch.');
     expect(reviewEmptyMessage('branch', '')).toBe('No changes against the base branch.');
@@ -304,10 +309,11 @@ describe('T102 — ignore-whitespace helpers + filtered empty-state copy', () =>
   it('supports only the Git-backed sources and keeps Session honest', () => {
     expect(REVIEW_IGNORE_WHITESPACE_LABEL).toBe('Ignore whitespace');
     expect(REVIEW_WHITESPACE_SESSION_HINT).toBe(
-      'Ignore whitespace applies to Uncommitted and Branch reviews.',
+      'Ignore whitespace applies to Uncommitted, Branch and Committed reviews.',
     );
     expect(reviewSupportsIgnoreWhitespace('uncommitted')).toBe(true);
     expect(reviewSupportsIgnoreWhitespace('branch')).toBe(true);
+    expect(reviewSupportsIgnoreWhitespace('committed')).toBe(true);
     expect(reviewSupportsIgnoreWhitespace('session')).toBe(false);
     expect(reviewIgnoreWhitespaceActive(true, 'uncommitted')).toBe(true);
     expect(reviewIgnoreWhitespaceActive(true, 'branch')).toBe(true);

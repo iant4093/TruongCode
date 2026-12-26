@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { ChevronDown, ChevronUp, Search, X } from 'lucide-react';
 import type { ReviewFile } from '../contract';
 import { stepFindIndex } from '../lib/find';
@@ -7,14 +7,14 @@ import {
   matchesFixedFindNext, matchesFixedFindPrevious, resolveKeymapAction, type EffectiveKeymap,
 } from '../lib/keymap';
 import {
-  indexReview, MAX_REVIEW_FIND_QUERY, reviewFindResults, type ReviewFindLocation,
+  indexReview, MAX_REVIEW_FIND_QUERY, reviewFindResults, type ReviewFindIndex, type ReviewFindLocation,
 } from '../lib/reviewFind';
 import { FindPositionInput } from './FindPositionInput';
 
-interface Search {
-  files: readonly ReviewFile[];
+interface Search<Owner, File> {
+  files: Owner;
   query: string;
-  location: ReviewFindLocation | null;
+  location: ReviewFindLocation<File> | null;
   cursor?: { owner: symbol; index: number };
 }
 
@@ -26,16 +26,27 @@ export function useReviewFind(
   keymap?: EffectiveKeymap,
   context?: { file: ReviewFile; diff: string },
 ) {
+  const index = useCallback((rows: readonly ReviewFile[]) => indexReview(rows, split, context), [split, context]);
+  return useIndexedReviewFind(files, index, keymap);
+}
+
+/** The ordered rows can also belong to a verified page of a saved edit.
+ * A page is a search destination, never a live workspace file. */
+export function useIndexedReviewFind<Owner extends object, File extends { path: string; detail?: string }>(
+  files: Owner | null,
+  indexFiles: (owner: Owner) => ReviewFindIndex<File>,
+  keymap?: EffectiveKeymap,
+) {
   const bindings = useMemo(() => keymap ?? effectiveKeymap({}, detectMacPlatform()), [keymap]);
   const { isMac } = bindings;
   const shortcut = bindings.bindings.findInSession;
   const trigger = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const restore = useRef<HTMLElement | null>(null);
-  const [search, setSearch] = useState<Search | null>(null);
+  const [search, setSearch] = useState<Search<Owner, File> | null>(null);
   const open = !!files && files === search?.files;
   const query = open ? search.query : '';
-  const index = useMemo(() => open ? indexReview(files, split, context) : null, [files, open, split, context]);
+  const index = useMemo(() => open ? indexFiles(files) : null, [files, open, indexFiles]);
   const results = useMemo(() => index && query ? reviewFindResults(index, query) : null, [index, query]);
   const count = results?.count ?? 0;
   // A direct jump already has its packed offset. Resolve by source line
@@ -93,7 +104,7 @@ export function useReviewFind(
     if (document.activeElement?.closest('.review-find-bar .find-jump-control')) input.current?.focus({ preventScroll: true });
     jump(stepFindIndex(current, count, delta));
   }
-  function handleKey(event: KeyboardEvent<HTMLElement>) {
+  function handleKey(event: KeyboardEvent<HTMLElement>, fromPicker = false) {
     const target = event.target instanceof Element ? event.target : null;
     if (event.defaultPrevented || !target || !event.currentTarget.contains(target)) return false;
     const bar = target.closest('.review-find-bar');
@@ -102,7 +113,7 @@ export function useReviewFind(
       return !!bar;
     }
     const find = resolveKeymapAction(event, bindings) === 'findInSession';
-    if (!files || (!bar && target.closest('textarea,input,select,[contenteditable],[data-review-comment-ui]'))) {
+    if (!files || (!bar && !fromPicker && target.closest('textarea,input,select,[contenteditable],[data-review-comment-ui]'))) {
       // Disabled during loading or comment entry. Never focus the transcript
       // search behind a draft or consume an editor's ordinary text keys.
       if (find) event.stopPropagation();
@@ -140,7 +151,7 @@ export function useReviewFind(
   };
 }
 
-type ReviewFind = ReturnType<typeof useReviewFind>;
+type ReviewFind = ReturnType<typeof useIndexedReviewFind>;
 
 export function ReviewFindButton({ find }: { find: ReviewFind }) {
   return (
@@ -153,11 +164,12 @@ export function ReviewFindButton({ find }: { find: ReviewFind }) {
   );
 }
 
-export function ReviewFindBar({ find }: { find: ReviewFind }) {
+export function ReviewFindBar({ find, partial }: { find: ReviewFind; partial?: boolean }) {
   if (!find.open) return null;
   const { input, query, current, count, isMac } = find;
   const row = find.position?.row;
-  const label = row ? row.file.path + ' · ' + (row.side === 'old' ? 'Before' : 'After') + ' line ' + row.line : '';
+  const label = row ? [row.file.path, row.file.detail, (row.side === 'old' ? 'Before' : 'After') + ' line ' + row.line]
+    .filter(Boolean).join(' · ') : '';
   return (
     <div className="find-bar review-find-bar" role="search" aria-label="Find in changes" data-quote-ignore>
       <input type="text" ref={input} className="find-input" aria-label="Find in changes"
@@ -167,7 +179,7 @@ export function ReviewFindBar({ find }: { find: ReviewFind }) {
       <FindPositionInput input={input} current={current} total={count} query={query}
         owner={find.jumpOwner} jump={find.jump} title={label || 'Searches loaded diff lines'}>
         {row && <span className="sr-only">, {label}</span>}
-        {query && find.partial && <span title="Some changes could not be searched"> · partial</span>}
+        {query && (find.partial || partial) && <span title="Some changes could not be searched"> · partial</span>}
       </FindPositionInput>
       <span className="find-actions" onMouseDown={(event) => {
         if (document.activeElement === input.current) event.preventDefault();

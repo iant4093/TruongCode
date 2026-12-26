@@ -1,5 +1,4 @@
-// T30 — session-wide Review pane (T68 adds Session / Uncommitted / Branch
-// sources; T72 hosts it as the **Review** tab of the unified Workspace dock).
+// T30 — Review tab of the unified Workspace dock.
 //
 // A read-only right-hand workbench tool: the active session's
 // changed files (earliest snapshot baseline → current workspace, scoped to the
@@ -9,11 +8,11 @@
 // `lib/review.ts`; fetching is one read-only `review_changes` invoke.
 //
 // T68: the source selector switches between `Session` (default snapshot
-// review), `Uncommitted` (Git working tree vs HEAD) and `Branch` (working tree
-// vs the merge base of a base ref and HEAD, with a compact base picker). Source
+// review), `Uncommitted` (Git working tree vs HEAD), `Branch` (working tree
+// vs the merge base) and `Committed` (HEAD vs the same merge base). Source
 // and base are remembered only while the drawer stays open and reset on close,
 // reopen or a session switch. Non-Git workspaces disable the Git sources with a
-// short note; a Git repo with no base disables Branch.
+// short note. A Git repo with no base disables both comparisons.
 //
 // T49: a passage selected inside the diff pane can be quoted into the composer
 // — via the shared floating Quote button (`QuoteSelectionPopover`) or the
@@ -119,6 +118,7 @@ import {
   type SessionReview,
 } from '../contract';
 import {
+  committedReview,
   describeReviewError,
   flattenReviewFiles,
   groupReviewFiles,
@@ -130,10 +130,12 @@ import {
   reviewBaseOptions,
   reviewEmptyMessage,
   reviewIgnoreWhitespaceActive,
+  reviewRef,
   reviewSourceAvailability,
   reviewStatusLabel,
   reviewSupportsIgnoreWhitespace,
   reviewSummary,
+  reviewUsesBase,
   selectedReviewBase,
 } from '../lib/review';
 import {
@@ -158,6 +160,7 @@ import {
   addReviewComment,
   buildReviewAnchors,
   buildReviewThreads,
+  commentComparison,
   commentsForWorkspace,
   countCommentsForPath,
   detachedReviewThreads,
@@ -172,6 +175,7 @@ import {
   replyToComment,
   reviewCommentCounts,
   resolveReviewComments,
+  sameReviewComparison,
   REVIEW_COMMENT_ERRORS,
   reviewCommentBodyLength,
   reviewCommentCountLabel,
@@ -283,6 +287,7 @@ function currentReviewThread(
   const notes = target.root ? [target.root, target.comment] : [target.comment];
   const resolved = resolveReviewComments(notes, target.path, anchors, {
     source: target.source, sessionId, truncated: false,
+    ...commentComparison(target.source, target.comparison, target.branch, target.whitespace),
   });
   const row = resolved.find(item => item.comment.id === target.comment.id);
   return !!row?.anchor && row.status === 'current' && !row.anchor.snippetOnly &&
@@ -318,6 +323,7 @@ function followReviewRead(
 }
 
 const unavailableComment = 'This comment or its diff changed. Check Review for the latest version.';
+const unavailableCommits = 'Cannot compare committed changes. Open the repository root and choose an available base branch.';
 
 const STATUS_MARK: Record<ReviewFileStatus, string> = {
   modified: 'M',
@@ -361,7 +367,7 @@ export function ReviewPanel({
   revealComment,
   workspacePath,
   navigation,
-  prepareMention,
+  prepareMention: prepareWorkspaceMention,
   keymap,
   readingKeys = false,
   change,
@@ -420,15 +426,15 @@ export function ReviewPanel({
   const [payload, setPayload] = useState<{
     review: SessionReview; file?: FilesReviewRequest; native: boolean; owner: typeof owner;
   } | null>(null);
-  const review = payload && payload.owner === owner && payload.native === native &&
+  const result = payload && payload.owner === owner && payload.native === native &&
     payload.file === fileRequest ? payload.review : null;
-  const folderChoices = useMemo(() => native && !fileRequest && review?.source === 'uncommitted'
-    ? untrackedChoices(review.files) : [], [native, fileRequest, review]);
   const [error, setError] = useState('');
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   // T68: source + explicit base are per-open-drawer state; reset on close,
   // reopen and session change (default: Session / automatic base).
   const [source, setSource] = useState<ReviewSource>('session');
+  const historical = source === 'committed';
+  const prepareMention = historical ? undefined : prepareWorkspaceMention;
   const [base, setBase] = useState<string | null>(null);
   // T102: per-open-drawer `Ignore whitespace` preference (default off, never
   // persisted). It only takes effect on the Git-backed sources; the Session
@@ -441,9 +447,14 @@ export function ReviewPanel({
   const whitespaceSupported = reviewSupportsIgnoreWhitespace(source);
   const whitespaceActive = reviewIgnoreWhitespaceActive(ignoreWhitespace, source);
   const view = useMemo(() => ({
-    owner, source, base: source === 'branch' ? base : null, whitespace: whitespaceActive,
+    owner, source, base: reviewUsesBase(source) ? base : null, whitespace: whitespaceActive,
   }), [owner, source, base, whitespaceActive]);
   const loadedFor = useRef<{ view: typeof view; refreshKey: number; reloadKey: number } | null>(null);
+  // A historical file and a working file can have identical names and
+  // contents. Do not lend old actions to the newly selected comparison.
+  const review = (historical || result?.source === 'committed') && loadedFor.current?.view !== view ? null : result;
+  const folderChoices = useMemo(() => native && !fileRequest && review?.source === 'uncommitted'
+    ? untrackedChoices(review.files) : [], [native, fileRequest, review]);
   // T77: all local review comments (every workspace) + per-workspace view.
   const [composer, setComposer] = useState<ReviewComposerState | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -461,9 +472,12 @@ export function ReviewPanel({
   } = useReviewCommentStorage(commentScope, composer, confirmDeleteId);
   // A write in this window does not dispatch a storage event here.
   useLayoutEffect(() => { onCommentsChange?.(allComments); }, [allComments, storageWarning, onCommentsChange]);
+  const noteScope = useMemo(() => ({ workspacePath: workspace, sessionId, source,
+    ...commentComparison(source, review?.base, review?.current_branch, whitespaceActive),
+  }), [workspace, sessionId, source, review, whitespaceActive]);
   const workspaceComments = useMemo(
-    () => commentsForWorkspace(allComments, workspace),
-    [allComments, workspace],
+    () => commentsForWorkspace(allComments, workspace).filter(note => sameReviewComparison(note, noteScope)),
+    [allComments, workspace, noteScope],
   );
   const [showComments, setShowComments] = useState(true);
   // T97: "Show resolved" filter (default on) and which resolved threads are
@@ -736,7 +750,7 @@ export function ReviewPanel({
       return;
     }
     // A display read and a path-scoped Files read use distinct host guards.
-    const requestBase = source === 'branch' ? base : null;
+    const requestBase = view.base;
     const pending = fileRequest
       ? reviewChanges('uncommitted', null, sessionId, false, fileRequest.target)
       : native
@@ -747,6 +761,9 @@ export function ReviewPanel({
     pending
       .then((next) => {
         if (cancelled || requestRef.current !== sequence) return;
+        if (historical ? !committedReview(next, requestBase, whitespaceActive) : next.source === 'committed') {
+          throw new Error('The requested comparison changed. Refresh Review and try again.');
+        }
         if (requested && (next.session_id !== sessionId || (next.source ?? 'session') !== 'session')) {
           observed();
           consumedChange.current = requested;
@@ -798,7 +815,7 @@ export function ReviewPanel({
           setPayload(null);
           setSelectedPath(null);
         }
-        setError(fileRequest ? unavailableFileReview : describeReviewError(reason));
+        setError(fileRequest ? unavailableFileReview : historical ? unavailableCommits : describeReviewError(reason));
       });
     return () => {
       cancelled = true;
@@ -877,12 +894,23 @@ export function ReviewPanel({
   const groups = useMemo(() => byFolder ? [] : groupReviewFiles(paths.files), [byFolder, paths.files]);
   const inList = paths.index >= 0;
   const showFilter = !fileRequest && (flat.length > 1 || !!pathQuery);
-  const fileTarget = useMemo(() => selected && navigation && workspace === navigation.workspace
-    ? reviewFileTarget(selected, workspace) : null, [selected, workspace, navigation]);
+  const fileTarget = useMemo(() => !historical && selected && navigation && workspace === navigation.workspace
+    ? reviewFileTarget(selected, workspace) : null, [selected, workspace, navigation, historical]);
   const canOpenFile = open && phase === 'ready' && loadedFor.current?.view === view &&
     (!sessionId || review?.session_id === sessionId);
+  // Review progress belongs to this displayed result, never a file name.
+  // A new response, owner, filter that changes the patch, or source clears it.
+  const markScope = useMemo(() => canOpenFile && !fileRequest && !incomplete &&
+    review && flat.length === review.totals.files && flat.length <= 200 && indices.size === flat.length &&
+    loadedFor.current?.refreshKey === refreshKey && loadedFor.current?.reloadKey === reloadKey &&
+    (!native || review.review_ticket) ? {} : null,
+  [canOpenFile, fileRequest, incomplete, view, review, flat, indices, refreshKey, reloadKey, native]);
+  const [checked, setChecked] = useState<{ scope: object; indices: Set<number> }>();
+  useLayoutEffect(() => { setChecked(undefined); }, [markScope]);
+  const reviewed = checked && checked.scope === markScope ? checked.indices : undefined;
+  const progress = (reviewed?.size ?? 0) + ' of ' + flat.length + (flat.length === 1 ? ' file reviewed' : ' files reviewed');
 
-  const mentionReady = canOpenFile && !expanded && !composer && !confirmDeleteId && !patchBusy;
+  const mentionReady = !historical && canOpenFile && !expanded && !composer && !confirmDeleteId && !patchBusy;
   const mentions = useFileMention(mentionReady ? prepareMention : undefined, 'review', workspace, flat);
 
   const selectedCollapsible =
@@ -894,7 +922,7 @@ export function ReviewPanel({
   const context = useReviewContext(
     native && canOpenFile && loadedFor.current?.refreshKey === displayRefresh && loadedFor.current.reloadKey === reloadKey &&
       !fileRequest && !selectedCollapsed && !whitespaceActive &&
-      review?.source === source && (base === null || review.base === base) ? review : null,
+      review?.source === source && (view.base === null || review.base === view.base) ? review : null,
     selected,
     diffRef,
     !!(composer || confirmDeleteId || patchBusy || selectionQuote),
@@ -924,9 +952,9 @@ export function ReviewPanel({
       selected === null
         ? []
         : resolveReviewComments(workspaceComments, selected.path, selectedAnchors, {
-            source, sessionId, truncated: selected.truncated,
+            ...noteScope, truncated: selected.truncated,
           }),
-    [workspaceComments, selected, selectedAnchors, source, sessionId],
+    [workspaceComments, selected, selectedAnchors, noteScope],
   );
   // T97: one-level threads (root + replies) for the selected file, then the
   // "Show resolved" filter. ReviewDiff + the detached section only ever see
@@ -1371,7 +1399,7 @@ export function ReviewPanel({
         {
           targetId: active.replyToId,
           body: active.body,
-          scope: { workspacePath: workspace, sessionId, source },
+          scope: noteScope,
         },
         { id: nextReviewCommentId(), now: Date.now() },
       );
@@ -1431,7 +1459,7 @@ export function ReviewPanel({
       allCommentsRef.current,
       {
         anchor: active.anchor,
-        scope: { workspacePath: workspace, sessionId, source },
+        scope: noteScope,
         body: active.body,
       },
       { id: nextReviewCommentId(), now: Date.now() },
@@ -1910,7 +1938,7 @@ export function ReviewPanel({
       } else {
         saved = await exportReviewPatch(chosen, {
           source,
-          base: source === 'branch' ? base : null,
+          base: view.base,
           sessionId,
           file: filePath,
           ...(whitespaceActive ? { ignoreWhitespace: true } : {}),
@@ -2083,21 +2111,21 @@ export function ReviewPanel({
   const exportHint = fileRequest ? 'Show all uncommitted changes before exporting a patch' : undefined;
   // T68 source metadata comes from the latest response; an old response (or a
   // pre-T68 mock without `is_git`) leaves every source selectable.
-  const availability = reviewSourceAvailability(review);
-  const baseOptions = reviewBaseOptions(review, base);
-  const baseValue = selectedReviewBase(review, base);
+  const availability = reviewSourceAvailability(result);
+  const baseOptions = reviewBaseOptions(result, base).filter(option => !historical || reviewRef(option));
+  const baseValue = selectedReviewBase(result, base);
   const missingChange = destination && destination.request === change && !destination.key
     ? 'Couldn’t identify this change in the current session diff.' : null;
   const emptyMessage = missingChange ?? reviewEmptyMessage(source, review?.base ?? baseValue, whitespaceActive);
   const sourceDisabled = (option: ReviewSource): boolean => {
     if (turnOpen && sameTurnOwner) return turnScope.blocked.includes(option);
     if (option === 'uncommitted') return !availability.uncommitted;
-    if (option === 'branch') return !availability.branch;
+    if (reviewUsesBase(option)) return !availability.branch;
     return false;
   };
   const sourceTitle = (option: ReviewSource): string => {
     if (sourceDisabled(option)) {
-      return option === 'branch' ? 'No base branch available.' : 'Not a git repository.';
+      return reviewUsesBase(option) ? 'No base branch available.' : 'Not a git repository.';
     }
     return REVIEW_SOURCE_TITLES[option];
   };
@@ -2159,7 +2187,7 @@ export function ReviewPanel({
           </span>
         </div>
         <CommentField
-          project={open && !savingComment && draftScope && commentProject?.workspace === workspace && commentProject
+          project={!historical && open && !savingComment && draftScope && commentProject?.workspace === workspace && commentProject
             ? { ...commentProject, owner: commentOwner } : undefined}
           commentKey={active.targetKey} limit={MAX_REVIEW_COMMENT_BODY}
           ref={textareaRef}
@@ -2582,6 +2610,7 @@ export function ReviewPanel({
         aria-disabled={(pinnedComment && !active) || undefined}
         data-review-index={index}
         data-review-path={file.path}
+        data-review-checked={reviewed?.has(index) || undefined}
         className={`review-row${active ? ' is-active' : ''}`}
         tabIndex={-1}
         title={file.old_path ? `${file.old_path} → ${file.path}` : file.path}
@@ -2602,7 +2631,7 @@ export function ReviewPanel({
         {...tree?.props}
         aria-label={tree ? [reviewStatusLabel(file.status), file.path, file.old_path && 'from ' + file.old_path,
           '+' + file.additions, '−' + file.deletions,
-          count && reviewCommentCountLabel(count)].filter(Boolean).join(', ') : undefined}
+          count && reviewCommentCountLabel(count), reviewed?.has(index) && 'Reviewed'].filter(Boolean).join(', ') : undefined}
       >
         <span
           className={`review-mark review-mark-${file.status}`}
@@ -2630,6 +2659,7 @@ export function ReviewPanel({
           </span>
         )}
         <span className="review-row-stats tabular">
+          {reviewed?.has(index) && <Check size={13} role="img" aria-label="Reviewed" />}
           <span className="diff-stat-add">+{file.additions}</span>
           <span className="diff-stat-del">−{file.deletions}</span>
         </span>
@@ -2685,7 +2715,8 @@ export function ReviewPanel({
     </div>
   );
   if (turnOpen) return (
-    <ReviewTurn review={savedTurn} workspace={workspace} expanded={expanded} expand={changeExpanded} close={onClose}>
+    <ReviewTurn review={savedTurn} workspace={workspace} expanded={expanded} expand={changeExpanded} close={onClose}
+      keymap={keymap} readingKeys={readingKeys}>
       {sourceTabs}
     </ReviewTurn>
   );
@@ -2753,7 +2784,7 @@ export function ReviewPanel({
                   initial: { folder, revision: refreshKey } });
               }} />
           )}
-          {source === 'branch' && baseOptions.length > 0 && (
+          {reviewUsesBase(source) && baseOptions.length > 0 && (
             <label
               className="review-base-picker"
               title={
@@ -2776,6 +2807,7 @@ export function ReviewPanel({
                 onChange={(event) => {
                   if (keepDraft()) return;
                   const next = event.target.value;
+                  if (!baseOptions.includes(next)) return;
                   setBase(next.length > 0 ? next : null);
                 }}
               >
@@ -2787,6 +2819,7 @@ export function ReviewPanel({
               </select>
             </label>
           )}
+          {historical && <span className="review-sources-note muted">Commits only · Working edits excluded</span>}
           {availability.note !== null && (
             <span className="review-sources-note muted" data-review-source-note>
               {availability.note}
@@ -3136,17 +3169,21 @@ export function ReviewPanel({
         ) : phase === 'error' ? (
           <div className="review-state review-state-error">
             <AlertTriangle size={16} aria-hidden="true" />
-            <div className="review-state-title" role="alert">Couldn’t load changes.</div>
+            <div className="review-state-title" role="alert">
+              {historical ? unavailableCommits : 'Couldn’t load changes.'}
+            </div>
             <button type="button" className="button" onClick={event => {
               if (event.currentTarget === document.activeElement) panelRef.current?.focus({ preventScroll: true });
               refresh();
             }}>
               Retry
             </button>
-            <details className="review-state-detail" ref={errorDetails}>
-              <summary>Technical details</summary>
-              <pre tabIndex={0} role="region" aria-label="Review error details">{error}</pre>
-            </details>
+            {!historical && (
+              <details className="review-state-detail" ref={errorDetails}>
+                <summary>Technical details</summary>
+                <pre tabIndex={0} role="region" aria-label="Review error details">{error}</pre>
+              </details>
+            )}
           </div>
         ) : files.length === 0 ? (
           <div className="review-empty" role="status" data-review-empty={source}>
@@ -3373,6 +3410,18 @@ export function ReviewPanel({
                         <span className="diff-stat-add">+{selected.additions}</span>
                         <span className="diff-stat-del">−{selected.deletions}</span>
                       </span>
+                      {markScope && inList && (
+                        <label className="review-mark-file tabular" title={progress + ' · Resets on refresh'}>
+                          <input type="checkbox" checked={!!reviewed?.has(activeIndex)}
+                            aria-label="Mark file reviewed" aria-description={progress}
+                            onChange={() => {
+                              const next = new Set(reviewed);
+                              if (!next.delete(activeIndex)) next.add(activeIndex);
+                              setChecked({ scope: markScope, indices: next });
+                            }} />
+                          <span aria-hidden="true">{reviewed?.size ?? 0}/{flat.length}</span>
+                        </label>
+                      )}
                       {(resolvedComments.length > 0 || selectedCollapsed) && (
                         <span
                           className={`review-diff-comment-total muted tabular${

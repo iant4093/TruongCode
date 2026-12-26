@@ -149,25 +149,47 @@ export function describeReviewError(reason: unknown): string {
 }
 
 // ---------------------------------------------------------------------------
-// T68 — review sources (Session / Uncommitted / Branch)
+// Native review sources
 // ---------------------------------------------------------------------------
 
 /** Source tabs in display order. */
-export const REVIEW_SOURCES: readonly ReviewSource[] = ['session', 'uncommitted', 'branch'];
+export const REVIEW_SOURCES: readonly ReviewSource[] = ['session', 'uncommitted', 'branch', 'committed'];
 
 /** Short labels on the source selector. */
 export const REVIEW_SOURCE_LABELS: Record<ReviewSource, string> = {
   session: 'Session',
   uncommitted: 'Uncommitted',
   branch: 'Branch',
+  committed: 'Committed',
 };
 
 /** Tooltips describing each source. */
 export const REVIEW_SOURCE_TITLES: Record<ReviewSource, string> = {
   session: 'Changes since this session started',
   uncommitted: 'Working tree changes vs HEAD',
-  branch: 'Branch changes against a base ref',
+  branch: 'Branch commits and working tree changes against a base ref',
+  committed: 'Only commits on this branch since it diverged from the base',
 };
+
+export function reviewUsesBase(source: ReviewSource) {
+  return source === 'branch' || source === 'committed';
+}
+
+/** Match labels from the guarded Git comparison. Never turn arbitrary
+ * stored text or an option edited in the DOM into a requested Git ref. */
+export function reviewRef(name: unknown): name is string {
+  return typeof name === 'string' && name.length > 0 && name.length <= 213 &&
+    new TextEncoder().encode(name.replace(/^refs\/(?:heads|remotes)\//, '')).length <= 200 &&
+    name.split('/').every(part => /^[\p{Alphabetic}\p{N}_+][\p{Alphabetic}\p{N}_.+-]*$/u.test(part) &&
+      !part.endsWith('.') && !part.endsWith('.lock') && !part.includes('..'));
+}
+
+export function committedReview(review: SessionReview, base: string | null, whitespace: boolean) {
+  return review.source === 'committed' && review.is_git === true && review.baseline === null &&
+    reviewRef(review.base) && (base === null || review.base === base) &&
+    (review.current_branch == null || reviewRef(review.current_branch)) &&
+    review.ignore_whitespace === whitespace;
+}
 
 /** The review's source, defaulting to `session` for pre-T68 payloads/mocks. */
 export function reviewSourceOf(review: SessionReview | null): ReviewSource {
@@ -176,7 +198,7 @@ export function reviewSourceOf(review: SessionReview | null): ReviewSource {
 
 /** Normalize an untrusted source string (e.g. from storage) to a known source. */
 export function normalizeReviewSource(value: unknown): ReviewSource {
-  return value === 'uncommitted' || value === 'branch' || value === 'session' ? value : 'session';
+  return value === 'uncommitted' || value === 'branch' || value === 'committed' ? value : 'session';
 }
 
 /** `vs main` — the Branch scope label for a base ref (`''` when absent). */
@@ -191,6 +213,11 @@ export function reviewEmptyMessage(
   base?: string | null,
   ignoreWhitespace = false,
 ): string {
+  if (source === 'committed') {
+    if (!base) return 'Committed comparison unavailable. Choose a base branch.';
+    return ignoreWhitespace ? 'No non-whitespace changes committed against ' + base + '.' :
+      'No changes committed against ' + base + '.';
+  }
   // T102: when the Git `-w` filter is active an empty review may simply mean
   // every change was whitespace; say so rather than claiming a clean tree.
   if (ignoreWhitespace && source !== 'session') {
@@ -219,11 +246,11 @@ export const REVIEW_IGNORE_WHITESPACE_LABEL = 'Ignore whitespace';
 
 /** Honest hint shown beside the disabled toggle on the Session source. */
 export const REVIEW_WHITESPACE_SESSION_HINT =
-  'Ignore whitespace applies to Uncommitted and Branch reviews.';
+  'Ignore whitespace applies to Uncommitted, Branch and Committed reviews.';
 
 /** Whether a source supports the real `git diff --ignore-all-space` filter. */
 export function reviewSupportsIgnoreWhitespace(source: ReviewSource): boolean {
-  return source === 'uncommitted' || source === 'branch';
+  return source === 'uncommitted' || reviewUsesBase(source);
 }
 
 /**
@@ -241,7 +268,7 @@ export function reviewIgnoreWhitespaceActive(
 export interface ReviewSourceAvailability {
   /** `Uncommitted` can be selected. */
   uncommitted: boolean;
-  /** `Branch` can be selected (a Git repo with at least one base ref). */
+  /** Both comparisons can be selected (a Git repo with at least one base ref). */
   branch: boolean;
   /** Candidate base refs from the latest review response. */
   bases: string[];
@@ -254,8 +281,8 @@ export interface ReviewSourceAvailability {
  *
  * A pre-T68 payload (or a mock) without `is_git` leaves every source enabled —
  * the host gives the clean error when a Git source is actually requested. Once
- * metadata is known, non-Git workspaces disable both Git sources, and a Git
- * repo with no candidate base disables only Branch.
+ * metadata is known, non-Git workspaces disable all Git sources, and a Git
+ * repo with no candidate base disables Branch and Committed.
  */
 export function reviewSourceAvailability(review: SessionReview | null): ReviewSourceAvailability {
   const bases = (review?.bases ?? []).filter((base) => base.trim().length > 0);
@@ -279,7 +306,7 @@ export function reviewSourceAvailability(review: SessionReview | null): ReviewSo
 }
 
 /**
- * Base options for the Branch selector: the currently returned base first, then
+ * Base options for either comparison: the currently returned base first, then
  * the requested base, then every candidate from Git metadata — deduped.
  */
 export function reviewBaseOptions(

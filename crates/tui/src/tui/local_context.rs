@@ -319,6 +319,7 @@ impl AppState {
             "/cd",
             "/init",
             "/review",
+            "/diff",
             "/attach",
             "/paste-image",
             "/approvals",

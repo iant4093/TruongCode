@@ -1,7 +1,10 @@
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ChevronLeft, ChevronRight, Maximize2, Minimize2 } from 'lucide-react';
-import { reviewEdit, type SavedReviewTurn } from '../lib/reviewTurn';
+import type { EffectiveKeymap } from '../lib/keymap';
+import { indexTurn, reviewEdit, type SavedReviewTurn } from '../lib/reviewTurn';
+import { getContextMenuRequest } from './ContextMenu';
 import { DiffHunkView } from './DiffView';
+import { ReviewFindBar, ReviewFindButton, useIndexedReviewFind } from './ReviewFindBar';
 
 function Picker({ label, options, value, select }: {
   label: string; options: string[]; value: number; select: (index: number) => void;
@@ -38,9 +41,18 @@ interface Selection {
   marked: Set<number>;
 }
 
+function useTurnFind(review: SavedReviewTurn | null, workspace: string, keymap?: EffectiveKeymap) {
+  const index = useCallback((turn: SavedReviewTurn) => indexTurn(turn, workspace), [workspace]);
+  return useIndexedReviewFind(review, index, keymap);
+}
+
 /** Read-only history. Deliberately separate from the live file, patch export
  * and comment surfaces, which each require an actual Review receipt. */
-function SavedEdits({ review, workspace }: { review: SavedReviewTurn; workspace: string }) {
+function SavedEdits({ review, workspace, find }: {
+  review: SavedReviewTurn;
+  workspace: string;
+  find: ReturnType<typeof useTurnFind>;
+}) {
   const [choice, choose] = useState<Selection>();
   const current = choice?.review === review ? choice : {
     review, file: 0, edit: 0, page: 0, marked: new Set<number>(),
@@ -50,6 +62,8 @@ function SavedEdits({ review, workspace }: { review: SavedReviewTurn; workspace:
   const entry = useMemo(() => reviewEdit(edit, workspace), [edit, workspace]);
   const page = entry?.pages[current.page];
   const body = useRef<HTMLDivElement>(null);
+  const target = find.position?.row.file;
+  const matching = target && current.file === target.file && current.edit === target.edit && current.page === target.page;
   useLayoutEffect(() => { choose(undefined); }, [review]);
   useLayoutEffect(() => {
     if (body.current) {
@@ -57,6 +71,18 @@ function SavedEdits({ review, workspace }: { review: SavedReviewTurn; workspace:
       body.current.scrollLeft = 0;
     }
   }, [review, edit, page]);
+  useLayoutEffect(() => {
+    if (!target || !review.current()) return;
+    if (!matching) {
+      choose({ review, file: target.file, edit: target.edit, page: target.page, marked: current.marked });
+      return;
+    }
+    body.current?.querySelector('[data-review-current]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [review, target, matching, find.position]);
+  function browse(file: number, edit = 0, page = 0) {
+    find.dismiss();
+    choose({ ...current, file, edit, page });
+  }
   const marked = current.marked.has(current.file);
   const files = review.files.map(({ path }, index) => (current.marked.has(index) ? '✓ ' : '') + path);
   const edits = file.edits.map((row, index) =>
@@ -79,18 +105,19 @@ function SavedEdits({ review, workspace }: { review: SavedReviewTurn; workspace:
         <span role="status" className="muted tabular">{current.marked.size} of {files.length} reviewed</span>
       </div>
       <Picker label="file" options={files} value={current.file} select={index => {
-        if (review.files[index]) choose({ ...current, file: index, edit: 0, page: 0 });
+        if (review.files[index]) browse(index);
       }} />
       {edits.length > 1 && <Picker label="edit" options={edits} value={current.edit} select={index => {
-        if (file.edits[index]) choose({ ...current, edit: index, page: 0 });
+        if (file.edits[index]) browse(current.file, index);
       }} />}
       {entry && entry.pages.length > 1 && <Picker label="hunk page" options={entry.pages.map(row => row.label)}
         value={current.page} select={index => {
-          if (entry.pages[index]) choose({ ...current, page: index });
+          if (entry.pages[index]) browse(current.file, current.edit, index);
         }} />}
       <div className="muted">Saved edits since the last prompt.{review.repeated && ' Repeated edits shown separately.'}
         {review.partial && ' Some edits are unavailable.'}</div>
     </div>
+    <ReviewFindBar find={find} />
     <div className="review-turn-body" tabIndex={0} role="region" ref={body}
       aria-label={'Recorded changes to ' + file.path}>
       <div className="review-turn-path" aria-live="polite"><bdi className="mono">{file.path}</bdi>
@@ -103,22 +130,27 @@ function SavedEdits({ review, workspace }: { review: SavedReviewTurn; workspace:
       {!entry || !edit.current() ? <div role="status">This saved edit is unavailable.</div> :
         page ? <div className="diff-view" key={[current.file, current.edit, current.page].join('-')}>
           <section className="diff-file">
-            <DiffHunkView hunk={page.hunk} numbered={page.numbered} />
+            <DiffHunkView hunk={page.hunk} numbered={page.numbered}
+              marks={matching ? find.position?.marks : undefined} />
           </section>
         </div> : <div className="muted">Empty file</div>}
     </div>
   </>;
 }
 
-export function ReviewTurn({ children, review, workspace, expanded, expand, close }: {
+export function ReviewTurn({ children, review, workspace, expanded, expand, close, keymap, readingKeys }: {
   children: ReactNode;
   review: SavedReviewTurn | null;
   workspace: string;
   expanded: boolean;
   expand: (value: boolean) => void;
   close: () => void;
+  keymap?: EffectiveKeymap;
+  readingKeys?: boolean;
 }) {
   const panel = useRef<HTMLElement>(null);
+  const saved = review?.current() ? review : null;
+  const find = useTurnFind(readingKeys ? null : saved, workspace, keymap);
   useLayoutEffect(() => {
     if (document.activeElement === document.body && !document.querySelector('[aria-modal="true"],dialog[open]')) {
       panel.current?.querySelector<HTMLElement>('[data-review-source="turn"]')?.focus({ preventScroll: true });
@@ -129,8 +161,15 @@ export function ReviewTurn({ children, review, workspace, expanded, expand, clos
     <section ref={panel} className="dock-panel review-panel review-turn" id="dock-panel-review"
       role="tabpanel" aria-labelledby="dock-tab-review" tabIndex={-1} data-dock-panel="review"
       data-review-expanded={expanded} data-quote-ignore onKeyDown={event => {
-        if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 ||
-            event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+        if (event.defaultPrevented || !(event.target instanceof HTMLElement) ||
+            !event.currentTarget.contains(event.target) || event.target.closest('[inert],[hidden]') ||
+            getContextMenuRequest() || document.querySelector('[aria-modal="true"], dialog[open]')) return;
+        if (event.nativeEvent.isComposing || event.keyCode === 229 || event.getModifierState('AltGraph')) {
+          event.stopPropagation();
+          return;
+        }
+        if (!readingKeys && find.handleKey(event, !!event.target.closest('.review-turn-controls'))) return;
+        if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
         if (event.key === 'Escape') {
           event.stopPropagation();
           event.preventDefault();
@@ -139,12 +178,13 @@ export function ReviewTurn({ children, review, workspace, expanded, expand, clos
       }}>
       <div className="review-toolbar review-sources" data-review-sources data-review-source-current="turn">
         {children}
+        <ReviewFindButton find={find} />
         <button type="button" className="icon-button review-action review-expand-action"
           aria-label={title} title={title} aria-pressed={expanded} onClick={() => expand(!expanded)}>
           {expanded ? <Minimize2 size={14} aria-hidden /> : <Maximize2 size={14} aria-hidden />}
         </button>
       </div>
-      {review ? <SavedEdits review={review} workspace={workspace} /> :
+      {saved ? <SavedEdits review={saved} workspace={workspace} find={find} /> :
         <div className="review-empty" role="status">No verified edits are available for the last prompt.</div>}
     </section>
   );

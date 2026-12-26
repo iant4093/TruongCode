@@ -43,6 +43,13 @@ pub(super) fn lines(
         extra -= 1;
     }
     let version = format!("{BIN_NAME} {}", workspace_label(CLI_VERSION));
+    let version = state
+        .mcp_overview
+        .as_ref()
+        .filter(|summary| summary.workspace == state.workspace_root && summary.connected > 0)
+        .map(|summary| format!("{} MCP connected · /mcps · {version}", summary.connected))
+        .filter(|label| Span::raw(label).width() + pad.len() <= width)
+        .unwrap_or(version);
     let footer = !narrow && extra >= 3 && Span::raw(&version).width() + pad.len() <= width;
     extra -= usize::from(footer);
     let spacer = extra >= 7;

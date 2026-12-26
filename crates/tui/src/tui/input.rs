@@ -123,6 +123,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
         "Ctrl+Q or F8 / Ctrl+K",
         "Queue / restore first and pause the rest",
     ),
+    ("Ctrl+X =", "Session overview · usage, tasks and MCP"),
     ("Ctrl+X ?", "Show shortcuts · Esc cancels a prefix"),
     ("Ctrl+X Enter", "Queue plain text during a turn · same as Ctrl+Q"),
     ("Ctrl+X ↓ / ↑", "First worker / parent chat"),
@@ -195,7 +196,8 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F3 then Ctrl+K", "Edit keyboard shortcuts · /settings keys"),
     ("Settings · / or Ctrl+F", "Find by name or keyword · Ctrl+R resets one after review"),
     ("F6", "Hide or show thinking"),
-    ("F7", "Toggle tool details · /diff for live and saved edits"),
+    ("F7", "Toggle tool details · /diff uses Default diff source"),
+    ("/diff session", "Review chat edits regardless of the default source"),
     ("F12 in mini --scrollback", "Switch views in the starting chat · terminal retains replies"),
     ("F9 / Shift+F9 / F10", "Stash / restore / browse drafts · S saves a copy · Tab lists saved"),
     ("Ctrl+F / Super+F", "Find visible messages in this chat"),
@@ -208,7 +210,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("?", "Offline help on empty draft · also F1, /help or /docs"),
     ("/mcps", "Tab prompts · Ctrl+D diagnose · /server:prompt [arguments]"),
     ("/todos", "Review the working plan and task progress"),
-    ("/review [worktree|branch]", "Inspect Git changes · m mark one file · A draft a review"),
+    ("/review [worktree|branch|committed]", "Inspect Git changes · m mark one file · A draft a review"),
     ("/init [focus]", "Prepare an editable AGENTS.md prompt · Enter again to send"),
     ("/debug", "Private overview · /debug panel or /debug console"),
     ("/", "Slash command palette at the start of the composer"),
@@ -1017,6 +1019,9 @@ impl AppState {
             {
                 return Vec::new();
             }
+            if let Some(effects) = self.preferred_diff(key) {
+                return effects;
+            }
             if super::clipboard::command(&self.composer.text()) {
                 if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
                     return Vec::new();
@@ -1450,6 +1455,10 @@ impl AppState {
         }
         use super::workspace::WorkspaceList;
         match key.code {
+            KeyCode::Char('=') if key.modifiers.is_empty() => {
+                self.open_overview();
+                return Vec::new();
+            }
             KeyCode::Char('f' | 'F') => return self.review_fast(false),
             KeyCode::Char('i' | 'I') => return self.request_media(false),
             KeyCode::Char(';') if key.modifiers.is_empty() => {
@@ -1737,6 +1746,7 @@ impl AppState {
                 | Overlay::Model { .. }
                 | Overlay::Palette(_)
                 | Overlay::ToolOutput(_)
+                | Overlay::Overview(_)
                 | Overlay::Highlights(_)
                 | Overlay::UsageHistory(_)
                 | Overlay::Stats(_)
@@ -2464,6 +2474,10 @@ impl AppState {
         }
         if matches!(self.overlay, Overlay::ToolOutput(_)) {
             self.tool_output_key(key);
+            return Vec::new();
+        }
+        if matches!(self.overlay, Overlay::Overview(_)) {
+            self.overview_key(key);
             return Vec::new();
         }
         if matches!(self.overlay, Overlay::Highlights(_)) {

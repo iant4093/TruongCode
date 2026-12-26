@@ -9,7 +9,8 @@ type Result = { owner: Owner; pending?: boolean; view?: View; message?: string }
 // The host is authoritative for path, mode and permission checks. Skip
 // offering context for comparisons we already know cannot be expanded.
 function ownerFor(review: SessionReview | null, file: ReviewFile | null): Owner | null {
-  if (!review?.review_ticket || review.ignore_whitespace || !file || file.status !== 'modified' ||
+  if (!review?.review_ticket || review.source === 'committed' ||
+      review.ignore_whitespace || !file || file.status !== 'modified' ||
       file.old_path || file.binary || file.truncated || !file.diff || !(file.additions || file.deletions) ||
       file.path.split('/').some((part) => !part || part.startsWith('.')) ||
       review.files.filter((entry) => entry.path === file.path).length !== 1 ||

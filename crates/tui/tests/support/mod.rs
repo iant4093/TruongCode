@@ -259,7 +259,9 @@ async fn handle_connection(
     Ok(())
 }
 
-async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<RecordedRequest>> {
+pub(crate) async fn read_request(
+    stream: &mut TcpStream,
+) -> std::io::Result<Option<RecordedRequest>> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut scratch = [0u8; 2048];
     let header_end = loop {

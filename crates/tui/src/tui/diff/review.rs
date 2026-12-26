@@ -47,6 +47,7 @@ fn command(text: &str) -> Option<ReviewSource> {
         None => ReviewSource::Uncommitted,
         Some(value) if value.eq_ignore_ascii_case("worktree") => ReviewSource::Uncommitted,
         Some(value) if value.eq_ignore_ascii_case("branch") => ReviewSource::Branch,
+        Some(value) if value.eq_ignore_ascii_case("committed") => ReviewSource::Committed,
         _ => return None,
     };
     words.next().is_none().then_some(source)
@@ -62,7 +63,9 @@ impl Intent {
             None
         } else {
             let id = state.direct_command_id()?;
-            command(&state.composer.text())?;
+            if command(&state.composer.text())? != source {
+                return None;
+            }
             Some(id)
         };
         Some(Self {
@@ -138,6 +141,7 @@ impl Menu {
 
     pub(in crate::tui) fn review_scope(&self) -> &'static str {
         match self.source {
+            ReviewSource::Committed => "committed",
             ReviewSource::Branch => "branch",
             ReviewSource::Uncommitted => "worktree",
             ReviewSource::Session => "session",
@@ -186,7 +190,7 @@ impl AppState {
         }) else {
             self.push_notice(
                 NoticeKind::Warning,
-                "Draft kept. Type /review [worktree|branch] in an idle chat without attachments.",
+                "Draft kept. Type /review [worktree|branch|committed] in an idle chat without attachments.",
             );
             return Vec::new();
         };

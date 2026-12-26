@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { ArrowLeft, ChevronLeft, ChevronRight, FolderSearch, Maximize2, Minimize2 } from 'lucide-react';
 import { reviewUntrackedFolder, type SessionReview } from '../contract';
 import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
@@ -7,6 +7,7 @@ import { unavailableUntracked, untrackedPath } from '../lib/reviewUntracked';
 import { isTauri } from '../lib/tauri';
 import { getContextMenuRequest } from './ContextMenu';
 import { DiffView } from './DiffView';
+import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
 
 function blocked() {
   return document.hidden || !!getContextMenuRequest() || !!document.querySelector('[aria-modal=true], dialog[open]');
@@ -107,18 +108,29 @@ type Result = { request: Request; review: SessionReview | null; stale?: boolean 
 export function ReviewUntrackedFolder({
   workspace, sessionId, initial, choices, refreshKey, reviewWatch, expanded, onExpandedChange, back, readingKeys, keymap,
 }: Props) {
+  // An initial choice belongs to one open review. Even if React reuses
+  // this component, a different owner cannot inherit a pending result.
+  const [origin] = useState({ workspace, sessionId, initial });
+  const owned = workspace === origin.workspace && sessionId === origin.sessionId && initial === origin.initial;
   const [request, setRequest] = useState(initial);
   const [result, setResult] = useState<Result | null>(null);
-  const [index, setIndex] = useState(0);
+  const [selected, setIndex] = useState(0);
   const pane = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLButtonElement>(null);
   const pending = useRef<{ request: Request; promise: Promise<SessionReview | null> } | null>(null);
   const current = result?.request === request ? result : null;
-  const stale = refreshKey !== request.revision || !!current?.stale || !isTauri();
+  const stale = !owned || refreshKey !== request.revision || !!current?.stale || !isTauri();
   const loading = !current && !stale;
   const review = stale ? null : current?.review;
-  const file = review?.files[index];
   const total = review?.files.length ?? 0;
+  const files = useMemo(() => !readingKeys && review?.files.some(row => !row.binary && row.diff)
+    ? review.files.slice() : null, [readingKeys, review, request]);
+  const find = useReviewFind(files, false, keymap);
+  const destination = find.position?.row.file;
+  const match = files && destination ? files.indexOf(destination) : -1;
+  const index = match >= 0 ? match : selected;
+  const file = review?.files[index];
+  const searching = useRef(false);
 
   useLayoutEffect(() => {
     if (!blocked()) heading.current?.focus({ preventScroll: true });
@@ -160,23 +172,46 @@ export function ReviewUntrackedFolder({
     };
   }, [request, stale, reviewWatch, sessionId, workspace]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (owned && stale && searching.current && !blocked() && document.activeElement === document.body) {
+      heading.current?.focus({ preventScroll: true });
+    }
+    searching.current = find.open;
+  }, [owned, stale, find.open]);
+  useLayoutEffect(() => {
     if (pane.current) {
       pane.current.scrollTop = 0;
       pane.current.scrollLeft = 0;
     }
   }, [file]);
+  useLayoutEffect(() => {
+    if (match < 0 || blocked()) return;
+    setIndex(match);
+    pane.current?.querySelector('[data-review-current]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [match, find.position]);
+  function browse(index: number) {
+    if (!review?.files[index] || blocked()) return;
+    find.dismiss();
+    setIndex(index);
+  }
   function load(folder: string) {
-    if (!untrackedPath(folder) || !isTauri() || blocked()) return;
+    if (!owned || !untrackedPath(folder) || !isTauri() || blocked()) return;
+    find.dismiss();
     setIndex(0);
     setResult(null);
     setRequest({ folder, revision: refreshKey });
     heading.current?.focus({ preventScroll: true });
   }
   function keys(event: KeyboardEvent<HTMLElement>) {
-    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 ||
-        event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.getModifierState('AltGraph') ||
-        blocked() || event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement) return;
+    if (event.defaultPrevented || blocked() || !(event.target instanceof HTMLElement) ||
+        !event.currentTarget.contains(event.target) || event.target.closest('[hidden],[inert]')) return;
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.getModifierState('AltGraph')) {
+      event.stopPropagation();
+      return;
+    }
+    if (!readingKeys && find.handleKey(event, !!event.target.closest('.untracked-files'))) return;
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+        event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -195,7 +230,7 @@ export function ReviewUntrackedFolder({
       event.stopPropagation();
       const forward = bracket ? event.key === ']' :
         (event.key === 'ArrowRight') !== (getComputedStyle(view).direction === 'rtl');
-      if (!event.repeat || !bracket) setIndex((index + total + (forward ? 1 : -1)) % total);
+      if (!event.repeat || !bracket) browse((index + total + (forward ? 1 : -1)) % total);
     }
   }
   return (
@@ -206,17 +241,19 @@ export function ReviewUntrackedFolder({
         <button className="review-source-tab untracked-toggle" ref={heading} type="button" onClick={back}>
           <ArrowLeft size={13} aria-hidden />Back to Uncommitted
         </button>
-        <UntrackedChooser key={request.folder} initial={request.folder}
-          choices={stale ? [] : choices} submit={load} disabled={!isTauri()} />
-        <button type="button" className="review-source-tab" onClick={() => load(request.folder)} disabled={loading || !isTauri()}>
-          Refresh
-        </button>
+        {owned && <>
+          <UntrackedChooser key={request.folder} initial={request.folder}
+            choices={stale ? [] : choices} submit={load} disabled={!isTauri()} />
+          <button type="button" className="review-source-tab" onClick={() => load(request.folder)} disabled={loading || !isTauri()}>
+            Refresh
+          </button>
+        </>}
         <button type="button" className="icon-button review-action" aria-label={expanded ? 'Collapse Review' : 'Expand Review'}
           onClick={() => onExpandedChange(!expanded)}>{expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}</button>
       </div>
-      <div className="untracked-scope">Untracked only · <bdi className="mono">{request.folder}</bdi></div>
+      {owned && <div className="untracked-scope">Untracked only · <bdi className="mono">{request.folder}</bdi></div>}
       {loading && <div className="review-state" role="status">Reading untracked files…</div>}
-      {stale && <div className="review-state" role="status">{isTauri() ?
+      {stale && <div className="review-state" role="status">{owned && isTauri() ?
         'Changes may be out of date. Refresh this folder.' : unavailableUntracked}</div>}
       {!stale && current && !review && <div className="review-state" role="alert">{unavailableUntracked}</div>}
       {review && <>
@@ -227,16 +264,18 @@ export function ReviewUntrackedFolder({
         {file && <>
           <div className="untracked-files">
             <button type="button" className="icon-button review-action" aria-label="Previous untracked file"
-              disabled={total < 2} onClick={() => setIndex((index + total - 1) % total)}><ChevronLeft size={15} /></button>
+              disabled={total < 2} onClick={() => browse((index + total - 1) % total)}><ChevronLeft size={15} /></button>
             <select className="review-base-select" aria-label="Untracked files" value={index}
-              onChange={event => setIndex(event.currentTarget.selectedIndex)}>
+              onChange={event => browse(event.currentTarget.selectedIndex)}>
               {review.files.map((entry, i) => <option key={entry.path} value={i} dir="auto">
                 {i + 1} / {total} · {entry.path.slice(request.folder.length + 1)}
               </option>)}
             </select>
             <button type="button" className="icon-button review-action" aria-label="Next untracked file"
-              disabled={total < 2} onClick={() => setIndex((index + 1) % total)}><ChevronRight size={15} /></button>
+              disabled={total < 2} onClick={() => browse((index + 1) % total)}><ChevronRight size={15} /></button>
+            <ReviewFindButton find={find} />
           </div>
+          <ReviewFindBar find={find} partial={review.totals.truncated || review.files.some(row => row.binary)} />
           <div className="review-diff-pane" ref={pane} tabIndex={0} role="region" aria-label={'Untracked changes in ' + file.path}
             aria-keyshortcuts={!readingKeys && total > 1 ? '[ ]' : undefined}>
             <div className="review-diff-head">
@@ -244,7 +283,9 @@ export function ReviewUntrackedFolder({
               {!file.binary && <span className="review-row-stats">+{file.additions}</span>}
             </div>
             {file.truncated && <div className="review-diff-truncated">This file’s preview is incomplete.</div>}
-            {file.diff ? <div key={file.path} className="review-diff"><DiffView diff={file.diff} hideFileHeader /></div> :
+            {file.diff ? <div key={file.path} className="review-diff">
+              <DiffView diff={file.diff} hideFileHeader findMarks={match >= 0 ? find.position?.marks : undefined} />
+            </div> :
               <div className="review-state">{file.binary ? 'Binary file' : file.truncated ? 'Preview unavailable' : 'Empty file'}</div>}
           </div>
         </>}

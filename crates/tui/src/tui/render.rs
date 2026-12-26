@@ -761,7 +761,14 @@ fn draw_chat(
             && state.pending_secret.is_none();
     }
     state.question_page = prior_question;
+    if matches!(&state.overlay, Overlay::Overview(menu) if !menu.current(state)) {
+        state.close_overlay();
+        state.suppress_repeat = true;
+    }
     let (viewport, modals) = draw_frame(frame, state, true);
+    if let Overlay::Overview(menu) = &mut state.overlay {
+        menu.layout(modals.overview);
+    }
     state.debug.mark_local_bar(modals.status.local_debug);
     if let Some(banner) = &mut state.failure {
         banner.painted = modals.failure;
@@ -956,6 +963,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    overview: (usize, usize),
     failure: Option<failure::Target>,
     media: Option<super::media::PanelFrame>,
     pip: Option<super::media::pip::Paint>,
@@ -1009,6 +1017,7 @@ fn draw_frame(
         return (
             None,
             ModalLayout {
+                overview: (0, 0),
                 failure: None,
                 media: None,
                 pip: None,
@@ -3885,7 +3894,7 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "Enter", "open chat", theme);
             add_key_hint(&mut spans, "Esc", "back", theme);
         }
-        Overlay::Highlights(_) => {
+        Overlay::Overview(_) | Overlay::Highlights(_) => {
             add_key_hint(&mut spans, "↑↓", "scroll", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
@@ -5132,6 +5141,7 @@ fn render_modal_overlays(
     let mut agent_page = None;
     let mut painted_skill = None;
     let mut media = None;
+    let mut overview = (0, 0);
     let mut tab_picker = None;
     let mut local_session = None;
     let mut saved_ready = false;
@@ -5181,6 +5191,7 @@ fn render_modal_overlays(
         Overlay::Workers(menu) => workers::draw(frame, area, menu, theme),
         Overlay::ToolOutput(_) => {}
         Overlay::UsageHistory(menu) => usage::draw(frame, area, menu, state, theme),
+        Overlay::Overview(menu) => overview = sidebar::drawer(frame, area, state, menu, theme),
         Overlay::Highlights(menu) => highlights::draw(frame, area, menu, theme),
         Overlay::Stats(menu) => {
             stats::draw(frame, menu, theme);
@@ -5274,6 +5285,7 @@ fn render_modal_overlays(
     let question = render_question_modal(frame, area, state, theme, &mut question_pointer);
     ModalLayout {
         failure: None,
+        overview,
         media,
         pip: None,
         question,

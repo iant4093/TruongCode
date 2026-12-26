@@ -23,6 +23,9 @@ mod connect_draft;
 #[path = "mini_terminal/secret_entry.rs"]
 mod secret_entry;
 
+#[path = "mini_terminal/diff_committed.rs"]
+mod diff_committed;
+
 #[path = "mini_terminal/export_location.rs"]
 mod export_location;
 
@@ -48,6 +51,8 @@ mod launch_session;
 mod leader_editor;
 #[path = "mini_terminal/link_references.rs"]
 mod link_references;
+#[path = "mini_terminal/live_transitions.rs"]
+mod live_transitions;
 #[path = "mini_terminal/margins.rs"]
 mod margins;
 #[path = "mini_terminal/math_stream.rs"]
@@ -60,6 +65,8 @@ mod mcp_form;
 mod mcp_list;
 #[path = "support/mention_skills.rs"]
 mod mention_skills;
+#[path = "mini_terminal/overview.rs"]
+mod overview;
 #[path = "mini_terminal/permission_pointer.rs"]
 mod permission_pointer;
 #[path = "mini_terminal/picker_signals.rs"]

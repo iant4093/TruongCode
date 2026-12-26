@@ -1939,6 +1939,8 @@ pub enum Overlay {
     Todos(super::todos::View),
     /// Local usage over retained workspace history.
     Stats(Box<super::stats::View>),
+    /// Session usage, tasks and connections on demand.
+    Overview(Box<super::sidebar::Overview>),
     /// Usage for the assistant steps shown in this transcript.
     UsageHistory(Box<super::usage::history::History>),
     /// Installed release highlights. Never a provider or install action.
@@ -2103,6 +2105,7 @@ impl Overlay {
                 | Overlay::DirectoryCopy(_)
                 | Overlay::Diagnostics(_)
                 | Overlay::ToolOutput(_)
+                | Overlay::Overview(_)
                 | Overlay::Highlights(_)
                 | Overlay::UsageHistory(_)
                 | Overlay::Stats(_)
@@ -5556,6 +5559,7 @@ impl AppState {
                 | Overlay::Export(_)
                 | Overlay::Fork(_)
                 | Overlay::ToolOutput(_)
+                | Overlay::Overview(_)
                 | Overlay::Highlights(_)
                 | Overlay::UsageHistory(_)
                 | Overlay::Stats(_)
@@ -5877,6 +5881,7 @@ impl AppState {
             }
             Overlay::Todos(menu) => menu.scroll(delta),
             Overlay::ToolOutput(menu) => menu.scroll(delta),
+            Overlay::Overview(menu) => menu.scroll(delta),
             Overlay::Highlights(menu) => menu.scroll(delta),
             Overlay::UsageHistory(menu) => menu.scroll(delta),
             Overlay::Stats(menu) => menu.scroll(delta),
@@ -6122,6 +6127,7 @@ impl AppState {
             | Overlay::Diagnostics(_)
             | Overlay::Todos(_)
             | Overlay::ToolOutput(_)
+            | Overlay::Overview(_)
             | Overlay::Highlights(_)
             | Overlay::UsageHistory(_)
             | Overlay::Stats(_)
