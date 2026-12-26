@@ -2459,6 +2459,7 @@ pub struct AppState {
     pub(super) tabs: super::tabs::Tabs,
     pub(super) followups: super::followups::Followups,
     pub(super) media_history: super::media::MediaHistory,
+    pub(super) pip: Option<Box<super::media::pip::Player>>,
     // A text row within a multipart request is not a complete prompt.
     pub(super) partial_prompts: HashSet<usize>,
     // Only a restored row or explicit persisted steer receipt proves
@@ -2731,6 +2732,7 @@ impl AppState {
             tabs: Default::default(),
             followups: Default::default(),
             media_history: Default::default(),
+            pip: None,
             partial_prompts: Default::default(),
             prompt_rows: Default::default(),
             prompt_times: Default::default(),
@@ -3078,6 +3080,7 @@ impl AppState {
         self.active_agent = None;
         self.status_typed = false;
         self.status_folder = None;
+        self.close_pip();
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         self.scrollbar_input = None;
         self.latest_pointer = None;
@@ -5261,6 +5264,7 @@ impl AppState {
     }
 
     fn interrupt_review(&mut self) {
+        self.close_pip();
         self.status_typed = false;
         self.status_folder = None;
         if matches!(self.overlay, Overlay::Help) && self.help_filter.is_some() {
@@ -5347,7 +5351,8 @@ impl AppState {
     /// session filter; `PermissionResolved` clears it through the normal
     /// reducer because that event carries no session id.
     pub fn present_permission(&mut self, request: PermissionRequest) {
-        let interrupted_review = self.help_filter.is_some()
+        let interrupted_review = self.pip.is_some()
+            || self.help_filter.is_some()
             || matches!(
                 &self.overlay,
                 Overlay::Mcp(menu) if menu.status_only() || menu.diagnosis.is_some() || menu.pending.is_some()

@@ -49,7 +49,7 @@ struct ArchiveArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 enum Operation {
-    /// List or search top-level conversations in this workspace, newest first.
+    /// List active top-level chats in this workspace (newest 100 by default) or search in batches.
     List(ListArgs),
     /// Show the direct fork source and copies in this workspace.
     Lineage {

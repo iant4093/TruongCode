@@ -15,7 +15,7 @@
 //!   match; then more matches, then most recently updated, newest created, id;
 //! * bounded: at most [`SEARCH_MAX_SESSIONS_SCANNED`] sessions, 20 000
 //!   messages, 8 MB of part text and 16 000 characters of any single part are
-//!   scanned; hits carry up to two plain-text snippets of at most 160
+//!   scanned per batch; hits carry up to two plain-text snippets of at most 160
 //!   characters; match counts are capped at 999;
 //! * `limit` defaults to [`SEARCH_DEFAULT_LIMIT`] and is clamped to
 //!   `1..=SEARCH_MAX_LIMIT` (`--limit 0` still returns at most one hit).
@@ -147,12 +147,23 @@ pub fn search_sessions(
     limit: Option<u32>,
 ) -> Result<Vec<SessionSearchHit>, String> {
     search_sessions_scoped(repository, sessions, raw_query, limit, Filters::default())
+        .map(|page| page.hits)
+}
+
+#[derive(Default)]
+pub(super) struct SearchPage {
+    pub hits: Vec<SessionSearchHit>,
+    pub matching_sessions: usize,
+    pub scanned: usize,
+    pub next_offset: Option<usize>,
+    pub budget_exhausted: bool,
 }
 
 pub(super) struct Filters {
     pub archived: Option<bool>,
     pub range: RecallRange,
     pub sort: SessionSort,
+    pub offset: usize,
 }
 
 impl Default for Filters {
@@ -161,6 +172,7 @@ impl Default for Filters {
             archived: None,
             range: RecallRange::default(),
             sort: SessionSort::Relevance,
+            offset: 0,
         }
     }
 }
@@ -171,15 +183,16 @@ pub(super) fn search_sessions_scoped(
     raw_query: &str,
     limit: Option<u32>,
     filters: Filters,
-) -> Result<Vec<SessionSearchHit>, String> {
+) -> Result<SearchPage, String> {
     let Filters {
         archived,
         range,
         sort,
+        offset,
     } = filters;
     let query = normalize_query(raw_query);
     if query.chars().count() < SEARCH_MIN_QUERY_CHARS {
-        return Ok(Vec::new());
+        return Ok(SearchPage::default());
     }
     let needle = Needle::new(&query);
     let limit = clamp_limit(limit);
@@ -204,10 +217,15 @@ pub(super) fn search_sessions_scoped(
         Default::default()
     };
     let mut budget = SearchBudget::new(MAX_MESSAGES_SCANNED, MAX_TEXT_BYTES, MAX_PART_SCAN_CHARS);
-    for session in candidates.into_iter().take(SEARCH_MAX_SESSIONS_SCANNED) {
+    // Count attempts in candidate order, including stale rows. Neither
+    // relevance sorting nor the requested hit limit changes where to resume.
+    let remaining = candidates.get(offset..).unwrap_or_default();
+    let mut scanned = 0;
+    for &session in remaining.iter().take(SEARCH_MAX_SESSIONS_SCANNED) {
         if budget.exhausted() {
             break;
         }
+        scanned += 1;
         let expected_archive =
             archived.unwrap_or_else(|| archives.get(&session.id).copied().unwrap_or(false));
         let mut accumulator = SessionAccumulator::new(session);
@@ -244,8 +262,15 @@ pub(super) fn search_sessions_scoped(
     if sort == SessionSort::Relevance {
         hits.sort_by_key(|hit| std::cmp::Reverse(hit.score));
     }
+    let matching_sessions = hits.len();
     hits.truncate(limit);
-    Ok(hits)
+    Ok(SearchPage {
+        hits,
+        matching_sessions,
+        scanned,
+        next_offset: (scanned < remaining.len()).then(|| offset + scanned),
+        budget_exhausted: budget.exhausted(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -509,6 +534,7 @@ mod tests {
                 },
             )
             .unwrap()
+            .hits
             .len()
         };
         assert_eq!((hits(Some(false)), hits(Some(true)), hits(None)), (1, 0, 1));

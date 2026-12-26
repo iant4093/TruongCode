@@ -349,6 +349,13 @@
   color: var(--text-primary);
 }
 
+/* The pointer can remain over a different row while keyboard focus moves. */
+#project-menu .project-menu-item:focus-visible,
+.worktree-menu-list .project-menu-item:focus-visible {
+  outline: 1px solid var(--text-secondary);
+  outline-offset: -1px;
+}
+
 .project-menu-item.is-current:hover,
 .project-menu-item.is-current:focus-visible {
   background: rgba(255, 255, 255, 0.09);

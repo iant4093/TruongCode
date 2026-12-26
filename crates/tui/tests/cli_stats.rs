@@ -252,9 +252,136 @@ fn stats_completed_outcomes_stay_with_the_call_year_even_for_delayed_batches() {
 }
 
 #[test]
+fn stats_calendar_groups_replies_but_counts_only_primary_prompts_across_projects() {
+    const START: i64 = 946_684_800_000; // Jan 1, 2000 UTC
+    const END: i64 = 978_307_200_000;
+    const DAY: i64 = 86_400_000;
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let workspace = normalize_path(&lab.paths.workspace_root);
+    let other = lab.paths.workspace_root.join("elsewhere");
+    std::fs::create_dir(&other).unwrap();
+    let main = db
+        .create_session(&NewSession::new(&workspace, "base"))
+        .unwrap();
+    let worker = db
+        .create_session(&NewSession::new(&workspace, "base").with_parent_id(main.id))
+        .unwrap();
+    let foreign = db
+        .create_session(&NewSession::new(normalize_path(&other), "base"))
+        .unwrap();
+    for (id, role, time) in [
+        (main.id, Role::Assistant, START - 1),
+        (main.id, Role::User, START),
+        (worker.id, Role::User, START),
+        (main.id, Role::Assistant, START + DAY),
+        (worker.id, Role::Assistant, START + 2 * DAY - 1),
+        (worker.id, Role::Assistant, START + 2 * DAY),
+        (foreign.id, Role::User, START + 2 * DAY),
+        (foreign.id, Role::Assistant, START + 2 * DAY),
+        (foreign.id, Role::Assistant, START + 3 * DAY),
+        (main.id, Role::Assistant, START + 4 * DAY),
+        (main.id, Role::Assistant, END - 1),
+        (main.id, Role::Assistant, END),
+    ] {
+        db.append_message(&Message::text(id, role, "private", time))
+            .unwrap();
+    }
+    let original = db.get_session(main.id).unwrap().unwrap();
+    db.fork_session_copy(&original, "private fork", None, false)
+        .unwrap();
+    let local = lab.json(&["--year", "2000"]);
+    assert_eq!(local["user_messages"], 2);
+    assert_eq!(local["primary_prompts"], 1);
+    assert_eq!(local["active_days"], 5);
+    assert_eq!(local["reply_days"], 4);
+    assert_eq!(local["best_streak"], 2);
+    assert_eq!(
+        local["activity"],
+        json!([
+            {"date":"2000-01-02","replies":2},
+            {"date":"2000-01-03","replies":1},
+            {"date":"2000-01-05","replies":1},
+            {"date":"2000-12-31","replies":1}
+        ])
+    );
+    let selected = lab.json(&["--project", "elsewhere", "--year", "2000"]);
+    assert_eq!(selected["primary_prompts"], 1);
+    assert_eq!(selected["reply_days"], 2);
+    assert_eq!(selected["best_streak"], 2);
+    let all = lab.json(&["--year", "2000", "--all-projects"]);
+    assert_eq!(all["user_messages"], 3);
+    assert_eq!(all["primary_prompts"], 2);
+    assert_eq!(all["active_days"], 6);
+    assert_eq!(all["reply_days"], 5);
+    assert_eq!(all["best_streak"], 4);
+    assert_eq!(all["activity"][1], json!({"date":"2000-01-03","replies":2}));
+    assert!(!all.to_string().contains("private") && !all.to_string().contains("elsewhere"));
+    let output = lab.run(&["--year", "2000"]);
+    assert!(output.status.success() && output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Active days 5"));
+    assert!(text.contains("Primary prompts 1 · Reply days 4 · Best streak 2 days"));
+    assert!(text.contains("Replies by day") && text.contains("Jan") && text.contains("Dec"));
+    assert!(text.contains("Sun █") && text.contains("Mon  ▒"), "{text}");
+    assert!(!text.contains("private") && !text.contains("elsewhere"));
+}
+
+#[test]
+fn cost_orders_by_recorded_spend_before_text_limits_without_losing_json_rows() {
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let session = db
+        .create_session(&NewSession::new(
+            normalize_path(&lab.paths.workspace_root),
+            "base",
+        ))
+        .unwrap();
+    for (model, cost) in [
+        ("common", 0.5),
+        ("common", 0.5),
+        ("rare", 7.0),
+        ("another", 1.0),
+    ] {
+        db.append_message(&Message::new(
+            session.id,
+            Role::Assistant,
+            vec![MessagePart::step_meta(model, 2, 3, 0, 0, cost)],
+            946_684_800_000,
+        ))
+        .unwrap();
+    }
+    let ordinary = lab.json(&["--all"]);
+    assert_eq!(ordinary["models"][0]["model_id"], "common");
+    let ranked = lab.json(&["--all", "--cost", "--limit", "1"]);
+    assert_eq!(ranked["models"].as_array().unwrap().len(), 3);
+    assert_eq!(ranked["models"][0]["model_id"], "rare");
+    assert_eq!(ranked["models"][1]["model_id"], "common");
+    assert_eq!(ranked["models"][2]["model_id"], "another");
+    assert_eq!(ranked["usage"], ordinary["usage"]);
+    let output = lab.run(&["--all", "--cost", "--limit", "1"]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Recorded cost · $9.000000") && text.contains("Models · showing 1 of 3"));
+    assert!(text
+        .lines()
+        .any(|line| line.starts_with("  rare ·") && line.ends_with("$7.000000")));
+    assert!(
+        !text.contains("common") && !text.contains("another") && !text.contains("Replies by day")
+    );
+}
+
+#[test]
 fn stats_missing_database_stays_missing_and_bad_ranges_fail_cleanly() {
     let lab = Lab::new();
     assert_eq!(lab.json(&[])["sessions"], 0);
+    let empty = lab.json(&["--all-projects", "--all"]);
+    assert_eq!(empty["primary_prompts"], 0);
+    assert_eq!(empty["reply_days"], 0);
+    assert_eq!(empty["best_streak"], 0);
+    assert_eq!(empty["activity"], json!([]));
+    assert!(String::from_utf8(lab.run(&["--all"]).stdout)
+        .unwrap()
+        .contains("No replies recorded."));
     for args in [
         &["--all", "--days", "3"][..],
         &["--days", "0"],

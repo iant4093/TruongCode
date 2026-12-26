@@ -20,6 +20,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import type { WorktreeList } from '../contract';
+import { useProjectMenuNavigation } from '../lib/projectMenuNavigation';
 import { placePopover } from '../lib/popover';
 import {
   compactWorktreePath,
@@ -80,6 +81,7 @@ export function WorktreeMenu({
   const menuRef = useRef<HTMLDivElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   const checkoutsRef = useRef<HTMLDivElement>(null);
+  const navigation = useProjectMenuNavigation(checkoutsRef, list?.worktrees, switchLocked || loading || busy !== null);
   const branchRef = useRef<HTMLSelectElement>(null);
   const callbacks = useRef({ onClose });
   callbacks.current.onClose = onClose;
@@ -379,18 +381,9 @@ export function WorktreeMenu({
             )}
           </div>
           <div ref={checkoutsRef} className="worktree-menu-list" role="group" aria-label="Worktrees"
-            aria-description="Use the up and down arrows to choose a checkout. Enter opens the focused checkout."
+            aria-description="Type a checkout name or path, or use arrows, Page Up and Page Down. Enter opens the focused checkout."
             tabIndex={-1}
-            onKeyDown={(event) => {
-              if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
-              if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-              const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled'));
-              if (!items.length) return;
-              event.preventDefault();
-              const current = items.indexOf(document.activeElement as HTMLButtonElement);
-              const next = event.key === 'ArrowDown' ? current + 1 : current < 0 ? items.length - 1 : current - 1;
-              items[(next + items.length) % items.length].focus();
-            }}>
+            {...navigation}>
             {list.worktrees.map((info) => {
               const current = info.is_current;
               const canOpen = worktreeCanOpen(info);
@@ -417,6 +410,7 @@ export function WorktreeMenu({
                   title={title}
                   disabled={disabled}
                   data-worktree={info.name}
+                  data-worktree-path={info.path}
                   onClick={() => {
                     if (!disabled) onOpen(info.path);
                   }}

@@ -1,9 +1,9 @@
 //! Offline usage reports over retained session history.
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 
 use clap::Args;
 use opencode_core::{normalize_path, now_millis};
-use opencode_storage::stats::{read_stats, Stats, ToolCounts};
+use opencode_storage::stats::{Stats, StatsScan, ToolCounts};
 use serde::Serialize;
 
 use super::{print_json_listing, print_listing, runtime, CliError};
@@ -36,7 +36,7 @@ pub struct StatsArgs {
     /// Known results belong to the date the tool was called.
     #[arg(long)]
     tools: bool,
-    /// Show the recorded cost for each model.
+    /// Show recorded costs, highest first. Equal costs keep the usual model order.
     #[arg(long)]
     cost: bool,
     /// Show model, tool and cost breakdowns together.
@@ -45,7 +45,8 @@ pub struct StatsArgs {
     /// Maximum rows per detail section in text output.
     #[arg(long,default_value_t=10,value_parser=clap::value_parser!(u16).range(1..))]
     limit: u16,
-    /// Emit the complete structured report, including all detail rows.
+    /// Emit all detail rows and daily reply counts as JSON. Active days count
+    /// prompts or replies. Reply days and streaks count replies only.
     #[arg(long)]
     json: bool,
 }
@@ -57,6 +58,21 @@ struct Report {
     to_ms_exclusive: i64,
     #[serde(flatten)]
     stats: Stats,
+}
+
+#[derive(Serialize)]
+struct ReplyDay {
+    date: String,
+    replies: u64,
+}
+
+#[derive(Serialize)]
+struct JsonReport<'a> {
+    #[serde(flatten)]
+    report: &'a Report,
+    reply_days: usize,
+    best_streak: usize,
+    activity: Vec<ReplyDay>,
 }
 
 /// Days before January 1, accounting for Gregorian leap years.
@@ -94,13 +110,44 @@ pub(crate) fn date(millis: i64) -> String {
     super::format_utc_millis(millis).chars().take(10).collect()
 }
 
+pub(crate) fn streak(activity: &[(i64, u64)]) -> usize {
+    let mut streak = 0;
+    let mut best = 0;
+    let mut prev = None;
+    for &(day, _) in activity {
+        streak = if day.checked_sub(1) == prev {
+            streak + 1
+        } else {
+            1
+        };
+        best = best.max(streak);
+        prev = Some(day);
+    }
+    best
+}
+
+// Rank distinct daily totals once per report. Equal days get equal
+// shades, and a high-activity outlier cannot wash out the entire calendar.
+pub(crate) fn levels(activity: &[(i64, u64)]) -> Vec<(i64, usize)> {
+    let mut counts: Vec<_> = activity.iter().map(|(_, count)| *count).collect();
+    counts.sort_unstable();
+    counts.dedup();
+    activity
+        .iter()
+        .map(|(day, count)| {
+            let rank = counts.partition_point(|n| n <= count);
+            (*day, (4 * rank).div_ceil(counts.len()))
+        })
+        .collect()
+}
+
 pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
     let workspace = runtime::current_workspace_root()?;
     let path = runtime::database_path(&runtime::config_paths(&workspace)?);
     let selected = args.project.as_deref().unwrap_or(&workspace);
     let key = normalize_path(selected);
     let (from, to) = window(args.days, args.year, args.all, now_millis());
-    let report = Report {
+    let mut report = Report {
         scope: if args.all_projects {
             "all projects"
         } else if selected != workspace {
@@ -110,15 +157,33 @@ pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
         },
         from_ms: from,
         to_ms_exclusive: to,
-        stats: read_stats(
+        stats: StatsScan::default().read_with_activity(
             &path,
             (!args.all_projects).then_some(key.as_str()),
             from,
             to,
         )?,
     };
+    if args.cost {
+        report
+            .stats
+            .models
+            .sort_by(|a, b| b.usage.cost_usd.total_cmp(&a.usage.cost_usd));
+    }
     if args.json {
-        print_json_listing(&report)
+        let days = &report.stats.activity;
+        print_json_listing(&JsonReport {
+            report: &report,
+            reply_days: days.len(),
+            best_streak: streak(days),
+            activity: days
+                .iter()
+                .map(|&(day, replies)| ReplyDay {
+                    date: date(day * DAY),
+                    replies,
+                })
+                .collect(),
+        })
     } else {
         print_listing(|out| render(out, &args, &report))
     }
@@ -158,16 +223,103 @@ pub(crate) fn tool_line(name: &str, calls: u64, counts: ToolCounts) -> String {
     format!("{name} · {calls} · {}", outcome_text(counts))
 }
 
+// A column is a Monday-first UTC week. Clip only the picture, never the
+// totals, streak or JSON rows. Piped output gets a predictable width.
+fn calendar(out: &mut impl Write, report: &Report, width: usize) -> io::Result<()> {
+    if width < 20 {
+        return Ok(());
+    }
+    let Some(&(first_reply, _)) = report.stats.activity.first() else {
+        return writeln!(out, "No replies recorded.");
+    };
+    let first = if report.from_ms == 0 {
+        first_reply
+    } else {
+        report.from_ms / DAY
+    };
+    let last = (report.to_ms_exclusive - 1) / DAY;
+    let monday = |day: i64| day - (day + 3).rem_euclid(7);
+    let end = monday(last);
+    let weeks = (width - 4).min(53);
+    let start = monday(first).max(end - 7 * (weeks - 1) as i64);
+    if start > monday(first) {
+        if width < 32 {
+            writeln!(out, "Replies · last {weeks}w")?;
+        } else {
+            writeln!(out, "Replies by day · last {weeks} weeks")?;
+        }
+    } else {
+        writeln!(out, "Replies by day")?;
+    }
+    let shades = levels(&report.stats.activity);
+    let mut months = "    ".to_owned();
+    let mut previous = None;
+    for (i, week) in (start..=end).step_by(7).enumerate() {
+        let middle = (week + 3).clamp(first, last);
+        let month = date(middle * DAY)
+            .get(5..7)
+            .and_then(|s| s.parse::<usize>().ok());
+        let position = 4 + i;
+        if month != previous && months.len() <= position && position + 3 <= 4 + weeks {
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            if let Some(label) = month.and_then(|m| MONTHS.get(m.saturating_sub(1))) {
+                months.push_str(&" ".repeat(position - months.len()));
+                months.push_str(label);
+            }
+        }
+        previous = month;
+    }
+    writeln!(out, "{months}")?;
+    for (offset, name) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        .iter()
+        .enumerate()
+    {
+        write!(out, "{name} ")?;
+        for week in (start..=end).step_by(7) {
+            let day = week + offset as i64;
+            let cell = if day < first || day > last {
+                ' '
+            } else {
+                let level = shades
+                    .binary_search_by_key(&day, |entry| entry.0)
+                    .map_or(0, |index| shades[index].1);
+                ['·', '░', '▒', '▓', '█'][level]
+            };
+            write!(out, "{cell}")?;
+        }
+        writeln!(out)?;
+    }
+    writeln!(out, "    less ·░▒▓█ more")
+}
+
 fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result<()> {
     let stats = &report.stats;
     let limit = usize::from(args.limit);
     let start = date(report.from_ms);
     let last = date((report.to_ms_exclusive - 1).max(report.from_ms));
     writeln!(out, "Usage · {} · {start} to {last} UTC", report.scope)?;
+    if !(args.models || args.tools || args.cost || args.full) {
+        let width = if io::stdout().is_terminal() {
+            crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns))
+        } else {
+            80
+        };
+        calendar(out, report, width)?;
+    }
     writeln!(
         out,
         "Sessions {} · Subagents {} · Active days {}",
         stats.sessions, stats.subagents, stats.active_days
+    )?;
+    let best = streak(&stats.activity);
+    writeln!(
+        out,
+        "Primary prompts {} · Reply days {} · Best streak {best} {}",
+        stats.primary_prompts,
+        stats.activity.len(),
+        if best == 1 { "day" } else { "days" },
     )?;
     writeln!(
         out,
@@ -261,6 +413,37 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_bounds_long_ranges_without_clipping_the_best_streak() {
+        let report = Report {
+            scope: "project",
+            from_ms: 0,
+            to_ms_exclusive: 701 * DAY,
+            stats: Stats {
+                activity: vec![(0, 21), (1, 22), (2, 23), (700, 2)],
+                ..Stats::default()
+            },
+        };
+        for width in [8, 19, 20, 31, 32, 57, 80, 500] {
+            let mut bytes = Vec::new();
+            calendar(&mut bytes, &report, width).unwrap();
+            let shown = String::from_utf8(bytes).unwrap();
+            assert!(shown
+                .lines()
+                .all(|line| line.chars().count() <= width.min(57)));
+            if width < 20 {
+                assert!(shown.is_empty());
+            } else {
+                let weeks = (width - 4).min(53);
+                assert!(shown.contains(&format!("last {weeks}")));
+                let thursday = shown.lines().find(|row| row.starts_with("Thu ")).unwrap();
+                assert_eq!(thursday.chars().count(), 4 + weeks);
+                assert!(thursday.ends_with('░'));
+                assert_eq!(streak(&report.stats.activity), 3);
+            }
+        }
+    }
 
     #[test]
     fn cancelled_tools_count_as_calls_but_have_no_success_rate() {

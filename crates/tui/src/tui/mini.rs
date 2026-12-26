@@ -186,6 +186,7 @@ impl Surface {
     fn eligible(&self, state: &AppState, size: Size) -> bool {
         self.home(state)
             && !state.terminals.visible()
+            && state.pip.is_none()
             && !self.review
             && !state.mini_inspect
             && !state.mini_shell_review

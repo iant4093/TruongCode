@@ -1,5 +1,6 @@
 //! Terminal-native image previews. Use RGB half-block cells over the theme
 //! surface rather than handing untrusted input to a terminal graphics protocol.
+pub(super) mod pip;
 use super::{
     centered_rect, modal_block, truncate_display, Clear, Color, Frame, Line, Modifier, Paragraph,
     Rect, Span, Style, Text, Theme,
@@ -86,6 +87,7 @@ fn panel_rows(
     if menu.video() {
         rows.extend([
             ("Space", "Play or pause video (starts muted)".to_owned()),
+            ("P", "Picture in picture after playback starts".to_owned()),
             ("Shift+← →", "Seek five seconds in Fit view".to_owned()),
             ("0 – 9", "Jump to 0 – 90%".to_owned()),
             ("L", "Toggle repeat".to_owned()),
@@ -134,6 +136,7 @@ pub(super) fn render_browser(
     menu: &MediaViewer,
     theme: &Theme,
     state: &AppState,
+    dock: bool,
 ) -> Option<PanelFrame> {
     let item = menu.item()?;
     let mouse = state.view.mouse_capture;
@@ -158,6 +161,7 @@ pub(super) fn render_browser(
     let width = usize::from(inner.width);
     let mut page = PanelFrame {
         screen: area.as_size(),
+        dock: dock && menu.video() && menu.motion.frame().is_some(),
         dialog: rect,
         page: usize::from(inner.height - 1),
         last: 0,
@@ -261,7 +265,8 @@ pub(super) fn render_browser(
     } else if menu.video() {
         let label = menu.motion.video_label();
         let hint = if matches!(menu.preview, Preview::Ready(_)) {
-            format!("{label} · 0–9 jump · , . step · ? controls")
+            let dock = if page.dock { "P PiP · " } else { "" };
+            format!("{label} · {dock}0–9 jump · , . step · ? controls")
         } else {
             let action = if matches!(item.source, Source::Staged(_)) {
                 "Del to detach"

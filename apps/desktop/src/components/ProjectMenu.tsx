@@ -6,7 +6,7 @@
 // `Open folder…` for the existing workspace dialog.
 //
 // Keyboard: the menu focuses the checked scope row on open (All projects or
-// the current project), ArrowUp/ArrowDown/Home/End move between rows,
+// the current project), arrows, Home, End, paging or typing move between rows,
 // Enter/Space activates, Esc closes and returns focus to the trigger, Tab
 // closes. Clicking outside or moving focus out also
 // dismisses it. The portal lives on `document.body`, so the 208px sidebar can
@@ -18,6 +18,7 @@ import { createPortal } from 'react-dom';
 import { Check, FolderOpen, Folders, GitBranch } from 'lucide-react';
 import type { ProjectDto } from '../contract';
 import type { ProjectNames } from '../lib/projectNames';
+import { useProjectMenuNavigation } from '../lib/projectMenuNavigation';
 import { placePopover } from '../lib/popover';
 import { projectMenuEntries, projectMenuMeta, type ProjectMenuEntry } from '../lib/projects';
 import type { SidebarScope } from '../lib/sidebarProjects';
@@ -56,17 +57,13 @@ export function ProjectMenu({
   onClose: () => void;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
-  const focusedItem = useRef<HTMLElement | null>(null);
-  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const callbacks = useRef({ onClose });
   callbacks.current.onClose = onClose;
   const [now] = useState(() => Date.now());
   const [position, setPosition] = useState<CSSProperties>({});
   const entries = useMemo(() => projectMenuEntries(projects, currentPath), [projects, currentPath]);
-  // T62: the All-projects row sits at index 0 when present; project rows and
-  // the trailing actions shift down by one for focus/arrow navigation.
+  const navigation = useProjectMenuNavigation(menuRef, entries, locked);
   const allRow = onSelectAll !== undefined;
-  const projectOffset = allRow ? 1 : 0;
 
   // Fixed positioning against the trigger rect, clamped inside the viewport
   // and flipped upward when the composer trigger has no room below.
@@ -101,30 +98,11 @@ export function ProjectMenu({
   // rail is showing all projects, otherwise the active project. Falls back to
   // the first enabled row, or the menu itself when everything is disabled.
   useEffect(() => {
-    const currentIndex = entries.findIndex((entry) => entry.current);
-    const checkedIndex =
-      allRow && scope === 'all'
-        ? 0
-        : projectOffset + (currentIndex >= 0 ? currentIndex : 0);
-    const target = itemRefs.current[checkedIndex] ?? itemRefs.current[0] ?? null;
-    if (target && !target.disabled) {
-      target.focus();
-    } else {
-      menuRef.current?.focus();
-    }
-    // Only on mount: the menu is mounted fresh for each open.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Reordering keyed rows can momentarily drop keyboard focus to the
-  // document. A withdrawn project must never transfer Enter to a different
-  // workspace, so park focus on the menu until the next navigation key.
-  useLayoutEffect(() => {
-    const item = focusedItem.current;
-    if (!item || document.activeElement !== document.body) return;
-    const target = item.isConnected && !item.matches(':disabled') ? item : menuRef.current;
+    const menu = menuRef.current;
+    const target = menu?.querySelector<HTMLButtonElement>('button[aria-checked="true"]:enabled') ??
+      menu?.querySelector<HTMLButtonElement>('button:enabled') ?? menu;
     target?.focus();
-  }, [entries, locked]);
+  }, []);
 
   // Click-away, focus-out and Escape. Pointer-down on the trigger itself is
   // ignored so the trigger's own click handler can toggle the menu closed.
@@ -144,7 +122,7 @@ export function ProjectMenu({
       }
     };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       event.stopPropagation();
       callbacks.current.onClose();
@@ -162,39 +140,11 @@ export function ProjectMenu({
     };
   }, [anchor]);
 
-  const enabledItems = (): HTMLButtonElement[] =>
-    itemRefs.current.filter(
-      (item): item is HTMLButtonElement => item !== null && !item.disabled,
-    );
-
   function handleMenuKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault();
-      const items = enabledItems();
-      if (items.length === 0) return;
-      const active =
-        document.activeElement instanceof HTMLButtonElement
-          ? items.indexOf(document.activeElement)
-          : -1;
-      const step = event.key === 'ArrowDown' ? 1 : -1;
-      const next = active < 0 ? 0 : (active + step + items.length) % items.length;
-      items[next]?.focus();
-      return;
-    }
-    if (event.key === 'Home' || event.key === 'End') {
-      event.preventDefault();
-      const items = enabledItems();
-      const target = event.key === 'Home' ? items[0] : items[items.length - 1];
-      target?.focus();
-      return;
-    }
-    if (event.key === 'Tab') {
-      event.preventDefault();
-      callbacks.current.onClose();
-      if (anchor.isConnected) {
-        anchor.focus();
-      }
-    }
+    if (event.key !== 'Tab') return navigation.onKeyDown(event);
+    event.preventDefault();
+    callbacks.current.onClose();
+    if (anchor.isConnected) anchor.focus();
   }
 
   function choose(entry: ProjectMenuEntry) {
@@ -209,17 +159,15 @@ export function ProjectMenu({
       className="project-menu"
       role="menu"
       aria-label="Projects"
+      aria-description="Type a project name or path, or use arrows, Page Up and Page Down. Enter opens the focused item."
       tabIndex={-1}
       style={position}
-      onFocus={(event) => { focusedItem.current = event.target; }}
+      {...navigation}
       onKeyDown={handleMenuKeyDown}
     >
       {allRow && (
         <>
           <button
-            ref={(node) => {
-              itemRefs.current[0] = node;
-            }}
             type="button"
             role="menuitemradio"
             aria-checked={scope === 'all'}
@@ -256,12 +204,9 @@ export function ProjectMenu({
         {entries.length === 0 ? (
           <p className="project-menu-empty">No recent projects yet.</p>
         ) : (
-          entries.map((entry, index) => (
+          entries.map((entry) => (
             <button
               key={entry.path}
-              ref={(node) => {
-                itemRefs.current[projectOffset + index] = node;
-              }}
               type="button"
               role="menuitemradio"
               aria-checked={scope === 'current' && entry.current}
@@ -292,9 +237,6 @@ export function ProjectMenu({
       </div>
       <div className="project-menu-separator" role="separator" />
       <button
-        ref={(node) => {
-          itemRefs.current[projectOffset + entries.length] = node;
-        }}
         type="button"
         role="menuitem"
         className="project-menu-item project-menu-open"
@@ -314,9 +256,6 @@ export function ProjectMenu({
       </button>
       {onOpenWorktrees && (
         <button
-          ref={(node) => {
-            itemRefs.current[projectOffset + entries.length + 1] = node;
-          }}
           type="button"
           role="menuitem"
           className="project-menu-item project-menu-worktrees"

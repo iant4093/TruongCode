@@ -206,3 +206,21 @@ async fn desktop_plan_cannot_select_a_hidden_browser_mutation() {
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn intermediate_desktop_models_have_room_for_a_reply_after_all_browser_schemas() {
+    let mut probes = Vec::new();
+    for window in [12289, 14336, 16384, 24576] {
+        let request = first_payload(window, AgentMode::Build).await;
+        let reply = request["max_tokens"].as_u64().unwrap();
+        assert!(offered(&request, "read").is_some());
+        let count = request["tools"].as_array().unwrap().len();
+        assert!(offered(&request, EXTRA).is_some());
+        assert!(offered(&request, "select_tools").is_none());
+        assert!(count >= 35);
+        probes.push((window, count, request.to_string().len(), reply));
+    }
+    assert!(probes.iter().all(|p| p.3 == 1024), "{probes:?}");
+    assert!(probes[0].2 < probes[3].2);
+    assert!(probes.iter().all(|p| p.1 == probes[3].1));
+}

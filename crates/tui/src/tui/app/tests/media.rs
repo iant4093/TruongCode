@@ -4,6 +4,8 @@ use crossterm::event::KeyEventKind;
 use opencode_core::message::ToolResultImage;
 use opencode_core::permission::{PermissionAction, PermissionRequest};
 
+mod pip;
+
 // Gallery and prompt tests share the production decoder quota. Isolate
 // their runtimes so the tests cannot starve one another under parallel CI.
 static MEDIA_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

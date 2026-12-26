@@ -4,7 +4,7 @@ use opencode_core::ProviderKind;
 use opencode_storage::stats::{Stats, ToolCounts, Usage};
 use std::collections::{HashMap, HashSet};
 
-use crate::cli::stats::{outcome_text, tool_line, DAY};
+use crate::cli::stats::{levels, outcome_text, streak, tool_line, DAY};
 use crate::runtime::Runtime;
 
 pub(super) struct Labels {
@@ -31,37 +31,6 @@ fn money(usd: f64) -> String {
     } else {
         "unavailable".into()
     }
-}
-
-fn streak(activity: &[(i64, u64)]) -> usize {
-    let mut streak = 0;
-    let mut best = 0;
-    let mut prev = None;
-    for &(day, _) in activity {
-        streak = if day.checked_sub(1) == prev {
-            streak + 1
-        } else {
-            1
-        };
-        best = best.max(streak);
-        prev = Some(day);
-    }
-    best
-}
-
-// Rank distinct daily totals once in the background. Equal days get equal
-// shades, and a high-activity outlier cannot wash out the entire calendar.
-fn levels(activity: &[(i64, u64)]) -> Vec<(i64, usize)> {
-    let mut counts: Vec<_> = activity.iter().map(|(_, count)| *count).collect();
-    counts.sort_unstable();
-    counts.dedup();
-    activity
-        .iter()
-        .map(|(day, count)| {
-            let rank = counts.partition_point(|n| n <= count);
-            (*day, (4 * rank).div_ceil(counts.len()))
-        })
-        .collect()
 }
 
 fn model_line(display: &str, usage: &Usage) -> String {
@@ -180,16 +149,17 @@ impl Labels {
             .saturating_add(totals.output_tokens);
         let streak = streak(&stats.activity);
         let metrics = format!(
-            "Sessions {} · Workers {} · Active days {} · Best streak {streak} {}",
+            "Sessions {} · Workers {} · Active days {} · Reply days {} · Best streak {streak} {}",
             stats.sessions,
             stats.subagents,
+            stats.active_days,
             stats.activity.len(),
             if streak == 1 { "day" } else { "days" }
         );
         let mut summary = vec![
             format!(
-                "User messages {} · Replies {} · Steps {} · Tool calls {}",
-                stats.user_messages, stats.assistant_messages, totals.steps, stats.tool_calls
+                "Primary prompts {} · User messages {} · Replies {} · Steps {} · Tool calls {}",
+                stats.primary_prompts, stats.user_messages, stats.assistant_messages, totals.steps, stats.tool_calls
             ),
             format!(
                 "Reported input {} · Output {} · Cache {} read · {} written",
@@ -258,6 +228,32 @@ impl Labels {
 mod tests {
     use super::*;
     use opencode_storage::stats::{ModelUsage, ToolUsage};
+
+    #[test]
+    fn unanswered_days_and_worker_prompts_are_distinct_in_terminal_totals() {
+        let report = Labels {
+            models: HashMap::new(),
+            tools: HashSet::new(),
+        }
+        .summarize(
+            Stats {
+                sessions: 1,
+                subagents: 1,
+                user_messages: 3,
+                primary_prompts: 2,
+                assistant_messages: 1,
+                active_days: 2,
+                activity: vec![(0, 1)],
+                ..Stats::default()
+            },
+            0,
+            2 * DAY,
+        );
+        assert!(report
+            .metrics
+            .contains("Active days 2 · Reply days 1 · Best streak 1 day"));
+        assert!(report.summary[0].contains("Primary prompts 2 · User messages 3"));
+    }
 
     #[test]
     fn goal_checks_only_still_show_up_in_history_without_disclosing_model_ids() {

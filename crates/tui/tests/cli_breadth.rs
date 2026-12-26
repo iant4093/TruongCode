@@ -614,6 +614,7 @@ fn help_and_parse_cover_every_new_subcommand() {
             json: true,
             full: false,
             search: Some("login bug".to_owned()),
+            search_offset: None,
             limit: Some(5),
         }))
     );

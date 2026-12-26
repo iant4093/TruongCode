@@ -141,6 +141,44 @@ fn ceiling(model: &ModelSpec, request: &CompletionRequest) -> u32 {
     configured.min(requested).min(MAX_OUTPUT)
 }
 
+/// A brand-new text conversation has no earlier turns to summarize. Do
+/// not open a one-token stream when just the required text already fills
+/// the estimated context. Never predict a provider rejection based on the
+/// size of replay, media, tool schemas, or a measured earlier prompt.
+pub(super) fn initial_limit(
+    request: &CompletionRequest,
+    model: &ModelSpec,
+    adapter: &str,
+    requested: u32,
+) -> Option<String> {
+    if adapter != "openai_compat"
+        || !matches!(model.context_window, 1..=12288)
+        || request.max_tokens != 1
+        || requested == 1
+        || model.max_output == 1
+    {
+        return None;
+    }
+    let [user] = request.messages.as_slice() else {
+        return None;
+    };
+    if user.role != Role::User
+        || user
+            .parts
+            .iter()
+            .any(|part| !matches!(part, MessagePart::Text { .. }))
+    {
+        return None;
+    }
+    let instructions = tokens(units(&request.system_prompt));
+    let prompt = messages(&request.messages);
+    let window = model.context_window;
+    if instructions.saturating_add(prompt) < u64::from(window.saturating_sub(1)) {
+        return None;
+    }
+    Some(format!("The {window}-token context leaves no room for a useful reply. The instructions need about {instructions} tokens and the message needs about {prompt}. The prompt was saved locally. Choose a model with a larger context or shorten the message or project instructions and retry."))
+}
+
 /// The returned header belongs only to a completed step. A pre-stream repair
 /// must not replace the last successful measurement with a rejected request.
 pub(super) fn fit_step(
@@ -468,6 +506,44 @@ mod tests {
             "id":"model","provider":"mock","context_window":context_window,"max_output":max_output
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn initial_limit_checks_only_mandatory_text_with_an_unintended_one_token_reply() {
+        let mut req = request(vec![row(
+            12,
+            Role::User,
+            vec![MessagePart::text("content ".repeat(2200))],
+        )]);
+        let m = model(4096, 1024);
+        req.max_tokens = 1;
+        let limit = |req: &CompletionRequest| initial_limit(req, &m, "openai_compat", 1024);
+        assert!(limit(&req).is_some());
+        assert!(initial_limit(&req, &m, "openai_compat", 1).is_none());
+        assert!(initial_limit(&req, &model(4096, 1), "openai_compat", 1024).is_none());
+        for adapter in ["anthropic", "openai_responses", "google"] {
+            assert!(initial_limit(&req, &m, adapter, 1024).is_none());
+        }
+        for window in [0, 16384] {
+            assert!(initial_limit(&req, &model(window, 4096), "openai_compat", 4096).is_none());
+        }
+        req.max_tokens = 2;
+        assert!(limit(&req).is_none());
+        req.max_tokens = 1;
+        req.messages
+            .push(row(13, Role::Assistant, vec![MessagePart::text("reply")]));
+        assert!(limit(&req).is_none());
+        req.messages.pop();
+        req.messages[0]
+            .parts
+            .push(MessagePart::image("image/png", "tiny", None));
+        assert!(limit(&req).is_none());
+        req.messages[0].parts = vec![MessagePart::text("question")];
+        req.tools
+            .push(ToolDefinition::new("test", "test ".repeat(6000), json!({})));
+        assert!(limit(&req).is_none());
+        req.system_prompt = "directions ".repeat(1700);
+        assert!(limit(&req).is_some());
     }
 
     #[test]

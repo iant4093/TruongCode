@@ -1,5 +1,8 @@
 //! Decode only approved snapshots, off the terminal event loop.
 //! A fast sequence of arrow keys coalesces into the most recent selection.
+#[path = "media_host/pip.rs"]
+mod pip;
+
 use super::{Background, Host, NoticeKind, Overlay, Uuid};
 use crate::tui::{
     media::{Item, MediaAction, Preview, Source},
@@ -404,6 +407,9 @@ impl Host {
     }
 
     pub(super) fn advance_media(&mut self, now: Instant) -> bool {
+        if self.state.pip.is_some() {
+            return self.refresh_pip(now, false) || self.state.advance_animation(now);
+        }
         !self.recording_current(now, false) || self.state.advance_animation(now)
     }
 
@@ -459,7 +465,7 @@ impl Host {
     // Only a physical key on a painted preview can request animation.
     // Neither a synthetic effect nor opening a gallery starts playback.
     pub(super) fn animation_key(&mut self, key: KeyEvent) -> bool {
-        if self.pixel_key(key) {
+        if self.pip_key(key) || self.pixel_key(key) {
             return true;
         }
         let Overlay::Media(menu) = &self.state.overlay else {

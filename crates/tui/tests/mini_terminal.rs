@@ -4,6 +4,8 @@
 
 #[path = "support/mcp_form.rs"]
 mod mcp_form;
+#[path = "support/silent_video.rs"]
+mod silent_video;
 mod support;
 
 use opencode_core::{normalize_path, Message, Role};
@@ -1263,6 +1265,61 @@ fn terminal_context_completion_requires_distinct_choice_review_and_permission() 
             "Read this file?",
         ] {
             assert!(!public.contains(secret), "{secret}");
+        }
+    }
+}
+
+#[test]
+fn terminal_file_picker_keeps_viable_suffixes_and_inserts_original_names() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--quiet", "--no-replay"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            None,
+        );
+        let project = root.path().join("project");
+        let files = [
+            ("me", "docs/README.md"),
+            ("pha", "src/alpha-parser.rs"),
+            ("äpf", "src/Äpfel.rs"),
+        ];
+        for (_, path) in files {
+            let file = project.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "PRIVATE_PICKER_PAYLOAD").unwrap();
+        }
+        let mut term = Pty::attach(cmd, false);
+        term.wait(if mini { "Type to edit" } else { "\x1b[?25h" });
+        let mut screen = WorkbenchScreen::new();
+        let mut draft = String::from("inspect ");
+        term.send(draft.as_bytes());
+        for (query, path) in files {
+            term.send(format!("@{query}").as_bytes());
+            screen.check(
+                &mut term,
+                &[&format!("{draft}@{query}"), &format!("▸ {path}")],
+                &["Searching workspace"],
+            );
+            term.send(b"\t");
+            draft.push_str(path);
+            screen.check(&mut term, &[&draft], &["permission required", "▸ "]);
+            draft.push(' ');
+        }
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_PICKER_PAYLOAD"));
+        let primary = Pty::primary(&term.bytes);
+        for (_, path) in files {
+            assert!(!primary.contains(path), "{path}");
         }
     }
 }
@@ -3799,6 +3856,87 @@ fn reviewed_git_file_stays_private_and_editable_in_both_terminal_layouts() {
         ] {
             assert!(!public.contains(private), "{private}");
         }
+    }
+}
+
+#[test]
+fn terminal_movie_pip_keeps_saved_playback_and_typing_on_the_private_screen() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let args: &[&str] = if mini {
+            &[
+                "mini",
+                "--scrollback",
+                "--color=always",
+                "--replay-limit",
+                "2",
+            ]
+        } else {
+            &["tui", "--color=always"]
+        };
+        let cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        db.append_message(&Message::new(
+            row.id,
+            Role::User,
+            vec![opencode_core::MessagePart::recording(
+                "video/mp4",
+                silent_video::CLIP,
+                Some("PRIVATE_MOVIE.mp4".into()),
+            )],
+            row.created_at + 4,
+        ))
+        .unwrap();
+        drop(db);
+        let mut term = Pty::attach(cmd, false);
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        term.send(b"/media\r");
+        term.wait("Space play");
+        term.wait("\x1b[?25l");
+        term.send(b" ");
+        term.wait("P PiP");
+        term.wait("\x1b[?25l");
+        term.send(b"p");
+        // The empty composer and the absence of staged files make this
+        // chat otherwise eligible for the native Mini footer.
+        term.wait_for_draft_frame("Shift+F7 Close");
+        term.send(b"\x1b[200~PRIVATE_TYPING\x1b[201~");
+        term.wait_for_draft_frame("PRIVATE_TYPING");
+        term.send(b"\x1b[17;2~");
+        term.wait("Attachments");
+        term.wait("P PiP");
+        term.wait("\x1b[?25l");
+        term.send(b"p");
+        term.wait_for_draft_frame("Shift+F7 Close");
+        term.set_geometry(31, 122);
+        term.send(b"x");
+        term.wait_for_draft_frame("PRIVATE_TYPINGx");
+        term.resize(32, 124);
+        term.wait_for_draft_frame("PRIVATE_TYPING");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in ["PiP", "Shift+F7", "PRIVATE_TYPING", "PRIVATE_MOVIE", "▀"] {
+            assert!(!public.contains(hidden), "{hidden}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("AAAAIGZ0"));
     }
 }
 

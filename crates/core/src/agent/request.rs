@@ -13,6 +13,7 @@ use super::runner::AgentRunnerConfig;
 use super::view::provider_visible_messages;
 
 mod compact;
+pub(super) use compact::shorten as shorten_stock_help;
 
 /// Build the provider request for one step from the full conversation history.
 ///

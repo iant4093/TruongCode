@@ -1,7 +1,7 @@
 // Keep the tree mounted independently so filtering never changes a folder's
 // expansion, roving focus or scroll offset. This component is scoped to one
 // workspace by FilesPanel, including the results shown during a refresh.
-import { useEffect, useId, useLayoutEffect, useMemo, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import { FileText, Loader2, RefreshCw, Search, X } from 'lucide-react';
 import { fileActionKeys, fileActionsKey, type FileGitBadge } from '../lib/fileTreeGit';
@@ -10,6 +10,7 @@ import type { ContextMenuItem } from './ContextMenu';
 import { useFileMention } from './FileMention';
 import { focusFilterField } from '../lib/filterField';
 import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
+import { useFileFilterNavigation, validFileResults } from '../lib/fileFilterNavigation';
 import type { WorkspaceFileMatch } from '../contract';
 import { describeError, pluralize } from '../lib/format';
 import { quickOpenEmptyLabel } from '../lib/files';
@@ -37,6 +38,7 @@ export function FileTreeFilter({
   onOpenFile,
   workspace,
   prepareMention,
+  current,
   onMenu,
 }: {
   gitFiles?: ReadonlyMap<string, FileGitBadge>;
@@ -52,6 +54,7 @@ export function FileTreeFilter({
   onOpenFile: (path: string) => void;
   workspace?: string;
   prepareMention?: PrepareFileMention;
+  current?: () => boolean;
   onMenu: (event: MouseEvent<HTMLDivElement> | KeyboardEvent<HTMLInputElement>, file: WorkspaceFileMatch,
     mention?: ContextMenuItem | null, option?: HTMLElement) => void;
 }) {
@@ -59,7 +62,8 @@ export function FileTreeFilter({
   const query = value.trim();
   const [composing, setComposing] = useState(false);
   const [response, setResponse] = useState<FilterResponse | null>(null);
-  const [pickedPath, setPickedPath] = useState<string | null>(null);
+  const owner = useMemo(() => ({}), [workspace, query]);
+  const press = useRef<{ request: object | null; path: string } | null>(null);
   // Identity, including the refresh generation, invalidates the previous
   // answer even while debouncing, and even for A → B → A in the same root.
   const request = useMemo(
@@ -76,7 +80,8 @@ export function FileTreeFilter({
     }
     return searchFiles({
       workspace: request.workspace, query: request.query, delay: DEBOUNCE_MS, limit: RESULT_LIMIT,
-      result: files => setResponse({ request, files }),
+      result: files => setResponse(validFileResults(files, RESULT_LIMIT) ? { request, files } :
+        { request, files: [], error: 'The file list could not be verified. Retry to refresh it.' }),
       error: reason => setResponse({ request, files: [], error: describeError(reason) }),
     });
   }, [request, open, query, searchFiles]);
@@ -85,27 +90,26 @@ export function FileTreeFilter({
   const loading = response?.request !== request;
   const error = loading ? undefined : response?.error;
   const files = response && response.request.workspace === workspace ? response.files : [];
-  const index = Math.max(0, files.findIndex((file) => file.path === pickedPath));
+  const ready = visible && !loading && !composing && !error;
+  const navigation = useFileFilterNavigation(owner, files, ready);
+  const { index } = navigation;
   const optionId = (i: number) => listId + '-' + i;
-  const mentions = useFileMention(visible && !loading && !composing ? prepareMention : undefined,
+  const mentions = useFileMention(ready ? prepareMention : undefined,
     'files', workspace ?? '', request);
   const activeId = visible && !loading && files[index] ? optionId(index) : undefined;
   const reviewable = !!(activeId && onReview && gitFiles?.has(files[index].path));
 
-  useEffect(() => {
-    if (activeId) document.getElementById(activeId)?.scrollIntoView?.({ block: 'nearest' });
-  }, [activeId]);
-
-  function edit(next: string) {
-    if (next.trim() !== query) setPickedPath(null);
-    onChange(next);
+  function live() {
+    const field = inputRef.current;
+    return ready && field?.isConnected && field.value === value && !document.hidden &&
+      !field.closest('[hidden],[inert]') && (current?.() ?? true);
   }
 
-  function pick(file: WorkspaceFileMatch) {
-    if (loading || !visible) return;
-    setPickedPath(file.path);
+  function pick(i: number) {
+    if (!live()) return;
+    navigation.select(i);
     inputRef.current?.focus();
-    onOpenFile(file.path);
+    onOpenFile(files[i].path);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
@@ -113,22 +117,24 @@ export function FileTreeFilter({
       event.stopPropagation();
       return;
     }
-    if (activeId && fileActionsKey(event) && !event.defaultPrevented) {
+    if (event.defaultPrevented || !visible || event.altKey || event.ctrlKey || event.metaKey) return;
+    const { key } = event;
+    if (!event.shiftKey && ['ArrowDown', 'ArrowUp', 'PageUp', 'PageDown'].includes(key)) {
       event.preventDefault();
       event.stopPropagation();
-      const option = document.getElementById(activeId);
-      if (option && !event.repeat) onMenu(event, files[index], mentions.item(option, files[index].path), option);
+      if (live()) navigation.move(key);
       return;
     }
-    if (activeId && mentions.key(event, files[index].path)) return;
-    if (!visible || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    const direction = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
-    if (!direction && event.key !== 'Enter') return;
+    const actions = fileActionsKey(event);
+    if (!actions && key !== 'Enter') return;
+    const option = !event.repeat && live() && event.currentTarget === document.activeElement
+      ? navigation.target() : null;
+    if (option && mentions.key(event, files[index].path)) return;
     event.preventDefault();
     event.stopPropagation();
-    if (loading || !files.length) return;
-    if (direction) setPickedPath(files[(index + direction + files.length) % files.length].path);
-    else if (!event.repeat) pick(files[index]);
+    if (!option) return;
+    if (actions) onMenu(event, files[index], mentions.item(option, files[index].path), option);
+    else pick(index);
   }
 
   return (
@@ -142,7 +148,7 @@ export function FileTreeFilter({
           role="combobox"
           aria-label="Filter workspace files"
           placeholder="Filter files…"
-          title="Filter files by name or path (press / in the tree)"
+          title="Filter files by name or path. Use arrows or Page Up and Page Down to choose."
           autoComplete="off"
           autoCapitalize="off"
           spellCheck={false}
@@ -152,7 +158,7 @@ export function FileTreeFilter({
           aria-activedescendant={activeId}
           {...fileActionKeys(!!activeId && !!prepareMention, reviewable, !!activeId)}
           value={value}
-          onChange={(event) => edit(event.currentTarget.value)}
+          onChange={(event) => onChange(event.currentTarget.value)}
           onCompositionStart={() => setComposing(true)}
           onCompositionEnd={() => setComposing(false)}
           onBlur={() => setComposing(false)}
@@ -165,7 +171,7 @@ export function FileTreeFilter({
             aria-label="Clear file filter"
             title="Clear file filter (Esc)"
             onClick={() => {
-              edit('');
+              onChange('');
               inputRef.current?.focus();
             }}
           >
@@ -193,13 +199,15 @@ export function FileTreeFilter({
               ) : files.length === 0 ? quickOpenEmptyLabel(query)
                 : files.length === RESULT_LIMIT ? 'Top ' + RESULT_LIMIT + ' matches'
                 : pluralize(files.length, 'match', 'matches')}
+              {ready && files.length > 0 && index < 0 && ' · Use arrows to select a file'}
             </div>
           )}
           <div id={listId} role="listbox" className="files-tree files-filter-results"
+            ref={navigation.list} onScroll={navigation.onScroll}
             aria-label="Matching files" aria-busy={loading} onClickCapture={mentions.click}>
             {files.map((file, i) => {
               const selected = !loading && i === index;
-              const current = file.path === activePath;
+              const isOpen = file.path === activePath;
               const status = loading ? undefined : gitFiles?.get(file.path);
               return (
                 <div
@@ -208,26 +216,32 @@ export function FileTreeFilter({
                   role="option"
                   data-filter-path={file.path}
                   aria-selected={selected}
-                  aria-current={current || undefined}
+                  aria-current={isOpen || undefined}
                   aria-disabled={loading}
                   aria-label={status ? `${file.path}, ${status.label}` : file.path}
                   title={file.path}
-                  className={'files-row is-file' + (selected ? ' is-active' : '') + (current ? ' is-open' : '')}
+                  className={'files-row is-file' + (selected ? ' is-active' : '') + (isOpen ? ' is-open' : '')}
                   onPointerDown={(event) => {
-                    if (!(event.target as Element).closest('[data-files-review]')) mentions.start(event, file.path);
+                    press.current = { request: live() ? request : null, path: file.path };
+                    if (press.current.request && !(event.target as Element).closest('[data-files-review]')) {
+                      mentions.start(event, file.path);
+                    }
                   }}
                   onMouseDown={(event) => event.preventDefault()}
-                  onMouseMove={() => { if (!loading) setPickedPath(file.path); }}
+                  onMouseMove={event => navigation.hovered(event, i)}
                   onClick={(event) => {
+                    const down = press.current;
+                    press.current = null;
+                    if (!live() || (event.detail && down && (down.request !== request || down.path !== file.path))) return;
                     if (status && onReview && (event.target as Element).closest('[data-files-review]')) {
                       if (inputRef.current) onReview(file.path, inputRef.current);
-                    } else pick(file);
+                    } else pick(i);
                   }}
                   onContextMenu={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
-                    if (loading) return;
-                    setPickedPath(file.path);
+                    if (!live()) return;
+                    navigation.select(i);
                     onMenu(event, file, mentions.item(event.currentTarget, file.path));
                   }}
                 >

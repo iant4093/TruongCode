@@ -74,6 +74,22 @@ impl PartialEq for Audio {
 }
 
 impl Audio {
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(super) fn compact_label(&self) -> String {
+        if !available() {
+            "Silent".into()
+        } else if self.failed {
+            "Audio unavailable".into()
+        } else if self.enabled {
+            format!("Volume {}%", self.volume)
+        } else {
+            format!("Muted · {}%", self.volume)
+        }
+    }
+
     pub(super) fn label(&self) -> String {
         if !available() {
             return "Silent".into();

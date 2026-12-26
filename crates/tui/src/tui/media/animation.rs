@@ -89,7 +89,7 @@ impl Motion {
         );
     }
 
-    pub(in crate::tui) fn video_label(&self) -> String {
+    pub(in crate::tui) fn video_status(&self, compact: bool) -> Option<(bool, String, String)> {
         let Self::Loaded {
             clip,
             index,
@@ -99,9 +99,8 @@ impl Motion {
             audio,
         } = self
         else {
-            return self.label();
+            return None;
         };
-        let action = if deadline.is_some() { "pause" } else { "play" };
         let stamp = |n: usize| {
             let t: Duration = clip.frames.iter().take(n).map(|(_, delay)| *delay).sum();
             format!(
@@ -117,20 +116,46 @@ impl Motion {
             clip.frames.len()
         };
         let repeat = if *looping { " · Loop" } else { "" };
-        format!(
-            "Space {action} · {}/{} · {}{repeat}",
-            stamp(cursor),
-            stamp(clip.frames.len()),
-            if clip.audio.is_some() {
-                audio.label()
-            } else {
-                "Silent".into()
-            }
-        )
+        let sound = if clip.audio.is_none() {
+            "Silent".to_owned()
+        } else if compact {
+            audio.compact_label()
+        } else {
+            audio.label()
+        };
+        Some((
+            deadline.is_some(),
+            format!("{}/{}", stamp(cursor), stamp(clip.frames.len())),
+            format!("{sound}{repeat}"),
+        ))
+    }
+
+    pub(in crate::tui) fn video_label(&self) -> String {
+        let Some((playing, clock, sound)) = self.video_status(false) else {
+            return self.label();
+        };
+        let action = if playing { "pause" } else { "play" };
+        format!("Space {action} · {clock} · {sound}")
     }
 
     /// Return a decode ticket only for a new explicit play request.
     pub(in crate::tui) fn control(&mut self, key: char, now: Instant) -> Option<Arc<Uuid>> {
+        self.apply(key, now, true)
+    }
+
+    pub(super) fn pointer_control(&mut self, key: char, now: Instant) {
+        // A pointer may pause a soundtrack but can never open an output
+        // device. Resume with a physical key if sound was enabled.
+        if !matches!(self, Self::Loaded { .. })
+            || key == ' '
+                && matches!(self, Self::Loaded { deadline: None, audio, .. } if audio.enabled())
+        {
+            return;
+        }
+        self.apply(key, now, false);
+    }
+
+    fn apply(&mut self, key: char, now: Instant, physical: bool) -> Option<Arc<Uuid>> {
         match self {
             Self::Still | Self::Failed(_) if key == ' ' => {
                 let request = Arc::new(Uuid::new_v4());
@@ -198,7 +223,7 @@ impl Motion {
                     }
                     _ => {}
                 }
-                self.sync_audio(now, true);
+                self.sync_audio(now, physical);
                 None
             }
             _ => None,
@@ -299,6 +324,16 @@ impl AppState {
     }
 
     pub(in crate::tui) fn animation_deadline(&self) -> Option<Instant> {
+        if let Some(pip) = &self.pip {
+            // Recheck the chat even while paused or stopped on the last frame.
+            return Some(match &pip.viewer.motion {
+                Motion::Loaded {
+                    deadline: Some(next),
+                    ..
+                } => (*next).min(pip.check_at),
+                _ => pip.check_at,
+            });
+        }
         if !self.playable() {
             return None;
         }
@@ -312,6 +347,9 @@ impl AppState {
     }
 
     pub(in crate::tui) fn advance_animation(&mut self, now: Instant) -> bool {
+        if let Some(player) = &mut self.pip {
+            return player.viewer.motion.tick(now);
+        }
         if !self.playable() {
             return false;
         }

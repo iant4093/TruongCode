@@ -44,7 +44,7 @@ async fn interactive_turn(env: &CliEnv) {
     assert!(questions.try_recv().is_err() && secrets.try_recv().is_err());
 }
 
-async fn requests(window: u32, mode: &str, denied: bool) -> Vec<Value> {
+async fn local_project(window: u32, denied: bool) -> (CliEnv, MockCassetteServer, String, String) {
     let env = CliEnv::new();
     let cassette = env.root.path().join("local.jsonl");
     let first = json!({"status":200,"sse_frames":[
@@ -105,6 +105,12 @@ output_cost_per_mtok = 0.0
         )
         .unwrap();
     }
+    (env, server, key_name, catalog)
+}
+
+async fn requests(window: u32, mode: &str, denied: bool) -> Vec<Value> {
+    let (env, server, key_name, catalog) = local_project(window, denied).await;
+    let config = env.global_config_path();
     if mode == "interactive" {
         interactive_turn(&env).await;
     } else {
@@ -262,3 +268,6 @@ async fn small_local_models_keep_plan_and_project_denials() {
         assert!(!tools(&plan[0]).contains(&name));
     }
 }
+
+#[path = "oversize.rs"]
+mod oversize;

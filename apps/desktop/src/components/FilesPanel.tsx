@@ -166,6 +166,9 @@ function WorkspaceFiles({
   onReveal,
 }: FilesPanelProps) {
   const [filter, setFilter] = useState('');
+  // A shared dock may survive a session or agent change. Retire its search
+  // before displaying the new owner's controls, but retain tree expansion.
+  useLayoutEffect(() => setFilter(''), [statusScope]);
   const filterRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<WorkspaceFileMatch[]>([]);
   const [loading, setLoading] = useState(false);
@@ -651,6 +654,8 @@ function WorkspaceFiles({
         </div>
       )}
       <FileTreeFilter
+        key={statusScope}
+        current={canCopyPath}
         gitFiles={git?.files}
         onReview={review}
         inputRef={filterRef}

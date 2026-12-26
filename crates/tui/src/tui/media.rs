@@ -3,6 +3,7 @@
 pub(super) mod animation;
 pub(super) mod audio;
 pub(super) mod detail;
+pub(super) mod pip;
 mod pointer;
 pub(super) mod strip;
 mod view;
@@ -300,6 +301,7 @@ impl Panel {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct PanelFrame {
     pub(super) screen: Size,
+    pub(super) dock: bool,
     pub(super) dialog: Rect,
     pub(super) page: usize,
     pub(super) last: usize,

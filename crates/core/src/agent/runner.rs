@@ -2206,6 +2206,7 @@ impl AgentRunner {
                 });
             }
             let mut estimate = self.context_estimates.then(super::ContextEstimate::default);
+            let requested = request.max_tokens;
             let header = super::budget::fit_step(
                 &mut request,
                 &config.model,
@@ -2215,6 +2216,19 @@ impl AgentRunner {
                 assistant_id,
                 estimate.as_mut(),
             );
+            if steps == 1 && prompt.is_some() && history.len() == 1 && !omitted {
+                if let Some(message) = super::budget::initial_limit(
+                    &request,
+                    &config.model,
+                    config.provider.name(),
+                    requested,
+                ) {
+                    if config.cancel.is_cancelled() {
+                        return Ok(self.finish_turn(0, TurnStopReason::Cancelled, None));
+                    }
+                    return Err(self.abort_turn(0, AgentError::Config(message)));
+                }
+            }
             // Open the provider stream, racing cancellation so a stalled
             // provider cannot delay a cancelled turn.
             let events = config.events.clone();

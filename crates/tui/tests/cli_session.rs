@@ -333,6 +333,173 @@ fn full_ids_are_available_in_session_tables_and_search_without_changing_json() {
 }
 
 #[test]
+fn search_offsets_reach_older_chats_after_workspace_archive_worker_and_date_filters() {
+    use std::cmp::Reverse;
+
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let make = |workspace: &str, parent: Option<Uuid>, text: &str, time| {
+        let mut new = NewSession::new(workspace, "test").with_title(text);
+        new.parent_id = parent;
+        let id = repo.create_session(&new).unwrap().id;
+        repo.append_message(&Message::text(id, Role::User, text, time))
+            .unwrap();
+        id
+    };
+    for i in 0..502 {
+        make(&key, None, &format!("common-{i:04}"), 86_400_000);
+    }
+    // The search tie breaker is UUID order, independent of SQLite row order.
+    let mut ordered = repo.list_sessions_for_workspace(&key, None).unwrap();
+    ordered.sort_by_key(|row| (Reverse(row.updated_at), Reverse(row.created_at), row.id));
+    let oldest = &ordered[501];
+    let needle = &oldest.title;
+    let archived = make(&key, None, needle, 86_400_000);
+    repo.set_session_archived(archived, true).unwrap();
+    make(&key, Some(oldest.id), needle, 86_400_000);
+    make("private-elsewhere", None, needle, 86_400_000);
+    make(&key, None, needle, 172_800_000);
+    let search = |query: &str, flags: &[&str]| {
+        lab.run(
+            &[
+                &[
+                    "session",
+                    "list",
+                    "--until",
+                    "1970-01-02",
+                    "--search",
+                    query,
+                ][..],
+                flags,
+            ]
+            .concat(),
+        )
+    };
+    let first = search(needle, &["--json", "-n", "1"]);
+    assert!(first.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first.stdout).unwrap(),
+        json!([])
+    );
+    let hint = String::from_utf8(first.stderr).unwrap();
+    assert!(
+        hint.contains("500 of the active chats in this workspace")
+            && hint.contains("--search-offset 500")
+    );
+    assert!(!hint.contains(needle) && !hint.contains("private") && !hint.contains(&key));
+    let human = search(needle, &[]);
+    assert_eq!(human.stdout, b"No matches in this search batch.\n");
+    assert_eq!(human.stderr, hint.as_bytes());
+    let next = search(needle, &["--format", "json", "--search-offset", "500"]);
+    assert!(next.status.success() && next.stderr.is_empty());
+    let rows: Vec<Value> = serde_json::from_slice(&next.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], json!(oldest.id));
+    assert_eq!(rows[0]["title_matches"], 0);
+    assert_eq!(rows[0]["message_matches"], 1);
+
+    for sort in ["relevance", "updated"] {
+        let output = search("common", &["--json", "--sort", sort, "--limit", "1"]);
+        let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], json!(ordered[0].id));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--search-offset 500"));
+        let next = search(
+            "common",
+            &["--json", "--sort", sort, "--search-offset", "500"],
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&next.stdout).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], json!(ordered[500].id));
+        assert_eq!(rows[1]["id"], json!(oldest.id));
+    }
+
+    let global = lab.run(&[
+        "sessions",
+        "--search",
+        "common",
+        "--search-offset",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&global.stdout)
+            .unwrap()
+            .len(),
+        50
+    );
+    let hint = String::from_utf8(global.stderr).unwrap();
+    assert!(hint.contains("across projects") && hint.contains("--search-offset 502"));
+    let end = search(needle, &["--archived", "--search-offset", "1", "--json"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&end.stdout).unwrap(),
+        json!([])
+    );
+    assert!(String::from_utf8_lossy(&end.stderr).contains("No more archived chats"));
+    let past = search(
+        needle,
+        &["--search-offset", &usize::MAX.to_string(), "--json"],
+    );
+    assert!(past.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&past.stdout).unwrap(),
+        json!([])
+    );
+    assert!(String::from_utf8_lossy(&past.stderr).contains("smaller --search-offset"));
+}
+
+#[test]
+fn search_offsets_resume_after_the_actual_transcript_budget() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let older = seed(&repo, &key, None);
+    let large = repo.create_session(&NewSession::new(&key, "test")).unwrap();
+    // Fill the 8 MB projection allowance within a single chat.
+    let mut parts = vec![MessagePart::text("x".repeat(16_000)); 500];
+    parts.push(MessagePart::text("private prompt"));
+    repo.append_message(&Message::new(large.id, Role::User, parts, 100))
+        .unwrap();
+    repo.update_session_title(large.id, "large").unwrap();
+    let args = ["session", "list", "--search", "prompt", "--json"];
+    let first = lab.run(&args);
+    assert!(first.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first.stdout).unwrap(),
+        json!([])
+    );
+    let hint = String::from_utf8(first.stderr).unwrap();
+    assert!(hint.contains("last chat may be incomplete") && hint.contains("--search-offset 1."));
+    assert!(!hint.contains("private") && !hint.contains("prompt"));
+    let second = lab.run(&[args.as_slice(), &["--search-offset", "1"]].concat());
+    assert!(second.status.success() && second.stderr.is_empty());
+    let rows: Vec<Value> = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], json!(older));
+}
+
+#[test]
+fn search_offsets_are_documented_and_require_a_query_with_both_aliases() {
+    let lab = Lab::new();
+    for command in [&["sessions"][..], &["session", "list"]] {
+        let help = lab.run(&[command, &["--help"]].concat());
+        let text = String::from_utf8(help.stdout).unwrap();
+        assert!(text.contains("--search-offset") && text.contains("up to 500"));
+        assert!(!text.contains("plain list: all by default"));
+        for invalid in [
+            &["--search-offset", "1"][..],
+            &["--search", "abc", "--search-offset", "-1"],
+        ] {
+            let output = lab.run(&[command, invalid].concat());
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+        }
+    }
+    assert!(!database_path(&lab.paths).exists());
+}
+
+#[test]
 fn session_list_retains_sessions_search_and_limit_behavior() {
     let lab = Lab::new();
     let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();

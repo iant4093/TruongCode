@@ -136,6 +136,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    state.check_pip(frame.area().as_size());
     if state.terminals.exclusive(frame.area()) {
         state.terminals.paint(frame, state.monochrome());
         super::theme::colors::finish(frame, state.monochrome());
@@ -722,6 +723,13 @@ fn draw_chat(
     }
     state.question_page = prior_question;
     let (viewport, modals) = draw_frame(frame, state, true);
+    if let Some(player) = &mut state.pip {
+        if let Some(frame) = modals.pip {
+            player.bind(frame);
+        } else {
+            state.close_pip();
+        }
+    }
     if let Overlay::Media(menu) = &mut state.overlay {
         menu.frame = modals.media;
         if let Some(frame) = menu.frame {
@@ -888,6 +896,7 @@ struct Viewport {
 #[derive(Default)]
 struct ModalLayout {
     media: Option<super::media::PanelFrame>,
+    pip: Option<super::media::pip::Paint>,
     question: Option<QuestionPage>,
     question_pointer: QuestionPointer,
     steer_visible: bool,
@@ -936,6 +945,7 @@ fn draw_frame(
             None,
             ModalLayout {
                 media: None,
+                pip: None,
                 question: None,
                 question_pointer: Default::default(),
                 steer_visible: false,
@@ -1029,6 +1039,15 @@ fn draw_frame(
     } else {
         None
     };
+    let dock = interactive
+        && matches!(&state.overlay, Overlay::Media(menu) if menu.video() && !menu.removing())
+        && media::pip::fits(transcript_area)
+        && state.pip_allowed();
+    let pip = if interactive {
+        media::pip::draw(frame, state, &mut transcript_area, &theme)
+    } else {
+        None
+    };
     let content = transcript_content(transcript_area, state);
     let width = usize::from(content.width).max(1);
     let preview = super::find::Preview::new(state, width);
@@ -1063,7 +1082,8 @@ fn draw_frame(
     let background_hint = render_footer(frame, footer_area, state, &theme);
     let (file_path, completion_labels) =
         render_completion_popups(frame, area, composer_area, state, &theme);
-    let mut modals = render_modal_overlays(frame, area, state, &theme, width);
+    let mut modals = render_modal_overlays(frame, area, state, &theme, width, dock);
+    modals.pip = pip;
     modals.steer_visible = state.restored_review().is_some()
         && !super::find::active(state)
         && composer_area.height >= if compact_prompt(state) { 1 } else { 3 }
@@ -2535,9 +2555,12 @@ fn welcome_lines(state: &AppState, theme: &Theme) -> Vec<Line<'static>> {
     out.push(Line::from(vec![
         Span::styled(format!("{pad}workspace  "), label),
         Span::styled(
-            if state.file_menu.directory && matches!(state.overlay, Overlay::Files { .. }) {
-                // A relative /cd picker must not expose an absolute location
-                // behind its popup when the conversation is still empty.
+            if matches!(state.overlay, Overlay::Mcp(_) | Overlay::McpPrompt(_))
+                || (state.file_menu.directory && matches!(state.overlay, Overlay::Files { .. }))
+            {
+                // The welcome screen can remain visible above a short
+                // picker. Keep the path off the MCP diagnostic surface
+                // and out of the relative /cd picker.
                 "workspace root".to_owned()
             } else {
                 state.workspace_root.display().to_string()
@@ -4522,6 +4545,7 @@ fn render_modal_overlays(
     state: &AppState,
     theme: &Theme,
     width: usize,
+    dock: bool,
 ) -> ModalLayout {
     let mut help = None;
     let mut navigation = None;
@@ -4571,7 +4595,7 @@ fn render_modal_overlays(
         Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => {
-            media = media::render_browser(frame, area, menu, theme, state);
+            media = media::render_browser(frame, area, menu, theme, state, dock);
         }
         Overlay::Jobs(menu) => jobs::draw(frame, area, menu, theme),
         Overlay::Workers(menu) => workers::draw(frame, area, menu, theme),
@@ -4669,6 +4693,7 @@ fn render_modal_overlays(
     let question = render_question_modal(frame, area, state, theme, &mut question_pointer);
     ModalLayout {
         media,
+        pip: None,
         question,
         question_pointer,
         steer_visible: false,

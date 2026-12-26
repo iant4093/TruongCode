@@ -69,9 +69,12 @@ pub struct Stats {
     pub sessions: u64,
     pub subagents: u64,
     pub user_messages: u64,
+    /// User messages in top-level chats, excluding prompts sent to workers.
+    pub primary_prompts: u64,
     pub assistant_messages: u64,
+    /// UTC days with a user or assistant message, including unanswered prompts.
     pub active_days: u64,
-    /// Ordered UTC epoch day and assistant message count, restricted to workspace scans.
+    /// Ordered UTC epoch day and assistant message count for calendar reads.
     #[serde(skip)]
     pub activity: Vec<(i64, u64)>,
     pub usage: Usage,
@@ -135,10 +138,22 @@ impl StatsScan {
         from: i64,
         to: i64,
     ) -> Result<Stats, StorageError> {
-        if workspace.is_empty() {
+        self.read_with_activity(path, Some(workspace), from, to)
+    }
+
+    /// Read daily replies and totals in one snapshot. None combines matching
+    /// activity from all workspaces before grouping by UTC day.
+    pub fn read_with_activity(
+        &self,
+        path: &Path,
+        workspace: Option<&str>,
+        from: i64,
+        to: i64,
+    ) -> Result<Stats, StorageError> {
+        if workspace == Some("") {
             return Err(StorageError::InvalidWorkspacePath);
         }
-        read(self, path, Some(workspace), from, to, true)
+        read(self, path, workspace, from, to, true)
     }
 }
 
@@ -198,7 +213,8 @@ fn read(
                 count(DISTINCT CASE WHEN s.parent_id IS NOT NULL THEN s.id END),
                 count(CASE WHEN m.role='user' THEN 1 END),
                 count(CASE WHEN m.role='assistant' THEN 1 END),
-                count(DISTINCT m.created_at / 86400000)
+                count(DISTINCT m.created_at / 86400000),
+                count(CASE WHEN m.role='user' AND s.parent_id IS NULL THEN 1 END)
          FROM sessions s JOIN messages m ON s.id=m.session_id
          WHERE (?1 IS NULL OR s.workspace_path=?1) AND m.created_at>=?2 AND m.created_at<?3
          AND m.role IN ('user','assistant') {original}"
@@ -211,6 +227,7 @@ fn read(
                 user_messages: count(row, 2)?,
                 assistant_messages: count(row, 3)?,
                 active_days: count(row, 4)?,
+                primary_prompts: count(row, 5)?,
                 ..Stats::default()
             })
         },
@@ -221,7 +238,7 @@ fn read(
         let mut days = tx.prepare(&format!(
             "SELECT m.created_at / 86400000 AS day,count(*)
              FROM sessions s JOIN messages m ON s.id=m.session_id
-             WHERE s.workspace_path=?1 AND m.created_at>=?2 AND m.created_at<?3
+             WHERE (?1 IS NULL OR s.workspace_path=?1) AND m.created_at>=?2 AND m.created_at<?3
              AND m.role='assistant' {original}
              GROUP BY day ORDER BY day"
         ))?;

@@ -8,8 +8,8 @@
 //!                 [--continue|-c | --session <uuid>] [--fork] [--worktree[=name]]
 //!                 [--title <text>] [--archived] [--agent <name>] [--model <id>] [--mode <build|plan>] [--yes]
 //!                 [--json | --format <default|json>] [--thinking]
-//! opencode-rs sessions [--json] [--full] [--archived] [--search <query>] [--limit <n>]
-//! opencode-rs session list [--json] [--full] [--archived] [--search <query>] [--limit <n>]
+//! opencode-rs sessions [--json] [--full] [--archived] [--search <query> [--search-offset <n>]] [--limit <n>]
+//! opencode-rs session list [--json] [--full] [--archived] [--search <query> [--search-offset <n>]] [--limit <n>]
 //! opencode-rs session lineage <uuid> [--json]
 //! opencode-rs session archive <uuid> [--json]
 //! opencode-rs session unarchive <uuid> [--json]
@@ -216,7 +216,7 @@ pub enum Command {
     /// Inspect the current Git repository and its worktrees.
     #[command(subcommand)]
     Worktree(worktree::WorktreeCommand),
-    /// List persisted sessions, most recently updated first (or search transcripts).
+    /// List all saved sessions across projects, newest first, or search top-level chats.
     Sessions(SessionsArgs),
     /// List, trace forks, archive, restore, export, import or delete local conversations.
     Session(session::SessionArgs),
@@ -418,6 +418,10 @@ pub struct SessionsArgs {
     /// Search session titles and transcripts (case-insensitive, at least 2 characters).
     #[arg(long, value_name = "QUERY")]
     pub search: Option<String>,
+    /// Skip N eligible chats, newest first, before searching up to 500.
+    /// Each batch is ranked separately. Use the offset printed on stderr to continue.
+    #[arg(long, value_name = "N", requires = "search")]
+    pub search_offset: Option<usize>,
     /// Earliest update (ISO date or timestamp, UTC by default). Search uses title creation and message times.
     #[arg(long, value_name = "DATE")]
     pub since: Option<String>,
@@ -427,7 +431,7 @@ pub struct SessionsArgs {
     /// Order by activity or relevance (defaults to relevance for search, updated for lists).
     #[arg(long, value_enum)]
     pub sort: Option<SessionSort>,
-    /// Maximum number of sessions shown (search: default 50, max 100; plain list: all by default).
+    /// Maximum rows shown. Searches return up to 50 matches per batch by default, capped at 100.
     #[arg(long, value_name = "N")]
     pub limit: Option<u32>,
 }
@@ -1860,7 +1864,8 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
 
     if let Some(query) = args.search.as_deref() {
         let normalized = search::normalize_query(query);
-        let hits = search::search_sessions_scoped(
+        let offset = args.search_offset.unwrap_or_default();
+        let page = search::search_sessions_scoped(
             &repository,
             &sessions,
             query,
@@ -1869,16 +1874,24 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
                 archived: archive,
                 range,
                 sort: args.sort.unwrap_or(SessionSort::Relevance),
+                offset,
             },
         )
         .map_err(CliError::Message)?;
-        if args.json {
-            return print_json_listing(&hits);
+        let short = normalized.chars().count() < search::SEARCH_MIN_QUERY_CHARS;
+        if !short {
+            search_notes(&page, archive, offset);
         }
-        if normalized.chars().count() < search::SEARCH_MIN_QUERY_CHARS {
+        if args.json {
+            return print_json_listing(&page.hits);
+        }
+        if short {
             return print_listing(|out| writeln!(out, "Search needs at least 2 characters."));
         }
-        if hits.is_empty() {
+        if page.hits.is_empty() {
+            if offset > 0 || page.next_offset.is_some() || page.budget_exhausted {
+                return print_listing(|out| writeln!(out, "No matches in this search batch."));
+            }
             return print_listing(|out| {
                 writeln!(
                     out,
@@ -1887,7 +1900,7 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
                 )
             });
         }
-        let table = format_search_hits(&hits, args.full);
+        let table = format_search_hits(&page.hits, args.full);
         return print_listing(|out| out.write_all(table.as_bytes()));
     }
 
@@ -1925,6 +1938,34 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
     }
     let table = format_sessions_table(&sessions, args.full);
     print_listing(|out| out.write_all(table.as_bytes()))
+}
+
+// Keep hints separate from the results, including when stdout is a JSON array.
+// Never echo the query, a transcript, or an identifying path on stderr.
+fn search_notes(page: &search::SearchPage, archived: Option<bool>, offset: usize) {
+    let scope = match archived {
+        Some(true) => "archived chats in this workspace",
+        Some(false) => "active chats in this workspace",
+        None => "chats across projects",
+    };
+    let mut err = io::stderr().lock();
+    if offset > 0 && page.scanned == 0 {
+        let _ = writeln!(
+            err,
+            "No more {scope} at this offset. Try a smaller --search-offset."
+        );
+        return;
+    }
+    if page.budget_exhausted {
+        let _ = writeln!(err, "Transcript search limit reached. The last chat may be incomplete. Narrow the dates with --since or --until.");
+    }
+    if let Some(next) = page.next_offset {
+        let _ = writeln!(
+            err,
+            "Searched {} of the {scope}. Showing {} of {} matching chats in this batch. For older chats, repeat the search with --search-offset {next}.",
+            page.scanned, page.hits.len(), page.matching_sessions
+        );
+    }
 }
 
 fn display_session_id(id: Uuid, full: bool) -> String {

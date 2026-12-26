@@ -291,6 +291,25 @@ async fn mcp_health_tracks_an_active_turn_without_exposing_management_commands()
         "{view}"
     );
     assert!(!view.contains(PRIVATE) && !view.contains("Ctrl+D") && !view.contains("F5"));
+    assert!(menu(&host).status_only());
+    assert!(view.contains("browse") && view.contains("close"), "{view}");
+    // A Windows temp folder can happen to contain a shortcut name. Keep
+    // the entire read-only screen free of absolute welcome paths.
+    let real = std::mem::replace(
+        &mut host.state.workspace_root,
+        std::path::PathBuf::from(r"C:\Users\tester\AppData\Local\Temp\.tmpkF5a7d\workspace"),
+    );
+    let exposed = draw(&mut host);
+    host.state.workspace_root = real;
+    assert!(
+        !exposed.contains(PRIVATE)
+            && !exposed.contains("Ctrl+D")
+            && !exposed.contains("F5")
+            && !exposed.contains("AppData"),
+        "{exposed}"
+    );
+    assert!(exposed.contains("Connected") && exposed.contains("Read-only"));
+    assert!(exposed.contains("workspace root"));
     host_type(&mut host, "demo").await;
     for key in [KeyCode::Enter, KeyCode::Tab, KeyCode::F(5)] {
         host_key_plain(&mut host, key).await;

@@ -57,6 +57,31 @@ fn query(host: &mut Host, text: &str) -> Uuid {
     host.file_index.active().unwrap().0
 }
 
+#[tokio::test]
+async fn late_fuzzy_subsequences_pick_the_exact_original_file_without_reading_it() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    for (needle, path) in [
+        ("me", "docs/README.md"),
+        ("pha", "src/alpha-parser.rs"),
+        ("äpf", "src/Äpfel.rs"),
+    ] {
+        fixture.write_workspace_file(path, "PRIVATE_BODY");
+        query(&mut host, &format!("inspect @{needle}"));
+        finish(&mut host).await;
+        assert_eq!(selected_path(&host), path);
+        let frame = draw(&mut host, 88, 24);
+        assert!(frame.contains(path) && !frame.contains("PRIVATE_BODY"));
+        key(&mut host, KeyCode::Tab).await;
+        assert_eq!(host.state.composer.text(), format!("inspect {path} "));
+        assert!(host.state.pending_permission.is_none() && !host.state.has_files());
+        assert!(host.active_job.is_none());
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
 pub(super) async fn finish(host: &mut Host) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while host.file_index.active().is_some() {

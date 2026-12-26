@@ -774,6 +774,23 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     fuzzy_chars(&query_chars, candidate)
 }
 
+// Keep a one-to-one mapping to the original scalar positions. A case
+// conversion that expands into several characters is not a simple match.
+fn match_key(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(single), None) => single,
+        _ => c,
+    }
+}
+
+fn word_separator(c: char) -> bool {
+    matches!(c, '/' | '\\' | '_' | '-' | '.' | ' ' | ':')
+}
+
 fn fuzzy_chars(query_chars: &[char], candidate: &str) -> Option<FuzzyMatch> {
     if query_chars.len() > candidate.len() {
         return None;
@@ -782,43 +799,54 @@ fn fuzzy_chars(query_chars: &[char], candidate: &str) -> Option<FuzzyMatch> {
     if query_chars.len() > candidate_chars.len() {
         return None;
     }
+    // A single reverse scan finds the last viable position of each letter.
+    // For example, the m after the dot in README.md starts a word but leaves
+    // no e for "me". Reuse this buffer for the final forward choices.
     let mut indices = Vec::with_capacity(query_chars.len());
+    let mut before = candidate_chars.len();
+    for &wanted in query_chars.iter().rev() {
+        let key = match_key(wanted);
+        before = candidate_chars[..before]
+            .iter()
+            .rposition(|&c| match_key(c) == key)?;
+        indices.push(before);
+    }
+    indices.reverse();
+
+    // Keep boundary positions in reverse order. Every position is pushed
+    // and popped at most once, even on a long path of repeated letters.
+    let mut boundaries = HashMap::<char, Vec<usize>>::new();
+    for (i, pair) in candidate_chars.windows(2).enumerate().rev() {
+        if word_separator(pair[0]) {
+            boundaries
+                .entry(match_key(pair[1]))
+                .or_default()
+                .push(i + 1);
+        }
+    }
     let mut score: i64 = 0;
     let mut search_from = 0usize;
     let mut previous: Option<usize> = None;
-    for wanted in query_chars {
-        let wanted_lower = wanted.to_ascii_lowercase();
-        let mut preferred: Option<usize> = None;
-        let mut boundary: Option<usize> = None;
-        let mut first: Option<usize> = None;
-        for (index, current) in candidate_chars.iter().enumerate().skip(search_from) {
-            if current.to_ascii_lowercase() != wanted_lower {
-                continue;
-            }
-            if first.is_none() {
-                first = Some(index);
-            }
-            // Prefer a direct continuation of the previous match; for the
-            // first query char prefer the very start of the candidate.
-            let is_consecutive = match previous {
-                Some(previous) => index == previous + 1,
-                None => index == 0,
-            };
-            if is_consecutive {
-                preferred = Some(index);
-                break;
-            }
-            let at_boundary = index == 0
-                || matches!(
-                    candidate_chars[index - 1],
-                    '/' | '\\' | '_' | '-' | '.' | ' ' | ':'
-                );
-            if at_boundary && boundary.is_none() {
-                boundary = Some(index);
+    for (wanted, last) in query_chars.iter().zip(&mut indices) {
+        let key = match_key(*wanted);
+        let first = search_from
+            + candidate_chars[search_from..=*last]
+                .iter()
+                .position(|&c| match_key(c) == key)?;
+        let mut index = first;
+        // Keep direct continuations. Across a gap prefer the earliest
+        // matching boundary that still leaves a complete suffix.
+        if first != search_from {
+            if let Some(positions) = boundaries.get_mut(&key) {
+                while positions.last().is_some_and(|&p| p < first) {
+                    positions.pop();
+                }
+                if let Some(&p) = positions.last().filter(|&&p| p <= *last) {
+                    index = p;
+                }
             }
         }
-        let index = preferred.or(boundary).or(first)?;
-        indices.push(index);
+        *last = index;
         score += 10;
         if *wanted == candidate_chars[index] {
             score += 2;
@@ -827,7 +855,7 @@ fn fuzzy_chars(query_chars: &[char], candidate: &str) -> Option<FuzzyMatch> {
             score += 30;
         } else {
             let previous_char = candidate_chars[index - 1];
-            if matches!(previous_char, '/' | '\\' | '_' | '-' | '.' | ' ' | ':') {
+            if word_separator(previous_char) {
                 score += 14;
             }
         }
@@ -1741,6 +1769,86 @@ mod tests {
         assert!(matched.is_some());
         assert!(fuzzy_match("inam", "crates/tui/src/main.rs").is_none());
         assert!(fuzzy_match("", "anything").is_some());
+    }
+
+    #[test]
+    fn fuzzy_boundaries_are_preferred_only_when_the_suffix_can_still_match() {
+        for (query, path, indices) in [
+            ("me", "docs/README.md", vec![9, 10]),
+            ("pha", "src/alpha-parser.rs", vec![6, 7, 8]),
+            ("me", "docs/README.me", vec![12, 13]),
+            ("me", "me/me", vec![0, 1]),
+            ("äpf", "箱/Äpfel.rs", vec![2, 3, 4]),
+            ("ΔΟ", "src/δοκιμή.rs", vec![4, 5]),
+            ("ß", "a/ẞ.txt", vec![2]),
+        ] {
+            assert_eq!(
+                fuzzy_match(query, path).map(|m| m.indices),
+                Some(indices),
+                "{query} in {path}"
+            );
+        }
+        assert!(fuzzy_match("ss", "ß").is_none());
+        assert!(fuzzy_match("é", "e\u{301}").is_none());
+        assert!(fuzzy_match("i", "İ").is_none());
+        let paths = ["Ä.txt".to_owned(), "ä.txt".to_owned()];
+        let hits = filter_files(&paths, "ä", 2);
+        assert_eq!(hits[0].path, "ä.txt");
+        assert_eq!(hits[1].path, "Ä.txt");
+        assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn fuzzy_matches_every_short_subsequence_with_ordered_original_indices() {
+        fn words(alphabet: &[char], length: usize) -> Vec<String> {
+            let mut all = vec![String::new()];
+            let mut begin = 0;
+            for _ in 0..length {
+                let end = all.len();
+                for i in begin..end {
+                    for c in alphabet {
+                        all.push(format!("{}{c}", all[i]));
+                    }
+                }
+                begin = end;
+            }
+            all
+        }
+        let needles = words(&['a', 'b', 'ä'], 3);
+        for path in words(&['a', 'B', 'Ä', '/'], 5) {
+            let chars: Vec<_> = path.chars().collect();
+            for query in &needles {
+                let mut scan = path.chars().flat_map(char::to_lowercase);
+                let accepts = query.chars().all(|q| scan.any(|c| c == q));
+                let hit = fuzzy_match(query, &path);
+                assert_eq!(hit.is_some(), accepts, "{query} in {path}");
+                if let Some(hit) = hit {
+                    assert!(hit.indices.windows(2).all(|w| w[0] < w[1]));
+                    assert_eq!(
+                        hit.indices
+                            .iter()
+                            .flat_map(|&i| chars[i].to_lowercase())
+                            .collect::<String>(),
+                        *query
+                    );
+                    assert_eq!(fuzzy_match(query, &path), Some(hit));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fuzzy_long_scattered_repetitions_do_not_rescan_the_suffix() {
+        let count = 32_768;
+        let path = format!("{}/a", "xa".repeat(2 * count));
+        let hit = fuzzy_match(&"a".repeat(count), &path).unwrap();
+        assert_eq!(hit.indices.len(), count);
+        assert!(hit.indices[..count - 1]
+            .iter()
+            .copied()
+            .eq((1..).step_by(2).take(count - 1)));
+        assert_eq!(hit.indices[count - 1], path.len() - 1);
+        assert!(fuzzy_match(&format!("{}z", "a".repeat(count)), &path).is_none());
     }
 
     #[test]

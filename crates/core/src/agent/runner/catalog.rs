@@ -90,7 +90,7 @@ impl Selection {
     ) -> Option<Arc<Catalog>> {
         self.set_mode(mode);
         if config.provider.name() != "openai_compat"
-            || !matches!(config.model.context_window, 1..=12_288)
+            || !matches!(config.model.context_window, 1..=32_768)
             || config.tools.iter().any(|t| t.name() == NAME)
         {
             return None;
@@ -141,13 +141,28 @@ impl Selection {
         let envelopes = (request.tools.len() as u64).saturating_mul(ENVELOPE);
         // Preserve a complete inventory whenever it fits. Use the current
         // task, not transient tool-result lengths, to avoid churn on replay.
-        if occupied
-            .saturating_add(header.tool_definitions)
-            .saturating_add(envelopes)
-            <= window.saturating_sub((window / 8).min(1024))
-        {
+        let fits = |definitions| {
+            occupied
+                .saturating_add(definitions)
+                .saturating_add(envelopes)
+                <= window.saturating_sub((window / 8).min(1024))
+        };
+        if fits(header.tool_definitions) {
             self.names.clear();
             return None;
+        }
+        // The desktop inventory (including browser controls) can exhaust
+        // a 14K context before the first answer. Larger contexts normally
+        // get full documentation. Try the same vetted stock summaries
+        // first, keeping every tool when this alone makes the request fit.
+        if window > 12_288 {
+            for tool in &mut request.tools {
+                crate::agent::request::shorten_stock_help(tool);
+            }
+            if fits(budget::ContextEstimate::header(request).tool_definitions) {
+                self.names.clear();
+                return None;
+            }
         }
         let mut catalog = Catalog {
             costs: request

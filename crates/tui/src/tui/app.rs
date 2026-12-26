@@ -1325,6 +1325,7 @@ impl Host {
             self.sync_workers();
             self.sync_jobs();
             dirty |= self.sync_terminals();
+            dirty |= self.refresh_pip(Instant::now(), false);
             if self.state.leader_at.is_some() && !self.state.leader_available() {
                 self.state.interrupt_leader();
                 dirty = true;
@@ -1620,6 +1621,17 @@ impl Host {
                             if matches!(event, Event::Key(_))
                                 || matches!(&event, Event::Mouse(m) if m.kind != crossterm::event::MouseEventKind::Moved)
                             {
+                                if self.state.pip.is_some() && self.state.check_pip(terminal.size()?) {
+                                    // The prompt still owns normal text if the backend
+                                    // resized before the corresponding event arrived.
+                                    if !matches!(&event, Event::Key(key)
+                                        if matches!(key.code,crossterm::event::KeyCode::Char(_))
+                                        && (key.modifiers - crossterm::event::KeyModifiers::SHIFT).is_empty())
+                                    {
+                                        dirty = true;
+                                        continue;
+                                    }
+                                }
                                 if let Overlay::Media(menu) = &mut self.state.overlay {
                                     let size = terminal.size()?;
                                     if menu.frame.is_some_and(|frame| frame.screen != size)
@@ -1676,6 +1688,7 @@ impl Host {
                             }
                             if mini.as_mut().is_some_and(|surface| surface.toggle(&mut self.state, &event))
                                 || self.state.toggle_quiet_review(&event) {
+                                self.state.close_pip();
                                 self.state.tabs.picker = None;
                                 self.interrupt_clipboard(&event);
                                 self.state.close_activity();
@@ -2242,6 +2255,19 @@ impl Host {
     }
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
+        let retired = if matches!(
+            event,
+            Event::FocusLost | Event::FocusGained | Event::Resize(..)
+        ) {
+            self.state.close_pip()
+        } else {
+            self.refresh_pip(Instant::now(), false)
+        };
+        let dirty = self.handle_chat_event(event, windows).await;
+        self.refresh_pip(Instant::now(), false) || retired || dirty
+    }
+
+    async fn handle_chat_event(&mut self, event: Event, windows: bool) -> bool {
         if self.state.user_shell != UserShell::Editing
             || matches!(event, Event::Paste(_) | Event::FocusLost)
         {
@@ -2486,6 +2512,11 @@ impl Host {
                 }
                 return self.state.question_mouse(*mouse);
             }
+        }
+        if let Some(changed) = self.pip_pointer(&event) {
+            self.state.tab_pointer.clear();
+            self.state.scrollbar_input = None;
+            return changed;
         }
         let selected = self.state.selection.active();
         if matches!(&self.state.overlay,Overlay::Settings(menu) if menu.shortcuts.is_some()) {
@@ -3094,6 +3125,7 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        self.state.close_pip();
         if matches!(self.state.overlay, Overlay::SavedDrafts(_))
             && !matches!(
                 effect,
@@ -4443,6 +4475,7 @@ impl Host {
     }
 
     fn start_submission(&mut self, submission: Submission, source: TurnSource) {
+        self.state.close_pip();
         let Submission {
             text: prompt,
             occupied,

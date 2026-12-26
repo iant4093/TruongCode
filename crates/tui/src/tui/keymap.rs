@@ -288,6 +288,11 @@ impl Keymap {
         self.bound_in(stroke, false)
     }
 
+    pub(super) fn unassigned(&self, key: KeyEvent) -> bool {
+        let stroke = Stroke::pressed(key, false);
+        self.bound(stroke).is_none() && !self.replaced(stroke)
+    }
+
     fn bound_in(&self, stroke: Stroke, review: bool) -> Option<Action> {
         self.0
             .iter()

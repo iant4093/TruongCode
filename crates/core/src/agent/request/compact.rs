@@ -19,7 +19,7 @@ pub(super) fn definitions(tools: &[ToolDefinition], window: u32) -> Vec<ToolDefi
 // Identify the stock help, never infer ownership from the name alone.
 // Replace just its fixed portion, keeping extra instructions from wrappers,
 // runtime media notices and the descriptions of configured workers.
-fn shorten(tool: &mut ToolDefinition) {
+pub(in crate::agent) fn shorten(tool: &mut ToolDefinition) {
     let (start, end, summary) = match tool.name.as_str() {
         "read" => (
             "Read a file: text, images and PDFs.",
