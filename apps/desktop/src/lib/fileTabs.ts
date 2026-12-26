@@ -1,5 +1,6 @@
 // Open files belong to the project + root chat. Keep only normalized relative
 // paths on disk. Every activation goes through read_workspace_file again.
+import type { KeyboardEvent, MouseEvent } from 'react';
 import type { WorkspaceFileMatch } from '../contract';
 import type { WorkbenchState } from './workbench';
 import type { FileViewModeChoice } from './filePreview';
@@ -53,6 +54,29 @@ export function adoptDraftFiles(all: FileTabs[], workspace: string, root: string
 export function validTabPath(path: unknown): path is string {
   return typeof path === 'string' && path.length <= 4096 && path !== '.' &&
     !/[\u0000-\u001f\u007f\ud800-\udfff]|^[a-z]:/iu.test(path) && normalizeRelativeWatchPath(path) === path;
+}
+
+/** Horizontal scrolling can leave focus on an invisible label or close
+ * button. Reveal that exact tab and wait for a new gesture. Zero-detail
+ * clicks include Space released after scrolling and assistive activation. */
+export function guardFileTabAction(event: KeyboardEvent<HTMLDivElement> | MouseEvent<HTMLDivElement>) {
+  const button = event.target;
+  if (!(button instanceof HTMLButtonElement) || event.defaultPrevented) return;
+  const keyboard = 'key' in event;
+  if (keyboard ? !['Enter', ' ', 'Delete', 'ContextMenu'].includes(event.key) &&
+      !(event.shiftKey && event.key === 'F10') : event.detail !== 0) return;
+  const strip = event.currentTarget;
+  const cell = button.parentElement;
+  if (cell?.parentElement === strip && strip.isConnected && !document.hidden &&
+      !button.closest('[hidden],[inert]') && (!keyboard || (!event.repeat && document.activeElement === button))) {
+    const view = strip.getBoundingClientRect();
+    const tab = cell.getBoundingClientRect();
+    // Compare in the same coordinate space even under fractional zoom.
+    if (tab.left >= Math.max(0, view.left) - 1 && tab.right <= Math.min(window.innerWidth, view.right) + 1) return;
+    cell.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }
+  event.preventDefault();
+  event.stopPropagation();
 }
 
 /** Translate a gap in the on-screen strip to an index after removing the source. */
@@ -122,10 +146,14 @@ export function changeFileTabs(tabs: FileTabs, action: FileTabAction): FileTabs 
   }
 }
 
-export function recentFileMatches(tabs: FileTabs): WorkspaceFileMatch[] {
+export function activeFilePaths(tabs: FileTabs): string[] {
   const { paths, active } = tabs;
-  if (!active) return [];
-  return [active, ...paths.filter((path) => path !== active)].slice(0, 5).map((path) => {
+  if (!active || paths.length > FILE_TAB_LIMIT || !paths.includes(active)) return [];
+  return [...new Set([active, ...paths])];
+}
+
+export function recentFileMatches(tabs: FileTabs): WorkspaceFileMatch[] {
+  return activeFilePaths(tabs).slice(0, 5).map((path) => {
     const slash = path.lastIndexOf('/');
     return { path, name: path.slice(slash + 1), dir: slash < 0 ? '' : path.slice(0, slash) };
   });

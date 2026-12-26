@@ -23477,6 +23477,8 @@ export function App() {
               onOpenWorktreeMenu={onOpenWorktreeMenuStable}
               commands={composerCommands}
               files={composerFiles}
+              openFileTabs={primaryAvailable && openFiles.paths.length > 0 &&
+                (!board.activeSessionId || !isSessionArchived(state.sessionUi, board.activeSessionId)) ? openFiles : undefined}
               skills={composerSkills}
               sessions={sessionLinkIndex.suggestions}
               sessionMentionCurrent={sessionMentionCurrent}

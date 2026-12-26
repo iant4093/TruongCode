@@ -198,6 +198,171 @@ fn stats_utc_year_boundaries_and_text_detail_limits_are_deterministic() {
 }
 
 #[test]
+fn stats_session_tracks_only_original_work_in_the_selected_primary_and_its_workers() {
+    use opencode_core::agent::{AuxiliaryKind, AuxiliaryUsage, MessageStore};
+    use uuid::Uuid;
+
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let root = db
+        .create_session(&NewSession::new(&key, "base").with_title("private-root"))
+        .unwrap();
+    let child = |workspace: &str, parent| {
+        db.create_session(&NewSession::new(workspace, "worker").with_parent_id(parent))
+            .unwrap()
+            .id
+    };
+    let worker = child(&key, root.id);
+    let nested = child(&key, worker);
+    let foreign = child("/private-project", root.id);
+    let returned = child(&key, foreign);
+    let other = db.create_session(&NewSession::new(&key, "base")).unwrap();
+    // Usage is not bounded by the worker picker's visible prefix.
+    for _ in 0..128 {
+        child(&key, root.id);
+    }
+    let at = 946_684_800_000;
+    for (id, model, when) in [
+        (root.id, "base", at),
+        (worker, "worker", at),
+        (nested, "nested", at + 86_400_000),
+        (foreign, "private-foreign", at),
+        (returned, "private-returned", at),
+        (other.id, "private-unrelated", at),
+        (nested, "private-outside", at - 1),
+    ] {
+        db.append_message(&Message::new(
+            id,
+            Role::User,
+            vec![MessagePart::text("private-prompt")],
+            when,
+        ))
+        .unwrap();
+        db.append_message(&Message::new(
+            id,
+            Role::Assistant,
+            vec![
+                MessagePart::step_meta(model, 4, 3, 2, 1, 0.125),
+                MessagePart::tool_call("private-call", model, json!({})),
+            ],
+            when,
+        ))
+        .unwrap();
+        db.append_message(&Message::new(
+            id,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "private-call",
+                model,
+                "private-result",
+                id == nested,
+                false,
+            )],
+            when,
+        ))
+        .unwrap();
+        db.record_auxiliary_usage(&AuxiliaryUsage {
+            id: Uuid::new_v4(),
+            session_id: id,
+            kind: AuxiliaryKind::Goal,
+            model_id: "review".into(),
+            usage: Default::default(),
+            cost_usd: 0.25,
+            created_at: when,
+        })
+        .unwrap();
+    }
+    db.set_session_archived(root.id, true).unwrap();
+    let id = root.id.to_string();
+    let args = ["--session", &id, "--year", "2000"];
+    let stats = lab.json(&args);
+    assert_eq!(stats["scope"], "session and workers");
+    assert_eq!(stats["sessions"], 1);
+    assert_eq!(stats["subagents"], 2);
+    assert_eq!(stats["user_messages"], 3);
+    assert_eq!(stats["primary_prompts"], 1);
+    assert_eq!(stats["assistant_messages"], 3);
+    assert_eq!(stats["usage"]["steps"], 3);
+    assert_eq!(stats["usage"]["goal_checks"], 3);
+    assert_eq!(stats["usage"]["cost_usd"], 1.125);
+    assert_eq!(stats["usage"]["cache_read_tokens"], 6);
+    assert_eq!(stats["best_streak"], 2);
+    assert_eq!(
+        stats["activity"],
+        json!([
+            {"date":"2000-01-01","replies":2},
+            {"date":"2000-01-02","replies":1}
+        ])
+    );
+    assert_eq!(stats["tool_calls"], 3);
+    assert_eq!(
+        stats["tool_outcomes"]["totals"],
+        json!({"succeeded":2,"failed":1,"unfinished":0})
+    );
+    assert_eq!(stats["tool_outcomes"]["by_tool"]["nested"]["failed"], 1);
+    assert!(!stats.to_string().contains("private-"));
+    let output = lab.run(&[&args[..], &["--cost", "--tools", "--limit", "1"]].concat());
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Usage · session and workers · 2000-01-01 to 2000-12-31 UTC"));
+    assert!(text.contains("Recorded cost · $1.125000"));
+    assert!(text.contains("Models · showing 1 of 4"));
+    assert!(text.contains("review · 0 steps"));
+    assert!(text.contains("Tools · showing 1 of 3"));
+    assert!(!text.contains("private-"));
+}
+
+#[test]
+fn stats_session_rejects_unknown_foreign_and_worker_roots_the_same_way() {
+    let lab = Lab::new();
+    let missing = uuid::Uuid::new_v4().to_string();
+    let absent = lab.run(&["--session", &missing, "--json"]);
+    assert_eq!(absent.status.code(), Some(1));
+    assert!(absent.stdout.is_empty());
+    assert!(!database_path(&lab.paths).exists());
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let root = db.create_session(&NewSession::new(&key, "base")).unwrap();
+    let child = db
+        .create_session(&NewSession::new(&key, "base").with_parent_id(root.id))
+        .unwrap();
+    let selected = lab.paths.workspace_root.join("private-project");
+    std::fs::create_dir(&selected).unwrap();
+    let foreign = db
+        .create_session(&NewSession::new(normalize_path(&selected), "other"))
+        .unwrap();
+    let id = root.id.to_string();
+    assert_eq!(lab.json(&["--session", &id, "--all"])["usage"]["steps"], 0);
+    assert_eq!(
+        lab.json(&[
+            "--project",
+            "private-project",
+            "-s",
+            &foreign.id.to_string()
+        ])["scope"],
+        "session and workers"
+    );
+    let wrong_project = lab.run(&["--project", "private-project", "--session", &id]);
+    assert_eq!(wrong_project.status.code(), Some(1));
+    assert_eq!(wrong_project.stderr, absent.stderr);
+    for invalid in [missing, foreign.id.to_string(), child.id.to_string()] {
+        let output = lab.run(&["--session", &invalid, "--json"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, absent.stderr);
+    }
+    for args in [
+        &["--session", "invalid"][..],
+        &["--session", &id, "--all-projects"],
+    ] {
+        let output = lab.run(args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
 fn stats_completed_outcomes_stay_with_the_call_year_even_for_delayed_batches() {
     let lab = Lab::new();
     let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
@@ -398,6 +563,272 @@ fn stats_missing_database_stays_missing_and_bad_ranges_fail_cleanly() {
 }
 
 #[test]
+fn stats_targets_reject_invalid_numbers_and_keep_empty_history_unreported() {
+    let lab = Lab::new();
+    assert!(lab.json(&[]).get("targets").is_none());
+    let args = [
+        "--cost-target",
+        "1000000000",
+        "--token-target",
+        "9007199254740991",
+    ];
+    let empty = lab.json(&args);
+    let targets = &empty["targets"];
+    assert_eq!(targets["advisory_only"], true);
+    assert_eq!(targets["cost_usd"]["target"], 1e9);
+    assert_eq!(targets["tokens"]["target"], 9_007_199_254_740_991_u64);
+    for key in ["cost_usd", "tokens"] {
+        assert_eq!(targets[key]["status"], "no_data");
+        assert!(targets[key]["recorded"].is_null());
+    }
+    let out = lab.run(&args);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("no recorded usage") && text.contains("advisory only"));
+    assert!(!text.contains("$0.000000"));
+    for (flag, invalid) in [
+        (
+            "--cost-target",
+            &[
+                "0",
+                "0.000000",
+                "-1",
+                "inf",
+                "NaN",
+                "1e3",
+                "0.0000001",
+                "1000000000.000001",
+                "1.2.3",
+                "",
+            ][..],
+        ),
+        (
+            "--token-target",
+            &[
+                "0",
+                "-1",
+                "inf",
+                "NaN",
+                "1.5",
+                "9007199254740992",
+                "18446744073709551616",
+            ],
+        ),
+    ] {
+        for value in invalid {
+            let out = lab.run(&[&format!("{flag}={value}"), "--json"]);
+            assert_eq!(out.status.code(), Some(2), "{flag}={value}");
+            assert!(out.stdout.is_empty());
+        }
+    }
+    assert!(!database_path(&lab.paths).exists());
+}
+
+#[test]
+fn stats_targets_compare_exact_totals_across_dates_scopes_and_worker_receipts() {
+    use opencode_core::agent::{AuxiliaryKind, AuxiliaryUsage, MessageStore};
+    use opencode_core::TokenUsage;
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let root = db.create_session(&NewSession::new(&key, "base")).unwrap();
+    let worker = db
+        .create_session(&NewSession::new(&key, "base").with_parent_id(root.id))
+        .unwrap();
+    let other = db.create_session(&NewSession::new(&key, "base")).unwrap();
+    let foreign = db
+        .create_session(&NewSession::new("/elsewhere", "base"))
+        .unwrap();
+    let at = 946_684_800_000;
+    for (id, time, cost) in [
+        (root.id, at, 0.1),
+        (root.id, at - 1, 0.0000001),
+        (other.id, at, 1.0),
+        (foreign.id, at, 2.0),
+    ] {
+        db.append_message(&Message::new(
+            id,
+            Role::Assistant,
+            vec![MessagePart::step_meta("base", 10, 2, 0, 0, cost)],
+            time,
+        ))
+        .unwrap();
+    }
+    db.record_auxiliary_usage(&AuxiliaryUsage {
+        id: uuid::Uuid::new_v4(),
+        session_id: worker.id,
+        model_id: "base".into(),
+        kind: AuxiliaryKind::Compaction,
+        usage: TokenUsage {
+            input_tokens: 0,
+            output_tokens: 1,
+            cache_read_tokens: 4,
+            cache_write_tokens: 3,
+        },
+        cost_usd: 0.7,
+        created_at: at,
+    })
+    .unwrap();
+    let id = root.id.to_string();
+    let args = [
+        "--session",
+        &id,
+        "--year",
+        "2000",
+        "--cost-target",
+        ".8",
+        "--token-target",
+        "20",
+        "--limit",
+        "1",
+    ];
+    let mut data = lab.json(&args);
+    let targets = data.as_object_mut().unwrap().remove("targets").unwrap();
+    assert_eq!(
+        data,
+        lab.json(&["--session", &id, "--year", "2000", "--limit", "1"])
+    );
+    assert_eq!(
+        targets["cost_usd"],
+        json!({"target":0.8,"recorded":0.8,"status":"reached","incomplete":false})
+    );
+    assert_eq!(
+        targets["tokens"],
+        json!({"target":20,"recorded":20,"status":"reached","incomplete":false})
+    );
+    assert!(targets["token_counting"]
+        .as_str()
+        .unwrap()
+        .contains("zero input"));
+    let text = String::from_utf8(lab.run(&args).stdout).unwrap();
+    assert!(text.contains("Cost target · $0.800000 · reached"));
+    assert!(text.contains("Token target · 20 recorded of 20 · reached"));
+    assert!(text.contains("only for requests with zero input"));
+    let workspace = lab.json(&["--year", "2000", "--cost-target", "1.800001"]);
+    assert_eq!(workspace["targets"]["cost_usd"]["status"], "below");
+    assert!(workspace["targets"].get("tokens").is_none());
+    let all = lab.json(&["--year", "2000", "--all-projects", "--token-target", "44"]);
+    assert_eq!(all["targets"]["tokens"]["recorded"], 44);
+    assert_eq!(all["targets"]["tokens"]["status"], "reached");
+    assert!(all["targets"].get("cost_usd").is_none());
+    let tiny = lab.run(&[
+        "--year",
+        "1999",
+        "--session",
+        &id,
+        "--cost-target",
+        "0.000001",
+    ]);
+    let text = String::from_utf8(tiny.stdout).unwrap();
+    assert!(text.contains("Recorded cost · <$0.000001"));
+    assert!(text.contains("Cost target · $0.000001 · below target"));
+}
+
+#[test]
+fn stats_targets_disclose_unpriced_steps_missing_counts_and_ambiguous_cache_totals() {
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let root = db
+        .create_session(&NewSession::new(&key, "removed-model"))
+        .unwrap();
+    let at = 946_684_800_000;
+    let unavailable = || MessagePart::step_meta("removed-model", 0, 0, 0, 0, 0.0);
+    for parts in [
+        vec![MessagePart::step_meta(
+            "removed-model",
+            100,
+            5,
+            120,
+            10,
+            0.125,
+        )],
+        vec![MessagePart::step_meta("removed-model", 0, 1, 7, 3, 0.0)],
+        vec![unavailable()],
+        vec![MessagePart::step_meta("removed-model", 0, 0, 0, 0, 0.125)],
+        vec![MessagePart::text("private-omitted")],
+        vec![
+            MessagePart::step_meta("removed-model", 200, 105, 0, 0, 50.0),
+            unavailable(),
+        ],
+    ] {
+        db.append_message(&Message::new(root.id, Role::Assistant, parts, at))
+            .unwrap();
+    }
+    db.append_message(&Message::new(
+        root.id,
+        Role::Assistant,
+        vec![unavailable()],
+        at - 1,
+    ))
+    .unwrap();
+    let args = [
+        "--year",
+        "2000",
+        "--cost-target",
+        "1",
+        "--token-target",
+        "117",
+        "--full",
+    ];
+    let report = lab.json(&args);
+    assert!(!report.to_string().contains("private-"));
+    let targets = &report["targets"];
+    assert_eq!(targets["missing_step_reports"], 2);
+    assert_eq!(targets["unconfirmed_costs"], 2);
+    assert_eq!(targets["missing_token_reports"], 2);
+    assert_eq!(targets["uncertain_cache_overlap"], 1);
+    assert_eq!(
+        targets["cost_usd"],
+        json!({"target":1.0,"recorded":0.25,"status":"incomplete","incomplete":true})
+    );
+    assert_eq!(
+        targets["tokens"],
+        json!({"target":117,"recorded":116,"status":"incomplete","incomplete":true})
+    );
+    let text = String::from_utf8(lab.run(&args).stdout).unwrap();
+    for phrase in [
+        "incomplete records",
+        "pricing unconfirmed",
+        "Missing or ambiguous step reports",
+        "uncertain cache overlap",
+        "no token counts",
+    ] {
+        assert!(text.contains(phrase), "missing {phrase} in {text}");
+    }
+    assert!(!text.contains("below target") && !text.contains("remaining"));
+    let crossed = lab.json(&[
+        "--year",
+        "2000",
+        "--cost-target",
+        "0.2",
+        "--token-target",
+        "116",
+    ]);
+    for target in ["cost_usd", "tokens"] {
+        assert_eq!(crossed["targets"][target]["status"], "reached");
+        assert_eq!(crossed["targets"][target]["incomplete"], true);
+    }
+    let unknown = [
+        "--year",
+        "1999",
+        "--cost-target",
+        "1",
+        "--token-target",
+        "1",
+        "--full",
+    ];
+    let zero = lab.json(&unknown);
+    for target in ["cost_usd", "tokens"] {
+        assert_eq!(zero["targets"][target]["status"], "incomplete");
+        assert!(zero["targets"][target]["recorded"].is_null());
+    }
+    let text = String::from_utf8(lab.run(&unknown).stdout).unwrap();
+    assert!(text.contains("Recorded cost · unreported"));
+    assert!(!text.contains("$0.000000"));
+}
+
+#[test]
 fn stats_copies_never_repeat_original_activity_and_real_new_steps_still_count() {
     let lab = Lab::new();
     lab.seed();
@@ -414,6 +845,15 @@ fn stats_copies_never_repeat_original_activity_and_real_new_steps_still_count() 
         .fork_session_copy(&source, "private-fork", None, false)
         .unwrap();
     assert_eq!(lab.json(&["--year", "2000"]), before);
+    let fork_id = fork.session.id.to_string();
+    let session = ["--session", &fork_id, "--year", "2000"];
+    let copied = lab.json(&session);
+    assert_eq!(copied["usage"]["steps"], 0);
+    assert_eq!(copied["tool_calls"], 0);
+    assert_eq!(copied["activity"], json!([]));
+    let targets = lab.json(&[&session[..], &["--cost-target", "0.125"]].concat());
+    assert_eq!(targets["targets"]["cost_usd"]["status"], "no_data");
+    assert_eq!(targets["targets"]["missing_step_reports"], 0);
     let mut fresh = db
         .load_messages(fork.session.id)
         .unwrap()
@@ -422,6 +862,10 @@ fn stats_copies_never_repeat_original_activity_and_real_new_steps_still_count() 
         .unwrap();
     fresh.id = uuid::Uuid::new_v4();
     db.append_message(&fresh).unwrap();
+    let scoped = lab.json(&session);
+    assert_eq!(scoped["usage"]["steps"], 1);
+    assert_eq!(scoped["tool_calls"], 1);
+    assert_eq!(scoped["tool_outcomes"]["totals"]["unfinished"], 1);
     let after = lab.json(&["--year", "2000"]);
     assert_eq!(after["sessions"], 2);
     assert_eq!(after["usage"]["steps"], 2);

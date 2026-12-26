@@ -224,3 +224,120 @@ async fn intermediate_desktop_models_have_room_for_a_reply_after_all_browser_sch
     assert!(probes[0].2 < probes[3].2);
     assert!(probes.iter().all(|p| p.1 == probes[3].1));
 }
+
+fn local_reply(text: &str, used: bool) -> ScriptedTurn {
+    let mut frames = openai_text_turn(text);
+    if used {
+        frames.insert(frames.len()-1,format!("data: {}\n\n",json!({
+            "id":"chatcmpl-test","object":"chat.completion.chunk","created":1_734_134_400u64,"model":"custom-model",
+            "choices":[],"usage":{"prompt_tokens":2510,"completion_tokens":410,"total_tokens":2920}
+        })));
+    }
+    ScriptedTurn::new(frames)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_desktop_retains_older_answers_and_a_useful_reply_in_a_longer_conversation() {
+    for measured in [false, true] {
+        let answers = (1..=4)
+            .map(|n| {
+                format!(
+                    "Review finding {n}. {}",
+                    "Read contracts and check project tests. ".repeat(39)
+                )
+            })
+            .collect::<Vec<_>>();
+        let provider = MockProvider::start(
+            answers
+                .iter()
+                .enumerate()
+                .map(|(i, text)| local_reply(text, measured && i == 0))
+                .collect(),
+        )
+        .await;
+        let fixture = desktop(&provider.base_url, 4096);
+        let runtime = AppRuntime::start(
+            fixture
+                .options()
+                .with_browser(Arc::new(crate::browser::BrowserManager::detached())),
+            Arc::new(RecordingSink::new()),
+        )
+        .await;
+        for n in 1..=4 {
+            runtime.send_prompt(&format!("Review module {n} and explain its important interfaces. Check the local conventions.")).await.unwrap();
+            let _ = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+        }
+        let turns = non_title_requests(&provider);
+        assert_eq!(turns.len(), 4);
+        let mut stats = Vec::new();
+        for (index, turn) in turns.iter().enumerate() {
+            let wire: Value = serde_json::from_str(turn).unwrap();
+            let tools = wire["tools"].as_array().unwrap();
+            assert!(offered(&wire, "read").is_some() && offered(&wire, "select_tools").is_some());
+            for text in &answers[..index] {
+                assert!(wire["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "assistant" && m["content"] == *text));
+            }
+            stats.push((
+                tools.len(),
+                wire["max_tokens"].as_u64().unwrap(),
+                turn.len(),
+            ));
+        }
+        assert!(
+            stats.iter().all(|p| p.1 >= 512),
+            "usage={measured} {stats:?}"
+        );
+        assert!(stats[3].0 < stats[0].0, "usage={measured} {stats:?}");
+        runtime.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exhausted_desktop_inventory_warns_once_and_cannot_invoke_unadvertised_actions() {
+    let baseline = first_payload(4096, AgentMode::Build).await;
+    let system = baseline["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .encode_utf16()
+        .count()
+        / 4;
+    let prompt = "Inspect item. ".repeat((4096 - system - 400) * 4 / 14);
+    let provider = MockProvider::start(vec![
+        calls(&[
+            ("stale", "read", json!({"path":"unread.txt"})),
+            ("menu", "select_tools", json!({"names":["read"]})),
+        ]),
+        ScriptedTurn::new(openai_text_turn("No tools available.")),
+    ])
+    .await;
+    let fixture = desktop(&provider.base_url, 4096);
+    std::fs::write(fixture.workspace.join("unread.txt"), "unread-content").unwrap();
+    let sink = Arc::new(RecordingSink::new());
+    let runtime = AppRuntime::start(
+        fixture
+            .options()
+            .with_browser(Arc::new(crate::browser::BrowserManager::detached())),
+        sink.clone(),
+    )
+    .await;
+    runtime.send_prompt(&prompt).await.unwrap();
+    let done = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let turns = non_title_requests(&provider);
+    assert_eq!(turns.len(), 2);
+    for turn in &turns {
+        let wire: Value = serde_json::from_str(turn).unwrap();
+        assert!(wire["tools"].is_null() || wire["tools"] == json!([]));
+        assert!(!turn.contains("unread-content"));
+        assert!(turn.contains(&prompt));
+    }
+    assert!(outcome(&done, "menu", true).contains("Unknown tool"));
+    assert!(outcome(&done, "stale", true).contains("unavailable"));
+    assert_eq!(sink.events().iter().filter(|e|matches!(e,opencode_core::AgentEvent::Error{message,fatal:false,..} if message.starts_with("No tools fit"))).count(),1);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

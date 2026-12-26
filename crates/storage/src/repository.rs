@@ -969,6 +969,40 @@ impl SqliteRepository {
         load_messages_on(&connection, session_id)
     }
 
+    /// Load just the visible text for the runner's completed parent message.
+    /// Never fall back to the last row of a conversation that may have
+    /// changed concurrently. Skip replay data, reasoning and attachments.
+    pub fn assistant_answer(
+        &self,
+        session_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<Option<String>, StorageError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT m.id, m.role, m.created_at, p.kind, p.payload_json
+             FROM messages m JOIN message_parts p ON p.message_id=m.id
+             WHERE m.session_id=?1 AND m.id=?2 AND m.role='assistant' AND p.kind='text'
+             AND NOT EXISTS (SELECT 1 FROM message_parts x WHERE x.message_id=m.id
+                             AND x.kind IN ('tool_call','tool_result','compaction'))
+             ORDER BY p.seq",
+        )?;
+        let mut messages = decode_message_rows(
+            session_id,
+            &mut statement,
+            params![session_id.to_string(), message_id.to_string()],
+        )?;
+        let Some(message) = messages.pop() else {
+            return Ok(None);
+        };
+        let mut answer = String::new();
+        for part in message.parts {
+            if let MessagePart::Text { text } = part {
+                answer.push_str(&text);
+            }
+        }
+        Ok((!answer.trim().is_empty()).then_some(answer))
+    }
+
     /// Display-only tail for a compact terminal. Limit message IDs before
     /// joining their parts and keep any trailing tool results together with
     /// the assistant call. Agent context and forks use full history.

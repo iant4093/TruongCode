@@ -59,7 +59,8 @@ impl fmt::Debug for Editor {
 }
 
 impl Editor {
-    fn save(&mut self, change: Change, typing: bool) {
+    /// Whether the journal can still reach its original state.
+    fn save(&mut self, change: Change, typing: bool) -> bool {
         self.redo.clear();
         if self.typing && typing && change.removed.is_empty() {
             if let Some(previous) = self.undo.back_mut().filter(|previous| {
@@ -74,12 +75,14 @@ impl Editor {
         }
         self.typing = typing;
         let mut total = self.undo.iter().map(Change::size).sum::<usize>();
+        let intact = self.undo.len() <= MAX_EDITS && total <= MAX_CHANGED_CHARS;
         while self.undo.len() > MAX_EDITS || total > MAX_CHANGED_CHARS {
             let Some(old) = self.undo.pop_front() else {
                 break;
             };
             total -= old.size();
         }
+        intact
     }
 }
 
@@ -145,8 +148,8 @@ impl Composer {
         self.marks.edit(span.clone(), inserted.len());
         let removed = self.chars.splice(span, inserted).collect();
         let selection = std::mem::take(&mut self.edit.selection);
-        if !self.edit.private {
-            self.edit.save(
+        if self.edit.private
+            || !self.edit.save(
                 Change {
                     span: start..end,
                     removed,
@@ -156,14 +159,13 @@ impl Composer {
                     selection,
                 },
                 typing,
-            );
+            )
+        {
+            self.parked = None;
         }
         self.cursor = end;
         self.history_pos = None;
         self.edit.external_input = false;
-        self.draft_edit = None;
-        self.draft.clear();
-        self.draft_marks = Default::default();
     }
 
     pub(in crate::tui) fn append_waiting(&mut self, origin: Identity, index: usize, prompt: &str) {
@@ -193,6 +195,10 @@ impl Composer {
             selection: std::mem::replace(&mut self.edit.selection, change.selection),
         };
         self.edit.typing = false;
+        self.history_pos = None;
+        if !redo && self.edit.undo.is_empty() {
+            self.resume_recall();
+        }
         if change.appended.is_some() {
             // The row is waiting again. Removing it needs a new visible
             // queue review, never an editor Redo against a different list.
@@ -409,6 +415,10 @@ impl AppState {
             self.history_barrier = true;
             self.clipboard_barrier = true;
         }
+        let was_browsing = self.composer.history_pos.is_some();
         self.composer.undo_edit(redo);
+        if !was_browsing && self.composer.history_pos.is_some() {
+            self.picker_barrier = true;
+        }
     }
 }

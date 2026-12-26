@@ -1129,8 +1129,206 @@ async fn run_continue_preserves_model_and_mode_and_persists_explicit_overrides()
 }
 
 // ---------------------------------------------------------------------------
-// 4. `--agent`: prompt, tool policy, sidecar persistence and validation
+// 4. Per-run limits and custom agent selection, policy and persistence
 // ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_max_steps_preserves_the_final_tool_receipt_and_does_not_persist() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    let original = std::fs::read_to_string(&env.config_path).unwrap();
+    let config = format!("max_steps_per_turn = 4\n{original}");
+    std::fs::write(&env.config_path, &config).unwrap();
+    let mut lines = phase1_tool_turn_lines();
+    lines.truncate(2);
+    for id in ["resume-one", "resume-two"] {
+        lines.push(tool_use_turn(id, "read", &json!({"path":"greeting.txt"})));
+    }
+    lines.push(text_turn("resumed answer"));
+    let server = MockCassetteServer::start(write_cassette(&env, "max-steps", &lines)).await;
+    env.write_models(server.base_url());
+
+    let invalid = env
+        .run_cli(
+            &["run", "--max-steps=0", FIRST_PROMPT],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&invalid, 2, "zero step count");
+    assert!(invalid.stdout.is_empty());
+    assert!(!env.db_path().exists());
+    assert_eq!(server.request_count(), 0);
+
+    let first = env
+        .run_cli(
+            &["run", FIRST_PROMPT, "--yes", "--json", "--max-steps", "2"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&first, 0, "limit the parent to two steps");
+    let events = parse_events(&stdout_of(&first));
+    let id = first_session_id(&events);
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnFinished {
+            steps: 2,
+            reason: TurnStopReason::MaxSteps,
+            ..
+        })
+    ));
+    assert_eq!(server.request_count(), 2);
+    assert!(system_text(&server.recorded_requests()[1].json()).contains("Tools are disabled"));
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::ToolCallStarted { name, .. } if name == "edit")));
+    assert_eq!(env.read_workspace_file("greeting.txt"), ORIGINAL_GREETING);
+    let history = env.repository().load_messages(id).unwrap();
+    let receipts = history
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter(|p| matches!(p, MessagePart::StepMeta { .. }))
+        .count();
+    assert_eq!(receipts, 2);
+    assert!(history.last().unwrap().parts.iter().any(|part| matches!(
+        part,
+        MessagePart::ToolResult { name, output, is_error: true, .. }
+            if name == "edit" && output.contains("reserved for the final response")
+    )));
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), config);
+
+    let next = env
+        .run_cli(
+            &["run", "--session", &id.to_string(), "read again"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&next, 0, "resume under original settings");
+    assert!(stdout_of(&next).contains("resumed answer"));
+    assert!(stdout_of(&next).contains("completed | 3 steps"));
+    assert_eq!(server.request_count(), 5);
+    assert!(!system_text(&server.recorded_requests()[3].json()).contains("Tools are disabled"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_max_steps_only_lowers_project_and_custom_agent_limits() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    let config = std::fs::read_to_string(&env.config_path).unwrap();
+    std::fs::write(
+        &env.config_path,
+        format!("max_steps_per_turn = 3\n{config}"),
+    )
+    .unwrap();
+    env.write_project_agent(
+        "coach",
+        "---\ndescription: Coach\nmode: primary\ntools: read\nsteps: 2\n---\nCoach prompt\n",
+    );
+    let lines = (1..=6)
+        .map(|n| {
+            tool_use_turn(
+                &format!("read-{n}"),
+                "read",
+                &json!({"path":"greeting.txt"}),
+            )
+        })
+        .collect::<Vec<_>>();
+    let server = MockCassetteServer::start(write_cassette(&env, "step-clamps", &lines)).await;
+    env.write_models(server.base_url());
+    let mut used = 0;
+    for (agent, option, expected) in [
+        ("coach", "--steps=1", 1),
+        ("coach", "--max-steps=10", 2),
+        ("build", "--steps=10", 3),
+    ] {
+        let output = env
+            .run_cli(
+                &["run", "inspect", "--agent", agent, option, "--json"],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&output, 0, agent);
+        let events = parse_events(&stdout_of(&output));
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::TurnFinished { steps, reason: TurnStopReason::MaxSteps, .. })
+                if *steps == expected
+        ));
+        let executed = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    AgentEvent::ToolCallCompleted { name, is_error: false, .. } if name == "read"
+                )
+            })
+            .count();
+        assert_eq!(executed, expected as usize - 1);
+        used += expected as usize;
+        assert_eq!(server.request_count(), used);
+        assert!(system_text(&server.recorded_requests()[used - 1].json())
+            .contains("Tools are disabled"));
+    }
+    assert_eq!(server.remaining_turns(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_max_steps_keeps_worker_budgets_independent_of_the_parent() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    let lines = [
+        tool_use_turn("needs-approval", "subagent", &json!({"prompt":"inspect"})),
+        text_turn("delegation denied"),
+        tool_use_turn("delegate", "subagent", &json!({"prompt":"inspect"})),
+        tool_use_turn("worker-one", "read", &json!({"path":"greeting.txt"})),
+        tool_use_turn("worker-two", "read", &json!({"path":"greeting.txt"})),
+        text_turn("worker answer"),
+        text_turn("parent answer"),
+    ];
+    let server = MockCassetteServer::start(write_cassette(&env, "worker-steps", &lines)).await;
+    env.write_models(server.base_url());
+    let denied = env
+        .run_cli(
+            &["run", "inspect", "--max-steps", "2", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&denied, 2, "a step limit grants no worker permission");
+    assert!(stderr_of(&denied).contains("permission denied"));
+    assert_eq!(server.request_count(), 2);
+    let output = env
+        .run_cli(
+            &["run", "inspect", "--max-steps", "2", "--json", "--yes"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "independent worker steps");
+    let events = parse_events(&stdout_of(&output));
+    let id = first_session_id(&events);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::TurnFinished { session_id, steps: 3, reason: TurnStopReason::Completed }
+            if *session_id != id
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnFinished { session_id, steps: 2, reason: TurnStopReason::Completed })
+            if *session_id == id
+    ));
+    assert_eq!(server.request_count(), 7);
+    assert!(system_text(&server.recorded_requests()[6].json()).contains("Tools are disabled"));
+    server.shutdown().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_agent_selects_custom_primary_applies_prompt_tools_and_persists_sidecar() {

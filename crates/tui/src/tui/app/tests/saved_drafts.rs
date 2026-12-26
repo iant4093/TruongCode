@@ -55,6 +55,293 @@ async fn terminal_key(host: &mut Host, code: KeyCode) {
         .await;
 }
 
+async fn type_filter(host: &mut Host, text: &str) {
+    for c in text.chars() {
+        terminal_key(host, KeyCode::Char(c)).await;
+    }
+}
+
+#[tokio::test]
+async fn stash_filter_projects_only_the_visible_preview_and_rechecks_the_selected_memory_row() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    for mini in [true, false] {
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(5);
+        for i in (0..=24).rev() {
+            let name = if i % 2 == 1 { "Résumé" } else { "Meeting" };
+            host.state
+                .composer
+                .set_text(&format!("{name} {i:02}\nHIDDEN_BODY"));
+            host.state.stash_draft();
+        }
+        terminal_key(&mut host, KeyCode::F(10)).await;
+        assert!(draw(&mut host).contains("Meeting 00"));
+        type_filter(&mut host, "/rés").await;
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        let view = draw(&mut host);
+        assert!(
+            view.contains("Résumé 01") && !view.contains("Meeting 00"),
+            "{view}"
+        );
+        assert!(!view.contains("HIDDEN_BODY"));
+        terminal_key(&mut host, KeyCode::PageDown).await;
+        assert!(matches!(
+            host.state.overlay,
+            Overlay::Stash {
+                selected: 21,
+                deleting: false
+            }
+        ));
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        assert!(draw(&mut host).contains("Résumé 21"));
+        terminal_key(&mut host, KeyCode::End).await;
+        assert!(draw(&mut host).contains("Résumé 23"));
+        host.handle_terminal_event(Event::Paste("y\r".into())).await;
+        terminal_key(&mut host, KeyCode::Delete).await;
+        assert!(matches!(
+            host.state.overlay,
+            Overlay::Stash {
+                selected: 23,
+                deleting: false
+            }
+        ));
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        type_filter(&mut host, "hidden_body").await;
+        assert!(draw(&mut host).contains("No matching drafts"));
+        assert!(!format!("{:?}", host.state).contains("hidden_body"));
+        for code in [KeyCode::Delete, KeyCode::Enter, KeyCode::End, KeyCode::Down] {
+            terminal_key(&mut host, code).await;
+        }
+        assert_eq!(host.state.stash_len(), 25);
+        assert!(host.state.composer.is_empty());
+        terminal_key(&mut host, KeyCode::Esc).await;
+        assert!(draw(&mut host).contains("Tab Saved drafts"));
+        host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+        type_filter(&mut host, "résumé 21").await;
+        assert!(draw(&mut host).contains("Résumé 21"));
+        host.handle_terminal_event(Event::FocusLost).await;
+        host.handle_terminal_event(Event::FocusGained).await;
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        draw(&mut host);
+        host.state
+            .check_draft_screen(ratatui::layout::Size::new(21, 6));
+        fork_picker::draw(&mut host, 21, 6);
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        draw(&mut host);
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "Résumé 21\nHIDDEN_BODY");
+        assert_eq!(host.state.stash_len(), 24);
+        assert!(host.state.composer.history().is_empty());
+        assert!(!store_path(&host).exists());
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_stash_filter_tracks_real_ordinals_and_disarms_stale_tickets_and_deletes() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    for text in [
+        "Source alpha",
+        "Second note",
+        "Source omega",
+        "Latest draft",
+    ] {
+        save(&mut host, text).await;
+    }
+    let path = store_path(&host);
+    let before = std::fs::read(&path).unwrap();
+    browse(&mut host).await;
+    let stale = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+    host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+    type_filter(&mut host, "source").await;
+    host.execute_effect(stale).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(host.state.composer.is_empty());
+    let screen = draw(&mut host);
+    assert!(
+        screen.contains("Source alpha") && screen.contains("Source omega"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Second note") && !screen.contains("Latest draft"));
+    terminal_key(&mut host, KeyCode::Down).await;
+    terminal_key(&mut host, KeyCode::Delete).await;
+    assert!(matches!(&host.state.overlay, Overlay::SavedDrafts(panel)
+        if panel.mode == Mode::List && panel.selected == 3));
+    draw(&mut host);
+    terminal_key(&mut host, KeyCode::Delete).await;
+    terminal_key(&mut host, KeyCode::Char('y')).await;
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let review = draw(&mut host);
+    assert!(review.contains("Delete saved draft?") && review.contains("Source alpha"));
+    terminal_key(&mut host, KeyCode::Char('y')).await;
+    let screen = draw(&mut host);
+    assert!(screen.contains("Source omega") && !screen.contains("Source alpha"));
+    assert!(!screen.contains("Latest draft"));
+    type_filter(&mut host, "ZZZ").await;
+    assert!(draw(&mut host).contains("No matching drafts"));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    terminal_key(&mut host, KeyCode::Delete).await;
+    assert!(host.state.composer.is_empty());
+    terminal_key(&mut host, KeyCode::Esc).await;
+    assert!(draw(&mut host).contains("Latest draft"));
+    type_filter(&mut host, "/second").await;
+    assert!(draw(&mut host).contains("Second note"));
+    terminal_key(&mut host, KeyCode::F(5)).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(host.state.composer.is_empty());
+    assert!(!draw(&mut host).contains("Latest draft"));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "Second note");
+    assert!(host.state.composer.history().is_empty());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn stash_filter_never_matches_a_clipped_suffix_or_acts_on_an_overlong_prefix() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let text = format!("{}VisibleTail", "a".repeat(55));
+    save(&mut host, &text).await;
+    let db = std::fs::read(store_path(&host)).unwrap();
+    for saved in [false, true] {
+        if saved {
+            browse(&mut host).await;
+        } else {
+            terminal_key(&mut host, KeyCode::F(10)).await;
+        }
+        type_filter(&mut host, "/visibletail").await;
+        assert!(draw(&mut host).contains("VisibleTail"));
+        let narrow = fork_picker::draw(&mut host, 48, 14);
+        assert!(
+            narrow.contains("No matching drafts") && !narrow.contains("VisibleTail"),
+            "{narrow}"
+        );
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        assert!(draw(&mut host).contains("VisibleTail"));
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        type_filter(&mut host, &"a".repeat(33)).await;
+        assert!(draw(&mut host).contains("Search too long"));
+        terminal_key(&mut host, KeyCode::Enter).await;
+        terminal_key(&mut host, KeyCode::Delete).await;
+        assert!(host.state.composer.is_empty());
+        terminal_key(&mut host, KeyCode::Backspace).await;
+        assert!(draw(&mut host).contains("VisibleTail"));
+        host.handle_terminal_event(Event::FocusLost).await;
+        assert!(!draw(&mut host).contains("VisibleTail"));
+        host.handle_terminal_event(Event::FocusGained).await;
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        terminal_key(&mut host, KeyCode::Esc).await;
+        terminal_key(&mut host, KeyCode::Esc).await;
+        assert!(host.state.overlay.is_none());
+    }
+    host.state.restore_stash(0);
+    host.state.composer.clear();
+    terminal_key(&mut host, KeyCode::F(10)).await;
+    type_filter(&mut host, "/empty").await;
+    assert!(draw(&mut host).contains("No matching drafts"));
+    terminal_key(&mut host, KeyCode::Esc).await;
+    terminal_key(&mut host, KeyCode::Tab).await;
+    assert!(draw(&mut host).contains("Saved drafts"));
+    type_filter(&mut host, "/tail").await;
+    draw(&mut host);
+    let ticket = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+    host.state.transcript_epoch += 1;
+    host.execute_effect(ticket).await;
+    assert!(host.state.composer.is_empty());
+    assert_eq!(std::fs::read(store_path(&host)).unwrap(), db);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn memory_stash_filter_keeps_search_separate_from_metadata_and_delete_review() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    for draft in ["Older row", "Selected row\nOther line", "Newer row"] {
+        host.state.composer.set_text(draft);
+        host.state.stash_draft();
+    }
+    terminal_key(&mut host, KeyCode::F(10)).await;
+    type_filter(&mut host, "/2 lines").await;
+    assert!(draw(&mut host).contains("No matching drafts"));
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    type_filter(&mut host, "selected").await;
+    assert!(draw(&mut host).contains("Selected row"));
+    terminal_key(&mut host, KeyCode::Delete).await;
+    let review = draw(&mut host);
+    assert!(review.contains("again to remove") && review.contains("Selected row"));
+    assert!(!review.contains("Older row") && !review.contains("Newer row"));
+    terminal_key(&mut host, KeyCode::Esc).await;
+    assert!(draw(&mut host).contains("Memory · Find · 1 of 3"));
+    terminal_key(&mut host, KeyCode::Delete).await;
+    terminal_key(&mut host, KeyCode::Delete).await;
+    assert_eq!(host.state.stash_len(), 3);
+    draw(&mut host);
+    terminal_key(&mut host, KeyCode::Delete).await;
+    assert_eq!(host.state.stash_len(), 2);
+    assert!(draw(&mut host).contains("No matching drafts"));
+    terminal_key(&mut host, KeyCode::Esc).await;
+    let rows = draw(&mut host);
+    assert!(rows.contains("Older row") && rows.contains("Newer row"));
+    assert!(!rows.contains("Selected row"));
+    assert!(!store_path(&host).exists());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn stash_filter_review_cannot_follow_a_different_memory_id_or_permission_prompt() {
+    use opencode_core::{PermissionAction, PermissionRequest};
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    memory(&mut host, "Expected draft").await;
+    type_filter(&mut host, "/expected").await;
+    draw(&mut host);
+    let ticket = host.state.open_saved_drafts(true).pop().unwrap();
+    let review = std::mem::replace(&mut host.state.overlay, Overlay::None);
+    host.state.composer.set_text("Replacement draft");
+    host.state.stash_draft();
+    host.state.overlay = review;
+    host.execute_effect(ticket).await;
+    assert!(host.state.overlay.is_none());
+    assert!(!store_path(&host).exists());
+    terminal_key(&mut host, KeyCode::F(10)).await;
+    type_filter(&mut host, "/expected").await;
+    draw(&mut host);
+    terminal_key(&mut host, KeyCode::Delete).await;
+    assert!(draw(&mut host).contains("again to remove"));
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: host.session_id,
+        action: PermissionAction::Read,
+        target: "pending".into(),
+        description: None,
+    });
+    assert!(host.state.overlay.is_none() && !host.state.memory_filter().active());
+    assert_eq!(host.state.stash_len(), 2);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn stash_pages_revoke_the_old_delete_and_wait_for_the_same_visible_draft() {
     let provider = MockAnthropic::start().await;

@@ -516,11 +516,13 @@ fn clap_parses_every_subcommand_and_run_flags() {
             model: Some("gpt-4.1".to_owned()),
             mode: Some(CliMode::Plan),
             agent: None,
+            max_steps: None,
             yes: true,
             format: None,
             thinking: false,
             fast: false,
             json: true,
+            output_last_message: None,
         }))
     );
 
@@ -543,11 +545,13 @@ fn clap_parses_every_subcommand_and_run_flags() {
             model: None,
             mode: None,
             agent: None,
+            max_steps: None,
             yes: false,
             format: None,
             thinking: false,
             fast: false,
             json: true,
+            output_last_message:None,
         })),
         "run defaults: no mode override (new sessions use Build), no model/agent override, no --yes, no --json"
     );
@@ -579,11 +583,13 @@ fn clap_parses_every_subcommand_and_run_flags() {
             model: None,
             mode: None,
             agent: Some("coach".to_owned()),
+            max_steps: None,
             yes: false,
             format: None,
             thinking: false,
             fast: false,
             json: true,
+            output_last_message: None,
         }))
     );
     let short_continue =
@@ -605,11 +611,13 @@ fn clap_parses_every_subcommand_and_run_flags() {
             model: None,
             mode: None,
             agent: None,
+            max_steps: None,
             yes: false,
             format: None,
             thinking: false,
             fast: false,
             json: false,
+            output_last_message: None,
         }))
     );
     let session_continue = Cli::try_parse_from([
@@ -641,11 +649,13 @@ fn clap_parses_every_subcommand_and_run_flags() {
             model: Some("test-model".to_owned()),
             mode: Some(CliMode::Build),
             agent: None,
+            max_steps: None,
             yes: false,
             format: None,
             thinking: false,
             fast: false,
             json: false,
+            output_last_message: None,
         }))
     );
 
@@ -2022,7 +2032,14 @@ async fn assert_signal_cancels_turn(signal: &str, exit_code: i32) {
     let server = MockCassetteServer::start(&cassette).await;
     env.write_models(server.base_url());
 
-    let mut command = env.command(&["run", "start a slow command", "--yes", "--json"]);
+    let mut command = env.command(&[
+        "run",
+        "start a slow command",
+        "--yes",
+        "--json",
+        "-o",
+        "interrupted.txt",
+    ]);
     command
         .env("ANTHROPIC_API_KEY", TEST_API_KEY)
         .env_remove("TRUONGCODE_SHELL")
@@ -2106,6 +2123,10 @@ async fn assert_signal_cancels_turn(signal: &str, exit_code: i32) {
         .expect("the child must exit promptly after cancellation")
         .expect("wait for opencode-rs child");
     let stderr = stderr_task.await.expect("stderr reader task");
+    assert!(
+        !env.workspace.join("interrupted.txt").exists(),
+        "cancelled turn published an answer"
+    );
     let shell_pid = shell_pid.unwrap_or_else(|| {
         panic!(
             "missing shell startup before {signal}, status {status}: {events:?}; stderr: {stderr}"
@@ -2702,12 +2723,20 @@ async fn run_provider_error_exits_1_with_pure_event_stream() {
 
     let output = env
         .run_cli(
-            &["run", "hello", "--yes", "--json"],
+            &[
+                "run",
+                "hello",
+                "--yes",
+                "--json",
+                "--output-last-message",
+                "failed.txt",
+            ],
             Some(TEST_API_KEY),
             None,
         )
         .await;
     assert_exit(&output, 1, "provider 400 error");
+    assert!(!env.workspace.join("failed.txt").exists());
 
     // stdout stays pure AgentEvent JSON: SessionCreated, Error{fatal}, TurnFinished.
     let events = parse_events(&stdout_of(&output));
@@ -4654,6 +4683,38 @@ async fn run_format_and_thinking_keep_parent_and_child_output_separate() {
     assert_eq!(server.request_count(), 9);
     assert_eq!(server.remaining_turns(), 0);
     server.shutdown().await;
+}
+
+#[test]
+fn run_max_steps_accepts_both_spellings_and_requires_a_positive_count() {
+    for option in ["--max-steps", "--steps"] {
+        let cli = Cli::try_parse_from(["opencode-rs", "run", "inspect", option, "2"]).unwrap();
+        let Some(CliCommand::Run(args)) = cli.command else {
+            panic!("expected run")
+        };
+        assert_eq!(args.max_steps.map(|count| count.get()), Some(2));
+        for invalid in ["", "0", "-1", "1.5", "4294967296", "none"] {
+            assert!(
+                Cli::try_parse_from(["opencode-rs", "run", option, invalid, "inspect"]).is_err()
+            );
+        }
+    }
+    assert!(Cli::try_parse_from([
+        "opencode-rs",
+        "run",
+        "--max-steps",
+        "4",
+        "--steps",
+        "1",
+        "inspect",
+    ])
+    .is_err());
+    let help = Cli::try_parse_from(["opencode-rs", "run", "--help"])
+        .unwrap_err()
+        .to_string();
+    for word in ["--max-steps", "--steps", "parent", "workers", "retries"] {
+        assert!(help.contains(word), "missing {word} in {help}");
+    }
 }
 
 #[test]

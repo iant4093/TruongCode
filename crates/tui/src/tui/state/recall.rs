@@ -1,9 +1,12 @@
 //! An in-memory list of confirmed drafts for the owning chat. Persisted
 //! user-role rows can also be steers, worker results and expanded commands.
 //! They must never become editable merely because they appear in a transcript.
-use std::fmt;
+use std::{
+    fmt,
+    sync::{Arc, Weak},
+};
 
-use super::{marks::Marks, AppState, Composer, NoticeKind, QueueOrigin, Submission};
+use super::{edit::Editor, marks::Marks, AppState, Composer, NoticeKind, QueueOrigin, Submission};
 use crate::tui::{credentials, editor::ProtectedValues, fork_picker::unsafe_character};
 
 const MAX_ENTRIES: usize = 50;
@@ -15,9 +18,34 @@ pub(super) struct Prompts {
     text: Vec<String>,
     // An entry is eligible for keyboard recall only when it was sent from
     // this chat's interactive composer. Keep its original presentation marks.
-    local: Vec<Option<Marks>>,
+    local: Vec<Option<Arc<Marks>>>,
     discarded: usize,
     bytes: usize,
+}
+
+// One parked editor, never another Composer or a chain of parked drafts.
+// A duplicate submission replaces the local marks even if the text and
+// absolute position are identical. The weak token follows that distinction
+// without pinning the marks or a removed history row.
+#[derive(Clone)]
+pub(super) struct Parked {
+    chars: Vec<char>,
+    marks: Marks,
+    edit: Editor,
+    cursor: usize,
+    source: Option<(usize, Weak<Marks>)>,
+}
+
+impl Parked {
+    pub(super) fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+}
+
+impl fmt::Debug for Parked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Parked").finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for Prompts {
@@ -38,6 +66,7 @@ impl Prompts {
         {
             return;
         }
+        let marks = marks.map(Arc::new);
         if self.text.last().is_some_and(|last| last == prompt) {
             if let Some(previous) = self.local.last_mut() {
                 *previous = marks;
@@ -101,6 +130,26 @@ impl Composer {
         Submission { text, occupied }
     }
 
+    /// Called only after undoing the original edit of this recall. Text
+    /// equality alone must not reattach a newly typed or replaced prompt.
+    pub(super) fn resume_recall(&mut self) {
+        let Some(parked) = &self.parked else { return };
+        self.history_pos = parked.source.as_ref().and_then(|(position, origin)| {
+            let index = position.checked_sub(self.history.discarded)?;
+            let marks = self.history.local.get(index)?.as_ref()?;
+            (Arc::ptr_eq(marks, &origin.upgrade()?)
+                && self
+                    .chars
+                    .iter()
+                    .copied()
+                    .eq(self.history.text.get(index)?.chars()))
+            .then_some(*position)
+        });
+        if self.history_pos.is_none() {
+            self.parked = None;
+        }
+    }
+
     fn move_history(&mut self, next: bool, accept: impl Fn(&str, bool) -> bool) -> bool {
         if next && self.history_pos.is_none() {
             return false;
@@ -123,13 +172,22 @@ impl Composer {
         };
         if let Some((index, prompt)) = target {
             if self.history_pos.is_none() {
-                self.draft = self.text();
-                self.draft_marks = std::mem::take(&mut self.marks);
-                self.draft_edit = Some(Box::new((std::mem::take(&mut self.edit), self.cursor)));
+                self.parked = Some(Box::new(Parked {
+                    chars: std::mem::take(&mut self.chars),
+                    marks: std::mem::take(&mut self.marks),
+                    edit: std::mem::take(&mut self.edit),
+                    cursor: self.cursor,
+                    source: None,
+                }));
             }
-            self.history_pos = Some(self.history.discarded + index);
+            let position = self.history.discarded + index;
+            let origin = self.history.local[index].as_ref();
+            if let Some(draft) = &mut self.parked {
+                draft.source = origin.map(|marks| (position, Arc::downgrade(marks)));
+            }
+            self.history_pos = Some(position);
             self.edit = Default::default();
-            self.marks = self.history.local[index].clone().unwrap_or_default();
+            self.marks = origin.map(|marks| Marks::clone(marks)).unwrap_or_default();
             self.chars = prompt.chars().collect();
             self.cursor = self.chars.len();
             return true;
@@ -137,16 +195,14 @@ impl Composer {
         if !next {
             return false;
         }
+        let Some(saved) = self.parked.take() else {
+            return false;
+        };
         self.history_pos = None;
-        self.chars = self.draft.chars().collect();
-        self.draft.clear();
-        self.marks = std::mem::take(&mut self.draft_marks);
-        if let Some(saved) = self.draft_edit.take() {
-            (self.edit, self.cursor) = *saved;
-        } else {
-            self.edit = Default::default();
-            self.cursor = self.chars.len();
-        }
+        self.chars = saved.chars;
+        self.marks = saved.marks;
+        self.edit = saved.edit;
+        self.cursor = saved.cursor;
         true
     }
 

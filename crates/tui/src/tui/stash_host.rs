@@ -41,18 +41,21 @@ impl Host {
         }
         let review = matches!(action, Action::Review | Action::Save);
         let candidate = if review {
-            Some(self.state.memory_candidate(panel.memory).ok_or(BLOCKED)?)
+            let draft = self.state.memory_candidate(panel.memory).ok_or(BLOCKED)?;
+            if panel.memory_id != Some(draft.id) {
+                return Err(store::STALE);
+            }
+            Some(draft)
         } else {
             None
         };
         let selected = panel.rows.get(panel.selected);
+        let armed = panel.armed(self.state.transcript_epoch);
         let allowed = match action {
             Action::Load | Action::Review => panel.mode == Mode::List,
-            Action::Copy => panel.mode == Mode::List && panel.visible,
-            Action::Delete => panel.mode == Mode::Delete && panel.visible,
-            Action::Save => {
-                panel.mode == Mode::Save && panel.visible && candidate.as_ref() == selected
-            }
+            Action::Copy => panel.mode == Mode::List && armed,
+            Action::Delete => panel.mode == Mode::Delete && armed,
+            Action::Save => panel.mode == Mode::Save && armed && candidate.as_ref() == selected,
         };
         if !allowed {
             return Err(store::STALE);
@@ -65,9 +68,13 @@ impl Host {
             candidate.as_ref().or(selected),
         )?;
         if action == Action::Copy {
-            return self.state.copy_saved(entries.first().ok_or(store::STALE)?);
+            self.state
+                .copy_saved(entries.first().ok_or(store::STALE)?)?;
+            self.state.picker_barrier |= panel.filter.active();
+            return Ok(());
         }
         panel.disarm();
+        panel.filter.invalidate();
         panel.selected = if action == Action::Delete {
             panel.selected.min(entries.len().saturating_sub(1))
         } else {

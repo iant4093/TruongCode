@@ -13,6 +13,7 @@ use std::{
 
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::repository::StorageError;
 
@@ -113,6 +114,26 @@ pub struct StatsScan {
     interrupt: OnceLock<rusqlite::InterruptHandle>,
 }
 
+/// Coverage of retained local usage. Positive costs can be provider charges
+/// or estimates. A zero charge alone cannot establish that a route was free.
+#[derive(Default, Debug)]
+pub struct UsageChecks {
+    /// Original assistant messages without one usable step record.
+    pub missing_steps: u64,
+    /// Requests with no positive charge, including additional requests.
+    pub unconfirmed_costs: u64,
+    /// Requests with no reported token counters, including charge-only rows.
+    pub missing_tokens: u64,
+    /// Nonzero input totals with an unknown overlap with cache counters.
+    pub mixed_cache: u64,
+}
+
+enum Detail<'a> {
+    Totals,
+    Activity,
+    Checked(&'a mut UsageChecks),
+}
+
 impl StatsScan {
     /// Cancel a queued or running workspace report.
     pub fn cancel(&self) {
@@ -153,7 +174,60 @@ impl StatsScan {
         if workspace == Some("") {
             return Err(StorageError::InvalidWorkspacePath);
         }
-        read(self, path, workspace, from, to, true)
+        read(self, path, workspace, None, from, to, Detail::Activity)
+    }
+
+    /// Report a primary chat and all of its workers, including archived
+    /// history. A missing, foreign or non-primary root is never an empty chat.
+    pub fn read_session(
+        &self,
+        path: &Path,
+        workspace: &str,
+        root: Uuid,
+        from: i64,
+        to: i64,
+    ) -> Result<Stats, StorageError> {
+        if workspace.trim().is_empty() {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        read(
+            self,
+            path,
+            Some(workspace),
+            Some(root),
+            from,
+            to,
+            Detail::Activity,
+        )
+    }
+
+    /// Read the same activity report with stricter receipt checks for local
+    /// usage comparisons. Exclude ambiguous steps from the measurements and
+    /// report gaps alongside them, without a second pass or model lookup.
+    pub fn read_checked(
+        &self,
+        path: &Path,
+        workspace: Option<&str>,
+        root: Option<Uuid>,
+        from: i64,
+        to: i64,
+    ) -> Result<(Stats, UsageChecks), StorageError> {
+        if workspace.is_some_and(|key| key.trim().is_empty())
+            || (root.is_some() && workspace.is_none())
+        {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        let mut checks = UsageChecks::default();
+        let stats = read(
+            self,
+            path,
+            workspace,
+            root,
+            from,
+            to,
+            Detail::Checked(&mut checks),
+        )?;
+        Ok((stats, checks))
     }
 }
 
@@ -165,19 +239,31 @@ pub fn read_stats(
     from: i64,
     to: i64,
 ) -> Result<Stats, StorageError> {
-    read(&StatsScan::default(), path, workspace, from, to, false)
+    read(
+        &StatsScan::default(),
+        path,
+        workspace,
+        None,
+        from,
+        to,
+        Detail::Totals,
+    )
 }
 
 fn read(
     scan: &StatsScan,
     path: &Path,
     workspace: Option<&str>,
+    root: Option<Uuid>,
     from: i64,
     to: i64,
-    calendar: bool,
+    mut detail: Detail<'_>,
 ) -> Result<Stats, StorageError> {
     scan.check()?;
     if !path.try_exists()? {
+        if let Some(id) = root {
+            return Err(StorageError::SessionNotFound(id));
+        }
         return Ok(Stats::default());
     }
     let mut db = Connection::open_with_flags(
@@ -192,7 +278,42 @@ fn read(
     })?;
     scan.check()?;
     let tx = db.transaction()?;
-    let window = params![workspace, from, to];
+    let session = root.map(|id| id.to_string());
+    let params = params![workspace, from, to, session];
+    // For a single family, SQLite may otherwise scan every message part
+    // before checking its session. CROSS JOIN keeps the small scope first
+    // so the session, message and auxiliary indexes drive those lookups.
+    let (scope, join, window) = if let Some(id) = root {
+        let found: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions
+             WHERE workspace_path=?1 AND id=?2 AND parent_id IS NULL)",
+            params![workspace, session],
+            |row| row.get(0),
+        )?;
+        if !found {
+            return Err(StorageError::SessionNotFound(id));
+        }
+        // The root was checked in this snapshot. Check each edge as we
+        // descend so an out-of-project worker also excludes its subtree.
+        (
+            "scope(id,parent_id) AS (
+                 SELECT ?4,NULL
+                 UNION
+                 SELECT s.id,s.parent_id FROM sessions s JOIN scope p ON s.parent_id=p.id
+                 WHERE s.workspace_path=?1
+             )",
+            "CROSS JOIN",
+            params,
+        )
+    } else {
+        (
+            "scope(id,parent_id) AS NOT MATERIALIZED (
+                 SELECT id,parent_id FROM sessions WHERE ?1 IS NULL OR workspace_path=?1
+             )",
+            "JOIN",
+            &params[..3],
+        )
+    };
     // Resolve the optional table inside the same read snapshot as all four
     // aggregates. Never guess from dates, sequence numbers or session titles.
     let marked: bool = tx.query_row(
@@ -209,14 +330,15 @@ fn read(
     scan.check()?;
     let mut stats = tx.query_row(
         &format!(
-            "SELECT count(DISTINCT CASE WHEN s.parent_id IS NULL THEN s.id END),
+            "WITH RECURSIVE {scope}
+         SELECT count(DISTINCT CASE WHEN s.parent_id IS NULL THEN s.id END),
                 count(DISTINCT CASE WHEN s.parent_id IS NOT NULL THEN s.id END),
                 count(CASE WHEN m.role='user' THEN 1 END),
                 count(CASE WHEN m.role='assistant' THEN 1 END),
                 count(DISTINCT m.created_at / 86400000),
                 count(CASE WHEN m.role='user' AND s.parent_id IS NULL THEN 1 END)
-         FROM sessions s JOIN messages m ON s.id=m.session_id
-         WHERE (?1 IS NULL OR s.workspace_path=?1) AND m.created_at>=?2 AND m.created_at<?3
+         FROM scope s {join} messages m ON s.id=m.session_id
+         WHERE m.created_at>=?2 AND m.created_at<?3
          AND m.role IN ('user','assistant') {original}"
         ),
         window,
@@ -233,12 +355,13 @@ fn read(
         },
     )?;
 
-    if calendar {
+    if !matches!(detail, Detail::Totals) {
         scan.check()?;
         let mut days = tx.prepare(&format!(
-            "SELECT m.created_at / 86400000 AS day,count(*)
-             FROM sessions s JOIN messages m ON s.id=m.session_id
-             WHERE (?1 IS NULL OR s.workspace_path=?1) AND m.created_at>=?2 AND m.created_at<?3
+            "WITH RECURSIVE {scope}
+             SELECT m.created_at / 86400000 AS day,count(*)
+             FROM scope s {join} messages m ON s.id=m.session_id
+             WHERE m.created_at>=?2 AND m.created_at<?3
              AND m.role='assistant' {original}
              GROUP BY day ORDER BY day"
         ))?;
@@ -259,34 +382,72 @@ fn read(
         |row| row.get(0),
     )?;
     let auxiliary = if metered {
-        "UNION ALL
+        format!(
+            "UNION ALL
          SELECT a.model_id,a.kind,a.input_tokens,a.output_tokens,
                 a.cache_read_tokens,a.cache_write_tokens,a.cost_usd
-         FROM session_auxiliary_usage a JOIN sessions s ON s.id=a.session_id
-         WHERE (?1 IS NULL OR s.workspace_path=?1) AND a.created_at>=?2 AND a.created_at<?3"
+         FROM scope s {join} session_auxiliary_usage a ON s.id=a.session_id
+         WHERE a.created_at>=?2 AND a.created_at<?3"
+        )
     } else {
-        ""
+        String::new()
     };
     // Only assistant step metadata carries usage inside the transcript.
     // Tool results can contain large attachments and untrusted metadata.
+    // Ordinarily retain the original aggregation. Target comparisons must
+    // not count two conflicting receipts on one message, negative costs or
+    // malformed imports as spend. Count gaps per request, before grouping:
+    // a positive model total can hide a second unmetered call.
+    let (verified, cost, checks) = if matches!(detail, Detail::Checked(_)) {
+        (
+            "AND NOT EXISTS (
+                SELECT 1 FROM message_parts other
+                WHERE other.message_id=m.id AND other.kind='step_meta' AND other.id<>p.id
+             )
+             AND CASE WHEN json_valid(p.payload_json) THEN
+                 json_extract(p.payload_json,'$.type')='step_meta'
+                 AND json_type(p.payload_json,'$.model_id')='text'
+                 AND trim(json_extract(p.payload_json,'$.model_id'))<>''
+                 AND NOT EXISTS (
+                     SELECT 1 FROM json_each(p.payload_json)
+                     WHERE (key IN ('input_tokens','output_tokens','cache_read_tokens','cache_write_tokens')
+                            AND (type<>'integer' OR value NOT BETWEEN 0 AND 4294967295))
+                        OR (key='cost_usd' AND type NOT IN ('integer','real','null'))
+                 )
+             END",
+            "total(CASE WHEN cost>0 AND cost<=1.7976931348623157e308 THEN cost END)",
+            ",count(*)-count(CASE WHEN cost>0 AND cost<=1.7976931348623157e308 THEN 1 END),
+              sum(input=0 AND output=0 AND reads=0 AND writes=0),
+              sum(input>0 AND (reads>0 OR writes>0))",
+        )
+    } else {
+        ("", "total(cost)", "")
+    };
     let mut query = tx.prepare(&format!(
-        "WITH requests(model,kind,input,output,reads,writes,cost) AS (
+        "WITH RECURSIVE {scope}, requests(model,kind,input,output,reads,writes,cost) AS (
              SELECT json_extract(p.payload_json,'$.model_id'),'step',
                     coalesce(json_extract(p.payload_json,'$.input_tokens'),0),
                     coalesce(json_extract(p.payload_json,'$.output_tokens'),0),
                     coalesce(json_extract(p.payload_json,'$.cache_read_tokens'),0),
                     coalesce(json_extract(p.payload_json,'$.cache_write_tokens'),0),
                     json_extract(p.payload_json,'$.cost_usd')
-             FROM sessions s JOIN messages m ON s.id=m.session_id JOIN message_parts p ON p.message_id=m.id
-             WHERE (?1 IS NULL OR s.workspace_path=?1) AND m.created_at>=?2 AND m.created_at<?3
-             AND m.role='assistant' AND p.kind='step_meta' {original}
+             FROM scope s {join} messages m ON s.id=m.session_id
+             {join} message_parts p ON p.message_id=m.id
+             WHERE m.created_at>=?2 AND m.created_at<?3
+             AND m.role='assistant' AND p.kind='step_meta' {original} {verified}
              {auxiliary}
          )
-         SELECT model,sum(kind='step'),sum(input),sum(output),sum(reads),sum(writes),total(cost),
+         SELECT model,sum(kind='step'),sum(input),sum(output),sum(reads),sum(writes),{cost},
                 sum(CASE WHEN input=0 THEN reads+writes ELSE 0 END),
-                sum(kind='title'),sum(kind='compaction'),sum(kind='aside'),sum(kind='goal')
-         FROM requests GROUP BY model ORDER BY count(*) DESC,model"))?;
+                sum(kind='title'),sum(kind='compaction'),sum(kind='aside'),sum(kind='goal') {checks}
+         FROM requests GROUP BY model ORDER BY count(*) DESC,model"
+    ))?;
     let rows = query.query_map(window, |row| {
+        if let Detail::Checked(checks) = &mut detail {
+            checks.unconfirmed_costs += count(row, 12)?;
+            checks.missing_tokens += count(row, 13)?;
+            checks.mixed_cache += count(row, 14)?;
+        }
         Ok(ModelUsage {
             model_id: identifier(row.get(0)?),
             cache_only_tokens: count(row, 7)?,
@@ -320,9 +481,12 @@ fn read(
         usage.cost_usd += model.usage.cost_usd;
         stats.models.push(model);
     }
+    if let Detail::Checked(checks) = detail {
+        checks.missing_steps = stats.assistant_messages.saturating_sub(stats.usage.steps);
+    }
 
     scan.check()?;
-    outcomes::read(scan, &tx, window, original, &mut stats)?;
+    outcomes::read(scan, &tx, window, scope, join, original, &mut stats)?;
     scan.check()?;
     Ok(stats)
 }
@@ -332,6 +496,85 @@ mod tests {
     use super::*;
     use crate::repository::{NewSession, SqliteRepository};
     use opencode_core::{Message, MessagePart, Role};
+
+    #[test]
+    fn checked_usage_excludes_ambiguous_steps_and_flags_unpriced_requests_before_grouping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stats.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let id = db
+            .create_session(&NewSession::new("/scope", "model"))
+            .unwrap()
+            .id;
+        let receipt = |usd| MessagePart::step_meta("model", 12, 4, 6, 0, usd);
+        for parts in [
+            vec![receipt(0.25)],
+            vec![receipt(0.0)],
+            vec![receipt(-1.0)],
+            vec![receipt(1.0), receipt(2.0)],
+            vec![MessagePart::text("no receipt")],
+            vec![MessagePart::step_meta("model", 0, 0, 0, 0, 0.125)],
+        ] {
+            db.append_message(&Message::new(id, Role::Assistant, parts, 20))
+                .unwrap();
+        }
+        let (stats, checks) = StatsScan::default()
+            .read_checked(&path, Some("/scope"), Some(id), 0, 50)
+            .unwrap();
+        assert_eq!((stats.assistant_messages, stats.usage.steps), (6, 4));
+        assert_eq!(
+            (stats.usage.input_tokens, stats.usage.cost_usd),
+            (36, 0.375)
+        );
+        assert_eq!(checks.missing_steps, 2);
+        assert_eq!(checks.unconfirmed_costs, 2);
+        assert_eq!(checks.missing_tokens, 1);
+        assert_eq!(checks.mixed_cache, 3);
+        let plain = read_stats(&path, Some("/scope"), 0, 50).unwrap();
+        assert_eq!(plain.usage.steps, 6);
+        assert!(StatsScan::default()
+            .read_checked(&path, None, Some(id), 0, 50)
+            .is_err());
+    }
+
+    #[test]
+    fn checked_usage_never_treats_corrupt_receipts_as_charges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("invalid.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let id = db
+            .create_session(&NewSession::new("/scope", "base"))
+            .unwrap()
+            .id;
+        for raw in [
+            "{",
+            r#"{"type":"step_meta","model_id":"base","input_tokens":-1,"cost_usd":1}"#,
+            r#"{"type":"step_meta","model_id":"base","cost_usd":"10.00"}"#,
+            r#"{"type":"text","model_id":"base","cost_usd":1}"#,
+            r#"{"type":"step_meta","model_id":"base","input_tokens":2,"cost_usd":1e500}"#,
+        ] {
+            let step = Message::new(
+                id,
+                Role::Assistant,
+                vec![MessagePart::step_meta("base", 1, 1, 0, 0, 0.5)],
+                10,
+            );
+            db.append_message(&step).unwrap();
+            db.lock()
+                .unwrap()
+                .execute(
+                    "UPDATE message_parts SET payload_json=?1 WHERE message_id=?2",
+                    params![raw, step.id.to_string()],
+                )
+                .unwrap();
+        }
+        let (stats, checks) = StatsScan::default()
+            .read_checked(&path, None, None, 0, 50)
+            .unwrap();
+        assert_eq!((stats.usage.steps, stats.usage.input_tokens), (1, 2));
+        assert_eq!(stats.usage.cost_usd, 0.0);
+        assert_eq!((checks.missing_steps, checks.unconfirmed_costs), (4, 1));
+    }
 
     #[test]
     fn auxiliary_side_questions_count_once_without_a_reply_day_or_step() {
@@ -476,6 +719,11 @@ mod tests {
         assert_eq!(all.usage.titles, 2);
         let only = read_stats(&path, Some("/scope"), 600, 601).unwrap();
         assert_eq!((only.usage.steps, only.usage.titles), (0, 1));
+        let only = StatsScan::default()
+            .read_session(&path, "/scope", a.id, 600, 601)
+            .unwrap();
+        assert_eq!((only.usage.steps, only.usage.titles), (0, 1));
+        assert!(only.activity.is_empty());
         assert!(db.delete_session(b.id).unwrap());
         row.cost_usd = 0.1;
         db.record_auxiliary_usage(&row).unwrap();
@@ -514,6 +762,11 @@ mod tests {
         let stats = read_stats(&path, None, 0, 50).unwrap();
         assert_eq!(stats.usage.steps, 1);
         assert_eq!(stats.usage.cost_usd, 0.25);
+        let scoped = StatsScan::default()
+            .read_session(&path, "/scope", session.id, 0, 50)
+            .unwrap();
+        assert_eq!(scoped.activity, [(0, 1)]);
+        assert_eq!(scoped.usage.cost_usd, stats.usage.cost_usd);
         let json = serde_json::to_value(stats).unwrap();
         assert!(json["usage"].get("titles").is_none());
         assert!(json["usage"].get("compactions").is_none());

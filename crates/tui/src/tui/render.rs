@@ -514,9 +514,11 @@ fn draw_chat(
     }
     let allow_chat = state.tab_idle() && state.worker_parent.is_none();
     let draft_ready = allow_chat && state.stash_available() && !state.draft_picker_blurred();
+    state.project_drafts(stash::preview_width(area));
     if let Overlay::SavedDrafts(panel) = &mut state.overlay {
-        panel.visible =
+        let visible =
             draft_ready && state.session_id == Some(panel.session) && stash::fits(area, panel);
+        panel.paint(visible, state.transcript_epoch);
     }
     let checkout_ready = state.can_create_checkout();
     if let Overlay::Workspaces(menu) = &mut state.overlay {
@@ -3360,7 +3362,12 @@ fn footer_with_hint(
                     Mode::List => {
                         add_key_hint(&mut spans, "Tab", "memory", theme);
                         add_key_hint(&mut spans, "F5", "refresh", theme);
-                        if !panel.rows.is_empty() {
+                        if panel.filter.active() {
+                            add_key_hint(&mut spans, "Esc", "clear search", theme);
+                        } else {
+                            add_key_hint(&mut spans, "/ or Ctrl+F", "find", theme);
+                        }
+                        if panel.armed(state.transcript_epoch) {
                             add_key_hint(&mut spans, "Enter", "copy to prompt", theme);
                             add_key_hint(&mut spans, "Del / Ctrl+D", "review removal", theme);
                             if panel.rows.len() > 1 {
@@ -3373,15 +3380,26 @@ fn footer_with_hint(
                     Mode::Delete => add_key_hint(&mut spans, "Y", "delete saved copy", theme),
                 }
             }
-            add_key_hint(&mut spans, "Esc", "back", theme);
+            if !state.draft_filter_active() {
+                add_key_hint(&mut spans, "Esc", "back", theme);
+            }
         }
         Overlay::Stash { deleting, .. } => {
             if *deleting {
                 add_key_hint(&mut spans, "Del / Ctrl+D", "confirm removal", theme);
             } else {
                 add_key_hint(&mut spans, "Tab", "saved drafts", theme);
-                if state.stash_len() != 0 {
-                    add_key_hint(&mut spans, "S", "review save", theme);
+                let search = state.memory_filter().active();
+                if !search {
+                    add_key_hint(&mut spans, "/ or Ctrl+F", "find", theme);
+                }
+                if state.stash_len() != 0 && (!search || !state.memory_filter().rows().is_empty()) {
+                    add_key_hint(
+                        &mut spans,
+                        if search { "Ctrl+S" } else { "S" },
+                        "review save",
+                        theme,
+                    );
                     add_key_hint(&mut spans, "Enter", "restore", theme);
                     add_key_hint(&mut spans, "↑↓", "choose", theme);
                     add_key_hint(&mut spans, "Del / Ctrl+D", "remove", theme);
@@ -3391,7 +3409,16 @@ fn footer_with_hint(
                     }
                 }
             }
-            add_key_hint(&mut spans, "Esc", "close", theme);
+            add_key_hint(
+                &mut spans,
+                "Esc",
+                if state.draft_filter_active() {
+                    "clear search"
+                } else {
+                    "close"
+                },
+                theme,
+            );
         }
         Overlay::ConfirmExit => {
             add_key_hint(&mut spans, "y", "exit", theme);
@@ -4622,6 +4649,7 @@ fn render_modal_overlays(
         Overlay::SavedDrafts(panel)
             if state.tab_idle()
                 && state.stash_available()
+                && (!panel.filter.active() || !state.draft_picker_blurred())
                 && state.session_id == Some(panel.session) =>
         {
             stash::draw(frame, area, panel, theme);
@@ -5559,6 +5587,12 @@ fn render_stash(
     deleting: bool,
     theme: &Theme,
 ) -> bool {
+    if state.memory_filter().active() {
+        if state.draft_picker_blurred() {
+            return false;
+        }
+        return stash::draw_memory_search(frame, area, state, selected, theme);
+    }
     let count = state.stash_len();
     let rect = centered_rect(
         area,
@@ -5632,9 +5666,9 @@ fn render_stash(
     }
     if !deleting {
         let hints = if count == 0 {
-            "Tab Saved drafts"
+            "Tab Saved drafts · / Find"
         } else {
-            "Tab Saved drafts · S Review saving a copy"
+            "Tab Saved drafts · S Review saving a copy · / Find"
         };
         lines.push(Line::styled(
             truncate_display(hints, usize::from(inner.width)),

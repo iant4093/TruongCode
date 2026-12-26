@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
+import { useFileFilterNavigation, validFileResults } from '../lib/fileFilterNavigation';
 import { focusFilterField } from '../lib/filterField';
 import type { OpenInEditor, WorkspaceFileMatch } from '../contract';
 import {
@@ -89,8 +90,10 @@ export function QuickOpen({
   onOpenInEditor: (path: string, editorId: string | null) => void;
   onReveal: (path: string) => void;
 }) {
-  const [query, setQuery] = useState(initialQuery);
-  const [matches, setMatches] = useState<WorkspaceFileMatch[]>([]);
+  const owner = useMemo(() => ({}), [tabs?.workspace, tabs?.root]);
+  const [filter, setFilter] = useState({ owner, text: initialQuery });
+  const query = filter.owner === owner ? filter.text : '';
+  const setQuery = (text: string) => setFilter({ owner, text });
   const [selection, setSelection] = useState<QuickOpenScope>(initialScope);
   const scope = tabs ? selection : 'workspace';
   const local = useMemo(() => (
@@ -98,53 +101,58 @@ export function QuickOpen({
   ), [scope, tabs, query]);
   const target = local ?? fileQueryTarget(query);
   const fileQuery = target.query;
+  const [retryTick, setRetryTick] = useState(0);
+  // Position-only edits keep the selected file and reuse the same search.
+  // They still retire actions bearing an older line or column.
+  const search = useMemo(() => ({ workspace: tabs?.workspace, scope, fileQuery }),
+    [owner, tabs?.workspace, scope, fileQuery]);
+  const request = useMemo(() => ({ search }), [search, watchTick, retryTick]);
+  const action = useMemo(() => ({}), [request, query]);
+  const [answer, setAnswer] = useState<{ request: object; files: WorkspaceFileMatch[]; error?: string }>();
+  const fresh = answer?.request === request ? answer : undefined;
+  const matches = fresh?.files ?? [];
+  const loading = !local && !fresh;
+  const error = local ? undefined : fresh?.error;
   const recent = fileQuery || local ? [] : recentFiles;
   const results = local ? local.matches : recent.length
     ? [...recent, ...matches.filter((match) => !recent.some((row) => row.path === match.path))].slice(0, 50)
     : matches;
-  const [searching, setLoading] = useState(true);
-  const [failure, setError] = useState<string | null>(null);
-  const loading = !local && searching;
-  const error = local ? null : failure;
-  const [cursor, setActiveIndex] = useState(0);
-  const activeIndex = cursor < results.length ? cursor : 0;
+  const ready = !loading && !error;
+  const navigation = useFileFilterNavigation(search, results, ready);
+  const activeIndex = navigation.index;
   const label = scope === 'open' ? 'Open files' : scope === 'closed' ? 'Recently closed files' : 'Workspace files';
   const empty = scope === 'open' ? 'No open files in this chat.' : 'No recently closed files in this chat.';
   const count = results.length;
-  const [retryTick, setRetryTick] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
-  const requestId = useRef(0);
-  // Keep the latest values available to the window key handler without
-  // re-binding it on every keystroke.
-  const resultsRef = useRef<WorkspaceFileMatch[]>([]);
-  const activeRef = useRef(0);
-  const loadingRef = useRef(true);
-  const chooseRef = useRef(onChoose);
-  resultsRef.current = results;
-  activeRef.current = activeIndex;
-  loadingRef.current = loading || error !== null;
-  const reopenRef = useRef({ reopenPath, onReopen, matchesReopen });
-  reopenRef.current = { reopenPath, onReopen, matchesReopen };
-  chooseRef.current = (match) => {
-    if (loading || error !== null || !results.includes(match)) return;
+  const press = useRef<object | null>(null);
+
+  function canAct(): boolean {
+    const panel = panelRef.current;
+    return !!panel?.isConnected && !document.hidden && !panel.closest('[hidden],[inert]') &&
+      inputRef.current?.value === query && (canCopyPath?.() ?? true);
+  }
+
+  function choose(match: WorkspaceFileMatch) {
+    if (!ready || !canAct() || !results.includes(match)) return;
     const { line, column } = fileQueryPosition(query, target, match) ?? {};
     if (column !== undefined) onChoose(match, line, scope === 'workspace' ? undefined : scope, column);
     else if (scope !== 'workspace') onChoose(match, line, scope);
     else if (line === undefined) onChoose(match);
     else onChoose(match, line);
-  };
+  }
 
   function switchScope(next: QuickOpenScope) {
     setSelection(next);
     inputRef.current?.focus({ preventScroll: true });
   }
 
-  const scopeRef = useRef<QuickOpenScope | null>(null);
-  scopeRef.current = tabs ? scope : null;
-  useLayoutEffect(() => {
-    setActiveIndex(0);
-  }, [scope, query]);
+  // The capture handler and menu callbacks must use the last committed
+  // rows. A stale render cannot transfer Enter to an unrelated file.
+  const view = { action, navigation, choose, canAct, results, ready, onDismiss,
+    scope: tabs ? scope : null, reopenPath, onReopen, matchesReopen };
+  const latest = useRef(view);
+  useLayoutEffect(() => { latest.current = view; });
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -156,9 +164,6 @@ export function QuickOpen({
     };
   }, []);
 
-  const dismissRef = useRef(onDismiss);
-  dismissRef.current = onDismiss;
-
   // Escape / Tab trap / Arrow navigation / Enter live on a capture listener so
   // the shell shortcuts never fire behind Quick Open.
   useEffect(() => {
@@ -168,24 +173,25 @@ export function QuickOpen({
       // restores focus to the search field itself; never dismiss Quick Open
       // out from under the menu.
       if (getContextMenuRequest() !== null) return;
-      const reopen = reopenRef.current;
-      if (reopen.reopenPath && reopen.matchesReopen?.(event)) {
+      const live = latest.current;
+      if (document.activeElement !== document.body && !panelRef.current?.contains(document.activeElement)) return;
+      if (live.reopenPath && live.matchesReopen?.(event)) {
         event.stopPropagation();
         event.preventDefault();
-        if (!event.repeat) reopen.onReopen?.();
+        if (!event.repeat && live.canAct()) live.onReopen?.();
         return;
       }
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        dismissRef.current();
+        live.onDismiss();
         return;
       }
       if (event.key === 'Tab') {
         event.preventDefault();
         event.stopPropagation();
-        if (scopeRef.current && event.ctrlKey && !event.altKey && !event.metaKey) {
-          if (!event.repeat) switchScope(nextQuickOpenScope(scopeRef.current, event.shiftKey));
+        if (live.scope && event.ctrlKey && !event.altKey && !event.metaKey) {
+          if (!event.repeat) switchScope(nextQuickOpenScope(live.scope, event.shiftKey));
           return;
         }
         const elements = Array.from(panelRef.current?.querySelectorAll<HTMLElement>(
@@ -196,21 +202,19 @@ export function QuickOpen({
         elements[target]?.focus();
         return;
       }
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp'].includes(event.key)) {
         event.preventDefault();
         event.stopPropagation();
         inputRef.current?.focus({ preventScroll: true });
-        const size = resultsRef.current.length;
-        const delta = event.key === 'ArrowDown' ? 1 : -1;
-        if (size > 0) setActiveIndex((i) => ((i < size ? i : 0) + delta + size) % size);
+        if (live.canAct()) live.navigation.move(event.key);
         return;
       }
       if (event.key === 'Enter') {
-        if (event.target instanceof HTMLButtonElement) return;
-        const choice = resultsRef.current[activeRef.current];
+        if (event.target instanceof HTMLButtonElement || document.activeElement !== inputRef.current) return;
         event.preventDefault();
         event.stopPropagation();
-        if (choice && !loadingRef.current) chooseRef.current(choice);
+        if (!event.repeat && live.navigation.target()) live.choose(live.results[live.navigation.index]);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
@@ -222,36 +226,22 @@ export function QuickOpen({
   // filesystem-watch batch re-runs the same search in place (query kept).
   const searchFiles = useWorkspaceFileSearch();
   useLayoutEffect(() => {
-    if (scope !== 'workspace') return;
-    requestId.current++;
-    setLoading(true);
-    setError(null);
-    const cancel = searchFiles({
-      workspace: tabs?.workspace, query: fileQuery, limit: 50, delay: fileQuery.length === 0 ? 0 : 120,
+    if (request.search.scope !== 'workspace') return;
+    const { workspace, fileQuery } = request.search;
+    return searchFiles({
+      workspace, query: fileQuery, limit: 50, delay: fileQuery.length === 0 ? 0 : 120,
       result(rows) {
-        setMatches(rows);
-        setActiveIndex(0);
-        setLoading(false);
+        setAnswer(validFileResults(rows, 50) ? { request, files: rows } :
+          { request, files: [], error: 'The file list could not be verified. Retry to refresh it.' });
       },
       error(reason) {
-        setMatches([]);
-        setActiveIndex(0);
-        setError(errorText(reason));
-        setLoading(false);
+        setAnswer({ request, files: [], error: errorText(reason) });
       },
     });
-    return () => {
-      requestId.current++;
-      cancel();
-    };
-  }, [fileQuery, retryTick, watchTick, scope, tabs?.workspace, tabs?.root, searchFiles]);
+  }, [request, searchFiles]);
 
   const activeDescendant =
     !loading && !error && results[activeIndex] ? quickOpenOptionId(activeIndex) : undefined;
-
-  useEffect(() => {
-    if (activeDescendant) document.getElementById(activeDescendant)?.scrollIntoView?.({ block: 'nearest' });
-  }, [activeDescendant, scope, query]);
 
   function openRowMenu(
     event: ReactMouseEvent<HTMLDivElement> | ReactKeyboardEvent<HTMLInputElement>,
@@ -260,21 +250,22 @@ export function QuickOpen({
   ) {
     event.preventDefault();
     event.stopPropagation();
+    if (!ready || !canAct() || !results.includes(match)) return;
     const anchor = option ?? event.currentTarget;
     const box = anchor.getBoundingClientRect();
     const at = 'clientX' in event ? { x: event.clientX, y: event.clientY }
       : { x: Math.round(box.left + 12), y: Math.round(box.bottom) };
-    const request = requestId.current;
     const valid = () => anchor.isConnected && !anchor.closest('[hidden], [inert]') &&
       anchor.dataset.path === match.path && !!panelRef.current?.contains(anchor) &&
-      request === requestId.current && inputRef.current?.value === query && !loadingRef.current;
+      latest.current.action === action && latest.current.ready && latest.current.canAct() &&
+      latest.current.results.includes(match);
     // Open and recently closed suggestions can outlive the file they name.
     // Require an exact match in the current workspace response.
     const listed = scope === 'workspace' && matchesFileLabel(match) &&
       matches.some(row => row.path === match.path && matchesFileLabel(row));
     const copy = filePathMenu(
       listed ? filePaths(tabs?.workspace, match.path) : null,
-      () => valid() && (canCopyPath?.() ?? true), inputRef.current,
+      valid, inputRef.current,
     );
     const specs = quickOpenMenuSections({ editors, revealLabel });
     showContextMenu({
@@ -293,7 +284,7 @@ export function QuickOpen({
           if (valid()) onOpenInEditor(match.path, id);
         }),
         'file-open': {
-          onSelect: () => { if (valid()) chooseRef.current(match); },
+          onSelect: () => { if (valid()) latest.current.choose(match); },
         },
         'file-open-editor': {
           restoreFocusOnSelect: true,
@@ -342,12 +333,13 @@ export function QuickOpen({
             autoComplete="off"
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
-              if (!activeDescendant || !fileActionsKey(event) || event.defaultPrevented ||
+              if (!fileActionsKey(event) || event.defaultPrevented ||
                   event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
               event.preventDefault();
               event.stopPropagation();
-              const option = document.getElementById(activeDescendant);
-              if (option && !event.repeat) openRowMenu(event, results[activeIndex], option);
+              if (!activeDescendant || event.repeat || event.currentTarget !== document.activeElement) return;
+              const option = navigation.target();
+              if (option) openRowMenu(event, results[activeIndex], option);
             }}
           />
           {query.length > 0 ? (
@@ -384,7 +376,7 @@ export function QuickOpen({
         )}
         <div className="quick-open-meta">
           <span data-quick-open-count aria-live="polite">
-            {loading
+            {ready && count > 0 && activeIndex < 0 ? 'Use arrows to select a file' : loading
               ? 'Searching workspace…'
               : error
                 ? 'Search failed'
@@ -397,14 +389,16 @@ export function QuickOpen({
               <RotateCcw size={12} aria-hidden="true" />
               <span>Reopen {reopenPath.split('/').pop()}</span>
             </button>
-          ) : <span className="quick-open-hint">↑↓ navigate · Enter open · Esc close</span>}
+          ) : <span className="quick-open-hint">↑↓ navigate · PgUp/PgDn · Enter open · Esc close</span>}
         </div>
         <div
           className="palette-list quick-open-list"
           id="quick-open-list"
           role="listbox"
           aria-label={label}
-          key={JSON.stringify([scope, query])}
+          key={JSON.stringify([tabs?.workspace, tabs?.root, scope, fileQuery])}
+          ref={navigation.list}
+          onScroll={navigation.onScroll}
         >
           {loading ? (
             <div className="palette-empty quick-open-loading" role="status">
@@ -461,8 +455,13 @@ export function QuickOpen({
                   data-path={match.path}
                   title={match.path}
                   className={`palette-row quick-open-row${active ? ' is-active' : ''}`}
-                  onMouseMove={() => setActiveIndex(index)}
-                  onClick={() => chooseRef.current(match)}
+                  onMouseMove={event => navigation.hovered(event, index)}
+                  onPointerDown={() => { press.current = action; }}
+                  onClick={event => {
+                    const start = press.current;
+                    press.current = null;
+                    if (!event.detail || !start || start === action) choose(match);
+                  }}
                   onContextMenu={(event) => openRowMenu(event, match)}
                 >
                   <span className="palette-row-icon quick-open-row-icon" aria-hidden="true">

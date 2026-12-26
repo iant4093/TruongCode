@@ -1083,6 +1083,15 @@ impl AgentRunner {
         self
     }
 
+    /// Lower the model step limit on this runner only. Worker budgets were
+    /// resolved when the runner was built. Retries and auxiliary requests
+    /// remain outside the turn's normal step counter.
+    #[must_use]
+    pub fn with_parent_step_limit(mut self, limit: std::num::NonZeroU32) -> Self {
+        self.config.max_steps_per_turn = self.config.max_steps_per_turn.min(limit.get() as usize);
+        self
+    }
+
     /// Install the host's directory resolver once, before running any turns.
     /// All children share it but resolve their own session identifiers.
     pub fn with_working_directory(self, resolve: Arc<super::WorkingDirectoryResolver>) -> Self {
@@ -1964,6 +1973,7 @@ impl AgentRunner {
             automatic.is_some_and(|budget| budget.window < config.model.context_window);
         let mut overflow_retried = false;
         let mut shortened_notice = false;
+        let mut exhausted_notice = false;
         // Never resurrect a selection from a stored or imported transcript.
         let mut requested_tools = catalog::Selection::default();
         // Discard only the rejected batch on the outbound view. A subsequent
@@ -2188,8 +2198,17 @@ impl AgentRunner {
                     fatal: false,
                 });
             }
+            let offered = !request.tools.is_empty();
             let catalog =
                 requested_tools.prepare(config, step_mode, &mut active_tools, &mut request);
+            if offered && request.tools.is_empty() && !exhausted_notice {
+                exhausted_notice = true;
+                self.emit(AgentEvent::Error{
+                    session_id:Some(session_id),
+                    message:"No tools fit this model's remaining context. Shorten the prompt, compact the conversation or choose a larger window to use tools.".into(),
+                    fatal:false,
+                });
+            }
             if super::budget::reserve_reply(
                 &mut request,
                 &config.model,
@@ -2216,6 +2235,18 @@ impl AgentRunner {
                 assistant_id,
                 estimate.as_mut(),
             );
+            if let Some(menu) = catalog
+                .as_ref()
+                .filter(|_| steps == 1 && prompt.is_some() && !omitted)
+            {
+                super::budget::recheck_catalog_reply(
+                    &mut request,
+                    &config.model,
+                    &history,
+                    requested,
+                    |tools, growth| menu.released(tools, growth),
+                );
+            }
             if steps == 1 && prompt.is_some() && history.len() == 1 && !omitted {
                 if let Some(message) = super::budget::initial_limit(
                     &request,

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { FileSearchRequest, WorkspaceFileMatch } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
+import { saveFileTabs } from '../lib/fileTabs';
 import { session, snapshot, SESSION_ID, SESSION_ID_2 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -81,6 +82,63 @@ afterEach(() => {
   localStorage.clear();
   for (const name of ['read_workspace_file', 'read_local_context', 'pick_local_context',
     'send_prompt_to_session', 'steer_prompt']) expect(calls(name)).toEqual([]);
+});
+
+const fileNames = () => [...(popup()?.querySelectorAll('.composer-popup-file .composer-popup-path') ?? [])]
+  .map(node => node.textContent);
+
+async function withTabs() {
+  await act(async () => root.render(null));
+  vi.stubGlobal('__TAURI_INTERNALS__', undefined);
+  const tabs = { workspace: '/work/demo', root: SESSION_ID, active: 'views/Été light.ts',
+    paths: ['src/4.ts', 'lib/Été light.ts', 'views/Été light.ts'], closed: ['closed.ts'] };
+  saveFileTabs([tabs,
+    { ...tabs, workspace: '/work/other', active: 'foreign.ts', paths: ['foreign.ts'] },
+    { ...tabs, root: SESSION_ID_2, active: 'other.ts', paths: ['other.ts'] },
+  ]);
+  await act(async () => root.render(createElement(App)));
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+}
+
+it('offers only this chat’s active and open files before the menu sample, without reading or reviewing', async () => {
+  await withTabs();
+  await type('Check @');
+  await advance();
+  expect(fileNames()).toEqual(['views/Été light.ts', 'src/4.ts', 'lib/Été light.ts',
+    'src/0.ts', 'src/1.ts', 'src/2.ts', 'src/3.ts', 'src/5.ts', 'src/6.ts', 'src/7.ts']);
+  expect(popup()?.querySelector('.composer-popup-file .composer-popup-badge')?.textContent).toBe('Active');
+  expect(popup()?.textContent).not.toContain('Review file');
+  expect(field().value).toBe('Check @');
+  expect(popup()?.querySelector('[aria-selected=true]')?.getAttribute('data-mention-kind')).toBe('session');
+  await key('ArrowDown');
+  expect(selected()).toBe('views/Été light.tsActive');
+  await key('Tab');
+  expect(field().value).toBe('Check @views/Été light.ts ');
+  await act(async () => host.querySelector<HTMLElement>('.session-row[data-session-id="' + SESSION_ID_2 + '"]')!.click());
+  await type('@');
+  await advance();
+  expect(fileNames()[0]).toBe('other.ts');
+  expect(fileNames()).not.toContain('views/Été light.ts');
+  expect(calls(search)).toEqual([]);
+  expect(calls('send_prompt')).toEqual([]);
+});
+
+it('ranks only current results and drops previously selected open paths missing from the fresh search', async () => {
+  await withTabs();
+  await type('@Été');
+  await advance();
+  await finish(0, 'Été.ts', 'lib/Été light.ts', 'views/Été light.ts');
+  expect(fileNames()).toEqual(['views/Été light.ts', 'lib/Été light.ts', 'Été.ts']);
+  await type('@ÉtéL');
+  await key('ArrowDown');
+  expect(selected()).toBe('lib/Été light.tsOpen');
+  await advance();
+  await finish(1, 'ÉtéLast.ts');
+  expect(fileNames()).toEqual(['ÉtéLast.ts']);
+  expect(selected()).toBeUndefined();
+  await key('Enter');
+  expect(field().value).toBe('@ÉtéL');
+  expect(calls('send_prompt')).toEqual([]);
 });
 
 it('debounces to just the token, inserts the off-sample path and dispatches it only on the next Enter', async () => {

@@ -99,6 +99,11 @@ impl Selection {
         // Only the definitions actually sent in this request may execute.
         // Do not interpret a tool name from search results as an invocation.
         active.retain(|tool| request.tools.iter().any(|d| d.name == tool.name()));
+        if !request.tools.iter().any(|d| d.name == NAME) {
+            // Still enforce the projection above, including the case
+            // where no definition fits alongside the conversation.
+            return None;
+        }
         active.push(catalog.clone());
         Some(catalog)
     }
@@ -131,16 +136,25 @@ impl Selection {
         let prompt = request
             .messages
             .iter()
-            .rev()
-            .find(|m| m.role == Role::User)
-            .map_or(0, |m| budget::messages(std::slice::from_ref(m)));
+            .rposition(|m| m.role == Role::User)
+            .map_or(0, |end| {
+                // Include earlier questions and answers. Step-local results are
+                // handled by reserve_reply; a long observation must not evict
+                // every tool before that projection gets to shorten it.
+                request.messages[..=end]
+                    .iter()
+                    .filter(|m| m.role != Role::Tool)
+                    .fold(0_u64, |total, m| {
+                        total.saturating_add(budget::messages(std::slice::from_ref(m)))
+                    })
+            });
         let occupied = header
             .instructions
             .saturating_add(prompt)
             .saturating_add(48);
         let envelopes = (request.tools.len() as u64).saturating_mul(ENVELOPE);
-        // Preserve a complete inventory whenever it fits. Use the current
-        // task, not transient tool-result lengths, to avoid churn on replay.
+        // The budget stays stable from the latest user message through
+        // the tool steps that answer it.
         let fits = |definitions| {
             occupied
                 .saturating_add(definitions)
@@ -197,15 +211,28 @@ impl Selection {
             .saturating_sub(occupied)
             .saturating_sub((window / 3).min(2048))
             .saturating_sub(cost(&selector));
-        catalog.allowance = allowance;
-        let mut remaining = allowance;
-        let mut picked = std::collections::BTreeSet::new();
         let order = self
             .names
             .iter()
             .map(String::as_str)
             .chain(COMMON.iter().copied())
             .chain(request.tools.iter().map(|tool| tool.name.as_str()));
+        // When the normal receipt reserve crowds out even the first
+        // useful tool, spend only enough of it to restore that tool.
+        // Keep at least an eighth of a small window for a reply. At the
+        // edge prefer a real action to a menu that can select nothing.
+        let room = window
+            .saturating_sub(occupied)
+            .saturating_sub((window / 8).min(1024));
+        let first = order
+            .clone()
+            .filter_map(|name| catalog.costs.get(name))
+            .copied()
+            .find(|&tokens| tokens <= room);
+        let menu = first.is_some_and(|tokens| tokens.saturating_add(cost(&selector)) <= room);
+        catalog.allowance = allowance.max(first.unwrap_or_default());
+        let mut remaining = catalog.allowance;
+        let mut picked = std::collections::BTreeSet::new();
         for name in order {
             let Some(&tokens) = catalog.costs.get(name) else {
                 continue;
@@ -216,7 +243,9 @@ impl Selection {
             }
         }
         request.tools.retain(|d| picked.contains(&d.name));
-        request.tools.push(selector);
+        if menu {
+            request.tools.push(selector);
+        }
         request.prompt_cache_breakpoints =
             prompt_cache_breakpoints(model, request.tools.len(), &request.messages);
         Some(Arc::new(catalog))
@@ -249,6 +278,30 @@ impl Selection {
 }
 
 impl Catalog {
+    // Re-run the common prefix of the same selection order with the
+    // previous text budget. Charge the entire current selection against
+    // it, even tools that come later in the list. A change to a menu
+    // that contains only custom tools is too uncertain to credit.
+    pub(super) fn released(&self, tools: &[ToolDefinition], growth: u64) -> u64 {
+        if self.allowance == 0 {
+            return 0;
+        }
+        let prior = self.allowance.saturating_add(growth);
+        let mut left = prior;
+        for name in COMMON {
+            if let Some(&cost) = self.costs.get(*name) {
+                if cost <= left {
+                    left -= cost;
+                }
+            }
+        }
+        let current = tools
+            .iter()
+            .filter_map(|d| self.costs.get(&d.name))
+            .fold(0_u64, |sum, &cost| sum.saturating_add(cost));
+        (prior - left).saturating_sub(current)
+    }
+
     fn validate(&self, args: Value) -> Result<Search, ToolError> {
         let search: Search = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;

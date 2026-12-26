@@ -6,8 +6,120 @@ use super::{
 };
 use crate::tui::{
     sessions::format_session_age,
-    state::stash::saved::{Entry, Mode, Panel},
+    state::{
+        stash::{
+            filter::{preview, Filter},
+            saved::{Entry, Mode, Panel},
+        },
+        AppState,
+    },
 };
+
+pub(super) fn preview_width(area: Rect) -> usize {
+    usize::from(area.width.saturating_sub(4))
+        .min(90)
+        .saturating_sub(2)
+}
+
+fn filtered_rows(
+    area: Rect,
+    filter: &Filter,
+    selected: usize,
+    theme: &Theme,
+    keys: &str,
+    mut sample: impl FnMut(usize, usize) -> Option<String>,
+) -> Option<Vec<Line<'static>>> {
+    let width = preview_width(area);
+    let height = usize::from(area.height.saturating_sub(4)).min(16);
+    if width < 36 || height < 3 || !filter.fits(width) {
+        return None;
+    }
+    let rows = filter.rows();
+    let mut lines = vec![Line::styled(filter.label(), Style::new().fg(theme.accent))];
+    if rows.is_empty() {
+        lines.push(Line::styled("No matching drafts", theme.muted_style()));
+    } else {
+        let first = visible_window(filter.rank(selected)?, rows.len(), height - 2);
+        for &i in rows.iter().skip(first).take(height - 2) {
+            let (marker, style) = if i == selected {
+                ("›", Style::new().fg(theme.accent).bg(theme.selection_bg))
+            } else {
+                (" ", Style::new().fg(theme.text))
+            };
+            lines.push(Line::styled(
+                format!("{marker} {}", sample(i, width)?),
+                style,
+            ));
+        }
+    }
+    let help = if rows.is_empty() {
+        "Esc Clear · Ctrl+U Edit"
+    } else {
+        keys
+    };
+    lines.push(Line::styled(
+        truncate_display(help, width + 2),
+        theme.muted_style(),
+    ));
+    lines
+        .iter()
+        .all(|line| line.width() <= width + 2)
+        .then_some(lines)
+}
+
+pub(super) fn draw_memory_search(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    selected: usize,
+    theme: &Theme,
+) -> bool {
+    let filter = state.memory_filter();
+    let deleting = state.reviewing_delete();
+    let lines = filtered_rows(
+        area,
+        filter,
+        selected,
+        theme,
+        if deleting {
+            "Del again to remove · Esc Cancel"
+        } else {
+            "Esc Clear · Enter Restore · Ctrl+S Save · Tab Saved"
+        },
+        |i, width| state.memory_sample(i, width),
+    );
+    let visible =
+        lines.is_some() && filter.rank(selected).is_some() && !state.draft_picker_blurred();
+    let lines = lines.unwrap_or_else(|| vec![Line::raw("Enlarge to find · Esc Clear")]);
+    let rect = centered_rect(
+        area,
+        area.width.saturating_sub(2).min(92),
+        lines.len() as u16 + 2,
+    );
+    let title = if deleting {
+        "Press Del or Ctrl+D again to remove".to_owned()
+    } else {
+        format!(
+            "Memory · Find · {} of {}",
+            filter.rows().len(),
+            state.stash_len()
+        )
+    };
+    let block = modal_block(
+        title,
+        if deleting {
+            theme.warning
+        } else {
+            theme.accent
+        },
+        theme,
+    );
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    frame.render_widget(Paragraph::new(lines), inner);
+    visible
+}
 
 fn sample(row: &Entry, width: usize) -> String {
     let before = row
@@ -28,6 +140,16 @@ fn body(area: Rect, panel: &Panel, theme: &Theme) -> Option<Vec<Line<'static>>> 
     let mut lines = Vec::new();
     let accent = Style::new().fg(theme.accent);
     if panel.mode == Mode::List {
+        if panel.filter.active() {
+            return filtered_rows(
+                area,
+                &panel.filter,
+                panel.selected,
+                theme,
+                "Esc Clear · Enter Copy · Tab Memory · F5 Refresh",
+                |i, width| Some(preview(&panel.rows.get(i)?.text, width)),
+            );
+        }
         let page = height.saturating_sub(2);
         let start = visible_window(panel.selected, panel.rows.len(), page);
         let now = opencode_core::now_millis();
@@ -56,7 +178,7 @@ fn body(area: Rect, panel: &Panel, theme: &Theme) -> Option<Vec<Line<'static>>> 
             lines.push(Line::styled("Enter Copy · Del Review removal", accent));
         }
         lines.push(Line::styled(
-            "Tab Memory · F5 Refresh · Esc Close",
+            truncate_display("Tab Memory · F5 Refresh · Esc Close · / Find", width),
             theme.muted_style(),
         ));
     } else {
@@ -105,6 +227,11 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, panel: &Panel, theme: &Theme) 
         ]
     });
     let title = match panel.mode {
+        Mode::List if panel.filter.active() => format!(
+            "Saved drafts · Find · {} of {}",
+            panel.filter.rows().len(),
+            panel.rows.len()
+        ),
         Mode::List => format!("Saved drafts · This project · {}", panel.rows.len()),
         Mode::Save => format!("Save memory draft {}?", panel.memory + 1),
         Mode::Delete => "Delete saved draft?".to_owned(),

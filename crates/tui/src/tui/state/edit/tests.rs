@@ -70,6 +70,137 @@ fn journal_is_bounded_coalesces_typing_and_forgets_replaced_or_submitted_drafts(
 }
 
 #[test]
+fn recall_undo_rejoins_only_the_original_journal_root_and_restores_parked_marks() {
+    let mut state = AppState::new(".");
+    // The file picker appends a separating space before recording the mark.
+    state.composer.set_text("read @file ");
+    state.composer.note_file(5, "file", false);
+    assert!(state.context_hint().unwrap().contains("file"));
+    assert_eq!(state.composer.take_prompt().as_deref(), Some("read @file"));
+    state.handle_paste("one\ntwo\nthree");
+    state.composer.insert_str(" @local ");
+    state
+        .composer
+        .note_file(state.composer.cursor() - 7, "local", false);
+    state.composer.horizontal(false, true, true);
+    let cursor = state.composer.cursor();
+    let selection = state.composer.selection();
+    let draft = state.composer.text();
+    assert!(state.composer.history_prev());
+    assert!(state.context_hint().unwrap().contains("file"));
+    for c in "abc".chars() {
+        state.composer.insert_char(c);
+    }
+    state.composer.insert_str(" more");
+    state.composer.undo_edit(false);
+    assert_eq!(state.composer.text(), "read @fileabc");
+    assert!(!state.composer.history_next());
+    state.composer.undo_edit(false);
+    assert!(state.composer.has_recall_draft());
+    assert!(state.context_hint().unwrap().contains("file"));
+    state.composer.undo_edit(true);
+    assert!(!state.composer.has_recall_draft());
+    assert!(!state.composer.history_next());
+    state.composer.undo_edit(false);
+    assert!(state.composer.history_next());
+    assert_eq!(state.composer.text(), draft);
+    assert_eq!(state.composer.cursor(), cursor);
+    assert_eq!(state.composer.selection(), selection);
+    assert!(state.context_hint().unwrap().contains("local"));
+    state.composer.undo_edit(false);
+    assert_eq!(
+        state.projected_draft().chars.iter().collect::<String>(),
+        "[Pasted 3 lines]"
+    );
+    assert!(!state.composer.history_next());
+}
+
+#[test]
+fn recall_undo_cannot_resurrect_a_replaced_draft_even_with_identical_text() {
+    fn editing() -> Composer {
+        let mut c = Composer::default();
+        c.record_prompt("previous");
+        c.set_text("earlier private draft");
+        assert!(c.history_prev());
+        c.insert_char('X');
+        c
+    }
+    let mut c = editing();
+    c.backspace();
+    assert_eq!(c.text(), "previous");
+    assert!(!c.history_next());
+    c.undo_edit(false);
+    assert!(!c.history_next());
+    // New navigation parks the edited branch, never a chain of parked drafts.
+    assert!(c.history_prev());
+    assert!(c.history_next());
+    assert_eq!(c.text(), "previousX");
+    c.undo_edit(false);
+    assert_eq!(c.text(), "previous");
+    assert!(!c.history_next());
+    for cause in [
+        "clear",
+        "replace",
+        "submit",
+        "shell",
+        "duplicate",
+        "foreign",
+        "evict",
+    ] {
+        let mut c = editing();
+        match cause {
+            "clear" => c.clear(),
+            "replace" => c.set_text("previousX"),
+            "submit" => assert_eq!(c.take_prompt().as_deref(), Some("previousX")),
+            "shell" => c.start_shell_edit(),
+            "duplicate" => c.record_prompt("previous"),
+            "foreign" => c.inherit_prompt("previous"),
+            _ => {
+                for i in 0..60 {
+                    c.record_prompt(&format!("queued {i}"));
+                }
+            }
+        }
+        c.undo_edit(false);
+        assert!(!c.history_next(), "{cause}");
+        assert_ne!(c.text(), "earlier private draft", "{cause}");
+    }
+    let mut c = editing();
+    c.record_prompt("newer");
+    c.undo_edit(false);
+    assert!(c.history_next());
+    assert_eq!(c.text(), "newer");
+    assert!(c.history_next());
+    assert_eq!(c.text(), "earlier private draft");
+}
+
+#[test]
+fn recall_undo_forgets_the_parked_editor_when_its_original_edit_is_trimmed() {
+    for oversize in [false, true] {
+        let mut composer = Composer::default();
+        composer.record_prompt("origin");
+        composer.set_text("unseen old draft");
+        assert!(composer.history_prev());
+        composer.replace_token(0, 6, "origin");
+        assert!(composer.parked.is_some());
+        assert!(!format!("{composer:?}").contains("unseen old draft"));
+        if oversize {
+            composer.insert_str(&"z".repeat(MAX_CHANGED_CHARS));
+        } else {
+            for _ in 0..MAX_EDITS {
+                composer.insert_str("z");
+            }
+        }
+        assert!(composer.parked.is_none());
+        while !composer.edit.undo.is_empty() {
+            composer.undo_edit(false);
+        }
+        assert_eq!(composer.text(), "origin");
+        assert!(!composer.history_next());
+    }
+}
+
+#[test]
 fn folded_ranges_round_trip_source_indices_and_history_restores_draft_selection() {
     let mut state = AppState::new(".");
     state.composer.record_prompt("prior");

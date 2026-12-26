@@ -997,14 +997,12 @@ pub struct Composer {
     pub(super) typed_context: Option<Box<super::excerpt::Typed>>,
     pub(super) copy_intent: Option<Box<super::clipboard::Intent>>,
     marks: marks::Marks,
-    draft_marks: marks::Marks,
     edit: edit::Editor,
-    draft_edit: Option<Box<(edit::Editor, usize)>>,
+    parked: Option<Box<recall::Parked>>,
     chars: Vec<char>,
     cursor: usize,
     history: recall::Prompts,
     history_pos: Option<usize>,
-    draft: String,
 }
 
 impl Composer {
@@ -1124,7 +1122,7 @@ impl Composer {
     }
 
     pub(super) fn has_recall_draft(&self) -> bool {
-        self.history_pos.is_some() && !self.draft.is_empty()
+        self.history_pos.is_some() && self.parked.as_ref().is_some_and(|draft| !draft.is_empty())
     }
 
     /// Current text.
@@ -1155,10 +1153,8 @@ impl Composer {
         self.typed_context = None;
         self.copy_intent = None;
         self.marks = Default::default();
-        self.draft_marks = Default::default();
         self.edit = Default::default();
-        self.draft_edit = None;
-        self.draft.clear();
+        self.parked = None;
         self.chars = text.chars().collect();
         self.cursor = self.chars.len();
         self.history_pos = None;
@@ -1172,13 +1168,11 @@ impl Composer {
         self.typed_context = None;
         self.copy_intent = None;
         self.marks = Default::default();
-        self.draft_marks = Default::default();
         self.edit = Default::default();
-        self.draft_edit = None;
+        self.parked = None;
         self.chars.clear();
         self.cursor = 0;
         self.history_pos = None;
-        self.draft.clear();
     }
 
     /// Take the prompt out of the composer, preserving large paste whitespace.
@@ -2509,6 +2503,8 @@ impl AppState {
     /// prompt brokers, drafts and transcript state live with their own turn.
     pub(super) fn exchange_tab_ui(&mut self, other: &mut Self) {
         use std::mem::swap;
+        self.stash.filter.reset();
+        other.stash.filter.reset();
         swap(&mut self.tabs, &mut other.tabs);
         swap(&mut self.stash, &mut other.stash);
         swap(&mut self.favorites, &mut other.favorites);
@@ -2521,6 +2517,8 @@ impl AppState {
 
     pub(super) fn swap_workspace_input(&mut self, saved: &mut WorkspaceInput) {
         self.followups.pause();
+        self.stash.filter.reset();
+        saved.stash.filter.reset();
         std::mem::swap(&mut self.composer, &mut saved.composer);
         std::mem::swap(&mut self.tabs, &mut saved.tabs);
         std::mem::swap(&mut self.followups, &mut saved.followups);
@@ -3127,6 +3125,7 @@ impl AppState {
         self.follow_latest();
         self.selected_tool = None;
         self.overlay = Overlay::None;
+        self.stash.filter.reset();
         self.help_filter = None;
         self.pending_permission = None;
         self.bind_permission();
@@ -5267,7 +5266,9 @@ impl AppState {
         self.close_pip();
         self.status_typed = false;
         self.status_folder = None;
-        if matches!(self.overlay, Overlay::Help) && self.help_filter.is_some() {
+        if matches!(self.overlay, Overlay::Help) && self.help_filter.is_some()
+            || matches!(self.overlay, Overlay::Stash { .. }) && self.memory_filter().active()
+        {
             self.close_overlay();
             self.suppress_repeat = true;
         }
@@ -5541,6 +5542,7 @@ impl AppState {
 
     /// Close any popup/overlay and reset the idle double-tap state.
     pub fn close_overlay(&mut self) {
+        self.stash.filter.reset();
         if self.navigation_page.take().is_some() {
             self.picker_barrier = true;
         }
@@ -5589,7 +5591,7 @@ impl AppState {
         match &mut self.overlay {
             Overlay::SavedDrafts(panel) => panel.step(delta),
             Overlay::Stash { selected, deleting } => {
-                *selected = wrap_index(*selected, stashed, delta);
+                *selected = self.stash.filter.step(*selected, stashed, delta);
                 *deleting = false;
                 self.painted_delete = None;
                 self.interrupt_drafts(None);
@@ -5837,6 +5839,7 @@ impl AppState {
         match overlay {
             Overlay::Stash { selected, deleting } => {
                 if !deleting && !self.paged_draft_waiting() && !self.draft_picker_blurred() {
+                    self.picker_barrier |= self.memory_filter().active();
                     self.restore_stash(selected);
                 }
                 Vec::new()
@@ -6337,6 +6340,12 @@ impl AppState {
         }
         let folder = self.file_menu.folder.take();
         self.file_menu.reset();
+        // Undo can return to a recalled literal. A cursor move or undo
+        // must not turn its text into a command or start a file search.
+        if self.composer.history_pos.is_some() {
+            self.overlay = Overlay::None;
+            return;
+        }
         let mcp = self.pin_mcp_draft();
         let chars = self.composer.chars();
         // Prompt arguments never initiate a file lookup.

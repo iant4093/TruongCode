@@ -1,12 +1,7 @@
 //! Immutable, workspace-owned draft copies. Only tickets cross the host
 //! boundary. The in-memory picker never indexes this separate list.
-use super::{AppState, NoticeKind, Overlay, MAX_TEXT_BYTES};
-use crate::tui::{
-    credentials,
-    editor::sensitive_line,
-    palette::unsafe_character,
-    state::{wrap_index, Effect},
-};
+use super::{filter::Filter, AppState, NoticeKind, Overlay, MAX_TEXT_BYTES};
+use crate::tui::{credentials, editor::sensitive_line, palette::unsafe_character, state::Effect};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc};
@@ -74,11 +69,14 @@ pub(in crate::tui) enum Action {
 pub struct Panel {
     pub(in crate::tui) session: Uuid,
     pub(in crate::tui) memory: usize,
+    pub(in crate::tui) memory_id: Option<Uuid>,
     pub(in crate::tui) mode: Mode,
     pub(in crate::tui) rows: Arc<[Entry]>,
     pub(in crate::tui) selected: usize,
     pub(in crate::tui) visible: bool,
     pub(in crate::tui) pending: Option<(Uuid, Action)>,
+    pub(in crate::tui) filter: Filter,
+    painted: Option<(usize, Uuid, u64)>,
 }
 
 impl fmt::Debug for Panel {
@@ -91,14 +89,29 @@ impl fmt::Debug for Panel {
 }
 
 impl Panel {
+    fn receipt(&self, epoch: u64) -> Option<(usize, Uuid, u64)> {
+        self.filter.rank(self.selected)?;
+        Some((self.selected, self.rows.get(self.selected)?.id, epoch))
+    }
+
+    pub(in crate::tui) fn paint(&mut self, visible: bool, epoch: u64) {
+        self.visible = visible;
+        self.painted = if visible { self.receipt(epoch) } else { None };
+    }
+
+    pub(in crate::tui) fn armed(&self, epoch: u64) -> bool {
+        self.visible && self.painted.is_some() && self.painted == self.receipt(epoch)
+    }
+
     pub(in crate::tui) fn disarm(&mut self) {
         self.visible = false;
+        self.painted = None;
         self.pending = None;
     }
 
     pub(in crate::tui) fn step(&mut self, delta: isize) {
         if self.mode == Mode::List {
-            self.selected = wrap_index(self.selected, self.rows.len(), delta);
+            self.selected = self.filter.step(self.selected, self.rows.len(), delta);
             self.disarm();
         }
     }
@@ -114,6 +127,30 @@ impl Panel {
 }
 
 impl AppState {
+    pub(in crate::tui) fn draft_filter_active(&self) -> bool {
+        match &self.overlay {
+            Overlay::Stash {
+                deleting: false, ..
+            } => self.memory_filter().active(),
+            Overlay::SavedDrafts(panel) => panel.mode == Mode::List && panel.filter.active(),
+            _ => false,
+        }
+    }
+
+    pub(in crate::tui) fn edit_saved_filter(&mut self, key: KeyEvent) -> bool {
+        let Overlay::SavedDrafts(panel) = &mut self.overlay else {
+            return false;
+        };
+        if self.session_id != Some(panel.session)
+            || panel.mode != Mode::List
+            || !panel.filter.edit(key)
+        {
+            return false;
+        }
+        panel.disarm();
+        true
+    }
+
     pub(in crate::tui) fn memory_candidate(&self, index: usize) -> Option<Entry> {
         let draft = self.stash.entries.get(index)?;
         if draft.marks.memory_only || draft.marks.mcp_pin.is_some() || draft.files.iter().len() != 0
@@ -156,6 +193,9 @@ impl AppState {
         let Some(session) = self.session_id else {
             return vec![];
         };
+        if save && self.paged_draft_waiting() {
+            return vec![];
+        }
         self.suppress_repeat = true;
         if !self.stash_available() || !self.tab_idle() || (save && self.stash_len() == 0) {
             self.close_overlay();
@@ -169,14 +209,20 @@ impl AppState {
             );
             return vec![];
         }
+        self.stash.filter.reset();
+        self.stash.paging &= !self.stash.entries.is_empty();
+        self.interrupt_drafts(None);
         let mut panel = Box::new(Panel {
             session,
             memory: selected,
+            memory_id: self.stash_id(selected),
             mode: Mode::List,
             rows: Arc::default(),
             selected: 0,
             visible: false,
             pending: None,
+            filter: Filter::default(),
+            painted: None,
         });
         let effects = panel.issue(if save { Action::Review } else { Action::Load });
         self.overlay = Overlay::SavedDrafts(panel);
@@ -185,6 +231,9 @@ impl AppState {
 
     pub(in crate::tui) fn saved_draft_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ready = self.stash_available() && self.tab_idle();
+        if ready && self.edit_saved_filter(key) {
+            return vec![];
+        }
         let Overlay::SavedDrafts(panel) = &mut self.overlay else {
             return Vec::new();
         };
@@ -216,7 +265,7 @@ impl AppState {
         } else if panel.mode != Mode::List {
             if press
                 && (key.modifiers - KeyModifiers::SHIFT).is_empty()
-                && panel.visible
+                && panel.armed(self.transcript_epoch)
                 && matches!(key.code, KeyCode::Char('y' | 'Y'))
             {
                 self.suppress_repeat = true;
@@ -236,12 +285,10 @@ impl AppState {
             return panel.issue(Action::Load);
         } else if plain && matches!(key.code, KeyCode::Up | KeyCode::Down) {
             panel.step(if key.code == KeyCode::Up { -1 } else { 1 });
-        } else if let Some(next) =
-            crate::tui::input::picker_jump(key, panel.selected, panel.rows.len())
-        {
+        } else if let Some(next) = panel.filter.jump(panel.selected, panel.rows.len(), key) {
             panel.selected = next;
             panel.disarm();
-        } else if press && panel.visible && !panel.rows.is_empty() {
+        } else if press && panel.armed(self.transcript_epoch) {
             self.suppress_repeat = true;
             if plain && key.code == KeyCode::Enter {
                 return panel.issue(Action::Copy);

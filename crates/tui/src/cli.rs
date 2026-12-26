@@ -374,6 +374,13 @@ pub struct RunArgs {
     /// `model` override wins over `--model`, matching desktop semantics.
     #[arg(long, value_name = "NAME")]
     pub agent: Option<String>,
+    /// Limit this parent turn to N model steps, including the final response.
+    ///
+    /// Only lowers the selected agent's limit for this run. With 1 step the
+    /// agent answers without executing tools. The count excludes workers,
+    /// provider retries and auxiliary requests such as titles and summaries.
+    #[arg(long, visible_alias = "steps", value_name = "N")]
+    pub max_steps: Option<std::num::NonZeroU32>,
     /// Auto-approve eligible `ask` requests. Denials still apply. Separately billed
     /// classifications require an exact approval and one-time prompts stay blocked.
     #[arg(long, visible_alias = "auto", aliases = ["yolo", "dangerously-skip-permissions"])]
@@ -391,6 +398,11 @@ pub struct RunArgs {
     /// Emit exactly one `AgentEvent` JSON object per line on stdout (same as --format json).
     #[arg(long)]
     pub json: bool,
+    /// Save just the completed assistant answer to a new text file.
+    /// Progress still streams to stdout. The parent directory must already
+    /// exist. A denied, interrupted or incomplete turn writes no file.
+    #[arg(long, short = 'o', value_name = "FILE")]
+    pub output_last_message: Option<PathBuf>,
 }
 
 /// Session results can prioritize the most recently active conversations.
@@ -985,6 +997,11 @@ fn print_missing_key_hint(missing: &MissingApiKey) {
 // `run`
 // ---------------------------------------------------------------------------
 
+struct RunFiles {
+    attachments: Vec<UserAttachment>,
+    answer: Option<transfer::OutputTarget>,
+}
+
 async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
     if args.archived && !args.fork && (args.continue_session || args.session.is_some()) {
         return Err(CliError::Message(
@@ -1007,6 +1024,11 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
                 .map_err(|error| CliError::Message(format!("invalid --title: {error}")))?,
         );
     }
+    let answer = args
+        .output_last_message
+        .as_deref()
+        .map(transfer::OutputTarget::select_answer)
+        .transpose()?;
     let explicit_text_count = args.context_files.len();
     args.files.retain(|path| {
         if attachments::media_type(path).is_some() {
@@ -1039,6 +1061,12 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
     if args.fast && attachments.is_empty() && args.prompt.iter().all(|s| s.trim().is_empty()) {
         return Err(CliError::Message(
             "Fast mode requires a prompt or attachment.".into(),
+        ));
+    }
+    if answer.is_some() && attachments.is_empty() && args.prompt.iter().all(|s| s.trim().is_empty())
+    {
+        return Err(CliError::Message(
+            "--output-last-message requires a prompt or attachment.".into(),
         ));
     }
     let workspace_root = worktree::resolve(runtime::current_workspace_root()?, &args).await?;
@@ -1091,7 +1119,10 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
         mode,
         model_note,
         variant,
-        attachments,
+        RunFiles {
+            attachments,
+            answer,
+        },
     ))
     .await;
     // T81: a one-shot `run` exits after its turn; stop any background shell the
@@ -1344,8 +1375,12 @@ async fn run_with_runtime(
     mode: AgentMode,
     model_note: Option<String>,
     variant: Option<model::Variant>,
-    attachments: Vec<UserAttachment>,
+    files: RunFiles,
 ) -> Result<i32, CliError> {
+    let RunFiles {
+        attachments,
+        answer,
+    } = files;
     for outcome in &runtime.mcp_outcomes {
         if let McpServerOutcome::Failed { name, error } = outcome {
             eprintln!("warning: MCP server `{name}` was skipped: {error}");
@@ -1409,7 +1444,15 @@ async fn run_with_runtime(
         args.title.as_deref(),
     )?;
     model::apply_launch_variant(runtime, agent.as_deref(), args.model.as_deref(), variant);
-    Box::pin(execute_run(runtime, existing, agent, args, attachments)).await
+    Box::pin(execute_run(
+        runtime,
+        existing,
+        agent,
+        args,
+        attachments,
+        answer,
+    ))
+    .await
 }
 
 /// Run one turn, render its events, and return the exit code.
@@ -1424,6 +1467,7 @@ async fn execute_run(
     agent: Option<String>,
     args: &RunArgs,
     attachments: Vec<UserAttachment>,
+    answer: Option<transfer::OutputTarget>,
 ) -> Result<i32, CliError> {
     let json = args.json || args.format == Some(RunFormat::Json);
     let auto_approve = args.yes;
@@ -1478,9 +1522,12 @@ async fn execute_run(
             agent.as_deref().unwrap_or("build")
         );
     }
-    let runner = runtime
+    let mut runner = runtime
         .runner_for_agent(&session, agent.as_deref())
         .with_one_shot_titles();
+    if let Some(limit) = args.max_steps {
+        runner = runner.with_parent_step_limit(limit);
+    }
     let ctrl_c = runtime::spawn_ctrl_c_canceller(&runner);
 
     let turn_done = Arc::new(Notify::new());
@@ -1530,7 +1577,13 @@ async fn execute_run(
     {
         tracing::warn!(%error, session = %session.id, "failed to touch the session updated_at");
     }
-    print_result?;
+    // A consumer of the progress stream may have stopped after
+    // reading the session id. The requested file is independent.
+    let progress = |result: io::Result<()>| match result {
+        Err(e) if answer.is_some() && e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    };
+    progress(print_result)?;
 
     let outcome = match turn_result {
         Ok(outcome) => outcome,
@@ -1539,7 +1592,20 @@ async fn execute_run(
 
     let denied = runtime.permission_tracker.is_denied();
     let code = runtime::exit_code_for(&outcome, denied);
-    renderer.finish(&outcome, denied)?;
+    progress(renderer.finish(&outcome, denied))?;
+    if let Some(file) = answer.filter(|_| code == EXIT_SUCCESS) {
+        let missing =
+            || CliError::Message("No completed answer to save to --output-last-message.".into());
+        let id = outcome
+            .final_message_id
+            .filter(|_| outcome.reason == TurnStopReason::Completed)
+            .ok_or_else(missing)?;
+        let body = runtime
+            .repository
+            .assistant_answer(session.id, id)?
+            .ok_or_else(missing)?;
+        file.write_new(body.as_bytes())?;
+    }
     if terminated && code == runtime::EXIT_CANCELLED {
         return Ok(143);
     }
@@ -2390,7 +2456,7 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
                     "Use --include-recordings with a session ID or --pick and -o NEW.json.".into(),
                 )
             })?;
-        Some(transfer::RecordingTarget::select(path)?)
+        Some(transfer::OutputTarget::select_recording(path)?)
     } else {
         None
     };

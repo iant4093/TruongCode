@@ -320,27 +320,47 @@ impl std::io::Write for RecordingBuffer {
     }
 }
 
-pub(super) struct RecordingTarget {
+// Both recording exports and final answers can contain private text.
+// Keep the chosen directory open across the read or provider turn.
+pub(super) struct OutputTarget {
+    path_error: &'static str,
+    io_error: &'static str,
     path: std::path::PathBuf,
     directory: crate::worktrees::WorkspaceDirectory,
 }
 
-impl RecordingTarget {
-    pub(super) fn select(destination: &Path) -> Result<Self, TransferError> {
-        let bad = || invalid(RECORDING_PATH);
+impl OutputTarget {
+    pub(super) fn select_recording(destination: &Path) -> Result<Self, TransferError> {
+        if !destination
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            return Err(invalid(RECORDING_PATH));
+        }
+        Self::select(destination, RECORDING_PATH, RECORDING_IO)
+    }
+
+    pub(super) fn select_answer(destination: &Path) -> Result<Self, TransferError> {
+        Self::select(
+            destination,
+            "--output-last-message needs a new file in an existing local directory without links.",
+            "Could not save the final answer to --output-last-message.",
+        )
+    }
+
+    fn select(
+        destination: &Path,
+        path_error: &'static str,
+        io_error: &'static str,
+    ) -> Result<Self, TransferError> {
+        let bad = || invalid(path_error);
         crate::local_context::validate_user_path(destination).map_err(|_| bad())?;
         let raw = destination.to_str().ok_or_else(bad)?;
         let name = destination
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(bad)?;
-        if !raw.ends_with(name)
-            || raw.chars().any(char::is_control)
-            || name.contains([':', '\\'])
-            || !destination
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        {
+        if !raw.ends_with(name) || raw.chars().any(char::is_control) || name.contains([':', '\\']) {
             return Err(bad());
         }
         let absolute = std::path::absolute(destination).map_err(|_| bad())?;
@@ -348,6 +368,8 @@ impl RecordingTarget {
             .map_err(|_| bad())?;
         let directory = crate::worktrees::WorkspaceDirectory::open(&parent).map_err(|_| bad())?;
         let target = Self {
+            path_error,
+            io_error,
             path: parent.join(name),
             directory,
         };
@@ -361,7 +383,7 @@ impl RecordingTarget {
         {
             return Ok(());
         }
-        Err(invalid(RECORDING_PATH))
+        Err(invalid(self.path_error))
     }
 
     pub(super) fn save(
@@ -382,20 +404,20 @@ impl RecordingTarget {
         Ok((count, body.0.len()))
     }
 
-    fn write_new(&self, body: &[u8]) -> Result<(), TransferError> {
+    pub(super) fn write_new(&self, body: &[u8]) -> Result<(), TransferError> {
         self.check()?;
-        let parent = self.path.parent().ok_or_else(|| invalid(RECORDING_PATH))?;
+        let parent = self.path.parent().ok_or_else(|| invalid(self.path_error))?;
         // NamedTempFile creates a private file (0600 on Unix). Never
         // replace an existing file, even after the final identity check.
         let mut file =
-            tempfile::NamedTempFile::new_in(parent).map_err(|_| invalid(RECORDING_IO))?;
+            tempfile::NamedTempFile::new_in(parent).map_err(|_| invalid(self.io_error))?;
         self.check()?;
         file.write_all(body)
             .and_then(|()| file.as_file().sync_all())
-            .map_err(|_| invalid(RECORDING_IO))?;
+            .map_err(|_| invalid(self.io_error))?;
         self.check()?;
         file.persist_noclobber(&self.path)
-            .map_err(|_| invalid(RECORDING_IO))?;
+            .map_err(|_| invalid(self.io_error))?;
         Ok(())
     }
 }
@@ -1335,6 +1357,16 @@ mod tests {
     }
 
     #[test]
+    fn final_answer_does_not_replace_a_path_created_during_the_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("answer.txt");
+        let target = OutputTarget::select_answer(&path).unwrap();
+        std::fs::write(&path, "writer").unwrap();
+        assert!(target.write_new(b"private response").is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "writer");
+    }
+
+    #[test]
     fn recording_output_rechecks_the_chosen_directory_and_never_replaces_a_file() {
         let temp = tempfile::tempdir().unwrap();
         let folder = temp.path().join("selected");
@@ -1348,11 +1380,11 @@ mod tests {
             "archive\n.json",
         ] {
             assert!(
-                RecordingTarget::select(&folder.join(bad)).is_err(),
+                OutputTarget::select_recording(&folder.join(bad)).is_err(),
                 "{bad:?}"
             );
         }
-        let race = RecordingTarget::select(&path).unwrap();
+        let race = OutputTarget::select_recording(&path).unwrap();
         std::fs::write(&path, b"existing").unwrap();
         assert!(race.write_new(b"other").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"existing");
@@ -1361,14 +1393,14 @@ mod tests {
             use std::os::unix::fs::symlink;
             let link = folder.join("link.json");
             symlink(&path, &link).unwrap();
-            assert!(RecordingTarget::select(&link).is_err());
+            assert!(OutputTarget::select_recording(&link).is_err());
             let dangling = folder.join("missing.json");
             symlink(folder.join("no-file"), &dangling).unwrap();
-            assert!(RecordingTarget::select(&dangling).is_err());
+            assert!(OutputTarget::select_recording(&dangling).is_err());
             let alias = temp.path().join("redirect");
             symlink(&folder, &alias).unwrap();
-            assert!(RecordingTarget::select(&alias.join("new.json")).is_err());
-            let moved = RecordingTarget::select(&folder.join("new.json")).unwrap();
+            assert!(OutputTarget::select_recording(&alias.join("new.json")).is_err());
+            let moved = OutputTarget::select_recording(&folder.join("new.json")).unwrap();
             let old = temp.path().join("old");
             std::fs::rename(&folder, &old).unwrap();
             std::fs::create_dir(&folder).unwrap();

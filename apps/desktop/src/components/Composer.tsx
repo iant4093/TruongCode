@@ -181,7 +181,8 @@ import {
   type MentionItem,
 } from '../lib/composer';
 import { reviewedChoiceIndex, type PopupItem } from '../lib/composerChoice';
-import { composerFileQuery, composerSample, useComposerFiles } from '../lib/composerFiles';
+import { composerFileQuery, composerOpenFiles, composerSample, useComposerFiles } from '../lib/composerFiles';
+import type { FileTabs } from '../lib/fileTabs';
 import { agentDisplayName, agentModelBadge } from '../lib/agents';
 import {
   ACCESS_MODE_OPTIONS,
@@ -373,6 +374,7 @@ function ComposerImpl({
   focusSignal,
   commands,
   files,
+  openFileTabs,
   skills,
   sessions,
   sessionMentionCurrent,
@@ -564,6 +566,8 @@ function ComposerImpl({
   commands: readonly ComposerCommand[];
   /** Workspace-relative files offered for `@` context mentions. */
   files: readonly string[];
+  /** Path hints belonging to this composer. No file content or permissions. */
+  openFileTabs?: FileTabs;
   /** Loaded agent skills offered for `@` mentions (T33); empty when none exist. */
   skills: readonly ComposerSkill[];
   /**
@@ -1058,7 +1062,11 @@ function ComposerImpl({
   const mentioning = trigger?.kind === 'mention';
   const exactSession = mentioning ? sessionQueryId(trigger.query) : null;
   const searchOwner = useMemo(() => ({}), [pasteOwner, historySignal]);
-  const sample = useMemo(() => mentioning ? composerSample(workspacePath, files) : [], [mentioning, workspacePath, files]);
+  const openPaths = useMemo(() => mentioning ? composerOpenFiles(workspacePath, sessionId ?? null, openFileTabs) : [],
+    [mentioning, workspacePath, sessionId, openFileTabs]);
+  const sample = useMemo(() => mentioning ?
+    composerSample(workspacePath, openPaths.length ? [...openPaths, ...files] : files) : [],
+    [mentioning, workspacePath, files, openPaths]);
   // A literal # in an existing menu path wins over parsing a range. Such
   // files remain plain mentions and never expose the read action.
   const hash = mentioning ? trigger.query.indexOf('#') : -1;
@@ -1112,8 +1120,9 @@ function ComposerImpl({
       },
       mentionAgents,
       fileSearch.query ?? trigger.query,
+      openPaths,
     )];
-  }, [trigger, commands, mentionFiles, fileSearch.query, directories, choices, mentionSkills, mentionAgents, mentionSessions, exactSession]);
+  }, [trigger, commands, mentionFiles, fileSearch.query, openPaths, directories, choices, mentionSkills, mentionAgents, mentionSessions, exactSession]);
 
   // Sections are rendered whenever the popup can offer skills, agents or
   // sessions, so the `@` popup reads "Skills" / "Agents" / "Sessions" /
@@ -2793,15 +2802,18 @@ function ComposerImpl({
       );
     }
     const Icon = item.kind === 'directory' ? Folder : FileText;
+    const open = item.kind === 'file' && openPaths.includes(item.path);
     return (
       <div
         key={`file:${item.path}:${index}`}
         {...option}
         data-mention-kind={item.kind}
+        title={open ? item.path : undefined}
         className={`composer-popup-row composer-popup-file${selected ? ' is-active' : ''}`}
       >
         <Icon size={13} className="composer-popup-icon" aria-hidden="true" />
         <span className="composer-popup-path mono">{item.path}</span>
+        {open && <span className="composer-popup-badge">{openFileTabs?.active === item.path ? 'Active' : 'Open'}</span>}
         {item.kind === 'directory' && <span className="composer-popup-hint">Tab to complete</span>}
       </div>
     );

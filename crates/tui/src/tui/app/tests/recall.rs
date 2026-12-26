@@ -61,6 +61,48 @@ async fn host_checks_active_credentials_local_prompt_origin_and_workspace_before
 }
 
 #[tokio::test]
+async fn recall_undo_is_literal_and_bound_to_the_current_chat_and_workspace() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_workspace_file("literal.txt", "unopened");
+    let mut host = test_host(&fixture).await;
+    let first = host.session_id;
+    host.state.composer.record_prompt("prior @literal");
+    host.state.composer.set_text("unsent draft");
+    host.state.composer.move_left();
+    recall(&mut host, false).await;
+    host.state.composer.insert_char('X');
+    host.new_session();
+    host.state.undo_draft_edit(false, true);
+    recall(&mut host, true).await;
+    assert!(host.state.composer.is_empty());
+    host.load_session(first).await;
+    assert_eq!(host.state.composer.text(), "prior @literalX");
+    host.state.picker_barrier = false;
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('-'),
+        KeyModifiers::ALT,
+    )))
+    .await;
+    assert_eq!(host.state.composer.text(), "prior @literal");
+    assert!(host.state.composer.has_recall_draft());
+    assert!(host.state.picker_barrier);
+    assert!(host.state.overlay.is_none() && host.file_index.active().is_none());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(host.active_job.is_none());
+    let workspace = host.state.workspace_root.clone();
+    host.state.workspace_root = fixture.workspace.join("other");
+    recall(&mut host, true).await;
+    assert_eq!(host.state.composer.text(), "prior @literal");
+    host.state.workspace_root = workspace;
+    recall(&mut host, true).await;
+    assert_eq!(host.state.composer.text(), "unsent draft");
+    assert_eq!(host.state.composer.cursor(), 11);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn switched_chats_keep_separate_recall_and_staged_media_without_reopening_disk_paths() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

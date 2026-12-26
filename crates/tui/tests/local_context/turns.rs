@@ -271,3 +271,133 @@ async fn small_local_models_keep_plan_and_project_denials() {
 
 #[path = "oversize.rs"]
 mod oversize;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn last_message_is_just_the_final_answer_even_in_a_json_tool_turn() {
+    for (flag, denied, json) in [
+        ("-o", false, true),
+        ("--output-last-message", false, false),
+        ("-o", true, true),
+    ] {
+        let (env, server, key, _) = local_project(4096, denied).await;
+        let file = "answer résumé 例.txt";
+        let mut args = vec!["run", "--title", "local turn", flag, file];
+        if json {
+            args.push("--json");
+        }
+        args.push("Read demo.txt.");
+        let output = env
+            .command(&args)
+            .env_remove("OPENCODE_RS_MODELS")
+            .env_remove(&key)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if denied { 2 } else { 0 }),
+            "{}",
+            stderr_of(&output)
+        );
+        let stdout = stdout_of(&output);
+        if json {
+            let events: Vec<opencode_core::AgentEvent> = stdout
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            assert!(events
+                .iter()
+                .any(|e| matches!(e, opencode_core::AgentEvent::TurnFinished { .. })));
+        }
+        assert!(stdout.contains("finished local turn"));
+        let path = env.workspace.join(file);
+        if denied {
+            assert!(!path.exists());
+        } else {
+            assert_eq!(fs::read_to_string(&path).unwrap(), "finished local turn");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+            }
+        }
+        assert_eq!(server.request_count(), 2);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn last_message_checks_the_destination_before_the_first_request() {
+    let (env, server, key, _) = local_project(4096, false).await;
+    for file in [
+        "demo.txt",
+        "gone/answer",
+        "demo.txt/",
+        "demo.txt:stream",
+        ".",
+    ] {
+        let output = env
+            .command(&["run", "--json", "-o", file, "read the file"])
+            .env_remove("OPENCODE_RS_MODELS")
+            .env_remove(&key)
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success(), "{file}");
+        assert!(stdout_of(&output).is_empty(), "{file}");
+        assert!(
+            stderr_of(&output).contains("--output-last-message"),
+            "{}",
+            stderr_of(&output)
+        );
+    }
+    assert_eq!(server.request_count(), 0);
+    assert_eq!(env.read_workspace_file("demo.txt"), "read-result-marker");
+    server.shutdown().await;
+}
+
+#[test]
+fn last_message_scopes_the_answer_to_one_completed_assistant_row() {
+    use opencode_core::{MessagePart as Part, Role};
+    let env = CliEnv::new();
+    let s = env.seed_session("original", "local");
+    let other = env.seed_session("different", "local");
+    let repo = env.open_repository();
+    let answer = env.seed_message(
+        s.id,
+        Role::Assistant,
+        vec![
+            Part::text("  café"),
+            Part::reasoning("private", None),
+            Part::text("\nβ\n"),
+            Part::step_meta("model", 3, 7, 0, 0, 0.0),
+        ],
+        1,
+    );
+    let read = |owner, id| repo.assistant_answer(owner, id).unwrap();
+    assert_eq!(read(other.id, answer.id), None);
+    assert_eq!(read(s.id, other.id), None);
+    for (role, parts) in [
+        (Role::User, vec![Part::text("request")]),
+        (
+            Role::Assistant,
+            vec![Part::text("plan"), Part::tool_call("id", "read", json!({}))],
+        ),
+        (
+            Role::Assistant,
+            vec![
+                Part::text("private"),
+                Part::compaction("summary", answer.id),
+            ],
+        ),
+        (
+            Role::Assistant,
+            vec![Part::reasoning("secret", None), Part::text(" ")],
+        ),
+    ] {
+        let row = env.seed_message(s.id, role, parts, 2);
+        assert_eq!(read(s.id, row.id), None);
+    }
+    env.seed_message(s.id, Role::Assistant, vec![Part::text("newer")], 3);
+    assert_eq!(read(s.id, answer.id).as_deref(), Some("  café\nβ\n"));
+}

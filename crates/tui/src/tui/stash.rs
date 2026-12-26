@@ -1,5 +1,7 @@
 //! F9 keeps drafts in the current terminal workspace. Copying an eligible
 //! draft to local storage is a separate, explicitly reviewed F10 action.
+#[path = "stash/filter.rs"]
+pub(in crate::tui) mod filter;
 #[path = "stash/saved.rs"]
 pub(in crate::tui) mod saved;
 use super::{AppState, NoticeKind, Overlay, UserShell};
@@ -43,6 +45,7 @@ struct Draft {
 #[derive(Default)]
 pub(super) struct Stash {
     entries: VecDeque<Draft>,
+    pub(super) filter: filter::Filter,
     paging: bool,
     blurred: bool,
     screen: Option<Size>,
@@ -76,6 +79,62 @@ impl fmt::Debug for Stash {
 }
 
 impl AppState {
+    pub(in crate::tui) fn memory_filter(&self) -> &filter::Filter {
+        &self.stash.filter
+    }
+
+    pub(in crate::tui) fn memory_sample(&self, index: usize, width: usize) -> Option<String> {
+        let draft = self.stash.entries.get(index)?;
+        let sample = filter::preview(&draft.text, width);
+        Some(if sample.is_empty() {
+            "(files only)".into()
+        } else {
+            sample
+        })
+    }
+
+    pub(in crate::tui) fn project_drafts(&mut self, width: usize) {
+        match &mut self.overlay {
+            Overlay::Stash {
+                selected,
+                deleting: false,
+            } => {
+                self.stash.filter.project(
+                    width,
+                    self.stash.entries.iter().map(|row| row.text.as_str()),
+                    selected,
+                );
+            }
+            Overlay::SavedDrafts(panel) if panel.mode == saved::Mode::List => {
+                panel.filter.project(
+                    width,
+                    panel.rows.iter().map(|row| row.text.as_str()),
+                    &mut panel.selected,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::tui) fn edit_memory_filter(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        if !self.stash_available()
+            || !matches!(
+                self.overlay,
+                Overlay::Stash {
+                    deleting: false,
+                    ..
+                }
+            )
+            || !self.stash.filter.edit(key)
+        {
+            return false;
+        }
+        // Use the same identity, resize and paint checks as paging.
+        self.stash.paging = self.stash.filter.active() || !self.stash.entries.is_empty();
+        self.interrupt_drafts(None);
+        true
+    }
+
     fn memory_row(&self) -> Option<MemoryRow> {
         let Overlay::Stash {
             selected,
@@ -84,6 +143,7 @@ impl AppState {
         else {
             return None;
         };
+        self.stash.filter.rank(selected)?;
         Some(MemoryRow {
             owner: self.session_id?,
             epoch: self.transcript_epoch,
@@ -143,8 +203,16 @@ impl AppState {
         self.stash.painted = None;
         self.stash.screen = None;
         self.painted_delete = None;
+        if let Overlay::Stash { deleting, .. } = &mut self.overlay {
+            if self.stash.filter.active() {
+                *deleting = false;
+            }
+        }
         if let Overlay::SavedDrafts(panel) = &mut self.overlay {
             panel.disarm();
+            if panel.mode == saved::Mode::Delete && panel.filter.active() {
+                panel.mode = saved::Mode::List;
+            }
         }
     }
 
@@ -300,6 +368,7 @@ impl AppState {
             return;
         }
         // Even an empty terminal can open saved drafts from a prior launch.
+        self.stash.filter.reset();
         self.stash.paging = false;
         self.stash.painted = None;
         self.stash.screen = None;
@@ -352,7 +421,7 @@ impl AppState {
         let Overlay::Stash { selected, deleting } = &mut self.overlay else {
             return;
         };
-        if self.stash.entries.is_empty() {
+        if self.stash.entries.is_empty() || self.stash.filter.rank(*selected).is_none() {
             return;
         }
         self.painted_delete = None;
@@ -361,6 +430,8 @@ impl AppState {
             return;
         }
         self.stash.entries.remove(*selected);
+        self.stash.filter.invalidate();
+        self.stash.painted = None;
         *deleting = false;
         if self.stash.entries.is_empty() {
             self.close_overlay();

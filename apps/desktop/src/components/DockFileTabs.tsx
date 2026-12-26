@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent 
 import { Eye, FolderTree, Pin, X } from 'lucide-react';
 import { canPreviewSource, type DockRead } from '../lib/fileSnapshot';
 import { filePaths } from '../lib/filePathCopy';
-import { FILE_TAB_LIMIT, type FileTabs } from '../lib/fileTabs';
+import { FILE_TAB_LIMIT, guardFileTabAction, type FileTabs } from '../lib/fileTabs';
 import type { TreePosition } from '../lib/fileTree';
 
 export interface DockFiles {
@@ -71,6 +71,7 @@ export function DockFileTabs({ tabs, compact, current, preview, close, keep }: D
 
   return <div className="dock-file-tabs">
     <div className="dock-file-strip" ref={strip} role="toolbar" aria-label="Open workspace files"
+      onKeyDownCapture={guardFileTabAction} onClickCapture={guardFileTabAction}
       aria-description="Use the arrow keys to choose a path, Enter to open, Delete to close.">
       {paths.map((path, i) => {
         const name = path.slice(path.lastIndexOf('/') + 1);

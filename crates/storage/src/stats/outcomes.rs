@@ -53,15 +53,17 @@ pub(super) fn read(
     scan: &StatsScan,
     tx: &Transaction<'_>,
     window: &[&dyn ToSql],
+    scope: &str,
+    join: &str,
     original: &str,
     stats: &mut Stats,
 ) -> Result<(), StorageError> {
     // Both sides must be unique within one assistant step. Never count a
     // repeated ID twice or match by position. Keep IDs and payloads in SQLite.
-    let mut query = tx.prepare(&format!("WITH RECURSIVE batch(owner,session_id,id,seq,is_call) AS (
+    let mut query = tx.prepare(&format!("WITH RECURSIVE {scope}, batch(owner,session_id,id,seq,is_call) AS (
             SELECT m.id,m.session_id,m.id,m.seq,1
-            FROM sessions s JOIN messages m ON m.session_id=s.id
-            WHERE (?1 IS NULL OR s.workspace_path=?1) AND m.created_at>=?2 AND m.created_at<?3
+            FROM scope s {join} messages m ON m.session_id=s.id
+            WHERE m.created_at>=?2 AND m.created_at<?3
                 AND m.role='assistant' {original}
                 AND EXISTS(SELECT 1 FROM message_parts p WHERE p.message_id=m.id AND p.kind='tool_call')
             UNION ALL

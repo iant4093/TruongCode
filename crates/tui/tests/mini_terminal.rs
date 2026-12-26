@@ -4850,6 +4850,59 @@ async fn mini_pty_recalls_only_the_current_interactive_prompt_without_resending_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_history_undo_restores_the_private_draft_without_resubmitting() {
+    for mini in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let cassette = temp.path().join("history-undo.jsonl");
+        let turn = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{turn}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--quiet", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let mut term = Pty::launch_mode(temp.path(), server.base_url(), args, None, None);
+        term.wait(if mini { "Type to edit" } else { "\x1b[?25h" });
+        term.send(b"PRIOR_RECALL\r");
+        if mini {
+            term.wait("All done");
+            term.wait("Type to edit");
+        } else {
+            term.wait_for_draft_frame("Turn complete");
+        }
+        // Real typing can paint each character in a separate cursor update.
+        // Assert the complete draft on the terminal's reconstructed surface.
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"DRAFT_PARKED");
+        screen.wait(&mut term, &["DRAFT_PARKED"]);
+        term.send(b"\x1b[A");
+        screen.check(&mut term, &["PRIOR_RECALL"], &["DRAFT_PARKED"]);
+        term.send(b"XYZ");
+        screen.wait(&mut term, &["PRIOR_RECALLXYZ"]);
+        term.send(b"\x1b-\r");
+        screen.check(
+            &mut term,
+            &["PRIOR_RECALL"],
+            &["PRIOR_RECALLXYZ", "DRAFT_PARKED"],
+        );
+        term.send(b"\x1b[B\r");
+        screen.wait(&mut term, &["DRAFT_PARKED"]);
+        term.send(b"_CONTINUED");
+        screen.wait(&mut term, &["DRAFT_PARKED_CONTINUED"]);
+        term.shutdown();
+        assert_eq!(server.request_count(), 1);
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("PRIOR_RECALL"));
+        assert!(!primary.contains("DRAFT_PARKED"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_prompt_history_rejects_buffered_sends_on_recall_restore_and_tab_switch() {
     for mini in [true, false] {
         let temp = tempfile::tempdir().unwrap();
@@ -7425,6 +7478,119 @@ async fn terminal_typeahead_cannot_authorize_a_side_question_or_goal() {
                 assert!(!public.contains(private), "{public}");
             }
             server.shutdown().await;
+        }
+    }
+}
+
+#[test]
+fn terminal_stash_filter_finds_and_restores_memory_and_saved_rows_privately() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(session).unwrap();
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"Alpha unsent draft\x1b[20~Beta unsent draft\x1b[20~Gamma unsent draft\x1b[20~\x1b[21~");
+        screen.wait(
+            &mut term,
+            &[
+                "Memory",
+                "Alpha unsent draft",
+                "Gamma unsent draft",
+                "/ Find",
+            ],
+        );
+        term.send(b"s");
+        screen.wait(&mut term, &["Save memory draft 1?", "Y Save copy"]);
+        term.send(b"y");
+        screen.wait(
+            &mut term,
+            &["Saved drafts", "Gamma unsent draft", "F5 Refresh"],
+        );
+        term.send(b"\t");
+        screen.wait(
+            &mut term,
+            &["Memory", "Alpha unsent draft", "Gamma unsent draft"],
+        );
+        term.send(b"/alpha\r");
+        screen.check(
+            &mut term,
+            &["Memory · Find · 1 of 3", "Alpha unsent draft"],
+            &["Gamma unsent draft"],
+        );
+        term.send(b"\x13");
+        screen.wait(&mut term, &["Save memory draft 3?", "Y Save copy"]);
+        term.send(b"y");
+        screen.wait(
+            &mut term,
+            &["Saved drafts", "Alpha unsent draft", "Gamma unsent draft"],
+        );
+        term.send(b"\x06gamma\r");
+        screen.check(
+            &mut term,
+            &["Saved drafts · Find · 1 of 2", "Gamma unsent draft"],
+            &["Alpha unsent draft"],
+        );
+        term.send(b"\x1b");
+        screen.wait(
+            &mut term,
+            &["Saved drafts", "Alpha unsent draft", "Gamma unsent draft"],
+        );
+        term.send(b"\t");
+        screen.wait(&mut term, &["Memory", "Beta unsent draft"]);
+        term.send(b"/beta");
+        screen.check(
+            &mut term,
+            &["Memory · Find · 1 of 3", "Beta unsent draft"],
+            &["Alpha unsent draft"],
+        );
+        term.send(b"\r\r");
+        screen.check(&mut term, &["Beta unsent draft"], &["Memory · Find"]);
+        term.send(b"_kept");
+        screen.wait(&mut term, &["Beta unsent draft_kept"]);
+        term.send(b"\x1b[20~\x1b[21~");
+        screen.wait(&mut term, &["Memory", "Tab Saved drafts"]);
+        term.send(b"\t");
+        screen.wait(
+            &mut term,
+            &["Saved drafts", "Gamma unsent draft", "F5 Refresh"],
+        );
+        term.send(b"/gamma");
+        screen.wait(
+            &mut term,
+            &["Saved drafts · Find · 1 of 2", "Gamma unsent draft"],
+        );
+        term.send(b"\r\r");
+        screen.check(&mut term, &["Gamma unsent draft"], &["Saved drafts · Find"]);
+        term.send(b"_kept");
+        screen.wait(&mut term, &["Gamma unsent draft_kept"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(session).unwrap(), before);
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "Alpha unsent",
+            "Beta unsent",
+            "Gamma unsent",
+            "/alpha",
+            "/gamma",
+            "Y Save copy",
+        ] {
+            assert!(!public.contains(private), "mini={mini} exposed {private}");
         }
     }
 }

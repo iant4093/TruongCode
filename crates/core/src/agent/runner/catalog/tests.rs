@@ -169,3 +169,42 @@ fn signed_requests_remain_intact_and_changing_modes_discards_live_selection() {
     assert!(state.project(&model(4096), &mut req).is_none());
     assert_eq!(req.tools, before);
 }
+
+#[test]
+fn the_last_slot_prefers_an_executable_tool_to_an_unusable_menu() {
+    let mut state = Selection::default();
+    let fit = |room: u64| {
+        let mut req = request();
+        let prompt = budget::messages(&req.messages);
+        let instructions = 4096 - room - prompt - 48 - 512;
+        req.system_prompt = "a".repeat(instructions as usize * 4);
+        req
+    };
+    let read = cost(&request().tools[0]);
+    let mut req = fit(read);
+    state.project(&model(4096), &mut req).unwrap();
+    assert_eq!(
+        req.tools
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>(),
+        ["read"]
+    );
+
+    let mut choice = fit(250);
+    state.names.push("other_47".into());
+    state.project(&model(4096), &mut choice).unwrap();
+    assert!(choice.tools.iter().any(|d| d.name == "other_47"));
+    state.names.clear();
+
+    let mut none = fit(20);
+    state.project(&model(4096), &mut none).unwrap();
+    assert!(none.tools.is_empty());
+
+    let mut middle = fit(710);
+    let menu = state.project(&model(4096), &mut middle).unwrap();
+    assert!(middle.tools.iter().any(|d| d.name == NAME));
+    assert!(middle.tools.iter().any(|d| d.name == "read"));
+    assert!(menu.reply(json!({"names":["read"]})).is_ok());
+    assert!(menu.released(&middle.tools, 0) == 0);
+}

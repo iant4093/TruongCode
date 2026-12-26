@@ -5,6 +5,7 @@ import { MAX_COMPOSER_ITEMS, mentionQuery, type ComposerTrigger } from './compos
 import type { DirectoryEdit } from './directoryIntent';
 import { mentionablePath } from './fileMention';
 import { matchesFileLabel } from './filePathCopy';
+import { activeFilePaths, type FileTabs } from './fileTabs';
 import { sanitizeNotificationText } from './notifications';
 import { isPrivateCommand } from './secretCommands';
 import { isTauri } from './tauri';
@@ -31,6 +32,15 @@ export function composerFileQuery(workspace: string, raw: string): string | null
   if (!candidate || protectedToken.test(query) || privateName.test(query) || opaque.test(query) ||
       sanitizeNotificationText(query, '', query.length) !== query || !safePath(workspace, candidate)) return null;
   return query;
+}
+
+/** A tab is a local name hint only. Its stored path supplies no read
+ * authority and must never be added back into fresh workspace results. */
+export function composerOpenFiles(workspace: string, sessionId: string | null, tabs?: FileTabs): string[] {
+  if (!tabs || tabs.workspace !== workspace || tabs.root !== sessionId) return [];
+  return activeFilePaths(tabs).filter(path => safePath(workspace, path) &&
+    !protectedToken.test(path) && !privateName.test(path) && !opaque.test(path) &&
+    sanitizeNotificationText(path, '', path.length) === path.replace(/\s+/g, ' '));
 }
 
 /** The menu is a sample, never proof that these are the only matches. */

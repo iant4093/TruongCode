@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
 import { ArrowLeft, ArrowRight, Plus, RotateCcw, Search, X } from 'lucide-react';
-import { fileTabDropIndex, type FileTabAction, type FileTabs } from '../lib/fileTabs';
+import { fileTabDropIndex, guardFileTabAction, type FileTabAction, type FileTabs } from '../lib/fileTabs';
 import {
   chordFromEvent, effectiveKeymap, formatChord, resolveKeymapAction, type EffectiveKeymap, type KeymapOverrides,
 } from '../lib/keymap';
@@ -184,7 +184,7 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
 
   useLayoutEffect(() => {
     const current = strip.current?.querySelector<HTMLElement>('[aria-selected=true]');
-    current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    current?.parentElement?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [paths, active]);
 
   function menu(path: string, index: number, anchor: HTMLElement, point: { x: number; y: number }) {
@@ -219,7 +219,8 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
 
   return (
     <div className="file-tabs-bar">
-      <div ref={strip} className="file-tabs" role="tablist" aria-label="Open files">
+      <div ref={strip} className="file-tabs" role="tablist" aria-label="Open files"
+        onKeyDownCapture={guardFileTabAction} onClickCapture={guardFileTabAction}>
         {paths.map((path, index) => {
           const selected = path === active;
           const name = path.split('/').pop()!;

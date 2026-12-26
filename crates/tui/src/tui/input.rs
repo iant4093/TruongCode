@@ -564,6 +564,19 @@ impl AppState {
         // the leader path (notably Ctrl+X @) in charge of its next key.
         if !leader {
             if let Some(ch) = altgr_candidate(key, windows) {
+                if self.prompt_available()
+                    && !self.draft_picker_blurred()
+                    && self.draft_filter_active()
+                {
+                    let typed = KeyEvent {
+                        modifiers: KeyModifiers::NONE,
+                        ..key
+                    };
+                    if !self.edit_memory_filter(typed) {
+                        self.edit_saved_filter(typed);
+                    }
+                    return Vec::new();
+                }
                 if matches!(self.overlay, Overlay::Help)
                     && self.help_filter.is_some()
                     && self.prompt_available()
@@ -2402,6 +2415,9 @@ impl AppState {
         if matches!(self.overlay, Overlay::SavedDrafts(_)) {
             return self.saved_draft_key(key);
         }
+        if self.edit_memory_filter(key) {
+            return Vec::new();
+        }
         if matches!(self.overlay, Overlay::Todos(_)) {
             self.handle_todo_key(key);
             return Vec::new();
@@ -2551,10 +2567,22 @@ impl AppState {
                 }
                 Vec::new()
             }
-            Overlay::Stash { selected, .. } if !alt => {
-                if let Some(next) = picker_jump(key, *selected, self.stash_len()) {
+            Overlay::Stash { selected, deleting } if !alt => {
+                if *deleting && key.code == KeyCode::Esc && self.memory_filter().active() {
+                    self.page_stash(*selected);
+                    return Vec::new();
+                }
+                if let Some(next) = self.memory_filter().jump(*selected, self.stash_len(), key) {
                     self.page_stash(next);
                     return Vec::new();
+                }
+                if !*deleting
+                    && self.memory_filter().active()
+                    && key.code == KeyCode::Tab
+                    && key.modifiers.is_empty()
+                    && key.kind == KeyEventKind::Press
+                {
+                    return self.open_saved_drafts(false);
                 }
                 if self.paged_draft_waiting()
                     && !matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Esc)
@@ -2562,6 +2590,13 @@ impl AppState {
                     return Vec::new();
                 }
                 match key.code {
+                    KeyCode::Char('s' | 'S')
+                        if key.modifiers == KeyModifiers::CONTROL
+                            && self.memory_filter().active()
+                            && key.kind == KeyEventKind::Press =>
+                    {
+                        return self.open_saved_drafts(true);
+                    }
                     KeyCode::Char('s' | 'S')
                         if (key.modifiers - KeyModifiers::SHIFT).is_empty()
                             && key.kind == KeyEventKind::Press =>

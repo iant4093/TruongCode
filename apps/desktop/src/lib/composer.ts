@@ -250,27 +250,35 @@ function fileScore(path: string, needle: string): number | null {
 /**
  * Filter and rank workspace files for an `@` query: case-insensitive substring
  * matches first (earlier and shorter paths rank higher), then subsequence
- * fuzzy matches scored on boundaries/consecutive runs. Empty queries keep the
- * host's sorted order; results are capped at `limit` (default
+ * fuzzy matches scored on boundaries/consecutive runs. Open tabs can rank
+ * first within a match class, after literal matches. Empty queries keep the
+ * supplied order; results are capped at `limit` (default
  * [`MAX_COMPOSER_ITEMS`]).
  */
 export function filterWorkspaceFiles(
   files: readonly string[],
   query: string,
   limit: number = MAX_COMPOSER_ITEMS,
+  openPaths: readonly string[] = [],
 ): string[] {
   if (limit <= 0) return [];
   const needle = query.trim().toLowerCase();
   if (needle.length === 0) return files.slice(0, limit);
-  const ranked: Array<{ path: string; score: number; index: number }> = [];
-  files.forEach((path, index) => {
+  const tabs = openPaths.length ? new Map(openPaths.map((path, index) => [path, index])) : null;
+  const ranked: Array<{ path: string; score: number; match: number; tab: number }> = [];
+  files.forEach(path => {
     const score = fileScore(path, needle);
     if (score !== null) {
-      ranked.push({ path, score, index });
+      const lower = tabs ? path.toLowerCase() : '';
+      const match = !tabs || path === query ? 0 : lower === needle ? 1
+        : lower.endsWith('/' + needle) ? 2 : lower.includes(needle) ? 3 : 4;
+      ranked.push({ path, score, match, tab: tabs?.get(path) ?? openPaths.length });
     }
   });
   ranked.sort(
     (left, right) =>
+      left.match - right.match ||
+      left.tab - right.tab ||
       right.score - left.score ||
       left.path.length - right.path.length ||
       left.path.localeCompare(right.path),
@@ -446,6 +454,7 @@ export function buildMentionItems(
   limits: { skills?: number; sessions?: number; files?: number; agents?: number } = {},
   agents: readonly AgentOption[] = [],
   fileQuery = query,
+  openPaths: readonly string[] = [],
 ): MentionItem[] {
   const skillLimit = limits.skills ?? MAX_SKILL_ITEMS;
   const agentLimit = limits.agents ?? MAX_AGENT_ITEMS;
@@ -471,7 +480,7 @@ export function buildMentionItems(
     query,
     sessionLimit,
   ).map((session) => ({ kind: 'session' as const, session }));
-  const fileItems: MentionItem[] = filterWorkspaceFiles(files, fileQuery, fileLimit).map((path) => ({
+  const fileItems: MentionItem[] = filterWorkspaceFiles(files, fileQuery, fileLimit, openPaths).map((path) => ({
     kind: 'file' as const,
     path,
   }));

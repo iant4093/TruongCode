@@ -466,6 +466,67 @@ fn header_tokens(request: &CompletionRequest) -> u64 {
     ContextEstimate::header(request).total()
 }
 
+/// Intermittent usage can leave us adding multiple subsequent turns to
+/// an old prompt that still includes a much larger tool inventory. Only
+/// for a reprojected plain-text chat, recheck a small reply against the
+/// new complete request. Keep both the previous real measurement and a
+/// padded fresh estimate as lower bounds on the space already occupied.
+pub(super) fn recheck_catalog_reply(
+    request: &mut CompletionRequest,
+    model: &ModelSpec,
+    history: &[Message],
+    requested: u32,
+    released: impl FnOnce(&[crate::ToolDefinition], u64) -> u64,
+) {
+    let window = model.context_window;
+    let reserve = (window / 8)
+        .min(512)
+        .min(if requested == 0 { u32::MAX } else { requested })
+        .min(if model.max_output == 0 {
+            u32::MAX
+        } else {
+            model.max_output
+        });
+    if request.max_tokens >= reserve || !matches!(window, 1..=12_288) {
+        return;
+    }
+    let Some((index, usage)) = measured_step(request, history) else {
+        return;
+    };
+    if !request.messages[index + 1..]
+        .iter()
+        .any(|m| m.role == Role::Assistant)
+        || request.messages.iter().any(|m| {
+            !matches!(m.role, Role::User | Role::Assistant)
+                || m.parts
+                    .iter()
+                    .any(|p| !matches!(p, MessagePart::Text { .. } | MessagePart::StepMeta { .. }))
+        })
+    {
+        return;
+    }
+    let envelope = (request.tools.len() as u64)
+        .saturating_mul(20)
+        .saturating_add((request.messages.len() as u64).saturating_mul(12))
+        .saturating_add(48);
+    let whole = Input::whole(request, header_tokens(request).saturating_add(envelope));
+    let growth = messages(&request.messages[index..]);
+    let freed = released(&request.tools, growth);
+    if freed == 0 {
+        return;
+    }
+    // Only credit half the projected reduction. No previous tool list
+    // is persisted, and a user may have changed the available tools.
+    let tail = messages(&request.messages[index + 1..]).saturating_sub(freed / 2);
+    let occupied = context_tokens("openai_compat", usage)
+        .saturating_add(tail)
+        .max(whole.estimated.saturating_mul(115).div_ceil(100));
+    let remaining = (u64::from(window) * 99 / 100).saturating_sub(occupied);
+    request.max_tokens = request
+        .max_tokens
+        .max(remaining.min(u64::from(reserve)) as u32);
+}
+
 pub(super) fn messages(rows: &[Message]) -> u64 {
     let mut report = ContextEstimate::default();
     report.add_messages(rows);
@@ -845,6 +906,74 @@ mod tests {
             *count = u64::MAX;
         }
         assert_eq!(report.total(), u64::MAX);
+    }
+
+    #[test]
+    fn projected_reply_only_rechecks_an_old_reading_for_a_smaller_plain_text_catalog() {
+        let prior = |input| {
+            row(
+                1,
+                Role::Assistant,
+                vec![
+                    MessagePart::text("answer"),
+                    MessagePart::step_meta("model", input, 200, 0, 0, 0.0),
+                ],
+            )
+        };
+        let mut req = request(vec![
+            prior(2700),
+            row(2, Role::User, vec![MessagePart::text("next")]),
+            row(3, Role::Assistant, vec![MessagePart::text("second answer")]),
+            row(4, Role::User, vec![MessagePart::text("continue")]),
+        ]);
+        req.max_tokens = 93;
+        let fit = |request: &CompletionRequest, limit: u32| {
+            let mut test = request.clone();
+            recheck_catalog_reply(
+                &mut test,
+                &model(4096, 1024),
+                &request.messages,
+                limit,
+                |_, _| 1000,
+            );
+            test.max_tokens
+        };
+        assert_eq!(fit(&req, 1024), 512);
+        assert_eq!(fit(&req, 150), 150);
+        assert_eq!(fit(&req, 0), 512);
+        let mut unchanged = req.clone();
+        recheck_catalog_reply(
+            &mut unchanged,
+            &model(4096, 1024),
+            &req.messages,
+            1024,
+            |_, _| 0,
+        );
+        assert_eq!(unchanged.max_tokens, 93);
+        let mut restricted = req.clone();
+        recheck_catalog_reply(
+            &mut restricted,
+            &model(4096, 130),
+            &req.messages,
+            1024,
+            |_, _| 1000,
+        );
+        assert_eq!(restricted.max_tokens, 130);
+        let mut latest = req.clone();
+        latest.messages[2] = prior(2700);
+        latest.messages[2].id = Uuid::from_u128(3);
+        assert_eq!(fit(&latest, 1024), 93);
+        let mut full = req.clone();
+        full.messages[0] = prior(3896);
+        assert_eq!(fit(&full, 1024), 93);
+        let mut padded = req.clone();
+        padded.system_prompt = "x".repeat(14_000);
+        assert_eq!(fit(&padded, 1024), 93);
+        req.messages[2].parts.push(MessagePart::reasoning(
+            "signature",
+            Some("protected".into()),
+        ));
+        assert_eq!(fit(&req, 1024), 93);
     }
 
     #[test]

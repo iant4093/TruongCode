@@ -3,10 +3,14 @@ use std::io::{self, IsTerminal, Write};
 
 use clap::Args;
 use opencode_core::{normalize_path, now_millis};
+use opencode_storage::repository::StorageError;
 use opencode_storage::stats::{Stats, StatsScan, ToolCounts};
 use serde::Serialize;
+use uuid::Uuid;
 
 use super::{print_json_listing, print_listing, runtime, CliError};
+
+mod targets;
 
 /// Milliseconds in a UTC calendar day.
 pub const DAY: i64 = 86_400_000;
@@ -29,6 +33,15 @@ pub struct StatsArgs {
     /// Include every workspace in the local database.
     #[arg(long)]
     all_projects: bool,
+    /// Show one primary session and its workers in the selected workspace.
+    /// Includes archived history. Add --all for all dates.
+    #[arg(
+        short = 's',
+        long,
+        value_name = "UUID",
+        conflicts_with = "all_projects"
+    )]
+    session: Option<Uuid>,
     /// Show per-model token, step, title and compaction counts.
     #[arg(long)]
     models: bool,
@@ -39,6 +52,14 @@ pub struct StatsArgs {
     /// Show recorded costs, highest first. Equal costs keep the usual model order.
     #[arg(long)]
     cost: bool,
+    /// Compare recorded costs with a local USD target. Advisory only.
+    /// Use a positive decimal up to 1000000000 with at most six decimal places.
+    #[arg(long, value_name = "USD")]
+    cost_target: Option<targets::Cost>,
+    /// Compare recorded tokens with a positive local target. Advisory only.
+    /// Counts cache tokens separately only when a request has zero input.
+    #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u64).range(1..=9_007_199_254_740_991))]
+    token_target: Option<u64>,
     /// Show model, tool and cost breakdowns together.
     #[arg(long)]
     full: bool,
@@ -58,6 +79,8 @@ struct Report {
     to_ms_exclusive: i64,
     #[serde(flatten)]
     stats: Stats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets: Option<targets::Targets>,
 }
 
 #[derive(Serialize)]
@@ -147,22 +170,42 @@ pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
     let selected = args.project.as_deref().unwrap_or(&workspace);
     let key = normalize_path(selected);
     let (from, to) = window(args.days, args.year, args.all, now_millis());
+    let scan = StatsScan::default();
+    let scope = if args.session.is_some() {
+        "session and workers"
+    } else if args.all_projects {
+        "all projects"
+    } else if selected != workspace {
+        "selected workspace"
+    } else {
+        "current workspace"
+    };
+    let project = (!args.all_projects).then_some(key.as_str());
+    let (stats, targets) = if args.cost_target.is_some() || args.token_target.is_some() {
+        scan.read_checked(&path, project, args.session, from, to)
+            .map(|(stats, checks)| {
+                let targets = targets::Targets::new(&args, &stats, checks);
+                (stats, Some(targets))
+            })
+    } else if let Some(id) = args.session {
+        scan.read_session(&path, &key, id, from, to)
+            .map(|stats| (stats, None))
+    } else {
+        scan.read_with_activity(&path, project, from, to)
+            .map(|stats| (stats, None))
+    }
+    .map_err(|err| match err {
+        StorageError::SessionNotFound(_) => {
+            CliError::Message("No matching primary session in the selected workspace.".into())
+        }
+        err => err.into(),
+    })?;
     let mut report = Report {
-        scope: if args.all_projects {
-            "all projects"
-        } else if selected != workspace {
-            "selected workspace"
-        } else {
-            "current workspace"
-        },
+        scope,
         from_ms: from,
         to_ms_exclusive: to,
-        stats: StatsScan::default().read_with_activity(
-            &path,
-            (!args.all_projects).then_some(key.as_str()),
-            from,
-            to,
-        )?,
+        stats,
+        targets,
     };
     if args.cost {
         report
@@ -352,7 +395,16 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
         stats.usage.cache_read_tokens,
         stats.usage.cache_write_tokens
     )?;
-    writeln!(out, "Recorded cost · ${:.6}", stats.usage.cost_usd)?;
+    if let Some(targets) = &report.targets {
+        writeln!(
+            out,
+            "Recorded cost · {}",
+            targets::amount(stats.usage.cost_usd)
+        )?;
+        targets.write(out)?;
+    } else {
+        writeln!(out, "Recorded cost · ${:.6}", stats.usage.cost_usd)?;
+    }
     if args.models || args.cost || args.full {
         writeln!(
             out,
@@ -385,7 +437,11 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
                 )?;
             }
             if args.cost || args.full {
-                write!(out, " · ${:.6}", usage.cost_usd)?;
+                if report.targets.is_some() {
+                    write!(out, " · {}", targets::amount(usage.cost_usd))?;
+                } else {
+                    write!(out, " · ${:.6}", usage.cost_usd)?;
+                }
             }
             writeln!(out)?;
         }
@@ -418,6 +474,7 @@ mod tests {
     fn calendar_bounds_long_ranges_without_clipping_the_best_streak() {
         let report = Report {
             scope: "project",
+            targets: None,
             from_ms: 0,
             to_ms_exclusive: 701 * DAY,
             stats: Stats {
@@ -501,6 +558,7 @@ mod tests {
         };
         let report = Report {
             scope: "project",
+            targets: None,
             from_ms: 0,
             to_ms_exclusive: DAY,
             stats: Stats {

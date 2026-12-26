@@ -219,3 +219,117 @@ it('rejects detached context actions even when the same path still appears for a
   await key('Enter');
   expect(choose).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: 'a/app.ts' }), 12, 'open');
 });
+
+const match = (dir: string) => ({ dir, name: 'main.ts', path: dir + '/main.ts' });
+
+it('keeps the selected result through a watcher reorder and a line-only edit, then retires a missing path', async () => {
+  const a = match('a');
+  const b = match('shared/雪');
+  const c = match('lib');
+  search.mockResolvedValueOnce([a, b, c]).mockResolvedValueOnce([c, a, b])
+    .mockResolvedValueOnce([c, a]).mockResolvedValueOnce([c, a, b]);
+  await render();
+  await type('main.ts:3:4');
+  await tick(120);
+  await key('ArrowDown');
+  expect(selected().dataset.path).toBe(b.path);
+  await render('workspace', 1);
+  expect(rows()).toEqual([]);
+  await key('Enter');
+  expect(choose).not.toHaveBeenCalled();
+  await tick(120);
+  expect(selected().dataset.path).toBe(b.path);
+  await type('main.ts:7:5');
+  expect(selected().dataset.path).toBe(b.path);
+  expect(selected().getAttribute('aria-description')).toBe('Line 7, column 5');
+  expect(search).toHaveBeenCalledTimes(2);
+  await key('Enter', { repeat: true });
+  expect(choose).not.toHaveBeenCalled();
+  await key('Enter');
+  expect(choose).toHaveBeenCalledExactlyOnceWith(b, 7, undefined, 5);
+  choose.mockClear();
+  for (const tickId of [2, 3]) {
+    await render('workspace', tickId);
+    await tick(120);
+    expect(host.textContent).toContain('Use arrows to select a file');
+    expect(input().hasAttribute('aria-activedescendant')).toBe(false);
+    await key('Enter');
+    await key('F10', { shiftKey: true });
+    expect(choose).not.toHaveBeenCalled();
+    expect(getContextMenuRequest()).toBeNull();
+  }
+  await key('ArrowDown');
+  await key('Enter');
+  expect(choose).toHaveBeenCalledExactlyOnceWith(c, 7, undefined, 5);
+});
+
+it('retires even an implicitly selected result on a removed local tab until a fresh gesture', async () => {
+  await render('open');
+  const updated = { ...tabs, active: 'b/app.ts', paths: tabs.paths.slice(1) };
+  await render('open', 1, updated);
+  expect(selected()).toBeNull();
+  await key('Enter');
+  expect(choose).not.toHaveBeenCalled();
+  await key('PageUp');
+  expect(selected().dataset.path).toBe('b/app.ts');
+  await key('PageDown');
+  expect(selected().dataset.path).toBe(tabs.paths.at(-1));
+  await key('Enter');
+  expect(choose).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: tabs.paths.at(-1) }), undefined, 'open');
+  expect(search).not.toHaveBeenCalled();
+});
+
+it('clears a prior project query, menu and action on A → B → A without leaking the old filter', async () => {
+  await render();
+  await type('private');
+  await tick(120);
+  await key('ContextMenu');
+  const action = getContextMenuRequest()?.sections.flatMap(section => section.items).find(item => item.id === 'file-open');
+  expect(action).toBeDefined();
+  act(() => { hideContextMenu(); });
+  for (const project of [{ ...tabs, workspace: '/other' }, tabs]) {
+    await render('workspace', 0, project);
+    expect(input().value).toBe('');
+    await tick();
+    expect(search.mock.lastCall?.[0]).toBe('');
+    expect(search.mock.lastCall?.[2].expectedWorkspace).toBe(project.workspace);
+  }
+  action!.onSelect();
+  expect(choose).not.toHaveBeenCalled();
+});
+
+it('blocks a wheel-hidden target before scroll delivery and preserves pointer selection', async () => {
+  await render('open');
+  const first = selected();
+  const list = first.parentElement!;
+  list.getBoundingClientRect = () => new DOMRect(0, 100, 320, 180);
+  first.getBoundingClientRect = () => new DOMRect(0, 0, 320, 32);
+  await key('Enter');
+  expect(selected()).toBeNull();
+  expect(choose).not.toHaveBeenCalled();
+  await key('ContextMenu');
+  expect(getContextMenuRequest()).toBeNull();
+  const other = host.querySelector<HTMLElement>('[data-path="b/app.ts"]')!;
+  await act(async () => other.click());
+  expect(choose).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: 'b/app.ts' }), undefined, 'open');
+});
+
+it('rejects invalid search results and ignores navigation behind another focused control', async () => {
+  search.mockResolvedValueOnce([{ ...workspaceRow, name: 'unrelated' }]);
+  await render();
+  await tick();
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('could not be verified');
+  expect(rows()).toEqual([]);
+  await key('Enter');
+  await key('Tab', { ctrlKey: true });
+  expect(scope()).toBe('open');
+  const overlay = document.createElement('input');
+  host.append(overlay);
+  overlay.focus();
+  expect(await key('ArrowUp')).toBe(false);
+  expect(await key('Enter')).toBe(false);
+  expect(await key('Escape')).toBe(false);
+  expect(choose).not.toHaveBeenCalled();
+  expect(dismiss).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(overlay);
+});

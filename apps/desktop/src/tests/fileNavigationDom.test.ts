@@ -429,6 +429,35 @@ it('opens saved paths in the normal viewer on compact layouts and keeps temporar
   expect(container.querySelector(dockedSource)).toBeNull();
 });
 
+function clippedTab(button: HTMLButtonElement, left: number) {
+  const cell = button.parentElement!;
+  const strip = cell.parentElement!;
+  strip.getBoundingClientRect = () => new DOMRect(100, 20, 250, 30);
+  cell.getBoundingClientRect = () => new DOMRect(left, 22, 100, 26);
+  cell.scrollIntoView = vi.fn(() => { left = 100; });
+  return cell;
+}
+
+it.each(['Enter', ' ', 'Delete'])('reveals the exact clipped dock path before a fresh %j action', async key => {
+  await openDockFiles([snapPath, otherSource]);
+  const saved = container.querySelector<HTMLButtonElement>(tabLabel(2))!;
+  await act(async () => saved.focus());
+  const cell = clippedTab(saved, key === 'Delete' ? 260.25 : -10);
+  expect(await localKey(saved, key)).toBe(true);
+  expect(cell.scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: 'nearest', inline: 'nearest' });
+  expect(document.activeElement).toBe(saved);
+  expect(await localKey(saved, key, { repeat: true })).toBe(true);
+  expect(bridge.read).not.toHaveBeenCalled();
+  expect(loadFileTabs()[0].paths).toEqual([snapPath, otherSource]);
+  expect(await localKey(saved, key)).toBe(true);
+  if (key === 'Delete') {
+    expect(loadFileTabs()[0].paths).toEqual([snapPath]);
+    expect(bridge.read).not.toHaveBeenCalled();
+  } else {
+    expect(bridge.read).toHaveBeenCalledExactlyOnceWith(otherSource);
+  }
+});
+
 it('keeps ordinary row activation in the modal and closes saved tabs without reading siblings', async () => {
   await openDockFiles([snapPath, otherSource]);
   const saved = container.querySelector<HTMLButtonElement>(tabLabel(1))!;
@@ -956,6 +985,30 @@ async function mountFileHistory() {
   expect(document.activeElement).toBe(container.querySelector('.quick-open-input'));
   return current;
 }
+
+it('does not read a neighboring file when Delete or a keyboard close first reveals a clipped viewer tab', async () => {
+  const current = await mountFileHistory();
+  await pickerKey('Tab');
+  await activate('[data-path="src/first.rs"]');
+  const saved = container.querySelector<HTMLButtonElement>('.file-tab-label[aria-selected=true]')!;
+  expect(document.activeElement).toBe(saved);
+  const before = loadFileTabs();
+  const cell = clippedTab(saved, 285);
+  expect(await localKey(saved, 'Delete')).toBe(true);
+  expect(cell.scrollIntoView).toHaveBeenCalledTimes(1);
+  expect(await localKey(saved, 'Delete', { repeat: true })).toBe(true);
+  expect(document.activeElement).toBe(saved);
+  expect(loadFileTabs()).toEqual(before);
+  const close = saved.parentElement!.querySelector<HTMLButtonElement>('.file-tab-close')!;
+  clippedTab(close, -90);
+  await act(async () => close.click());
+  expect(cell.scrollIntoView).toHaveBeenCalledTimes(1);
+  expect(loadFileTabs()).toEqual(before);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(current.active);
+  expect(await localKey(saved, 'Delete')).toBe(true);
+  expect(bridge.read.mock.calls).toEqual([[current.active], ['2']]);
+  expect(loadFileTabs()[0]?.paths).toEqual(current.paths.slice(1));
+});
 
 it('reopens an older scoped file by path and keeps the most recent file and its shortcut', async () => {
   const current = await mountFileHistory();
