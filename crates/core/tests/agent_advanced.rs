@@ -2183,6 +2183,80 @@ async fn runtime_mode_switch_takes_effect_on_the_next_step() {
     );
 }
 
+#[test]
+fn worker_mentions_use_live_role_policy_without_authorizing_or_starting_a_child() {
+    struct Policy;
+    #[async_trait]
+    impl PermissionRequester for Policy {
+        fn is_explicitly_denied(&self, action: PermissionAction, target: &str) -> bool {
+            assert_eq!(action, PermissionAction::Subagent);
+            target == "restricted: "
+        }
+
+        async fn request(
+            &self,
+            _: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            panic!("worker completion must never prompt for permission");
+        }
+    }
+    let h = harness(Options::new(Vec::new()).with_tools(vec![FileWriteTool::new().tool()]));
+    assert!(!h.runner.can_mention_worker("explore"));
+
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let role = |name: &str| {
+        CustomSubagentConfig::new(
+            name,
+            "helper",
+            provider.clone(),
+            custom_model(),
+            "helper prompt",
+        )
+    };
+    let config = h
+        .runner
+        .config()
+        .clone()
+        .with_permission_requester(Arc::new(Policy))
+        .with_general_subagent(SubagentConfig::new(provider.clone(), general_model()))
+        .with_custom_subagents(vec![
+            role("writer"),
+            role("reader").with_tools(CustomSubagentTools::Except(vec!["write".to_owned()])),
+            role("restricted"),
+        ]);
+    let runner = AgentRunner::new(config.clone());
+    for name in ["explore", "general", "writer", "reader"] {
+        assert!(runner.can_mention_worker(name), "{name}");
+    }
+    for name in ["restricted", "missing", "build", "WRITER"] {
+        assert!(!runner.can_mention_worker(name), "{name}");
+    }
+    runner.set_mode(AgentMode::Plan);
+    assert!(runner.can_mention_worker("reader"));
+    assert!(runner.can_mention_worker("explore"));
+    assert!(!runner.can_mention_worker("general"));
+    assert!(!runner.can_mention_worker("writer"));
+    runner.set_mode(AgentMode::Explore);
+    assert!(!runner.can_mention_worker("reader"));
+    assert!(!runner.can_mention_worker("explore"));
+    runner.set_mode(AgentMode::Build);
+    assert!(runner.can_mention_worker("writer"));
+
+    let disabled = AgentRunner::new(config.clone().with_subagent_tool_enabled(false));
+    assert!(!disabled.can_mention_worker("explore"));
+    let shadowed = AgentRunner::new(
+        config
+            .clone()
+            .with_tools(vec![ProbeTool::new("subagent").tool()]),
+    );
+    assert!(!shadowed.can_mention_worker("explore"));
+    let mut no_tools = config;
+    no_tools.model.supports_tools = Some(false);
+    assert!(!AgentRunner::new(no_tools).can_mention_worker("explore"));
+    assert!(provider.requests().is_empty());
+    assert!(h.requests().is_empty());
+}
+
 #[tokio::test]
 async fn explore_mode_withholds_subagent_and_rejects_calling_it() {
     let probe = ProbeTool::new("probe");

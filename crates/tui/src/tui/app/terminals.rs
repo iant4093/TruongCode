@@ -54,6 +54,7 @@ impl Host {
         self.background_pointer = None;
         self.queue_pointer = None;
         self.state.latest_pointer = None;
+        self.state.directory_pointer = None;
         self.state.tool_pointer = None;
         self.state.tabs.picker = None;
         self.state.tab_pointer.clear();

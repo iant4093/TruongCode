@@ -1536,7 +1536,7 @@ impl SubagentTool {
         })
     }
 
-    fn role_visible(&self, role: &str, mode: crate::AgentMode) -> bool {
+    pub(super) fn role_visible(&self, role: &str, mode: crate::AgentMode) -> bool {
         match role {
             EXPLORE_AGENT => true,
             GENERAL_AGENT => self.runtime.general.is_some() && !mode.is_read_only(),

@@ -4,6 +4,36 @@ use super::{
     SessionDeleteReview, SessionRecord, SqliteRepository, StorageError, Transaction, Uuid,
 };
 
+mod duplicate;
+
+/// A duplicate check never returns an existing chat or its identity.
+pub enum CheckedImport {
+    /// A current local conversation already has the requested content.
+    Skipped,
+    /// A fresh chat was committed. Its review refers only to the new row.
+    Created {
+        /// The same owner-bound review as an unconditional import.
+        review: Box<SessionDeleteReview>,
+        /// The input or local history could not be fully compared.
+        incomplete: bool,
+    },
+}
+
+fn prepare(
+    new: &NewSession,
+    build: impl FnOnce(Uuid) -> Vec<Message>,
+) -> Result<(SessionRecord, Vec<Message>), StorageError> {
+    if new.parent_id.is_some() {
+        return Err(StorageError::InvalidData {
+            column: "parent_id",
+            value: "primary chat required".into(),
+        });
+    }
+    let session = session_record(new);
+    let messages = build(session.id);
+    Ok((session, messages))
+}
+
 impl SqliteRepository {
     /// Install validated history as a new top-level chat. Build messages
     /// with the new owner before locking SQLite. The returned review was
@@ -14,19 +44,36 @@ impl SqliteRepository {
         new: &NewSession,
         build: impl FnOnce(Uuid) -> Vec<Message>,
     ) -> Result<SessionDeleteReview, StorageError> {
-        if new.parent_id.is_some() {
-            return Err(StorageError::InvalidData {
-                column: "parent_id",
-                value: "primary chat required".into(),
-            });
-        }
-        let session = session_record(new);
-        let messages = build(session.id);
+        let (session, messages) = prepare(new, build)?;
         let mut db = self.lock()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let review = stage(&tx, &session, &messages)?;
         tx.commit()?;
         Ok(review)
+    }
+
+    /// Skip only an exact nonempty conversation in this workspace. Supply a
+    /// flag per message indicating whether the file specified its timestamp.
+    /// Generated timestamps, session IDs and message IDs are not evidence of
+    /// equality. Compare and insert under a single writer transaction.
+    pub fn import_session_unless_identical(
+        &self,
+        new: &NewSession,
+        supplied_times: &[bool],
+        build: impl FnOnce(Uuid) -> Vec<Message>,
+    ) -> Result<CheckedImport, StorageError> {
+        let (session, messages) = prepare(new, build)?;
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let result = match duplicate::check(&tx, &session, &messages, supplied_times)? {
+            duplicate::Check::Identical => CheckedImport::Skipped,
+            check => CheckedImport::Created {
+                review: Box::new(stage(&tx, &session, &messages)?),
+                incomplete: check == duplicate::Check::Incomplete,
+            },
+        };
+        tx.commit()?;
+        Ok(result)
     }
 }
 

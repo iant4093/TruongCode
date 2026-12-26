@@ -560,11 +560,17 @@ pub struct ImportArgs {
     /// Excludes files by default. Tools, reasoning and settings are always omitted.
     #[arg(long)]
     pub from_opencode: bool,
-    /// Include embedded user images and PDFs. Links are never opened.
+    /// Include embedded user images, PDFs and recordings. Links are never opened.
     /// Continuing this chat may send these files to the selected model.
     #[arg(long, requires = "from_opencode")]
     pub include_media: bool,
-    /// Emit the imported session metadata as one JSON object.
+    /// Skip an identical active conversation in this workspace. Compares the
+    /// imported title, mode, model, content and supplied message times. IDs
+    /// are ignored. If the bounded check is inconclusive, create a fresh chat.
+    #[arg(long)]
+    pub skip_existing: bool,
+    /// Emit session metadata as JSON. With --skip-existing, skipped is true
+    /// on a match (no session ID) or false for a newly imported conversation.
     #[arg(long)]
     pub json: bool,
 }
@@ -2748,6 +2754,10 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
 #[derive(Debug, Serialize)]
 struct ImportJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'static str>,
     session_id: Uuid,
     title: &'a str,
@@ -2767,23 +2777,35 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
     // Validate the file before opening SQLite or loading any other state, so a
     // bad import is a pure read error and never leaves a database row behind.
     let json = transfer::read_import_file(&args.file)?;
-    let (parsed, source) = if args.include_media {
-        (
-            transfer::parse_opencode_media(&json)?,
-            Some("opencode_media"),
-        )
-    } else if args.from_opencode {
-        (transfer::parse_opencode_text(&json)?, Some("opencode_text"))
-    } else {
-        (transfer::parse_session_import(&json)?, None)
-    };
+    let input = transfer::parse_input(&json, args.from_opencode, args.include_media)?;
     let paths = runtime::config_paths(&workspace_root)?;
     let loaded = ConfigLoader::new(paths).load()?;
     let repository = SqliteRepository::open(runtime::database_path(&loaded.paths))?;
-    let result = transfer::import_into_workspace(&repository, &workspace_key, &loaded, parsed)?;
+    let outcome = input.commit(&repository, &workspace_key, &loaded, args.skip_existing)?;
+    let (result, incomplete) = match outcome {
+        transfer::ImportOutcome::Skipped => {
+            if args.json {
+                println!("{}", serde_json::json!({"skipped":true}));
+            } else {
+                eprintln!(
+                    "Session already exists. Skipped an identical conversation in this workspace."
+                );
+            }
+            return Ok(EXIT_SUCCESS);
+        }
+        transfer::ImportOutcome::Created { result, incomplete } => (result, incomplete),
+    };
+    let warning = incomplete
+        .then_some("Could not fully compare this conversation. Imported a fresh session.");
     if args.json {
         let payload = ImportJson {
-            source,
+            skipped: args.skip_existing.then_some(false),
+            warning,
+            source: args.from_opencode.then_some(if args.include_media {
+                "opencode_media"
+            } else {
+                "opencode_text"
+            }),
             session_id: result.session.id,
             title: &result.session.title,
             mode: result.session.mode.as_str(),
@@ -2794,8 +2816,11 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
         };
         println!("{}", serde_json::to_string(&payload)?);
     } else {
+        if let Some(warning) = warning {
+            eprintln!("warning: {warning}");
+        }
         if args.include_media {
-            println!("Imported visible OpenCode text and any embedded user images and PDFs. Links, tools, reasoning and settings were omitted.");
+            println!("Imported visible OpenCode text and any embedded user images, PDFs and recordings. Links, tools, reasoning and settings were omitted.");
         } else if args.from_opencode {
             println!("Imported visible OpenCode conversation text only. Files, tools, reasoning and settings were omitted.");
         }

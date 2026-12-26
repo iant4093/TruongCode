@@ -1458,6 +1458,25 @@ impl AgentRunner {
         }
     }
 
+    /// Whether a picker can offer this built-in worker role in the live mode.
+    ///
+    /// This checks the same registration, role filters and prompt prefix used by
+    /// the delegation tool. It neither prompts nor grants access. A real call must
+    /// still check the full task, optional model and any requested write access.
+    pub fn can_mention_worker(&self, name: &str) -> bool {
+        let mode = self.mode();
+        mode != AgentMode::Explore
+            && self.config.model.supports_tools != Some(false)
+            && self
+                .checkpoint_workers
+                .as_ref()
+                .is_some_and(|workers| workers.role_visible(name, mode))
+            && !self
+                .config
+                .permission_requester
+                .is_explicitly_denied(PermissionAction::Subagent, &format!("{name}: "))
+    }
+
     /// Switch the agent mode at runtime (for example Build ↔ Plan) on the same
     /// runner/session without rebuilding it.
     ///

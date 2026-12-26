@@ -520,6 +520,7 @@ fn help_and_parse_cover_every_new_subcommand() {
             directory: None,
             from_opencode: false,
             include_media: false,
+            skip_existing: false,
             file: PathBuf::from("in.json"),
             json: true,
         }))
@@ -3964,4 +3965,90 @@ async fn recording_export_requires_exact_scope_and_valid_media() {
     );
     assert!(!target.exists());
     assert_eq!(std::fs::read_dir(&env.workspace).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skip_existing_import_compares_the_complete_normalized_history_not_source_ids() {
+    let env = CliEnv::new();
+    let (source, original) = rich_session(&env);
+    let mut payload = env.run_json(&["export", &source.id.to_string()], &[]).await;
+    payload["session"]["title"] = json!("  Imported\t  history ");
+    payload["messages"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("created_at");
+    env.write_workspace_file("copy.json", &payload.to_string());
+    let args = &["import", "copy.json", "--skip-existing", "--json"];
+    let created = env.run_json(args, &[]).await;
+    assert_eq!(created["skipped"], false);
+    assert_eq!(created["title"], "Imported history");
+    assert_ne!(created["session_id"], json!(source.id));
+    assert!(created.get("warning").is_none());
+    let repo = env.open_repository();
+    let before = repo.list_sessions().unwrap();
+
+    // Equivalent sanitized names, new wire IDs and remapped compaction
+    // pointers still describe the same conversation.
+    payload["session"]["id"] = json!(Uuid::new_v4());
+    payload["session"]["title"] = json!("Imported history");
+    payload["messages"][0]["parts"][1]["name"] = json!("pic.png");
+    payload["workspace_path"] = json!("ignored");
+    let new_target = Uuid::new_v4();
+    payload["messages"][1]["id"] = json!(new_target);
+    payload["messages"][3]["parts"][0]["compacted_up_to_message_id"] = json!(new_target);
+    env.write_workspace_file("copy.json", &payload.to_string());
+    let match_result = env
+        .run_json(
+            &[
+                "session",
+                "import",
+                "copy.json",
+                "--skip-existing",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+    assert_eq!(match_result, json!({"skipped":true}));
+    let human = env
+        .run(&["import", "copy.json", "--skip-existing"], &[])
+        .await;
+    assert_success(&human, "skip identical");
+    assert!(human.stdout.is_empty());
+    assert!(stderr_of(&human).contains("Session already exists"));
+    for forbidden in [
+        created["session_id"].as_str().unwrap(),
+        "Imported history",
+        "pic.png",
+        "file body",
+    ] {
+        assert!(!stderr_of(&human).contains(forbidden));
+    }
+    assert_eq!(repo.list_sessions().unwrap(), before);
+    let default = env.run_json(&["import", "copy.json", "--json"], &[]).await;
+    assert_ne!(default["session_id"], created["session_id"]);
+    assert!(default.get("skipped").is_none());
+
+    // A supplied matching owner can never override a mismatch in any part.
+    payload["session"]["id"] = created["session_id"].clone();
+    payload["messages"][3]["parts"][0]["compacted_up_to_message_id"] =
+        payload["messages"][0]["id"].clone();
+    env.write_workspace_file("copy.json", &payload.to_string());
+    assert_eq!(env.run_json(args, &[]).await["skipped"], false);
+    payload["messages"][1]["created_at"] = json!(1_700_000_000_847_i64);
+    env.write_workspace_file("copy.json", &payload.to_string());
+    assert_eq!(env.run_json(args, &[]).await["skipped"], false);
+    payload["messages"][2]["parts"][0]["output"] = json!("changed tool result");
+    env.write_workspace_file("copy.json", &payload.to_string());
+    assert_eq!(env.run_json(args, &[]).await["skipped"], false);
+    payload["messages"][3]["parts"][0]["compacted_up_to_message_id"] = json!(Uuid::new_v4());
+    env.write_workspace_file("copy.json", &payload.to_string());
+    let incomplete = env.run_json(args, &[]).await;
+    assert_eq!(incomplete["skipped"], false);
+    assert!(incomplete["warning"]
+        .as_str()
+        .unwrap()
+        .contains("fresh session"));
+    assert!(!incomplete.to_string().contains("changed tool result"));
+    assert_eq!(repo.load_messages(source.id).unwrap(), original);
 }

@@ -298,6 +298,31 @@ impl Host {
                 .is_ok_and(|agent| agent == self.active_agent)
     }
 
+    // A visible role belongs to the exact, unarchived primary tab.
+    // This also excludes per-command model and permission overrides.
+    fn worker_picker_owner(&self, target: &Target) -> bool {
+        target.worker_owner(&self.runner)
+            && self.turn_runner.as_ref().is_none_or(|runner| {
+                !runner.is_cancelled() && self.same_tab_route(runner) && target.worker_owner(runner)
+            })
+            && self
+                .runtime
+                .repository
+                .try_primary_chat_pair(target.session, self.active_agent.as_deref(), target.session)
+                .is_ok_and(|pair| {
+                    pair.is_some_and(|(row, _)| {
+                        row.workspace_path == self.runtime.workspace_key
+                            && row.mode == self.state.mode
+                            && row.model_id == self.state.model_id
+                            && self
+                                .state
+                                .tabs
+                                .find(row.id)
+                                .is_some_and(|tab| tab.owns(&row))
+                    })
+                })
+    }
+
     pub(super) fn directory_owner(&self) -> bool {
         let session = self.session_id;
         let Some(row) = self.prompt_owner(session) else {
@@ -732,6 +757,13 @@ impl Host {
         self.state.file_menu.row_owner = Some(Box::new(active.target.clone()));
         self.state.file_menu.needs_frame = true;
         *matches = ranked;
+        if self.state.accepts_worker(&active.target) && self.worker_picker_owner(&active.target) {
+            self.state
+                .publish_workers(&self.runner, &active.target, |name| {
+                    editor::validate(name, &values).is_ok()
+                        && editor::validate(&format!("@{name}"), &values).is_ok()
+                });
+        }
     }
 
     pub(super) fn receive_editor_selection(
@@ -890,14 +922,38 @@ impl Host {
         let Some((target, index, path, pick)) = self.state.file_menu.consume(id) else {
             return;
         };
-        if self.state.file_menu.needs_frame
-            || self.state.file_target().as_ref() != Some(&target)
-            || !matches!(&self.state.overlay,
-            Overlay::Files{selected,matches,..} if *selected==index && matches.get(index).is_some_and(|row|row.path==path))
-        {
+        if self.state.file_menu.needs_frame || self.state.file_target().as_ref() != Some(&target) {
             return;
         }
         let expand = match pick {
+            Pick::Worker => {
+                if !self.state.worker_current(&target, index, &path) {
+                    return;
+                }
+                if !self.file_pointer_current()
+                    || !self.file_owner(&target)
+                    || !self.worker_picker_owner(&target)
+                    || !self.runner.can_mention_worker(&path)
+                    || self
+                        .check_excerpt_text(&[&path, &format!("@{path}")])
+                        .is_err()
+                {
+                    self.clear_file_results(Status::Unavailable);
+                    return;
+                }
+                if let Err(warning) = self.state.composer.insert_worker_name(target.start, &path) {
+                    self.state.push_notice(NoticeKind::Warning, warning);
+                    return;
+                }
+                self.state.overlay = Overlay::None;
+                self.state.file_menu.reset();
+                return;
+            }
+            _ if !matches!(&self.state.overlay,
+                Overlay::Files{selected,matches,..} if *selected==index && matches.get(index).is_some_and(|row|row.path==path)) =>
+            {
+                return
+            }
             Pick::Fill { expand } => expand,
             Pick::Forget { deadline } => {
                 self.forget_selected_directory(&target, index, &path, deadline)

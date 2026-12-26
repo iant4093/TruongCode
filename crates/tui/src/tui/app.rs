@@ -919,6 +919,25 @@ impl Host {
         self.submit_launch(prompt, false).await;
     }
 
+    /// Pipe contents are prompt data, never synthetic command keystrokes.
+    /// In particular a leading ! cannot run a shell, and names found in
+    /// redirected output cannot opt into reading a skill.
+    pub(crate) async fn submit_piped(&mut self, text: String, piped_bytes: usize) {
+        if self.state.needs_command_review(&text)
+            || self.state.direct_prompt_warning(&text).is_some()
+            || super::attachments::recording_command(&text).is_some()
+            || self.state.worker_parent.is_some()
+        {
+            self.state.push_notice(NoticeKind::Warning,"Mini did not send a command from redirected input. Enter commands directly in the terminal.");
+            return;
+        }
+        self.state.composer.inherit_prompt(&text);
+        self.state.record_submission(&text);
+        let occupied = std::iter::once(0..piped_bytes).collect();
+        self.execute_effect(Effect::SendMarkedPrompt(Submission { text, occupied }))
+            .await;
+    }
+
     /// A physical Enter confirmed this draft. Keep the editor's paste ranges
     /// and origin markers, but apply the same command checks as a CLI prompt.
     pub(crate) async fn submit_reviewed(&mut self, draft: super::state::Composer) {
@@ -1399,6 +1418,7 @@ impl Host {
                     self.state.completion_labels = None;
                     self.completion_pointer = Default::default();
                     self.state.latest_pointer = None;
+                    self.state.directory_pointer = None;
                     self.state.tool_pointer = None;
                     self.state.tab_mention = None;
                     self.state.close_activity();
@@ -1723,6 +1743,7 @@ impl Host {
                                         || self.paste_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.prompt_wheel.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.state.latest_pointer.as_ref().is_some_and(|target|target.screen!=size)
+                                        || self.state.directory_pointer.as_ref().is_some_and(|target|target.screen!=size)
                                         || self.state.tool_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                     {
                                         self.background_pointer=None;
@@ -1730,6 +1751,7 @@ impl Host {
                                         self.paste_pointer=None;
                                         self.prompt_wheel=None;
                                         self.state.latest_pointer=None;
+                                        self.state.directory_pointer=None;
                                 self.completion_pointer.invalidate();
                                         self.state.tool_pointer=None;
                                         self.state.tab_pointer.clear();
@@ -1747,6 +1769,7 @@ impl Host {
                                 self.paste_pointer=None;
                                 self.prompt_wheel=None;
                                 self.state.latest_pointer=None;
+                                self.state.directory_pointer=None;
                                 self.completion_pointer.invalidate();
                                 self.state.tool_pointer=None;
                                 self.state.tab_pointer.clear();
@@ -1764,6 +1787,7 @@ impl Host {
                                 self.paste_pointer=None;
                                 self.prompt_wheel=None;
                                 self.state.latest_pointer=None;
+                                self.state.directory_pointer=None;
                                 self.completion_pointer.invalidate();
                                 self.state.tool_pointer=None;
                                 self.state.scrollbar_input = None;
@@ -2373,6 +2397,11 @@ impl Host {
         ) {
             self.completion_pointer.invalidate();
         }
+        let directory_press = self
+            .state
+            .directory_pointer
+            .as_mut()
+            .and_then(|p| p.pressed.take());
         let latest_press = self
             .state
             .latest_pointer
@@ -2383,6 +2412,7 @@ impl Host {
         }
         if !matches!(event, Event::Mouse(_)) {
             self.state.latest_pointer = None;
+            self.state.directory_pointer = None;
         }
         let tools = self.state.tool_pointer.take();
         if matches!(&event, Event::Mouse(mouse) if self.state.tab_pointer.covers_preview(*mouse)) {
@@ -3052,6 +3082,14 @@ impl Host {
                     if paste.is_some_and(|target| self.paste_click(target, mouse)) {
                         self.state.tab_pointer.clear();
                         self.state.scrollbar_input = None;
+                        return true;
+                    }
+                    if self.state.directory_click(mouse, directory_press) {
+                        if matches!(mouse.kind, crossterm::event::MouseEventKind::Up(_)) {
+                            if let Some(target) = self.state.directory_pointer.take() {
+                                Box::pin(self.review_clicked_directory(target)).await;
+                            }
+                        }
                         return true;
                     }
                     if self.state.latest_click(mouse, latest_press) {

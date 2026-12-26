@@ -1067,3 +1067,96 @@ fn session_new_never_launches_configured_mcp_or_worktree_commands() {
     let _id = new_id(lab.offline(&["session", "new"]), false);
     assert!(!lab.paths.workspace_root.join("launched").exists());
 }
+
+#[test]
+fn skip_existing_opencode_import_preserves_workspace_scope_and_mixed_media_choices() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let dir = &lab.paths.workspace_root;
+    std::fs::create_dir(dir.join("other")).unwrap();
+    let input = dir.join("input.json");
+    let wav = opencode_core::encode_base64(b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0");
+    let mut payload = json!({
+        "info":{"id":"ses_example","title":"Check media"},
+        "messages":[
+            {"type":"user","id":"msg_1","text":"Visible","files":[
+                {"mime":"audio/wav","data":wav,"name":"private.wav","source":{"type":"inline"}},
+                {"mime":"application/pdf","data":"JVBERi0xLjcK","source":{"type":"inline"}},
+                {"mime":"image/png","data":"iVBORw0KGgo=","source":{"type":"inline"}}
+            ]},
+            {"type":"user","id":"msg_hidden","hidden":true,"text":"PRIVATE_HIDDEN","time":{"created":432}},
+            {"type":"assistant","id":"msg_2","content":[{"type":"text","text":"Okay"}],"time":{"created":42}}
+        ]
+    });
+    let save = |value: &Value| std::fs::write(&input, value.to_string()).unwrap();
+    save(&payload);
+    let run = |options: &[&str]| {
+        let result = lab.offline(
+            &[
+                &[
+                    "session",
+                    "import",
+                    "input.json",
+                    "--from-opencode",
+                    "--skip-existing",
+                    "--json",
+                ],
+                options,
+            ]
+            .concat(),
+        );
+        assert!(result.status.success(), "{result:?}");
+        for no in [
+            &wav[..],
+            "private.wav",
+            "PRIVATE_HIDDEN",
+            "JVBERi0",
+            "iVBORw0",
+            "Visible",
+        ] {
+            assert!(!String::from_utf8_lossy(&result.stdout).contains(no));
+            assert!(!String::from_utf8_lossy(&result.stderr).contains(no));
+        }
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let first = run(&[]);
+    assert_eq!(first["skipped"], false);
+    assert_eq!(first["parts"], 2);
+    let skipped = json!({"skipped":true});
+    payload["info"]["id"] = json!("ses_other");
+    payload["messages"][1]["text"] = json!("Different hidden note");
+    save(&payload);
+    assert_eq!(run(&[]), skipped);
+    let media = run(&["--include-media"]);
+    assert_eq!(media["skipped"], false);
+    assert_eq!(media["parts"], 5);
+    assert_ne!(media["session_id"], first["session_id"]);
+    assert_eq!(run(&["--include-media"]), skipped);
+    let flags = &["--include-media", "--directory", "other"];
+    let elsewhere = run(flags);
+    assert_eq!(elsewhere["skipped"], false);
+    assert_ne!(elsewhere["workspace_path"], first["workspace_path"]);
+    assert_eq!(run(flags), skipped);
+    payload["messages"][0]["files"][1]["data"] = json!("JVBERi0xLjYK");
+    save(&payload);
+    assert_eq!(run(&[]), skipped);
+    assert_eq!(run(&["--include-media"])["skipped"], false);
+    payload["messages"][2]["time"]["created"] = json!(43);
+    save(&payload);
+    assert_eq!(run(&[])["skipped"], false);
+    let help = lab.offline(&["import", "--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("recordings"));
+    let fresh = lab.offline(&[
+        "import",
+        "input.json",
+        "--from-opencode",
+        "--include-media",
+        "--skip-existing",
+    ]);
+    assert!(fresh.status.success());
+    assert!(String::from_utf8_lossy(&fresh.stdout).contains("recordings"));
+    assert!(!String::from_utf8_lossy(&fresh.stdout).contains("private.wav"));
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    assert_eq!(repo.list_sessions().unwrap().len(), 6);
+}

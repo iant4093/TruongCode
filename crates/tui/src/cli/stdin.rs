@@ -4,7 +4,7 @@ use std::io::{self, IsTerminal, Read};
 
 use super::CliError;
 
-const MAX_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 1024 * 1024;
 
 /// A byte-order mark or whitespace alone does not make a prompt. Leave
 /// every character of nonblank input intact for history and the provider.

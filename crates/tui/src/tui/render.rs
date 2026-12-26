@@ -200,6 +200,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     state.background_hint = None;
     state.completion_labels = None;
     let prior_latest = state.latest_pointer.take();
+    let prior_directory = state.directory_pointer.take();
     let prior_question = state.question_page.take();
     let prior_pointer = std::mem::take(&mut state.question_pointer);
     let prior_tools = state.tool_pointer.take();
@@ -419,7 +420,14 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
             menu.layout = layout;
         }
     } else {
-        draw_chat(frame, state, prior_question, prior_latest, prior_spinner);
+        draw_chat(
+            frame,
+            state,
+            prior_question,
+            prior_latest,
+            prior_directory,
+            prior_spinner,
+        );
         if state.terminals.visible() {
             state.terminals.paint(frame, state.monochrome());
         }
@@ -445,6 +453,7 @@ fn draw_chat(
     state: &mut AppState,
     prior_question: Option<QuestionPage>,
     prior_latest: Option<Box<super::display::Latest>>,
+    prior_directory: Option<Box<super::clipboard::DirectoryPointer>>,
     prior_spinner: Option<Instant>,
 ) {
     state.prepare_permission_frame();
@@ -822,6 +831,7 @@ fn draw_chat(
         menu.new_chat_visible = new_chat;
     }
     state.bind_recent(modals.file_path.as_ref().and_then(|shown| shown.recent));
+    state.bind_worker(modals.file_path.as_ref().and_then(|shown| shown.worker));
     if matches!(state.overlay, Overlay::Files { .. }) {
         // Use the actual painted popup. Images and status rows can shrink
         // its available height independently of the composer's text.
@@ -881,7 +891,10 @@ fn draw_chat(
         }
         state.pending_jump = None;
         state.scroll_back = viewport.offset;
-        if let Some(hit) = modals.latest {
+        if let Some(hit) = modals.status.directory {
+            state.bind_directory(frame.area().as_size(), hit, prior_directory);
+        }
+        if let Some(hit) = modals.status.latest {
             state.bind_latest(frame.area().as_size(), hit, prior_latest);
         }
         if state.overlay.is_none() {
@@ -942,7 +955,7 @@ struct ModalLayout {
     tab_picker: Option<Box<tab_picker::Frame>>,
     queue_labels: super::queue::Labels,
     composer_targets: Option<Box<ComposerTargets>>,
-    latest: Option<Rect>,
+    status: StatusTargets,
     background_hint: Option<Rect>,
     permission: Option<PermissionViewport>,
     help: Option<HelpScroll>,
@@ -993,7 +1006,7 @@ fn draw_frame(
                 tab_picker: None,
                 queue_labels: Default::default(),
                 composer_targets: None,
-                latest: None,
+                status: StatusTargets::default(),
                 background_hint: None,
                 navigation: None,
                 permission: render_permission_modal(frame, area, modal, state, &theme),
@@ -1107,9 +1120,9 @@ fn draw_frame(
     let mut offset = render_transcript(frame, transcript_area, state, &theme, preview.as_ref());
     // Only this frame knows whether the visible lines still overflow
     // after a fold, filter, resize or tool selection.
-    let latest = if state.debug.panel && state.prompt_available() {
+    let status = if state.debug.panel && state.prompt_available() {
         super::debug::panel(frame, status_area, state, &theme);
-        None
+        StatusTargets::default()
     } else {
         let away =
             interactive && offset.as_ref().is_some_and(|v| v.offset > 0) && state.offers_latest();
@@ -1154,7 +1167,7 @@ fn draw_frame(
     }
     modals.tabs = tabs;
     modals.animated_tabs = animated_tabs;
-    modals.latest = latest;
+    modals.status = status;
     modals.queue_labels = queue_labels;
     modals.composer_targets = composer_targets;
     modals.background_hint = background_hint;
@@ -1166,6 +1179,16 @@ fn draw_frame(
 // Status rail
 // ---------------------------------------------------------------------------
 
+fn workspace_label(name: &str) -> String {
+    name.replace(|c:char|c.is_control() || matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}' | '\u{feff}'), " ")
+}
+
+#[derive(Default)]
+struct StatusTargets {
+    latest: Option<Rect>,
+    directory: Option<Rect>,
+}
+
 fn render_status(
     frame: &mut Frame,
     area: Rect,
@@ -1173,9 +1196,9 @@ fn render_status(
     theme: &Theme,
     away: bool,
     hovered: Option<(usize, &str)>,
-) -> Option<Rect> {
+) -> StatusTargets {
     if area.height == 0 || area.width == 0 {
-        return None;
+        return StatusTargets::default();
     }
     let surface = Style::new().bg(theme.surface).fg(theme.text);
     frame.render_widget(Block::new().style(surface), area);
@@ -1186,7 +1209,7 @@ fn render_status(
             " Ctrl+Y copy · Esc cancel"
         };
         frame.render_widget(Paragraph::new(cue).style(theme.keycap()), area);
-        return None;
+        return StatusTargets::default();
     }
     let badge = theme.mode_badge(state.mode);
     let separator = Style::new().fg(theme.border).bg(theme.surface);
@@ -1264,9 +1287,10 @@ fn render_status(
         ]);
     }
     let usage_end = left.len();
+    let mut workspace_at = usage_end + 1;
     left.extend([
         Span::styled("  │  ", separator),
-        Span::styled(state.workspace_name.clone(), workspace_style),
+        Span::styled(workspace_label(&state.workspace_name), workspace_style),
         Span::styled(" · ", separator),
         Span::styled(
             title,
@@ -1405,6 +1429,7 @@ fn render_status(
             } else {
                 theme.accent
             };
+            workspace_at += 1;
             left.insert(
                 meter_at,
                 Span::styled(label, Style::new().fg(color).bg(theme.surface)),
@@ -1424,6 +1449,22 @@ fn render_status(
             ];
         }
     }
+    // Only a fully painted, unmodified folder name is actionable. A tab
+    // preview can temporarily occupy the same cells. Leave it to the tab.
+    let mut directory = None;
+    if hovered.is_none() && state.offers_directory() {
+        let start = left[..workspace_at].iter().map(Span::width).sum::<usize>();
+        let folder = &mut left[workspace_at];
+        let width = folder.width();
+        if width > 0
+            && start + width <= usize::from(left_width)
+            && folder.content == state.workspace_name
+            && folder.content.trim() == folder.content
+        {
+            folder.style = folder.style.add_modifier(Modifier::UNDERLINED);
+            directory = Some(Rect::new(area.x + start as u16, area.y, width as u16, 1));
+        }
+    }
     if left_width > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(left)),
@@ -1436,7 +1477,10 @@ fn render_status(
             Rect::new(area.x + left_width, area.y, right_width, 1),
         );
     }
-    hit
+    StatusTargets {
+        latest: hit,
+        directory,
+    }
 }
 
 fn activity_glyph(state: &AppState) -> &'static str {
@@ -3298,10 +3342,13 @@ fn footer_with_hint(
         } => {
             add_key_hint(&mut spans, "↑ ↓", "select", theme);
             let row = matches.get(*selected);
+            let worker = state.selected_worker().is_some();
             let folder = row.filter(|row| row.path.ends_with('/'));
             let ranged = super::file_search::mention_query(query).1
                 && row.is_some_and(|file| file.path != *query);
-            if let Some(folder) = folder {
+            if worker {
+                add_key_hint(&mut spans, "Enter / Tab", "insert worker name", theme);
+            } else if let Some(folder) = folder {
                 if folder.path != *query {
                     add_key_hint(&mut spans, "Tab", "browse folder", theme);
                 }
@@ -3319,11 +3366,11 @@ fn footer_with_hint(
                 );
             }
             add_key_hint(&mut spans, "Esc", "close", theme);
-            if !ranged && folder.is_none() {
+            if !ranged && folder.is_none() && !worker {
                 add_key_hint(&mut spans, "#2-8", "choose lines", theme);
             }
             if state.view.mouse_capture
-                && !matches.is_empty()
+                && (!matches.is_empty() || worker)
                 && state.path_pointer_origin(*token_start)
             {
                 add_key_hint(&mut spans, "Click / wheel", "select", theme);
@@ -4087,6 +4134,7 @@ struct PopupChrome {
 struct FilePaint {
     preview: Option<PathPage>,
     recent: Option<bool>,
+    worker: Option<usize>,
 }
 
 fn render_completion_popups(
@@ -4334,7 +4382,13 @@ fn render_file_popup(
     } else {
         matches
     };
-    let visible_rows = matches.len().clamp(1, MAX_COMPLETION_ITEMS);
+    let workers = if state.file_menu.awaiting_scan() {
+        &[][..]
+    } else {
+        state.file_menu.workers.names()
+    };
+    let count = matches.len() + workers.len();
+    let visible_rows = count.clamp(1, MAX_COMPLETION_ITEMS);
     // Interactive search rejects controls. The public in-memory renderer
     // can also receive caller-provided rows. Require single-line symbols
     // before turning grapheme lengths into byte offsets.
@@ -4346,10 +4400,21 @@ fn render_file_popup(
     }
     let width = area.width.saturating_sub(4).min(74);
     let space = popup_rect(area, composer_area, width, u16::MAX)?;
+    // Reserve an aligned source column only in a mixed menu. A file
+    // literally named "worker  @general" must still be identifiable.
+    let tag = |path: &str| {
+        if workers.is_empty() {
+            ""
+        } else if path.ends_with('/') {
+            "folder  "
+        } else {
+            "file    "
+        }
+    };
     let paths = file_paths::Layout::new(
         matches,
         selected,
-        usize::from(width.saturating_sub(4)),
+        usize::from(width.saturating_sub(4)).saturating_sub(tag("").len()),
         usize::from(space.height.saturating_sub(2)),
         state.file_menu.preview.map_or(0, |page| page.index),
     );
@@ -4415,7 +4480,9 @@ fn render_file_popup(
             usual
         }
     } else {
-        let hint = if rect.width >= 48 {
+        let hint = if !workers.is_empty() && !matches.is_empty() && rect.width >= 54 {
+            " · ↑ workers · F5 skills"
+        } else if rect.width >= 48 {
             " · F5 skills"
         } else {
             ""
@@ -4439,7 +4506,10 @@ fn render_file_popup(
     let inner_width = usize::from(inner.width);
     let inner_height = usize::from(inner.height).saturating_sub(paths.lines.len());
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if matches.is_empty() {
+    let window = visible_window(selected, count, inner_height);
+    let visible = window..count.min(window + inner_height);
+    let mut worker_labels = Vec::new();
+    if count == 0 {
         let message = match state.file_menu.status {
             Status::Searching if directory || folders_only => "Finding directories…",
             Status::Searching => "Searching workspace…",
@@ -4456,22 +4526,36 @@ fn render_file_popup(
             Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
         )));
     } else {
-        let window = visible_window(selected, matches.len(), inner_height);
-        for (position, file) in matches.iter().enumerate().skip(window).take(inner_height) {
+        for position in visible.clone() {
             let is_selected = picking && position == selected;
             let marker = if is_selected { "▸ " } else { "  " };
             let marker_style = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
             let mut spans = vec![Span::styled(marker, marker_style)];
-            let shown = &paths.labels[position];
-            if *shown == file.path {
-                spans.extend(highlighted_path(
-                    &file.path,
-                    &file.indices,
-                    is_selected,
-                    theme,
-                ));
+            if let Some(file) = matches.get(position) {
+                if !workers.is_empty() {
+                    spans.push(Span::styled(tag(&file.path), theme.muted_style()));
+                }
+                let shown = &paths.labels[position];
+                if *shown == file.path {
+                    spans.extend(highlighted_path(
+                        &file.path,
+                        &file.indices,
+                        is_selected,
+                        theme,
+                    ));
+                } else {
+                    spans.push(path_span(shown.to_string(), false, is_selected, theme));
+                }
             } else {
-                spans.push(path_span(shown.to_string(), false, is_selected, theme));
+                let name = &workers[position - matches.len()];
+                let label = format!("worker  @{name}");
+                if label.len() + 2 <= inner_width {
+                    spans.push(Span::styled("worker  ", Style::new().fg(theme.accent_soft)));
+                    spans.push(path_span(format!("@{name}"), false, is_selected, theme));
+                    worker_labels.push((position, name, label));
+                } else {
+                    spans.push(Span::styled("worker  widen", theme.muted_style()));
+                }
             }
             let mut line = Line::from(spans);
             if directory && state.file_menu.is_recent(position) && line.width() + 8 <= inner_width {
@@ -4498,25 +4582,43 @@ fn render_file_popup(
             .map(|line| line.style(Style::new().fg(theme.accent))),
     );
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
-    let labels = state.view.mouse_capture.then(|| {
-        let mut labels = CompletionLabels::new(rect);
-        let window = visible_window(selected, matches.len(), inner_height);
+    let mut labels = state
+        .view
+        .mouse_capture
+        .then(|| CompletionLabels::new(rect));
+    let mut worker = None;
+    let row_at = |position: usize| {
+        Rect::new(
+            inner.x,
+            inner.y + (position - window) as u16,
+            inner.width,
+            1,
+        )
+    };
+    for (position, name, label) in worker_labels {
+        let row = row_at(position);
+        if painted_path(frame, row, &label) {
+            if selected == position {
+                worker = Some(position);
+            }
+            if let Some(labels) = &mut labels {
+                labels.add_worker(row, position, name);
+            }
+        }
+    }
+    if let Some(labels) = &mut labels {
         for (position, file) in matches.iter().enumerate().skip(window).take(inner_height) {
-            let row = Rect::new(
-                inner.x,
-                inner.y + (position - window) as u16,
-                inner.width,
-                1,
-            );
+            let row = row_at(position);
             let shown = &paths.labels[position];
-            if !shown.is_empty() && painted_path(frame, row, shown) {
+            if !shown.is_empty() && painted_path(frame, row, &format!("{}{shown}", tag(&file.path)))
+            {
                 labels.add_path(row, position, &file.path, *shown == file.path);
             }
         }
-        labels
-    });
+    }
     Some((
         FilePaint {
+            worker,
             preview: paths.page,
             recent: (recent && inner_height > 0).then_some(confirm),
         },
@@ -4693,8 +4795,10 @@ fn directory_copy(frame: &mut Frame, menu: &super::clipboard::DirectoryCopy) -> 
     let rect = centered_rect(area, area.width, (rows.len() + options.len() + 6) as u16);
     let title = if menu.reviewing_reveal {
         "Reveal working directory"
-    } else {
+    } else if menu.consumes_command() {
         "Copy working directory"
+    } else {
+        "Working directory"
     };
     let block = modal_block(title.into(), theme.accent, &theme);
     let inner = block.inner(rect);
@@ -4908,7 +5012,7 @@ fn render_modal_overlays(
         tab_picker,
         queue_labels: Default::default(),
         composer_targets: None,
-        latest: None,
+        status: StatusTargets::default(),
         background_hint: None,
         permission: permission
             .filter(|_| state.pending_secret.is_none() && state.pending_question.is_none()),

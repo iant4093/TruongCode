@@ -9,11 +9,12 @@
 //! An explicit `--sanitize` produces a separate, non-importable structural
 //! summary. It retains mode, message order, roles and part kinds only.
 //!
-//! Import is deliberately **new-session-only** and mirrors the T58 desktop
-//! rules for the parts a terminal host can enforce without a webview:
+//! Import always creates a fresh chat unless the caller explicitly requests
+//! an ownerless skip for matching local content. New chats follow the same
+//! transfer rules as the desktop client.
 //!
 //! * the imported session always gets a fresh UUID and belongs to the
-//!   **current workspace** (the source `workspace_path` is ignored);
+//!   destination workspace (the source `workspace_path` is ignored);
 //! * every message gets a fresh UUID and is appended in export order;
 //!   `compaction.compacted_up_to_message_id` pointers are remapped to the new
 //!   ids when the target is part of the export (unknown pointers stay as-is);
@@ -76,7 +77,7 @@ use opencode_core::mode::AgentMode;
 use opencode_core::now_millis;
 use opencode_integrations::config::LoadedConfig;
 use opencode_storage::repository::{
-    NewSession, SessionDeleteReview, SessionRecord, SqliteRepository, StorageError,
+    CheckedImport, NewSession, SessionDeleteReview, SessionRecord, SqliteRepository, StorageError,
 };
 
 /// Local session dates must be nonnegative and representable by the
@@ -748,11 +749,34 @@ pub fn read_import_bytes(path: &Path) -> Option<Vec<u8>> {
     )
 }
 
+// Keep parser metadata private to the import command. A missing time is
+// replaced by the current clock only for storage, never for comparison.
+pub(super) struct ImportInput {
+    parsed: ParsedSessionImport,
+    supplied_times: Vec<bool>,
+}
+
+pub(super) fn parse_input(
+    json: &str,
+    from_opencode: bool,
+    include_media: bool,
+) -> Result<ImportInput, TransferError> {
+    if from_opencode {
+        opencode::parse(json, include_media)
+    } else {
+        parse_native(json)
+    }
+}
+
 /// Validate and normalize an exported session JSON payload.
 ///
 /// Pure and side-effect free: no session, message or file is created here.
 /// Every rejection returns a clean user-facing message.
 pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, TransferError> {
+    Ok(parse_native(json)?.parsed)
+}
+
+fn parse_native(json: &str) -> Result<ImportInput, TransferError> {
     if json.trim().is_empty() {
         return Err(invalid("the session file is empty"));
     }
@@ -832,9 +856,11 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, TransferE
         new_ids.push(new_id);
     }
 
+    let mut supplied_times = Vec::with_capacity(envelope.messages.len());
     let mut messages: Vec<ImportedMessage> = Vec::with_capacity(envelope.messages.len());
     for (index, message) in envelope.messages.into_iter().enumerate() {
         let position = index + 1;
+        supplied_times.push(message.created_at.is_some());
         let created_at = match message.created_at {
             Some(value) if !valid_import_timestamp(value) => {
                 return Err(invalid(format!(
@@ -854,11 +880,14 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, TransferE
         });
     }
 
-    Ok(ParsedSessionImport {
-        title,
-        mode,
-        model_id,
-        messages,
+    Ok(ImportInput {
+        parsed: ParsedSessionImport {
+            title,
+            mode,
+            model_id,
+            messages,
+        },
+        supplied_times,
     })
 }
 
@@ -1177,18 +1206,20 @@ impl ParsedSessionImport {
         repository: &SqliteRepository,
         new: &NewSession,
     ) -> Result<SessionDeleteReview, StorageError> {
-        repository.import_session_history(new, |session_id| {
-            self.messages
-                .into_iter()
-                .map(|entry| Message {
-                    id: entry.id,
-                    session_id,
-                    role: entry.role,
-                    parts: marked_import(entry.parts),
-                    created_at: entry.created_at,
-                })
-                .collect()
-        })
+        repository.import_session_history(new, |session_id| self.into_messages(session_id))
+    }
+
+    fn into_messages(self, session_id: Uuid) -> Vec<Message> {
+        self.messages
+            .into_iter()
+            .map(|entry| Message {
+                id: entry.id,
+                session_id,
+                role: entry.role,
+                parts: marked_import(entry.parts),
+                created_at: entry.created_at,
+            })
+            .collect()
     }
 }
 
@@ -1208,17 +1239,7 @@ pub fn import_into_workspace(
     loaded: &LoadedConfig,
     parsed: ParsedSessionImport,
 ) -> Result<ImportResult, TransferError> {
-    let mode = parsed.mode.unwrap_or(AgentMode::Build);
-    let current_model = current_model_id(loaded).ok_or_else(|| {
-        invalid(
-            "no model is configured for this workspace: set `default_model` in opencode.toml or configure a model catalog",
-        )
-    })?;
-    let model_id = import_effective_model(loaded, &parsed.model_id, &current_model);
-
-    let new_session = NewSession::new(workspace_key, model_id)
-        .with_mode(mode)
-        .with_title(parsed.title.clone());
+    let new_session = destination(workspace_key, loaded, &parsed)?;
     let message_count = parsed.messages.len();
     let part_count = parsed.messages.iter().map(|entry| entry.parts.len()).sum();
     let receipt = parsed.persist(repository, &new_session)?;
@@ -1227,6 +1248,70 @@ pub fn import_into_workspace(
         message_count,
         part_count,
     })
+}
+
+fn destination(
+    workspace_key: &str,
+    loaded: &LoadedConfig,
+    parsed: &ParsedSessionImport,
+) -> Result<NewSession, TransferError> {
+    let mode = parsed.mode.unwrap_or(AgentMode::Build);
+    let current_model = current_model_id(loaded).ok_or_else(|| {
+        invalid(
+            "no model is configured for this workspace: set `default_model` in opencode.toml or configure a model catalog",
+        )
+    })?;
+    let model_id = import_effective_model(loaded, &parsed.model_id, &current_model);
+
+    Ok(NewSession::new(workspace_key, model_id)
+        .with_mode(mode)
+        .with_title(parsed.title.clone()))
+}
+
+pub(super) enum ImportOutcome {
+    Skipped,
+    Created {
+        result: ImportResult,
+        incomplete: bool,
+    },
+}
+
+impl ImportInput {
+    pub(super) fn commit(
+        self,
+        repository: &SqliteRepository,
+        workspace_key: &str,
+        loaded: &LoadedConfig,
+        skip_existing: bool,
+    ) -> Result<ImportOutcome, TransferError> {
+        let Self {
+            parsed,
+            supplied_times,
+        } = self;
+        if !skip_existing {
+            let result = import_into_workspace(repository, workspace_key, loaded, parsed)?;
+            return Ok(ImportOutcome::Created {
+                result,
+                incomplete: false,
+            });
+        }
+        let new = destination(workspace_key, loaded, &parsed)?;
+        let message_count = parsed.messages.len();
+        let part_count = parsed.messages.iter().map(|entry| entry.parts.len()).sum();
+        match repository
+            .import_session_unless_identical(&new, &supplied_times, |id| parsed.into_messages(id))?
+        {
+            CheckedImport::Skipped => Ok(ImportOutcome::Skipped),
+            CheckedImport::Created { review, incomplete } => Ok(ImportOutcome::Created {
+                result: ImportResult {
+                    session: review.root().clone(),
+                    message_count,
+                    part_count,
+                },
+                incomplete,
+            }),
+        }
+    }
 }
 
 /// The configured current build-mode model id, falling back to the first

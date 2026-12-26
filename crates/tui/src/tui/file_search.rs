@@ -20,6 +20,7 @@ mod location;
 pub(super) use location::Position;
 mod recent;
 pub(super) use recent::Pick;
+mod workers;
 
 pub(super) const MAX_QUERY: usize = 2048;
 
@@ -239,6 +240,7 @@ pub(super) struct Menu {
     pub(super) row_owner: Option<Box<Target>>,
     pick: Option<(Uuid, Target, usize, String, Pick)>,
     recents: recent::Recents,
+    pub(super) workers: workers::Rows,
     pub(super) folder: Option<(usize, String)>,
 }
 
@@ -274,6 +276,7 @@ impl Menu {
     }
 
     pub(super) fn invalidate_view(&mut self) {
+        self.workers.invalidate();
         self.clear_recent_view();
         self.preview = None;
         self.pick = None;
@@ -281,10 +284,11 @@ impl Menu {
     }
 
     pub(super) fn navigate(&mut self, has_matches: bool) {
+        self.workers.invalidate();
         self.clear_recent_view();
         // A different selection may replace a wrapped path or move the
         // window of visible names. Do not accept the old presentation.
-        if self.preview.is_some() {
+        if self.preview.is_some() || !self.workers.names().is_empty() {
             self.invalidate_view();
         }
         self.pick = None;
@@ -297,6 +301,7 @@ impl Menu {
     }
 
     pub(super) fn reset(&mut self) {
+        self.workers = Default::default();
         self.row_owner = None;
         self.generation = self.generation.wrapping_add(1);
         self.range_edit = false;
@@ -471,6 +476,8 @@ impl AppState {
         target.start.hash(&mut stamp);
         target.cursor.hash(&mut stamp);
         target.folder.hash(&mut stamp);
+        menu.workers.names().hash(&mut stamp);
+        self.pending_files.batch_id().hash(&mut stamp);
         self.composer.chars().hash(&mut stamp);
         Some(stamp.finish())
     }

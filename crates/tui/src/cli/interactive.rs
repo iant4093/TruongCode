@@ -1,6 +1,8 @@
 //! Interactive startup uses the same session validation as headless turns.
 //! Never create a temporary conversation when opening or forking an existing one.
 
+mod piped;
+
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
@@ -56,6 +58,9 @@ pub struct InteractiveArgs {
 
 /// Use the compact terminal layout and limit visible history on open.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
+#[command(
+    after_help = "With terminal output, Mini reads redirected UTF-8 text (up to 1 MiB) as the first prompt, followed by --prompt on a new line. Further input comes from the terminal."
+)]
 pub struct MiniArgs {
     #[command(flatten)]
     pub interactive: InteractiveArgs,
@@ -105,7 +110,7 @@ fn prompt(raw: &str) -> Result<String, String> {
 }
 
 pub(super) async fn launch(args: InteractiveArgs, auto: bool) -> Result<i32, CliError> {
-    Box::pin(launch_with_layout(args, None, auto)).await
+    Box::pin(launch_with_layout(args, None, auto, 0)).await
 }
 
 #[derive(Clone, Copy)]
@@ -148,15 +153,33 @@ impl MiniArgs {
     }
 }
 
-pub(super) async fn launch_mini(args: MiniArgs) -> Result<i32, CliError> {
+pub(super) async fn launch_mini(mut args: MiniArgs) -> Result<i32, CliError> {
     let layout = MiniLayout::from(&args);
-    Box::pin(launch_with_layout(args.interactive, Some(layout), false)).await
+    // Do this before config, event readers, a signal handler or a session
+    // exists. Keep the input guard until the terminal has been restored.
+    let mut piped_bytes = 0;
+    let _keys = if io::stdout().is_terminal() && !io::stdin().is_terminal() {
+        let (keys, prompt, bytes) = piped::take(args.interactive.prompt.take())?;
+        args.interactive.prompt = prompt;
+        piped_bytes = bytes;
+        Some(keys)
+    } else {
+        None
+    };
+    Box::pin(launch_with_layout(
+        args.interactive,
+        Some(layout),
+        false,
+        piped_bytes,
+    ))
+    .await
 }
 
 async fn launch_with_layout(
     args: InteractiveArgs,
     mini: Option<MiniLayout>,
     auto: bool,
+    piped_bytes: usize,
 ) -> Result<i32, CliError> {
     let root = match args.directory {
         Some(dir) => dir,
@@ -308,7 +331,21 @@ async fn launch_with_layout(
     if let Some((effort, config)) = variant_defaults {
         host.remember_launch_variant(effort, config);
     }
-    if let Some(draft) = draft {
+    if piped_bytes > 0 {
+        // Editing an empty-history continuation invalidates the old byte
+        // offsets. Keep the reviewed text literal in that case as well.
+        if let Some(draft) = draft {
+            let text = draft.text();
+            let occupied = if args.prompt.as_deref() == Some(&text) {
+                piped_bytes
+            } else {
+                text.len()
+            };
+            Box::pin(host.submit_piped(text, occupied)).await;
+        } else if let Some(text) = args.prompt {
+            Box::pin(host.submit_piped(text, piped_bytes)).await;
+        }
+    } else if let Some(draft) = draft {
         Box::pin(host.submit_reviewed(draft)).await;
     } else if let Some(text) = args.prompt {
         Box::pin(host.submit_initial(&text)).await;

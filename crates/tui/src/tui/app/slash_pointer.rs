@@ -21,9 +21,16 @@ pub(in crate::tui) struct Labels {
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum Source {
+    Command(usize),
+    Path,
+    Worker,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 struct Target {
     position: usize,
-    index: usize,
+    source: Source,
     stamp: u64,
 }
 
@@ -57,7 +64,7 @@ impl Target {
         }
         Some(Self {
             position,
-            index,
+            source: Source::Command(index),
             stamp: hash.finish(),
         })
     }
@@ -69,7 +76,11 @@ impl Target {
                 Self::new(position, index, state.commands.get(index)?)
             }
             Overlay::Files { matches, .. } => {
-                Some(Self::path(position, &matches.get(position)?.path))
+                if let Some(file) = matches.get(position) {
+                    return Some(Self::path(position, &file.path));
+                }
+                let name = state.file_menu.workers.get(matches.len(), position)?;
+                Some(Self::worker(position, name))
             }
             _ => None,
         }
@@ -80,8 +91,15 @@ impl Target {
         path.hash(&mut stamp);
         Self {
             position,
-            index: position,
+            source: Source::Path,
             stamp: stamp.finish(),
+        }
+    }
+
+    fn worker(position: usize, name: &str) -> Self {
+        Self {
+            source: Source::Worker,
+            ..Self::path(position, name)
         }
     }
 
@@ -117,6 +135,9 @@ impl Labels {
         };
         rows.push((area, Target::path(position, path)));
     }
+    pub(in crate::tui) fn add_worker(&mut self, area: Rect, position: usize, name: &str) {
+        self.rows.push((area, Target::worker(position, name)));
+    }
     pub(in crate::tui) fn add(
         &mut self,
         area: Rect,
@@ -151,9 +172,11 @@ impl Owner {
             {
                 (query, matches.len(), None)
             }
-            Overlay::Files { query, matches, .. } if host.file_pointer_current() => {
-                (query, matches.len(), Some(state.pointer_file_stamp()?))
-            }
+            Overlay::Files { query, matches, .. } if host.file_pointer_current() => (
+                query,
+                matches.len() + state.file_menu.workers.names().len(),
+                Some(state.pointer_file_stamp()?),
+            ),
             _ => return None,
         };
         if !state.prompt_available()

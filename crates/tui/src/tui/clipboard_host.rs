@@ -6,7 +6,10 @@ use super::{Host, NoticeKind};
 use crate::{
     runtime::aside::Guard,
     tui::{
-        clipboard::{checked, selection::Action, DirectoryChoice, DirectoryCopy, Intent, DIRECT},
+        clipboard::{
+            checked, selection::Action, DirectoryChoice, DirectoryCopy, DirectoryPointer,
+            DirectorySource, Intent, DIRECT,
+        },
         export::VisibleText,
         find::{
             self,
@@ -581,7 +584,7 @@ impl Host {
         });
         match text {
             Err(reason) => self.state.push_notice(NoticeKind::Warning, reason),
-            Ok(text) => self.send_copy(&text, send).await,
+            Ok(text) => self.send_copy(&text, true, send).await,
         }
     }
 
@@ -625,10 +628,35 @@ impl Host {
             return Err(DIRECT);
         }
         self.state.composer.copy_intent = Some(intent.clone());
-        let review = DirectoryCopy::new(&self.state, intent, path, identity);
+        let review = DirectoryCopy::new(
+            &self.state,
+            DirectorySource::Command(intent),
+            path,
+            identity,
+        );
         self.state.overlay = Overlay::DirectoryCopy(Box::new(review));
         self.state.suppress_repeat = true;
         Ok(())
+    }
+
+    pub(super) async fn review_clicked_directory(&mut self, target: Box<DirectoryPointer>) {
+        let source = DirectorySource::Label(target);
+        if !self.state.offers_directory() || !source.current(&self.state) {
+            return;
+        }
+        let (path, identity, _) = match self.clipboard_directory().await {
+            Ok(current) => current,
+            Err(reason) => {
+                self.state.push_notice(NoticeKind::Warning, reason);
+                return;
+            }
+        };
+        if !self.state.offers_directory() || !source.current(&self.state) {
+            return;
+        }
+        let review = DirectoryCopy::new(&self.state, source, path, identity);
+        self.state.overlay = Overlay::DirectoryCopy(Box::new(review));
+        self.state.suppress_repeat = true;
     }
 
     pub(super) async fn confirm_directory_copy(
@@ -672,7 +700,8 @@ impl Host {
         }
         self.state.composer.copy_intent = None;
         if choice == DirectoryChoice::Copy {
-            self.send_copy(&menu.path, send).await;
+            self.send_copy(&menu.path, menu.consumes_command(), send)
+                .await;
         } else {
             // The project picker is read-only until a separately reviewed
             // selection. Ctrl+M there reviews a move to a different workspace.
@@ -685,7 +714,8 @@ impl Host {
                 },
             )
             .await;
-            if matches!(&self.state.overlay, Overlay::Workspaces(menu)
+            if menu.consumes_command()
+                && matches!(&self.state.overlay, Overlay::Workspaces(menu)
                 if menu.session == self.session_id && menu.list == WorkspaceList::Projects)
             {
                 self.state.composer.clear();
@@ -752,7 +782,9 @@ impl Host {
             return;
         }
         if launch(&review.path, &self.runtime.workspace_root, review.identity).is_ok() {
-            self.state.composer.clear();
+            if review.consumes_command() {
+                self.state.composer.clear();
+            }
             self.state
                 .push_notice(NoticeKind::Info, "Sent reveal request to file manager.");
         } else {
@@ -764,11 +796,14 @@ impl Host {
     async fn send_copy(
         &mut self,
         text: &str,
+        clear_command: bool,
         send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
     ) {
         match send(text).await {
             Ok(note) => {
-                self.state.composer.clear();
+                if clear_command {
+                    self.state.composer.clear();
+                }
                 self.state.push_notice(NoticeKind::Info, note);
             }
             Err(_) => self

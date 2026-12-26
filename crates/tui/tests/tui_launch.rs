@@ -355,3 +355,60 @@ fn color_flags_apply_only_to_interactive_launches() {
         );
     }
 }
+
+#[test]
+fn mini_explains_redirected_input_and_refuses_to_run_a_pipe_without_terminal_output() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let help = Cli::try_parse_from(["opencode-rs", "mini", "--help"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        help.contains("redirected UTF-8 text")
+            && help.contains("1 MiB")
+            && help.contains("--prompt"),
+        "{help}"
+    );
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let paths = ConfigPaths::from_roots(
+        root.join("config"),
+        root.join("data"),
+        canonicalize_workspace(&project).unwrap(),
+    );
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    for command in ["mini", "tui"] {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+            .current_dir(&project)
+            .args([command, "--prompt", "PRIVATE_FLAG"])
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("APPDATA", root.join("config"))
+            .env("LOCALAPPDATA", root.join("data"))
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Err(error) = child.stdin.take().unwrap().write_all(b"PRIVATE_PIPE") {
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.stdout.is_empty()
+                && stderr.contains("requires a terminal")
+                && !stderr.contains("PRIVATE"),
+            "{out:?}"
+        );
+        assert!(db.list_sessions().unwrap().is_empty());
+    }
+}

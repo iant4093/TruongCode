@@ -2305,6 +2305,7 @@ pub struct AppState {
     /// Coordinate mapping for the last unobscured interactive frame.
     pub(super) scrollbar_input: Option<scrollbar::Pointer>,
     pub(super) latest_pointer: Option<Box<super::display::Latest>>,
+    pub(super) directory_pointer: Option<Box<super::clipboard::DirectoryPointer>>,
     pub(super) completion_labels: Option<super::app::slash_pointer::Labels>,
     pub(super) tab_pointer: super::render::tab_strip::Pointer,
     pub(super) tab_mention: Option<Box<super::tabs::Mention>>,
@@ -2648,6 +2649,7 @@ impl AppState {
             wheel: Default::default(),
             scrollbar_input: None,
             latest_pointer: None,
+            directory_pointer: None,
             completion_labels: None,
             tab_pointer: Default::default(),
             tab_mention: None,
@@ -3095,6 +3097,7 @@ impl AppState {
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         self.scrollbar_input = None;
         self.latest_pointer = None;
+        self.directory_pointer = None;
         self.tab_pointer.clear();
         self.tab_mention = None;
         self.tab_lookup_ticket = None;
@@ -4217,6 +4220,7 @@ impl AppState {
     /// Scroll the transcript up by `lines`, disabling follow-latest.
     pub fn scroll_up(&mut self, lines: usize) {
         self.latest_pointer = None;
+        self.directory_pointer = None;
         self.pending_jump = None;
         self.navigation_cursor = None;
         self.find_focus = None;
@@ -4229,6 +4233,7 @@ impl AppState {
     /// Scroll the transcript down by `lines`, re-enabling follow-latest at the bottom.
     pub fn scroll_down(&mut self, lines: usize) {
         self.latest_pointer = None;
+        self.directory_pointer = None;
         self.pending_jump = None;
         self.navigation_cursor = None;
         self.find_focus = None;
@@ -4253,6 +4258,7 @@ impl AppState {
     /// Re-enable follow-latest and jump to the bottom.
     pub fn follow_latest(&mut self) {
         self.latest_pointer = None;
+        self.directory_pointer = None;
         self.pending_jump = None;
         self.navigation_cursor = None;
         self.find_focus = None;
@@ -5341,6 +5347,7 @@ impl AppState {
         }
         self.scrollbar_input = None;
         self.latest_pointer = None;
+        self.directory_pointer = None;
         self.tab_pointer.clear();
         self.tab_mention = None;
         self.tab_lookup_ticket = None;
@@ -5672,7 +5679,7 @@ impl AppState {
                 query,
                 ..
             } => {
-                let len = matches.len();
+                let len = matches.len() + self.file_menu.workers.names().len();
                 let first_move =
                     self.file_menu.directory && !query.is_empty() && !self.file_menu.navigated;
                 *selected = if first_move && delta > 0 {
@@ -5922,7 +5929,7 @@ impl AppState {
                 token_start,
             } => {
                 let Some(file) = matches.get(selected) else {
-                    return Vec::new();
+                    return self.select_worker_mention();
                 };
                 self.select_workspace_file(&query, selected, token_start, &file.path, false)
             }

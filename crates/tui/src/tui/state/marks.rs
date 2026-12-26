@@ -21,6 +21,9 @@ enum Kind {
         label: std::sync::Arc<str>,
         included: bool,
     },
+    /// Only an explicit choice creates this local annotation. The token
+    /// stays ordinary visible text in messages, never a delegation request.
+    Worker(Arc<str>),
 }
 
 #[derive(Clone)]
@@ -29,8 +32,8 @@ struct Mark {
     kind: Kind,
 }
 
-/// The queue stores text separately. Keep only the selected files needed
-/// to distinguish a path from a typed skill on dispatch or restoration.
+/// The queue stores text separately. Keep only the selected references needed
+/// to distinguish a path or worker from a typed skill on dispatch or restoration.
 pub(in crate::tui) struct QueueOrigin {
     pub(in crate::tui) mergeable: bool,
     files: Vec<Mark>,
@@ -90,7 +93,7 @@ impl Marks {
     /// Marks use character offsets. Walk the submitted text once, in order,
     /// to find byte ranges. Editing *beside* a file can join it to a longer
     /// token without intersecting the original mark, so recheck both edges.
-    fn occupied_files<'a>(
+    fn occupied_mentions<'a>(
         &'a self,
         prompt: &'a str,
     ) -> impl Iterator<Item = (&'a Mark, Range<usize>)> {
@@ -105,10 +108,24 @@ impl Marks {
             Some(chars.offset())
         };
         self.entries.iter().filter_map(move |mark| {
-            if !matches!(mark.kind, Kind::File { .. }) {
+            if matches!(mark.kind, Kind::Paste { .. }) {
                 return None;
             }
             let span = byte_offset(mark.span.start)?..byte_offset(mark.span.end)?;
+            if let Kind::Worker(label) = &mark.kind {
+                // The skill scanner accepts punctuation after a name.
+                // Protect exactly this choice even when followed by a comma,
+                // but never a changed token or an unrelated typed occurrence.
+                let boundary = |ch: char| ch.is_whitespace() || ch == '\u{feff}';
+                let token = prompt[span.start..].split(boundary).next()?;
+                return (prompt[..span.start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(boundary)
+                    && prompt.get(span.clone()) == Some(label.as_ref())
+                    && opencode_tools::skill::mention_stem(token) == label.as_ref())
+                .then_some((mark, span));
+            }
             (prompt[span.clone()].contains('@')
                 && prompt[..span.start]
                     .chars()
@@ -123,7 +140,7 @@ impl Marks {
     }
 
     pub(super) fn occupied(&self, prompt: &str) -> Vec<Range<usize>> {
-        self.occupied_files(prompt)
+        self.occupied_mentions(prompt)
             .map(|(_, bytes)| bytes)
             .collect()
     }
@@ -132,7 +149,7 @@ impl Marks {
         QueueOrigin {
             mergeable,
             files: self
-                .occupied_files(draft)
+                .occupied_mentions(draft)
                 .map(|(mark, _)| mark.clone())
                 .collect(),
         }
@@ -307,10 +324,11 @@ impl Composer {
             && self.marks.entries.iter().all(|mark| {
                 matches!(
                     mark.kind,
-                    Kind::File {
-                        included: false,
-                        ..
-                    }
+                    Kind::Worker(_)
+                        | Kind::File {
+                            included: false,
+                            ..
+                        }
                 ) && (mark.span.end <= start || mark.span.start >= self.cursor)
             })
     }
@@ -382,7 +400,7 @@ impl Composer {
                 .iter()
                 .any(|m| m.span.start < replace.end && replace.start < m.span.end)
         {
-            return Err("This draft has 64 file or paste markers. Remove one before inserting this reference.");
+            return Err("This draft has 64 reference or paste markers. Remove one before inserting this reference.");
         }
         Ok(())
     }
@@ -392,6 +410,19 @@ impl Composer {
         if !self.command_prefix() {
             self.add_file_mark(start, label, included);
         }
+    }
+
+    pub(in crate::tui) fn insert_worker_name(
+        &mut self,
+        start: usize,
+        name: &str,
+    ) -> Result<(), &'static str> {
+        let label = format!("@{name}");
+        self.check_file_mark(&label, start..self.cursor)?;
+        self.replace_token(start, self.cursor, &format!("{label} "));
+        self.marks
+            .add(start..self.cursor - 1, Kind::Worker(label.into()));
+        Ok(())
     }
 
     fn add_file_mark(&mut self, start: usize, label: &str, included: bool) {
@@ -427,16 +458,20 @@ impl Composer {
         )
     }
 
-    fn files(&self) -> impl DoubleEndedIterator<Item = &Mark> {
+    fn bounded_marks(&self) -> impl DoubleEndedIterator<Item = &Mark> {
         self.marks.entries.iter().filter(|m| {
             // Completing or editing a longer filename must not leave a
             // stale reference pointing into the middle of a token.
-            matches!(m.kind, Kind::File { .. })
-                && m.span.start < m.span.end
+            m.span.start < m.span.end
                 && m.span.end <= self.chars.len()
                 && (m.span.start == 0 || self.chars[m.span.start - 1].is_whitespace())
                 && self.chars.get(m.span.end).is_none_or(|c| c.is_whitespace())
         })
+    }
+
+    fn files(&self) -> impl DoubleEndedIterator<Item = &Mark> {
+        self.bounded_marks()
+            .filter(|m| matches!(m.kind, Kind::File { .. }))
     }
 
     /// The surrounding whitespace check is shared with the context hint.
@@ -444,14 +479,15 @@ impl Composer {
     /// editable text. Never guess from a typed or pasted path.
     fn atomic_file(&self, offset: usize) -> Option<&Range<usize>> {
         let mark = self
-            .files()
+            .bounded_marks()
             .find(|m| m.span.start < offset && offset <= m.span.end)?;
-        let Kind::File {
-            label,
-            included: false,
-        } = &mark.kind
-        else {
-            return None;
+        let label = match &mark.kind {
+            Kind::File {
+                label,
+                included: false,
+            }
+            | Kind::Worker(label) => label,
+            _ => return None,
         };
         if self.command_prefix()
             || !self.chars[mark.span.clone()]

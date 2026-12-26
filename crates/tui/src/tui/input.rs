@@ -1074,7 +1074,8 @@ impl AppState {
                 return Vec::new();
             }
             if matches!(self.overlay, Overlay::Files { .. })
-                && key.kind != KeyEventKind::Press
+                && (key.kind != KeyEventKind::Press
+                    || !key.modifiers.is_empty() && self.selected_worker().is_some())
                 && matches!(key.code, KeyCode::Enter | KeyCode::Tab)
             {
                 return Vec::new();
@@ -1528,18 +1529,20 @@ impl AppState {
         Vec::new()
     }
 
+    pub(super) fn needs_command_review(&self, text: &str) -> bool {
+        self.native_prompt_command(text).is_some()
+            || super::terminal_commands::command(text)
+            || super::clipboard::command(text)
+            || super::goal::command(text)
+            || super::excerpt::command(text)
+            || super::mcp_prompt::command(text).is_some()
+            || super::credentials::reserved(text)
+    }
+
     // Shared by ordinary Enter and a confirmed Fast turn. Capture history
     // and file markers only after the host has accepted the paid request.
     pub(super) fn take_direct_prompt(&mut self) -> Option<Submission> {
-        if self.native_prompt_command(&self.composer.text()).is_some()
-            || super::terminal_commands::command(&self.composer.text())
-            || super::clipboard::command(&self.composer.text())
-            || super::goal::command(&self.composer.text())
-            || super::excerpt::command(&self.composer.text())
-            || super::mcp_prompt::command(&self.composer.text()).is_some()
-            || super::credentials::reserved(&self.composer.text())
-            || self.composer.rejected_setup
-        {
+        if self.needs_command_review(&self.composer.text()) || self.composer.rejected_setup {
             return None;
         }
         if !self.files_compatible() {

@@ -126,16 +126,16 @@ fn text_part(text: Option<String>, parts: &mut Vec<MessagePart>) -> Result<(), T
 
 /// Import only visible user and assistant text, ignoring all attachment data.
 pub fn parse_opencode_text(json: &str) -> Result<ParsedSessionImport, TransferError> {
-    parse(json, false)
+    Ok(parse(json, false)?.parsed)
 }
 
 /// Import visible text plus supported user images, PDFs and recordings whose bytes are
 /// present in this export. No path or URL in the JSON is dereferenced.
 pub fn parse_opencode_media(json: &str) -> Result<ParsedSessionImport, TransferError> {
-    parse(json, true)
+    Ok(parse(json, true)?.parsed)
 }
 
-fn parse(json: &str, include_media: bool) -> Result<ParsedSessionImport, TransferError> {
+pub(super) fn parse(json: &str, include_media: bool) -> Result<super::ImportInput, TransferError> {
     if json.len() > MAX_SESSION_IMPORT_BYTES {
         return Err(too_large());
     }
@@ -144,6 +144,7 @@ fn parse(json: &str, include_media: bool) -> Result<ParsedSessionImport, Transfe
         return Err(malformed());
     }
     let mut seen = HashSet::new();
+    let mut supplied_times = Vec::new();
     let mut imported = Vec::new();
     let mut total = 0usize;
     let now = now_millis();
@@ -183,6 +184,7 @@ fn parse(json: &str, include_media: bool) -> Result<ParsedSessionImport, Transfe
         if !id.starts_with("msg_") || id.len() <= 4 || seen.contains(&id) {
             return Err(invalid("invalid or repeated OpenCode message ID"));
         }
+        let timed = time.is_some();
         let created_at = time.map_or(now, |time| time.created);
         if !valid_import_timestamp(created_at) {
             return Err(invalid("invalid OpenCode message timestamp"));
@@ -226,6 +228,7 @@ fn parse(json: &str, include_media: bool) -> Result<ParsedSessionImport, Transfe
                 &Default::default(),
                 media::validate_recording,
             )?;
+            supplied_times.push(timed);
             imported.push(ImportedMessage {
                 id: Uuid::new_v4(),
                 role,
@@ -241,11 +244,14 @@ fn parse(json: &str, include_media: bool) -> Result<ParsedSessionImport, Transfe
             "no visible user or assistant text in the OpenCode export"
         }));
     }
-    Ok(ParsedSessionImport {
-        title: sanitize_import_title(info.title.as_deref().unwrap_or_default()),
-        mode: None,
-        model_id: String::new(),
-        messages: imported,
+    Ok(super::ImportInput {
+        parsed: ParsedSessionImport {
+            title: sanitize_import_title(info.title.as_deref().unwrap_or_default()),
+            mode: None,
+            model_id: String::new(),
+            messages: imported,
+        },
+        supplied_times,
     })
 }
 

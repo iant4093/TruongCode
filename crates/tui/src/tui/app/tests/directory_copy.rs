@@ -844,3 +844,114 @@ fn queued_directory_confirmation_expires_or_rechecks_changed_access_before_copy(
         provider.shutdown();
     });
 }
+
+fn folder_cell(host: &mut Host) -> (u16, u16) {
+    let frame = draw(host, 236, 24);
+    let name = &host.state.workspace_name;
+    frame
+        .lines()
+        .enumerate()
+        .find_map(|(y, row)| {
+            let (before, _) = row.split_once(name)?;
+            Some((ratatui::text::Span::raw(before).width() as u16, y as u16))
+        })
+        .expect("workspace visible on status line")
+}
+
+#[tokio::test]
+async fn workspace_label_opens_only_a_fresh_directory_review_and_preserves_the_draft() {
+    use super::slash_pointer::{event, DOWN, UP};
+    let provider = MockAnthropic::start().await;
+    let (_f, mut host) = fixture(&provider).await;
+    host.state.view.mouse_capture = true;
+    host.state.composer.set_text("keep this private draft");
+    let point = folder_cell(&mut host);
+    assert!(host.state.directory_pointer.is_some());
+    assert!(!format!("{:?}", host.state.directory_pointer).contains(&host.state.workspace_name));
+    assert!(host.handle_terminal_event(event(DOWN, point)).await);
+    assert!(host.state.overlay.is_none());
+    assert_eq!(folder_cell(&mut host), point);
+    assert!(host.handle_terminal_event(event(UP, point)).await);
+    assert!(host.state.displayed_directory_copy().is_some());
+    assert!(host.state.composer.copy_intent.is_none());
+    assert!(host.awaiting_confirmation_frame());
+    assert!(press(&mut host, confirm()).is_none());
+    let frame = draw(&mut host, 236, 24);
+    assert!(frame.contains(NAME) && frame.contains("Ctrl+Y Copy path"));
+    let id = press(&mut host, confirm()).unwrap();
+    let expected = host.runtime.workspace_root.join(NAME);
+    assert_eq!(
+        commit(&mut host, confirm(), id).await.as_deref(),
+        expected.to_str()
+    );
+    assert!(commit(&mut host, confirm(), id).await.is_none());
+    assert_eq!(host.state.composer.text(), "keep this private draft");
+    assert!(host.state.composer.copy_intent.is_none());
+    private(&host);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn workspace_label_rejects_adjacent_cells_incomplete_paint_and_interrupted_clicks() {
+    use super::slash_pointer::{click, event, DOWN, UP};
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let provider = MockAnthropic::start().await;
+    let (_f, mut host) = fixture(&provider).await;
+    host.state.view.mouse_capture = true;
+    host.state.composer.set_text("private draft");
+    let point = folder_cell(&mut host);
+    for cell in [
+        (point.0 - 1, point.1),
+        (point.0 + host.state.workspace_name.len() as u16, point.1),
+    ] {
+        click(&mut host, cell).await;
+        assert!(host.state.overlay.is_none());
+        folder_cell(&mut host);
+    }
+    for interruption in 0..8 {
+        let p = folder_cell(&mut host);
+        assert!(host.handle_terminal_event(event(DOWN, p)).await);
+        match interruption {
+            0 => {
+                host.handle_terminal_event(event(MouseEventKind::Drag(MouseButton::Left), p))
+                    .await;
+            }
+            1 => {
+                host.handle_terminal_event(Event::Resize(189, 24)).await;
+            }
+            2 => {
+                host.handle_terminal_event(Event::FocusLost).await;
+                host.handle_terminal_event(Event::FocusGained).await;
+            }
+            3 => {
+                host.state.composer.set_text("changed");
+                host.state.composer.set_text("private draft");
+            }
+            4 => {
+                host.state.transcript_epoch += 1;
+            }
+            5 => {
+                draw(&mut host, 36, 24);
+                assert!(host.state.directory_pointer.is_none());
+            }
+            6 => {
+                host.state.clipboard_barrier = true;
+            }
+            _ => {
+                host.state.view.mouse_capture = false;
+            }
+        }
+        host.handle_terminal_event(event(UP, p)).await;
+        assert!(host.state.overlay.is_none(), "{interruption}");
+        host.state.view.mouse_capture = true;
+    }
+    host.state.workspace_name = "folder\u{202e}wrong".to_owned();
+    let label = draw(&mut host, 236, 24);
+    assert!(!label.contains('\u{202e}'));
+    assert!(host.state.directory_pointer.is_none());
+    assert_eq!(host.state.composer.text(), "private draft");
+    private(&host);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

@@ -1,5 +1,7 @@
 //! Explicit terminal copy commands. Only inspect the already displayed
 //! transcript, never reload history omitted by Mini or copy tool payloads.
+mod directory_pointer;
+pub(super) use directory_pointer::{DirectoryPointer, DirectorySource};
 pub(super) mod image;
 pub(super) mod selection;
 #[cfg(any(windows, test))]
@@ -110,7 +112,7 @@ pub(super) enum DirectoryChoice {
 pub struct DirectoryCopy {
     pub(super) path: Zeroizing<String>,
     pub(super) identity: super::workspace::DirectoryId,
-    intent: Box<Intent>,
+    source: DirectorySource,
     workspace: std::path::PathBuf,
     mode: opencode_core::AgentMode,
     model: String,
@@ -134,7 +136,7 @@ impl std::fmt::Debug for DirectoryCopy {
 impl DirectoryCopy {
     pub(super) fn new(
         state: &AppState,
-        intent: Box<Intent>,
+        source: DirectorySource,
         path: Zeroizing<String>,
         identity: super::workspace::DirectoryId,
     ) -> Self {
@@ -142,7 +144,7 @@ impl DirectoryCopy {
             reveal_available: super::docs::can_reveal(&path),
             path,
             identity,
-            intent,
+            source,
             workspace: state.workspace_root.clone(),
             mode: state.mode,
             model: state.displayed_model().to_owned(),
@@ -194,10 +196,11 @@ impl DirectoryCopy {
             && state.displayed_model() == self.model
             && state.active_agent == self.agent
             && state.transcript.len() == self.entries
-            && state.composer.copy_origin()
-            && self.intent.matches(CopyTarget::Directory)
-            && state.composer.copy_intent.as_ref() == Some(&self.intent)
-            && Intent::current(state).as_ref() == Some(&self.intent)
+            && self.source.current(state)
+    }
+
+    pub(super) fn consumes_command(&self) -> bool {
+        matches!(self.source, DirectorySource::Command(_))
     }
 
     pub(super) fn confirms(key: KeyEvent) -> bool {

@@ -25,6 +25,8 @@ mod mcp_list;
 mod mention_skills;
 #[path = "mini_terminal/picker_signals.rs"]
 mod picker_signals;
+#[path = "mini_terminal/piped.rs"]
+mod piped;
 #[path = "mini_terminal/program_status.rs"]
 mod program_status;
 #[path = "mini_terminal/settings_keys.rs"]
@@ -38,6 +40,8 @@ mod tab_activity;
 mod usage;
 #[path = "mini_terminal/version.rs"]
 mod version;
+#[path = "mini_terminal/worker_mentions.rs"]
+mod worker_mentions;
 
 use opencode_core::{normalize_path, Message, Role};
 use opencode_integrations::config::ConfigPaths;
@@ -238,7 +242,15 @@ impl Pty {
         Self::attach_with_size(cmd, capture_stdout, geometry(30, columns))
     }
 
-    fn attach_with_size(mut cmd: Command, capture_stdout: bool, mut size: libc::winsize) -> Self {
+    fn attach_with_size(cmd: Command, capture_stdout: bool, size: libc::winsize) -> Self {
+        Self::attach_input(cmd, capture_stdout, size, false)
+    }
+    fn attach_input(
+        mut cmd: Command,
+        capture_stdout: bool,
+        mut size: libc::winsize,
+        piped: bool,
+    ) -> Self {
         let (mut a, mut b) = (-1, -1);
         // SAFETY: valid descriptor outputs, no name buffer, default modes
         // and a live winsize. Each returned fd is transferred exactly once.
@@ -263,8 +275,12 @@ impl Pty {
             );
         }
         let initial = flags(&slave);
-        cmd.stdin(slave.try_clone().unwrap())
-            .stderr(slave.try_clone().unwrap());
+        if piped {
+            cmd.stdin(std::process::Stdio::piped());
+        } else {
+            cmd.stdin(slave.try_clone().unwrap());
+        }
+        cmd.stderr(slave.try_clone().unwrap());
         if capture_stdout {
             cmd.stdout(std::process::Stdio::piped());
         } else {
@@ -2492,6 +2508,43 @@ fn diff_text_find_is_private_and_restores_the_first_file_in_both_terminal_layout
             fs::read_to_string(second).unwrap(),
             "ÉCHO_PRIVATE AT_SECOND_HIT\n"
         );
+    }
+}
+
+#[test]
+fn terminal_workspace_label_click_opens_review_without_copying_or_consuming_the_draft() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut term = Pty::launch_mode(root.path(), "http://127.0.0.1:1", &[mode], None, None);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY", "project"]);
+        term.send(b"PRIVATE_DRAFT");
+        screen.wait(&mut term, &["PRIVATE_DRAFT", "project"]);
+        let (x, y) = screen
+            .parser
+            .screen()
+            .contents()
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let (before, _) = line.split_once("project")?;
+                Some((before.chars().count() + 3, row + 1))
+            })
+            .unwrap();
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+        screen.wait(&mut term, &["Working directory", "Ctrl+Y Copy path"]);
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["PRIVATE_DRAFT", "RECENT_REPLY"],
+            &["Working directory"],
+        );
+        term.send(b"X");
+        screen.wait(&mut term, &["PRIVATE_DRAFTX"]);
+        term.shutdown();
+        assert!(!term.bytes.windows(5).any(|s| s == b"\x1b]52;"));
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("PRIVATE_DRAFT") && !primary.contains("Working directory"));
     }
 }
 

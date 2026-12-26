@@ -23,6 +23,7 @@ pub(super) struct Recents {
 pub(in crate::tui) enum Pick {
     Fill { expand: bool },
     Forget { deadline: Instant },
+    Worker,
 }
 
 impl Menu {
