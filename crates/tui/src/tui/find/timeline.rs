@@ -1,5 +1,7 @@
 //! Timeline preview uses only the loaded user row. No prompt is reconstructed
 //! from an index in the database, a clipped result line, or a search snippet.
+pub(in crate::tui) mod actions;
+
 use crate::{
     runtime::aside::Guard,
     tui::{
@@ -200,6 +202,7 @@ pub(in crate::tui) enum Rewind {
 
 #[derive(Clone, PartialEq)]
 pub(in crate::tui) struct Review {
+    pub(in crate::tui) actions: Option<actions::Menu>,
     pub(in crate::tui) rewind: Option<Rewind>,
     // None is the permanent rewind. Undo never opts into a draft by default.
     pub(in crate::tui) reuse: Option<bool>,
@@ -215,6 +218,7 @@ impl Review {
     pub(in crate::tui) fn new(source: Source) -> Self {
         Self {
             source,
+            actions: None,
             fork: None,
             rewind: None,
             reuse: None,
@@ -228,6 +232,7 @@ impl Review {
     pub(in crate::tui) fn reset(&mut self) {
         self.page = Page::default();
         self.screen = None;
+        self.actions = None;
         self.visible = false;
     }
 

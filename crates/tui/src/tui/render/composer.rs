@@ -4,6 +4,7 @@ use super::{
     composer_row_limit, AppState, ComposerTargets, Frame, Line, Paragraph, Position, Rect, Span,
     Style, Theme,
 };
+use crate::tui::app::attachment_pointer::Attachments;
 use crate::tui::app::{composer_pointer::Grid, paste_pointer::Labels as PasteLabels};
 
 pub(super) fn draw(
@@ -57,6 +58,17 @@ pub(super) fn draw(
             {
                 spans.push(Span::styled(" ", selected));
             }
+        } else if !layout.preview.attachments.is_empty() {
+            let mut start = row.start;
+            for file in &layout.preview.attachments {
+                let label = &file.label;
+                if label.start >= row.start && label.end <= row.end {
+                    push(start, label.start, plain);
+                    push(label.start, label.end, theme.keycap());
+                    start = label.end;
+                }
+            }
+            push(start, row.end, plain);
         } else {
             push(row.start, row.end, plain);
         }
@@ -83,7 +95,14 @@ pub(super) fn draw(
             area,
             layout.rows.iter().skip(top).take(visible),
         );
-        return ComposerTargets::painted(state, area, multiline, None, grid);
+        let attachments = Attachments::painted(
+            frame,
+            state,
+            area,
+            &layout.preview,
+            layout.rows.iter().skip(top).take(visible),
+        );
+        return ComposerTargets::painted(state, area, multiline, None, grid, attachments);
     };
     // Only complete, single-row labels are actionable. Derive hits from
     // mark ranges and the exact same row layout, never by parsing text.
@@ -131,6 +150,7 @@ pub(super) fn draw(
         area,
         multiline,
         (!labels.rows.is_empty()).then_some(labels),
+        None,
         None,
     )
 }

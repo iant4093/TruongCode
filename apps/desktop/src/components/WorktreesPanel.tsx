@@ -2,7 +2,7 @@
 //
 // Lists the main checkout and every linked worktree (current/main/detached/
 // locked/prunable badges, branch and path), opens one through the existing
-// open_workspace flow, removes one behind an accessible confirm dialog (the
+// reviewed checkout flow, removes one behind an accessible confirm dialog (the
 // host never forces; dirty/locked/active/main refusals stay inline in the
 // dialog) and creates a new worktree in the app-managed worktrees folder with a
 // validated name + base branch. A non-Git workspace shows the quiet
@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import type { WorktreeInfo, WorktreeList, WorktreeSettings } from '../contract';
+import { checkoutRowText } from '../lib/paletteWorktrees';
 import {
   WORKTREE_STARTUP_MAX_CHARS,
   WORKTREE_STARTUP_PLACEHOLDER,
@@ -307,6 +308,7 @@ export function WorktreesPanel({
   const createBlocked = formLocked || selection.blocked || startupUnavailable;
   const initialLoading = loading && worktrees === null && error === null;
   const nonGit = isNotGitRepository(error);
+  const rowText = checkoutRowText(worktrees);
   const formError = selection.error ?? localError ?? createError;
   const confirmTarget =
     confirmPath !== null
@@ -459,15 +461,16 @@ export function WorktreesPanel({
           <div className="card settings-worktrees-card">
             <ul className="settings-worktree-list" aria-label="Worktrees">
               {worktrees.worktrees.map((info) => {
+                const { branch, location, action } = rowText(info);
                 const badges = worktreeBadges(info);
-                const canOpen = worktreeCanOpen(info) && !switchLocked;
+                const canOpen = worktreeCanOpen(info) && !switchLocked && !loading && !error;
                 const canRemove = worktreeCanRemove(info) && !mutateLocked;
                 const rowRemoving = busy === `remove:${info.path}`;
                 const openTitle = info.prunable
                   ? 'This worktree folder is missing; remove it to prune the stale link.'
                   : info.is_current
                     ? 'Open the current worktree in the workbench'
-                    : `Switch the workspace to ${info.name}`;
+                    : `Switch the workspace to ${action}`;
                 const removeTitle = info.is_main
                   ? 'The main checkout cannot be removed.'
                   : info.is_current
@@ -487,7 +490,7 @@ export function WorktreesPanel({
                     </span>
                     <div className="settings-worktree-copy">
                       <div className="settings-worktree-name-line">
-                        <span className="settings-worktree-name">{info.name}</span>
+                        <span className="settings-worktree-name">{location}</span>
                         {info.is_current && <Check size={13} aria-hidden="true" />}
                         {badges.map((badge) => (
                           <Badge key={badge} tone={BADGE_TONES[badge] ?? 'muted'}>
@@ -496,7 +499,7 @@ export function WorktreesPanel({
                         ))}
                       </div>
                       <div className="settings-worktree-branch mono" title="Checked-out branch">
-                        {worktreeBranchLabel(info)}
+                        {branch}
                       </div>
                       <div className="settings-worktree-path mono" title={info.path}>
                         {info.path}
@@ -508,7 +511,7 @@ export function WorktreesPanel({
                         className="button button-quiet settings-worktree-action"
                         onClick={() => onOpen(info.path)}
                         disabled={!canOpen}
-                        aria-label={`Open worktree ${info.name}`}
+                        aria-label={`Open worktree ${action}`}
                         title={openTitle}
                       >
                         <FolderOpen size={13} aria-hidden="true" />
@@ -519,7 +522,7 @@ export function WorktreesPanel({
                         className="button button-quiet button-danger-quiet settings-worktree-action"
                         onClick={() => onRequestRemove(info.path)}
                         disabled={!canRemove || rowRemoving}
-                        aria-label={`Remove worktree ${info.name}`}
+                        aria-label={`Remove worktree ${action}`}
                         title={removeTitle}
                       >
                         {rowRemoving ? (

@@ -52,6 +52,9 @@ fn hide_to_tray(hide: impl FnOnce() -> bool, notify: impl FnOnce()) -> bool {
 #[cfg(windows)]
 pub(crate) fn visibility<R: tauri::Runtime>(app: &tauri::AppHandle<R>, hidden: bool) {
     use tauri::{Emitter, EventTarget};
+    if !hidden {
+        crate::attention::restore(app);
+    }
     let name = if hidden {
         "main-window-hidden"
     } else {

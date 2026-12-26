@@ -4,6 +4,7 @@ import {
   isTimelineHiddenTool, type TurnFeedItem, type ToolStepView, type TurnView,
 } from './ledger';
 import type { McpAppLink } from '../contract';
+import { processFailed } from './toolOutcome';
 
 export const DETAIL_KEYS = [
   'timelineShell', 'timelineEdits', 'timelineReasoning', 'timelineWorkers',
@@ -133,7 +134,8 @@ export function presentTimeline(
       if (isTimelineHiddenTool(tool.name)) continue;
       let placement = settings[toolDetailKey(tool)];
       if (placement === 'hidden') {
-        const protectedRow = !settled || tool.status !== 'completed' || tool.isError || activeLaunches?.has(tool) ||
+        const protectedRow = !settled || (tool.status !== 'completed' && !processFailed(tool)) ||
+          tool.isError || activeLaunches?.has(tool) ||
           tool.truncated || tool.images.length > 0 || tool === selected || tool.callId === selected ||
           views?.some(view => view.call_id === tool.callId && view.message_id === tool.messageId);
         if (!protectedRow) {

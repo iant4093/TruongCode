@@ -5,7 +5,8 @@ import { matchingWorktrees, paletteWorktrees } from '../lib/paletteWorktrees';
 const main = '/dev/app';
 const work = '/dev/linked/app';
 function listed(): WorktreeList {
-  return { repo_root: main, repo_name: 'app', worktrees_dir: '/data/trees', branches: [],
+  return { review_id: 'aaaaaaaa-1111-4111-8111-111111111111',
+    repo_root: main, repo_name: 'app', worktrees_dir: '/data/trees', branches: [],
     worktrees: [main, work, '/dev/plans/app'].map((path, i) => ({
       name: 'app', path, branch: i === 2 ? null : i === 1 ? '变化/one' : 'main', detached: i === 2,
       head: (i + 1).toString().repeat(40), locked: !i, is_current: i === 1, is_main: !i, prunable: false,
@@ -39,6 +40,8 @@ describe('reviewing worktrees in the project palette', () => {
     }
     const invalid: Array<(list: WorktreeList) => void> = [
       l => { l.repo_root = '/elsewhere'; },
+      l => { delete l.review_id; },
+      l => { l.review_id = 'bad'; },
       l => { l.worktrees.push(l.worktrees[2]); },
       l => { l.worktrees[0].is_main = false; },
       l => { l.worktrees[1].prunable = true; },
@@ -81,5 +84,13 @@ describe('reviewing worktrees in the project palette', () => {
       .not.toContain('/private/path');
     expect(await paletteWorktrees(work, async () => { throw Error('Not a git repository.'); }))
       .toEqual({ error: 'This project is not a Git repository.' });
+  });
+
+  it('rejects an identical display with a new native directory identity', async () => {
+    const result = await paletteWorktrees(work, async () => listed());
+    if (!('data' in result)) throw Error('Missing preview');
+    const { data } = result;
+    const refresh = async () => ({ ...listed(), review_id: 'bbbbbbbb-1111-4111-8111-111111111111' });
+    expect(await paletteWorktrees(work, refresh, { data, row: data.main })).toHaveProperty('error');
   });
 });

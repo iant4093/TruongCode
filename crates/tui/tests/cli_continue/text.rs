@@ -145,3 +145,132 @@ async fn text_format_only_publishes_a_validated_structured_answer_once() {
     assert_eq!(server.request_count(), 2);
     server.shutdown().await;
 }
+
+/// Prefix one ordinary text or tool response with a signed reasoning block.
+/// Ending after the first fragments leaves the block and provider turn open.
+fn split_reasoning(turn: &str, tail: &str, interrupted: bool) -> String {
+    let mut data: Value = serde_json::from_str(turn).unwrap();
+    let frames = data["sse_frames"].as_array_mut().unwrap();
+    let rest = frames.split_off(1);
+    let event = |name: &str, body: Value| json!(format!("event: {name}\ndata: {body}\n\n"));
+    frames.push(event(
+        "content_block_start",
+        json!({
+            "type":"content_block_start", "index":0,
+            "content_block":{"type":"thinking", "thinking":"", "signature":""}
+        }),
+    ));
+    for text in ["分", "", "\u{1b}", "割 ", "\u{202e}", tail] {
+        frames.push(event(
+            "content_block_delta",
+            json!({
+                "type":"content_block_delta", "index":0,
+                "delta":{"type":"thinking_delta","thinking":text}
+            }),
+        ));
+    }
+    if !interrupted {
+        frames.push(event(
+            "content_block_delta",
+            json!({
+                "type":"content_block_delta", "index":0,
+                "delta":{"type":"signature_delta","signature":"PRIVATE_SIGNATURE"}
+            }),
+        ));
+        frames.push(event(
+            "content_block_stop",
+            json!({"type":"content_block_stop","index":0}),
+        ));
+        frames.extend(rest.iter().map(|frame| {
+            json!(frame
+                .as_str()
+                .unwrap()
+                .replace("\"index\":0", "\"index\":1"))
+        }));
+    }
+    data.to_string()
+}
+
+#[tokio::test]
+async fn human_and_text_reasoning_blocks_finish_before_tools_and_answers_without_repeating_labels()
+{
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("example.txt", "Local file");
+    let script = [
+        split_reasoning(
+            &tool_use_turn("one", "read", &json!({"path":"example.txt"})),
+            "before tool",
+            false,
+        ),
+        split_reasoning(&text_turn("Answer"), "after tool\n", false),
+    ];
+    let responses: Vec<_> = script.iter().cycle().take(4).cloned().collect();
+    let server = MockCassetteServer::start(write_cassette(&env, "reasoning", &responses)).await;
+    env.write_models(server.base_url());
+    for format in ["--format=default", "--format=text"] {
+        let out = env
+            .run_cli(
+                &["run", format, "--thinking", "--title", "Reasoning", "Read"],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 0, "reasoning before tool and answer");
+        let stderr = stderr_of(&out);
+        assert_eq!(stderr.matches("Thinking: ").count(), 2, "{stderr}");
+        assert!(
+            stderr.contains("Thinking: 分割 before tool\ntool read "),
+            "{stderr}"
+        );
+        assert!(stderr.contains("Thinking: 分割 after tool\n"), "{stderr}");
+        assert!(!stderr.contains("after tool\n\n"));
+        assert!(
+            !stderr.contains("PRIVATE_SIGNATURE")
+                && !stderr.contains('\x1b')
+                && !stderr.contains('\u{202e}')
+        );
+        let stdout = stdout_of(&out);
+        assert!(stdout.starts_with("Answer\n"));
+        assert!(
+            !stdout.contains("分割")
+                && !stdout.contains("Thinking:")
+                && !stdout.contains("PRIVATE_SIGNATURE")
+        );
+    }
+    assert_eq!(server.request_count(), 4);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_reasoning_stream_closes_before_diagnostics_only_when_requested() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let interrupted = split_reasoning(&text_turn("PRIVATE_ANSWER"), "unfinished", true);
+    let server =
+        MockCassetteServer::start(write_cassette(&env, "cut-thinking", &vec![interrupted; 4]))
+            .await;
+    env.write_models(server.base_url());
+    for format in ["--format=default", "--format=text"] {
+        for enabled in [false, true] {
+            let mut args = vec!["run", format, "--title", "Reasoning", "Answer"];
+            if enabled {
+                args.push("--thinking");
+            }
+            let output = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+            assert_exit(&output, 1, "reasoning EOF");
+            assert!(output.stdout.is_empty());
+            let stderr = stderr_of(&output);
+            assert_eq!(
+                stderr.contains("Thinking: 分割 unfinished\nerror: "),
+                enabled,
+                "{stderr}"
+            );
+            assert_eq!(stderr.contains("unfinished"), enabled);
+            assert!(stderr.contains("stream ended before message_stop"));
+            assert!(!stderr.contains("PRIVATE_ANSWER") && !stderr.contains("PRIVATE_SIGNATURE"));
+        }
+    }
+    assert_eq!(server.request_count(), 4);
+    server.shutdown().await;
+}

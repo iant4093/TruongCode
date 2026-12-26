@@ -121,6 +121,73 @@ fn hidden_stale_or_indeterminate_results_never_report_a_worker() {
 }
 
 #[test]
+fn active_worker_counts_follow_visible_verified_launches_and_leave_the_controls_intact() {
+    use crate::tui::display::MiniFooter;
+    let first = (Uuid::new_v4(), "first".to_owned());
+    let next = (Uuid::new_v4(), "second".to_owned());
+    for mini in [false, true] {
+        let mut state = state();
+        state.mini_replay = mini.then_some(8);
+        launch(&mut state, first.0, &first.1, "subagent");
+        launch(&mut state, next.0, &next.1, "subagent");
+        assert!(!rendered_screen(&state).contains("1 worker"));
+        state.bind_worker_activity(std::slice::from_ref(&first));
+        assert!(rendered_screen(&state).contains("1 worker  "));
+        state.bind_worker_activity(&[first.clone(), first.clone(), next.clone()]);
+        assert!(rendered_screen(&state).contains("1 worker  "));
+        state.bind_worker_activity(&[first.clone(), next.clone()]);
+        let screen = rendered_screen(&state);
+        assert!(screen.contains("2 workers  "), "{screen}");
+        assert!(!screen.contains("PRIVATE_WORKER_PROMPT") && !screen.contains("private-child-id"));
+        if mini {
+            for mode in [
+                MiniFooter::Standard,
+                MiniFooter::Compact,
+                MiniFooter::Detailed,
+            ] {
+                state.view.mini_footer = mode;
+                let footer = measured_footer(&state, 80);
+                assert!(
+                    footer.contains("Workers active (2)") && footer.contains("F12"),
+                    "{footer}"
+                );
+                assert!(!footer.contains("PRIVATE_") && !footer.contains("private-child-id"));
+                state.stream_reasoning = Some(Uuid::new_v4());
+                let footer = measured_footer(&state, 80);
+                assert!(
+                    footer.contains("Thinking") && footer.contains("2 workers"),
+                    "{footer}"
+                );
+                state.stream_reasoning = None;
+                let narrow = measured_footer(&state, 40);
+                assert!(
+                    narrow.contains("Esc cancels") && narrow.contains("F12"),
+                    "{narrow}"
+                );
+                assert!(!narrow.contains("active ("));
+            }
+            state.mini_quiet = true;
+            assert!(!measured_footer(&state, 120).contains("active ("));
+            assert!(!rendered_screen(&state).contains("2 workers"));
+            state.mini_quiet = false;
+        }
+        state.paired_outputs.remove(&0);
+        assert!(rendered_screen(&state).contains("1 worker  "));
+        state.worker_parent = Some(Uuid::new_v4());
+        assert!(!rendered_screen(&state).contains("1 worker"));
+        state.worker_parent = None;
+        state.view.hide_tool_details = true;
+        assert!(!rendered_screen(&state).contains("1 worker"));
+        state.view.hide_tool_details = false;
+        state.cancelling = true;
+        assert!(!rendered_screen(&state).contains("1 worker"));
+        state.cancelling = false;
+        state.bind_worker_activity(&[]);
+        assert!(!rendered_screen(&state).contains("1 worker"));
+    }
+}
+
+#[test]
 fn mini_never_names_a_worker_in_native_status_and_honors_the_active_control() {
     let mut state = state();
     let owner = Uuid::new_v4();
@@ -242,5 +309,58 @@ async fn live_worker_status_belongs_only_to_the_foreground_turn_and_follows_retu
     host.refresh_worker_launches();
     assert!(!host.state.worker_active());
     assert_eq!(host.state.composer.text(), "do not move");
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn only_the_painted_active_worker_count_opens_the_worker_list() {
+    use crossterm::event::{
+        MouseButton::Left,
+        MouseEvent,
+        MouseEventKind::{Down, Up},
+    };
+    use ratatui::{backend::TestBackend, Terminal};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for stale in [true, false] {
+        let mut host = test_host(&fixture).await;
+        let state = &mut host.state;
+        state.busy = true;
+        let owner = Uuid::new_v4();
+        launch(state, owner, "worker", "subagent");
+        state.bind_worker_activity(&[(owner, "worker".into())]);
+        let mut terminal = Terminal::new(TestBackend::new(112, 26)).unwrap();
+        terminal
+            .draw(|frame| render::draw_interactive(frame, state))
+            .unwrap();
+        let b = terminal.backend().buffer();
+        let column = (0..100)
+            .find(|x| {
+                "1 worker"
+                    .chars()
+                    .enumerate()
+                    .all(|(i, ch)| b[(*x + i as u16, 0)].symbol() == ch.to_string())
+            })
+            .unwrap();
+        let click = |kind| MouseEvent {
+            kind,
+            column,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        let down = state.status_click(click(Down(Left)), None).unwrap();
+        assert!(down.is_empty() && state.overlay.is_none());
+        let pressed = state.latest_pointer.as_mut().and_then(|p| p.pressed.take());
+        if stale {
+            state.bind_worker_activity(&[]);
+        }
+        let open = state.status_click(click(Up(Left)), pressed);
+        if stale {
+            assert!(open.is_none() && state.overlay.is_none());
+        } else {
+            assert!(matches!(open.as_deref(), Some([Effect::Workers(_)])));
+            assert!(matches!(state.overlay, Overlay::Workers(_)));
+        }
+    }
     provider.shutdown();
 }

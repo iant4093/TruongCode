@@ -404,12 +404,16 @@ impl Setting {
     pub fn hint(self, view: TranscriptDisplay) -> &'static str {
         match self {
             Self::Verbosity => match view.verbosity {
-                Verbosity::Low => "Summarize finished tools and thoughts.",
+                Verbosity::Low => "Summarize tools and thoughts, including reads.",
                 Verbosity::Medium => "Show tools and group related reads.",
                 Verbosity::High => "Show individual calls and full summaries.",
             },
             Self::Scrollbar => "With mouse capture on, click to page or drag the thumb.",
-            Self::Exploration => "Group adjacent reads and searches at low or medium detail.",
+            Self::Exploration => match view.verbosity {
+                Verbosity::Low => "Low always summarizes reads. This setting applies at Medium.",
+                Verbosity::High => "High shows each call. This setting applies at Medium.",
+                Verbosity::Medium => "Group adjacent reads and searches at Medium detail.",
+            },
             Self::Summaries => "Auto follows verbosity. This does not compact the chat.",
             Self::Thinking => "Low verbosity summarizes thoughts even when shown.",
             Self::Tools => "Hide tool arguments, diffs and results together.",
@@ -986,12 +990,21 @@ impl Wheel {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct ActivityLinks {
+    pub workers: Option<ratatui::layout::Rect>,
+    pub shells: Option<ratatui::layout::Rect>,
+}
+
 // Pure navigation. The receipt identifies a painted viewport, never the
 // transcript text. It is discarded with the frame, including on resize.
 #[derive(Debug, Clone)]
 pub(super) struct Latest {
     pub(super) screen: ratatui::layout::Size,
     pub(super) hit: ratatui::layout::Rect,
+    links: ActivityLinks,
+    workers: Vec<usize>,
+    shells: Option<(uuid::Uuid, usize)>,
     pub(super) pressed: Option<(u16, u16)>,
     owner: super::tabs::Identity,
     epoch: u64,
@@ -1009,6 +1022,9 @@ pub(super) struct Latest {
 impl Latest {
     fn current(&self, state: &AppState) -> bool {
         state.offers_latest()
+            && state.active_workers().eq(self.workers.iter().copied())
+            && state.running_shells() == self.shells
+            && (self.links.workers.is_none() || state.worker_link())
             && state.view == self.view
             && state.view.mouse_capture
             && state.session_id == Some(self.owner.id)
@@ -1049,10 +1065,11 @@ impl AppState {
         &mut self,
         screen: ratatui::layout::Size,
         hit: ratatui::layout::Rect,
+        links: ActivityLinks,
         prior: Option<Box<Latest>>,
     ) {
-        if let Some(target) =
-            prior.filter(|p| p.screen == screen && p.hit == hit && p.current(self))
+        if let Some(target) = prior
+            .filter(|p| p.screen == screen && p.hit == hit && p.links == links && p.current(self))
         {
             self.latest_pointer = Some(target);
             return;
@@ -1063,6 +1080,9 @@ impl AppState {
         self.latest_pointer = Some(Box::new(Latest {
             screen,
             hit,
+            links,
+            workers: self.active_workers().collect(),
+            shells: self.running_shells(),
             pressed: None,
             owner: owner.identity(),
             epoch: self.transcript_epoch,
@@ -1078,38 +1098,48 @@ impl AppState {
         }));
     }
 
-    pub(super) fn latest_click(
+    pub(super) fn status_click(
         &mut self,
         mouse: crossterm::event::MouseEvent,
         pressed: Option<(u16, u16)>,
-    ) -> bool {
+    ) -> Option<Vec<super::state::Effect>> {
         use crossterm::event::{
             MouseButton::Left,
             MouseEventKind::{Down, Up},
         };
         let point = (mouse.column, mouse.row);
-        if !mouse.modifiers.is_empty()
-            || !matches!(mouse.kind, Down(Left) | Up(Left))
-            || !self
-                .latest_pointer
-                .as_ref()
-                .is_some_and(|p| p.hit.contains(point.into()) && p.current(self))
-        {
-            return false;
+        if !mouse.modifiers.is_empty() || !matches!(mouse.kind, Down(Left) | Up(Left)) {
+            return None;
         }
-        if mouse.kind == Down(Left) {
-            if let Some(pointer) = &mut self.latest_pointer {
-                pointer.pressed = Some(point);
-            }
-        } else if pressed == Some(point) {
+        let pointer = self.latest_pointer.as_ref()?;
+        let workers = pointer
+            .links
+            .workers
+            .is_some_and(|r| r.contains(point.into()));
+        let shells = pointer
+            .links
+            .shells
+            .is_some_and(|r| r.contains(point.into()));
+        if !(workers || shells || pointer.hit.contains(point.into())) || !pointer.current(self) {
+            return None;
+        }
+        let effects = if mouse.kind == Down(Left) {
+            self.latest_pointer.as_mut()?.pressed = Some(point);
+            Vec::new()
+        } else if pressed != Some(point) {
+            return None;
+        } else if workers {
+            self.request_workers(false)
+        } else if shells {
+            self.request_jobs(false)
+        } else {
             self.selected_tool = None;
             self.follow_latest();
-        } else {
-            return false;
-        }
+            Vec::new()
+        };
         self.tab_pointer.clear();
         self.scrollbar_input = None;
-        true
+        Some(effects)
     }
 }
 
@@ -1211,6 +1241,26 @@ impl AppState {
         self.jump_to_entry(index);
     }
 
+    /// Only the last live tool can share the preceding thought's line.
+    /// Keep the ordinary tool header so the reader can select it or
+    /// expand it even as the running clock advances.
+    pub(super) fn join_live_shell(&self, thought: usize, ordinal: usize) -> bool {
+        self.view.verbosity == Verbosity::Low
+            && self.busy
+            && !self.cancelling
+            && !self.quiet_mini()
+            && self.pending_permission.is_none()
+            && self.pending_secret.is_none()
+            && self.pending_question.is_none()
+            && self.selected_tool != Some(ordinal)
+            && self.transcript.len().checked_sub(2) == Some(thought)
+            && matches!(&self.transcript[thought..],
+                [TranscriptEntry::Reasoning{message_id,..}, TranscriptEntry::Tool(card)]
+                    if card.status == ToolStatus::Running
+                    && card.name == "bash" && !card.expanded && !card.is_error
+                    && card.started_at.is_some() && card.message_id == Some(*message_id))
+    }
+
     /// Group only completed entries. Failures, user questions, running
     /// tools and individually expanded or selected cards stay inspectable.
     pub(super) fn activity_group(&self, start: usize, first_tool: usize) -> Option<Activity> {
@@ -1224,9 +1274,10 @@ impl AppState {
         for entry in &self.transcript[start..] {
             let category = match entry {
                 TranscriptEntry::Reasoning { message_id, .. } if low => {
-                    if self.busy
-                        && self.stream_reasoning == Some(*message_id)
-                        && end + 1 == self.transcript.len()
+                    if self.join_live_shell(end, first_tool + cards)
+                        || self.busy
+                            && self.stream_reasoning == Some(*message_id)
+                            && end + 1 == self.transcript.len()
                     {
                         break;
                     }
@@ -1248,7 +1299,7 @@ impl AppState {
                         _ => 5,
                     };
                     let exploration = matches!(category, 3 | 4);
-                    if (exploration && self.view.separate_exploration) || (!low && !exploration) {
+                    if !low && !exploration {
                         break;
                     }
                     cards += 1;

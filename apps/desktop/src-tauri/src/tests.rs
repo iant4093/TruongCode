@@ -6071,6 +6071,7 @@ async fn fork_session_copies_history_with_fresh_message_ids_and_leaves_the_sourc
                     output: "file body".to_owned(),
                     is_error: false,
                     cancelled: false,
+                    exit_code: None,
                     truncated: false,
                     documents: Vec::new(),
                     recordings: Vec::new(),
@@ -20638,6 +20639,7 @@ async fn fork_session_from_message_copies_the_turn_prefix_with_fresh_ids_and_lea
                 output: "ok".to_owned(),
                 is_error: false,
                 cancelled: false,
+                exit_code: None,
                 truncated: false,
                 documents: Vec::new(),
                 recordings: Vec::new(),
@@ -37474,6 +37476,7 @@ mod active_order;
 mod activity;
 mod archive_replay;
 mod aside;
+mod attention;
 mod chat_recording;
 mod chat_window;
 mod closed_tabs;
@@ -37529,6 +37532,7 @@ mod worker_activity;
 mod worker_guards;
 mod workspace_files_git;
 mod worktree_draft;
+mod worktree_open;
 mod worktree_removal;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

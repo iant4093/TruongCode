@@ -82,7 +82,19 @@ pub(super) fn read(
                      THEN json_extract(p.payload_json,'$.type')=p.kind END AS typed,
                 CASE WHEN b.is_call=0 AND json_valid(p.payload_json) THEN
                    CASE coalesce(json_type(p.payload_json,'$.cancelled'),'false')
-                     WHEN 'false' THEN json_type(p.payload_json,'$.is_error')
+                     WHEN 'false' THEN
+                       CASE
+                         WHEN json_extract(p.payload_json,'$.name')='bash'
+                              AND json_type(p.payload_json,'$.exit_code')<>'null'
+                           THEN CASE
+                             WHEN json_type(p.payload_json,'$.exit_code')='integer'
+                                  AND json_extract(p.payload_json,'$.exit_code') BETWEEN 0 AND 4294967295
+                                  AND json_type(p.payload_json,'$.is_error') IN ('true','false')
+                               THEN CASE WHEN json_extract(p.payload_json,'$.exit_code')>0 THEN 'true'
+                                         ELSE json_type(p.payload_json,'$.is_error') END
+                           END
+                         ELSE json_type(p.payload_json,'$.is_error')
+                       END
                      WHEN 'true' THEN
                        CASE WHEN json_type(p.payload_json,'$.is_error')='true'
                              AND coalesce(json_type(p.payload_json,'$.truncated'),'false')='false'

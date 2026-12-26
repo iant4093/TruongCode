@@ -101,7 +101,7 @@ export function PaletteWorktrees({ workspace, access, initial, mac, keymap, back
     const verified = await paletteWorktrees(workspace, access.list, { data, row });
     if (ticket !== epoch.current) return;
     if ('data' in verified && current() && field === document.activeElement &&
-        field.value === query && visible(row, true) && access.open(row.path)) return;
+        field.value === query && visible(row, true) && data.reviewId && access.open(row.path, data.reviewId)) return;
     running.current = false;
     setChecking(false);
     select(undefined);

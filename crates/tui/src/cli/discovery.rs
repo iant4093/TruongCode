@@ -1,7 +1,7 @@
 //! Read-only discovery for an explicitly chosen catalog provider. Never
 //! accept an alternate endpoint for the configured credential from argv.
-use super::{display, print_json_listing, print_listing, CliError, ModelsArgs};
-use opencode_core::{ModelCatalog, ProviderKind};
+use super::{display, model, print_json_listing, print_listing, CliError, ModelsArgs};
+use opencode_core::{ModelCatalog, ProviderKind, ProviderSpec};
 use opencode_integrations::config::{
     discovery::{discover_in_workspace, Format, Source},
     ConfigError, ConfigPaths,
@@ -21,6 +21,28 @@ pub enum DiscoveryFormat {
     LmStudio,
     /// Installed Ollama models at the loopback /v1 chat base. Always anonymous.
     Ollama,
+}
+
+// A preview may contain models that have not been added locally yet.
+// For a known selector, compare the actual provider and wire ID, since
+// an exact catalog literal takes precedence over a qualified model.
+fn preview_id(catalog: &ModelCatalog, provider: &ProviderSpec, remote: &str) -> Option<String> {
+    let choice = format!("{}/{remote}", provider.id);
+    if choice.starts_with('-')
+        || choice.trim() != choice
+        || display::label(&choice) != choice.as_str()
+    {
+        return None;
+    }
+    match model::resolve(catalog, &choice) {
+        Err(CliError::Config(ConfigError::UnknownModel { .. })) => Some(choice),
+        Ok((stored, None)) => {
+            let selected = catalog.model(&stored)?;
+            let wire = provider.model_aliases.get(&stored).unwrap_or(&stored);
+            (selected.provider == provider.id && wire == remote).then_some(choice)
+        }
+        _ => None,
+    }
 }
 
 pub(super) async fn preview(
@@ -81,14 +103,31 @@ pub(super) async fn preview(
             "provider":id,"source":preview.source,"models":preview.models,"omitted":preview.omitted
         }));
     }
+    if args.ids {
+        let unique = (!id.trim().is_empty()
+            && catalog.providers.iter().filter(|p| p.id == id).count() == 1)
+            .then_some(provider);
+        return print_listing(|out| {
+            let mut skipped = 0;
+            for model in &preview.models {
+                if let Some(choice) = unique.and_then(|p| preview_id(catalog, p, &model.id)) {
+                    writeln!(out, "{choice}")?;
+                } else {
+                    skipped += 1;
+                }
+            }
+            if skipped > 0 {
+                let noun = if skipped == 1 { "ID" } else { "IDs" };
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Skipped {skipped} preview {noun} without a unique, printable route to this provider and model."
+                );
+            }
+            Ok(())
+        });
+    }
     let provider = display::label(id);
     print_listing(|out| {
-        if args.ids {
-            for model in &preview.models {
-                writeln!(out, "{provider}/{}", model.id)?;
-            }
-            return Ok(());
-        }
         writeln!(
             out,
             "{provider}  ·  {} model(s)  ·  preview only",
@@ -143,4 +182,23 @@ pub(super) async fn preview(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prospective_choices_never_normalize_a_provider_into_a_different_name() {
+        for name in [" leading", "-flag", "a\tb", "a\u{202e}b", "a\nb"] {
+            let provider = ProviderSpec {
+                id: name.to_owned(),
+                kind: ProviderKind::OpenAiCompat,
+                base_url: "http://127.0.0.1:1".into(),
+                api_key_env: "UNUSED_API_KEY".into(),
+                model_aliases: Default::default(),
+            };
+            assert!(preview_id(&ModelCatalog::default(), &provider, "model").is_none());
+        }
+    }
 }

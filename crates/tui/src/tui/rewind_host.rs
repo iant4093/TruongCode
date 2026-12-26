@@ -132,7 +132,11 @@ impl Host {
         true
     }
 
-    fn start_rewind_preview(&mut self, source: Source, undo: bool) -> Result<(), &'static str> {
+    pub(super) fn start_rewind_preview(
+        &mut self,
+        source: Source,
+        undo: bool,
+    ) -> Result<(), &'static str> {
         let row = self.rewind_owner(&source)?;
         let id = source.message.ok_or(STALE)?;
         let permit = self

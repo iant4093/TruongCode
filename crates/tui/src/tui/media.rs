@@ -404,11 +404,32 @@ impl MediaViewer {
         self.removing = None;
         self.confirmation_visible = false;
     }
+
+    fn review_removal(&mut self, index: usize, file: &UserAttachment) -> bool {
+        if self.item() != Some(&Item::staged(index, file)) || self.selected != index {
+            return false;
+        }
+        self.detail = Default::default();
+        self.motion.pause();
+        self.confirmation_visible = false;
+        self.removing = Some(Removal {
+            approval: Uuid::new_v4(),
+            original: Arc::new(file.clone()),
+        });
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MediaAction {
-    Open { slash: bool },
+    Open {
+        slash: bool,
+    },
+    ReviewStaged {
+        index: usize,
+        batch: Uuid,
+        forward: bool,
+    },
     Preview,
     Remove(Uuid),
 }
@@ -641,6 +662,30 @@ impl AppState {
         self.refresh_completion_overlay();
     }
 
+    pub(super) fn review_staged_removal(&mut self, session: Uuid, index: usize, batch: Uuid) {
+        if self.pending_files.batch_id() != batch
+            || self.pending_files.iter().len() <= index
+            || !self.overlay.is_none()
+            || self.worker_parent.is_some()
+        {
+            return;
+        }
+        self.open_media(session, false);
+        if let Overlay::Media(menu) = &mut self.overlay {
+            menu.select(index);
+            if self
+                .pending_files
+                .iter()
+                .nth(index)
+                .is_some_and(|file| menu.review_removal(index, file))
+            {
+                self.suppress_repeat = true;
+            } else {
+                self.close_media();
+            }
+        }
+    }
+
     pub(super) fn remove_media(&mut self, approval: Uuid) {
         let Overlay::Media(menu) = &mut self.overlay else {
             return;
@@ -661,6 +706,8 @@ impl AppState {
             return;
         };
         if menu.selected != index
+            || self.session_id != Some(menu.session)
+            || self.pending_files.batch_id() != menu.staged_batch
             || self.worker_parent.is_some()
             || self.pending_files.iter().nth(index) != Some(approval.original.as_ref())
         {
@@ -739,19 +786,20 @@ impl AppState {
                 }
             } else if let Some(Source::Staged(index)) = menu.item().map(|row| row.source) {
                 if let Some(file) = self.pending_files.iter().nth(index) {
-                    if menu.item() == Some(&Item::staged(index, file)) {
-                        menu.detail = Default::default();
-                        menu.motion.pause();
-                        menu.removing = Some(Removal {
-                            approval: Uuid::new_v4(),
-                            original: Arc::new(file.clone()),
-                        });
-                    }
+                    menu.review_removal(index, file);
                 }
             }
         } else if menu.removing() {
             menu.cancel_remove();
             self.suppress_repeat = true;
+            // An inline removal did not request a decoder. Only prepare
+            // the approved staged snapshot when returning to the gallery.
+            if available && matches!(menu.preview, Preview::Pending) {
+                return vec![Effect::Media {
+                    session,
+                    action: MediaAction::Preview,
+                }];
+            }
         } else if menu.view.handle(key, &menu.preview) {
             menu.detail = Default::default();
             return Vec::new();

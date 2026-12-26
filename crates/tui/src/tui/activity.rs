@@ -3,6 +3,35 @@
 use super::{AppState, Effect, Overlay};
 use crate::tui::completions::{BuiltinCommand, SlashCommandKind};
 use opencode_core::AgentMode;
+use uuid::Uuid;
+
+/// Opaque registrations only. A replacement shell with the same count
+/// cannot inherit a mouse press from the previous list.
+#[derive(Clone)]
+pub(super) struct ShellActivity {
+    session: Uuid,
+    workspace: std::path::PathBuf,
+    turn: Option<u64>,
+    epoch: u64,
+    ids: Vec<String>,
+    stamp: Uuid,
+}
+
+impl std::fmt::Debug for ShellActivity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellActivity").finish_non_exhaustive()
+    }
+}
+
+impl ShellActivity {
+    fn current(&self, state: &AppState) -> bool {
+        state.session_id == Some(self.session)
+            && state.workspace_root == self.workspace
+            && state.shell_turn == self.turn
+            && state.transcript_epoch == self.epoch
+            && state.can_show_shells()
+    }
+}
 
 impl AppState {
     fn native_activity(&self, command: BuiltinCommand) -> bool {
@@ -48,6 +77,53 @@ impl AppState {
 
     pub(in crate::tui) fn activity_has_jobs(&self) -> bool {
         self.native_activity(BuiltinCommand::Jobs) && self.jobs_available()
+    }
+
+    pub(in crate::tui) fn can_show_shells(&self) -> bool {
+        self.offers_latest()
+            && self.activity_has_jobs()
+            && self.active_agent.is_none()
+            && !self.cancelling
+            && !self.view.hide_tool_details
+            && !self.quiet_mini()
+    }
+
+    pub(in crate::tui) fn update_shell_activity(&mut self, ids: Vec<String>) -> bool {
+        let Some(session) = self
+            .session_id
+            .filter(|_| !ids.is_empty() && self.can_show_shells())
+        else {
+            return self.shell_activity.take().is_some();
+        };
+        if self
+            .shell_activity
+            .as_ref()
+            .is_some_and(|previous| previous.ids == ids && previous.current(self))
+        {
+            return false;
+        }
+        self.shell_activity = Some(ShellActivity {
+            session,
+            workspace: self.workspace_root.clone(),
+            turn: self.shell_turn,
+            epoch: self.transcript_epoch,
+            stamp: Uuid::new_v4(),
+            ids,
+        });
+        true
+    }
+
+    pub(in crate::tui) fn running_shells(&self) -> Option<(Uuid, usize)> {
+        self.shell_activity
+            .as_ref()
+            .filter(|scope| scope.current(self))
+            .map(|scope| (scope.stamp, scope.ids.len()))
+    }
+
+    pub(in crate::tui) fn worker_link(&self) -> bool {
+        self.native_activity(BuiltinCommand::Workers)
+            && self.offers_latest()
+            && self.active_agent.is_none()
     }
 
     pub(in crate::tui) fn activity_switch_available(&self) -> bool {

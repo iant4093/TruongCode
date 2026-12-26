@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { ReasoningBlock, ToolStepView, TurnView } from './ledger';
+import { processFailed } from './toolOutcome';
 import { attachmentDigest } from './recordings';
 import { validAccessWorkspace } from './workspaceAccess';
 import { normalizeSessionId } from './sessionMentions';
@@ -85,11 +86,13 @@ function proof({ turn, ...item }: Item, settings: TimelineDetail) {
     let size = 0;
     for (const tool of item.rows) {
       if (!uuid(tool.messageId) || !uuid(tool.resultId) || !tool.callId.trim() || tool.callId.length > 256 ||
-          tool.status !== 'completed' || tool.isError || tool.images.length || tool.truncated || tool.progress ||
+          (tool.status !== 'completed' && !processFailed(tool)) || tool.isError ||
+          tool.images.length || tool.truncated || tool.progress ||
           !turn.tools.includes(tool) || turn.tools.filter(row => row.callId === tool.callId || row.seq === tool.seq).length !== 1) return null;
       size += tool.argumentsText.length + tool.output.length + (tool.diff?.length ?? 0) + tool.name.length;
       if (size > MAX_ENTRY_BYTES) return null;
-      fields.push([tool.seq, tool.messageId, tool.callId, tool.resultId, tool.name, tool.argumentsText, tool.output, tool.diff]);
+      fields.push([tool.seq, tool.messageId, tool.callId, tool.resultId, tool.name, tool.argumentsText,
+        tool.output, tool.diff, tool.exitCode]);
     }
     body = JSON.stringify(fields);
     categories = [...new Set(item.rows.map(toolDetailKey))];

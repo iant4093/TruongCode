@@ -34,6 +34,42 @@ fn clusters(line: &[char], mut visit: impl FnMut(Range<usize>, usize)) {
 }
 
 impl Composer {
+    pub(in crate::tui::state) fn valid_anchors(&self, positions: &[usize]) -> bool {
+        if positions.iter().any(|&pos| pos > self.chars.len()) {
+            return false;
+        }
+        // An edit near a caret can merge graphemes, even when its old
+        // character index is still in bounds. Validate the complete source
+        // in one pass, then check both new edges of each inserted label.
+        // A pair of ASCII neighbours always splits here. Avoid an extra
+        // scan of long drafts when Unicode occurs only away from a label.
+        if positions.iter().all(|&pos| {
+            (pos == 0 || self.chars[pos - 1].is_ascii())
+                && self.chars.get(pos).is_none_or(char::is_ascii)
+        }) {
+            return true;
+        }
+        let mut points = positions.to_vec();
+        points.sort_unstable();
+        points.dedup();
+        let mut remaining = points.as_slice();
+        clusters(&self.chars, |span, _| {
+            if remaining.first() == Some(&span.start) {
+                remaining = &remaining[1..];
+            }
+        });
+        let separate = |a, b| {
+            let mut count = 0;
+            clusters(&[a, b], |_, _| count += 1);
+            count == 2
+        };
+        (remaining.is_empty() || remaining == [self.chars.len()])
+            && points.iter().all(|&pos| {
+                (pos == 0 || separate(self.chars[pos - 1], '['))
+                    && self.chars.get(pos).is_none_or(|&ch| separate(']', ch))
+            })
+    }
+
     /// Do not make an atomic range from a filename that joins the
     /// adjacent separator, for example one starting with a combining mark.
     pub(in crate::tui::state) fn whole_graphemes(&self, span: &Range<usize>) -> bool {
@@ -106,7 +142,9 @@ impl Layout<'_> {
 
 impl AppState {
     pub(in crate::tui) fn editor_layout(&self, width: usize) -> Layout<'_> {
-        let preview = self.projected_draft();
+        let mut preview = self.projected_draft();
+        self.project_attachments(width, &mut preview);
+        let mut markers = preview.attachments.iter().peekable();
         let mut rows = Vec::new();
         let mut start = 0;
         let width = width.max(1);
@@ -114,7 +152,21 @@ impl AppState {
         for line in preview.chars.split(|&ch| ch == '\n') {
             let mut row_start = start;
             used = 0;
-            clusters(line, |span, cells| {
+            clusters(line, |span, mut cells| {
+                let position = start + span.start;
+                if let Some(file) = markers.peek() {
+                    let label = &file.label;
+                    if label.contains(&position) {
+                        if position + 1 == label.end {
+                            markers.next();
+                            return;
+                        }
+                        if position != label.start {
+                            return;
+                        }
+                        cells = label.len();
+                    }
+                }
                 if used > 0 && used + cells > width {
                     let split = start + span.start;
                     rows.push(row_start..split);
@@ -161,7 +213,11 @@ impl AppState {
             .source_offset(if end { row.end } else { row.start }, end);
         let target = self.composer.file_edge(offset, end);
         let wrap_end = end && !row.is_empty() && target == offset;
+        let right = layout
+            .preview
+            .label_right(if end { row.end } else { row.start }, end);
         self.composer.place(target, extend);
+        self.composer.edit.selection.right = right;
         self.composer.edit.selection.wrap_end = wrap_end;
     }
 
@@ -212,15 +268,17 @@ impl AppState {
             {
                 return false;
             }
-            self.composer.place(edge, extend);
+            self.composer.buffer_edge(down, extend);
             return true;
         };
         let offset = layout.at_column(row, preferred);
         let source = layout.preview.source_offset(offset, down);
+        let right = layout.preview.label_right(offset, down);
         let target = self.composer.file_edge(source, down);
         let wrap_end =
             target == source && offset == layout.rows[row].end && offset != layout.rows[row].start;
         self.composer.place(target, extend);
+        self.composer.edit.selection.right = right;
         self.composer.edit.selection.column = Some(preferred);
         self.composer.edit.selection.wrap_end = wrap_end;
         true

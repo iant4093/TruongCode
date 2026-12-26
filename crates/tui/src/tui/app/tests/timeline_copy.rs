@@ -1,4 +1,6 @@
 use super::{directory_copy::draw, *};
+#[path = "timeline_actions.rs"]
+mod timeline_actions;
 #[path = "timeline_fork.rs"]
 mod timeline_fork;
 #[path = "timeline_rows.rs"]

@@ -727,6 +727,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             json: false,
             search: None,
             search_offset: None,
+            match_offset: None,
             limit: None,
         }))
     );
@@ -744,6 +745,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             json: true,
             search: None,
             search_offset: None,
+            match_offset: None,
             limit: None,
         }))
     );

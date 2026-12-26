@@ -16,6 +16,8 @@
 //! provider that has no stored entry is a clean error (exit `1`), as is an
 //! unknown provider id with no stored entry.
 
+pub(super) mod login;
+
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::{self, IsTerminal, Write};

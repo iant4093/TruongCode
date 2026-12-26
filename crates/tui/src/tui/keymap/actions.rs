@@ -225,7 +225,7 @@ impl AppState {
             Settings => self.open_view(),
             Thinking => self.change_view(Setting::Thinking, false),
             Tools => self.change_view(Setting::Tools, false),
-            MoveLeft | MoveRight | SelectLeft | SelectRight => self.composer.horizontal(
+            MoveLeft | MoveRight | SelectLeft | SelectRight => self.move_prompt(
                 matches!(action, MoveRight | SelectRight),
                 false,
                 matches!(action, SelectLeft | SelectRight),
@@ -248,15 +248,20 @@ impl AppState {
                 self.composer.select_buffer_edge(action == SelectBufferEnd)
             }
             SelectPreviousWord | SelectNextWord => {
-                self.composer
-                    .horizontal(action == SelectNextWord, true, true)
+                self.move_prompt(action == SelectNextWord, true, true)
             }
             Backspace => {
+                if let Some(effects) = self.review_adjacent_attachment(false) {
+                    return effects;
+                }
                 self.composer.backspace();
                 self.refresh_after_file_edit();
                 return Vec::new();
             }
             Delete => {
+                if let Some(effects) = self.review_adjacent_attachment(true) {
+                    return effects;
+                }
                 self.composer.delete();
             }
             DropLine => self.composer.delete_line(None),
@@ -267,7 +272,7 @@ impl AppState {
             Newline => self.composer.insert_char('\n'),
             LineStart | LineEnd => self.composer.line_edge(action == LineEnd, false),
             BufferStart | BufferEnd => self.composer.buffer_edge(action == BufferEnd, false),
-            PreviousWord | NextWord => self.composer.horizontal(action == NextWord, true, false),
+            PreviousWord | NextWord => self.move_prompt(action == NextWord, true, false),
             DropWord => self.composer.delete_previous_word(),
             DeleteWord => self.composer.delete_word(true),
         }

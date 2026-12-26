@@ -340,6 +340,7 @@ impl QuestionScreen {
     }
 }
 
+pub(in crate::tui) mod attachment_pointer;
 mod background_pointer;
 pub(in crate::tui) mod composer_pointer;
 pub(in crate::tui) mod paste_pointer;
@@ -540,6 +541,7 @@ pub(crate) struct Host {
     question_screen: QuestionScreen,
     background_pointer: Option<Box<BackgroundPointer>>,
     queue_pointer: Option<Box<QueuePointer>>,
+    attachment_pointer: Option<Box<attachment_pointer::Receipt>>,
     paste_pointer: Option<Box<paste_pointer::Pointer>>,
     prompt_wheel: Option<Box<paste_pointer::Pointer<paste_pointer::Wheel>>>,
     completion_pointer: slash_pointer::Pointer,
@@ -915,6 +917,7 @@ impl Host {
             background_pointer: None,
             queue_pointer: None,
             paste_pointer: None,
+            attachment_pointer: None,
             prompt_wheel: None,
             completion_pointer: Default::default(),
             question_rx,
@@ -1425,6 +1428,7 @@ impl Host {
             self.retire_update();
             self.sync_workers();
             self.sync_jobs();
+            dirty |= self.sync_shell_activity();
             dirty |= self.sync_terminals();
             dirty |= self.refresh_pip(Instant::now(), false);
             if self.state.leader_at.is_some() && !self.state.leader_available() {
@@ -1488,6 +1492,7 @@ impl Host {
                     self.queue_pointer = None;
                     self.state.queue_labels = Default::default();
                     self.paste_pointer = None;
+                    self.attachment_pointer = None;
                     self.prompt_wheel = None;
                     self.state.composer_targets = None;
                     self.state.composer_pointer = None;
@@ -1698,6 +1703,11 @@ impl Host {
                                 menu.check_screen(terminal.size()?);
                             }
                             if let Event::Key(key) = &event {
+                                if let Some(pointer) = &self.attachment_pointer {
+                                    if pointer.screen != terminal.size()? {
+                                        self.attachment_pointer = None;
+                                    }
+                                }
                                 if self.state.displayed_directory_copy().is_some_and(|menu| menu.reveal_key(*key)) {
                                     if let Some(review) = self.prepare_directory_reveal(*key).await {
                                         let interrupted = input.reveal_interrupted().await? || signals.received().is_some();
@@ -1821,6 +1831,7 @@ impl Host {
                                         || self.background_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.queue_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.paste_pointer.as_ref().is_some_and(|target| target.screen!=size)
+                                        || self.attachment_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.state.composer_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.prompt_wheel.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.state.latest_pointer.as_ref().is_some_and(|target|target.screen!=size)
@@ -1830,6 +1841,7 @@ impl Host {
                                         self.background_pointer=None;
                                         self.queue_pointer=None;
                                         self.paste_pointer=None;
+                                        self.attachment_pointer=None;
                                         self.state.composer_pointer=None;
                                         self.prompt_wheel=None;
                                         self.state.latest_pointer=None;
@@ -1849,6 +1861,7 @@ impl Host {
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
                                 self.paste_pointer=None;
+                                self.attachment_pointer=None;
                                 self.state.composer_pointer=None;
                                 self.prompt_wheel=None;
                                 self.state.latest_pointer=None;
@@ -1868,6 +1881,7 @@ impl Host {
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
                                 self.paste_pointer=None;
+                                self.attachment_pointer=None;
                                 self.state.composer_pointer=None;
                                 self.prompt_wheel=None;
                                 self.state.latest_pointer=None;
@@ -2484,6 +2498,7 @@ impl Host {
         let tab_picker = self.state.tabs.picker.take();
         let queue = self.queue_pointer.take();
         let paste = self.paste_pointer.take();
+        let attachment = self.attachment_pointer.take();
         let composer = self.state.composer_pointer.take();
         let prompt_wheel = self.prompt_wheel.take();
         let completion_press = self.completion_pointer.take_press();
@@ -2991,6 +3006,12 @@ impl Host {
                     return true;
                 }
                 let show_folder = local && !clipboard && self.state.wants_status_folder(key);
+                if attachment
+                    .as_deref()
+                    .is_some_and(|receipt| self.stale_attachment_erase(receipt, key))
+                {
+                    return true;
+                }
                 let direct_key = local
                     && !clipboard
                     && !selected
@@ -3033,6 +3054,19 @@ impl Host {
                 self.persist_view(prior_view, reset, confirm_tabs && local && !clipboard);
                 for effect in effects {
                     match effect {
+                        Effect::Media {
+                            session,
+                            action:
+                                super::media::MediaAction::ReviewStaged {
+                                    index,
+                                    batch,
+                                    forward,
+                                },
+                        } => {
+                            if let Some(receipt) = attachment.as_deref().filter(|_| direct_key) {
+                                self.review_file_from_key(receipt, session, index, batch, forward);
+                            }
+                        }
                         Effect::SendPrompt(_) if plain_send => {
                             let before = self.runtime.repository.saved_search_revision().ok();
                             self.execute_effect(effect).await;
@@ -3195,7 +3229,9 @@ impl Host {
                             return true;
                         }
                     }
-                    if paste.is_some_and(|target| self.paste_click(target, mouse)) {
+                    if attachment.is_some_and(|target| self.point_at_file(target, mouse))
+                        || paste.is_some_and(|target| self.paste_click(target, mouse))
+                    {
                         self.state.tab_pointer.clear();
                         self.state.scrollbar_input = None;
                         return true;
@@ -3208,8 +3244,18 @@ impl Host {
                         }
                         return true;
                     }
-                    if self.state.latest_click(mouse, latest_press) {
-                        return true;
+                    if self.state.latest_pointer.is_some() {
+                        // The running list can change between press and release,
+                        // even without a repaint (including a new denial).
+                        if latest_press.is_some() {
+                            self.sync_shell_activity();
+                        }
+                        if let Some(effects) = self.state.status_click(mouse, latest_press) {
+                            for effect in effects {
+                                self.execute_effect(effect).await;
+                            }
+                            return true;
+                        }
                     }
                     let clicked = queue
                         .and_then(|target| self.queue_click(target, mouse))
@@ -4649,6 +4695,7 @@ impl Host {
 
     async fn stage_attachment(&mut self, path: std::path::PathBuf) {
         let mut files = std::mem::take(&mut self.state.pending_files);
+        let previous = files.batch_id();
         // This effect is awaited in the input loop. No subsequent
         // Enter can overtake staging or send only part of a batch.
         match tokio::task::spawn_blocking(move || {
@@ -4661,7 +4708,7 @@ impl Host {
                 self.state.pending_files = files;
                 match result {
                     Ok(()) => {
-                        self.state.composer.clear();
+                        self.state.staged_append(self.session_id, previous, true);
                         self.state.note_staged_files();
                     }
                     Err(e) => self.state.push_notice(NoticeKind::Error, e.to_string()),
@@ -6949,6 +6996,8 @@ mod tests {
     mod altgr;
     mod approvals;
     mod aside;
+    mod attachment_marks;
+    mod attachment_navigation;
     mod attention;
     mod background_pointer;
     mod bookmarks;

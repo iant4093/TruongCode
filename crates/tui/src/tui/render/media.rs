@@ -241,6 +241,7 @@ pub(super) fn render_browser(
             render_view(frame, preview, frame_image, theme, menu.view);
             None
         }
+        Preview::Pending if menu.removing() => Some("Review staged attachment"),
         Preview::Pending => Some("Preparing image…"),
         Preview::Metadata if item.mime == "application/pdf" => {
             Some("PDF document · file details only")

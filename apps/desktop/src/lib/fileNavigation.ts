@@ -17,6 +17,8 @@ export type FileTarget = { kind: 'file'; path: string; line?: number; column?: n
 export type ReplyTarget = FileTarget | { kind: 'external'; url: string };
 export interface FileNavigation {
   workspace: string;
+  /** The active, visible primary transcript may label reviewed read requests. */
+  showReadRequests?: boolean;
   /** Review jumps require an active session. Source links work without one. */
   sessionId?: string | null;
   /** A folder is an explicit Files tree jump, never a file or shell URL. */

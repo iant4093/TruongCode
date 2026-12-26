@@ -2361,6 +2361,20 @@ html[data-resolved-scheme='light'] .md-body th {
   font-size: 11.5px;
 }
 
+.tool-read-request {
+  gap: 2px 5px;
+}
+
+.tool-read-request > bdi {
+  flex-basis: 14ch;
+}
+
+.tool-read-request > .tabular {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .tool-tag {
   flex: none;
 }

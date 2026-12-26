@@ -2154,8 +2154,39 @@ pub async fn restore_draft_checkout(
 
 /// T37: worktrees of the Git repository containing the active workspace.
 #[tauri::command]
-pub async fn list_worktrees(state: State<'_, Arc<AppRuntime>>) -> Result<WorktreeList, String> {
-    state.inner().list_worktrees().await
+pub async fn list_worktrees<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<crate::app::ReviewedWorktrees, String> {
+    if webview.label() != "main" || webview.window().label() != "main" {
+        return Err(crate::app::worktree_open::CHANGED.into());
+    }
+    state.inner().reviewed_worktrees().await
+}
+
+/// Activate only an unchanged checkout reviewed in the main workbench.
+#[tauri::command]
+pub(crate) async fn open_worktree<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    expected_workspace: String,
+    path: String,
+    review_id: uuid::Uuid,
+) -> Result<WorkspaceSnapshot, String> {
+    let visible = || {
+        let window = webview.window();
+        webview.label() == "main"
+            && window.label() == "main"
+            && window.is_visible().is_ok_and(|shown| shown)
+            && window.is_minimized().is_ok_and(|minimized| !minimized)
+            && webview
+                .url()
+                .is_ok_and(|url| crate::settings_window::local_document(&url))
+    };
+    state
+        .inner()
+        .open_worktree(&expected_workspace, review_id, &path, visible)
+        .await
 }
 
 /// T37/T48: create a worktree (`truongcode/<name>`) at the app-managed

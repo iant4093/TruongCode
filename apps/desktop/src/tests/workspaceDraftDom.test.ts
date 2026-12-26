@@ -87,6 +87,7 @@ beforeEach(() => {
       case 'set_reasoning_effort': return { ...displayed, reasoning_effort: args.effort };
       case 'send_prompt': return bridge.send();
       case 'open_workspace':
+      case 'open_worktree':
         displayed = pending(args.path);
         return displayed;
       case 'begin_new_thread':
@@ -685,13 +686,15 @@ describe('pending project drafts', () => {
 });
 
 describe('Git draft workspace commands', () => {
+  const reviewId = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const createdReview = 'bbbbbbbb-1111-4111-8111-111111111111';
   const checkout = (name: string, current = false) => ({
     name, path: '/work/' + name, is_main: current, is_current: current, head: 'abc',
     branch: current ? 'main' : 'truongcode/' + name, detached: false, prunable: false, locked: false,
   });
   function inventory(): WorktreeList {
     return {
-      repo_root: alpha, repo_name: 'alpha', worktrees_dir: '/work', branches: ['main', 'release'],
+      review_id: reviewId, repo_root: alpha, repo_name: 'alpha', worktrees_dir: '/work', branches: ['main', 'release'],
       worktrees: [checkout('alpha', true), { ...checkout('missing'), prunable: true }, checkout('bravo')],
     };
   }
@@ -706,6 +709,7 @@ describe('Git draft workspace commands', () => {
       settings: vi.fn(async () => ({ startup: 'echo configured', config_path: alpha + '/opencode.toml' })),
       create: vi.fn(async () => {
         list.worktrees.push(created.worktree);
+        list.review_id = createdReview;
         return created;
       }),
     };
@@ -752,7 +756,7 @@ describe('Git draft workspace commands', () => {
   }
   function noWrites() {
     expectNoSideEffects();
-    for (const command of ['open_workspace', 'create_worktree', 'save_worktree_settings', 'remove_worktree']) {
+    for (const command of ['open_workspace', 'open_worktree', 'create_worktree', 'save_worktree_settings', 'remove_worktree']) {
       expect(calls(command)).toEqual([]);
     }
   }
@@ -800,7 +804,8 @@ describe('Git draft workspace commands', () => {
     expect(document.activeElement).toBe(menu()!.querySelector('.worktree-menu-list'));
     noWrites();
     await act(async () => menu()!.querySelector<HTMLElement>('[data-worktree="bravo"]')!.click());
-    expect(calls('open_workspace')).toEqual([['open_workspace', { path: bravo }]]);
+    expect(calls('open_workspace')).toEqual([]);
+    expect(calls('open_worktree')).toEqual([['open_worktree', { path: bravo, expectedWorkspace: alpha, reviewId }]]);
     expect(input().value).toBe('Bravo only');
     expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe('Alpha only');
     expectNoSideEffects();
@@ -814,7 +819,9 @@ describe('Git draft workspace commands', () => {
     noWrites();
     await act(async () => create().click());
     expect(calls('create_worktree')).toEqual([['create_worktree', { expectedWorkspace: alpha, name: 'ticket', base: 'release' }]]);
-    expect(calls('open_workspace')).toEqual([['open_workspace', { path: created.worktree.path }]]);
+    expect(calls('open_workspace')).toEqual([]);
+    expect(calls('open_worktree')).toEqual([['open_worktree',
+      { path: created.worktree.path, expectedWorkspace: alpha, reviewId: createdReview }]]);
     expect(input().value).toBe('');
     expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe('Alpha only');
     expectNoSideEffects();
@@ -834,6 +841,7 @@ describe('Git draft workspace commands', () => {
     list.worktrees.push(created.worktree);
     await act(async () => finish(created));
     expect(calls('open_workspace')).toEqual([]);
+    expect(calls('open_worktree')).toEqual([]);
     expect(input().value).toBe('Still here');
     expect(menu()).toBeNull();
     expectNoSideEffects();
@@ -846,6 +854,64 @@ describe('Git draft workspace commands', () => {
     await click('#settings-tab-worktrees');
   }
 
+  it('uses the same reviewed checkout route in Settings and preserves the originating draft', async () => {
+    git();
+    await mount();
+    await type('Unsaved in the primary');
+    await openSettings();
+    noWrites();
+    await click('.settings-worktree-action[aria-label="Open worktree bravo"]');
+    expect(calls('open_workspace')).toEqual([]);
+    expect(calls('open_worktree')).toEqual([['open_worktree', { path: bravo, expectedWorkspace: alpha, reviewId }]]);
+    expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe('Unsaved in the primary');
+    expect(displayed.workspace_path).toBe(bravo);
+  });
+
+  it('labels namesake checkouts by branch and path and returns to the same draft from Settings', async () => {
+    const list = inventory();
+    list.worktrees.push({ ...checkout('alpha'), path: '/révision/alpha', branch: 'topic/second' });
+    git(list);
+    await mount();
+    await type('Still composing');
+    await key(location, input());
+    const locationButton = menu()!.querySelector<HTMLButtonElement>('[data-worktree-path="/révision/alpha"]')!;
+    expect(locationButton.getAttribute('aria-label')).toBe('Open worktree alpha · topic/second · /révision/alpha');
+    expect(locationButton.textContent).toContain('révision/alpha');
+    await key({ key: 'Escape' });
+    await openSettings();
+    const actions = [...container.querySelectorAll<HTMLButtonElement>('.settings-worktree-action[aria-label^="Open worktree alpha"]')];
+    expect(actions.map(button => button.getAttribute('aria-label'))).toEqual([
+      'Open worktree alpha · main · ' + alpha, 'Open worktree alpha · topic/second · /révision/alpha',
+    ]);
+    await act(async () => actions[0].click());
+    expect(container.querySelector('#settings-panel-worktrees')).toBeNull();
+    expect(input().value).toBe('Still composing');
+    expect(displayed.workspace_path).toBe(alpha);
+    noWrites();
+  });
+
+  it('preserves the active chat on opening the current checkout in Settings', async () => {
+    displayed = pending(alpha, { session: session(), sessions: [session()] });
+    git();
+    await mount();
+    await openSettings();
+    await click('.settings-worktree-action[aria-label="Open worktree alpha"]');
+    expect(container.querySelector('#settings-panel-worktrees')).toBeNull();
+    expect(displayed.session?.id).toBe(SESSION_ID);
+    noWrites();
+  });
+
+  it.each([undefined, 'not-a-ticket'])('never falls back to arbitrary open with receipt %s', async ticket => {
+    git({ ...inventory(), review_id: ticket });
+    await mount();
+    await type('Stay in this checkout');
+    await key(location, input());
+    await act(async () => menu()!.querySelector<HTMLElement>('[data-worktree="bravo"]')!.click());
+    noWrites();
+    expect(displayed.workspace_path).toBe(alpha);
+    expect(input().value).toBe('Stay in this checkout');
+  });
+
   describe('remembered checkout for new chats', () => {
     const first = { repo_root: alpha, path: alpha, project_id: '1-2', checkout_id: '1-2' };
     const second = { ...first, path: bravo, checkout_id: '3-4' };
@@ -853,7 +919,7 @@ describe('Git draft workspace commands', () => {
     const save = (value = second) => saveCheckoutChoice(alpha, undefined, value);
     const noImplicitActions = () => {
       expectNoSideEffects();
-      for (const name of ['open_workspace', 'create_worktree', 'remove_worktree', 'move_session']) {
+      for (const name of ['open_workspace', 'open_worktree', 'create_worktree', 'remove_worktree', 'move_session']) {
         expect(calls(name)).toEqual([]);
       }
     };
@@ -1347,6 +1413,7 @@ describe('Git draft workspace commands', () => {
       expectedWorkspace: alpha, name: 'ticket', base: 'release',
     }]]);
     expect(calls('open_workspace')).toEqual([]);
+    expect(calls('open_worktree')).toEqual([]);
   });
 
   it('filters long branch lists in the menu and preserves the current selection on Escape', async () => {

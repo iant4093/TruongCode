@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import {
-  assistantMessage, MESSAGE_ID, MESSAGE_ID_2, snapshot, toolCallPart, toolMessage, toolResultPart, userMessage,
+  assistantMessage, MESSAGE_ID, MESSAGE_ID_2, session, SESSION_ID_2, snapshot, toolCallPart, toolMessage, toolResultPart, userMessage,
 } from './fixtures';
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -61,13 +61,7 @@ async function activate(selector: string, index = 0) {
 const diffText = () => host.querySelector('.inspector-tool .inspector-panel')?.textContent;
 const pressed = () => buttons('.tool-step-main').map((button) => button.getAttribute('aria-pressed'));
 
-it.each([false, true])('routes diff and inspector tabs across repeated IDs in separate prompts (%s)', async (separate) => {
-  const boot = snapshot({ messages: [
-    userMessage('e1000000-1111-4111-8111-111111111111', 'Please update the code'),
-    ...pair(MESSAGE_ID, 'c1000000-1111-4111-8111-111111111111', 'first'),
-    ...(separate ? [userMessage('e2000000-1111-4111-8111-111111111111', 'One more')] : []),
-    ...pair(MESSAGE_ID_2, 'd1000000-1111-4111-8111-111111111111', 'second'),
-  ] });
+async function mount(boot: ReturnType<typeof snapshot>) {
   invoke.mockReset().mockImplementation(async (name) => {
     switch (name) {
       case 'bootstrap': return boot;
@@ -82,6 +76,41 @@ it.each([false, true])('routes diff and inspector tabs across repeated IDs in se
   });
   await act(async () => { root.render(createElement(App)); });
   await act(async () => { await vi.dynamicImportSettled(); });
+}
+
+it.each([false, true])('keeps read offsets and limits in their selected primary transcript only (worker %s)', async worker => {
+  const active = session({ parent_id: worker ? SESSION_ID_2 : null });
+  const parent = session({ id: SESSION_ID_2 });
+  const path = 'src/log file.rs';
+  const label = worker ? path : path + ' · offset -3 · limit 5';
+  await mount(snapshot({
+    session: active, sessions: worker ? [active, parent] : [active],
+    messages: [
+      userMessage('e1000000-1111-4111-8111-111111111111', 'Show the end'),
+      assistantMessage(MESSAGE_ID, [toolCallPart('tail', 'read', { path, offset: -3, limit: 5 })]),
+      toolMessage(MESSAGE_ID_2, [toolResultPart('tail', 'read', '12: private output')]),
+    ],
+  }));
+  expect(host.textContent).not.toContain('offset');
+  await activate('.tool-summary-toggle');
+  expect(host.querySelector('.tool-step-main .tool-summary')?.textContent).toBe(label);
+  expect(host.querySelector('.tool-step-main .tool-summary')?.getAttribute('title')).toBe(label);
+  expect(host.textContent).not.toContain('private output');
+  if (!worker) {
+    expect(buttons('.tool-open-file')[0].getAttribute('aria-label')).toBe('Open ' + path + ' at line 12');
+    await activate('.tool-step-main');
+    expect(host.querySelector('.inspector-target')?.textContent).toBe(label);
+  }
+});
+
+it.each([false, true])('routes diff and inspector tabs across repeated IDs in separate prompts (%s)', async (separate) => {
+  const boot = snapshot({ messages: [
+    userMessage('e1000000-1111-4111-8111-111111111111', 'Please update the code'),
+    ...pair(MESSAGE_ID, 'c1000000-1111-4111-8111-111111111111', 'first'),
+    ...(separate ? [userMessage('e2000000-1111-4111-8111-111111111111', 'One more')] : []),
+    ...pair(MESSAGE_ID_2, 'd1000000-1111-4111-8111-111111111111', 'second'),
+  ] });
+  await mount(boot);
   expect(buttons('.tool-view-diff')).toHaveLength(separate ? 2 : 1);
   if (!separate) expect(buttons('.tool-view-file')).toHaveLength(0);
   await activate('.tool-view-diff', separate ? 1 : 0);

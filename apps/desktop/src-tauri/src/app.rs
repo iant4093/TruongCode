@@ -135,6 +135,8 @@ pub(crate) mod stats;
 mod task_replay;
 mod terminal_launch;
 pub(crate) mod workers;
+pub(crate) mod worktree_open;
+pub use worktree_open::Listing as ReviewedWorktrees;
 mod worktree_removal;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -835,6 +837,7 @@ struct Inner {
     removing_worktree: std::sync::Weak<()>,
     /// Only rows returned by the desktop Worktrees commands.
     displayed_worktrees: HashMap<String, crate::worktrees::WorktreeInfo>,
+    worktree_review: Option<worktree_open::Review>,
     /// An explicit user command has its own runner, never the chat runner.
     user_shell: Option<(LocalShell, AgentRunner)>,
     /// T64: a display-runtime build/install for view-while-running is in
@@ -888,6 +891,7 @@ impl Inner {
     /// Remember the physical directory at installation, before the first
     /// menu opens. Replacing a directory need not change its path.
     fn replace_runtime(&mut self, runtime: Arc<Runtime>) -> Option<Arc<Runtime>> {
+        self.worktree_review = None;
         self.mcp_auth_reviews.clear();
         self.mcp_auth_overrides.clear();
         self.mcp_skill_reviews.clear();
@@ -963,6 +967,7 @@ impl Inner {
             transitioning: false,
             removing_worktree: std::sync::Weak::new(),
             displayed_worktrees: HashMap::new(),
+            worktree_review: None,
             user_shell: None,
             display_switching: false,
             mode,
@@ -1017,6 +1022,13 @@ impl Inner {
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
         self.revoke_stale_turn_redo();
+        if self
+            .worktree_review
+            .as_ref()
+            .is_some_and(|review| !review.current(self))
+        {
+            self.worktree_review = None;
+        }
         if self
             .mcp_import_review
             .as_ref()
@@ -4840,6 +4852,8 @@ impl AppRuntime {
             }
             // A new empty thread has a different owner even when all of its
             // settings match. Drop any outstanding picker and goal review.
+            state.worktree_review = None;
+            state.tree_inventory_request = Uuid::nil();
             if let Some(owner) = state.context_picker.upgrade() {
                 owner.invalidate();
             }
@@ -8455,11 +8469,15 @@ impl AppRuntime {
     /// `Not a git repository.` error. Git runs on a blocking worker so the
     /// runtime mutex is never held across a subprocess.
     pub async fn list_worktrees(&self) -> Result<WorktreeList, String> {
+        Ok(self.reviewed_worktrees().await?.list)
+    }
+
+    pub(crate) async fn reviewed_worktrees(&self) -> Result<worktree_open::Listing, String> {
         let runtime = self.require_runtime().await?;
         let workspace = runtime.workspace_root.clone();
         let data_dir = self.paths_for(&workspace)?.data_dir;
         let request = Uuid::new_v4();
-        {
+        let (owner, previous) = {
             let mut state = self.inner.lock().await;
             if !state
                 .runtime
@@ -8470,17 +8488,23 @@ impl AppRuntime {
             }
             state.tree_inventory_request = request;
             state.tree_inventory = None;
-        }
+            (
+                worktree_open::Owner::capture(&state),
+                state.worktree_review.take(),
+            )
+        };
         let display = runtime.clone();
-        let (list, inventory) = run_worktree_task(move || {
+        let (list, inventory, rows) = run_worktree_task(move || {
             let list = crate::worktrees::list_worktrees(&workspace, &data_dir)?;
             let inventory = crate::workspace_files::Inventory::capture(&display, &list);
-            Ok((list, inventory))
+            let rows = worktree_open::Rows::capture(&list);
+            Ok((list, inventory, rows))
         })
         .await?;
         self.remember_worktrees(&runtime, &list.worktrees, true)
             .await;
         let mut state = self.inner.lock().await;
+        let mut review_id = None;
         if !state.retired
             && request == state.tree_inventory_request
             && state
@@ -8489,8 +8513,11 @@ impl AppRuntime {
                 .is_some_and(|active| Arc::ptr_eq(active, &runtime))
         {
             state.tree_inventory = inventory;
+            if let (Some(owner), Some(rows)) = (owner, rows) {
+                review_id = worktree_open::register(&mut state, previous, owner, rows);
+            }
         }
-        Ok(list)
+        Ok(worktree_open::Listing { list, review_id })
     }
 
     #[cfg(test)]
@@ -8507,8 +8534,8 @@ impl AppRuntime {
     /// T37/T48: create worktree `truongcode/<name>` at the app-managed worktrees
     /// folder, based on `HEAD` (default) or an existing local branch, then run
     /// the base repository's project-level startup script once inside it. The
-    /// runtime keeps serving the current workspace; callers switch with
-    /// [`AppRuntime::open_workspace`] when they want to open the new worktree.
+    /// runtime keeps serving the current workspace. The picker refreshes
+    /// the Git inventory before explicitly opening the new checkout.
     ///
     /// Resolves with the new worktree row **and** the startup result; a script
     /// failure or timeout never removes the worktree and never errors here.

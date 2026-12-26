@@ -23,6 +23,8 @@ mod secret_entry;
 #[path = "mini_terminal/export_location.rs"]
 mod export_location;
 
+#[path = "mini_terminal/attachment_marks.rs"]
+mod attachment_marks;
 #[path = "mini_terminal/escapes.rs"]
 mod escapes;
 #[path = "mini_terminal/failure.rs"]
@@ -53,6 +55,8 @@ mod picker_signals;
 mod piped;
 #[path = "mini_terminal/program_status.rs"]
 mod program_status;
+#[path = "mini_terminal/run_progress.rs"]
+mod run_progress;
 #[path = "mini_terminal/settings_keys.rs"]
 mod settings_keys;
 #[path = "mini_terminal/shell_rows.rs"]
@@ -70,6 +74,8 @@ mod support;
 mod tab_activity;
 #[path = "mini_terminal/table_gap.rs"]
 mod table_gap;
+#[path = "mini_terminal/tool_replay.rs"]
+mod tool_replay;
 #[path = "mini_terminal/ttfd.rs"]
 mod ttfd;
 #[path = "mini_terminal/typing.rs"]
@@ -3630,6 +3636,7 @@ async fn terminal_worker_activity_follows_the_running_child_after_launch_and_sto
         }
         if mini {
             term.wait("Worker active");
+            term.wait(" (1)");
             term.send(F12);
             term.wait(ENTER);
         }
@@ -3651,6 +3658,7 @@ async fn terminal_worker_activity_follows_the_running_child_after_launch_and_sto
         let frame = String::from_utf8_lossy(&term.bytes[visible..term.mark]);
         assert!(
             frame.contains("subagent")
+                && frame.contains("1 worker")
                 && !frame.contains("private-worker-thread")
                 && !frame.contains("WORKER_PRIVATE_PROMPT"),
             "{frame}"
@@ -3663,6 +3671,7 @@ async fn terminal_worker_activity_follows_the_running_child_after_launch_and_sto
         assert!(
             !String::from_utf8_lossy(&term.bytes[cancelled..term.mark]).contains("Worker active")
         );
+        assert!(!String::from_utf8_lossy(&term.bytes[cancelled..term.mark]).contains("1 worker"));
         assert_eq!(server.request_count(), 3);
         // A cancelled turn sets exit status 130. Confirm a fresh, successful
         // turn can run and that the old worker status cannot reappear.
@@ -13490,6 +13499,7 @@ fn tool_output_fixture(
                 output,
                 is_error: true,
                 cancelled: false,
+                exit_code: None,
                 truncated: true,
                 documents: Vec::new(),
                 recordings: Vec::new(),

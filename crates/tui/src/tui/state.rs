@@ -575,8 +575,9 @@ pub struct ToolCard {
     pub arguments: Value,
     // Checked once on receipt. Never format the original arguments on redraw.
     pub(super) argument_label: Box<str>,
-    /// Current lifecycle status.
+    /// Current lifecycle status, including a nonzero foreground command.
     pub status: ToolStatus,
+    pub(super) exit_code: Option<u32>,
     /// Latest `ToolCallProgress` text (cleared on completion).
     pub progress: String,
     /// Final tool output (or partial progress text when running).
@@ -710,6 +711,35 @@ fn argument_label<'a>(
             approved = protect().filter(|guard| guard.allows(s, inspected));
             approved.is_some()
         });
+    // Offset can be negative and directory pagination uses the same
+    // fields. Describe the request, never an inferred returned line range.
+    let size = if !standalone
+        && name == "read"
+        && target.is_some()
+        && fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "path" | "offset" | "limit"))
+    {
+        match (fields.get("offset"), fields.get("limit")) {
+            (Some(offset), Some(limit)) => offset
+                .as_i64()
+                .filter(|n| *n != 0)
+                .zip(limit.as_u64().filter(|n| *n > 0))
+                .map(|(start, max)| format!("offset {start} · limit {max}")),
+            (Some(offset), None) => offset
+                .as_i64()
+                .filter(|n| *n != 0)
+                .map(|n| format!("offset {n}")),
+            (None, Some(limit)) => limit
+                .as_u64()
+                .filter(|n| *n > 0)
+                .map(|n| format!("limit {n}")),
+            _ => None,
+        }
+        .filter(|range| approved.is_some_and(|guard| !guard.values.contains_diff_value(range)))
+    } else {
+        size
+    };
     let label = match (target, size) {
         (Some(path), Some(size)) => format!("{path} · {size}").into(),
         (Some(path), None) => path.into(),
@@ -744,6 +774,7 @@ impl ToolCard {
             arguments,
             argument_label,
             status: ToolStatus::Running,
+            exit_code: None,
             progress: String::new(),
             output: String::new(),
             diff: None,
@@ -806,6 +837,27 @@ impl ToolCard {
         self.progress.clear();
         self.duration_ms = duration_ms;
         self.started_at = None;
+    }
+
+    /// A successful invocation can still have a failed child. Keep its
+    /// output collapsed as before. Never derive a status from the body.
+    fn process_result(&mut self, code: u32) {
+        if self.status != ToolStatus::Completed
+            || self.name != "bash"
+            || self.call_id.is_empty()
+            || self.message_id.is_none_or(|id| id.is_nil())
+            || !matches!(
+                self.arguments.get("background"),
+                None | Some(Value::Bool(false))
+            )
+        {
+            return;
+        }
+        self.exit_code = Some(code);
+        if code != 0 {
+            self.status = ToolStatus::Error;
+            self.is_error = true;
+        }
     }
 
     /// One-line argument summary shown next to the tool name.
@@ -951,7 +1003,7 @@ mod edit;
 #[path = "jobs.rs"]
 pub(super) mod jobs;
 mod marks;
-pub(super) use marks::QueueOrigin;
+pub(super) use marks::{Preview as DraftPreview, QueueOrigin};
 mod permission;
 #[path = "pins.rs"]
 pub(super) mod pins;
@@ -1191,6 +1243,9 @@ impl Composer {
         } else {
             raw.trim().to_owned()
         };
+        // Staged labels are a view of this draft only. They must not
+        // become part of the in-memory prompt recall journal.
+        self.marks.forget_attachments();
         let prompt = self.record_submission(prompt);
         self.clear();
         Some(prompt)
@@ -2276,6 +2331,7 @@ pub struct AppState {
     pub(super) terminals: super::terminal_pane::Panel,
     /// Only a regular, unmodified primary Build turn may inspect live shells.
     pub(super) shell_turn: Option<u64>,
+    shell_activity: Option<activity::ShellActivity>,
     /// Exact primary turn minted by the host. Never set by the reducer.
     pub(super) live_tab_job: Option<u64>,
     /// Only prompts submitted here establish a stable prefix for /btw.
@@ -2582,34 +2638,52 @@ impl AppState {
                     let TranscriptEntry::Tool(card) = row else {
                         return None;
                     };
-                    (card.message_id == Some(*owner) && card.call_id == *call)
-                        .then_some((index, card))
+                    (card.message_id == Some(*owner) && card.call_id == *call).then_some(index)
                 });
-            let Some((index, card)) = matches.next() else {
+            let Some(index) = matches.next() else {
                 continue;
             };
-            if matches.next().is_none()
-                && card.name == "subagent"
-                && card.status == ToolStatus::Completed
-                && !card.is_error
-                && !card.truncated
-                && self.paired_outputs.get(&index) == Some(owner)
-            {
+            if matches.next().is_none() && self.confirmed_worker_launch(index) {
                 self.active_launches.push(index);
             }
         }
     }
 
+    fn confirmed_worker_launch(&self, index: usize) -> bool {
+        let Some(TranscriptEntry::Tool(card)) = self.transcript.get(index) else {
+            return false;
+        };
+        card.name == "subagent"
+            && card.status == ToolStatus::Completed
+            && !card.is_error
+            && !card.truncated
+            && card.message_id.is_some_and(|owner| {
+                self.paired_outputs.get(&index) == Some(&owner)
+                    && !self.restored_rows.contains(&owner)
+            })
+    }
+
     pub(super) fn active_worker_at(&self, index: usize) -> bool {
         self.active_launches.contains(&index)
             && self.can_show_workers()
-            && self.paired_outputs.contains_key(&index)
+            && self.confirmed_worker_launch(index)
     }
 
-    pub(super) fn worker_active(&self) -> bool {
+    pub(super) fn active_workers(&self) -> impl Iterator<Item = usize> + '_ {
+        let shown = self.can_show_workers();
         self.active_launches
             .iter()
-            .any(|&index| self.active_worker_at(index))
+            .copied()
+            .filter(move |&index| shown && self.confirmed_worker_launch(index))
+    }
+
+    pub(super) fn active_worker_count(&self) -> usize {
+        self.active_workers().count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn worker_active(&self) -> bool {
+        self.active_worker_count() != 0
     }
 
     pub(super) fn worker_notice(&mut self) {
@@ -2635,6 +2709,7 @@ impl AppState {
             mini_shell_review: false,
             terminals: Default::default(),
             shell_turn: None,
+            shell_activity: None,
             live_tab_job: None,
             aside_turn: None,
             goal_run: None,
@@ -3250,6 +3325,29 @@ impl AppState {
             // with leading results. Its first new prompt or reply ends it.
             let mut leading = matches!(message.role, Role::User | Role::Assistant);
             let mut has_result = false;
+            // Only restore child status from unique, native call/result
+            // pairs. Legacy inline, ambiguous and partial rows retain the
+            // invocation status without inventing a process outcome.
+            let mut identifiers = HashMap::new();
+            let has_shell = |part: &MessagePart| {
+                matches!(
+                    part,
+                    MessagePart::ToolCall { name, .. }
+                        | MessagePart::ToolResult { name, exit_code: Some(_), .. } if name == "bash"
+                )
+            };
+            if first_seen && !message.id.is_nil() && message.parts.iter().any(has_shell) {
+                for part in &message.parts {
+                    if let MessagePart::ToolCall { call_id, .. }
+                    | MessagePart::ToolResult { call_id, .. } = part
+                    {
+                        identifiers
+                            .entry(call_id.as_str())
+                            .and_modify(|unique| *unique = false)
+                            .or_insert(true);
+                    }
+                }
+            }
             for (ordinal, part) in message.parts.iter().enumerate() {
                 if leading
                     && !matches!(
@@ -3365,7 +3463,12 @@ impl AppState {
                         pending
                             .entry((message.session_id, call_id, name))
                             .or_default()
-                            .push_back((self.transcript.len(), message.created_at, arguments));
+                            .push_back((
+                                self.transcript.len(),
+                                message.created_at,
+                                arguments,
+                                identifiers.get(call_id.as_str()) == Some(&true),
+                            ));
                         self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
                     }
                     (
@@ -3376,6 +3479,7 @@ impl AppState {
                             output,
                             is_error,
                             cancelled,
+                            exit_code,
                             truncated,
                             images,
                             ..
@@ -3385,7 +3489,7 @@ impl AppState {
                         let status = ToolStatus::result(*is_error, *cancelled);
                         let key = (message.session_id, call_id, name);
                         let slot = pending.get_mut(&key).and_then(VecDeque::pop_front);
-                        let (index, elapsed) = if let Some((index, at, arguments)) = slot {
+                        let (index, elapsed) = if let Some((index, at, arguments, _)) = slot {
                             if name == "todowrite"
                                 && status == ToolStatus::Completed
                                 && self.session_id == Some(message.session_id)
@@ -3415,6 +3519,13 @@ impl AppState {
                         };
                         if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
                             card.finish(output, status, *truncated, images, None, elapsed);
+                            if let Some(code) = exit_code.filter(|_| {
+                                message.role == Role::Tool
+                                    && slot.is_some_and(|(_, _, _, unique)| unique)
+                                    && identifiers.get(call_id.as_str()) == Some(&true)
+                            }) {
+                                card.process_result(code);
+                            }
                             if first_seen {
                                 if let Some(id) = card.message_id {
                                     if slot.is_some() {
@@ -3703,6 +3814,7 @@ impl AppState {
                 output,
                 is_error,
                 cancelled,
+                exit_code,
                 truncated,
                 diff,
                 images,
@@ -3717,6 +3829,12 @@ impl AppState {
                 else {
                     return;
                 };
+                let process_status = exit_code.filter(|_| {
+                    name == "bash" && !self.transcript[..index].iter().rev().any(|entry| {
+                        matches!(entry, TranscriptEntry::Tool(earlier)
+                            if earlier.message_id == Some(*message_id) && earlier.call_id == *call_id)
+                    })
+                });
                 if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
                     if card.message_id != Some(*message_id)
                         || card.name != *name
@@ -3746,6 +3864,11 @@ impl AppState {
                             diff.as_deref(),
                             duration,
                         );
+                        if let Some(code) = process_status
+                            .filter(|_| self.paired_outputs.get(&index) == Some(message_id))
+                        {
+                            card.process_result(code);
+                        }
                     }
                 }
             }

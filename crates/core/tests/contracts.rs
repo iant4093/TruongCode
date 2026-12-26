@@ -792,3 +792,43 @@ fn optional_shell_exit_code_round_trips_without_changing_old_completion_events()
         event
     );
 }
+
+#[test]
+fn optional_process_status_keeps_legacy_tool_results_and_windows_codes_intact() {
+    let legacy = json!({"type":"tool_result","call_id":"job","name":"bash",
+        "output":"Exit code: 99\n", "is_error":false, "truncated":false});
+    let original: MessagePart = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&original).unwrap(), legacy);
+    assert!(matches!(
+        original,
+        MessagePart::ToolResult {
+            exit_code: None,
+            ..
+        }
+    ));
+    for status in [0, 23, 0xc000_013a, u32::MAX] {
+        let mut wire = legacy.clone();
+        wire["exit_code"] = json!(status);
+        let receipt: MessagePart = serde_json::from_value(wire.clone()).unwrap();
+        assert!(
+            matches!(receipt, MessagePart::ToolResult{exit_code:Some(n),is_error:false,..} if n==status)
+        );
+        assert_eq!(serde_json::to_value(receipt).unwrap(), wire);
+    }
+    for invalid in [
+        json!(-1),
+        json!(4294967296u64),
+        json!(0.5),
+        json!("0"),
+        json!(false),
+    ] {
+        let mut wire = legacy.clone();
+        wire["exit_code"] = invalid;
+        assert!(serde_json::from_value::<MessagePart>(wire).is_err());
+    }
+    let cancelled = MessagePart::cancelled_tool_result("job", "bash", "Exit code: 1");
+    assert!(serde_json::to_value(cancelled)
+        .unwrap()
+        .get("exit_code")
+        .is_none());
+}

@@ -29,7 +29,7 @@ fn stamp(path: &Path, directory: bool) -> Result<String, WorktreeError> {
     crate::file_identity::stamp(path, directory, false).ok_or_else(changed)
 }
 
-fn identity(path: &str) -> Result<String, WorktreeError> {
+pub(crate) fn identity(path: &str) -> Result<String, WorktreeError> {
     let root = Path::new(path);
     let canonical = canonicalize_workspace(root).map_err(|_| changed())?;
     if root != canonical {

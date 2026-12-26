@@ -1,7 +1,7 @@
 //! A click may open one folded range in the private composer. A wheel
 //! moves its caret. Neither target retains text or issues a command.
 
-use super::{composer_pointer::Grid, Guard, Host};
+use super::{attachment_pointer::Attachments, composer_pointer::Grid, Guard, Host};
 use crate::tui::{state::AppState, tabs::Identity};
 use crossterm::event::{
     MouseButton::Left,
@@ -24,8 +24,11 @@ pub(in crate::tui) struct Labels {
 }
 
 pub(super) fn eligible(state: &AppState) -> bool {
-    state.view.mouse_capture
-        && state.overlay.is_none()
+    state.view.mouse_capture && active(state)
+}
+
+pub(super) fn active(state: &AppState) -> bool {
+    state.overlay.is_none()
         && state.prompt_available()
         && !state.terminals.focused()
         && state.worker_parent.is_none()
@@ -70,6 +73,7 @@ pub(in crate::tui) struct Targets {
     paste: Option<Labels>,
     wheel: Option<Wheel>,
     grid: Option<Grid>,
+    attachments: Option<Attachments>,
 }
 
 impl Targets {
@@ -79,6 +83,7 @@ impl Targets {
         multiline: bool,
         paste: Option<Labels>,
         grid: Option<Grid>,
+        attachments: Option<Attachments>,
     ) -> Option<Box<Self>> {
         let wheel =
             if multiline && eligible(state) && state.composer_width == usize::from(area.width) {
@@ -86,6 +91,9 @@ impl Targets {
                     area,
                     revision: state.composer.projection_revision(),
                     caret,
+                    right: state.composer.attachment_right(),
+                    batch: state.pending_files.batch_id(),
+                    projected: state.inline_attachments(state.composer_width),
                     mini: state.mini_replay,
                     quiet: state.mini_quiet,
                     summary: state.view.paste_summary,
@@ -93,8 +101,14 @@ impl Targets {
             } else {
                 None
             };
-        (paste.is_some() || wheel.is_some() || grid.is_some())
-            .then(|| Box::new(Self { paste, wheel, grid }))
+        (paste.is_some() || wheel.is_some() || grid.is_some() || attachments.is_some()).then(|| {
+            Box::new(Self {
+                paste,
+                wheel,
+                grid,
+                attachments,
+            })
+        })
     }
 }
 
@@ -103,6 +117,9 @@ pub(super) struct Wheel {
     area: Rect,
     revision: Weak<()>,
     caret: (usize, bool, Option<usize>),
+    right: usize,
+    batch: uuid::Uuid,
+    projected: bool,
     mini: Option<usize>,
     quiet: bool,
     summary: bool,
@@ -116,6 +133,9 @@ impl Wheel {
             && self.summary == state.view.paste_summary
             && state.composer_width == usize::from(self.area.width)
             && state.composer.wheel_caret() == Some(self.caret)
+            && state.composer.attachment_right() == self.right
+            && state.pending_files.batch_id() == self.batch
+            && state.inline_attachments(state.composer_width) == self.projected
             && self.revision.ptr_eq(&state.composer.projection_revision())
     }
 }
@@ -172,8 +192,10 @@ impl Host {
         self.prompt_wheel = None;
         let Some(targets) = self.state.composer_targets.take() else {
             self.state.composer_pointer = None;
+            self.attachment_pointer = None;
             return;
         };
+        self.paint_attachment_pointer(screen, targets.attachments);
         self.paint_composer_grid(screen, targets.grid);
         self.prompt_wheel = targets
             .wheel
@@ -220,6 +242,7 @@ impl Host {
         // only our own caret motion, never a changed draft or a click target.
         if let Some(caret) = self.state.composer.wheel_caret() {
             pointer.labels.caret = caret;
+            pointer.labels.right = self.state.composer.attachment_right();
             self.prompt_wheel = Some(pointer);
         }
         true

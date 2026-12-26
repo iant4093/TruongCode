@@ -23,7 +23,7 @@ import { rememberRequest } from './requestDraft';
 import { MAX_RECORDING_BYTES, recordingBytes, recordingMime, recordingName, type RecordingMime } from './recordings';
 import { displaySummary } from './todos';
 import { prettyJson } from './format';
-import { toolOutcome } from './toolOutcome';
+import { bashExitCode, toolOutcome } from './toolOutcome';
 
 export type NoticeKind = 'info' | 'success' | 'warning' | 'error';
 
@@ -132,7 +132,9 @@ export interface ToolStepView {
   /** Latest partial `tool_call_progress` text while running. */
   progress: string;
   output: string;
+  /** Invocation error. A nonzero Bash exit instead sets status to error. */
   isError: boolean;
+  exitCode?: number;
   truncated: boolean;
   /**
    * T75: image attachments returned by the tool (`tool_call_completed.images`
@@ -445,6 +447,7 @@ interface ToolResultInfo {
   status: ReturnType<typeof toolOutcome>;
   output: string;
   isError: boolean;
+  exitCode?: number;
   truncated: boolean;
   images: ToolResultImage[];
 }
@@ -454,12 +457,16 @@ interface ToolResultInfo {
 export function projectToolResult(
   result: Omit<Extract<MessageDto['parts'][number], { type: 'tool_result' }>, 'type'>,
   previousImages?: ToolResultImage[],
+  pairedArguments?: unknown,
 ): Omit<ToolResultInfo, 'id' | 'name'> {
   const status = toolOutcome(result);
+  const exitCode = status === 'completed' && result.name === 'bash'
+    ? bashExitCode(result.exit_code, pairedArguments) : undefined;
   const hidden = isTimelineHiddenTool(result.name);
   const dropImages = hidden || (result.cancelled !== undefined && result.cancelled !== false);
   return {
-    status,
+    status: exitCode ? 'error' : status,
+    ...(exitCode !== undefined && { exitCode }),
     output: hidden ? '' : result.output,
     isError: status !== 'completed',
     truncated: result.truncated,
@@ -546,11 +553,14 @@ function upsertToolCallDraft(
   const saved = results.get(toolKey(messageId, part.call_id));
   const result = saved?.name === part.name ? saved : undefined;
   const candidate = lookupPrevious(messageId, part.call_id);
+  const argumentsText = prettyJson(part.arguments ?? null);
   // A live event may be rekeyed once as it becomes durable. An already
   // stored result cannot lend its data to a different assistant or result.
   const previous = candidate?.name === part.name &&
+    (candidate.exitCode === undefined || (candidate.messageId === messageId && candidate.argumentsText === argumentsText)) &&
     (candidate.status !== 'cancelled' || candidate.messageId === messageId) && (!candidate.resultId ||
     (candidate.resultId === result?.id && candidate.messageId === messageId)) ? candidate : undefined;
+  const exitCode = result ? result.exitCode : previous?.exitCode;
   const seq = turn.sequence;
   turn.sequence += 1;
   return appendToolDraft(turn, index, {
@@ -559,7 +569,8 @@ function upsertToolCallDraft(
     ...(result && { resultId: result.id }),
     name: part.name,
     arguments: part.arguments ?? null,
-    argumentsText: prettyJson(part.arguments ?? null),
+    argumentsText,
+    ...(exitCode !== undefined && { exitCode }),
     status: result ? result.status :
       previous?.status === 'unknown' && previous.messageId !== messageId ? 'running' : (previous?.status ?? 'running'),
     progress: '',
@@ -567,7 +578,7 @@ function upsertToolCallDraft(
     isError: result ? result.isError : (previous?.isError ?? false),
     truncated: result ? result.truncated : (previous?.truncated ?? false),
     images: result ? result.images : (previous?.images ?? []),
-    diff: previous?.changeChecked || result?.isError ? null : previous?.diff ?? null,
+    diff: previous?.changeChecked || result?.isError || exitCode !== undefined ? null : previous?.diff ?? null,
     ...(previous?.changeChecked && { changeChecked: true }),
     durationMs: previous?.durationMs ?? null,
     startedAt: previous?.startedAt ?? null,
@@ -645,7 +656,7 @@ export function buildTurnsFromMessages(
   foregroundShells?: readonly [string, string][],
 ): TurnView[] {
   const results = new Map<string, ToolResultInfo>();
-  const owners = new Map<string, { id: string; session: string; name: string }>();
+  const owners = new Map<string, { id: string; session: string; name: string; args?: unknown }>();
   const seenCalls = new Set<string>();
   const reused = new Set<string>();
   const seenMessages = new Set<string>();
@@ -676,7 +687,11 @@ export function buildTurnsFromMessages(
         const owner = owners.get(call);
         if (seenCalls.has(call) && owner?.id !== message.id) reused.add(call);
         seenCalls.add(call);
-        if (!owner) owners.set(call, { id: message.id, session: message.session_id, name: part.name });
+        if (!owner) owners.set(call, {
+          id: message.id, session: message.session_id, name: part.name,
+          args: part.name === 'bash' ? part.arguments : undefined,
+        });
+        else owner.args = undefined; // Multiple calls with this ID in one batch.
       }
       if (message.role !== 'system' && part.type === 'tool_result') {
         const owner = owners.get(part.call_id);
@@ -686,11 +701,23 @@ export function buildTurnsFromMessages(
         results.set(toolKey(owner.id, part.call_id), {
           id: message.id,
           name: part.name,
-          ...projectToolResult(part),
+          ...projectToolResult(part, undefined,
+            unambiguous && message.role === 'tool' && typeof part.call_id === 'string' && part.call_id.trim()
+              ? owner.args : undefined),
         });
       }
     }
     if (newBatch) owners.clear();
+  }
+
+  // A later duplicate message ID can alias an earlier owner or result,
+  // even if that original pair looked valid when first encountered.
+  if (!unambiguous) {
+    for (const result of results.values()) {
+      if (result.exitCode === undefined) continue;
+      delete result.exitCode;
+      result.status = 'completed'; // Only successful invocations carry codes.
+    }
   }
 
   const lookupPrevious = (messageId: string | null, callId: string): ToolStepView | undefined => {
@@ -699,6 +726,7 @@ export function buildTurnsFromMessages(
     }
     const exact = messageId === null ? undefined : previousTools.get(toolKey(messageId, callId));
     if (exact && exact.callId === callId && exact.messageId === messageId) {
+      if (!unambiguous && exact.exitCode !== undefined) return undefined;
       return !exact.previousRequestId || exact.previousRequestId === current?.request?.id ? exact : undefined;
     }
     // Retain live-only details when a single call was rekeyed on persistence.

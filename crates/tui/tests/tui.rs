@@ -4636,6 +4636,34 @@ mod transcript_display {
     }
 
     #[test]
+    fn low_summarizes_finished_calls_even_when_medium_exploration_groups_are_off() {
+        let mut state = dashboard_state();
+        state.transcript = vec![
+            tool("bash", ToolStatus::Completed),
+            tool("read", ToolStatus::Completed),
+            tool("grep", ToolStatus::Completed),
+            tool("edit", ToolStatus::Completed),
+        ];
+        adjust(&mut state, 2, KeyCode::Right);
+        let medium = text(&state);
+        assert!(medium.contains("read-target") && medium.contains("grep-target"));
+        adjust(&mut state, 0, KeyCode::Left);
+        let (lines, ranges) = render::transcript_lines(&state, 120, &Theme::default());
+        assert_eq!(ranges, [(0, 1); 4]);
+        assert_eq!(lines.len(), 1);
+        let line = lines[0].to_string();
+        assert!(
+            line.contains("Activity · 1 command · 1 edit · 1 read · 1 search"),
+            "{line}"
+        );
+        state.selected_tool = Some(1);
+        assert!(text(&state).contains("read-target"));
+        state.selected_tool = None;
+        adjust(&mut state, 0, KeyCode::Right);
+        assert!(text(&state).contains("grep-target"));
+    }
+
+    #[test]
     fn grouped_cards_preserve_ordinals_selection_and_safety_boundaries() {
         let mut state = dashboard_state();
         state.transcript = vec![

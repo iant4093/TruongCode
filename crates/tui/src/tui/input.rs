@@ -895,6 +895,11 @@ impl AppState {
                 Vec::new()
             };
         }
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('d' | 'D')) {
+            if let Some(effects) = self.review_adjacent_attachment(true) {
+                return effects;
+            }
+        }
         if self.edit_draft(key, windows) {
             return Vec::new();
         }
@@ -1267,21 +1272,27 @@ impl AppState {
                 self.refresh_after_file_edit();
             }
             KeyCode::Backspace => {
+                if let Some(effects) = self.review_adjacent_attachment(false) {
+                    return effects;
+                }
                 self.composer.backspace();
                 self.note_direct_edit(key.kind);
                 self.refresh_after_file_edit();
             }
             KeyCode::Delete => {
+                if let Some(effects) = self.review_adjacent_attachment(true) {
+                    return effects;
+                }
                 self.composer.delete();
                 self.note_direct_edit(key.kind);
                 self.refresh_completion_overlay();
             }
             KeyCode::Left => {
-                self.composer.move_left();
+                self.move_prompt(false, false, false);
                 self.refresh_completion_overlay();
             }
             KeyCode::Right => {
-                self.composer.move_right();
+                self.move_prompt(true, false, false);
                 self.refresh_completion_overlay();
             }
             KeyCode::Home if worker_navigation => TranscriptMotion::First.apply(self),

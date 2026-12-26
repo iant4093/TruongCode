@@ -1,0 +1,194 @@
+use super::*;
+use crossterm::event::{
+    MouseButton::Left,
+    MouseEvent,
+    MouseEventKind::{self, Down, Up},
+};
+use ratatui::{backend::TestBackend, style::Modifier, Terminal};
+
+fn hit(host: &mut Host, label: &str) -> u16 {
+    let mut terminal = Terminal::new(TestBackend::new(112, 26)).unwrap();
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut host.state))
+        .unwrap();
+    let b = terminal.backend().buffer();
+    let x = (0..b.area.width - label.len() as u16)
+        .find(|x| {
+            label
+                .chars()
+                .enumerate()
+                .all(|(i, c)| b[(*x + i as u16, 0)].symbol() == c.to_string())
+        })
+        .unwrap_or_else(|| panic!("{label} missing on status line: {}", screen(host)));
+    for i in x..x + label.len() as u16 {
+        assert!(b[(i, 0)].modifier.contains(Modifier::UNDERLINED));
+    }
+    x
+}
+
+fn event(kind: MouseEventKind, column: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+#[tokio::test]
+async fn shell_count_click_only_opens_the_authorized_jobs_list_in_both_layouts() {
+    let server = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&server.base_url);
+        fixture.write_global_config(ALLOW);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(4);
+        host.state.composer.set_text("untouched draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        let root = host.runtime.workspace_root.clone();
+        let first = register(host.session_id, root.clone());
+        let second = register(host.session_id, root.clone());
+        let nested = register(host.session_id, root.join("nested"));
+        let unrelated = register(Uuid::new_v4(), root);
+        second.append_output(b"PRIVATE_LOG");
+        assert!(host.sync_shell_activity());
+        assert!(!host.sync_shell_activity());
+        let status = screen(&mut host);
+        assert!(status.contains("2 shells"), "{status}");
+        for hidden in [first.id(), second.id(), "sensitiveFlag", "PRIVATE_LOG"] {
+            assert!(!status.contains(hidden), "{status}");
+        }
+        assert!(!fork_picker::draw(&mut host, 22, 10).contains("shell"));
+        let x = hit(&mut host, "2 shells");
+        host.handle_terminal_event(event(Down(Left), x)).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(hit(&mut host, "2 shells"), x);
+        host.handle_terminal_event(event(Up(Left), x)).await;
+        settle(&mut host).await;
+        let list = screen(&mut host);
+        assert!(
+            list.contains(first.id()) && list.contains(second.id()),
+            "{list}"
+        );
+        assert!(
+            !list.contains(nested.id())
+                && !list.contains(unrelated.id())
+                && !list.contains("PRIVATE_LOG")
+        );
+        assert!(panel(&host).output.is_none() && panel(&host).confirm.is_none());
+        assert!(first.kill_reason().is_none() && second.kill_reason().is_none());
+        key(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "untouched draft");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        finish(&first);
+        host.sync_shell_activity();
+        hit(&mut host, "1 shell");
+        finish(&second);
+        finish(&nested);
+        finish(&unrelated);
+        assert!(host.sync_shell_activity());
+        assert!(!screen(&mut host).contains("1 shell"));
+    }
+    assert!(server.turn_requests().is_empty());
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn status_does_not_disclose_shell_presence_without_a_current_list_and_per_shell_allow() {
+    let server = MockAnthropic::start().await;
+    for reason in [
+        "ask",
+        "per-shell",
+        "quiet",
+        "hidden",
+        "agent",
+        "child",
+        "cancel",
+        "overlay",
+    ] {
+        let fixture = TuiFixture::new(&server.base_url);
+        fixture.write_global_config(if reason == "ask" {
+            "auto_resume=false\n[permissions]\nshell='ask'\n"
+        } else {
+            ALLOW
+        });
+        let mut host = test_host(&fixture).await;
+        let entry = register(host.session_id, host.runtime.workspace_root.clone());
+        match reason {
+            "per-shell" => deny(&mut host, &entry),
+            "quiet" => {
+                host.state.mini_replay = Some(4);
+                host.state.mini_quiet = true;
+            }
+            "hidden" => host.state.view.hide_tool_details = true,
+            "agent" => host.state.active_agent = Some("other".into()),
+            "child" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "cancel" => host.state.cancelling = true,
+            "overlay" => host.state.open_help(),
+            _ => {}
+        }
+        host.sync_shell_activity();
+        assert!(host.state.running_shells().is_none(), "{reason}");
+        assert!(!screen(&mut host).contains("1 shell"), "{reason}");
+        assert!(host.state.pending_permission.is_none() && host.job_review.is_none());
+        finish(&entry);
+    }
+    server.shutdown();
+}
+
+fn deny(host: &mut Host, entry: &ShellEntry) {
+    host.runtime
+        .permission_engine
+        .add_rule(opencode_core::PermissionRule {
+            action: opencode_core::PermissionAction::Shell,
+            pattern: format!("bash_output {}", entry.id()),
+            scope: opencode_core::PermissionScope::Project,
+            effect: opencode_core::PermissionEffect::Deny,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn same_count_replacements_drag_denial_and_stale_frames_never_reuse_a_shell_press() {
+    let server = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&server.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    for change in [
+        "resize", "blur", "drag", "space", "owner", "replaced", "denied",
+    ] {
+        let mut entry = register(host.session_id, host.runtime.workspace_root.clone());
+        host.sync_shell_activity();
+        let x = hit(&mut host, "1 shell");
+        let point = if change == "space" { x + 7 } else { x };
+        host.handle_terminal_event(event(Down(Left), point)).await;
+        match change {
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(84, 18)).await;
+            }
+            "blur" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "drag" => {
+                host.handle_terminal_event(event(MouseEventKind::Drag(Left), x + 2))
+                    .await;
+            }
+            "owner" => host.state.transcript_epoch += 1,
+            "replaced" => {
+                finish(&entry);
+                entry = register(host.session_id, host.runtime.workspace_root.clone());
+            }
+            "denied" => deny(&mut host, &entry),
+            _ => {}
+        }
+        host.handle_terminal_event(event(Up(Left), point)).await;
+        assert!(
+            host.state.overlay.is_none() && host.job_review.is_none(),
+            "{change}"
+        );
+        assert!(host.state.pending_permission.is_none() && entry.kill_reason().is_none());
+        finish(&entry);
+    }
+    server.shutdown();
+}

@@ -10,8 +10,9 @@ import type { WorktreeList } from '../contract';
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const here = 'C:/app';
 const target = 'D:/开发/app';
+const review = 'aaaaaaaa-1111-4111-8111-111111111111';
 function listing(): WorktreeList {
-  return { repo_root: here, repo_name: 'app', branches: [], worktrees_dir: 'C:/data',
+  return { review_id: review, repo_root: here, repo_name: 'app', branches: [], worktrees_dir: 'C:/data',
     worktrees: [here, target, 'D:/elsewhere/app', 'E:/app'].map((path, i) => ({
       path, name: 'app', branch: i === 2 ? null : 'topic' + i, head: String(i).repeat(40),
       is_current: !i, is_main: !i, detached: i === 2, prunable: i === 3, locked: i === 1,
@@ -137,7 +138,7 @@ describe('Worktrees in the project switcher', () => {
     expect(list).toHaveBeenCalledTimes(1);
     await key('Enter');
     expect(list).toHaveBeenCalledTimes(2);
-    expect(open).toHaveBeenCalledExactlyOnceWith(target);
+    expect(open).toHaveBeenCalledExactlyOnceWith(target, review);
   });
 
   it('keeps raw errors private and prevents selecting a stale checkout by pointer or keyboard', async () => {
@@ -157,7 +158,7 @@ describe('Worktrees in the project switcher', () => {
     expect(open).not.toHaveBeenCalled();
     await click('[aria-label="Refresh worktrees"]');
     await act(async () => rows()[2].click());
-    expect(open).toHaveBeenCalledExactlyOnceWith('D:/elsewhere/app');
+    expect(open).toHaveBeenCalledExactlyOnceWith('D:/elsewhere/app', review);
   });
 
   it.each(['back', 'generation', 'chat', 'lost focus', 'blocked', 'backdrop'])('revokes late opens after %s', async reason => {

@@ -88,6 +88,7 @@ import {
   openChatWindow,
   reopenChatWindow,
   revealNotifiedWorkbench,
+  setTaskbarAttention,
   listenChatWindowHistory,
   type ChatWindowTarget,
   getHomeOverview,
@@ -108,6 +109,7 @@ import {
   listProjects,
   draftCheckout,
   listWorktrees,
+  openWorktree,
   restoreDraftCheckout,
   listenAgentEvents,
   listenBrowserShowPanel,
@@ -465,6 +467,7 @@ import { TabSnoozeDialog, returnTime, type SnoozeChoice } from './components/Tab
 import {
   retainTabFailures, sidebarActivity, sidebarUnreadMarks, tabFailure, waitingTabs, type TabFailure, type WaitingOwners,
 } from './lib/tabActivity';
+import { taskbarCounts, TaskbarAttention } from './lib/taskbarAttention';
 import {
   backgroundOwner, backgroundPlan, unavailableBackground, verifyBackground, type BackgroundTab,
 } from './lib/tabBackground';
@@ -3855,6 +3858,9 @@ export function App() {
   const windowFocusedRef = useRef(
     typeof document === 'undefined' ? true : document.hasFocus(),
   );
+  const [taskbar] = useState(() => isTauri() && (nativeMacTitlebar || isWindowsPlatform())
+    ? new TaskbarAttention(setTaskbarAttention) : null);
+  useEffect(() => () => taskbar?.set(), [taskbar]);
   const wasEmptyThreadRef = useRef(false);
   const lastErrorNotifyAtRef = useRef(0);
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -12189,9 +12195,9 @@ export function App() {
 
   // --- Git worktrees (T37) --------------------------------------------------
   // The new-thread picker and Settings → Worktrees share one inventory. Git
-  // work runs through the host's list/create/remove commands; opening a
-  // worktree reuses the exact open_workspace flow above (submitWorkspace) so
-  // tabs/drafts/models/snapshots behave like any project switch.
+  // work runs through the host's list/create/remove commands. A reviewed
+  // checkout uses open_worktree inside the ordinary project switch flow
+  // so tabs, drafts, models and snapshots stay consistent.
   function draftWorktreeBlocked(s: AppState): string | undefined {
     const { board } = s;
     if (s.view !== 'workbench' || board.activeSessionId !== null || board.activeSession ||
@@ -12272,6 +12278,8 @@ export function App() {
     return (
       cur.phase !== 'ready' ||
       !!cur.retainedSubmission ||
+      cur.board.busy ||
+      cur.board.cancelling ||
       cur.setupReconfigure ||
       cur.workspaceBusy ||
       cur.pendingSessionId !== null ||
@@ -12294,17 +12302,26 @@ export function App() {
   function handleSelectWorktree(path: string) {
     const cur = ref.current;
     if (worktreeSwitchBlocked() || cur.worktreesLoading || cur.worktreesError ||
+        cur.view !== state.view || cur.composerOwner !== state.composerOwner ||
         cur.worktrees !== state.worktrees || !worktreesForWorkspace(cur.worktrees, cur.board.workspacePath) ||
-        !cur.worktrees?.worktrees.some((row) => row.path === path && !row.is_current && !row.prunable)) return;
+        !cur.worktrees) return;
+    const matches = cur.worktrees.worktrees.filter(row => row.path === path);
+    if (matches.length !== 1 || matches[0].prunable) return;
+    if (matches[0].is_current) {
+      // A workspace may be a subfolder. Return to its existing session
+      // without reopening the broader checkout root or starting a draft.
+      if (cur.view === 'settings' && cur.settingsTab === 'worktrees') handleOpenWorkbench();
+      return;
+    }
     closeWorktreeMenu();
     closeProjectMenu();
-    openSelectedCheckout(path);
+    openSelectedCheckout(path, cur.worktrees.review_id);
   }
 
-  function openSelectedCheckout(path: string) {
+  function openSelectedCheckout(path: string, reviewId?: string) {
     const intent = checkoutIntent(ref.current);
     checkoutReading.current++;
-    void submitWorkspace(path).then((opened) => {
+    void submitWorkspace(path, undefined, false, { checkout: { reviewId } }).then((opened) => {
       if (opened) void rememberCheckout(intent, path);
     });
   }
@@ -12329,10 +12346,10 @@ export function App() {
         const list = await listWorktrees();
         return !document.hidden && current() ? list : null;
       },
-      open(path) {
+      open(path, reviewId) {
         if (document.hidden || !current()) return false;
         closePalette(false);
-        openSelectedCheckout(path);
+        openSelectedCheckout(path, reviewId);
         return true;
       },
     };
@@ -12441,14 +12458,14 @@ export function App() {
       return true;
     }
     // Keep the picker open (and its inline error visible) when the new
-    // worktree was created but open_workspace failed: do not yank focus back
+    // worktree was created but open_worktree failed: do not yank focus back
     // to the composer — a focus move would dismiss the popover.
     const intent = checkoutIntent(cur);
     const opened = await submitWorkspace(
       info.path,
       toast.text,
       true,
-      { kind: toast.kind, ...toastExtras },
+      { kind: toast.kind, ...toastExtras, checkout: { reviewId: latest.worktrees.review_id } },
     );
     if (opened) {
       void rememberCheckout(intent, info.path);
@@ -12569,6 +12586,8 @@ export function App() {
         worktreeConfirmPath: null,
       }));
       pushToast('success', `Removed worktree ${target?.name ?? worktreeNameFromPath(path)}.`);
+      // Removal returns repository metadata without a new open receipt.
+      if (list.worktrees.some(row => !row.is_current && !row.prunable)) void refreshWorktrees(false);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -16650,20 +16669,25 @@ export function App() {
     successToastOptions: {
       kind?: ToastKind; action?: ToastAction;
       recall?: { source: DraftCheckout; target: DraftCheckout };
+      checkout?: { reviewId?: string };
       project?: boolean;
     } = {},
   ): Promise<boolean> {
     flushPendingDeltas();
-    const { recall } = successToastOptions;
+    const { recall, checkout } = successToastOptions;
     const origin = ref.current;
     if (origin.workspaceBusy || origin.retainedSubmission || (recall && !untouchedCheckoutDraft(origin))) return false;
     // T31: delete_session is workspace-scoped — commit an open undo window
     // before the runtime switches projects.
     if (ref.current.pendingDelete !== null) await flushPendingDelete();
     if (ref.current.workspaceBusy || ref.current.retainedSubmission) return false;
+    if (checkout && (document.hidden || origin.composerOwner !== ref.current.composerOwner ||
+        ref.current.board.busy || !sameSetupDraft(origin, ref.current.board))) return false;
     update((s) => ({ ...s, workspaceBusy: true, workspaceError: null }));
     try {
-      const snapshot = recall ? await restoreDraftCheckout(recall.source, recall.target) : await openWorkspace(path);
+      const snapshot = recall ? await restoreDraftCheckout(recall.source, recall.target)
+        : checkout ? await openWorktree(path, origin.board.workspacePath, checkout.reviewId)
+        : await openWorkspace(path);
       if (ref.current.preferences.rememberTranscriptPosition) await transcriptPlaces.prepare(snapshot.workspace_path);
       if (recall && (snapshot.workspace_path !== path || snapshot.session !== null ||
           ref.current.composerOwner !== origin.composerOwner || ref.current.board.workspacePath !== recall.source.path)) {
@@ -21190,6 +21214,7 @@ export function App() {
     return {
       workspace: origin.workspacePath,
       sessionId: origin.activeSessionId,
+      showReadRequests: primaryTranscript,
       openPromptLink: primaryTranscript && created !== undefined ? (link, request, anchor) => {
         const available = () => {
           const cur = ref.current;
@@ -21476,7 +21501,8 @@ export function App() {
   // T73: resolved tab views for the compact Side tab strip and the Top tabs
   // strip. T56/T64/T70: any running session's tab shows the busy spinner even
   // when hidden; pinned sessions carry a pin mark; hidden finishes stay unread.
-  const runningTabIds = runningSessionIdsForTabs(state.board);
+  const runningTabIds = useMemo(() => runningSessionIdsForTabs(board),
+    [board.busy, board.runningSessionId, board.runningSessionIds, board.activeSessionId]);
   const tabDetailsFor = useMemo(
     () => indexSessionTabs(board.workspacePath, board.sessions, state.backgroundTabs.length
       ? [...(state.overview?.sessions ?? []), ...state.backgroundTabs] : state.overview?.sessions),
@@ -21570,12 +21596,25 @@ export function App() {
   }, [state.sessionUi, state.composerOwner, state.preferences.interfaceLayout, board.workspacePath, board.activeSession, board.sessions,
     state.overview?.sessions, state.pendingDelete, sectionsBlocked, state.tabSelection, waitingByTab, state.tabFailures]);
   const railMarks = useMemo(() => {
-    if (state.preferences.interfaceLayout !== 'side' || state.preferences.sidebarVisible ||
+    if ((!taskbar && (state.preferences.interfaceLayout !== 'side' || state.preferences.sidebarVisible)) ||
         state.phase !== 'ready' || state.setupReconfigure || !state.sessionUi.unread.length) return;
     return sidebarUnreadMarks(state);
-  }, [state.preferences.interfaceLayout, state.preferences.sidebarVisible, state.preferences.openTabs,
+  }, [taskbar, state.preferences.interfaceLayout, state.preferences.sidebarVisible, state.preferences.openTabs,
     state.phase, state.setupReconfigure, state.sessionUi, state.tabFailures, state.backgroundTabs,
     state.pendingDelete, state.overview, board.workspacePath, board.sessions, board.activeSession]);
+  useLayoutEffect(() => {
+    if (!taskbar) return;
+    const enabled = state.phase === 'ready' && !state.setupReconfigure && !state.workspaceBusy &&
+      !state.pendingSessionId && !state.resyncing && state.notificationsPermission !== 'denied' &&
+      state.notificationsPermission !== 'unsupported';
+    taskbar.set(enabled ? taskbarCounts(
+      state.preferences, state.sessionUi, state.pendingDelete?.hiddenIds,
+      state.view === 'workbench' ? board.activeSessionId : null, runningTabIds,
+      railMarks, waitingByTab?.owners, waitingByTab ? waitingSourcesFor(state) : [],
+    ) : undefined, windowFocusedRef.current && !streamDocumentHidden());
+  }, [taskbar, state.phase, state.setupReconfigure, state.workspaceBusy, state.pendingSessionId,
+    state.resyncing, state.notificationsPermission, state.preferences, state.sessionUi, state.pendingDelete,
+    state.view, board.activeSessionId, runningTabIds, railMarks, waitingByTab]);
   const tabViews: SessionPreviewTab[] = state.preferences.openTabs.map((tab) => {
     const active = tab.id === state.preferences.activeTabId;
     const muted = state.sessionUi.muted.includes(tab.sessionId);
@@ -21956,12 +21995,9 @@ export function App() {
     state.resyncing ||
     updateBusy ||
     board.workspacePath.trim().length === 0;
-  // T37: opening/switching worktrees follows the project-switch lock plus any
-  // in-flight worktree action; creating/removing additionally waits for a
-  // running turn (so Git never races edits the agent is making).
+  // The native checkout transition never cancels a displayed turn.
   const worktreeSwitchLocked =
-    projectSwitchLocked || state.workspaceBusy || state.worktreeBusy !== null;
-  const worktreeMutateLocked = worktreeSwitchLocked || board.busy;
+    projectSwitchLocked || state.workspaceBusy || state.worktreeBusy !== null || board.busy || board.cancelling;
   const worktreeControl = composerWorktreeControl(state.worktrees, state.worktreesError);
   const currentRoot = checkoutRoot(state.worktrees, board.workspacePath);
   const preferredCheckout = checkoutDefaults.find((row) => row.repo_root === currentRoot);
@@ -22660,6 +22696,7 @@ export function App() {
       const hidden = streamDocumentHidden();
       deltaCoalescerRef.current?.setHidden(hidden);
       if (!hidden) windowFocusedRef.current = true;
+      taskbar?.focus(!hidden);
       // Restore only a paired, unclaimed editor before a workspace refresh
       // samples whether the prompt already owns focus.
       if (event.target === event.currentTarget) composeInput.restoreFocus(!hidden);
@@ -22672,6 +22709,7 @@ export function App() {
       focusReturnTicket.current += 1;
       disarmPanelClose();
       windowFocusedRef.current = false;
+      taskbar?.focus(false);
       refreshMcpForm();
       if (draftRead.current) {
         draftRead.current.release();
@@ -22686,6 +22724,7 @@ export function App() {
         windowFocusedRef.current = true;
         if (unseenCompletion.current) actionsRef.current.handleWindowFocus();
       }
+      taskbar?.focus(windowFocusedRef.current && !hidden);
       refreshMcpForm();
     };
     // System colour scheme follows the OS live (resolvedScheme attr drives CSS).
@@ -23587,7 +23626,7 @@ export function App() {
         worktreeActionError={state.worktreeActionError}
         worktreeConfirmPath={state.worktreeConfirmPath}
         worktreeSwitchLocked={worktreeSwitchLocked}
-        worktreeMutateLocked={worktreeMutateLocked}
+        worktreeMutateLocked={worktreeSwitchLocked}
         worktreeSettings={state.worktreeSettings}
         worktreeSettingsLoading={state.worktreeSettingsLoading}
         worktreeSettingsError={state.worktreeSettingsError}
@@ -24258,6 +24297,7 @@ export function App() {
           open={inspectorDockActive}
           below={state.workspaceDock.split}
           tool={toolSelected}
+          showReadRequests={primaryTranscript}
           textActions={toolSelected && canInspectToolText(state) ? inspectorText : undefined}
           todos={board.todos}
           todoSummary={board.todoInfo}
@@ -24851,7 +24891,7 @@ export function App() {
             busy={state.worktreeBusy}
             createError={state.worktreeCreateError}
             switchLocked={worktreeSwitchLocked || draftPickerBlocked}
-            createLocked={worktreeMutateLocked}
+            createLocked={worktreeSwitchLocked}
             settingsUnavailable={!state.worktreesLoading &&
               (!state.worktreeSettings || !!state.worktreeSettingsError || state.worktreeSettingsLoading)}
             startupConfigured={

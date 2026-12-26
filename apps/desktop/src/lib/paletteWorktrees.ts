@@ -1,14 +1,31 @@
-import type { WorktreeInfo, WorktreeList } from '../contract';
+import { validNativeTicket, type WorktreeInfo, type WorktreeList } from '../contract';
 import { validProjectNamePath } from './projectNames';
-import { isNotGitRepository, worktreesForWorkspace } from './worktrees';
+import { isNotGitRepository, worktreeBranchLabel, worktreesForWorkspace } from './worktrees';
+
+/** Linked checkouts can have identical basenames. Keep the folder visible
+ * and use the complete branch and path in action names for those rows. */
+export function checkoutRowText(list: WorktreeList | null) {
+  const counts = new Map<string, number>();
+  const key = (row: WorktreeInfo) => row.name.normalize('NFKC').toLowerCase();
+  for (const row of list?.worktrees ?? []) counts.set(key(row), (counts.get(key(row)) ?? 0) + 1);
+  return (row: WorktreeInfo) => {
+    const duplicate = (counts.get(key(row)) ?? 0) > 1;
+    const branch = worktreeBranchLabel(row) + (row.detached && row.head ? ' · ' + row.head.slice(0, 9) : '');
+    return {
+      branch,
+      location: duplicate ? row.path.split('/').slice(-2).join('/') : row.name,
+      action: duplicate ? [row.name, branch, row.path].join(' · ') : row.name,
+    };
+  };
+}
 
 export interface PaletteCheckouts {
   owner: number;
   list: () => Promise<WorktreeList | null>;
-  open: (path: string) => boolean;
+  open: (path: string, reviewId: string) => boolean;
 }
 
-type Inventory = { rows: WorktreeInfo[]; current: WorktreeInfo; main: WorktreeInfo };
+type Inventory = { rows: WorktreeInfo[]; current: WorktreeInfo; main: WorktreeInfo; reviewId?: string };
 export type CheckoutResult = { data: Inventory } | { error: string };
 
 const changed = 'The checkouts changed. Refresh worktrees and choose again.';
@@ -41,7 +58,8 @@ function inventory(list: WorktreeList | null, workspace: string): Inventory | nu
   if (!main || main.prunable || !current || !worktreesForWorkspace(list, workspace) ||
       !contains(current.path, workspace) || rows.some(row =>
         row.path.length > current.path.length && contains(row.path, workspace))) return null;
-  return { rows, current, main };
+  if (rows.some(row => !row.prunable && !row.is_current) && !validNativeTicket(list.review_id)) return null;
+  return { rows, current, main, reviewId: list.review_id };
 }
 
 function same(a: WorktreeInfo, b: WorktreeInfo) {
@@ -59,7 +77,8 @@ export async function paletteWorktrees(workspace: string, list: PaletteCheckouts
     if (!data) return { error: changed };
     if (selection) {
       const { data: old, row } = selection;
-      if (!old.rows.includes(row) || row.is_current || row.prunable || !same(old.current, data.current) ||
+      if (!validNativeTicket(old.reviewId) || old.reviewId !== data.reviewId ||
+          !old.rows.includes(row) || row.is_current || row.prunable || !same(old.current, data.current) ||
           !same(old.main, data.main) || !data.rows.some(item => same(row, item))) return { error: changed };
     }
     return { data };

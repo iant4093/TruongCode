@@ -27,6 +27,7 @@ pub(super) struct Active {
     slash: Option<bool>,
     draft: Zeroizing<String>,
     cursor: usize,
+    attachment_right: usize,
     selection: Option<std::ops::Range<usize>>,
     epoch: u64,
     batch: Uuid,
@@ -100,6 +101,7 @@ impl Host {
             slash,
             draft,
             cursor: self.state.composer.cursor(),
+            attachment_right: self.state.composer.attachment_right(),
             selection: self.state.composer.selection(),
             epoch: self.state.transcript_epoch,
             batch: self.state.pending_files.batch_id(),
@@ -158,6 +160,7 @@ impl Host {
             || pending.epoch != self.state.transcript_epoch
             || pending.batch != self.state.pending_files.batch_id()
             || pending.cursor != self.state.composer.cursor()
+            || pending.attachment_right != self.state.composer.attachment_right()
             || pending.selection != self.state.composer.selection()
             || !Arc::ptr_eq(&pending.runtime, &self.checkout_owner)
             || !Arc::ptr_eq(&pending.provider, &self.runner.config().provider)
@@ -213,9 +216,11 @@ impl Host {
         match staged {
             Ok(None) => {}
             Ok(Some(())) => {
-                if pending.slash == Some(true) {
-                    self.state.composer.clear();
-                }
+                self.state.staged_append(
+                    pending.owner.id,
+                    pending.batch,
+                    pending.slash == Some(true),
+                );
                 self.state.push_notice(
                     NoticeKind::Info,
                     "Clipboard image staged. Use /media to review or /detach to remove.",

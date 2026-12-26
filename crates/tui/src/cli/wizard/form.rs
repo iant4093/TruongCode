@@ -171,7 +171,7 @@ pub(super) fn load<'a>(
             // existing masked prompts after dispatch.
             sensitive: matches!(
                 key,
-                "header" | "env" | "url" | "command" | "token" | "password"
+                "header" | "env" | "url" | "command" | "token" | "password" | "answer"
             ),
         });
     }

@@ -13,7 +13,10 @@ use crate::{
         export::VisibleText,
         find::{
             self,
-            timeline::{Menu, Review, Source},
+            timeline::{
+                actions::{Action as MessageAction, Route},
+                Menu, Review, Source,
+            },
         },
         state::{CopyTarget, Overlay, TabAction},
         tabs::{Destination, Link},
@@ -154,12 +157,22 @@ impl Host {
         key: KeyEvent,
         send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
     ) -> bool {
-        let Some(menu) = self.state.timeline_menu() else {
-            return false;
-        };
         if !self.state.prompt_available() {
             return false;
         }
+        let choice = match self
+            .state
+            .timeline_menu_mut()
+            .and_then(|menu| menu.review.as_mut())
+            .map(|review| review.filter_key(key))
+        {
+            Some(Route::Consumed) => return true,
+            Some(Route::Choose(action)) => Some(action),
+            _ => None,
+        };
+        let Some(menu) = self.state.timeline_menu() else {
+            return false;
+        };
         if menu.review.as_ref().is_some_and(|review| {
             review.rewind.is_some()
                 || review.fork.is_none()
@@ -169,19 +182,24 @@ impl Host {
             return Box::pin(self.rewind_key(key)).await;
         }
         let open = menu.review.is_none() && key.code == KeyCode::Tab && key.modifiers.is_empty();
-        let jump = matches!(key.code, KeyCode::Char('j' | 'J'))
-            && (key.modifiers.is_empty() || key.modifiers == crossterm::event::KeyModifiers::SHIFT)
-            && menu.review.as_ref().is_some_and(|r| {
-                r.fork.is_none() && r.source.message.is_some() && !r.paste_blocked
-            });
-        let fork = matches!(key.code, KeyCode::Char('f' | 'F'))
-            && (key.modifiers.is_empty() || key.modifiers == crossterm::event::KeyModifiers::SHIFT)
-            && menu
-                .review
-                .as_ref()
-                .is_some_and(|r| r.fork.is_none() && r.source.message.is_some());
+        let jump = choice == Some(MessageAction::Jump)
+            || matches!(key.code, KeyCode::Char('j' | 'J'))
+                && (key.modifiers.is_empty()
+                    || key.modifiers == crossterm::event::KeyModifiers::SHIFT)
+                && menu.review.as_ref().is_some_and(|r| {
+                    r.fork.is_none() && r.source.message.is_some() && !r.paste_blocked
+                });
+        let fork = choice == Some(MessageAction::Fork)
+            || matches!(key.code, KeyCode::Char('f' | 'F'))
+                && (key.modifiers.is_empty()
+                    || key.modifiers == crossterm::event::KeyModifiers::SHIFT)
+                && menu
+                    .review
+                    .as_ref()
+                    .is_some_and(|r| r.fork.is_none() && r.source.message.is_some());
         let confirm = menu.review.is_some() && DirectoryCopy::confirms(key);
-        if !open && !jump && !fork && !confirm {
+        let rewind = matches!(choice, Some(MessageAction::Undo | MessageAction::Rewind));
+        if !open && !jump && !fork && !confirm && !rewind {
             return false;
         }
         if key.kind != KeyEventKind::Press {
@@ -204,6 +222,16 @@ impl Host {
                 NoticeKind::Warning,
                 "Timeline changed or unavailable. No action taken.",
             );
+            return true;
+        }
+        if rewind {
+            let result =
+                self.start_rewind_preview(source.clone(), choice == Some(MessageAction::Undo));
+            self.state.suppress_repeat = true;
+            if let Err(message) = result {
+                self.state.close_overlay();
+                self.state.push_notice(NoticeKind::Warning, message);
+            }
             return true;
         }
         if jump {

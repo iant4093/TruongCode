@@ -428,6 +428,50 @@ fn search_offsets_reach_older_chats_after_workspace_archive_worker_and_date_filt
         assert_eq!(rows[1]["id"], json!(oldest.id));
     }
 
+    // Walk every page of both batches without letting the archive, child,
+    // out-of-range or foreign rows shift either kind of offset.
+    let mut seen = Vec::new();
+    for (batch, count) in [(0, 500), (500, 2)] {
+        let limit = if batch == 0 { 100 } else { 1 };
+        for start in (0..count).step_by(limit) {
+            let result = search(
+                "common",
+                &[
+                    "--json",
+                    "--search-offset",
+                    &batch.to_string(),
+                    "--match-offset",
+                    &start.to_string(),
+                    "-n",
+                    &limit.to_string(),
+                ],
+            );
+            assert!(result.status.success());
+            let page: Vec<Value> = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(page.len(), limit);
+            seen.extend(page.into_iter().map(|row| row["id"].clone()));
+            let hint = String::from_utf8(result.stderr).unwrap();
+            assert_eq!(
+                hint.contains(&format!(
+                    "--search-offset {batch} --match-offset {}",
+                    start + limit
+                )),
+                start + limit < count
+            );
+            assert_eq!(hint.contains("For older chats"), batch == 0);
+            if batch == 0 && start > 0 {
+                assert!(hint.contains("--search-offset 500 and omit --match-offset"));
+            }
+            if seen.len() == ordered.len() {
+                assert!(hint.is_empty());
+            }
+        }
+    }
+    assert_eq!(
+        seen,
+        ordered.iter().map(|row| json!(row.id)).collect::<Vec<_>>()
+    );
+
     let global = lab.run(&[
         "sessions",
         "--search",
@@ -463,6 +507,79 @@ fn search_offsets_reach_older_chats_after_workspace_archive_worker_and_date_filt
 }
 
 #[test]
+fn match_offsets_follow_relevance_before_limit_even_in_the_final_batch() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let mut ordered = Vec::new();
+    for rank in 0..107 {
+        let row = repo
+            .create_session(&NewSession::new(&key, "test").with_title(if rank == 0 {
+                "private private private"
+            } else {
+                "private"
+            }))
+            .unwrap();
+        ordered.push(row);
+    }
+    // One high score precedes all lower scores, which retain the normal
+    // updated/created/UUID tie order even across a page boundary.
+    ordered[1..].sort_by_key(|row| {
+        (
+            std::cmp::Reverse(row.updated_at),
+            std::cmp::Reverse(row.created_at),
+            row.id,
+        )
+    });
+    let search =
+        |flags: &[&str]| lab.run(&[&["sessions", "--search", "private"][..], flags].concat());
+    let page = |offset: usize, limit: &str, count: usize| {
+        let output = search(&[
+            "--json",
+            "--match-offset",
+            &offset.to_string(),
+            "--limit",
+            limit,
+        ]);
+        assert!(output.status.success());
+        let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rows.len(), count);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["id"], json!(ordered[offset + i].id));
+        }
+        let hints = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !hints.contains("private") && !hints.contains(&key) && !hints.contains("older chats")
+        );
+        if count == 0 {
+            assert!(hints.contains("smaller --match-offset") && !hints.contains("--search-offset"));
+        } else if offset + count == ordered.len() {
+            assert!(hints.is_empty());
+        } else {
+            assert!(hints.contains(&format!(
+                "--search-offset 0 --match-offset {}",
+                offset + count
+            )));
+        }
+        output.stdout
+    };
+    page(0, "1000", 100);
+    page(100, "1000", 7);
+    assert_eq!(page(26, "13", 13), page(26, "13", 13));
+    page(70, "0", 1);
+    page(107, "7", 0);
+    page(usize::MAX, "1", 0);
+    let human = search(&["--match-offset", "107"]);
+    assert_eq!(human.stdout, b"No more matches at this --match-offset.\n");
+    let none = search(&["--match-offset", "107", "--since", "2999-01-01", "--json"]);
+    assert!(none.status.success() && none.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&none.stdout).unwrap(),
+        json!([])
+    );
+}
+
+#[test]
 fn search_offsets_resume_after_the_actual_transcript_budget() {
     let lab = Lab::new();
     let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
@@ -485,6 +602,14 @@ fn search_offsets_resume_after_the_actual_transcript_budget() {
     let hint = String::from_utf8(first.stderr).unwrap();
     assert!(hint.contains("last chat may be incomplete") && hint.contains("--search-offset 1."));
     assert!(!hint.contains("private") && !hint.contains("prompt"));
+    assert!(!hint.contains("--match-offset"));
+    let stale = lab.run(&[args.as_slice(), &["--match-offset", "5"]].concat());
+    assert!(stale.status.success());
+    let adjusted = String::from_utf8(stale.stderr).unwrap();
+    assert!(
+        adjusted.contains("--search-offset 1 and omit --match-offset")
+            && !adjusted.contains("smaller")
+    );
     let second = lab.run(&[args.as_slice(), &["--search-offset", "1"]].concat());
     assert!(second.status.success() && second.stderr.is_empty());
     let rows: Vec<Value> = serde_json::from_slice(&second.stdout).unwrap();
@@ -500,9 +625,21 @@ fn search_offsets_are_documented_and_require_a_query_with_both_aliases() {
         let text = String::from_utf8(help.stdout).unwrap();
         assert!(text.contains("--search-offset") && text.contains("up to 500"));
         assert!(!text.contains("plain list: all by default"));
+        assert!(text.contains("--match-offset") && text.contains("ranked matches"));
         for invalid in [
             &["--search-offset", "1"][..],
             &["--search", "abc", "--search-offset", "-1"],
+            &["--match-offset", "0"],
+            &["--search", "abc", "--match-offset", "-1"],
+            &[
+                "--search",
+                "abc",
+                "--match-offset",
+                "0",
+                "--match-offset",
+                "1",
+            ],
+            &["--search", "abc", "--match-offset", "18446744073709551616"],
         ] {
             let output = lab.run(&[command, invalid].concat());
             assert_eq!(output.status.code(), Some(2));
@@ -604,6 +741,25 @@ fn session_list_filters_before_count_and_keeps_global_inventory_separate() {
     for args in [
         vec!["-n", "0"],
         vec!["-n", "1", "--limit", "2"],
+        vec![
+            "--search",
+            "test",
+            "--match-offset",
+            "1",
+            "-n",
+            "1",
+            "--limit",
+            "2",
+        ],
+        vec![
+            "--search",
+            "test",
+            "--match-offset",
+            "1",
+            "--json",
+            "--format",
+            "table",
+        ],
         vec!["--json", "--format", "table"],
     ] {
         assert_eq!(

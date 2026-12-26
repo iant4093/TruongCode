@@ -404,7 +404,7 @@ function startToolCall(
     tool.callId === event.call_id && (tool.messageId === event.message_id || tool.messageId === null));
   if (existingIndex >= 0) {
     const existing = turn.tools[existingIndex];
-    if (existing.changeChecked || existing.status === 'cancelled') return turn;
+    if (existing.changeChecked || existing.status === 'cancelled' || existing.exitCode !== undefined) return turn;
     const tools = turn.tools.slice();
     tools[existingIndex] = {
       ...existing,
@@ -454,10 +454,13 @@ function completeToolCall(
   const index = turn.tools.findIndex((tool) =>
     tool.callId === event.call_id && (tool.messageId === event.message_id || tool.messageId === null));
   const previous = index >= 0 ? turn.tools[index] : null;
-  if (previous?.changeChecked || previous?.status === 'cancelled') return turn;
-  if (previous && event.cancelled === true && event.name !== previous.name) return turn;
+  if (previous?.changeChecked || previous?.status === 'cancelled' || previous?.exitCode !== undefined) return turn;
+  if (previous && (event.cancelled === true || event.exit_code !== undefined) && event.name !== previous.name) return turn;
   const name = event.name || previous?.name || 'tool';
-  const result = projectToolResult({ ...event, name }, previous?.images);
+  const paired = previous?.status === 'running' && previous.name === event.name &&
+    previous.messageId === event.message_id && typeof event.message_id === 'string' && event.message_id.trim() &&
+    typeof event.call_id === 'string' && event.call_id.trim();
+  const result = projectToolResult({ ...event, name }, previous?.images, paired ? previous.arguments : undefined);
   const seq = previous ? previous.seq : turn.sequence;
   const completed: ToolStepView = {
     callId: event.call_id,
@@ -467,7 +470,8 @@ function completeToolCall(
     argumentsText: previous?.argumentsText ?? 'null',
     ...result,
     progress: '',
-    diff: result.isError || isTimelineHiddenTool(name) ? null : event.diff ?? previous?.diff ?? null,
+    diff: result.isError || result.exitCode !== undefined || isTimelineHiddenTool(name)
+      ? null : event.diff ?? previous?.diff ?? null,
     durationMs:
       previous?.startedAt !== null && previous?.startedAt !== undefined
         ? Math.max(0, now - previous.startedAt)

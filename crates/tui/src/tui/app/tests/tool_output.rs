@@ -1,4 +1,6 @@
 use super::*;
+#[path = "tool_receipts.rs"]
+mod tool_receipts;
 
 fn lines() -> String {
     let mut output = String::from("COMPILER_START\n");
@@ -28,6 +30,7 @@ fn append(host: &Host, call: &str, output: String, failed: bool) {
                 output,
                 is_error: failed,
                 cancelled: false,
+                exit_code: None,
                 truncated: false,
                 documents: Vec::new(),
                 recordings: Vec::new(),
@@ -544,6 +547,7 @@ async fn unpaired_legacy_inline_results_remain_inline_only() {
         output: lines(),
         is_error: true,
         cancelled: false,
+        exit_code: None,
         truncated: false,
         documents: Vec::new(),
         recordings: Vec::new(),

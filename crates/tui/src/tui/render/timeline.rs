@@ -28,6 +28,41 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
     if area.width < 44 || area.height < 8 {
         return small(frame);
     }
+    if let Some(menu) = &review.actions {
+        if !review.can_search() || !review.page.complete() || review.screen != Some(area.as_size())
+        {
+            return small(frame);
+        }
+        let title = if menu.query.is_empty() {
+            "Message actions · Search actions".to_string()
+        } else {
+            format!("Search actions · {}", menu.query)
+        };
+        let block = modal_block(title, theme.accent, &theme);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let mut lines = Vec::with_capacity(6);
+        for (i, action) in menu.matches().enumerate() {
+            lines.push(if menu.index == i {
+                Line::styled(
+                    format!("› {}", action.label()),
+                    Style::new().fg(theme.accent),
+                )
+            } else {
+                Line::styled(format!("  {}", action.label()), theme.base())
+            });
+        }
+        if lines.is_empty() {
+            lines.push(Line::styled("No matching actions", theme.muted_style()));
+        }
+        lines.resize(5, Line::default());
+        lines.push(Line::styled(
+            "↑↓ Select · Enter Open · Esc Back",
+            theme.muted_style(),
+        ));
+        frame.render_widget(Paragraph::new(lines), inner);
+        return Some(review.page.clone());
+    }
     if let Some(rewind) = &review.rewind {
         return match rewind {
             Rewind::Checking(_) => {
@@ -63,7 +98,12 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
         let preview = picker.preview.as_ref()?;
         format!("Fork before prompt #{}?", preview.number)
     } else {
-        format!("Timeline · Prompt {}", review.source.index + 1)
+        let hint = if review.can_search() && page.complete() {
+            " · / Actions"
+        } else {
+            ""
+        };
+        format!("Timeline · Prompt {}{hint}", review.source.index + 1)
     };
     let block = modal_block(title, theme.accent, &theme);
     let inner = block.inner(area);

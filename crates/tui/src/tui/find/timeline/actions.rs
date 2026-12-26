@@ -1,0 +1,122 @@
+//! A filter over the existing actions on a fully read prompt. Text entered
+//! here is never interpreted as the underlying preview's shortcuts.
+use super::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Review};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::tui) enum Action {
+    Jump,
+    Copy,
+    Fork,
+    Undo,
+    Rewind,
+}
+
+impl Action {
+    pub(in crate::tui) fn label(self) -> &'static str {
+        match self {
+            Self::Jump => "Jump to prompt",
+            Self::Copy => "Review prompt for copying",
+            Self::Fork => "Fork before prompt",
+            Self::Undo => "Review turn undo",
+            Self::Rewind => "Review permanent rewind",
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(in crate::tui) struct Menu {
+    pub(in crate::tui) query: String,
+    pub(in crate::tui) index: usize,
+}
+
+impl Menu {
+    pub(in crate::tui) fn matches(&self) -> impl Iterator<Item = Action> + '_ {
+        let query = self.query.trim().to_ascii_lowercase();
+        [
+            Action::Jump,
+            Action::Copy,
+            Action::Fork,
+            Action::Undo,
+            Action::Rewind,
+        ]
+        .into_iter()
+        .filter(move |action| action.label().to_ascii_lowercase().contains(&query))
+    }
+
+    fn edit(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char(c)
+                if (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+                    && (c.is_ascii_graphic() || c == ' ')
+                    && self.query.len() < 20 =>
+            {
+                self.query.push(c);
+                self.index = 0;
+            }
+            KeyCode::Backspace if key.modifiers.is_empty() => {
+                self.query.pop();
+                self.index = 0;
+            }
+            KeyCode::Up if key.modifiers.is_empty() => self.index = self.index.saturating_sub(1),
+            KeyCode::Down if key.modifiers.is_empty() => {
+                self.index = (self.index + 1).min(self.matches().count().saturating_sub(1));
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(in crate::tui) enum Route {
+    Shortcut,
+    Consumed,
+    Choose(Action),
+}
+
+impl Review {
+    pub(in crate::tui) fn can_search(&self) -> bool {
+        self.source.message.is_some()
+            && self.fork.is_none()
+            && self.rewind.is_none()
+            && !self.paste_blocked
+    }
+
+    pub(in crate::tui) fn filter_key(&mut self, key: KeyEvent) -> Route {
+        let ready = self.visible && self.page.complete() && self.can_search();
+        let Some(menu) = &mut self.actions else {
+            if key.code != KeyCode::Char('/') || !key.modifiers.is_empty() {
+                return Route::Shortcut;
+            }
+            if ready && key.kind == KeyEventKind::Press {
+                self.actions = Some(Menu::default());
+                self.visible = false;
+            }
+            return Route::Consumed;
+        };
+        if key.kind != KeyEventKind::Press {
+            return Route::Consumed;
+        }
+        if key.modifiers.is_empty() && key.code == KeyCode::Enter {
+            let chosen = menu.matches().nth(menu.index);
+            if let Some(action) = chosen.filter(|_| ready) {
+                self.actions = None;
+                // Copy only returns to the full prompt. Ctrl+Y must be
+                // pressed there, after that preview has been painted.
+                if action != Action::Copy {
+                    return Route::Choose(action);
+                }
+                self.visible = false;
+            }
+        } else {
+            if key.modifiers.is_empty() && matches!(key.code, KeyCode::Esc | KeyCode::Tab)
+                || key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Char('c' | 'C'))
+            {
+                self.actions = None;
+            } else {
+                menu.edit(key);
+            }
+            self.visible = false;
+        }
+        Route::Consumed
+    }
+}

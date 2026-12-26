@@ -35,6 +35,12 @@ export function revealNotifiedWorkbench(): Promise<void> {
   return invoke('reveal_notified_workbench');
 }
 
+/** Only the bounded count can leave the workbench. Zero clears the indicator. */
+export async function setTaskbarAttention(count: number): Promise<void> {
+  if (!Number.isSafeInteger(count) || count < 0 || count > 99) return;
+  return invoke<void>('set_taskbar_attention', { count });
+}
+
 export interface ChatWindowTarget {
   sessionId: string;
   workspacePath: string;
@@ -271,6 +277,8 @@ export type MessagePart =
       is_error: boolean;
       /** Native cancellation is also an error for provider compatibility. */
       cancelled?: boolean;
+      /** A foreground Bash process can exit nonzero on a successful tool call. */
+      exit_code?: number;
       truncated: boolean;
       /** T75: additive image attachments; omitted by the host when empty. */
       images?: ToolResultImage[];
@@ -665,7 +673,7 @@ export interface MoveTargets {
 export interface WorktreeInfo {
   /** Final path component (for example `main` or `fix-login`). */
   name: string;
-  /** Canonical absolute path (`/` separators); pass back to `open_workspace` / `remove_worktree`. */
+  /** Canonical absolute path (`/` separators) for `open_worktree` or `remove_worktree`. */
   path: string;
   /** Short branch name (`main`, `truongcode/fix-login`), or `null` when detached. */
   branch: string | null;
@@ -688,6 +696,8 @@ export interface WorktreeInfo {
  * local branches usable as a create base.
  */
 export interface WorktreeList {
+  /** Single-use native inventory receipt. A path by itself never authorizes a checkout switch. */
+  review_id?: string;
   repo_root: string;
   repo_name: string;
   /** App-managed parent folder for new worktrees (`${data_dir}/worktrees/<repo-hash>`). */
@@ -1390,6 +1400,8 @@ export type AgentEvent =
       output: string;
       is_error: boolean;
       cancelled?: boolean;
+      /** Mirrors the optional saved tool_result field. */
+      exit_code?: number;
       truncated: boolean;
       diff?: string;
       /** T75: additive tool-result images for live rendering; omitted when empty. */
@@ -3945,6 +3957,14 @@ export function openWorkspace(path: string): Promise<WorkspaceSnapshot> {
  */
 export function listWorktrees(): Promise<WorktreeList> {
   return invoke<WorktreeList>('list_worktrees');
+}
+
+/** Keep a checkout selection separate from the unrestricted user folder picker. */
+export async function openWorktree(path: string, expectedWorkspace: string, reviewId?: string): Promise<WorkspaceSnapshot> {
+  if (!validNativeTicket(reviewId) || !path || !expectedWorkspace || path === expectedWorkspace) {
+    throw Error('This checkout changed or is no longer available. Refresh worktrees and try again.');
+  }
+  return invoke<WorkspaceSnapshot>('open_worktree', { path, expectedWorkspace, reviewId });
 }
 
 /** Host-verified physical checkout. Paths alone can be reused after removal. */

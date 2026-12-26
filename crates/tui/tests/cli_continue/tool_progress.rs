@@ -37,6 +37,7 @@ async fn shell_run(code: u32, spill: bool, format: &[&str]) -> Output {
         .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == "local_shell")
         .expect("shell observation");
     assert_eq!(result["is_error"], false);
+    assert!(result.get("exit_code").is_none());
     let receipt = result["content"].as_str().unwrap();
     assert!(receipt.contains("PRIVATE_REPORT"));
     assert!(receipt.contains(&format!("Exit code: {spoof}")));

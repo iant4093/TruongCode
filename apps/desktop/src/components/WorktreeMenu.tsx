@@ -1,7 +1,7 @@
 // T37 new-thread worktree picker: a compact popover anchored to the composer's
 // project/location row. It lists the main checkout and every linked worktree
 // (current marked with a check), lets the user switch the workspace to an
-// existing worktree through the normal open_workspace flow, and creates +
+// existing worktree through the reviewed checkout flow, and creates +
 // opens a new worktree (`truongcode/<name>`) in one step. A non-Git workspace
 // shows the quiet `Not a git repository.` state instead of a broken form.
 //
@@ -20,6 +20,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import type { WorktreeList } from '../contract';
+import { checkoutRowText } from '../lib/paletteWorktrees';
 import { useProjectMenuNavigation } from '../lib/projectMenuNavigation';
 import { placePopover } from '../lib/popover';
 import {
@@ -27,7 +28,6 @@ import {
   isNotGitRepository,
   validateWorktreeName,
   worktreeBadges,
-  worktreeBranchLabel,
   worktreeBranchName,
   worktreeCanOpen,
   worktreeCountLabel,
@@ -184,6 +184,7 @@ export function WorktreeMenu({
   const formError = selection.error ?? localError ?? createError;
   const nonGit = isNotGitRepository(error);
   const loaded = list !== null && !nonGit;
+  const rowText = checkoutRowText(list);
   const initialLoading = loading && list === null && error === null;
   const branchPreview = worktreeBranchName(name.trim().length > 0 ? name.trim() : '<name>');
   const menuHint = `Creates ${branchPreview} ${
@@ -385,13 +386,14 @@ export function WorktreeMenu({
             tabIndex={-1}
             {...navigation}>
             {list.worktrees.map((info) => {
+              const { branch, location, action } = rowText(info);
               const current = info.is_current;
               const canOpen = worktreeCanOpen(info);
               const disabled = current || loading || switchLocked || busy !== null || !canOpen;
               const badges = worktreeBadges(info);
               const title = current
-                ? `Current worktree · ${worktreeBranchLabel(info)} · ${info.path}`
-                : `${worktreeBranchLabel(info)} · ${info.path}`;
+                ? `Current worktree · ${branch} · ${info.path}`
+                : `${branch} · ${info.path}`;
               return (
                 <button
                   key={info.path}
@@ -402,10 +404,10 @@ export function WorktreeMenu({
                   aria-current={current ? 'true' : undefined}
                   aria-label={
                     current
-                      ? `Current worktree ${info.name}`
+                      ? `Current worktree ${action}`
                       : info.prunable
-                        ? `Worktree ${info.name} (folder missing)`
-                        : `Open worktree ${info.name}`
+                        ? `Worktree ${action} (folder missing)`
+                        : `Open worktree ${action}`
                   }
                   title={title}
                   disabled={disabled}
@@ -420,7 +422,7 @@ export function WorktreeMenu({
                   </span>
                   <span className="project-menu-item-copy">
                     <span className="project-menu-name-row">
-                      <span className="project-menu-name">{info.name}</span>
+                      <span className="project-menu-name">{location}</span>
                       {badges
                         .filter((badge) => badge !== 'Current')
                         .map((badge) => (
@@ -438,7 +440,7 @@ export function WorktreeMenu({
                         )}
                       </span>
                     </span>
-                    <span className="worktree-menu-branch mono">{worktreeBranchLabel(info)}</span>
+                    <span className="worktree-menu-branch mono">{branch}</span>
                     <span className="project-menu-path mono" title={info.path}>
                       {compactWorktreePath(info.path)}
                     </span>

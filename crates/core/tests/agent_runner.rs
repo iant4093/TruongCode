@@ -3088,6 +3088,7 @@ async fn cancelled_mid_stream_persists_partial_message_synthetic_result_and_keep
             output: "Cancelled by user".into(),
             is_error: true,
             cancelled: true,
+            exit_code: None,
             truncated: false,
             images: Vec::new(),
             documents: Vec::new(),
@@ -3256,6 +3257,7 @@ async fn cancelled_during_tool_execution_synthesizes_result_and_ends_cancelled()
             output: "Cancelled by user".into(),
             is_error: true,
             cancelled: true,
+            exit_code: None,
             truncated: false,
             images: Vec::new(),
             documents: Vec::new(),
@@ -7750,5 +7752,28 @@ async fn shell_exit_code_uses_only_typed_process_metadata_even_after_spill() {
             })
             .collect::<Vec<_>>();
         assert_eq!(events, [expected]);
+        let receipts = h
+            .messages()
+            .into_iter()
+            .flat_map(|m| m.parts)
+            .filter_map(|part| match part {
+                MessagePart::ToolResult {
+                    call_id,
+                    name: tool_name,
+                    is_error,
+                    cancelled,
+                    exit_code,
+                    truncated,
+                    ..
+                } if call_id == "job" => {
+                    assert_eq!(tool_name, name);
+                    assert!(!is_error && !cancelled);
+                    assert_eq!(truncated, large);
+                    Some(exit_code)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(receipts, [expected]);
     }
 }

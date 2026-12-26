@@ -79,6 +79,7 @@ impl Source {
         card.name.hash(&mut stamp);
         std::mem::discriminant(&card.status).hash(&mut stamp);
         card.is_error.hash(&mut stamp);
+        card.exit_code.hash(&mut stamp);
         card.truncated.hash(&mut stamp);
         card.argument_label.hash(&mut stamp);
         card.expanded.hash(&mut stamp);

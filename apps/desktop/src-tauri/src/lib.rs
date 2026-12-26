@@ -28,6 +28,7 @@ mod activity;
 pub mod app;
 mod artifacts;
 pub mod attachments;
+mod attention;
 pub mod bridge;
 pub mod browser;
 pub mod browser_diag;
@@ -298,6 +299,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// bypassing RunEvent::Exit. Both paths need to revoke remote access and
 /// reap shells and child webviews before the process disappears.
 async fn shutdown_desktop<R: tauri::Runtime>(handle: &tauri::AppHandle<R>, runtime: &AppRuntime) {
+    attention::clear(handle, true);
     if let Some(remote) = handle.try_state::<Arc<RemoteControl>>() {
         remote.shutdown().await;
     }
@@ -360,6 +362,7 @@ fn create_main_window<R: tauri::Runtime>(
     let window = builder
         .on_page_load(|window, load| {
             if matches!(load.event(), tauri::webview::PageLoadEvent::Started) {
+                attention::clear(window.app_handle(), false);
                 dictation::cancel(window.app_handle());
                 chat_window::disconnect(window.app_handle());
                 settings_window::disconnect(window.app_handle());
@@ -379,6 +382,7 @@ fn create_main_window<R: tauri::Runtime>(
         dictation::window_event(&handle, event);
         if matches!(event, tauri::WindowEvent::Destroyed) {
             trace_window("destroyed");
+            attention::clear(&handle, false);
             chat_window::disconnect(&handle);
             settings_window::disconnect(&handle);
             mcp_view::disconnect(&handle);
@@ -414,6 +418,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .manage(chat_window::Bridge::default())
         .manage(settings_window::Bridge::default())
         .manage(dictation::Sessions::default())
+        .manage(attention::Attention::default())
         .invoke_handler(settings_window::scoped(tauri::generate_handler![
             dictation::begin_dictation,
             dictation::end_dictation,
@@ -429,6 +434,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             settings_window::settings_window_action,
             settings_window::settings_window_control,
             system_tray::set_close_to_tray,
+            attention::set_taskbar_attention,
             commands::reveal_notified_workbench,
             bootstrap,
             reload_workspace,
@@ -594,6 +600,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::cancel_model_setup,
             set_agent,
             open_workspace,
+            commands::open_worktree,
             get_setup_info,
             discover_custom_models,
             complete_setup,

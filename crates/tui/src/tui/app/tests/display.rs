@@ -1,5 +1,7 @@
 use super::*;
 use crate::tui::display::Setting;
+#[path = "live_activity.rs"]
+mod live_activity;
 
 pub(super) async fn press(host: &mut Host, code: KeyCode) {
     host.handle_terminal_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))

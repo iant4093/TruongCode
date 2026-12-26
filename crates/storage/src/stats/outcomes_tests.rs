@@ -330,3 +330,79 @@ fn rejected_labels_share_one_bucket_and_a_damaged_result_stays_unverified() {
     let json = serde_json::to_string(&report).unwrap();
     assert!(!json.contains("unsafe") && !json.contains("[2J") && !json.contains("reuse"));
 }
+
+#[test]
+fn process_status_counts_only_paired_shell_receipts_and_survives_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stats.db");
+    let db = SqliteRepository::open(&path).unwrap();
+    let owner = db.create_session(&NewSession::new("/p", "m")).unwrap().id;
+    let mut parts = vec![];
+    for (id, code, failed) in [
+        ("legacy", None, false),
+        ("ok", Some(0), false),
+        ("status", Some(23), false),
+        ("nt", Some(0xc000_013a), false),
+        ("max", Some(u32::MAX), false),
+        ("tool", Some(0), true),
+    ] {
+        let mut part =
+            MessagePart::tool_result(id, "bash", "Exit code: 99", failed, id == "status");
+        let MessagePart::ToolResult { exit_code, .. } = &mut part else {
+            unreachable!()
+        };
+        *exit_code = code;
+        parts.push((call(id, "bash"), part));
+    }
+    let (calls, mut results): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+    results.reverse();
+    append(&db, owner, Role::Assistant, calls, 11);
+    append(&db, owner, Role::Tool, results.clone(), 13);
+    drop(db);
+    let db = SqliteRepository::open(&path).unwrap();
+    assert_eq!(db.load_messages(owner).unwrap()[1].parts, results);
+    let report = read_stats(&path, None, 11, 12).unwrap();
+    assert_eq!(report.tool_outcomes.by_tool["bash"], counts(2, 4, 0));
+    assert_eq!(report.tool_outcomes.totals, counts(2, 4, 0));
+    assert_eq!(read_stats(&path, None, 12, 15).unwrap().tool_calls, 0);
+}
+
+#[test]
+fn invalid_foreign_or_cancelled_codes_never_invent_a_failed_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stats.db");
+    let db = SqliteRepository::open(&path).unwrap();
+    let owner = db.create_session(&NewSession::new("/p", "m")).unwrap().id;
+    let raw = Connection::open(&path).unwrap();
+    for (id, name, code, cancelled) in [
+        ("negative", "bash", json!(-1), false),
+        ("large", "bash", json!(4294967296u64), false),
+        ("text", "bash", json!("23"), false),
+        ("real", "bash", json!(0.5), false),
+        ("bool", "bash", json!(true), false),
+        ("read", "read", json!(23), false),
+        ("stopped", "bash", json!(23), true),
+    ] {
+        append(&db, owner, Role::Assistant, vec![call(id, name)], 7);
+        let part = if cancelled {
+            MessagePart::cancelled_tool_result(id, name, "stopped")
+        } else {
+            result(id, name, false)
+        };
+        let msg = append(&db, owner, Role::Tool, vec![part], 9);
+        raw.execute(
+            "UPDATE message_parts SET payload_json=json_patch(payload_json,?1) WHERE message_id=?2",
+            [json!({"exit_code":code}).to_string(), msg.to_string()],
+        )
+        .unwrap();
+    }
+    let report = read_stats(&path, None, 7, 8).unwrap();
+    assert_eq!(report.tool_outcomes.by_tool["read"], counts(1, 0, 0));
+    assert_eq!(
+        report.tool_outcomes.by_tool["bash"],
+        ToolCounts {
+            cancelled: 1,
+            ..counts(0, 0, 5)
+        }
+    );
+}

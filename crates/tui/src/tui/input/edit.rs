@@ -135,12 +135,10 @@ impl AppState {
                 self.composer.select_buffer_edge(key.code == End)
             }
             Left | Right if alt || ctrl || (extend && mods.is_empty()) => {
-                self.composer
-                    .horizontal(key.code == Right, alt || ctrl, extend);
+                self.move_prompt(key.code == Right, alt || ctrl, extend);
             }
             Char('f' | 'F' | 'b' | 'B') if alt => {
-                self.composer
-                    .horizontal(matches!(key.code, Char('f' | 'F')), true, extend);
+                self.move_prompt(matches!(key.code, Char('f' | 'F')), true, extend);
             }
             Up | Down if mods.is_empty() && extend => {
                 self.vertical(key.code == Down, true);

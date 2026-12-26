@@ -894,8 +894,14 @@ fn draw_chat(
         if let Some(hit) = modals.status.directory {
             state.bind_directory(frame.area().as_size(), hit, prior_directory);
         }
-        if let Some(hit) = modals.status.latest {
-            state.bind_latest(frame.area().as_size(), hit, prior_latest);
+        let links = modals.status.activity;
+        if modals.status.latest.is_some() || links.workers.is_some() || links.shells.is_some() {
+            state.bind_latest(
+                frame.area().as_size(),
+                modals.status.latest.unwrap_or_default(),
+                links,
+                prior_latest,
+            );
         }
         if state.overlay.is_none() {
             if !viewport.activity_open {
@@ -1193,6 +1199,7 @@ fn workspace_label(name: &str) -> String {
 #[derive(Default)]
 struct StatusTargets {
     latest: Option<Rect>,
+    activity: super::display::ActivityLinks,
     directory: Option<Rect>,
 }
 
@@ -1410,6 +1417,41 @@ fn render_status(
         right.insert(scroll_at, Span::styled(label, style));
         right.insert(scroll_at + 1, Span::raw("  "));
     }
+    // The jump target is right-aligned. Insert before it only if the
+    // entire count fits without displacing controls or the mode label.
+    let mut activity = super::display::ActivityLinks::default();
+    let jobs = state.running_shells().map_or(0, |(_, count)| count);
+    for (label, count, slot, can_open) in [
+        (
+            "worker",
+            state.active_worker_count(),
+            &mut activity.workers,
+            state.worker_link(),
+        ),
+        ("shell", jobs, &mut activity.shells, jobs > 0),
+    ] {
+        if count == 0 {
+            continue;
+        }
+        let plural = if count == 1 { "" } else { "s" };
+        let text = format!("{count} {label}{plural}  ");
+        let occupied = right.iter().map(Span::width).sum::<usize>();
+        if occupied + text.len() + 24 > usize::from(area.width) {
+            continue;
+        }
+        let mut style = Style::new().fg(theme.secondary).bg(theme.surface);
+        if can_open && state.view.mouse_capture {
+            let suffix = right[scroll_at..].iter().map(Span::width).sum::<usize>();
+            *slot = Some(Rect::new(
+                area.right() - (suffix + text.len()) as u16,
+                area.y,
+                (text.len() - 2) as u16,
+                1,
+            ));
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        right.insert(scroll_at, Span::styled(text, style));
+    }
     let right_width = u16::try_from(right.iter().map(Span::width).sum::<usize>())
         .unwrap_or(u16::MAX)
         .min(area.width);
@@ -1486,6 +1528,7 @@ fn render_status(
     }
     StatusTargets {
         latest: hit,
+        activity,
         directory,
     }
 }
@@ -2093,13 +2136,19 @@ fn transcript_layout(
     let body_lines = |text: &str, width| message_body(state, text, width, theme);
     let mut index = 0;
     while index < total_entries {
-        let entry_index = index;
-        let entry = &state.transcript[index];
-        let is_last = index + 1 == total_entries;
         let compact = state.mini_replay.is_some();
         if !out.is_empty() && !compact {
             out.push(Line::default());
         }
+        let joined = state.join_live_shell(index, card_ranges.len());
+        if joined {
+            // Both entries keep their navigation anchors on the shell row.
+            starts.push(out.len());
+            index += 1;
+        }
+        let entry_index = index;
+        let entry = &state.transcript[index];
+        let is_last = index + 1 == total_entries;
         let group = if quiet {
             None
         } else {
@@ -2278,6 +2327,14 @@ fn transcript_layout(
                         width,
                         theme,
                     );
+                    if joined {
+                        const THOUGHT: &str = " · 1 thought";
+                        if let Some(line) = out.get_mut(start) {
+                            if line.width() + Span::raw(THOUGHT).width() <= width {
+                                line.spans.push(Span::styled(THOUGHT, theme.muted_style()));
+                            }
+                        }
+                    }
                     if card.status.has_result() && !card.output.is_empty() {
                         outputs.cards.push(OutputRow {
                             entry: entry_index,
@@ -2508,6 +2565,35 @@ fn render_tool_card(
             label
         }
         ToolStatus::Completed if worker => " · Worker active".to_owned(),
+        ToolStatus::Error | ToolStatus::Completed if card.exit_code.is_some() => {
+            let code = card.exit_code.unwrap_or_default();
+            let status = if code == 0 {
+                format!(" · exit {code}")
+            } else {
+                format!(" · failed · exit {code}")
+            };
+            let elapsed = card
+                .elapsed_ms(now)
+                .map(|ms| format!(" · {:.1}s", ms as f64 / 1000.0))
+                .unwrap_or_default();
+            let room = width.saturating_sub(prefix + 4);
+            if Span::raw(status.as_str()).width() > room {
+                let compact = format!(" · exit {code}");
+                if Span::raw(compact.as_str()).width() <= room {
+                    compact
+                } else if code == 0 {
+                    " · done".to_owned()
+                } else {
+                    " · failed".to_owned()
+                }
+            } else if Span::raw(status.as_str()).width() + Span::raw(elapsed.as_str()).width()
+                <= room
+            {
+                status + &elapsed
+            } else {
+                status
+            }
+        }
         ToolStatus::Completed => match card.elapsed_ms(now) {
             Some(ms) => format!(" · {:.1}s", ms as f64 / 1000.0),
             None => String::new(),
@@ -2750,11 +2836,15 @@ fn composer_height(state: &AppState, width: u16) -> u16 {
     if compact_prompt(state) {
         return visible as u16;
     }
-    let file_rows = state
-        .pending_files
-        .iter()
-        .len()
-        .div_ceil(file_columns(inner));
+    let file_rows = if state.inline_attachments(inner) {
+        0
+    } else {
+        state
+            .pending_files
+            .iter()
+            .len()
+            .div_ceil(file_columns(inner))
+    };
     let queued_rows = state.queued().map_or(0, |queue| queue.len().min(2));
     u16::try_from(visible + 2 + file_rows + queued_rows).unwrap_or(u16::MAX)
 }
@@ -2814,7 +2904,7 @@ fn render_composer(
                 focused,
             );
         }
-        if !state.composer.is_empty() {
+        if !state.composer.is_empty() || state.inline_attachments(usize::from(area.width)) {
             return composer::draw(frame, area, state, theme, focused);
         }
         let placeholder = if state.busy {
@@ -2979,7 +3069,8 @@ fn render_composer(
             inner.y += 1;
         }
     }
-    if state.has_files() && inner.height > 1 {
+    let inline = state.inline_attachments(usize::from(inner.width));
+    if state.has_files() && !inline && inner.height > 1 {
         let files: Vec<_> = state.file_labels().collect();
         let width = usize::from(inner.width);
         let columns = file_columns(width).min(files.len()).max(1);
@@ -3034,7 +3125,7 @@ fn render_composer(
             inner.y += 1;
         }
     }
-    if !state.composer.is_empty() {
+    if !state.composer.is_empty() || inline {
         return composer::draw(frame, inner, state, theme, focused);
     }
     let input_style = theme.muted_style().add_modifier(Modifier::ITALIC);

@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { setTaskbarAttention } from '../contract';
 import { draftStorageKey, saveDrafts } from '../lib/drafts';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
@@ -68,6 +69,7 @@ beforeEach(() => {
           busy: running.includes(displayed.id), messages: [userMessage(MESSAGE_ID, 'Request', NOW, displayed.id)] });
       }
       case 'get_home_overview': return { workspace_path: '/work/demo', sessions: [], projects: [] };
+      case 'set_close_to_tray': case 'set_taskbar_attention': return;
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
       case 'list_projects': case 'list_empty_sessions':
       case 'pending_questions': case 'pending_secret_requests': return [];
@@ -117,6 +119,41 @@ function status(label: string, kind?: string) {
 }
 
 describe('live tab activity', () => {
+  it('never transmits out-of-range or non-numeric indicators', async () => {
+    for (const count of [-1, 0.5, 100, Number.NaN, Infinity, '1' as unknown as number]) {
+      await setTaskbarAttention(count);
+    }
+    expect(host.invoke).not.toHaveBeenCalled();
+    await setTaskbarAttention(99);
+    await setTaskbarAttention(0);
+    expect(host.invoke.mock.calls).toEqual([
+      ['set_taskbar_attention', { count: 99 }], ['set_taskbar_attention', { count: 0 }],
+    ]);
+  });
+
+  it.each([false, true])('sends only a distinct count for approved alert categories and clears on read (top=%s)', async (top) => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32');
+    const counts = () => host.invoke.mock.calls.filter(([name]) => name === 'set_taskbar_attention')
+      .map(([, args]) => args);
+    await mount(top);
+    await emit(secret, 'secret-requested');
+    expect(counts()).toEqual([]);
+    await emit(ask, 'question-asked');
+    await emit(permission);
+    expect(counts()).toEqual([{ count: 1 }]);
+    await emit({ type: 'permission_resolved', request_id: 'approval', decision: 'deny' });
+    expect(counts()).toEqual([{ count: 1 }]);
+    await emit({ id: request.id, status: 'skipped' }, 'question-resolved');
+    await emit({ ...secret, status: 'skipped' }, 'secret-resolved');
+    expect(counts()).toEqual([{ count: 1 }, { count: 0 }]);
+    running = [second.id];
+    await finish('completed');
+    expect(counts().at(-1)).toEqual({ count: 1 });
+    await act(async () => tab('copy').click());
+    expect(counts().at(-1)).toEqual({ count: 0 });
+  });
+
   it.each([false, true])('attributes nested waiting requests and clears them without disclosing content (top=%s)', async (top) => {
     await mount(top);
     status('Turn running');

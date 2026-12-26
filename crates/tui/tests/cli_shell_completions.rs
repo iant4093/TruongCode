@@ -76,6 +76,10 @@ fn shell_scripts_cover_nested_commands_and_visible_flags_without_setup() {
         }
         for (scope, flags) in [
             ("/mcp/add/", &["--skills"][..]),
+            ("/auth/login/", &["--answer", "--profile", "--method"][..]),
+            ("/login/", &["--answer", "--profile", "--method"][..]),
+            ("/sessions/", &["--search-offset", "--match-offset"][..]),
+            ("/session/list/", &["--search-offset", "--match-offset"][..]),
             ("/mcp/skills/", &["--uri", "--file", "--json"][..]),
         ] {
             let section = &script[script.find(scope).unwrap()..];
@@ -421,7 +425,7 @@ fn bash_and_posix_helpers_complete_the_selected_command_only() {
         (
             "bash",
             "bash",
-            r#"COMP_WORDS=(opencode-rs session list --ma)
+            r#"COMP_WORDS=(opencode-rs session list --max)
 COMP_CWORD=3
 _opencode_rs
 printf '%s\n' "${COMPREPLY[@]}""#,
@@ -443,6 +447,14 @@ printf '%s\n' "${COMPREPLY[@]}""#,
         assert!(!output.contains("--model") && !output.contains("--header"));
         if name == "bash" {
             assert_eq!(output.trim(), "--max-count");
+            let mut matches = shell_lines(
+                shell,
+                &["--noprofile", "--norc", "-c"],
+                &script,
+                &query.replace("--max", "--ma"),
+            );
+            matches.sort();
+            assert_eq!(matches, ["--match-offset", "--max-count"]);
         }
     }
 }

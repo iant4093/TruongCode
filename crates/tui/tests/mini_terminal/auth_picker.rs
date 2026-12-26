@@ -256,3 +256,200 @@ fn profile_search_never_shows_or_selects_a_name_containing_another_saved_key() {
     assert_eq!(store.load().unwrap(), before);
     private_output(&pty);
 }
+
+#[test]
+fn login_answers_prompt_only_for_missing_fields_and_never_echo_typed_labels_or_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let store = paths.auth_store();
+    store
+        .save_profile("openai", "synthetic-hidden", KEY)
+        .unwrap();
+    store
+        .save_profile("other", "Work", "synthetic-hidden")
+        .unwrap();
+    store
+        .save_profile("openai", "Personal", "synthetic-old")
+        .unwrap();
+
+    let mut pty = launch(
+        root.path(),
+        &paths,
+        &["login", "openai", "--answer", "profile=Team"],
+    );
+    pty.wait("Action number or name");
+    pty.send(b"1\r");
+    pty.wait("API key for provider");
+    pty.send(b"synthetic-team\r");
+    wait_for_export_exit(&mut pty, 0);
+    assert_eq!(
+        store.load().unwrap().providers["openai"].active_profile(),
+        "Team"
+    );
+    assert!(!String::from_utf8_lossy(&pty.bytes).contains("Team"));
+    private_output(&pty);
+
+    let mut pty = launch(
+        root.path(),
+        &paths,
+        &["auth", "login", "openai", "--answer", "action=create"],
+    );
+    pty.wait("New profile name");
+    pty.send(b"\r");
+    pty.wait("Profile name required");
+    pty.wait("New profile name");
+    pty.send(b"AnotherTeam\r");
+    pty.wait("API key for provider");
+    pty.send(b"synthetic-extra\r");
+    wait_for_export_exit(&mut pty, 0);
+    assert_eq!(
+        store.load().unwrap().providers["openai"].active_profile(),
+        "AnotherTeam"
+    );
+    assert!(!String::from_utf8_lossy(&pty.bytes).contains("AnotherTeam"));
+    private_output(&pty);
+
+    let mut pty = launch(
+        root.path(),
+        &paths,
+        &["login", "openai", "--answer", "action=replace"],
+    );
+    pty.wait("Choose a profile number");
+    pty.send(b"per\r");
+    pty.wait("API key for provider");
+    pty.send(b"synthetic-new\r");
+    wait_for_export_exit(&mut pty, 0);
+    let saved = store.load().unwrap();
+    assert_eq!(saved.providers["openai"].active_profile(), "Personal");
+    assert!(saved.providers["openai"].api_key == "synthetic-new");
+    assert_eq!(saved.providers["openai"].profile_names().len(), 4);
+    private_output(&pty);
+}
+
+#[test]
+fn login_answers_cancel_and_reject_overlong_profile_input_without_prompting_for_a_key() {
+    for (answer, prompt, input) in [
+        ("profile=Team", "Action number or name", b"\x1b".to_vec()),
+        ("action=create", "New profile name", b"\x03".to_vec()),
+        (
+            "action=create",
+            "New profile name",
+            b"SecretLabel\r".to_vec(),
+        ),
+        (
+            "action=create",
+            "New profile name",
+            format!("{}\r", "x".repeat(65)).into_bytes(),
+        ),
+        (
+            "action=replace",
+            "Choose a profile number",
+            b"\x1b".to_vec(),
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let store = paths.auth_store();
+        store.save_api_key("openai", KEY).unwrap();
+        let before = store.load().unwrap();
+        let mut pty = launch(
+            root.path(),
+            &paths,
+            &["login", "openai", "--answer", answer],
+        );
+        pty.wait(prompt);
+        pty.send(&input);
+        wait_for_export_exit(&mut pty, 1);
+        assert_eq!(store.load().unwrap(), before);
+        let text = String::from_utf8_lossy(&pty.bytes);
+        assert!(!text.contains("API key for provider") && !text.contains("xxxx"));
+        assert!(!text.contains("SecretLabel"));
+        if input == b"SecretLabel\r" {
+            assert!(text.contains("public profile name"));
+        }
+        private_output(&pty);
+    }
+}
+
+#[test]
+fn login_answers_recheck_before_secret_entry_and_after_the_key_for_an_absent_provider() {
+    for case in ["catalog", "account", "late_catalog", "late_account"] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let store = paths.auth_store();
+        let mut pty = launch(
+            root.path(),
+            &paths,
+            &["login", "openai", "--answer", "action=create"],
+        );
+        pty.wait("New profile name");
+        let late = case.starts_with("late");
+        if late {
+            pty.send(b"PrivateLabel\r");
+            pty.wait("API key for provider");
+        }
+        if case.ends_with("catalog") {
+            fs::write(
+                root.path().join("catalog.toml"),
+                CATALOG.replace(":9/v1", ":8/v1"),
+            )
+            .unwrap();
+        } else {
+            store.save_profile("openai", "other", KEY).unwrap();
+        }
+        let before = store.load().unwrap();
+        pty.send(if late {
+            b"synthetic-late\r"
+        } else {
+            b"PrivateLabel\r"
+        });
+        wait_for_export_exit(&mut pty, 1);
+        assert_eq!(store.load().unwrap(), before);
+        let text = String::from_utf8_lossy(&pty.bytes);
+        assert!(text.contains("changed. Review it again."), "{case}");
+        assert_eq!(text.contains("API key for provider"), late);
+        assert!(!text.contains("PrivateLabel"));
+        private_output(&pty);
+    }
+}
+
+#[test]
+fn login_answers_never_recreate_a_removed_account_or_rotate_a_new_selection() {
+    for removed in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let store = paths.auth_store();
+        store.save_profile("openai", "PrivateLabel", KEY).unwrap();
+        let form = if removed {
+            &[
+                "--answer",
+                "action=replace",
+                "--answer",
+                "profile=PrivateLabel",
+            ][..]
+        } else {
+            &["--answer", "action=current"]
+        };
+        let mut pty = launch(
+            root.path(),
+            &paths,
+            &[&["auth", "login", "openai"][..], form].concat(),
+        );
+        pty.wait("API key for provider");
+        if removed {
+            assert!(store.remove_api_key("openai").unwrap());
+        } else {
+            store
+                .save_profile("openai", "OtherTeam", "synthetic-other")
+                .unwrap();
+        }
+        let before = store.load().unwrap();
+        pty.send(b"synthetic-late\r");
+        wait_for_export_exit(&mut pty, 1);
+        assert_eq!(store.load().unwrap(), before);
+        let text = String::from_utf8_lossy(&pty.bytes);
+        assert!(text.contains("changed. Review it again."));
+        assert!(!text.contains("PrivateLabel") && !text.contains("OtherTeam"));
+        private_output(&pty);
+    }
+}

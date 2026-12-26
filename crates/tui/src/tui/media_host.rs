@@ -101,6 +101,19 @@ impl Host {
         self.start_preview();
     }
 
+    /// Opening this confirmation never decodes or reads an attachment.
+    pub(super) fn review_staged_file(&mut self, session: Uuid, index: usize, batch: Uuid) {
+        if self.active_preview.is_none()
+            && self.active_clipboard.is_none()
+            && self.media_owner(session)
+            && self.primary_route_current()
+            && self.directory_owner()
+            && self.directory_policy_current()
+        {
+            self.state.review_staged_removal(session, index, batch);
+        }
+    }
+
     pub(super) fn media_action(&mut self, session: Uuid, action: MediaAction) {
         if !self.media_owner(session) {
             if self.state.session_id == Some(session) {
@@ -115,6 +128,9 @@ impl Host {
             MediaAction::Open { slash } => self.state.open_media(session, slash),
             MediaAction::Remove(approval)
                 if self.state.worker_parent.is_none()
+                    && self.wheel_owner(session)
+                    && self.directory_owner()
+                    && self.directory_policy_current()
                     && matches!(
                         &self.state.overlay, Overlay::Media(menu) if menu.session == session
                     ) =>
@@ -122,7 +138,8 @@ impl Host {
                 self.state.remove_media(approval)
             }
             MediaAction::Preview => {}
-            MediaAction::Remove(_) => return,
+            // Only a physical key with its matching composer frame can request this.
+            MediaAction::Remove(_) | MediaAction::ReviewStaged { .. } => return,
         }
         self.start_preview();
     }

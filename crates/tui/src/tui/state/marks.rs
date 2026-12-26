@@ -7,7 +7,9 @@ use std::{
     sync::{Arc, OnceLock, Weak},
 };
 
-use super::{AppState, Composer, NoticeKind, SteerDraft, UserShell};
+use super::{AppState, Composer, Effect, NoticeKind, SteerDraft, UserShell};
+use crate::tui::media::MediaAction;
+use uuid::Uuid;
 
 const MAX_MARKS: usize = 64;
 
@@ -30,6 +32,31 @@ enum Kind {
 struct Mark {
     span: Range<usize>,
     kind: Kind,
+}
+
+/// A source position per staged ordinal. The credential, attachment
+/// bytes and name never enter this journal or any of its undo copies.
+#[derive(Clone)]
+struct Anchors {
+    session: Uuid,
+    batch: Uuid,
+    // In display order, including when typing joins two labels.
+    points: Vec<Anchor>,
+    show_empty: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Anchor {
+    at: usize,
+    index: usize,
+}
+
+/// Several labels can occupy the same source boundary. Keep the count
+/// to the caret's right, independent of label length and wrapping.
+fn boundary(points: &[Anchor], at: usize, right: usize) -> usize {
+    let end = points.partition_point(|p| p.at <= at);
+    end.saturating_sub(right)
+        .max(points.partition_point(|p| p.at < at))
 }
 
 /// The queue stores text separately. Keep only the selected references needed
@@ -75,6 +102,7 @@ pub(super) struct Marks {
     // ordinary typing for a queue merge. Travels with the undo journal.
     pub(super) no_queue_merge: bool,
     entries: Vec<Mark>,
+    attachments: Option<Box<Anchors>>,
     expand_new_pastes: bool,
     // Only painted folds and multiline prompts need an identity. Do not
     // retain any draft characters in pointer targets or hash their contents.
@@ -168,6 +196,32 @@ impl Marks {
     /// Move untouched ranges with edits. Reveal a range as soon as its text
     /// changes, and forget file labels whose original selection was edited.
     pub(super) fn edit(&mut self, span: Range<usize>, inserted: usize) {
+        self.edit_at(span, inserted, 0);
+    }
+
+    pub(super) fn edit_at(&mut self, span: Range<usize>, inserted: usize, right: usize) -> usize {
+        let mut remaining = 0;
+        if let Some(anchors) = &mut self.attachments {
+            // Deleting across a marker leaves an ambiguous position.
+            // The staged bytes remain in their ordinary numbered strip.
+            if anchors
+                .points
+                .iter()
+                .any(|p| span.start < p.at && p.at < span.end)
+            {
+                self.attachments = None;
+            } else {
+                let pivot = boundary(
+                    &anchors.points,
+                    span.start,
+                    if span.is_empty() { right } else { 0 },
+                );
+                for point in &mut anchors.points[pivot..] {
+                    remaining += usize::from(point.at == span.end);
+                    point.at = point.at - span.len() + inserted;
+                }
+            }
+        }
         self.entries.retain_mut(|m| {
             if m.span.end <= span.start {
                 return true;
@@ -183,10 +237,15 @@ impl Marks {
             self.expand_new_pastes = false;
         }
         self.invalidate_projection();
+        remaining
     }
 
     pub(super) fn invalidate_projection(&mut self) {
         self.projection.take();
+    }
+
+    pub(super) fn forget_attachments(&mut self) {
+        self.attachments = None;
     }
 
     fn has_folded_paste(&self) -> bool {
@@ -212,19 +271,44 @@ impl Marks {
     }
 }
 
-/// Only folded paste labels differ from the source. Keep the map sparse
-/// even when the user pastes a full 64 KiB selection.
+/// Sparse display offsets. Attachment labels occupy no source characters.
+/// They never overlap or share a target with folded pastes.
+pub(in crate::tui) struct ProjectedFile {
+    pub(in crate::tui) label: Range<usize>,
+    pub(in crate::tui) source: usize,
+    pub(in crate::tui) index: usize,
+    pub(in crate::tui) right: usize,
+}
+
 pub(in crate::tui) struct Preview<'a> {
     pub(in crate::tui) chars: Cow<'a, [char]>,
     pub(super) cursor: usize,
     pub(in crate::tui) selected: Option<Range<usize>>,
     pub(in crate::tui) folds: Vec<(Range<usize>, Range<usize>)>,
+    pub(in crate::tui) attachments: Vec<ProjectedFile>,
 }
 
 impl Preview<'_> {
+    pub(in crate::tui) fn label_right(&self, offset: usize, forward: bool) -> usize {
+        self.attachments
+            .iter()
+            .find(|file| file.label.start <= offset && offset <= file.label.end)
+            .map_or(0, |file| {
+                file.right
+                    + usize::from(
+                        offset == file.label.start || (!forward && offset < file.label.end),
+                    )
+            })
+    }
+
     /// A folded annotation can cover several wrapped rows. Move across it
     /// in the requested direction instead of sticking to the nearest edge.
-    pub(super) fn source_offset(&self, offset: usize, forward: bool) -> usize {
+    pub(in crate::tui) fn source_offset(&self, offset: usize, forward: bool) -> usize {
+        for file in self.attachments.iter().rev() {
+            if offset >= file.label.start {
+                return file.source + offset.saturating_sub(file.label.end);
+            }
+        }
         for (label, source) in self.folds.iter().rev() {
             if offset >= label.end {
                 return offset - label.end + source.end;
@@ -324,6 +408,25 @@ impl Composer {
     }
     pub(in crate::tui) fn plain_queue_input(&self) -> bool {
         self.plain_origin() && self.marks.entries.is_empty()
+    }
+
+    pub(in crate::tui) fn attachment_right(&self) -> usize {
+        self.edit.selection.right
+    }
+
+    pub(super) fn before_attachments(&mut self) {
+        self.edit.selection.right = self.marks.attachments.as_ref().map_or(0, |marks| {
+            marks
+                .points
+                .iter()
+                .filter(|point| point.at == self.cursor)
+                .count()
+        });
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn has_staged_positions(&self) -> bool {
+        self.marks.attachments.is_some()
     }
 
     /// Earlier plain filename tokens may remain in the draft when choosing
@@ -534,6 +637,7 @@ impl Composer {
             cursor: self.cursor,
             selected: self.selection(),
             folds: Vec::new(),
+            attachments: Vec::new(),
         };
         if !fold || !self.marks.has_folded_paste() || self.command_prefix() {
             return preview;
@@ -581,6 +685,164 @@ impl Composer {
 }
 
 impl AppState {
+    /// Called only by the two successful local append paths. A command
+    /// consumes its own text, so those labels precede the next typed draft.
+    pub(in crate::tui) fn staged_append(&mut self, session: Uuid, previous: Uuid, command: bool) {
+        let old = self.composer.marks.attachments.take();
+        if command {
+            self.composer.clear();
+        }
+        self.composer.finish_typing();
+        self.composer.marks.invalidate_projection();
+        let batch = self.pending_files.batch_id();
+        let count = self.pending_files.iter().len();
+        if self.session_id != Some(session)
+            || batch.is_nil()
+            || batch == previous
+            || count == 0
+            || !self.composer.plain_queue_input()
+            || self.composer.command_prefix()
+        {
+            return;
+        }
+        let mut points = if count == 1 {
+            Vec::new()
+        } else if let Some(mut old) = old.filter(|old| {
+            old.session == session && old.batch == previous && old.points.len() + 1 == count
+        }) {
+            if command {
+                for point in &mut old.points {
+                    point.at = 0;
+                }
+            }
+            old.points
+        } else {
+            return;
+        };
+        let at = self.composer.cursor;
+        let pivot = boundary(&points, at, self.composer.attachment_right());
+        points.insert(
+            pivot,
+            Anchor {
+                at,
+                index: count - 1,
+            },
+        );
+        self.composer.marks.attachments = Some(Box::new(Anchors {
+            session,
+            batch,
+            points,
+            show_empty: !command,
+        }));
+    }
+
+    fn staged_positions(&self, width: usize) -> Option<&[Anchor]> {
+        let marks = self.composer.marks.attachments.as_ref()?;
+        (width >= 12
+            && self.session_id == Some(marks.session)
+            && marks.batch == self.pending_files.batch_id()
+            && self.pending_files.iter().len() == marks.points.len()
+            && self.tab_idle()
+            && self.worker_parent.is_none()
+            && !self.view.image_previews
+            && self.overlay.is_none()
+            && (marks.show_empty || !self.composer.is_empty())
+            && self.composer.plain_queue_input()
+            && !self.composer.command_prefix()
+            && self
+                .composer
+                .valid_anchors(&marks.points.iter().map(|p| p.at).collect::<Vec<_>>()))
+        .then_some(&marks.points)
+    }
+
+    pub(in crate::tui) fn inline_attachments(&self, width: usize) -> bool {
+        self.staged_positions(width).is_some()
+    }
+
+    pub(super) fn project_attachments(&self, width: usize, preview: &mut Preview<'_>) {
+        let Some(positions) = self.staged_positions(width) else {
+            return;
+        };
+        // Keep ordinal and provider part order independent of caret order.
+        let kinds: Vec<_> = self.file_labels().map(|(kind, _)| kind).collect();
+        let caret = boundary(
+            positions,
+            self.composer.cursor,
+            self.composer.attachment_right(),
+        );
+        let mut chars = Vec::with_capacity(preview.chars.len() + positions.len() * 12);
+        let mut prev = 0;
+        for (slot, &Anchor { at, index }) in positions.iter().enumerate() {
+            chars.extend_from_slice(&preview.chars[prev..at]);
+            let start = chars.len();
+            let kind = match kinds[index] {
+                "image" => "Image",
+                "PDF" => "PDF",
+                "audio" => "Audio",
+                "video" => "Video",
+                _ => "File",
+            };
+            chars.extend(format!("[{kind} {}]", index + 1).chars());
+            if slot < caret {
+                preview.cursor += chars.len() - start;
+            }
+            preview.attachments.push(ProjectedFile {
+                label: start..chars.len(),
+                source: at,
+                index,
+                right: positions.partition_point(|p| p.at <= at) - slot - 1,
+            });
+            prev = at;
+        }
+        chars.extend_from_slice(&preview.chars[prev..]);
+        preview.chars = Cow::Owned(chars);
+    }
+
+    pub(in crate::tui) fn adjacent_attachment(&self, forward: bool) -> Option<usize> {
+        let points = self.staged_positions(self.composer_width)?;
+        let pivot = boundary(
+            points,
+            self.composer.cursor,
+            self.composer.attachment_right(),
+        );
+        let item = points.get(if forward {
+            pivot
+        } else {
+            pivot.checked_sub(1)?
+        })?;
+        (item.at == self.composer.cursor).then_some(item.index)
+    }
+
+    pub(in crate::tui) fn review_adjacent_attachment(&self, forward: bool) -> Option<Vec<Effect>> {
+        let index = self.adjacent_attachment(forward)?;
+        Some(vec![Effect::Media {
+            session: self.session_id?,
+            action: MediaAction::ReviewStaged {
+                index,
+                batch: self.pending_files.batch_id(),
+                forward,
+            },
+        }])
+    }
+
+    pub(in crate::tui) fn move_prompt(&mut self, forward: bool, word: bool, extend: bool) {
+        let active = self.inline_attachments(self.composer_width);
+        if !word && self.adjacent_attachment(forward).is_some() {
+            let right = self.composer.attachment_right();
+            self.composer.place(self.composer.cursor, extend);
+            self.composer.edit.selection.right = if forward {
+                right.saturating_sub(1)
+            } else {
+                right + 1
+            };
+            return;
+        }
+        self.composer.horizontal(forward, word, extend);
+        if active && forward {
+            self.composer.before_attachments();
+        }
+    }
+
     pub(in crate::tui) fn note_workspace_path(&mut self, start: usize, path: &str) {
         if self.has_fast_prefix() && path.contains('@') {
             self.composer.add_file_mark(start, path, false);

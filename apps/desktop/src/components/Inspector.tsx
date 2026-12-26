@@ -35,6 +35,8 @@ import {
 } from '../lib/lspDiagnostic';
 import type { TodoSummary } from '../lib/todos';
 import { formatDuration, summarizeToolCall } from '../lib/format';
+import { timelineTargets } from '../lib/toolChange';
+import { readRequestLabel } from '../lib/toolRead';
 import { toolStatusLabel, toolStatusTone } from '../lib/view';
 import { DiffView } from './DiffView';
 import { InspectorFind, type InspectorTextActions } from './InspectorFind';
@@ -196,6 +198,7 @@ export interface InspectorProps {
   open: boolean;
   below?: boolean;
   tool: ToolStepView | null;
+  showReadRequests?: boolean;
   textActions?: InspectorTextActions;
   todos: readonly TodoItem[];
   todoSummary?: TodoSummary;
@@ -207,7 +210,7 @@ export interface InspectorProps {
 }
 
 function InspectorImpl({
-  open, below, tool, textActions, todos, todoSummary, revealPlan, warnings, diagnostics, diagnosticActions, diffJump,
+  open, below, tool, showReadRequests, textActions, todos, todoSummary, revealPlan, warnings, diagnostics, diagnosticActions, diffJump,
 }: InspectorProps) {
   const planRef = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
@@ -223,7 +226,9 @@ function InspectorImpl({
   const cancelled = tool?.status === 'cancelled';
   const hasDiff = !cancelled && tool !== null && tool.diff !== null && tool.diff.trim().length > 0;
   const imageCount = tool && !cancelled ? tool.images.length : 0;
-  const summary = tool ? summarizeToolCall(tool.name, tool.arguments) : '';
+  const request = open && showReadRequests && textActions && tool?.name === 'read'
+    ? readRequestLabel(tool, textActions.workspace, timelineTargets(tool, textActions.workspace).file) : undefined;
+  const summary = request?.label ?? (tool ? summarizeToolCall(tool.name, tool.arguments) : '');
   const durationLabel = tool
     ? tool.durationMs !== null
       ? formatDuration(tool.durationMs)
@@ -283,7 +288,7 @@ function InspectorImpl({
                     </span>
                     <h3 className="inspector-tool-name">{tool.name}</h3>
                     <Badge tone={toolStatusTone(tool.status)}>
-                      {toolStatusLabel(tool.status)}
+                      {tool.exitCode === undefined ? toolStatusLabel(tool.status) : `Exit ${tool.exitCode}`}
                     </Badge>
                   </div>
                   <span

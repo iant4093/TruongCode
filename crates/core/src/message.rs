@@ -127,6 +127,11 @@ pub enum MessagePart {
         /// Absent on legacy receipts. Tool text is never a status signal.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancelled: bool,
+        /// Child process status for a completed native bash invocation.
+        /// The tool itself can succeed even when the process exits nonzero.
+        /// Legacy, cancelled and background launch receipts have no code.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<u32>,
         #[serde(default)]
         truncated: bool,
         /// T75: image attachments returned by the tool. Additive and
@@ -250,6 +255,7 @@ impl MessagePart {
             output: output.into(),
             is_error,
             cancelled: false,
+            exit_code: None,
             truncated,
             images: Vec::new(),
             documents: Vec::new(),
@@ -269,6 +275,7 @@ impl MessagePart {
             output: output.into(),
             is_error: true,
             cancelled: true,
+            exit_code: None,
             truncated: false,
             images: Vec::new(),
             documents: Vec::new(),
@@ -291,6 +298,7 @@ impl MessagePart {
             output: output.into(),
             is_error,
             cancelled: false,
+            exit_code: None,
             truncated,
             images,
             documents: Vec::new(),

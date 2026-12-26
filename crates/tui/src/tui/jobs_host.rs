@@ -656,13 +656,47 @@ impl Host {
         {
             return false;
         }
+        !self.readable_running_shells().is_empty()
+    }
+
+    pub(super) fn sync_shell_activity(&mut self) -> bool {
+        let ids = if self.state.can_show_shells() {
+            self.readable_running_shells()
+        } else {
+            Vec::new()
+        };
+        self.state.update_shell_activity(ids)
+    }
+
+    /// Check list permission before touching the inventory. An empty list
+    /// never needs a database lookup. With jobs present, require the full
+    /// current owner and per-entry policy even to disclose an aggregate.
+    fn readable_running_shells(&self) -> Vec<String> {
+        let permission = PermissionAction::Shell;
+        let target = "bash_output list";
+        if self.active_agent.is_some()
+            || !self.state.activity_has_jobs()
+            || self.runtime.permission_engine.evaluate(permission, target)
+                != PermissionEffect::Allow
+            || self
+                .runner
+                .config()
+                .permission_requester
+                .is_explicitly_denied(permission, target)
+        {
+            return Vec::new();
+        }
+        let entries = BackgroundShells::global().list(self.session_id);
+        if !entries.iter().any(|entry| entry.status().is_running()) {
+            return Vec::new();
+        }
         let list = Pending {
             id: Uuid::new_v4(),
             action: Action::List,
             checks: Vec::new(),
         };
         let Ok((ctx, _)) = self.jobs_context(self.session_id, self.state.shell_turn, &list) else {
-            return false;
+            return Vec::new();
         };
         let allowed = |target: &str| {
             self.runtime
@@ -674,10 +708,10 @@ impl Host {
                     .is_explicitly_denied(PermissionAction::Shell, target)
         };
         if !allowed("bash_output list") {
-            return false;
+            return Vec::new();
         }
-        let mut running = false;
-        for entry in BackgroundShells::global().list(ctx.session_id) {
+        let mut running = Vec::new();
+        for entry in entries {
             if entry.session_id() != ctx.session_id
                 || entry.workspace_root() != ctx.workspace_root
                 || entry.notice_claimed()
@@ -685,9 +719,11 @@ impl Host {
                 continue;
             }
             if !allowed(&format!("bash_output {}", entry.id())) {
-                return false;
+                return Vec::new();
             }
-            running |= entry.status().is_running();
+            if entry.status().is_running() {
+                running.push(entry.id().to_owned());
+            }
         }
         running
     }

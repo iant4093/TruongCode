@@ -164,6 +164,7 @@ pub(super) struct Filters {
     pub range: RecallRange,
     pub sort: SessionSort,
     pub offset: usize,
+    pub match_offset: usize,
 }
 
 impl Default for Filters {
@@ -173,6 +174,7 @@ impl Default for Filters {
             range: RecallRange::default(),
             sort: SessionSort::Relevance,
             offset: 0,
+            match_offset: 0,
         }
     }
 }
@@ -189,6 +191,7 @@ pub(super) fn search_sessions_scoped(
         range,
         sort,
         offset,
+        match_offset,
     } = filters;
     let query = normalize_query(raw_query);
     if query.chars().count() < SEARCH_MIN_QUERY_CHARS {
@@ -263,7 +266,9 @@ pub(super) fn search_sessions_scoped(
         hits.sort_by_key(|hit| std::cmp::Reverse(hit.score));
     }
     let matching_sessions = hits.len();
-    hits.truncate(limit);
+    // Skip only after ranking. The candidate offset still counts every
+    // scanned chat, including those that did not match the query.
+    let hits = hits.into_iter().skip(match_offset).take(limit).collect();
     Ok(SearchPage {
         hits,
         matching_sessions,

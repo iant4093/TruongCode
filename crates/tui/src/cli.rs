@@ -133,6 +133,7 @@ pub use logging::LogLevel;
 mod opencode_json;
 use opencode_json::RunStage;
 mod output_schema;
+mod progress;
 mod references;
 mod session_pager;
 pub use interactive::{InteractiveArgs, MiniArgs};
@@ -439,7 +440,8 @@ pub struct RunArgs {
     #[arg(long, value_enum, conflicts_with = "json")]
     pub format: Option<RunFormat>,
     /// Include parent reasoning on stderr in default or text mode, or as reasoning events
-    /// in opencode mode. The native JSON event stream always includes reasoning.
+    /// in opencode mode. Human and text displays are limited to 64 KiB per run.
+    /// The native JSON event stream always includes reasoning.
     #[arg(long)]
     pub thinking: bool,
     /// Request Fast processing for this one turn on supported native models.
@@ -496,6 +498,10 @@ pub struct SessionsArgs {
     /// Each batch is ranked separately. Use the offset printed on stderr to continue.
     #[arg(long, value_name = "N", requires = "search")]
     pub search_offset: Option<usize>,
+    /// Skip N ranked matches within this search batch, before applying the limit.
+    /// Keep the same filters and --search-offset. Reset to zero for the next batch.
+    #[arg(long, value_name = "N", requires = "search")]
+    pub match_offset: Option<usize>,
     /// Earliest update (ISO date or timestamp, UTC by default). Search uses title creation and message times.
     #[arg(long, value_name = "DATE")]
     pub since: Option<String>,
@@ -505,7 +511,7 @@ pub struct SessionsArgs {
     /// Order by activity or relevance (defaults to relevance for search, updated for lists).
     #[arg(long, value_enum)]
     pub sort: Option<SessionSort>,
-    /// Maximum rows shown. Searches return up to 50 matches per batch by default, capped at 100.
+    /// Maximum rows shown. Searches return up to 50 matches per page by default, capped at 100.
     #[arg(long, value_name = "N")]
     pub limit: Option<u32>,
 }
@@ -762,16 +768,38 @@ pub struct AuthListArgs {
 }
 
 /// Connect using the local API key store. Never accept the key in argv.
-#[derive(Debug, Clone, PartialEq, Eq, Args)]
+#[derive(Clone, PartialEq, Eq, Args)]
 pub struct LoginArgs {
     /// Catalog provider ID. A terminal can also prompt for a provider.
     pub provider: Option<String>,
     /// Save and select a named local key, retaining the previous profile.
     #[arg(long)]
     pub profile: Option<String>,
+    /// Review the profile change before entering an API key. Repeat for each field.
+    ///
+    /// Use --answer action=create --answer profile=work to save a new profile.
+    /// Use action=replace with the exact saved profile name, or action=current
+    /// alone to rotate the selected profile. Missing fields require a terminal.
+    /// Profile names use 1–64 ASCII letters, digits, dots, dashes or underscores.
+    /// Never put a key in an answer. Enter it privately or pipe it to stdin.
+    #[arg(
+        long,
+        value_name = "FIELD=VALUE",
+        conflicts_with = "profile",
+        allow_hyphen_values = true
+    )]
+    pub answer: Vec<String>,
     /// Authentication method for this local connection.
     #[arg(long, value_parser = ["api", "api-key"])]
     pub method: Option<String>,
+}
+
+impl std::fmt::Debug for LoginArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginArgs")
+            .field("answer_count", &self.answer.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// `opencode-rs auth <command>`.
@@ -990,6 +1018,11 @@ pub async fn run(cli: Cli) -> i32 {
         opencode_integrations::config::provider_roots::capture();
         if !matches!(&command, Command::Run(args) if args.ephemeral)
             && !matches!(&command, Command::Session(args) if args.creates_session())
+            && !matches!(
+                &command,
+                Command::Login(args) | Command::Auth(AuthArgs { command: AuthCommand::Login(args) })
+                    if !args.answer.is_empty()
+            )
             && (!matches!(&command, Command::Stats(_)) || cli.log_level.is_some())
         {
             logging::init(cli.log_level);
@@ -1687,6 +1720,9 @@ async fn execute_run(
         renderer.opencode = Some(opencode_json::Stream::new(session.id, args.thinking));
     }
     renderer.structured = output.schema.is_some();
+    if !json && renderer.text.is_none() && !args.yes && !args.stdin && !output.requested() {
+        renderer.waiting = progress::Line::for_run(&runtime.loaded.paths.data_dir);
+    }
     let printer = render_events(
         &mut receiver,
         &mut renderer,
@@ -1719,6 +1755,8 @@ async fn execute_run(
     };
     #[cfg(not(unix))]
     let ((turn_result, print_result), terminated) = (execution.await, false);
+    // Even a failed launch without a terminal event must leave a clean line.
+    renderer.waiting = None;
     ctrl_c.abort();
 
     // T93: touch `sessions.updated_at` after every attempted turn so a later
@@ -1826,6 +1864,9 @@ async fn render_events(
     // races with an event is never lost by dropping a freshly created waiter.
     let notified = turn_done.notified();
     tokio::pin!(notified);
+    // The same task owns both the status and all stream output. A fixed
+    // deadline keeps invisible events from endlessly postponing feedback.
+    let mut next_frame = tokio::time::Instant::now() + std::time::Duration::from_millis(750);
     loop {
         // Wait for a wakeup only when idle. Synchronous bursts such as a
         // maximal tool batch must not spend one Tokio poll budget per event.
@@ -1833,6 +1874,13 @@ async fn render_events(
             biased;
             _ = notified.as_mut() => break,
             received = receiver.recv() => received,
+            () = async { tokio::time::sleep_until(next_frame).await }, if renderer.waiting.is_some() => {
+                if renderer.waiting.as_mut().is_some_and(|line| !line.tick()) {
+                    renderer.waiting = None;
+                }
+                next_frame = tokio::time::Instant::now() + progress::INTERVAL;
+                continue;
+            }
         };
         match received {
             Ok(event) => {
@@ -1893,7 +1941,6 @@ fn drain_turn_events(
 #[derive(Default)]
 struct TextStream {
     closed: bool,
-    reasoning_open: bool,
 }
 
 impl TextStream {
@@ -1910,13 +1957,60 @@ impl TextStream {
             result => result,
         }
     }
+}
 
-    fn end_reasoning(&mut self) -> io::Result<()> {
-        if self.reasoning_open {
-            writeln!(io::stderr().lock())?;
-            self.reasoning_open = false;
+/// A run may contain many tiny reasoning deltas. Keep only the current
+/// block's line state and a shared display budget, never a copy of its text.
+#[derive(Default)]
+struct ReasoningOutput {
+    message: Option<Uuid>,
+    line_open: bool,
+    used: usize,
+    truncated: bool,
+}
+
+impl ReasoningOutput {
+    const LIMIT: usize = 64 * 1024;
+
+    fn close(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.line_open {
+            writeln!(out)?;
+            self.used += 1;
+            self.line_open = false;
         }
+        self.message = None;
         Ok(())
+    }
+
+    fn write(&mut self, out: &mut impl Write, message: Uuid, delta: &str) -> io::Result<()> {
+        if self.truncated {
+            return Ok(());
+        }
+        let text = display::prose(delta);
+        if text.is_empty() {
+            return Ok(());
+        }
+        let label = if self.message == Some(message) {
+            ""
+        } else {
+            self.close(out)?;
+            "Thinking: "
+        };
+        let room = Self::LIMIT.saturating_sub(self.used + label.len());
+        let end = text.floor_char_boundary(room.min(text.len()));
+        if end != 0 {
+            out.write_all(label.as_bytes())?;
+            out.write_all(&text.as_bytes()[..end])?;
+            self.used += label.len() + end;
+            self.message = Some(message);
+            self.line_open = !text[..end].ends_with('\n');
+        }
+        if end < text.len() {
+            self.close(out)?;
+            self.truncated = true;
+            writeln!(out, "Reasoning display truncated at 64 KiB.")?;
+        }
+        out.flush()
     }
 }
 
@@ -1925,6 +2019,8 @@ struct EventRenderer {
     json: bool,
     opencode: Option<opencode_json::Stream>,
     thinking: bool,
+    reasoning: ReasoningOutput,
+    waiting: Option<progress::Line>,
     structured: bool,
     text: Option<TextStream>,
     streamed_text: bool,
@@ -1940,6 +2036,8 @@ impl EventRenderer {
             json,
             opencode: None,
             thinking: false,
+            reasoning: ReasoningOutput::default(),
+            waiting: None,
             structured: false,
             text: None,
             streamed_text: false,
@@ -1951,6 +2049,7 @@ impl EventRenderer {
     }
 
     fn lagged(&mut self, skipped: u64) -> io::Result<()> {
+        self.waiting = None;
         if let Some(stream) = &mut self.opencode {
             return stream.incomplete(&mut io::stdout().lock());
         }
@@ -1961,6 +2060,7 @@ impl EventRenderer {
                 format!("Incomplete {stream} stream. {skipped} events were dropped."),
             ));
         }
+        self.end_reasoning()?;
         eprintln!("warning: event stream lagged; {skipped} events were dropped");
         Ok(())
     }
@@ -1999,12 +2099,44 @@ impl EventRenderer {
         }
     }
 
+    fn end_reasoning(&mut self) -> io::Result<()> {
+        if self.reasoning.message.is_some() {
+            self.reasoning.close(&mut io::stderr().lock())?;
+        }
+        Ok(())
+    }
+
     fn render_human(&mut self, event: &AgentEvent) -> io::Result<()> {
-        if let Some(text) = &mut self.text {
-            if !matches!(event, AgentEvent::ReasoningDelta { .. }) {
-                text.end_reasoning()?;
+        if let Some(line) = &self.waiting {
+            // SessionCreated normally announces the session before the first
+            // tick. Any later visible output takes ownership of the line.
+            let stop = match event {
+                AgentEvent::SessionCreated { .. } => line.visible(),
+                AgentEvent::ReasoningDelta { .. } => self.thinking,
+                AgentEvent::TextDelta { .. }
+                | AgentEvent::ToolCallStarted { .. }
+                | AgentEvent::ToolCallCompleted { .. }
+                | AgentEvent::BackgroundWait { .. }
+                | AgentEvent::ProviderRetry { .. }
+                | AgentEvent::Error { .. }
+                | AgentEvent::TurnFinished { .. } => true,
+                _ => false,
+            };
+            if stop {
+                self.waiting = None;
             }
         }
+        if let AgentEvent::ReasoningDelta {
+            message_id, delta, ..
+        } = event
+        {
+            if self.thinking {
+                self.reasoning
+                    .write(&mut io::stderr().lock(), *message_id, delta)?;
+            }
+            return Ok(());
+        }
+        self.end_reasoning()?;
         match event {
             AgentEvent::SessionCreated {
                 session_id,
@@ -2016,17 +2148,6 @@ impl EventRenderer {
                     "session {session_id} ({mode}, {})",
                     display::label(model_id)
                 );
-            }
-            AgentEvent::ReasoningDelta { delta, .. } if self.thinking => {
-                let mut stderr = io::stderr().lock();
-                let delta = display::prose(delta);
-                stderr.write_all(delta.as_bytes())?;
-                stderr.flush()?;
-                if let Some(text) = &mut self.text {
-                    if !delta.is_empty() {
-                        text.reasoning_open = !delta.ends_with('\n');
-                    }
-                }
             }
             AgentEvent::TextDelta { .. } if self.structured => {}
             AgentEvent::TextDelta { delta, .. } => {
@@ -2118,9 +2239,7 @@ impl EventRenderer {
     /// Keep the diagnostic or the next shell prompt off a partial answer's
     /// last line. An interrupted turn has no successful summary to print.
     fn end_answer(&mut self) -> io::Result<()> {
-        if let Some(text) = &mut self.text {
-            text.end_reasoning()?;
-        }
+        self.end_reasoning()?;
         if self.streamed_text && !self.text_ends_with_newline {
             match &mut self.text {
                 Some(text) => text.write(b"\n")?,
@@ -2259,6 +2378,7 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
     if let Some(query) = args.search.as_deref() {
         let normalized = search::normalize_query(query);
         let offset = args.search_offset.unwrap_or_default();
+        let match_offset = args.match_offset.unwrap_or_default();
         let page = search::search_sessions_scoped(
             &repository,
             &sessions,
@@ -2269,12 +2389,13 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
                 range,
                 sort: args.sort.unwrap_or(SessionSort::Relevance),
                 offset,
+                match_offset,
             },
         )
         .map_err(CliError::Message)?;
         let short = normalized.chars().count() < search::SEARCH_MIN_QUERY_CHARS;
         if !short {
-            search_notes(&page, archive, offset);
+            search_notes(&page, archive, offset, match_offset);
         }
         if args.json {
             return print_json_listing(&page.hits);
@@ -2283,6 +2404,11 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
             return print_listing(|out| writeln!(out, "Search needs at least 2 characters."));
         }
         if page.hits.is_empty() {
+            if page.matching_sessions > 0 {
+                return print_listing(|out| {
+                    writeln!(out, "No more matches at this --match-offset.")
+                });
+            }
             if offset > 0 || page.next_offset.is_some() || page.budget_exhausted {
                 return print_listing(|out| writeln!(out, "No matches in this search batch."));
             }
@@ -2347,7 +2473,12 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
 
 // Keep hints separate from the results, including when stdout is a JSON array.
 // Never echo the query, a transcript, or an identifying path on stderr.
-fn search_notes(page: &search::SearchPage, archived: Option<bool>, offset: usize) {
+fn search_notes(
+    page: &search::SearchPage,
+    archived: Option<bool>,
+    offset: usize,
+    match_offset: usize,
+) {
     let scope = match archived {
         Some(true) => "archived chats in this workspace",
         Some(false) => "active chats in this workspace",
@@ -2364,10 +2495,27 @@ fn search_notes(page: &search::SearchPage, archived: Option<bool>, offset: usize
     if page.budget_exhausted {
         let _ = writeln!(err, "Transcript search limit reached. The last chat may be incomplete. Narrow the dates with --since or --until.");
     }
-    if let Some(next) = page.next_offset {
+    let shown_through = match_offset.saturating_add(page.hits.len());
+    if shown_through < page.matching_sessions {
         let _ = writeln!(
             err,
-            "Searched {} of the {scope}. Showing {} of {} matching chats in this batch. For older chats, repeat the search with --search-offset {next}.",
+            "For more matches in this batch, repeat the search with --search-offset {offset} --match-offset {shown_through}."
+        );
+    } else if page.hits.is_empty() && page.matching_sessions > 0 {
+        let _ = writeln!(
+            err,
+            "Try a smaller --match-offset to see earlier matches in this batch."
+        );
+    }
+    if let Some(next) = page.next_offset {
+        let reset = if match_offset > 0 {
+            " and omit --match-offset"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            err,
+            "Searched {} of the {scope}. Showing {} of {} matching chats in this batch. For older chats, repeat the search with --search-offset {next}{reset}.",
             page.scanned, page.hits.len(), page.matching_sessions
         );
     }
@@ -3378,7 +3526,19 @@ async fn doctor_command(args: DoctorArgs) -> Result<i32, CliError> {
 // ---------------------------------------------------------------------------
 
 async fn login_command(args: LoginArgs) -> Result<i32, CliError> {
-    auth_set(args.provider.as_deref(), args.profile.as_deref(), true).await
+    let form = auth::login::Form::parse(&args.answer)?;
+    if form.is_some() && args.profile.is_some() {
+        return Err(CliError::Message(
+            "Choose either --profile or --answer.".into(),
+        ));
+    }
+    auth_set(
+        args.provider.as_deref(),
+        args.profile.as_deref(),
+        true,
+        form,
+    )
+    .await
 }
 
 async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
@@ -3403,7 +3563,7 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
             }
             auth::logout_command(provider, account.or(profile).as_deref())
         }
-        AuthCommand::Set { provider } => auth_set(Some(&provider), None, false).await,
+        AuthCommand::Set { provider } => auth_set(Some(&provider), None, false, None).await,
         AuthCommand::List(list) => {
             let args = ListArgs {
                 json: list.json || list.format == Some(AuthListFormat::Json),
@@ -3422,10 +3582,13 @@ async fn auth_set(
     requested: Option<&str>,
     profile: Option<&str>,
     login: bool,
+    form: Option<auth::login::Form<'_>>,
 ) -> Result<i32, CliError> {
     let stdin = io::stdin();
     let interactive = stdin.is_terminal();
-    if requested.is_none() && !(interactive && io::stderr().is_terminal()) {
+    let can_choose =
+        interactive && io::stderr().is_terminal() && (form.is_none() || io::stdout().is_terminal());
+    if requested.is_none() && !can_choose {
         return Err(CliError::Message(
             "Supply a provider ID when running without a terminal.".into(),
         ));
@@ -3438,6 +3601,11 @@ async fn auth_set(
     let provider = auth::provider_id(requested, &auth, Some(&catalog), auth::Target::Login)?;
     let provider = provider.as_str();
     if catalog.provider(provider).is_none() || !login && Some(provider) != requested {
+        if form.is_some() {
+            return Err(CliError::Message(
+                "Choose a provider from the model catalog.".into(),
+            ));
+        }
         let available = catalog
             .providers
             .iter()
@@ -3454,8 +3622,12 @@ async fn auth_set(
         auth_store.validate_profile(provider, name)?;
     }
     let expected = auth.providers.get(provider).map(|entry| entry.revision());
+    let reviewed = form
+        .map(|answers| answers.profile(&auth_store, &auth, provider))
+        .transpose()?;
+    let profile = reviewed.as_deref().or(profile);
     let name = auth::label(&auth, provider).into_owned();
-    if requested.is_none() {
+    if requested.is_none() || reviewed.is_some() {
         auth::reviewed_catalog(&paths, &catalog, requested, provider, auth::Target::Login)?;
         if auth_store
             .load()?
@@ -3492,11 +3664,22 @@ async fn auth_set(
         )));
     }
 
+    if reviewed
+        .as_deref()
+        .is_some_and(|profile| profile.contains(key))
+    {
+        return Err(CliError::Message(
+            "Choose a profile name that does not contain the key.".into(),
+        ));
+    }
     auth::reviewed_catalog(&paths, &catalog, requested, provider, auth::Target::Login)?;
     if let Some(profile) = profile {
         auth_store.save_profile_if_current(provider, profile, key, expected.as_ref())?;
     } else {
         auth_store.save_api_key_if_current(provider, key, expected.as_ref())?;
+    }
+    if reviewed.is_some() {
+        return print_listing(|out| writeln!(out, "Saved API key for the reviewed profile."));
     }
     // Never print the key itself: only where it was stored.
     println!(
@@ -3508,6 +3691,10 @@ async fn auth_set(
 
 /// Draw the prompt after disabling echo. Restore the original terminal on exit.
 fn read_secret_input(prompt: Option<&str>) -> io::Result<String> {
+    read_masked_input(prompt, usize::MAX)
+}
+
+fn read_masked_input(prompt: Option<&str>, max_bytes: usize) -> io::Result<String> {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
     tui::terminal::Prompt::run(
@@ -3519,6 +3706,7 @@ fn read_secret_input(prompt: Option<&str>) -> io::Result<String> {
                 io::stderr().flush()?;
             }
             let mut value = String::new();
+            let mut too_long = false;
             loop {
                 match input.read()? {
                     Event::Key(KeyEvent {
@@ -3539,6 +3727,9 @@ fn read_secret_input(prompt: Option<&str>) -> io::Result<String> {
                                     "Secret entry cancelled",
                                 ));
                             }
+                        } else if value.len().saturating_add(character.len_utf8()) > max_bytes {
+                            // Drain through Enter so a long paste cannot become the next input.
+                            too_long = true;
                         } else {
                             value.push(character);
                         }
@@ -3561,6 +3752,12 @@ fn read_secret_input(prompt: Option<&str>) -> io::Result<String> {
                     _ => {}
                 }
             }
+            if too_long {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Input was too long.",
+                ));
+            }
             Ok(value)
         },
     )
@@ -3569,6 +3766,32 @@ fn read_secret_input(prompt: Option<&str>) -> io::Result<String> {
 #[cfg(test)]
 mod event_tests {
     use super::*;
+
+    #[test]
+    fn reasoning_display_bounds_total_bytes_and_marks_truncation_once_at_a_unicode_boundary() {
+        let mut output = ReasoningOutput::default();
+        let mut bytes = Vec::new();
+        let id = Uuid::new_v4();
+        output.write(&mut bytes, id, "\x1b\u{202e}").unwrap();
+        assert!(bytes.is_empty());
+        output.write(&mut bytes, id, "first\n").unwrap();
+        output.write(&mut bytes, id, "part").unwrap();
+        let second = Uuid::new_v4();
+        output.write(&mut bytes, second, "next").unwrap();
+        assert_eq!(bytes, b"Thinking: first\npart\nThinking: next");
+        let available = ReasoningOutput::LIMIT - bytes.len();
+        output
+            .write(&mut bytes, second, &"x".repeat(available - 2))
+            .unwrap();
+        output.write(&mut bytes, second, "🧭private").unwrap();
+        output.write(&mut bytes, id, "hidden").unwrap();
+        output.close(&mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(text.matches("Thinking: ").count(), 2);
+        let (shown, notice) = text.split_once("\nReasoning display truncated").unwrap();
+        assert_eq!(shown.len(), ReasoningOutput::LIMIT - 2);
+        assert_eq!(notice, " at 64 KiB.\n");
+    }
 
     #[test]
     fn read_only_listings_only_absorb_broken_pipe_at_write_or_flush() {

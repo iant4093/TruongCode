@@ -172,6 +172,7 @@ impl Preview {
         protect: &impl Fn() -> Option<Protection>,
     ) -> String {
         let compact = state.view.mini_footer == MiniFooter::Compact;
+        let workers = state.active_worker_count();
         let status = if state.cancelling {
             "Stopping"
         } else if let Some((_, label)) = state.tool_input.as_ref().filter(|_| state.busy) {
@@ -194,7 +195,7 @@ impl Preview {
             } else if matches!(state.transcript.last(),Some(TranscriptEntry::Tool(card)) if card.status==ToolStatus::Running)
             {
                 "Running tool"
-            } else if !state.mini_quiet && state.worker_active() {
+            } else if !state.mini_quiet && workers > 0 {
                 "Worker active"
             } else {
                 "Working"
@@ -216,6 +217,19 @@ impl Preview {
         const EDIT: &str = " > Type to edit   / commands   F1 help   Ctrl+L clear";
         let room = usize::from(width.saturating_sub(2));
         let leader = state.leader_pending();
+        // Leave room for the mode and navigation keys. A clipped count
+        // can be mistaken for a different number of running workers.
+        let counted = (workers > 0 && !leader && !state.mini_quiet)
+            .then(|| {
+                let plural = if workers == 1 { "" } else { "s" };
+                if status == "Worker active" {
+                    format!("Worker{plural} active ({workers})")
+                } else {
+                    format!("{status}  {workers} worker{plural}")
+                }
+            })
+            .filter(|label| label.len() + 40 <= room);
+        let status = counted.as_deref().unwrap_or(status);
         let controls;
         let action = if leader {
             controls = state

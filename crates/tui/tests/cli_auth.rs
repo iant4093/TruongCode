@@ -1302,7 +1302,16 @@ async fn login_alias_help_method_choices_and_empty_input_are_consistent() {
             .await;
         assert_exit(&help, 0, "login help");
         let text = stdout_of(&help);
-        for flag in ["--profile", "--method", "api-key", "PROVIDER"] {
+        for flag in [
+            "--profile",
+            "--method",
+            "api-key",
+            "PROVIDER",
+            "--answer",
+            "action=current",
+            "action=create",
+            "action=replace",
+        ] {
             assert!(text.contains(flag), "{text}");
         }
         let unknown = env
@@ -1730,4 +1739,251 @@ async fn switching_a_provider_without_profiles_preserves_other_accounts_and_envi
     assert!(std::fs::read(env.auth_path()).unwrap() == saved);
     assert!(!env.oauth_store_path().exists());
     assert!(!env.data_home.join("opencode-rs/opencode.db").exists());
+}
+
+#[tokio::test]
+async fn login_answers_create_replace_and_rotate_only_the_reviewed_profile() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    store.save_api_key("openai", LEGACY_SECRET).unwrap();
+    store.save_api_key("anthropic", ANTHROPIC_SECRET).unwrap();
+    let label = "Q".repeat(64);
+    let named = format!("profile={label}");
+    for (args, key, expected) in [
+        (
+            &[
+                "login",
+                "openai",
+                "--answer",
+                &named,
+                "--answer",
+                "action=create",
+            ][..],
+            "synthetic-new",
+            label.as_str(),
+        ),
+        (
+            &[
+                "auth",
+                "login",
+                "OpenAI",
+                "--method",
+                "api-key",
+                "--answer=action=current",
+            ],
+            "synthetic-rotated",
+            label.as_str(),
+        ),
+        (
+            &[
+                "auth",
+                "login",
+                "openai",
+                "--method",
+                "api",
+                "--answer",
+                "action=replace",
+                "--answer",
+                "profile=default",
+            ],
+            "synthetic-replaced",
+            "default",
+        ),
+    ] {
+        let output = env
+            .run_cli(
+                &[args, &["--log-level", "debug"]].concat(),
+                Some(key),
+                &[("OPENAI_API_KEY", ENV_OPENAI_SECRET)],
+            )
+            .await;
+        assert_exit(&output, 0, "reviewed profile");
+        assert_no_secret(
+            &output,
+            &[&label, key, "default", ENV_OPENAI_SECRET],
+            "reviewed profile",
+        );
+        assert!(output.stderr.is_empty());
+        let saved = store.load().unwrap();
+        assert_eq!(saved.providers.len(), 2);
+        let entry = &saved.providers["openai"];
+        assert_eq!(entry.active_profile(), expected);
+        assert!(entry.api_key == key);
+        assert_eq!(entry.profile_names().len(), 2);
+        assert!(saved.providers["anthropic"].api_key == ANTHROPIC_SECRET);
+        assert!(!env.state_home.join("opencode-rs").exists());
+    }
+    store.switch_profile("openai", &label).unwrap();
+    assert!(store.load().unwrap().providers["openai"].api_key == "synthetic-rotated");
+}
+
+async fn reject_form_before_input(env: &TestEnv, args: &[&str], status: i32, reason: &str) {
+    let before = std::fs::read(env.auth_path()).ok();
+    let mut child = env
+        .command(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let writer = child.stdin.take().unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("rejected form must exit with stdin still open")
+        .unwrap();
+    drop(writer);
+    assert_exit(&output, status, "review login");
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr_of(&output).contains(reason),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(!stderr_of(&output).contains("API key for provider"));
+    assert_no_secret(
+        &output,
+        &["PrivateCase", "HIDDEN", OPENAI_SECRET],
+        "rejected login",
+    );
+    assert!(std::fs::read(env.auth_path()).ok() == before);
+    assert!(!env.state_home.join("opencode-rs").exists());
+}
+
+#[tokio::test]
+async fn login_answers_reject_malformed_hidden_or_missing_fields_before_any_secret_read() {
+    let env = TestEnv::new();
+    env.write_models();
+    let over = format!("profile={}", "Q".repeat(65));
+    for (fields, reason) in [
+        (&["=HIDDEN"][..], "FIELD=VALUE"),
+        (&["HIDDEN"], "FIELD=VALUE"),
+        (&["-HIDDEN"], "FIELD=VALUE"),
+        (&["api_key=HIDDEN"], "Unknown login field"),
+        (&["url=HIDDEN"], "Unknown login field"),
+        (&["action=HIDDEN"], "Choose action="),
+        (&["profile=HIDDEN"], "Supply --answer action="),
+        (&["action=create"], "Supply --answer profile="),
+        (&["action=current"], "No saved profile"),
+        (&["action=replace", "profile=HIDDEN"], "No saved profile"),
+        (&["action=current", "profile=HIDDEN"], "inactive"),
+        (&["profile=HIDDEN", "profile=HIDDEN"], "only once"),
+        (&["action=create", "action=replace"], "only once"),
+        (&["action=create", &over], "too long"),
+        (
+            &["action=create", "profile=HIDDEN", "action=create"],
+            "at most",
+        ),
+        (&["action=create", "profile=${HIDDEN}"], "profile name"),
+        (&["action=create", "profile="], "profile name"),
+    ] {
+        let mut args = vec!["auth", "login", "openai"];
+        for field in fields {
+            args.extend(["--answer", field]);
+        }
+        reject_form_before_input(&env, &args, 1, reason).await;
+    }
+    reject_form_before_input(
+        &env,
+        &[
+            "login",
+            "openai",
+            "--profile",
+            "PrivateCase",
+            "--answer",
+            "profile=HIDDEN",
+        ],
+        2,
+        "--profile",
+    )
+    .await;
+    reject_form_before_input(
+        &env,
+        &["login", "--answer", "action=current"],
+        1,
+        "provider ID",
+    )
+    .await;
+    assert!(!env.data_home.join("opencode-rs").exists());
+}
+
+#[tokio::test]
+async fn login_answers_never_upsert_or_target_ambiguous_private_or_stale_names() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    store
+        .save_profile("openai", "PrivateCase", OPENAI_SECRET)
+        .unwrap();
+    store
+        .save_profile("anthropic", "previous", "HIDDEN")
+        .unwrap();
+    store
+        .save_profile("anthropic", "current", ANTHROPIC_SECRET)
+        .unwrap();
+    for (action, profile, error) in [
+        ("action=create", "profile=PrivateCase", "already in use"),
+        ("action=create", "profile=privatecase", "already in use"),
+        ("action=replace", "profile=privatecase", "exact saved"),
+        ("action=replace", "profile=Absent", "exact saved"),
+        ("action=create", "profile=xHIDDENx", "public profile name"),
+    ] {
+        reject_form_before_input(
+            &env,
+            &["login", "openai", "--answer", action, "--answer", profile],
+            1,
+            error,
+        )
+        .await;
+    }
+    let before = store.load().unwrap();
+    let collision = env
+        .run_cli(
+            &[
+                "login",
+                "openai",
+                "--answer",
+                "action=create",
+                "--answer",
+                "profile=NewLabel",
+            ],
+            Some("NewLabel"),
+            &[],
+        )
+        .await;
+    assert_exit(&collision, 1, "key matches profile");
+    assert_no_secret(&collision, &["NewLabel"], "key matches profile");
+    assert_eq!(store.load().unwrap(), before);
+
+    store
+        .save_profile("openai", "privatecase", LEGACY_SECRET)
+        .unwrap();
+    reject_form_before_input(
+        &env,
+        &["login", "openai", "--answer", "action=current"],
+        1,
+        "Ambiguous saved profile",
+    )
+    .await;
+    let catalog = std::fs::read_to_string(&env.models_path).unwrap();
+    std::fs::write(
+        &env.models_path,
+        catalog.replace("id = \"meta\"", "id = \"openai\""),
+    )
+    .unwrap();
+    reject_form_before_input(
+        &env,
+        &[
+            "login",
+            "openai",
+            "--answer",
+            "action=create",
+            "--answer",
+            "profile=NewLabel",
+        ],
+        1,
+        "Ambiguous saved name",
+    )
+    .await;
 }

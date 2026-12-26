@@ -14,6 +14,7 @@ const MAX_CHANGED_CHARS: usize = 128 * 1024;
 #[derive(Clone, Default, Debug)]
 pub(super) struct Selection {
     pub(super) anchor: Option<usize>,
+    pub(super) right: usize,
     column: Option<usize>,
     wrap_end: bool,
 }
@@ -87,6 +88,12 @@ impl Editor {
 }
 
 impl Composer {
+    /// An approved append changes the displayed caret without editing
+    /// the draft. Do not coalesce the next character with earlier typing.
+    pub(super) fn finish_typing(&mut self) {
+        self.edit.typing = false;
+    }
+
     pub(in crate::tui) fn start_shell_edit(&mut self) {
         self.clear();
         self.edit.private = true;
@@ -114,6 +121,16 @@ impl Composer {
 
     pub(in crate::tui) fn deselect(&mut self) {
         self.place(self.cursor, false);
+    }
+
+    pub(in crate::tui) fn point_at_attachment(
+        &mut self,
+        anchor: usize,
+        (to, right): (usize, usize),
+    ) {
+        self.place(anchor, false);
+        self.place(to, anchor != to);
+        self.edit.selection.right = right;
     }
 
     pub(in crate::tui) fn select_all(&mut self) {
@@ -151,9 +168,15 @@ impl Composer {
         {
             self.marks.no_queue_merge = true;
         }
-        self.marks.edit(span.clone(), inserted.len());
+        let right = if span.start == self.cursor {
+            self.attachment_right()
+        } else {
+            0
+        };
+        let right = self.marks.edit_at(span.clone(), inserted.len(), right);
         let removed = self.chars.splice(span, inserted).collect();
         let selection = std::mem::take(&mut self.edit.selection);
+        self.edit.selection.right = right;
         if self.edit.private
             || !self.edit.save(
                 Change {
@@ -317,6 +340,9 @@ impl Composer {
     pub(in crate::tui) fn line_edge(&mut self, end: bool, extend: bool) {
         let span = self.logical_line();
         self.place(if end { span.end } else { span.start }, extend);
+        if !end {
+            self.before_attachments();
+        }
     }
 
     pub(in crate::tui) fn select_buffer_edge(&mut self, end: bool) {
@@ -325,6 +351,9 @@ impl Composer {
 
     pub(in crate::tui) fn buffer_edge(&mut self, end: bool, extend: bool) {
         self.place(if end { self.chars.len() } else { 0 }, extend);
+        if !end {
+            self.before_attachments();
+        }
     }
 
     /// Move the cursor to the start of the current logical line.

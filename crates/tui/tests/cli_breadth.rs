@@ -617,6 +617,7 @@ fn help_and_parse_cover_every_new_subcommand() {
             full: false,
             search: Some("login bug".to_owned()),
             search_offset: None,
+            match_offset: None,
             limit: Some(5),
         }))
     );
@@ -1273,6 +1274,7 @@ fn rich_session(env: &CliEnv) -> (SessionRecord, Vec<Message>) {
             output: "file body".to_owned(),
             is_error: false,
             cancelled: false,
+            exit_code: None,
             truncated: false,
             documents: Vec::new(),
             recordings: Vec::new(),
@@ -1539,6 +1541,7 @@ async fn export_import_roundtrip_preserves_parts_and_creates_fresh_session() {
             output: "file body".to_owned(),
             is_error: false,
             cancelled: false,
+            exit_code: None,
             truncated: false,
             documents: Vec::new(),
             recordings: Vec::new(),
@@ -2751,6 +2754,7 @@ async fn sessions_search_ranks_titles_filters_transcripts_and_limits() {
             output: "src/login_token.go:42".to_owned(),
             is_error: false,
             cancelled: false,
+            exit_code: None,
             truncated: false,
             documents: Vec::new(),
             recordings: Vec::new(),
@@ -3471,21 +3475,32 @@ async fn discovery_oracle(
     body: &str,
     base_suffix: &str,
 ) -> (Output, String) {
+    discovery_with_catalog(args, status, body, base_suffix, "").await
+}
+
+async fn discovery_with_catalog(
+    args: &[&str],
+    status: u16,
+    body: &str,
+    base_suffix: &str,
+    routes: &str,
+) -> (Output, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let env = CliEnv::new();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
+    let empty = if routes.is_empty() { "models = []" } else { "" };
     let catalog = format!(
-        r#"models = []
+        r#"{empty}
 
 [[providers]]
 id="proxy"
 kind="openai_compat"
 base_url="http://{address}/org/v1{base_suffix}"
 api_key_env="TEST_API_KEY"
-"#
+{routes}"#
     );
     std::fs::write(&env.models_path, &catalog).unwrap();
     let response=format!("HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
@@ -3658,6 +3673,147 @@ async fn model_discovery_supports_anonymous_ids_safe_errors_and_readable_table()
     assert!(!denied.status.success());
     assert!(stdout_of(&denied).is_empty());
     assert!(stderr_of(&denied).contains("401"));
+}
+
+#[tokio::test]
+async fn model_discovery_ids_preserve_new_choices_but_never_redirect_to_a_shadow_or_alias() {
+    let mut routes = String::from(
+        r#"model_aliases={"proxy/wire"="wire"}
+
+[[providers]]
+id="foreign"
+kind="openai_compat"
+base_url="http://127.0.0.1:1"
+api_key_env="UNUSED_API_KEY"
+"#,
+    );
+    for (owner, id) in [
+        ("proxy", "good"),
+        ("proxy", "proxy/wire"),
+        ("proxy", "proxy/direct"),
+        ("proxy", "shadow"),
+        ("foreign", "proxy/shadow"),
+        ("foreign", "other"),
+        ("proxy", "ambiguous"),
+        ("foreign", "ambiguous"),
+        ("proxy", "retired"),
+    ] {
+        routes.push_str(&format!(
+            r#"
+[[models]]
+provider="{owner}"
+id="{id}"
+context_window=4096
+max_output=512
+"#
+        ));
+    }
+    routes.push_str("retired_replacement=\"PRIVATE_REPLACEMENT\"\n");
+    // A qualified literal may select another provider or send the whole
+    // literal over the same transport. An alias does the reverse, removing
+    // the prefix even when it is part of the discovered remote name.
+    let ids = [
+        "ambiguous",
+        "direct",
+        "fresh/nested",
+        "good",
+        "other",
+        "proxy/direct",
+        "proxy/wire",
+        "retired",
+        "shadow",
+        "wire",
+    ];
+    let body = json!({"data": ids.map(|id| json!({"id": id}))}).to_string();
+    let args = [
+        "models",
+        "--provider",
+        "proxy",
+        "--discover",
+        "openai",
+        "--anonymous",
+    ];
+    for output_mode in [&["--ids"][..], &["--json"], &[]] {
+        let (output, request) = discovery_with_catalog(
+            &[args.as_slice(), output_mode].concat(),
+            200,
+            &body,
+            "",
+            &routes,
+        )
+        .await;
+        assert!(output.status.success(), "{output:?}");
+        assert!(request.starts_with("GET /org/v1/models HTTP/1.1"));
+        assert!(!request.to_ascii_lowercase().contains("authorization:"));
+        let out = stdout_of(&output);
+        let err = stderr_of(&output);
+        match output_mode {
+            ["--ids"] => {
+                assert_eq!(
+                    out,
+                    "proxy/fresh/nested\nproxy/good\nproxy/other\nproxy/proxy/direct\nproxy/wire\n"
+                );
+                assert_eq!(err.lines().count(), 1);
+                assert!(err.contains("Skipped 5 preview IDs"));
+                assert!(
+                    !err.contains("foreign") && !err.contains("PRIVATE") && !err.contains("shadow")
+                );
+            }
+            ["--json"] => {
+                let value: Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(value["omitted"], 0);
+                let rows = value["models"].as_array().unwrap();
+                assert_eq!(rows.len(), ids.len());
+                for (row, id) in rows.iter().zip(ids) {
+                    assert_eq!(row["id"], id);
+                }
+                assert!(err.is_empty());
+            }
+            _ => {
+                assert!(err.is_empty() && out.contains("10 model(s)"));
+                for id in ids {
+                    assert!(
+                        out.lines().any(|line| line.trim() == format!("proxy/{id}")),
+                        "{out}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn model_discovery_ids_do_not_offer_an_unknown_route_for_duplicate_providers() {
+    let duplicate = r#"
+[[providers]]
+id="proxy"
+kind="openai_compat"
+base_url="http://127.0.0.1:1"
+api_key_env="UNUSED_API_KEY"
+
+[[models]]
+provider="proxy"
+id="existing"
+context_window=4096
+max_output=512
+"#;
+    let (output, _) = discovery_with_catalog(
+        &[
+            "models",
+            "--provider",
+            "proxy",
+            "--discover",
+            "--anonymous",
+            "--ids",
+        ],
+        200,
+        r#"{"data":[{"id":"fresh"}]}"#,
+        "",
+        duplicate,
+    )
+    .await;
+    assert!(output.status.success() && output.stdout.is_empty());
+    assert!(stderr_of(&output).contains("Skipped 1 preview ID "));
 }
 
 #[tokio::test]

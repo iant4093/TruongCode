@@ -2916,14 +2916,20 @@ impl AgentRunner {
                                     &outcome.output,
                                 );
                             }
-                            MessagePart::tool_result_with_images(
+                            let mut result = MessagePart::tool_result_with_images(
                                 outcome.call_id.clone(),
                                 outcome.name.clone(),
                                 outcome.output.clone(),
                                 outcome.is_error,
                                 outcome.truncated,
                                 outcome.images.clone(),
-                            )
+                            );
+                            // Only dispatch can supply a native process status.
+                            // Tool output may be untrusted, truncated, or spilled.
+                            if let MessagePart::ToolResult { exit_code, .. } = &mut result {
+                                *exit_code = outcome.exit_code;
+                            }
+                            result
                         })
                         .collect();
                     if let Err(error) =

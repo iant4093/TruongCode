@@ -36,6 +36,27 @@ function view({ worker = false, workspace = home, id = SESSION_ID, index = 0 } =
   };
 }
 
+it('binds a manual command preview to the precise exit code, including successful and legacy rows', async () => {
+  const command = (exitCode?: number) => {
+    const state = view();
+    const args = { command: 'test' };
+    Object.assign(state.tool, {
+      name: 'bash', arguments: args, argumentsText: JSON.stringify(args),
+      exitCode, status: exitCode ? 'error' : 'completed',
+    });
+    return state;
+  };
+  for (const code of [2, 0, undefined]) {
+    const store = new TimelineDisclosures();
+    const before = command(code);
+    store.bind(() => before).change(before.tools, manual);
+    const after = command(code);
+    expect(await store.bind(() => after).restore(after.tools)).toEqual(manual);
+    const changed = command(code === 2 ? 3 : code === 0 ? undefined : 0);
+    expect(await store.bind(() => changed).restore(changed.tools)).toBeNull();
+  }
+});
+
 it.each([false, true])('retains only intentional choices in the same chat (worker %s)', async worker => {
   const store = new TimelineDisclosures();
   const initial = view({ worker });

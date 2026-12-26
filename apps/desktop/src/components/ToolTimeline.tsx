@@ -4,11 +4,13 @@
 // Bash`, or `Using Bash…` while a call is in flight) with a chevron that reveals
 // the detailed rows. A `View diff` pill selects the newest diff and opens the
 // inspector without expanding the group. `todowrite` rows are hidden entirely;
-// the working plan lives in the inspector. Errors show a `N failed` marker and
-// auto-expand so they are never silent.
+// the working plan lives in the inspector. Failures show a count. A nonzero
+// process exit alone never opens a collapsed group.
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ChevronRight, CircleCheck, CircleSlash, CircleX, FileText, GitCompare, Loader2 } from 'lucide-react';
 import { timelineTargets, type PatchChange, type TimelineTargets } from '../lib/toolChange';
+import { processFailed } from '../lib/toolOutcome';
+import { readRequestLabel } from '../lib/toolRead';
 import { fileTargetLabel, type FileNavigation } from '../lib/fileNavigation';
 import { useTimelineDisclosure, type DisclosureControls } from '../lib/timelineDisclosure';
 import { CANCELLED_TOOL_OUTCOME, UNKNOWN_TOOL_OUTCOME, visibleToolRows, type TurnView, type ToolStepView } from '../lib/ledger';
@@ -83,16 +85,17 @@ export function ToolTimeline({
   }, [tools, allTools, appViews, navigation?.sessionId]);
   const hasView = !!views?.size;
 
-  // Errors, images and app views always reveal themselves as they arrive.
+  // Invocation errors, images and app views reveal themselves as they arrive.
   // User choices apply only to the exact, verified group of completed calls.
   const hasUnknown = rows.some(tool => tool.status === 'unknown');
-  const automatic = summary.errorCount > 0 || summary.cancelledCount > 0 || hasImages || hasView || hasUnknown;
+  const invocationErrors = summary.errorCount && rows.filter(tool => tool.status === 'error' && !processFailed(tool)).length;
+  const automatic = invocationErrors > 0 || summary.cancelledCount > 0 || hasImages || hasView || hasUnknown;
   const stable = !automatic && !summary.running && turn?.status === 'completed' ? turn : null;
   // Live calls retain their own manual state while tokens arrive. A
   // rebuilt durable group must prove its membership and contents again.
   const durable = disclosures && tools.every(tool => tool.resultId) ? allTools : undefined;
   const scope = useMemo(() => Symbol(), [
-    disclosures, turn?.id, turn?.startedAt, placement, summary.errorCount, summary.cancelledCount,
+    disclosures, turn?.id, turn?.startedAt, placement, invocationErrors, summary.cancelledCount,
     hasImages, hasView, hasUnknown, durable,
   ]);
   const item = useMemo(() => disclosures && stable
@@ -201,7 +204,9 @@ export function ToolTimeline({
         <ol id={listId} className="tool-steps">
           {rows.map((tool) => {
             const { file, change, choices } = targets.get(tool) ?? {};
-            const callSummary = summarizeToolCall(tool.name, tool.arguments);
+            const request = navigation?.showReadRequests && file
+              ? readRequestLabel(tool, navigation.workspace, file) : undefined;
+            const callSummary = request?.label ?? summarizeToolCall(tool.name, tool.arguments);
             const selected = selectedTool ? selectedTool === tool : selectedCallId === tool.callId;
             const cancelled = tool.status === 'cancelled';
             const workerRunning = tool.status === 'completed' && activeLaunches?.has(tool);
@@ -253,9 +258,19 @@ export function ToolTimeline({
                         Agent running
                       </span>
                     ) : <span className="tool-name">{tool.name}</span>}
-                    {callSummary && (
+                    {request ? (
+                      <span className="tool-summary tool-read-request row-wrap" title={callSummary}>
+                        <bdi className="tool-summary mono" dir="ltr">{request.path}</bdi>
+                        <span className="tabular">{request.fields}</span>
+                      </span>
+                    ) : callSummary && (
                       <span className="tool-summary mono" title={callSummary}>
                         {callSummary}
+                      </span>
+                    )}
+                    {tool.exitCode !== undefined && (
+                      <span className={`badge tool-tag tabular${tool.exitCode ? ' badge-danger' : ''}`}>
+                        Exit {tool.exitCode}
                       </span>
                     )}
                     {tool.truncated && <span className="badge badge-warn tool-tag">Truncated</span>}

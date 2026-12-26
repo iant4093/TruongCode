@@ -396,7 +396,19 @@ function mergeTurn(
           continue;
         }
       }
-      const diff = tool.status === 'cancelled' ? null :
+      if (current.exitCode !== undefined && !tool.resultId) {
+        if (tool.name !== 'bash' || !tool.messageId || tool.messageId !== current.messageId ||
+            tool.argumentsText !== current.argumentsText || !persisted.request?.id ||
+            persisted.request.id !== live.request?.id || (tool.status !== 'running' && tool.status !== 'unknown')) continue;
+        if (tools === persisted.tools) tools = tools.slice();
+        tools[i] = {
+          ...tool, status: current.status, exitCode: current.exitCode, isError: false, progress: '', output: current.output,
+          truncated: current.truncated, images: [], diff: null, foregroundAt: undefined,
+          durationMs: current.durationMs, startedAt: current.startedAt, finishedAt: current.finishedAt,
+        };
+        continue;
+      }
+      const diff = tool.status === 'cancelled' || tool.exitCode !== undefined ? null :
         tool.changeChecked || current.changeChecked ? tool.diff : current.diff ?? tool.diff;
       const durationMs = current.durationMs ?? tool.durationMs;
       const startedAt = current.startedAt ?? tool.startedAt;
