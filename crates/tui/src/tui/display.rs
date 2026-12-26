@@ -119,6 +119,22 @@ pub(super) enum MiniFooter {
     Detailed,
 }
 
+/// One atomic preference. An older boolean opt-in never enables
+/// focus tracking or terminal outcomes, including on concurrent saves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TerminalStatus {
+    Results,
+    #[serde(untagged)]
+    Activity(bool),
+}
+
+impl TerminalStatus {
+    pub(super) fn enabled(self) -> bool {
+        self != Self::Activity(false)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct TranscriptDisplay {
@@ -148,7 +164,7 @@ pub(super) struct TranscriptDisplay {
     pub keep_position: bool,
     pub animations: bool,
     pub terminal_title: bool,
-    pub terminal_status: bool,
+    pub terminal_status: TerminalStatus,
     pub cursor_shape: CursorShape,
     pub cursor_blink: bool,
     pub bell: Bell,
@@ -200,7 +216,7 @@ impl Default for TranscriptDisplay {
             keep_position: false,
             animations: true,
             terminal_title: false,
-            terminal_status: false,
+            terminal_status: TerminalStatus::Activity(false),
             cursor_shape: CursorShape::Default,
             cursor_blink: false,
             bell: Bell::default(),
@@ -415,7 +431,7 @@ impl Setting {
                 _ => "Blink the typing cursor in terminals that support it.",
             },
             Self::Title => "Show TruongCode and current activity in the terminal title. Chat names and paths stay private.",
-            Self::TerminalStatus => "Report activity and input requests to your terminal via OSC 7501. Names, paths and messages stay private.",
+            Self::TerminalStatus => "OSC 7501 reports activity and input. Results adds focus tracking and unseen outcomes. No names or text.",
             Self::Bell => match view.bell {
                 Bell::Unfocused => "Ring for input and completed chats when your terminal reports losing focus.",
                 _ => "Ring for questions, approvals and successful chats in open tabs. Silent in Mini scrollback.",
@@ -636,7 +652,11 @@ impl TranscriptDisplay {
             }
             Setting::Animations => toggle(self.animations),
             Setting::Title => toggle(self.terminal_title),
-            Setting::TerminalStatus => toggle(self.terminal_status),
+            Setting::TerminalStatus => match self.terminal_status {
+                TerminalStatus::Activity(false) => "Off",
+                TerminalStatus::Activity(true) => "Activity",
+                TerminalStatus::Results => "Results",
+            },
             Setting::Bell => match self.bell {
                 Bell::Off => "Off",
                 Bell::Unfocused => "Unfocused",
@@ -789,7 +809,15 @@ impl TranscriptDisplay {
             Setting::OnSend => self.keep_position = !self.keep_position,
             Setting::Animations => self.animations = !self.animations,
             Setting::Title => self.terminal_title = !self.terminal_title,
-            Setting::TerminalStatus => self.terminal_status = !self.terminal_status,
+            Setting::TerminalStatus => cycle(
+                &mut self.terminal_status,
+                [
+                    TerminalStatus::Activity(false),
+                    TerminalStatus::Activity(true),
+                    TerminalStatus::Results,
+                ],
+                reverse,
+            ),
             Setting::Bell => cycle(
                 &mut self.bell,
                 [Bell::Off, Bell::Unfocused, Bell::Always],

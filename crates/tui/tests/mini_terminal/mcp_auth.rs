@@ -1,0 +1,317 @@
+use super::*;
+
+use opencode_integrations::mcp::{
+    OAuthTokenStore, StoredServerAuth, StoredTokens, MCP_OAUTH_FILE_NAME,
+};
+use serde_json::json;
+use tokio::net::TcpListener;
+
+const OMITTED: &str = r#"
+[mcp.servers.local]
+transport = "stdio"
+command = "never-start-a-process"
+[mcp.servers.disabled]
+transport = "streamable_http"
+url = "http://127.0.0.1:9/mcp"
+enabled = false
+[mcp.servers.public]
+transport = "streamable_http"
+url = "http://127.0.0.1:9/mcp"
+oauth = false
+[mcp.servers."unsafe\u202ename"]
+transport = "streamable_http"
+url = "http://127.0.0.1:9/mcp"
+[mcp.servers.malformed]
+transport = "streamable_http"
+url = "file:///invalid"
+[mcp.servers.embedded]
+transport = "streamable_http"
+url = "http://synthetic-name:synthetic-value@127.0.0.1:9/mcp"
+"#;
+
+fn registrations(base: &str) -> String {
+    format!(
+        r#"{OMITTED}
+[mcp.servers.zulu]
+transport = "streamable_http"
+url = "{base}/mcp"
+[mcp.servers.zulu.oauth]
+client_id = "picker-test"
+auth_server_metadata_url = "{base}/metadata"
+
+[mcp.servers.alpha]
+transport = "streamable_http"
+url = "{base}/other"
+"#
+    )
+}
+
+fn saved(url: &str, value: &str) -> StoredServerAuth {
+    StoredServerAuth {
+        server_url: url.into(),
+        resource: None,
+        tokens: StoredTokens {
+            access_token: value.into(),
+            refresh_token: None,
+            token_type: None,
+            scope: None,
+            expires_at: None,
+        },
+        client: None,
+        discovery: None,
+        updated_at: 1,
+    }
+}
+
+fn setup(root: &Path, config: &str) -> (ConfigPaths, OAuthTokenStore) {
+    let paths = export_workspace(root);
+    fs::create_dir_all(&paths.global_config_dir).unwrap();
+    fs::write(&paths.global_config, config).unwrap();
+    fs::write(
+        &paths.project_config,
+        "[mcp.servers.project-only]\ntransport = 'http'\nurl = 'http://127.0.0.1:9/mcp'\n",
+    )
+    .unwrap();
+    let store = OAuthTokenStore::new(paths.data_dir.join(MCP_OAUTH_FILE_NAME));
+    (paths, store)
+}
+
+#[test]
+fn only_fully_interactive_global_oauth_servers_are_offered_and_cancellation_is_local() {
+    let base = "http://127.0.0.1:9";
+    for case in [
+        "none",
+        "timeout",
+        "redirected",
+        "cancel",
+        "invalid",
+        "decline",
+        "named",
+        "registration",
+        "rotated",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = registrations(base);
+        let (paths, store) = setup(root.path(), if case == "none" { OMITTED } else { &config });
+        let mut old = saved(&format!("{base}/mcp"), "synthetic-original");
+        store.write_server("zulu", &old).unwrap();
+        let mut expired = saved(&format!("{base}/other"), "synthetic-expired");
+        expired.tokens.expires_at = Some(1);
+        store.write_server("alpha", &expired).unwrap();
+        let mut args = vec!["mcp", "auth", "--no-browser"];
+        if case == "named" {
+            args.push("zulu");
+        } else if case == "timeout" {
+            args.extend(["--timeout", "0"]);
+        }
+        let command = export_command(root.path(), &paths.workspace_root, &args);
+        let mut term = Pty::attach(command, case == "redirected");
+        match case {
+            "none" => wait_for_export_exit(&mut term, 0),
+            "timeout" => wait_for_export_exit(&mut term, 1),
+            "redirected" => assert!(finish_export(&mut term, 1).is_empty()),
+            _ => {
+                if case != "named" {
+                    term.wait("Select MCP server");
+                    term.wait("1. alpha (saved sign-in, needs authentication)");
+                    term.wait("2. zulu (saved sign-in)");
+                    term.wait("Choose a server number");
+                    term.send(match case {
+                        "cancel" => b"\r",
+                        "invalid" => b"0\r",
+                        _ => b"2\r",
+                    });
+                }
+                if !matches!(case, "cancel" | "invalid") {
+                    term.wait("MCP server `zulu` has a saved sign-in. Re-authenticate? [y/N]");
+                    match case {
+                        "registration" => {
+                            fs::write(&paths.global_config, config.replace("/mcp", "/changed"))
+                                .unwrap();
+                            term.send(b"yes\r");
+                        }
+                        "rotated" => {
+                            old.tokens.access_token = "synthetic-rotated".into();
+                            store.write_server("zulu", &old).unwrap();
+                            term.send(b"y\r");
+                        }
+                        "named" => term.send(b"no\r"),
+                        _ => term.send(b"\r"),
+                    }
+                }
+                let failure = matches!(case, "registration" | "rotated" | "invalid");
+                wait_for_export_exit(&mut term, i32::from(failure));
+            }
+        }
+        let text = String::from_utf8_lossy(&term.bytes);
+        let expected = match case {
+            "none" => "No enabled OAuth-capable MCP servers",
+            "timeout" => "--timeout must be at least 1 second",
+            "redirected" => "Pass an MCP server name",
+            "registration" => "registration changed",
+            "rotated" => "sign-in changed",
+            "invalid" => "Choose a listed MCP server number",
+            _ => "Cancelled.",
+        };
+        assert!(text.contains(expected), "{case}: {text}");
+        if matches!(case, "none" | "timeout" | "redirected" | "named") {
+            assert!(!text.contains("Select MCP server"));
+        }
+        for omitted in [
+            "synthetic-",
+            "project-only",
+            "http://",
+            "unsafe",
+            "malformed",
+            "embedded",
+            "disabled",
+            "public",
+            "never-start",
+            "Starting OAuth",
+            "\u{202e}",
+        ] {
+            assert!(!text.contains(omitted), "{case}: {text}");
+        }
+        assert_eq!(store.read_server("alpha").unwrap(), Some(expired));
+        assert_eq!(store.read_server("zulu").unwrap(), Some(old));
+    }
+}
+
+// Two responses exercise the browser callback without launching a browser.
+// The test controls exactly when the registration or saved account changes.
+async fn reply(listener: &TcpListener, expected: &str, response: serde_json::Value) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with(expected));
+        let mut len = 0;
+        loop {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = value.trim().parse::<usize>().unwrap();
+            }
+        }
+        assert!(len < 16384);
+        stream.read_exact(&mut vec![0; len]).await.unwrap();
+        let body = response.to_string();
+        let message = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        stream.write_all(message.as_bytes()).await.unwrap();
+    }).await.unwrap();
+}
+
+async fn callback(term: &mut Pty, base: &str) {
+    term.wait(&format!("{base}/authorize?"));
+    term.wait("\n");
+    let text = String::from_utf8_lossy(&term.bytes);
+    let line = text.lines().find(|line| line.starts_with(base)).unwrap();
+    let auth = reqwest::Url::parse(line).unwrap();
+    let query = auth
+        .query_pairs()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(query["client_id"], "picker-test");
+    let mut callback = reqwest::Url::parse(&query["redirect_uri"]).unwrap();
+    assert_eq!(callback.host_str(), Some("127.0.0.1"));
+    assert_eq!(callback.path(), "/callback");
+    callback
+        .query_pairs_mut()
+        .append_pair("state", &query["state"])
+        .append_pair("code", "synthetic-code");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    assert_eq!(client.get(callback).send().await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn picked_sign_in_saves_only_the_reviewed_entry_and_preserves_later_changes() {
+    for case in [
+        "first",
+        "replace",
+        "added",
+        "removed",
+        "rotated",
+        "registration",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("{base}/mcp");
+        let config = registrations(&base);
+        let (paths, store) = setup(root.path(), &config);
+        fs::write(&paths.project_config, "private-project-malformed [").unwrap();
+        let reconnect = !matches!(case, "first" | "added");
+        if reconnect {
+            store
+                .write_server("zulu", &saved(&url, "synthetic-original"))
+                .unwrap();
+        }
+        let command = export_command(
+            root.path(),
+            &paths.workspace_root,
+            &["mcp", "auth", "--no-browser", "--timeout", "15"],
+        );
+        let mut term = Pty::attach(command, false);
+        term.wait("Choose a server number");
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("http://"));
+        term.send(b"2\r");
+        if reconnect {
+            term.wait("Re-authenticate? [y/N]");
+            term.send(b"yes\r");
+        }
+        reply(
+            &listener,
+            "GET /metadata ",
+            json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "token_endpoint_auth_methods_supported": ["none"]
+            }),
+        )
+        .await;
+        callback(&mut term, &base).await;
+        let unrelated = saved(&format!("{base}/other"), "synthetic-other");
+        store.write_server("alpha", &unrelated).unwrap();
+        match case {
+            "added" | "rotated" => store
+                .write_server("zulu", &saved(&url, "synthetic-newer"))
+                .unwrap(),
+            "removed" => assert!(store.remove_server("zulu").unwrap()),
+            "registration" => {
+                fs::write(&paths.global_config, config.replace("/mcp", "/reassigned")).unwrap()
+            }
+            _ => {}
+        }
+        let prior = fs::read(store.path()).unwrap();
+        reply(
+            &listener,
+            "POST /token ",
+            json!({"access_token":"synthetic-replacement","token_type":"Bearer","expires_in":3600}),
+        )
+        .await;
+        let success = matches!(case, "first" | "replace");
+        wait_for_export_exit(&mut term, i32::from(!success));
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(!text.contains("synthetic-") && !text.contains("private-project"));
+        assert_eq!(store.read_server("alpha").unwrap(), Some(unrelated));
+        if success {
+            assert!(text.contains("Signed in to MCP server `zulu`"));
+            let result = store.read_server("zulu").unwrap().unwrap();
+            assert_eq!(result.server_url, url);
+            assert_eq!(result.tokens.access_token, "synthetic-replacement");
+        } else {
+            assert!(text.contains("changed") && !text.contains("Signed in to MCP server"));
+            assert_eq!(fs::read(store.path()).unwrap(), prior);
+        }
+    }
+}

@@ -13,15 +13,16 @@ afterEach(() => {
   expect(reply.open).not.toHaveBeenCalled();
 });
 
-function section(source: string) {
-  const inline = replyImagePlan(reply);
-  const pictures = markdownImagePlan(reply);
+function section(source: string, workspace = reply.workspace) {
+  const owner = { ...reply, workspace };
+  const inline = replyImagePlan(owner);
+  const pictures = markdownImagePlan(owner);
   const root = document.body.appendChild(document.createElement('div'));
   root.className = 'md-body';
   root.innerHTML = renderMarkdown(source, {
-    workspace: reply.workspace, replyImage: pictures.add, replyImageMention: inline.add,
+    workspace, replyImage: pictures.add, replyImageMention: inline.add,
   });
-  return [reply, root, inline.entries, pictures.entries] as const;
+  return [owner, root, inline.entries, pictures.entries] as const;
 }
 
 it('accepts exact local raster paths only in a completed reply plan', () => {
@@ -96,4 +97,28 @@ it('rejects forged, mismatched, moved and retired sources before a read', () => 
   expect(currentMention(row)).toBe(false);
   mount[1].remove();
   expect(currentMention(index.snapshot()[1].rows[0])).toBe(false);
+});
+
+it('groups literal Windows raster paths with the same slash path and keeps strict display checks', () => {
+  const workspace = 'D:/Workspace';
+  const index = replyImageIndex();
+  const mounted = section('`.\\作品\\图.png` `作品/图.png` `dir\\demo.webp`', workspace);
+  index.bind(0, ...mounted);
+  const rows = index.snapshot().flatMap(group => group.rows);
+  expect(rows.map(row => row.item.path)).toEqual(['作品/图.png', 'dir/demo.webp']);
+  expect(rows[0].source.textContent).toBe('.\\作品\\图.png');
+  expect(currentMention(rows[0])).toBe(true);
+  rows[0].source.textContent = '作品/图.png';
+  expect(currentMention(rows[0])).toBe(false);
+  index.bind(1, ...section('![Explicit](dir/demo.webp)', workspace));
+  expect(index.snapshot().flatMap(group => group.rows.map(row => row.item.path))).toEqual(['作品/图.png']);
+
+  const plan = replyImagePlan({ ...reply, workspace });
+  for (const text of [
+    'D:art\\x.png', 'D:\\Workspace\\x.png', '\\\\host\\share\\x.png', '\\x.png', '..\\x.png',
+    'a\\..\\x.png', 'a\\.x.png', 'a\\./x.png', 'a/b\\x.png', 'a\\\\x.png', '.\\dir\\NUL.png',
+    'node_modules\\clip.jpg', 'dir\\x:ads.png', 'a\\private.key.png', 'a%5cx.png', 'a\\x.svg',
+  ]) expect(plan.add(text), text).toBeNull();
+  expect(replyImagePlan(reply).add('.\\x.png')).toBeNull();
+  expect(replyImagePlan(reply).add('art\\x.png')).toBeNull();
 });

@@ -178,6 +178,45 @@ pub struct SqliteRepository {
     connection: Arc<Mutex<Connection>>,
 }
 
+/// One metadata-only page, before display filtering and pin reordering.
+pub struct PrimaryChatWindow {
+    pub recent: Vec<SessionRecord>,
+    pub pinned: Vec<SessionRecord>,
+    pub after: Option<PrimaryChatCursor>,
+}
+
+/// A position in a single live repository's primary-chat index. A cursor
+/// conveys no authority to open a chat, and must stay on this connection.
+#[derive(Clone)]
+pub struct PrimaryChatCursor {
+    updated_at: i64,
+    tie: i64,
+    revision: (i64, u64),
+    source: std::sync::Weak<Mutex<Connection>>,
+}
+
+impl PartialEq for PrimaryChatCursor {
+    fn eq(&self, other: &Self) -> bool {
+        self.updated_at == other.updated_at
+            && self.tie == other.tie
+            && self.revision == other.revision
+            && self.source.ptr_eq(&other.source)
+    }
+}
+impl Eq for PrimaryChatCursor {}
+
+/// Maximum recent page retained beside one older metadata batch.
+pub const PRIMARY_CHAT_LIMIT: usize = 512;
+const OLDER_ROWS: usize = 64;
+
+fn picker_revision(db: &Connection) -> Result<(i64, u64), StorageError> {
+    if !db.is_autocommit() {
+        return Err(std::io::Error::other("chat picker requires a live connection").into());
+    }
+    let external = db.query_row("PRAGMA main.data_version", [], |row| row.get(0))?;
+    Ok((external, db.total_changes()))
+}
+
 impl fmt::Debug for SqliteRepository {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -607,6 +646,115 @@ impl SqliteRepository {
                 }
             }
             Ok((recent, pinned))
+        })
+    }
+
+    /// Attach a continuation to the actual last recent row, even when a
+    /// directory is missing, or that row also appears among the local pins.
+    /// A full page may end at the last record; the first scan confirms it.
+    pub fn primary_chat_window(
+        &self,
+        limit: usize,
+        workspace: &str,
+        pins: &[(Uuid, i64)],
+    ) -> Result<PrimaryChatWindow, StorageError> {
+        let limit = limit.min(PRIMARY_CHAT_LIMIT);
+        let revision = self.picker_read(picker_revision)?;
+        let (recent, pinned) = self.primary_chat_page(limit, workspace, pins)?;
+        let after = if let Some(last) = recent.last().filter(|_| recent.len() == limit) {
+            self.picker_read(|db| {
+                let tie = db.query_row(
+                    "SELECT rowid FROM sessions WHERE id=?1 AND updated_at=?2 AND parent_id IS NULL",
+                    params![last.id.to_string(), last.updated_at],
+                    |row| row.get(0),
+                )?;
+                if picker_revision(db)? != revision {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+                }
+                Ok(Some(PrimaryChatCursor { updated_at: last.updated_at, tie, revision, source: self.connection_identity() }))
+            })?
+        } else {
+            None
+        };
+        Ok(PrimaryChatWindow {
+            recent,
+            pinned,
+            after,
+        })
+    }
+
+    /// Nonblocking veto before displaying a background metadata page.
+    pub fn primary_chat_cursor_current(&self, cursor: &PrimaryChatCursor) -> bool {
+        cursor.source.ptr_eq(&self.connection_identity())
+            && self
+                .picker_read(picker_revision)
+                .is_ok_and(|now| now == cursor.revision)
+    }
+
+    /// Read at most 64 older primary rows plus one lookahead. Charge archives
+    /// and malformed or oversized metadata against the raw scan budget without
+    /// returning them. An empty batch can therefore still have a continuation.
+    /// No fallback scan or sort of all sessions if the optional index is absent.
+    pub fn older_primary_chats(
+        &self,
+        after: &PrimaryChatCursor,
+    ) -> Result<(Vec<SessionRecord>, Option<PrimaryChatCursor>), StorageError> {
+        self.picker_read(|db| {
+            let verify = || -> Result<(), StorageError> {
+                if !after.source.ptr_eq(&self.connection_identity())
+                    || picker_revision(db)? != after.revision
+                {
+                    return Err(std::io::Error::other("chat picker changed").into());
+                }
+                Ok(())
+            };
+            verify()?;
+            let active = crate::archive::unarchived_filter(db)?;
+            let mut seen = 0;
+            let mut found = Vec::new();
+            let mut next = after.clone();
+            // Use two direct seeks. A tuple comparison can walk the entire
+            // equal-time prefix on each continuation, even with an index.
+            for bound in ["updated_at=?1 AND rowid<?2", "updated_at<?1"] {
+                let mut statement = db.prepare_cached(&format!(
+                    "WITH page AS MATERIALIZED (
+                        SELECT updated_at, rowid AS tie
+                        FROM sessions INDEXED BY idx_sessions_primary_updated
+                        WHERE parent_id IS NULL AND {bound}
+                        ORDER BY updated_at DESC, rowid DESC LIMIT ?3
+                     )
+                     SELECT s.id, s.parent_id, s.title, s.workspace_path, s.mode,
+                            s.model_id, s.created_at, p.updated_at, p.tie
+                     FROM page p LEFT JOIN sessions s ON s.rowid=p.tie {active}
+                       AND octet_length(s.id)=36 AND octet_length(s.mode)<=16
+                       AND octet_length(s.title)<=4096 AND octet_length(s.model_id)<=4096
+                       AND octet_length(s.workspace_path)<=4096
+                     ORDER BY p.updated_at DESC, p.tie DESC"
+                ))?;
+                let limit = i64::try_from(OLDER_ROWS + 1 - seen).unwrap_or_default();
+                let mut rows = statement.query(params![after.updated_at, after.tie, limit])?;
+                while let Some(row) = rows.next()? {
+                    if seen == OLDER_ROWS {
+                        drop(rows);
+                        verify()?;
+                        return Ok((found, Some(next)));
+                    }
+                    seen += 1;
+                    next.updated_at = row.get(7)?;
+                    next.tie = row.get(8)?;
+                    if !matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Null) {
+                        let raw = raw_session(row)?;
+                        let id = raw.id.clone();
+                        if let Ok(record) = raw.into_record() {
+                            if !record.id.is_nil() && record.id.to_string() == id {
+                                found.push(record);
+                            }
+                        }
+                    }
+                }
+            }
+            verify()?;
+            Ok((found, None))
         })
     }
 
@@ -2003,6 +2151,114 @@ mod tests {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     use super::*;
+
+    #[test]
+    fn picker_older_pages_bound_archives_before_filtering_and_walk_ties_exactly_once() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let create = |title: &str| {
+            repo.create_session(&NewSession::new("/here", "fixture").with_title(title))
+                .unwrap()
+        };
+        let last = create("oldest");
+        let mut expected = (0..(2 * OLDER_ROWS + 3))
+            .map(|n| create(&format!("chat {n}")).id)
+            .collect::<Vec<_>>();
+        let invalid = create("placeholder");
+        for _ in 0..OLDER_ROWS {
+            let row = create("never display");
+            repo.set_session_archived(row.id, true).unwrap();
+        }
+        let edge = create("end of recents");
+        let newest = create("newest");
+        repo.create_session(&NewSession::new("/here", "fixture").with_parent_id(newest.id))
+            .unwrap();
+        {
+            let db = repo.lock().unwrap();
+            db.execute("UPDATE sessions SET updated_at=30", []).unwrap();
+            db.execute(
+                "UPDATE sessions SET updated_at=10 WHERE id=?1",
+                [last.id.to_string()],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE sessions SET title=?1 WHERE id=?2",
+                params!["z".repeat(4097), invalid.id.to_string()],
+            )
+            .unwrap();
+        }
+        let window = repo
+            .primary_chat_window(2, "/here", &[(last.id, last.created_at)])
+            .unwrap();
+        assert_eq!(
+            window.recent.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [newest.id, edge.id]
+        );
+        assert_eq!(window.pinned[0].id, last.id);
+        let (first, mut after) = repo.older_primary_chats(&window.after.unwrap()).unwrap();
+        assert!(first.is_empty() && after.is_some());
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            let (batch, next) = repo.older_primary_chats(&after.unwrap()).unwrap();
+            assert!(!batch.is_empty() && batch.len() <= OLDER_ROWS);
+            found.extend(batch.into_iter().map(|record| record.id));
+            after = next;
+        }
+        assert!(after.is_none());
+        expected.reverse();
+        expected.push(last.id);
+        assert_eq!(found, expected);
+        assert!(repo
+            .primary_chat_window(0, "", &[])
+            .unwrap()
+            .after
+            .is_none());
+    }
+
+    #[test]
+    fn picker_older_pages_veto_busy_changed_or_unindexed_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("older.sqlite");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let other = Connection::open(&path).unwrap();
+        let create = || {
+            repo.create_session(&NewSession::new("/here", "fixture"))
+                .unwrap()
+        };
+        let older = create();
+        create();
+        let cursor = || {
+            repo.primary_chat_window(1, "/here", &[])
+                .unwrap()
+                .after
+                .unwrap()
+        };
+        let replacement = SqliteRepository::open(&path).unwrap();
+        let before = cursor();
+        assert!(repo.primary_chat_cursor_current(&before));
+        assert!(!replacement.primary_chat_cursor_current(&before));
+        assert!(replacement.older_primary_chats(&before).is_err());
+        {
+            let _guard = repo.lock().unwrap();
+            assert!(!repo.primary_chat_cursor_current(&before));
+            assert!(repo.older_primary_chats(&before).is_err());
+        }
+        assert_eq!(repo.older_primary_chats(&before).unwrap().0, [older]);
+        other
+            .execute("UPDATE sessions SET title='changed'", [])
+            .unwrap();
+        assert!(!repo.primary_chat_cursor_current(&before));
+        assert!(repo.older_primary_chats(&before).is_err());
+        let refreshed = cursor();
+        create();
+        assert!(!repo.primary_chat_cursor_current(&refreshed));
+        assert!(repo.older_primary_chats(&refreshed).is_err());
+        repo.lock()
+            .unwrap()
+            .execute_batch("DROP INDEX idx_sessions_primary_updated")
+            .unwrap();
+        assert!(repo.older_primary_chats(&cursor()).is_err());
+        assert_eq!(repo.recent_primary_chats(1).unwrap().len(), 1);
+    }
 
     #[test]
     fn picker_page_and_pair_exclude_archives_and_children_before_the_limit() {

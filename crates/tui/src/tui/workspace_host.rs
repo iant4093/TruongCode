@@ -9,6 +9,9 @@ mod checkout;
 mod launch;
 #[path = "workspace_host/move_session.rs"]
 mod move_session;
+#[path = "workspace_host/older.rs"]
+mod older;
+pub(super) use older::OlderReply;
 #[path = "workspace_host/projects.rs"]
 mod projects;
 pub(super) use projects::ProjectReply;
@@ -261,14 +264,11 @@ impl Host {
     ) -> Result<()> {
         self.scope_owner(session)?;
         if all {
-            let rows = self.chat_rows()?;
-            self.state.overlay = Overlay::Workspaces(WorkspaceMenu::new(
-                session,
+            self.state.overlay = Overlay::Workspaces(self.chat_menu(
                 WorkspaceList::Chats { focus },
-                rows,
                 &query,
                 Some(self.runtime.workspace_root.clone()),
-            ));
+            )?);
             self.resolve_chat_lookup();
         } else {
             let (rows, archived) = self.session_rows().map_err(|_| STORAGE)?;
@@ -365,11 +365,17 @@ impl Host {
         // and its one-use ticket to stay present until consumption.
         if !matches!(
             action,
-            WorkspaceAction::Checkout(_) | WorkspaceAction::ProjectWorktrees(_)
+            WorkspaceAction::Checkout(_)
+                | WorkspaceAction::ProjectWorktrees(_)
+                | WorkspaceAction::OlderChats(_)
         ) {
             self.check_workspace_owner(session)?;
         }
         match action {
+            WorkspaceAction::OlderChats(ticket) => {
+                self.start_older_chats(session, ticket);
+                Ok(())
+            }
             WorkspaceAction::ProjectWorktrees(ticket) => {
                 self.inspect_project_worktrees(session, ticket);
                 Ok(())
@@ -380,10 +386,13 @@ impl Host {
                 query,
                 selected,
             } => {
-                let rows = self.workspace_rows(&list).await?;
-                if rows.is_empty() && list.is_chats() {
-                    return Err("No saved primary chats are available in local projects.");
+                if list.is_chats() {
+                    self.state.overlay =
+                        Overlay::Workspaces(self.chat_menu(list, &query, selected)?);
+                    self.resolve_chat_lookup();
+                    return Ok(());
                 }
+                let rows = self.workspace_rows(&list).await?;
                 if rows.is_empty() && list == WorkspaceList::Move {
                     return Err(
                         "No other project or worktree is available. Open another project first.",
@@ -566,11 +575,7 @@ impl Host {
     }
 
     async fn workspace_rows(&self, list: &WorkspaceList) -> Result<Vec<WorkspaceRow>> {
-        let chats = if list.is_chats() {
-            Vec::new()
-        } else {
-            self.recent_workspace_chats()?
-        };
+        let chats = self.recent_workspace_chats()?;
         let by_workspace: HashMap<_, _> = chats
             .iter()
             .map(|row| (Path::new(&row.workspace_path), row))
@@ -585,7 +590,7 @@ impl Host {
             )
         };
         match list {
-            WorkspaceList::Chats { .. } => self.chat_rows(),
+            WorkspaceList::Chats { .. } => Err(STALE), // Chat menus also need the original page cursor.
             WorkspaceList::Projects => {
                 let mut rows: Vec<_> = chats
                     .iter()

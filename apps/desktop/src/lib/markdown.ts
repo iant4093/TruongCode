@@ -325,10 +325,23 @@ export function renderCodeBlock(
   );
 }
 
+/** Marked can consume a Windows separator as an escape, changing the
+ * filename. Only admit the resolved value if it is a literal destination.
+ * A reference with backslashes never has this proof at the point of use. */
+function literalMediaLink(link: Tokens.Link, escapedReferences: Set<string>) {
+  if (link.raw.endsWith(']')) return !link.href.includes('\\') && !escapedReferences.has(link.href);
+  if (!link.raw.includes('\\') && !link.href.includes('\\')) return true;
+  const start = link.raw.indexOf('](');
+  if (start < 0 || start !== link.raw.lastIndexOf('](')) return false;
+  const raw = link.raw.slice(start + 2).trimStart();
+  const expected = raw.startsWith('<') ? '<' + link.href + '>' : link.href;
+  return raw.startsWith(expected) && [' ', '\t', ')'].includes(raw[expected.length]);
+}
+
 /** Use Marked's resolved links (including reference definitions), never a
  * second interpretation of the raw destination. Only a direct child of a
  * top-level paragraph can occupy a line of its own. */
-function standaloneLinks(blocks: TokensList) {
+function standaloneLinks(blocks: TokensList, escapedReferences: Set<string>) {
   const links = new WeakSet<Token>();
   function caption(tokens: Token[], depth = 0): boolean {
     return depth < 8 && tokens.every(token => token.type === 'text' || token.type === 'escape' ||
@@ -345,7 +358,8 @@ function standaloneLinks(blocks: TokensList) {
       end += token.raw.length;
       if (token.type !== 'link' || !token.raw.startsWith('[') || token.raw.includes('\n')) continue;
       const link = token as Tokens.Link;
-      if (!link.text.trim() || link.text.length > 512 || !caption(link.tokens)) continue;
+      if (!link.text.trim() || link.text.length > 512 || !caption(link.tokens) ||
+          !literalMediaLink(link, escapedReferences)) continue;
       let left = start;
       let right = end;
       while (left && /[ \t]/.test(text[left - 1])) left--;
@@ -484,7 +498,14 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
   try {
     if (sessionMention || withClips) {
       const tokens = marked.lexer(source);
-      if (withClips) mediaLinks = standaloneLinks(tokens);
+      if (withClips) {
+        const escaped = new Set<string>();
+        // A reference in ordinary prose can resolve to a nested definition.
+        if (source.includes('\\') && Object.keys(tokens.links).length) marked.walkTokens(tokens, token => {
+          if (token.type === 'def' && token.raw.includes('\\')) escaped.add(token.href);
+        });
+        mediaLinks = standaloneLinks(tokens, escaped);
+      }
       // Links keep their own destination; mentions inside link text stay raw.
       if (sessionMention) marked.walkTokens(tokens, (token) => {
         if (token.type !== 'link') return;

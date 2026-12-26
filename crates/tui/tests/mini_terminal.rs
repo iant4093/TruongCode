@@ -2,6 +2,8 @@
 //! provider account, saved prompts or user clipboard are involved.
 #![cfg(unix)]
 
+#[path = "mini_terminal/mcp_auth.rs"]
+mod mcp_auth;
 #[path = "support/mcp_form.rs"]
 mod mcp_form;
 #[path = "mini_terminal/program_status.rs"]
@@ -9320,6 +9322,97 @@ fn terminal_all_project_pins_survive_the_recent_limit_and_scope_round_trip() {
         screen.wait(&mut term, &["ONLY_AFTER_BOOKMARK_REVIEW"]);
         term.shutdown();
         assert!(!Pty::primary(&term.bytes).contains("[pinned]"));
+        assert_eq!(db.list_sessions().unwrap(), before);
+    }
+}
+
+#[test]
+fn terminal_older_chat_search_continues_by_title_and_folder_only_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let dir = root.path().join("Earlier Folder");
+        fs::create_dir(&dir).unwrap();
+        let remote = normalize_path(&canonicalize_workspace(&dir).unwrap());
+        let local = normalize_path(&canonicalize_workspace(&paths.workspace_root).unwrap());
+        let create = |path: &str, title: &str| {
+            db.create_session(&NewSession::new(path, "fixture").with_title(title))
+                .unwrap()
+        };
+        let old = create(&remote, "Quartz Earliest");
+        db.append_message(&Message::text(
+            old.id,
+            Role::Assistant,
+            "PRIVATE_OLDER_CONTENT",
+            old.created_at,
+        ))
+        .unwrap();
+        for n in 0..64 {
+            create(&remote, &format!("Unrelated {n}"));
+        }
+        let middle = create(&remote, "Quartz Middle");
+        for n in 0..512 {
+            create(&local, &format!("Quartz Earlier Folder {n}"));
+        }
+        let before = db.list_sessions().unwrap();
+        term.send(b"\x1b[200~LOCAL_DRAFT_TEXT\x1b[201~");
+        term.wait_for_draft_frame("LOCAL_DRAFT_TEXT");
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"\x18p");
+        screen.wait(&mut term, &["Recent projects"]);
+        term.send(b"\x06");
+        screen.wait(&mut term, &["Chats across projects", "512 recent"]);
+        let query = "project:\"Earlier Folder\" Quartz";
+        term.send(format!("\x1b[200~{query}\x1b[201~").as_bytes());
+        screen.check(
+            &mut term,
+            &["No matching chats", "Ctrl+G search older"],
+            &["Quartz Middle"],
+        );
+        term.send(b"\x07");
+        screen.check(
+            &mut term,
+            &["Quartz Middle", &middle.id.to_string(), "Ctrl+G more"],
+            &["Quartz Earliest"],
+        );
+        term.send(b"\x07");
+        screen.check(
+            &mut term,
+            &["Quartz Earliest", &old.id.to_string(), "End of older chats"],
+            &["Quartz Middle"],
+        );
+        term.send(b"\x15");
+        screen.check(
+            &mut term,
+            &["Chats across projects", "512 recent"],
+            &["Quartz Earliest", "End of older chats"],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &["LOCAL_DRAFT_TEXT"], &["Chats across projects"]);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "Quartz Middle",
+            "Quartz Earliest",
+            query,
+            &old.id.to_string(),
+        ] {
+            assert!(!public.contains(hidden));
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_OLDER_CONTENT"));
         assert_eq!(db.list_sessions().unwrap(), before);
     }
 }

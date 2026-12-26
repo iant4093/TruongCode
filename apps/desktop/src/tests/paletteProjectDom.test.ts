@@ -1004,3 +1004,62 @@ describe('pasted session identity', () => {
     expect(pick.mock.calls[0]?.[0]).toBe(later);
   });
 });
+
+describe('Command palette scrolled projects and sessions', () => {
+  const list = () => host.querySelector<HTMLElement>('.palette-list')!;
+  const scroll = () => act(() => { list().dispatchEvent(new Event('scroll')); });
+  const hide = (row: HTMLElement) => {
+    row.getBoundingClientRect = () => ({ top: -56, bottom: -20 } as DOMRect);
+  };
+
+  it('does not browse a hidden project with Alt+Enter and keeps a deliberate click available', async () => {
+    await render({ mode: 'projects' });
+    const choices = [...host.querySelectorAll<HTMLElement>('.palette-project-row')];
+    expect(active()).toBe(choices[0]);
+    hide(choices[0]);
+    await key('Enter', { altKey: true });
+    expect(host.querySelector('.palette-project-path')).toBeNull();
+    scroll();
+    await key('Enter', { altKey: true });
+    await key('Enter');
+    expect(active()).toBeNull();
+    expect(input().getAttribute('aria-keyshortcuts')).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    await key('ArrowDown', { isComposing: true });
+    expect(active()).toBeNull();
+    await key('ArrowDown');
+    expect(active()).toBe(choices[1]);
+    expect(invoke).not.toHaveBeenCalled();
+    await key('Enter', { altKey: true });
+    expect(host.querySelector('.palette-project-path')?.textContent).toBe(other);
+    await key('Escape');
+    await click('.palette-project-row[data-path="' + other + '"]');
+    expect(open).toHaveBeenCalledExactlyOnceWith(other);
+  });
+
+  it('keeps session activation disarmed across a refresh and respects a changed visibility decision', async () => {
+    const all = [local, visible, muted];
+    const scope = { ...inventory, source: { ...source, sessions: all } };
+    await render({ sessions: all, inventory: scope });
+    await chooseScope('sessions');
+    const before = active()!;
+    expect(before.textContent).toContain('Local');
+    hide(before);
+    scroll();
+    await render({ sessions: all.slice(1), inventory: { ...scope, hidden: [local.id] } });
+    expect(before.isConnected).toBe(false);
+    await key('Enter');
+    expect(active()).toBeNull();
+    expect(pick).not.toHaveBeenCalled();
+    await key('ArrowUp');
+    expect(active()?.textContent).toContain('Muted');
+    await render({ sessions: [visible], inventory: { ...scope, hidden: [local.id, muted.id] } });
+    await key('Enter');
+    expect(pick).not.toHaveBeenCalled();
+    expect(active()).toBeNull();
+    expect(document.activeElement).toBe(input());
+    await click('.palette-session-row');
+    expect(pick).toHaveBeenCalledExactlyOnceWith(visible, scope.source);
+  });
+});

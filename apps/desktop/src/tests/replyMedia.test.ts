@@ -416,3 +416,54 @@ it('never discloses denial details or late blobs after a prompt intervenes', asy
   expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:verified');
   expect(invoke).toHaveBeenCalledTimes(3);
 });
+
+it('keeps literal Windows recording references and resolves only one separator style on Windows roots', () => {
+  for (const workspace of ['C:/workspace', 'd:/Audio Samples', '//host/share']) {
+    for (const text of ['render\\video.MOV', '.\\render\\video.MOV']) {
+      expect(clipMention(workspace, text)).toEqual({ path: 'render/video.MOV', text, mime: 'video/quicktime' });
+    }
+    expect(clipMention(workspace, '.\\曲.wav')).toMatchObject({ path: '曲.wav', text: '.\\曲.wav' });
+    for (const text of [
+      'render\\..\\x.mp4', '..\\test.wav', '.\\.\\clip.wav', 'render\\.\\x.wav',
+      '.\\render/clip.wav', 'render/sub\\clip.wav', './render\\clip.wav', 'render\\\\x.wav',
+      'C:clip.wav', 'C:render\\clip.wav', 'C:\\workspace\\clip.wav', '\\render\\clip.wav',
+      '\\\\share\\files\\clip.wav', '\\\\?\\C:\\files\\x.wav', '\\\\.\\AUX\\x.wav',
+      'cmd /c play\\clip.wav', '-play\\clip.wav', 'render\\-clip.wav', 'render\\COM¹.wav',
+      'render\\NUL.mov', 'render\\aux.wav', 'render\\name.wav:alt.wav', 'render\\x.wav::$DATA.wav',
+      '.hidden\\test.wav', 'render\\.secrets\\clip.wav', 'render\\secret.key.wav', 'render\\auth.json\\x.wav',
+      'render%5Cx.wav', 'render\\%2e%2e\\clip.wav', 'render\\%2Fclip.wav', 'render.\\clip.wav',
+      'render\\clip.wav#L1', 'render\\clip.wav?x.mp4', '@render\\clip.wav', 'render\\x\u202e.wav',
+    ]) expect(clipMention(workspace, text), text).toBeUndefined();
+  }
+  for (const workspace of ['', '/project', 'C:workspace', 'relative', 'C:/bad/../work', '//host', '/C:/work']) {
+    expect(clipMention(workspace, 'render\\test.wav')).toBeUndefined();
+    expect(clipMention(workspace, '.\\test.wav')).toBeUndefined();
+  }
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it('deduplicates Windows code and links with literal copy and explicit-only loading', async () => {
+  const markdown = [
+    'Use `.\\clips\\音.wav` or `clips/音.wav`.',
+    '', '[Video](render\\demo.webm)', '', '`render/demo.webm`',
+  ].join('\n');
+  const [reply] = buildTurnsFromMessages([
+    userMessage(MESSAGE_ID, '`render\\prompt.wav`'),
+    assistantMessage(MESSAGE_ID_2, [textPart(markdown)]),
+  ]);
+  render('completed', { ...navigation, workspace: 'D:/Audio' }, reply);
+  const loads = [...host.querySelectorAll<HTMLButtonElement>('[data-clip-load]')];
+  expect(loads.map(node => node.getAttribute('aria-label')).sort()).toEqual([
+    'Load audio · clips/音.wav', 'Load video · render/demo.webm',
+  ]);
+  expect(host.querySelector('code[data-md-clip]')?.textContent).toBe('.\\clips\\音.wav');
+  const video = host.querySelector<HTMLButtonElement>('button[data-reply-link]');
+  expect(video?.dataset.replyLink).toBe('render\\demo.webm');
+  expect(video?.nextElementSibling?.querySelector('[data-clip-load]')).toBeTruthy();
+  expect(host.querySelector('audio,video,[src]')).toBeNull();
+  loads.forEach(button => button.click());
+  expect(navigation.open).not.toHaveBeenCalled();
+  expect(invoke).not.toHaveBeenCalled();
+  await act(async () => host.querySelector<HTMLButtonElement>('.turn-copy-button')!.click());
+  expect(copy).toHaveBeenCalledExactlyOnceWith(markdown);
+});

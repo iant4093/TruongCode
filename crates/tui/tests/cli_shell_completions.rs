@@ -41,22 +41,330 @@ fn shell_scripts_cover_nested_commands_and_visible_flags_without_setup() {
         ("sh", "opencode_rs_complete()"),
     ] {
         let script = invoke(&["--completions", name]);
+        let separator = match name {
+            "powershell" | "pwsh" => "if ($word -eq '--') { return }",
+            "bash" | "zsh" => "[[ $word == -- ]]",
+            "fish" => r#"test "$word" = --; and return 0"#,
+            "sh" => r#"[ "$word" = -- ]"#,
+            _ => unreachable!(),
+        };
         for expected in [
             register,
+            separator,
             "/mcp/add/",
             "--header",
             "/session/list/",
+            "/session/create/",
+            "/session/new/",
             "--max-count",
             "--no-replay",
             "--from-opencode",
             "--auto",
+            "--no-session-persistence",
+            "--steps",
+            "--log-level=",
+            "--log-level=debug",
         ] {
             assert!(script.contains(expected), "{name} lacks {expected}");
+        }
+        let alias = script.find("/session/create/").unwrap();
+        assert!(
+            script[alias..]
+                .lines()
+                .take(2)
+                .any(|line| line.contains("--title")),
+            "{name}"
+        );
+        for hidden in [
+            "-v",
+            "--dangerously-skip-permissions",
+            "--yolo",
+            "--monochrome",
+            "--log-level=all",
+            "--log-level=fatal",
+            "--log-level=warning",
+            "--log-level=off",
+        ] {
+            assert!(
+                !script
+                    .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '=' | '_'))
+                    .any(|word| word == hidden),
+                "{name} exposed {hidden}"
+            );
         }
     }
     assert_eq!(
         invoke(&["stats", "--completions", "bash"]),
         invoke(&["--completions", "bash"])
+    );
+}
+
+#[cfg(unix)]
+fn shell_lines(shell: &str, args: &[&str], script: &str, cases: &str) -> Vec<String> {
+    let folder = tempfile::tempdir().unwrap();
+    let output = Command::new(shell)
+        .args(args)
+        .arg(format!("{script}\n{cases}"))
+        .current_dir(folder.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", folder.path())
+        .env("ZDOTDIR", folder.path())
+        .env("XDG_CONFIG_HOME", folder.path())
+        .env("XDG_DATA_HOME", folder.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{shell}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn committed_separators_stop_bash_even_after_options_and_levels_do_not_change_scope() {
+    let script = invoke(&["--completions", "bash"]);
+    let output = shell_lines(
+        "bash",
+        &["--noprofile", "--norc", "-c"],
+        &script,
+        r#"
+probe() {
+  COMP_WORDS=(opencode-rs "$@")
+  COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
+  COMPREPLY=(stale)
+  _opencode_rs
+  printf '[%s]\n' "${COMPREPLY[*]}"
+}
+probe session cr
+probe session create --tit
+probe --log-level info session create --tit
+probe --log-level=info session list --max-c
+probe session --log-level = info create --tit
+probe session --log-level=warn list --max-c
+probe session create --title text --mo
+probe run --json -- ''
+probe session create --title text -- --tit
+probe --log-level -- ''
+probe session create --log-level de
+probe --log-level=de
+probe session --log-level = de
+probe run --json --log-level trace --j
+probe run -- >/dev/null
+[[ " ${COMPREPLY[*]} " == *' --json '* ]] && printf '[still completing]\n'
+"#,
+    );
+    assert_eq!(
+        output,
+        [
+            "[create]",
+            "[--title]",
+            "[--title]",
+            "[--max-count]",
+            "[--title]",
+            "[--max-count]",
+            "[--model --mode]",
+            "[]",
+            "[]",
+            "[]",
+            "[debug]",
+            "[--log-level=debug]",
+            "[debug]",
+            "[--json]",
+            "[still completing]",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn zsh_passes_the_right_candidates_to_compadd_without_falling_back_after_separator() {
+    if !std::path::Path::new("/bin/zsh").is_file() {
+        return;
+    }
+    let script = invoke(&["--completions", "zsh"]);
+    let output = shell_lines(
+        "/bin/zsh",
+        &["-f", "-c"],
+        &format!("compdef() {{ :; }}\n{script}"),
+        r#"
+compadd() {
+  shift
+  local item
+  for item in "$@"; do
+    [[ $item == "${words[CURRENT]}"* ]] && printf '<%s>' "$item"
+  done
+  return 0
+}
+_files() { printf '<fallback>'; }
+probe() {
+  local -a words=(opencode-rs "$@")
+  local -i CURRENT=$#words
+  printf '['
+  _opencode_rs
+  printf ']\n'
+}
+probe session cr
+probe session create --tit
+probe --log-level debug session create --tit
+probe session --log-level=warn list --max-c
+probe session create --title text --mo
+probe run --json -- ''
+probe --log-level -- session
+probe session --log-level de
+probe --log-level=de
+"#,
+    );
+    assert_eq!(
+        output,
+        [
+            "[<create>]",
+            "[<--title>]",
+            "[<--title>]",
+            "[<--max-count>]",
+            "[<--model><--mode>]",
+            "[]",
+            "[]",
+            "[<debug>]",
+            "[<--log-level=debug>]",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_helpers_follow_global_levels_visible_aliases_and_the_literal_separator() {
+    let script = invoke(&["--completions", "sh"]);
+    for shell in ["/bin/sh", "/bin/dash", "/bin/ksh"] {
+        if shell != "/bin/sh" && !std::path::Path::new(shell).is_file() {
+            continue;
+        }
+        let result = shell_lines(
+            shell,
+            &["-c"],
+            &script,
+            r#"
+probe() {
+  printf '[%s]\n' "$(opencode_rs_complete "$@" | tr '\n' ' ')"
+}
+probe session
+probe session new
+probe session create
+probe --log-level info session create
+probe session --log-level=warn create --title text
+probe session --log-level error list
+probe run --json --
+probe --log-level -- session create
+probe session create --title text -- literal --log-level info
+probe session --log-level
+word=--log-level=
+probe
+probe --log-level=
+"#,
+        );
+        assert_eq!(result.len(), 12, "{shell}: {result:?}");
+        assert!(
+            result[0].contains("create") && result[0].contains("new"),
+            "{shell}"
+        );
+        assert!(result[1].contains("--title") && !result[1].contains("--max-count"));
+        for row in &result[2..5] {
+            assert_eq!(row, &result[1], "{shell}");
+        }
+        assert!(result[5].contains("--max-count") && !result[5].contains("--title"));
+        assert_eq!(&result[6..9], ["[]", "[]", "[]"], "{shell}");
+        assert_eq!(result[9], "[trace debug info warn error none ]", "{shell}");
+        assert!(result[10].contains("session") && !result[10].contains("--log-level=debug"));
+        assert!(result[11].contains("--log-level=debug") && !result[11].contains("session"));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn powershell_completes_native_asts_without_evaluating_the_command_line() {
+    let Some(program_files) = std::env::var_os("ProgramFiles") else {
+        return;
+    };
+    let shell = std::path::PathBuf::from(program_files).join(r"PowerShell\7\pwsh.exe");
+    if !shell.is_file() {
+        return;
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let register = r#"
+$ErrorActionPreference = 'Stop'
+function Register-ArgumentCompleter {
+    param([switch]$Native, $CommandName, [scriptblock]$ScriptBlock)
+    $script:hook = $ScriptBlock
+}
+"#;
+    let cases = r#"
+function Probe([string]$line, [string]$prefix) {
+    $tokens = $null
+    $issues = $null
+    $tree = [System.Management.Automation.Language.Parser]::ParseInput($line, [ref]$tokens, [ref]$issues)
+    $node = $tree.EndBlock.Statements[0].PipelineElements[0]
+    $hits = @(& $script:hook $prefix $node $line.Length | ForEach-Object { $_.CompletionText })
+    '[' + ($hits -join ' ') + ']'
+}
+Probe 'opencode-rs session cr' 'cr'
+Probe 'opencode-rs --log-level info session create --tit' '--tit'
+Probe 'opencode-rs session --log-level=info list --max-c' '--max-c'
+Probe 'opencode-rs run --json -- --j' '--j'
+Probe 'opencode-rs run --json "--" --j' '--j'
+Probe 'opencode-rs session create --title $(throw "unexpected") --tit' '--tit'
+Probe 'opencode-rs session --log-level de' 'de'
+Probe 'opencode-rs --log-level=de' '--log-level=de'
+"#;
+    let script = invoke(&["--completions", "pwsh"]);
+    let mut cmd = Command::new(shell);
+    cmd.current_dir(scratch.path())
+        .env_clear()
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!("{register}\n{script}\n{cases}"))
+        .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+        .env("POWERSHELL_UPDATECHECK", "Off");
+    for key in ["SystemRoot", "ProgramFiles"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "TEMP",
+        "TMP",
+    ] {
+        cmd.env(key, scratch.path());
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "[create]",
+            "[--title]",
+            "[--max-count]",
+            "[]",
+            "[]",
+            "[--title]",
+            "[debug]",
+            "[--log-level=debug]"
+        ]
     );
 }
 

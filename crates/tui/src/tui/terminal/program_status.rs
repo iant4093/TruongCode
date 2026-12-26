@@ -1,7 +1,7 @@
 //! Opt-in OSC 7501 program status. The wire format accepts no strings
 //! from a workspace or conversation. Terminal-local numbers live only
-//! while their turns are active, including across foreground switches.
-use crate::tui::tabs::{Identity, RunState};
+//! while their turns are active or unseen, including across foreground switches.
+use crate::tui::tabs::{Identity, RunState, TerminalResult};
 use std::{
     io::{self, IsTerminal, Write},
     sync::atomic::{AtomicBool, Ordering},
@@ -25,39 +25,51 @@ fn clear(out: &mut impl Write, armed: &AtomicBool) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum State {
+    Active(RunState),
+    Unseen(TerminalResult),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Record {
     owner: Identity,
     number: u64,
-    state: RunState,
+    state: State,
 }
 
 #[derive(Default)]
 pub(in crate::tui) struct Screen {
     failed: bool,
-    root: Option<RunState>,
+    root: Option<State>,
     tabs: Vec<Record>,
     counter: u64,
 }
 
-fn summary(tabs: &[Record]) -> Option<RunState> {
-    use RunState::*;
+fn summary(tabs: &[Record]) -> Option<State> {
+    use State::{Active, Unseen};
+    use TerminalResult::{Done, Error};
     tabs.iter()
         .map(|tab| tab.state)
         .reduce(|left, right| match (left, right) {
-            (Running, next) | (next, Running) => next,
+            (Unseen(Done), other) | (other, Unseen(Done)) => other,
+            (Unseen(Error), other) | (other, Unseen(Error)) => other,
+            (Active(RunState::Running), other) | (other, Active(RunState::Running)) => other,
             (a, b) if a == b => a,
-            _ => Input,
+            _ => Active(RunState::Input),
         })
 }
 
-fn emit(out: &mut impl Write, state: Option<RunState>, number: Option<u64>) -> io::Result<()> {
+fn emit(out: &mut impl Write, state: Option<State>, number: Option<u64>) -> io::Result<()> {
+    use State::{Active, Unseen};
     let value = match state {
         None => "idle",
-        Some(RunState::Running) => "working",
-        Some(RunState::Permission) => "blocked:kind=permission",
-        Some(RunState::Question) => "blocked:kind=question",
-        Some(RunState::Input) => "blocked",
+        Some(Active(RunState::Running)) => "working",
+        Some(Active(RunState::Permission)) => "blocked:kind=permission",
+        Some(Active(RunState::Question)) => "blocked:kind=question",
+        Some(Active(RunState::Input)) => "blocked",
+        Some(Unseen(TerminalResult::Done)) => "done",
+        Some(Unseen(TerminalResult::Error)) => "error",
     };
     write!(out, "\x1b]7501;state={value}:app=truongcode")?;
     if let Some(number) = number {
@@ -70,7 +82,7 @@ impl Screen {
     pub(in crate::tui) fn update(
         &mut self,
         enabled: bool,
-        active: impl FnOnce() -> Vec<(Identity, RunState)>,
+        active: impl FnOnce() -> Vec<(Identity, State)>,
     ) -> io::Result<()> {
         if self.failed || (!enabled && !ARMED.load(Ordering::Acquire)) {
             return Ok(());
@@ -90,7 +102,7 @@ impl Screen {
         &mut self,
         out: &mut impl Write,
         armed: &AtomicBool,
-        active: Option<&[(Identity, RunState)]>,
+        active: Option<&[(Identity, State)]>,
     ) -> io::Result<()> {
         if self.failed {
             return Ok(());
@@ -109,7 +121,7 @@ impl Screen {
         &mut self,
         out: &mut impl Write,
         armed: &AtomicBool,
-        active: Option<&[(Identity, RunState)]>,
+        active: Option<&[(Identity, State)]>,
     ) -> io::Result<()> {
         let Some(active) = active else {
             self.tabs.clear();

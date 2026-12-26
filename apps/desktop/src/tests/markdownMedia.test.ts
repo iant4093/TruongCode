@@ -11,11 +11,11 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-function prose(text: string) {
-  const plan = clipPlan(owner.workspace);
+function prose(text: string, workspace = owner.workspace) {
+  const plan = clipPlan(workspace);
   const root = document.body.appendChild(document.createElement('div'));
   root.className = 'md-body';
-  root.innerHTML = renderMarkdown(text, { workspace: owner.workspace, replyClip: plan.add });
+  root.innerHTML = renderMarkdown(text, { workspace, replyClip: plan.add });
   return { root, entries: plan.entries };
 }
 
@@ -92,6 +92,32 @@ it('checks the visible original destination and caption both at mount and before
     expect(index.bind(1, owner, root, entries)).toBeUndefined();
     await session.load(load, row);
     expect(session.state).toBe('idle');
+  }
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it('only offers Windows link previews when the original destination is unambiguous', () => {
+  const workspace = 'C:/project';
+  const ok = prose('[*Listen*](media\\sound.wav "Preview")\n\n[Watch](.\\media\\clip.mp4)', workspace);
+  expect(ok.entries.map(row => row.path)).toEqual(['media/sound.wav', 'media/clip.mp4']);
+  expect(ok.root.querySelector<HTMLButtonElement>('.md-reply-link')?.dataset.replyLink).toBe('media\\sound.wav');
+  const nested = prose('[Play][x]\n\n> [x]: media\\-flag.wav\n\n[Safe](media-flag.wav)', workspace);
+  expect(nested.entries.map(row => row.path)).toEqual(['media-flag.wav']);
+  expect(nested.root.querySelectorAll('.md-reply-link')).toHaveLength(2);
+  expect(nested.root.querySelector('[data-md-clip]')?.previousElementSibling?.textContent).toBe('Safe');
+  expect(prose('[Watch][x]\n\n[x]: media\\clip.wav', workspace).entries).toEqual([]);
+  expect(prose('[Play \\](media-flag.wav)][x]\n\n[x]: media\\-flag.wav', workspace).entries).toEqual([]);
+  for (const target of [
+    'media\\\\clip.wav', 'media\\-flag.mp4', 'media\\.secret\\clip.wav',
+    'media\\..\\clip.wav', 'media\\.\\clip.wav', 'media\\_sample.wav',
+    'media\\dir/clip.wav', 'media\\%2Ehidden\\clip.wav', 'media\\AUX.mp4',
+    'C:media\\clip.wav', 'media\\file:stream.wav', '\\\\host\\share\\clip.wav',
+  ]) {
+    for (const source of ['[Play](' + target + ')', '[Play][clip]\n\n[clip]: ' + target]) {
+      const { entries, root } = prose(source, workspace);
+      expect(entries, source).toEqual([]);
+      expect(root.querySelector('[data-md-clip], audio, video, source, [src]'), source).toBeNull();
+    }
   }
   expect(invoke).not.toHaveBeenCalled();
 });

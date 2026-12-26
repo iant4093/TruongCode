@@ -402,3 +402,91 @@ it('rejects exact mention title impostors while retaining intentional visible no
   expect(choices()[0]?.textContent).toContain(other.title);
   expect(choices()[1]?.textContent).toContain(descriptive.title);
 });
+
+describe('Visible Home choices', () => {
+  function viewport() {
+    const popup = list()!;
+    const pane = popup.closest<HTMLElement>('.home-viewport')!;
+    const items = choices();
+    const rect = (top: number, height: number) => ({ top, bottom: top + height, height } as DOMRect);
+    pane.getBoundingClientRect = () => rect(40, 300);
+    popup.getBoundingClientRect = () => rect(90, 100);
+    Object.defineProperty(popup, 'clientHeight', { value: 100 });
+    items.forEach((item, index) => {
+      const top = 4 + index * 36;
+      item.getBoundingClientRect = () => rect(90 + top - popup.scrollTop, 32);
+      Object.defineProperties(item, { offsetTop: { value: top }, offsetHeight: { value: 32 } });
+    });
+    const scroll = (top: number) => act(() => {
+      popup.scrollTop = top;
+      popup.dispatchEvent(new Event('scroll'));
+    });
+    return { popup, pane, items, scroll };
+  }
+
+  it.each(['ArrowUp', 'ArrowDown'])('disarms Enter and background opening, then re-enters visible matches with %s', async direction => {
+    await render();
+    await type('Topic');
+    input().setSelectionRange(1, 4, 'backward');
+    const { scroll, items } = viewport();
+    key('ArrowDown');
+    expect(active()).toBe(items[0]);
+    scroll(108);
+    expect(active()).toBeNull();
+    expect(input().getAttribute('aria-description')).toContain('Search all');
+    expect(key('Enter')).toBe(true);
+    expect(key('Enter', { ctrlKey: true })).toBe(true);
+    expect(pick).not.toHaveBeenCalled();
+    expect(background).not.toHaveBeenCalled();
+    expect(full).not.toHaveBeenCalled();
+    expect(key(direction)).toBe(true);
+    const index = direction === 'ArrowDown' ? 3 : 4;
+    expect(active()).toBe(items[index]);
+    expect(active()?.getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(input());
+    expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([1, 4, 'backward']);
+    expect(key('Enter')).toBe(true);
+    expect(pick).toHaveBeenCalledExactlyOnceWith(rows[index]);
+    expect(full).not.toHaveBeenCalled();
+  });
+
+  it('blocks a stale Enter even before scrolling is delivered, while retaining deliberate pointer and search actions', async () => {
+    await render();
+    await type('Topic');
+    const { popup, items } = viewport();
+    key('ArrowUp');
+    expect(active()).toBe(items[7]);
+    popup.scrollTop = 0;
+    expect(key('Enter', { ctrlKey: true })).toBe(true);
+    expect(background).not.toHaveBeenCalled();
+    expect(active()).toBeNull();
+    await render({ hiddenIds: [rows[7].id] });
+    expect(key('Enter')).toBe(true);
+    expect(pick).not.toHaveBeenCalled();
+    act(() => items[0].click());
+    expect(pick).toHaveBeenCalledExactlyOnceWith(first);
+    act(() => host.querySelector<HTMLButtonElement>('.home-search-submit')!.click());
+    expect(full).toHaveBeenCalledExactlyOnceWith('Topic');
+    await type('Topic 1');
+    expect(key('Enter')).toBe(false);
+  });
+
+  it('rechecks the enclosing Home pane on resize without losing query, background or focus', async () => {
+    await render({ pickerKeymap: effectiveKeymap({}, true) });
+    await type('Topic');
+    const { pane, items } = viewport();
+    key('ArrowDown');
+    pane.getBoundingClientRect = () => ({ top: 128, bottom: 210, height: 82 } as DOMRect);
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(active()).toBeNull();
+    expect(key('Enter')).toBe(true);
+    expect(key('n', { ctrlKey: true })).toBe(true);
+    expect(active()).toBe(items[1]);
+    expect(key('Enter', { ctrlKey: true })).toBe(true);
+    expect(background).toHaveBeenCalledExactlyOnceWith(other, items[1]);
+    expect(input().value).toBe('Topic');
+    expect(document.activeElement).toBe(input());
+    expect(pick).not.toHaveBeenCalled();
+    expect(full).not.toHaveBeenCalled();
+  });
+});

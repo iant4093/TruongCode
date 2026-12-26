@@ -803,6 +803,29 @@ async fn mcp_auth_and_logout_reject_non_oauth_or_unconfigured_servers_cleanly() 
 }
 
 #[tokio::test]
+async fn mcp_auth_without_a_terminal_requires_a_name_before_reading_configuration() {
+    let env = TestEnv::new();
+    env.write_global_config("private-global-invalid [");
+    std::fs::write(
+        env.workspace.join("opencode.toml"),
+        "private-project-invalid [",
+    )
+    .unwrap();
+    for args in [&["mcp", "auth"][..], &["mcp", "auth", "--no-browser"]] {
+        let out = env.run_cli(args, None, &[]).await;
+        assert_exit(&out, 1, "missing MCP server name");
+        assert!(out.stdout.is_empty());
+        assert!(stderr_of(&out).contains("Pass an MCP server name"));
+        assert_no_secret(
+            &out,
+            &["private-global-invalid", "private-project-invalid"],
+            "no terminal",
+        );
+    }
+    assert!(!env.oauth_store_path().exists());
+}
+
+#[tokio::test]
 async fn mcp_account_commands_use_only_global_registrations_even_in_a_broken_project() {
     let env = TestEnv::new();
     let global = r#"

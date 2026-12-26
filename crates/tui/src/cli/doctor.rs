@@ -25,6 +25,7 @@ use opencode_integrations::config::{
 };
 use opencode_storage::repository::SqliteRepository;
 
+use super::display::label;
 use crate::runtime::database_path;
 
 /// Level of one doctor check.
@@ -590,10 +591,10 @@ pub fn format_report(report: &DoctorReport) -> String {
         "TruongCode doctor (opencode-rs {})\n",
         report.version
     ));
-    output.push_str(&format!("Workspace: {}\n", report.workspace_root));
+    output.push_str(&format!("Workspace: {}\n", label(&report.workspace_root)));
     output.push_str(&format!(
         "Global config: {} ({})\n",
-        report.paths.global_config,
+        label(&report.paths.global_config),
         if report.paths.global_config_exists {
             "present"
         } else {
@@ -602,7 +603,7 @@ pub fn format_report(report: &DoctorReport) -> String {
     ));
     output.push_str(&format!(
         "Project config: {} ({})\n",
-        report.paths.project_config,
+        label(&report.paths.project_config),
         if report.paths.project_config_exists {
             "present"
         } else {
@@ -611,7 +612,7 @@ pub fn format_report(report: &DoctorReport) -> String {
     ));
     output.push_str(&format!(
         "Auth file: {} ({})\n",
-        report.paths.auth_file,
+        label(&report.paths.auth_file),
         if report.paths.auth_file_exists {
             "present"
         } else {
@@ -620,7 +621,7 @@ pub fn format_report(report: &DoctorReport) -> String {
     ));
     output.push_str(&format!(
         "Database: {} ({})\n",
-        report.paths.database,
+        label(&report.paths.database),
         if report.paths.database_exists {
             "present"
         } else {
@@ -628,10 +629,10 @@ pub fn format_report(report: &DoctorReport) -> String {
         }
     ));
     if let Some(catalog) = &report.paths.models_catalog {
-        output.push_str(&format!("Model catalog override: {catalog}\n"));
+        output.push_str(&format!("Model catalog override: {}\n", label(catalog)));
     }
     let model = &report.model;
-    let default = model.default.as_deref().unwrap_or("(none)");
+    let default = label(model.default.as_deref().unwrap_or("(none)"));
     let provider = match (&model.provider, &model.provider_kind, &model.api_key_env) {
         (Some(provider), Some(kind), Some(env)) => {
             format!("{provider} ({kind}, key env {env})")
@@ -644,8 +645,9 @@ pub fn format_report(report: &DoctorReport) -> String {
         .map(|count| count.to_string())
         .unwrap_or_else(|| "unavailable".to_owned());
     output.push_str(&format!(
-        "Model: {default} · provider {provider} · API key: {} · catalog: {catalog_models} models\n",
-        model.api_key
+        "Model: {default} · provider {} · API key: {} · catalog: {catalog_models} models\n",
+        label(&provider),
+        label(&model.api_key)
     ));
     let counts = &report.counts;
     let count = |value: Option<usize>| {
@@ -674,8 +676,8 @@ pub fn format_report(report: &DoctorReport) -> String {
             .map(|server| {
                 format!(
                     "{} ({}, {})",
-                    server.name,
-                    server.transport,
+                    label(&server.name),
+                    label(&server.transport),
                     if server.enabled {
                         "enabled"
                     } else {
@@ -691,8 +693,8 @@ pub fn format_report(report: &DoctorReport) -> String {
         output.push_str(&format!(
             "  [{}] {}: {}\n",
             check.level.label(),
-            check.name,
-            check.detail
+            label(&check.name),
+            label(&check.detail)
         ));
     }
     let errors = report.count(CheckLevel::Error);

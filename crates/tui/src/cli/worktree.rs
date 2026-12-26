@@ -3,6 +3,7 @@
 
 use super::{display, runtime, CliError, CliMode, RunArgs};
 use crate::worktrees;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -58,7 +59,7 @@ pub(super) async fn command(
         .map_err(|_| CliError::Message("The worktree task stopped unexpectedly.".into()))?
         .map_err(|e| CliError::Message(e.to_string()))?;
     if json {
-        println!("{}", serde_json::to_string(&result)?);
+        super::print_json_listing(&result)
     } else {
         let rows: Vec<_> = result
             .worktrees
@@ -80,10 +81,12 @@ pub(super) async fn command(
                 ]
             })
             .collect();
-        print!(
-            "{}",
-            super::render_table(&["STATE", "BRANCH", "DIRECTORY"], &rows)
-        );
+        super::print_listing(|out| {
+            write!(
+                out,
+                "{}",
+                super::render_table(&["STATE", "BRANCH", "DIRECTORY"], &rows)
+            )
+        })
     }
-    Ok(super::EXIT_SUCCESS)
 }

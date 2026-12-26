@@ -454,6 +454,9 @@ impl Host {
                     dirty = true;
                 }
             }
+            // exchange_tab_ui keeps preferences with the visible screen.
+            // Settle using its current opt-in, never the parked host's copy.
+            peer.state.view.terminal_status = self.state.view.terminal_status;
             peer.poll_hidden_turn().await;
             // A title can arrive in the same batch as the final event,
             // before the next periodic owner check or even peer removal.
@@ -485,6 +488,15 @@ impl Host {
                     id,
                     peer.state.last_exit_code == crate::runtime::EXIT_ERROR,
                 );
+                if let Some((row, result)) = peer.take_program_result(
+                    peer.session_id == id
+                        && self.state.view.terminal_status
+                            == crate::tui::display::TerminalStatus::Results,
+                ) {
+                    if let Some(tab) = self.state.tabs.open.iter_mut().find(|tab| tab.owns(&row)) {
+                        tab.terminal_result = Some(result);
+                    }
+                }
                 if peer.session_id == id
                     && peer.take_local_bell(self.state.view.bell != crate::tui::display::Bell::Off)
                 {

@@ -49,12 +49,11 @@
 //! dynamic scope UI (set `scope` in config); the loopback redirect must be
 //! `http://127.0.0.1:<port>/…` / `localhost`; no RFC 8707 resource-indicator
 //! variant other than the MCP server URL; token refresh is serialized inside
-//! one process (the atomic file write keeps concurrent processes from
-//! corrupting the store, but two processes refreshing the same rotating token
-//! can still race).
+//! one process. Credential updates share a cross-process writer lease; two
+//! clients can still request refresh concurrently, so stale results are
+//! rejected under the lease before storing or removing a sign-in.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
@@ -387,6 +386,14 @@ pub struct StoredServerAuth {
 }
 
 impl StoredServerAuth {
+    /// Whether this saved sign-in matches the current endpoint and is outside
+    /// the refresh window. This local hint makes no request to the server.
+    pub fn authorized_for(&self, server_url: &str) -> bool {
+        normalize_server_url(server_url).is_ok_and(|url| {
+            self.matches_url(url.as_str()) && !self.tokens.is_expiring(now_millis())
+        })
+    }
+
     fn matches_url(&self, server_url: &str) -> bool {
         self.server_url == server_url
     }
@@ -405,225 +412,10 @@ impl StoredServerAuth {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct StoreFile {
-    #[serde(default)]
-    version: u32,
-    #[serde(default)]
-    servers: BTreeMap<String, StoredServerAuth>,
-}
-
-/// `0600` JSON token store for MCP OAuth credentials.
-///
-/// Handles share the in-process store lock, even when opened separately. Reads tolerate a
-/// missing file; a malformed file is a clean [`OAuthErrorKind::Storage`] error
-/// (never a panic, never silently overwritten). Writes go to a sibling temp
-/// file created with mode `0600`, are `fsync`ed, then atomically renamed over
-/// the target; the last server entry removal deletes the file.
-#[derive(Debug, Clone)]
-pub struct OAuthTokenStore {
-    path: PathBuf,
-}
-
-impl OAuthTokenStore {
-    /// Bind a store to an explicit path (tests/embedders).
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
-    }
-
-    /// Default token file: `<data_dir>/mcp-oauth.json` from the environment
-    /// (`$XDG_DATA_HOME/opencode-rs` on Unix, `%LOCALAPPDATA%\opencode-rs` on
-    /// Windows — the same directory as `auth.toml`).
-    pub fn default_store() -> Option<Self> {
-        default_store_path().map(Self::new)
-    }
-
-    /// Path of the token file.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Read one server entry (`None` when the file or entry is absent).
-    pub fn read_server(&self, server: &str) -> Result<Option<StoredServerAuth>, OAuthError> {
-        let _guard = Self::lock();
-        let file = self.load()?;
-        Ok(file.servers.get(server).cloned())
-    }
-
-    /// Names of every server with a stored entry.
-    pub fn servers(&self) -> Result<Vec<String>, OAuthError> {
-        let _guard = Self::lock();
-        Ok(self.load()?.servers.into_keys().collect())
-    }
-
-    /// Insert/replace one server entry and persist atomically (`0600`).
-    pub fn write_server(&self, server: &str, auth: &StoredServerAuth) -> Result<(), OAuthError> {
-        self.write_matching(server, None, auth)
-    }
-
-    fn write_matching(
-        &self,
-        server: &str,
-        previous: Option<&StoredServerAuth>,
-        auth: &StoredServerAuth,
-    ) -> Result<(), OAuthError> {
-        let _guard = Self::lock();
-        let mut file = self.load()?;
-        if previous.is_some() && previous != file.servers.get(server) {
-            return Err(changed_sign_in());
-        }
-        file.version = 1;
-        file.servers.insert(server.to_owned(), auth.clone());
-        self.save(&file)
-    }
-
-    /// Remove one server entry (sign-out). Returns true when something was
-    /// removed. The file is deleted once no entries remain.
-    pub fn remove_server(&self, server: &str) -> Result<bool, OAuthError> {
-        self.remove_matching(server, None)
-    }
-
-    fn remove_matching(
-        &self,
-        server: &str,
-        previous: Option<&StoredServerAuth>,
-    ) -> Result<bool, OAuthError> {
-        let _guard = Self::lock();
-        let mut file = self.load()?;
-        if previous.is_some() && previous != file.servers.get(server) {
-            return Err(changed_sign_in());
-        }
-        let removed = file.servers.remove(server).is_some();
-        if !removed {
-            return Ok(false);
-        }
-        if file.servers.is_empty() {
-            match std::fs::remove_file(&self.path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(OAuthError::new(
-                        OAuthErrorKind::Storage,
-                        format!("could not remove the OAuth token file: {error}"),
-                    ));
-                }
-            }
-            return Ok(true);
-        }
-        self.save(&file)?;
-        Ok(true)
-    }
-
-    // Sign-in UI, runtime managers and cleanup can open the same store
-    // independently. Hold the guard for file access only, never across HTTP.
-    fn lock() -> std::sync::MutexGuard<'static, ()> {
-        static STORE_IO: StdMutex<()> = StdMutex::new(());
-        STORE_IO.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn load(&self) -> Result<StoreFile, OAuthError> {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(StoreFile::default())
-            }
-            Err(error) => {
-                return Err(OAuthError::new(
-                    OAuthErrorKind::Storage,
-                    format!(
-                        "could not read the OAuth token file `{}`: {error}",
-                        self.path.display()
-                    ),
-                ))
-            }
-        };
-        if text.trim().is_empty() {
-            return Ok(StoreFile::default());
-        }
-        serde_json::from_str::<StoreFile>(&text).map_err(|error| {
-            OAuthError::new(
-                OAuthErrorKind::Storage,
-                format!(
-                    "the OAuth token file `{}` is not valid JSON: {error}",
-                    self.path.display()
-                ),
-            )
-        })
-    }
-
-    fn save(&self, file: &StoreFile) -> Result<(), OAuthError> {
-        let bytes = serde_json::to_vec_pretty(file).map_err(|error| {
-            OAuthError::new(
-                OAuthErrorKind::Storage,
-                format!("could not serialize the OAuth token file: {error}"),
-            )
-        })?;
-        let parent = self
-            .path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        std::fs::create_dir_all(&parent).map_err(|error| {
-            OAuthError::new(
-                OAuthErrorKind::Storage,
-                format!(
-                    "could not create the OAuth token directory `{}`: {error}",
-                    parent.display()
-                ),
-            )
-        })?;
-        let temp = parent.join(format!(
-            ".{}.{}.tmp",
-            self.path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("mcp-oauth.json"),
-            uuid::Uuid::new_v4()
-        ));
-        let result = write_private_file(&temp, &bytes)
-            .and_then(|()| std::fs::rename(&temp, &self.path).map_err(|error| error.to_string()));
-        if let Err(error) = result {
-            let _ = std::fs::remove_file(&temp);
-            return Err(OAuthError::new(
-                OAuthErrorKind::Storage,
-                format!(
-                    "could not write the OAuth token file `{}`: {error}",
-                    self.path.display()
-                ),
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Default token path from the environment (same data dir as `auth.toml`).
-pub fn default_store_path() -> Option<PathBuf> {
-    crate::config::ConfigPaths::from_env(".")
-        .ok()
-        .map(|paths| paths.data_dir.join(MCP_OAUTH_FILE_NAME))
-}
-
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|error| error.to_string())?;
-    file.write_all(bytes).map_err(|error| error.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| error.to_string())?;
-    }
-    file.sync_all().map_err(|error| error.to_string())?;
-    Ok(())
-}
+mod store;
+#[cfg(test)]
+mod store_tests;
+pub use store::{default_store_path, OAuthTokenStore};
 
 // ---------------------------------------------------------------------------
 // Shared auth status registry (manager <-> transport)
@@ -2960,9 +2752,9 @@ impl HttpOAuth {
                 auth.discovery = Some(discovery.to_stored());
                 auth.resource = Some(discovery.resource.clone());
                 auth.updated_at = now_millis();
-                if let Err(error) = self
-                    .store
-                    .write_matching(&self.server, Some(&previous), auth)
+                if let Err(error) =
+                    self.store
+                        .write_server_if_current(&self.server, Some(&previous), auth)
                 {
                     if error.kind() == OAuthErrorKind::Authorization {
                         return Err(error);
@@ -3000,8 +2792,11 @@ impl HttpOAuth {
                                 let mut remaining = auth.clone();
                                 remaining.client = None;
                                 remaining.tokens.refresh_token = None;
-                                self.store
-                                    .write_matching(&self.server, Some(auth), &remaining)?;
+                                self.store.write_server_if_current(
+                                    &self.server,
+                                    Some(auth),
+                                    &remaining,
+                                )?;
                                 *auth = remaining;
                             } else if self.store.read_server(&self.server)?.as_ref() != Some(auth) {
                                 return Err(changed_sign_in());
@@ -3270,10 +3065,7 @@ pub fn stored_authorized(store: &OAuthTokenStore, server: &str, server_url: &str
     let Ok(Some(auth)) = store.read_server(server) else {
         return false;
     };
-    let Ok(url) = normalize_server_url(server_url) else {
-        return false;
-    };
-    auth.matches_url(url.as_str()) && !auth.tokens.is_expiring(now_millis())
+    auth.authorized_for(server_url)
 }
 
 #[cfg(test)]

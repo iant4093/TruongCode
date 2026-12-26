@@ -27,7 +27,12 @@ fn layout(area: Rect, menu: &WorkspaceMenu) -> Layout {
     // Header, one result, ID and the full path must all be visible. Never
     // arm a switch based only on a possibly duplicated truncated chat title.
     let id = selected
-        .filter(|_| menu.scope_error.is_none() && !path.is_empty() && available >= 3 + path.len())
+        .filter(|_| {
+            !menu.loading()
+                && menu.scope_error.is_none()
+                && !path.is_empty()
+                && available >= 3 + path.len()
+        })
         .map(|chat| chat.destination.id);
     let detail = if id.is_some() { 1 + path.len() } else { 1 };
     let rows = menu
@@ -62,6 +67,17 @@ pub(super) fn draw(
         id,
     } = layout(area, menu);
     let mut title = format!("{} · {}", menu.title(), menu.matches.len());
+    if menu.loading() {
+        title.push_str(" · Searching older chats…");
+    } else if menu.older.as_ref().is_some_and(|page| page.searched) {
+        if menu.older_available() {
+            title.push_str(" · Older page · Ctrl+G more");
+        } else {
+            title.push_str(" · End of older chats");
+        }
+    } else if menu.older_available() {
+        title.push_str(" · Ctrl+G search older");
+    }
     if menu
         .rows
         .first()
@@ -128,7 +144,11 @@ pub(super) fn draw(
         lines.push(Line::styled(format!("{id} · {mode}"), theme.muted_style()));
         lines.extend(path.into_iter().map(|line| line.style(theme.muted_style())));
     } else {
-        let message = if menu.matches.is_empty() {
+        let message = if menu.loading() {
+            "Searching older chats…"
+        } else if menu.matches.is_empty() && menu.older_available() {
+            "No matching chats on this page · Ctrl+G search older"
+        } else if menu.matches.is_empty() {
             "No matching chats"
         } else {
             "Enlarge the terminal to review the chat ID and folder"

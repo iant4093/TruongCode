@@ -89,3 +89,79 @@ fn program_status_never_appears_without_opt_in_or_in_scrollback() {
         assert!(!String::from_utf8_lossy(&term.bytes).contains(START));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn program_results_focus_tracks_both_screens_without_ringing_or_sending_text() {
+    for (mode, failed) in [("tui", false), ("mini", true)] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("held.jsonl");
+        let turn = if failed {
+            serde_json::json!({"status":400,"sse_frames":["PRIVATE_RESULT"]}).to_string()
+        } else {
+            include_str!("../../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+                .lines()
+                .nth(3)
+                .unwrap()
+                .to_owned()
+        };
+        fs::write(&cassette, turn).unwrap();
+        let (arrived, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let server = MockCassetteServer::start_with_gate(cassette, Some((arrived, held))).await;
+        let dir = root.path();
+        let cmd =
+            Pty::fixture_command(dir, server.base_url(), &[mode], Some("1"), None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            r#"{"terminal_status":"results"}"#,
+        )
+        .unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("\x1b[?1004h");
+        term.wait(IDLE);
+        term.send(b"PRIVATE_QUESTION\r");
+        term.wait("\x1b]7501;state=working:app=truongcode:id=t1\x1b\\");
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        term.send(b"\x1b[O");
+        // Wait for a fresh resize paint after delivering FocusLost. Busy
+        // turns do not necessarily draw an insertion cursor.
+        term.resize(29, 118);
+        term.wait("\x1b[2J");
+        release.send(()).unwrap();
+        let state = if failed { "error" } else { "done" };
+        term.wait(&format!("\x1b]7501;state={state}:app=truongcode\x1b\\"));
+        term.wait(&format!(
+            "\x1b]7501;state={state}:app=truongcode:id=t1\x1b\\"
+        ));
+        term.send(b"\x1b[I");
+        term.wait("\x1b]7501;state=clear:id=t1\x1b\\");
+        term.wait(IDLE);
+        if failed {
+            // Mini propagates the last failed turn's exit code.
+            term.send(b"\x03\x03");
+            wait_for_export_exit(&mut term, 1);
+        } else {
+            term.shutdown();
+        }
+        let bytes = String::from_utf8_lossy(&term.bytes);
+        assert!(!bytes.contains(KEY) && !bytes.contains("\x1b[6n"));
+        assert_eq!(bytes.matches(CLEAR).count(), 1);
+        assert_eq!(bytes.matches("\x1b[?1004l").count(), 1);
+        assert_eq!(bytes.matches(&format!("7501;state={state}")).count(), 2);
+        for report in bytes.split(START).skip(1) {
+            let report = report.split_once("\x1b\\").unwrap().0;
+            assert!(
+                !report.contains("PRIVATE")
+                    && !report.contains("msg=")
+                    && !report.contains("title=")
+            );
+        }
+        assert_eq!(server.request_count(), 1);
+        server.shutdown().await;
+    }
+}

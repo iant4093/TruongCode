@@ -831,7 +831,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
         mcp_auth.command,
         Some(CliCommand::Mcp(McpArgs {
             command: McpCommand::Auth(McpAuthArgs {
-                server: "protected".to_owned(),
+                server: Some("protected".to_owned()),
                 no_browser: true,
                 timeout: 12,
             })
@@ -843,7 +843,19 @@ fn clap_parses_every_subcommand_and_run_flags() {
         mcp_auth_defaults.command,
         Some(CliCommand::Mcp(McpArgs {
             command: McpCommand::Auth(McpAuthArgs {
-                server: "protected".to_owned(),
+                server: Some("protected".to_owned()),
+                no_browser: false,
+                timeout: 300,
+            })
+        }))
+    );
+    let mcp_picker = Cli::try_parse_from(["opencode-rs", "mcp", "auth"])
+        .expect("a terminal can choose a server at runtime");
+    assert_eq!(
+        mcp_picker.command,
+        Some(CliCommand::Mcp(McpArgs {
+            command: McpCommand::Auth(McpAuthArgs {
+                server: None,
                 no_browser: false,
                 timeout: 300,
             })
@@ -968,7 +980,7 @@ fn clap_rejects_invalid_args_and_reports_help_or_version() {
         vec!["opencode-rs", "auth", "set"],
         vec!["opencode-rs", "auth", "delete", "anthropic"],
         vec!["opencode-rs", "auth", "remove"],
-        vec!["opencode-rs", "mcp", "auth"],
+        vec!["opencode-rs", "mcp", "auth", "one", "two"],
         vec!["opencode-rs", "mcp", "auth", "srv", "--timeout", "soon"],
         vec!["opencode-rs", "mcp", "logout"],
     ];

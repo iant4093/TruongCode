@@ -1,5 +1,5 @@
 //! One terminal bell, with no payload. Focus reporting is requested only
-//! for the unfocused setting. The outer terminal guard also owns teardown
+//! for unfocused alerts or explicit unread result reporting. The outer terminal guard also owns teardown
 //! during editor handoffs, suspension, errors and panic-hook restoration.
 use std::{
     io::{self, IsTerminal, Write},
@@ -40,6 +40,7 @@ pub(super) fn restore() {
 pub(in crate::tui) struct Screen {
     blurred: bool,
     watching: bool,
+    results: bool,
     failed: bool,
 }
 
@@ -59,8 +60,18 @@ impl Screen {
         self.blurred = false;
     }
 
-    pub(in crate::tui) fn update(&mut self, mode: Bell, signal: bool) -> io::Result<()> {
-        if mode == Bell::Off && !self.watching {
+    pub(in crate::tui) fn blurred(&self) -> bool {
+        self.watching && self.results && self.blurred
+    }
+
+    pub(in crate::tui) fn update(
+        &mut self,
+        mode: Bell,
+        signal: bool,
+        results: bool,
+    ) -> io::Result<()> {
+        self.results = results;
+        if mode == Bell::Off && !self.watching && !results {
             return Ok(());
         }
         let available = interactive(
@@ -90,12 +101,12 @@ impl Screen {
             self.handoff();
             return Ok(());
         }
-        let watch = mode == Bell::Unfocused;
+        let watch = self.results || mode == Bell::Unfocused;
         if self.watching != watch {
             self.blurred = false;
             self.watching = watch;
         }
-        let ring = signal && (mode == Bell::Always || (watch && self.blurred));
+        let ring = signal && (mode == Bell::Always || (mode == Bell::Unfocused && self.blurred));
         let result = reporting(out, active, watch).and_then(|()| {
             if ring {
                 out.write_all(b"\x07")?;
@@ -216,5 +227,39 @@ mod tests {
             .write(&mut out, &active, true, Bell::Always, true)
             .unwrap();
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn result_focus_does_not_enable_or_mute_the_bell() {
+        let active = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let mut screen = Screen {
+            results: true,
+            ..Screen::default()
+        };
+        screen
+            .write(&mut out, &active, true, Bell::Off, true)
+            .unwrap();
+        assert!(active.load(Ordering::Acquire));
+        screen.input(&Event::FocusLost);
+        assert!(screen.blurred());
+        screen
+            .write(&mut out, &active, true, Bell::Off, true)
+            .unwrap();
+        assert!(!out.contains(&7));
+        screen.input(&Event::FocusGained);
+        assert!(!screen.blurred());
+        screen
+            .write(&mut out, &active, true, Bell::Always, true)
+            .unwrap();
+        assert_eq!(out.last(), Some(&7));
+        screen.input(&Event::FocusLost);
+        screen.handoff();
+        assert!(!screen.blurred());
+        screen.results = false;
+        screen
+            .write(&mut out, &active, true, Bell::Off, false)
+            .unwrap();
+        assert!(!active.load(Ordering::Acquire));
     }
 }

@@ -8,6 +8,7 @@ import { quickCandidates, quickMatches, type HomeBoard } from '../lib/homeQuick'
 import { SEARCH_QUERY_MAX_CHARS } from '../lib/search';
 import { parseSessionReference } from '../lib/sessionReference';
 import { resultFieldBlocked } from '../lib/sessionResultKeys';
+import { optionInView, SCROLLED_AWAY } from '../lib/optionVisibility';
 import { backgroundGesture } from '../lib/tabBackground';
 import type { BackgroundOpen } from './SessionResultRow';
 
@@ -49,7 +50,7 @@ export function HomeSearch({
   const list = useRef<HTMLDivElement>(null);
   const composing = useRef(false);
   const [engaged, setEngaged] = useState(false);
-  const [active, setActive] = useState<HomeSession | null>(null);
+  const [active, setActive] = useState<HomeSession | null | typeof SCROLLED_AWAY>(null);
   const id = useId();
   const open = !!(engaged && board && overview && onPick && query.trim());
   const candidates = useMemo(() => open && overview && board
@@ -58,7 +59,8 @@ export function HomeSearch({
   const rows = useMemo(() => quickMatches(candidates, query, pinnedIds, visibleNames),
     [candidates, query, pinnedIds, visibleNames]);
   const requestedId = parseSessionReference(query);
-  const index = active ? rows.indexOf(active) : -1;
+  const lost = active === SCROLLED_AWAY;
+  const index = active && !lost ? rows.indexOf(active) : -1;
   const mac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent);
 
   function dismiss() {
@@ -70,12 +72,21 @@ export function HomeSearch({
     if (text.trim() && !composing.current && input.current === document.activeElement) setEngaged(true);
   }
 
+  function checkSelection() {
+    const popup = list.current;
+    const choice = popup?.querySelector('[aria-selected="true"]');
+    if (choice && !optionInView(choice, true, popup?.closest('.home-viewport'))) setActive(SCROLLED_AWAY);
+  }
+
   useLayoutEffect(() => {
     if (!open) return;
     const root = form.current!;
     const popup = list.current!;
     const pane = root.closest('.home-viewport');
-    const place = () => position(root, popup);
+    const place = () => {
+      position(root, popup);
+      checkSelection();
+    };
     const outside = (event: PointerEvent) => {
       if (!root.contains(event.target as Node)) dismiss();
     };
@@ -99,15 +110,17 @@ export function HomeSearch({
   }, [open]);
 
   useLayoutEffect(() => {
-    if (active && index < 0) setActive(null);
+    if (active && !lost && index < 0) setActive(null);
     const popup = list.current;
     const choice = popup?.children[index] as HTMLElement | undefined;
     if (!popup || !choice) return;
     const top = choice.offsetTop;
     const bottom = top + choice.offsetHeight;
-    if (top < popup.scrollTop) popup.scrollTop = top;
-    else if (bottom > popup.scrollTop + popup.clientHeight) popup.scrollTop = bottom - popup.clientHeight;
-  }, [active, index]);
+    // Keep the popup's four-pixel padding when wrapping to the last row.
+    // WebKit rounds offsetHeight and scrollTop differently at 120% zoom.
+    if (top < popup.scrollTop) popup.scrollTop = Math.max(0, top - 4);
+    else if (bottom > popup.scrollTop + popup.clientHeight) popup.scrollTop = bottom - popup.clientHeight + 4;
+  }, [active, lost, index]);
 
   function pick(row: HomeSession, anchor: HTMLButtonElement, background: boolean) {
     if (!open || composing.current || !rows.includes(row) || !anchor.isConnected ||
@@ -146,21 +159,35 @@ export function HomeSearch({
     const background = !!onBackground && backgroundGesture({
       button: 0, ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey, shiftKey: event.shiftKey,
     }, mac);
-    if (event.key === 'Enter' && index >= 0 && (plain || background)) {
+    const popup = list.current;
+    const choice = popup?.children[index];
+    const pane = popup?.closest('.home-viewport');
+    if (event.key === 'Enter' && (lost || index >= 0) && (plain || background)) {
       event.preventDefault();
       event.stopPropagation();
-      const choice = list.current?.children[index];
-      if (choice instanceof HTMLButtonElement && !event.repeat) pick(rows[index]!, choice, background);
+      // Scroll delivery may lag behind Enter. Never fall through to a
+      // full-text search when the user meant to open a selected chat.
+      if (!optionInView(choice, true, pane)) setActive(SCROLLED_AWAY);
+      else if (choice instanceof HTMLButtonElement && !event.repeat) pick(rows[index]!, choice, background);
     } else if ((alias || (plain && (event.key === 'ArrowUp' || event.key === 'ArrowDown'))) && rows.length) {
       event.preventDefault();
       event.stopPropagation();
-      const next = alias === 'next' || event.key === 'ArrowDown' ? index + 1 : index <= 0 ? rows.length - 1 : index - 1;
+      const down = alias === 'next' || event.key === 'ArrowDown';
+      if (lost || (index >= 0 && !optionInView(choice, true, pane))) {
+        const visible = rows.map((_, i) => i).filter(i => optionInView(popup?.children[i], false, pane));
+        const next = down ? visible[0] : visible.at(-1);
+        setActive(next === undefined ? SCROLLED_AWAY : rows[next]);
+        return;
+      }
+      const next = down ? index + 1 : index <= 0 ? rows.length - 1 : index - 1;
       setActive(rows[next % rows.length]!);
     }
   }
 
   const backgroundHint = onBackground ? ` ${mac ? 'Command' : 'Control'} Enter opens in a background tab.` : '';
-  const description = open
+  const description = open && lost
+    ? 'Use the arrow keys to choose a visible chat or select Search all.' + backgroundHint
+    : open
     ? 'Enter searches all sessions. Use the arrow keys and Enter to open a recent chat by title, project or ID.' + backgroundHint
     : hasResults && !query ? 'Press Down Arrow to focus recent sessions.' : undefined;
   return (
@@ -209,7 +236,8 @@ export function HomeSearch({
           <span className="sr-only" role="status">
             {rows.length ? `${rows.length} recent chat match${rows.length === 1 ? '' : 'es'}` : 'No recent chats match'}
           </span>
-          <div ref={list} id={id} role="listbox" aria-label="Recent chats by title, project or ID" className="home-quick">
+          <div ref={list} id={id} role="listbox" aria-label="Recent chats by title, project or ID" className="home-quick"
+            onScroll={checkSelection}>
             {rows.length === 0 && <div className="home-quick-empty" role="option" aria-disabled="true">No recent chats match</div>}
             {rows.map((row, i) => (
               <button

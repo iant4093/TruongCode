@@ -1,9 +1,11 @@
 //! The workspace picker holds a snapshot of the user's choices. An Enter
 //! press names the directory and chat that were actually on screen, so a
 //! reordered session list cannot silently retarget it.
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::path::PathBuf;
 
+use opencode_storage::repository::{PrimaryChatCursor, SessionRecord};
 use uuid::Uuid;
 
 use super::state::{AppState, Effect, NoticeKind, Overlay};
@@ -26,7 +28,7 @@ pub enum WorkspaceList {
     Folder(PathBuf),
 }
 
-pub(super) const RECENT_CHAT_LIMIT: usize = 512;
+pub(super) const RECENT_CHAT_LIMIT: usize = opencode_storage::repository::PRIMARY_CHAT_LIMIT;
 
 impl WorkspaceList {
     pub(super) fn is_chats(&self) -> bool {
@@ -47,6 +49,8 @@ pub enum WorkspaceAction {
     Checkout(Uuid),
     /// Inspect the selected project's registered checkouts on a worker.
     ProjectWorktrees(Uuid),
+    /// Explicit continuation of an all-project metadata query.
+    OlderChats(Uuid),
     /// Revalidate the chosen destination before staging its runtime.
     Switch(WorkspaceTarget),
     /// Review changes to the current chat without altering either workspace.
@@ -116,6 +120,16 @@ enum FolderMatch {
     Fuzzy(Reverse<i64>, usize),
 }
 
+// SQLite stores slash-separated roots. On Windows the same directory
+// can also appear with native separators in the query or chat title.
+// Only fold for comparison. Keep the reviewed target and input verbatim.
+fn folder_text(text: &str) -> Cow<'_, str> {
+    if cfg!(windows) && text.contains('\\') {
+        return Cow::Owned(text.replace('\\', "/"));
+    }
+    Cow::Borrowed(text)
+}
+
 impl WorkspaceRow {
     fn folder_match(&self, query: &str, folded: &str) -> Option<FolderMatch> {
         let path = &self.target.path;
@@ -124,6 +138,7 @@ impl WorkspaceRow {
             .unwrap_or(path.as_os_str())
             .to_string_lossy();
         let directory = path.to_string_lossy();
+        let directory = folder_text(&directory);
         let lower_path = directory.to_lowercase();
         if lower_path == folded {
             return Some(FolderMatch::Path(directory != query));
@@ -131,7 +146,7 @@ impl WorkspaceRow {
         if name.to_lowercase() == folded {
             return Some(FolderMatch::Name(name != query));
         }
-        let label = self.label.to_lowercase();
+        let label = folder_text(&self.label).to_lowercase();
         let words = || folded.split_whitespace();
         if words().all(|word| label.contains(word)) {
             return Some(FolderMatch::Label);
@@ -139,7 +154,7 @@ impl WorkspaceRow {
         if words().all(|word| label.contains(word) || lower_path.contains(word)) {
             return Some(FolderMatch::Directory);
         }
-        let resume = self.resume.to_lowercase();
+        let resume = folder_text(&self.resume).to_lowercase();
         if words()
             .all(|word| label.contains(word) || lower_path.contains(word) || resume.contains(word))
         {
@@ -187,6 +202,7 @@ pub struct WorkspaceMenu {
     /// until that query changes, without promoting it to a recent chat.
     pub(super) lookup_request: Option<Uuid>,
     recent_chats: Option<Vec<WorkspaceRow>>,
+    pub(super) older: Option<Box<OlderChats>>,
     pub(super) scope_error: Option<&'static str>,
     // A rejected paste must not leave the previous filter actionable after
     // focus, refresh, or switching to a different scope.
@@ -198,6 +214,32 @@ pub struct WorkspaceMenu {
     pub(super) projects: Option<Box<WorkspaceMenu>>,
     pub(super) inspecting: Option<std::sync::Arc<Uuid>>,
     pub(super) requested: Option<Uuid>,
+}
+
+/// Retain the recent page, including pins, and at most one additional
+/// metadata page. No extra chat rows survive a query change.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct OlderChats {
+    pub(super) source: SessionRecord,
+    pub(super) initial: PrimaryChatCursor,
+    pub(super) next: Option<PrimaryChatCursor>,
+    pub(super) base: usize,
+    pub(super) searched: bool,
+}
+
+pub(super) fn matches_chat_text(
+    query: &str,
+    label: &str,
+    title: &str,
+    path: &std::path::Path,
+    session: Option<Uuid>,
+) -> bool {
+    let mut text = format!("{label} {title} {}", path.display()).to_lowercase();
+    if let Some(id) = session {
+        text.push(' ');
+        text.push_str(&id.to_string());
+    }
+    query.split_whitespace().all(|word| text.contains(word))
 }
 
 impl std::fmt::Debug for WorkspaceMenu {
@@ -231,6 +273,7 @@ impl WorkspaceMenu {
             lookup_ticket: None,
             lookup_request: None,
             recent_chats: None,
+            older: None,
             scope_error: None,
             filter_rejected: false,
             visible_folder: None,
@@ -285,9 +328,64 @@ impl WorkspaceMenu {
             .or_else(|| super::sessions::bare_id(&filter.text))
     }
 
+    pub(super) fn older_available(&self) -> bool {
+        self.list.is_chats()
+            && !self.filter_rejected
+            && self.review.is_none()
+            && self.checkout.is_none()
+            && self.recent_chats.is_none()
+            && self.older.as_ref().is_some_and(|page| page.next.is_some())
+            && !self.query.trim().is_empty()
+            && super::sessions::ChatFilter::parse(&self.query).is_some_and(|filter| {
+                Self::exact_id(&filter).is_none()
+                    && !filter.text.split_whitespace().any(|word| {
+                        word.to_ascii_lowercase().starts_with("@session:")
+                            || Uuid::parse_str(word).is_ok()
+                    })
+            })
+    }
+
+    pub(super) fn older_selection(&self) -> Option<&OlderChats> {
+        let index = *self.matches.get(self.selected)?;
+        self.older
+            .as_deref()
+            .filter(|page| page.searched && index >= page.base)
+    }
+
+    pub(super) fn show_older(&mut self, rows: Vec<WorkspaceRow>, next: Option<PrimaryChatCursor>) {
+        self.invalidate();
+        let Some(page) = &mut self.older else { return };
+        self.rows.truncate(page.base);
+        self.matches.retain(|&index| index < page.base);
+        self.selected = if rows.is_empty() {
+            0
+        } else {
+            self.matches.len()
+        };
+        self.rows.extend(rows);
+        self.matches.extend(page.base..self.rows.len());
+        page.searched = true;
+        page.next = next;
+    }
+
+    // An invalidated scan can no longer vouch for a previous older page.
+    // Drop those titles and the cursor. F5 obtains a new recent snapshot.
+    pub(super) fn reject_older(&mut self, reason: &'static str) {
+        self.invalidate();
+        if let Some(page) = self.older.take() {
+            self.rows.truncate(page.base);
+            self.matches.retain(|&index| index < page.base);
+            self.selected = 0;
+        }
+        self.scope_error = Some(reason);
+    }
+
     /// Bare UUIDs outside the recent snapshot need the same single-use
     /// review as explicit mentions. Ordinary recent rows keep their routing.
     pub(super) fn reviewed_id(&self) -> Option<Uuid> {
+        if self.older_selection().is_some() {
+            return self.selection()?.target.session;
+        }
         let filter = super::sessions::ChatFilter::parse(&self.query)?;
         if self.recent_chats.is_some()
             || self
@@ -399,6 +497,11 @@ impl WorkspaceMenu {
         if let Some(recent) = self.recent_chats.take() {
             self.rows = recent;
         }
+        if let Some(page) = &mut self.older {
+            self.rows.truncate(page.base);
+            page.searched = false;
+            page.next = Some(page.initial.clone());
+        }
         if let Some(text) = text {
             let room = 256usize.saturating_sub(self.query.chars().count());
             if !super::sessions::plain_filter(text, room) {
@@ -422,12 +525,13 @@ impl WorkspaceMenu {
                 self.matches = (0..self.rows.len()).collect();
                 return;
             }
+            let query = folder_text(query);
             let folded = query.to_lowercase();
             let mut ranked: Vec<_> = self
                 .rows
                 .iter()
                 .enumerate()
-                .filter_map(|(i, row)| Some((row.folder_match(query, &folded)?, i)))
+                .filter_map(|(i, row)| Some((row.folder_match(&query, &folded)?, i)))
                 .collect();
             // Keep the host's original order on ties, including refreshes of
             // an older, explicitly selected checkout.
@@ -465,17 +569,14 @@ impl WorkspaceMenu {
                         return (row.target.session == Some(id)).then_some(i);
                     }
                 }
-                let mut text =
-                    format!("{} {} {}", row.label, row.resume, row.target.path.display())
-                        .to_lowercase();
-                if let Some(chat) = &row.target.chat {
-                    text.push(' ');
-                    text.push_str(&chat.destination.id.to_string());
-                }
-                query
-                    .split_whitespace()
-                    .all(|word| text.contains(word))
-                    .then_some(i)
+                matches_chat_text(
+                    &query,
+                    &row.label,
+                    &row.resume,
+                    &row.target.path,
+                    row.target.chat.as_ref().map(|chat| chat.destination.id),
+                )
+                .then_some(i)
             })
             .collect();
         self.lookup_request = exact.filter(|&id| {
@@ -649,6 +750,26 @@ impl AppState {
                 }
                 _ => false,
             }
+    }
+
+    pub(super) fn search_older_chats(&mut self) -> Vec<Effect> {
+        if !self.can_change_session_scope() || self.paging_chats {
+            return Vec::new();
+        }
+        let Overlay::Workspaces(menu) = &mut self.overlay else {
+            return Vec::new();
+        };
+        if menu.loading() || !menu.older_available() {
+            return Vec::new();
+        }
+        self.tabs.picker = None;
+        menu.invalidate();
+        let ticket = Uuid::new_v4();
+        menu.requested = Some(ticket);
+        vec![Effect::Workspace {
+            session: menu.session,
+            action: WorkspaceAction::OlderChats(ticket),
+        }]
     }
 
     pub(super) fn switch_session_scope(&mut self) -> Vec<Effect> {

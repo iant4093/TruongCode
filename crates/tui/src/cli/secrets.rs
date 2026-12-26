@@ -125,34 +125,37 @@ fn list_command(args: ListArgs) -> Result<i32, CliError> {
         project,
     };
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string(&payload).map_err(|error| CliError::Message(format!(
-                "could not serialize secrets: {error}"
-            )))?
-        );
-        return Ok(EXIT_SUCCESS);
+        return super::print_json_listing(&payload);
     }
-    println!("Env secrets (write-only; values are never listed)");
-    println!("Store: {}", payload.store_path);
-    println!("Workspace: {}", payload.workspace_path);
-    if payload.global.is_empty() && payload.project.is_empty() {
-        println!("No env secrets are configured for this workspace or globally.");
-        return Ok(EXIT_SUCCESS);
-    }
-    for row in payload.global.iter().chain(payload.project.iter()) {
-        let scope = if row.scope == "global" {
-            "GLOBAL"
-        } else {
-            "PROJECT"
-        };
-        println!(
-            "{scope:<7} {:<36} updated {}",
-            row.name,
-            format_utc(row.updated_at)
-        );
-    }
-    Ok(EXIT_SUCCESS)
+    super::print_listing(|out| {
+        writeln!(out, "Env secrets (write-only; values are never listed)")?;
+        writeln!(out, "Store: {}", super::display::label(&payload.store_path))?;
+        writeln!(
+            out,
+            "Workspace: {}",
+            super::display::label(&payload.workspace_path)
+        )?;
+        if payload.global.is_empty() && payload.project.is_empty() {
+            return writeln!(
+                out,
+                "No env secrets are configured for this workspace or globally."
+            );
+        }
+        for row in payload.global.iter().chain(payload.project.iter()) {
+            let scope = if row.scope == "global" {
+                "GLOBAL"
+            } else {
+                "PROJECT"
+            };
+            writeln!(
+                out,
+                "{scope:<7} {:<36} updated {}",
+                super::display::label(&row.name),
+                format_utc(row.updated_at)
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// `opencode-rs secrets set <name>` — store or rotate one secret.

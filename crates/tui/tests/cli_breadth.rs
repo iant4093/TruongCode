@@ -2408,6 +2408,87 @@ async fn read_only_inventories_handle_early_pipe_exit_without_changing_output_or
 }
 
 #[tokio::test]
+async fn offline_reports_handle_closed_stdout_after_successful_reads() {
+    let env = CliEnv::new();
+    let row = env.seed_session("unchanged", TEST_MODEL);
+    let id = row.id.to_string();
+    git(&env.workspace, &["init", "-q", "-b", "main"]);
+    git(&env.workspace, &["commit", "--allow-empty", "-qm", "main"]);
+    env.write_workspace_file("file.txt", "changes\n");
+    for json in [&[][..], &["--json"][..]] {
+        for args in [
+            &["auth", "list"][..],
+            &["secrets", "list"],
+            &["worktree", "list"],
+            &["review", "--source", "uncommitted"],
+            &["review", &id],
+            &["artifact", "list", "--session", &id],
+            &["doctor"],
+            &["mcp", "list"],
+        ] {
+            closed_stdout(&env, &[args, json].concat()).await;
+        }
+    }
+    env.set_global_config(
+        "[mcp.servers.off]\ntransport = \"stdio\"\ncommand = \"never-launched\"\nenabled = false\n",
+    );
+    closed_stdout(&env, &["mcp", "list"]).await;
+    closed_stdout(&env, &["mcp", "list", "--json"]).await;
+    assert_eq!(env.open_repository().list_sessions().unwrap(), [row]);
+    assert_eq!(env.read_workspace_file("file.txt"), "changes\n");
+}
+
+#[tokio::test]
+async fn offline_reports_preserve_errors_and_doctor_exit_on_closed_stdout() {
+    let env = CliEnv::new();
+    let missing = Uuid::new_v4().to_string();
+    env.set_global_config("invalid = [\n");
+    for json in [&[][..], &["--json"][..]] {
+        let args = [&["doctor"][..], json].concat();
+        let normal = env.run(&args, &[]).await;
+        assert_eq!(normal.status.code(), Some(1));
+        assert!(!normal.stdout.is_empty());
+        let closed = output_without_reader(&env, &args).await;
+        assert_eq!(closed.status.code(), Some(1));
+        assert!(closed.stderr.is_empty(), "{}", stderr_of(&closed));
+
+        for cmd in [
+            &["review", "--source", "uncommitted"][..],
+            &["review", &missing],
+            &["artifact", "list", "--session", &missing],
+            &["mcp", "list"],
+        ] {
+            let args = [cmd, json].concat();
+            let normal = env.run(&args, &[]).await;
+            assert_clean_failure(&normal, &args.join(" "), "error:");
+            let closed = output_without_reader(&env, &args).await;
+            assert_eq!(closed.status.code(), normal.status.code());
+            assert_eq!(closed.stderr, normal.stderr);
+        }
+    }
+}
+
+#[tokio::test]
+async fn offline_reports_filter_human_paths_but_preserve_json_strings() {
+    let mut env = CliEnv::new();
+    env.data_home = env.data_home.join("safe\u{202e}name");
+    std::fs::create_dir_all(&env.data_home).unwrap();
+    for (args, field) in [
+        (&["auth", "list"][..], "/auth_path"),
+        (&["secrets", "list"], "/store_path"),
+        (&["doctor"], "/paths/auth_file"),
+    ] {
+        let text = env.run(args, &[]).await;
+        assert_success(&text, "human report");
+        assert!(stdout_of(&text).contains("safe name"));
+        assert!(!stdout_of(&text).contains('\u{202e}'));
+        let json = env.run_json(&[args, &["--json"]].concat(), &[]).await;
+        let path = json.pointer(field).and_then(Value::as_str).unwrap();
+        assert!(path.contains("safe\u{202e}name"));
+    }
+}
+
+#[tokio::test]
 async fn inventory_pipe_exit_preserves_configuration_errors_and_warnings() {
     let env = CliEnv::new();
     let args = ["models", "--provider", "absent"];

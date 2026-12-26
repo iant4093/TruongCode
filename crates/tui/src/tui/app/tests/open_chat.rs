@@ -1256,6 +1256,37 @@ async fn workspace_rank_orders_the_full_page_before_selection_and_retains_exact_
         pick(&exact, None).matches,
         [12, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     );
+    // Paths may arrive from Explorer, a normalized session root, or a
+    // mixture of the two. Every decoy has the native path as its title.
+    let slashes = exact.replace('\\', "/");
+    let native = slashes.replace('/', "\\");
+    let mixed = slashes.replacen('/', "\\", 1);
+    for query in [&slashes, &native, &mixed] {
+        let result = pick(query, None);
+        assert_eq!(&result.query, query);
+        if cfg!(windows) || query == &slashes {
+            assert_eq!(result.matches, [12, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            let selection = result.selection().unwrap();
+            assert_eq!(selection.target.path, roots[12]);
+            assert_eq!(selection.target, rows[12].target);
+        } else {
+            // Backslash is a literal filename character on Unix.
+            assert!(result.matches.is_empty());
+        }
+    }
+    if cfg!(windows) {
+        let query = format!(r"{}\priority", roots[12].parent().unwrap().display());
+        let result = pick(&query, None);
+        assert_eq!(result.matches, [12, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            pick(&mixed, Some(roots[3].clone()))
+                .selection()
+                .unwrap()
+                .target
+                .path,
+            roots[3]
+        );
+    }
     let other = pick(&exact, Some(roots[3].clone()));
     assert_eq!(other.selection().unwrap().target.path, roots[3]);
     host.state.overlay = Overlay::Workspaces(pick("Priority Root", None));
@@ -2207,6 +2238,325 @@ async fn session_project_filter_preserves_exact_id_review_and_authorization_in_b
             host.state.close_overlay();
         }
     }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+async fn older_result(host: &mut Host) -> Background {
+    host_key(host, KeyCode::Char('g'), KeyModifiers::CONTROL).await;
+    assert!(menu(host).loading(), "{:?}", menu(host).scope_error);
+    assert!(host.state.choose_workspace(false).is_empty());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let message = host.bg_rx.recv().await.unwrap();
+            if matches!(message, Background::OlderChats(_)) {
+                return message;
+            }
+            host.handle_background(message).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn all_project_older_search_cancels_on_every_scope_change_and_rechecks_authority() {
+    use crate::tui::workspace::RECENT_CHAT_LIMIT;
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "clear",
+        "retype",
+        "refresh",
+        "escape",
+        "scope",
+        "owner",
+        "directory",
+        "archive",
+        "policy",
+        "title",
+        "size",
+        "revoke",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let owner = host.session_id;
+        let repo = host.runtime.repository.clone();
+        let dir = second_workspace(&fixture);
+        let target = saved(&host, &dir, "IRIS_BOUND", "test-model");
+        for _ in 0..RECENT_CHAT_LIMIT {
+            saved(&host, &host.runtime.workspace_root, "recent", "test-model");
+        }
+        host.state.composer.set_text("preserved");
+        open(&mut host, "IRIS").await;
+        let pending = older_result(&mut host).await;
+        let later = matches!(case, "title" | "size" | "revoke");
+        let effect = if later {
+            host.handle_background(pending).await;
+            assert!(frame(&mut host, 113, 28).contains("IRIS_BOUND"));
+            let effects = host.state.choose_workspace(false);
+            assert!(
+                matches!(effects.as_slice(), [Effect::OpenScopedSession { id, .. }] if *id == target.id)
+            );
+            effects.into_iter().next()
+        } else {
+            match case {
+                "clear" => host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await,
+                "retype" => {
+                    host_key_plain(&mut host, KeyCode::Backspace).await;
+                    host_type(&mut host, "S").await;
+                }
+                "refresh" => host_key_plain(&mut host, KeyCode::F(5)).await,
+                "escape" => host_key_plain(&mut host, KeyCode::Esc).await,
+                "scope" => scope(&mut host).await,
+                "owner" => {
+                    repo.set_session_agent(owner, Some("other-agent")).unwrap();
+                }
+                "directory" => {
+                    std::fs::rename(&dir, dir.with_file_name("former")).unwrap();
+                    std::fs::create_dir(&dir).unwrap();
+                }
+                "archive" => {
+                    repo.set_session_archived(target.id, true).unwrap();
+                }
+                "policy" => {
+                    fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n")
+                }
+                _ => unreachable!(),
+            }
+            host.handle_background(pending).await;
+            assert!(!frame(&mut host, 113, 28).contains("IRIS_BOUND"), "{case}");
+            if let Overlay::Workspaces(menu) = &host.state.overlay {
+                assert!(!menu.loading() && menu.lookup_ticket.is_none(), "{case}");
+            }
+            None
+        };
+        if let Some(effect) = effect {
+            match case {
+                "title" => {
+                    repo.update_session_title(target.id, "Changed").unwrap();
+                }
+                "size" => {
+                    frame(&mut host, 24, 8);
+                }
+                "revoke" => fixture.write_global_config("[permissions]\nread='deny'\n"),
+                _ => unreachable!(),
+            }
+            host.execute_effect(effect).await;
+        }
+        assert_eq!(host.session_id, owner, "{case}");
+        assert_eq!(host.state.composer.text(), "preserved");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn all_project_older_search_revokes_previous_page_when_continuation_goes_stale() {
+    use crate::tui::workspace::RECENT_CHAT_LIMIT;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let dir = second_workspace(&fixture);
+    let repo = host.runtime.repository.clone();
+    let first = saved(&host, &dir, "Indigo first", "test-model");
+    for _ in 0..64 {
+        saved(&host, &dir, "filler", "test-model");
+    }
+    let middle = saved(&host, &dir, "Indigo middle", "test-model");
+    for _ in 0..RECENT_CHAT_LIMIT {
+        saved(&host, &dir.join("gone"), "unavailable", "test-model");
+    }
+    open(&mut host, "Indigo").await;
+    assert!(menu(&host).rows.is_empty());
+    let earlier = older_result(&mut host).await;
+    host.handle_background(earlier).await;
+    assert!(frame(&mut host, 111, 26).contains("Indigo middle"));
+    let first_receipt = menu(&host).lookup_ticket.unwrap();
+    let later = older_result(&mut host).await;
+    assert!(menu(&host)
+        .lookup_target(first_receipt, middle.id)
+        .is_none());
+    repo.set_session_archived(middle.id, true).unwrap();
+    host.handle_background(later).await;
+    let visible = frame(&mut host, 111, 26);
+    assert!(visible.contains("F5 to refresh"), "{visible}");
+    assert!(!visible.contains("Indigo middle") && !visible.contains("Indigo first"));
+    assert!(menu(&host).rows.is_empty());
+    assert!(host.state.choose_workspace(false).is_empty());
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    let refreshed = older_result(&mut host).await;
+    host.handle_background(refreshed).await;
+    assert_eq!(menu(&host).reviewed_id(), Some(first.id));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn all_project_older_search_skips_ineligible_rows_and_extends_after_an_archived_batch() {
+    use crate::tui::workspace::RECENT_CHAT_LIMIT;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let first = test_host(&fixture).await;
+    let root = first.runtime.workspace_root.clone();
+    let repo = first.runtime.repository.clone();
+    let dir = second_workspace(&fixture);
+    let allowed = saved(&first, &dir, "MARINE permitted", "test-model");
+    let denied = saved(&first, &dir, "MARINE denied", "test-model");
+    let pinned = saved(&first, &root, "MARINE pinned", "test-model");
+    saved(&first, &dir, "MARINE tui-test-key", "test-model");
+    fixture.write_global_config(&format!(
+        "[permissions.read]\n'history://{}'='deny'\n",
+        denied.id
+    ));
+    let mut host = test_host(&fixture).await;
+    host.open_sessions();
+    host.state.handle_paste(&pinned.id.to_string());
+    host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    for _ in 0..1024 {
+        let archived = saved(&host, &dir, "MARINE archived", "test-model");
+        repo.set_session_archived(archived.id, true).unwrap();
+    }
+    // Even when no recent directory is reachable, the raw page boundary
+    // must still be distinct from the pin at the top of the menu.
+    for _ in 0..RECENT_CHAT_LIMIT {
+        saved(&host, &root.join("missing"), "MARINE missing", "test-model");
+    }
+    open(&mut host, "MARINE").await;
+    let ids = |host: &Host| {
+        let m = menu(host);
+        m.matches
+            .iter()
+            .filter_map(|&i| m.rows[i].target.session)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&host), [pinned.id]);
+    let first_page = older_result(&mut host).await;
+    host.handle_background(first_page).await;
+    assert_eq!(ids(&host), [pinned.id]);
+    assert!(frame(&mut host, 111, 26).contains("Ctrl+G more"));
+    let next = older_result(&mut host).await;
+    host.handle_background(next).await;
+    assert_eq!(ids(&host), [pinned.id, allowed.id]);
+    assert!(frame(&mut host, 111, 26).contains("End of older chats"));
+    assert_eq!(menu(&host).reviewed_id(), Some(allowed.id));
+    assert!(host.state.search_older_chats().is_empty());
+    let receipt = menu(&host).lookup_ticket.unwrap();
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    assert!(menu(&host).lookup_target(receipt, allowed.id).is_none());
+    assert_eq!(ids(&host), [pinned.id]);
+    for query in [
+        "",
+        " \t",
+        "project:\"",
+        "@session:abcd",
+        &allowed.id.to_string(),
+        &format!("@session:{}", allowed.id),
+    ] {
+        host.state.handle_paste(query);
+        assert!(host.state.search_older_chats().is_empty(), "{query:?}");
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn all_project_older_search_finds_only_eligible_metadata_and_requires_review() {
+    use crate::tui::workspace::RECENT_CHAT_LIMIT;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let owner = host.session_id;
+    let repo = host.runtime.repository.clone();
+    let dir = second_workspace(&fixture).with_file_name("Café Project");
+    std::fs::create_dir(&dir).unwrap();
+    let older = saved(&host, &dir, "Quartz first", "test-model");
+    repo.append_message(&Message::text(
+        older.id,
+        Role::Assistant,
+        "ONLY_AFTER_OLDER_SELECTION",
+        older.created_at,
+    ))
+    .unwrap();
+    let other = saved(&host, &dir, "Unrelated", "test-model");
+    repo.append_message(&Message::text(
+        other.id,
+        Role::Assistant,
+        "hidden Quartz",
+        other.created_at,
+    ))
+    .unwrap();
+    repo.create_session(
+        &NewSession::new(normalize_path(&dir), "test-model")
+            .with_title("Quartz child")
+            .with_parent_id(older.id),
+    )
+    .unwrap();
+    let archived = saved(&host, &dir, "Quartz archived", "test-model");
+    repo.set_session_archived(archived.id, true).unwrap();
+    saved(
+        &host,
+        &host.runtime.workspace_root,
+        "Quartz Café Project",
+        "test-model",
+    );
+    saved(
+        &host,
+        &dir.join("bad/Café Project"),
+        "Quartz missing",
+        "test-model",
+    );
+    for i in 0..RECENT_CHAT_LIMIT {
+        saved(
+            &host,
+            &host.runtime.workspace_root,
+            &format!("Recent {i:03}"),
+            "test-model",
+        );
+    }
+    let before = repo.list_sessions().unwrap();
+    host.state.composer.set_text("unsent owner");
+    open(&mut host, "project:\"Café Project\" qUARTZ").await;
+    let recent = menu(&host).rows.clone();
+    assert!(menu(&host).matches.is_empty());
+    host_key(&mut host, KeyCode::Char('g'), KeyModifiers::CONTROL).await;
+    assert!(menu(&host).loading());
+    assert!(host.state.choose_workspace(false).is_empty());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while menu(&host).loading() {
+            let reply = host.bg_rx.recv().await.unwrap();
+            host.handle_background(reply).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(menu(&host).matches, [recent.len()]);
+    assert_eq!(&menu(&host).rows[..recent.len()], recent);
+    assert_eq!(
+        menu(&host).selection().unwrap().target.session,
+        Some(older.id)
+    );
+    assert_eq!(menu(&host).reviewed_id(), Some(older.id));
+    assert!(host.state.choose_workspace(false).is_empty());
+    frame(&mut host, 35, 12);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(menu(&host).lookup_ticket.is_none());
+    let shown = frame(&mut host, 110, 26);
+    assert!(shown.contains("Quartz first") && shown.contains(&older.id.to_string()));
+    assert!(!shown.contains("ONLY_AFTER_OLDER_SELECTION") && !shown.contains("hidden Quartz"));
+    assert!(menu(&host).lookup_ticket.is_some());
+    assert_eq!(host.session_id, owner);
+    assert_eq!(host.state.composer.text(), "unsent owner");
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(
+        host.session_id,
+        older.id,
+        "{}",
+        rendered_screen(&host.state)
+    );
+    assert!(frame(&mut host, 110, 26).contains("ONLY_AFTER_OLDER_SELECTION"));
+    assert_eq!(repo.list_sessions().unwrap(), before);
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }

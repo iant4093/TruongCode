@@ -137,20 +137,15 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
         providers,
     };
     if args.json {
-        println!("{}", serde_json::to_string(&payload)?);
-        return Ok(EXIT_SUCCESS);
+        return super::print_json_listing(&payload);
     }
-    print!("{}", format_auth_table(&payload));
-    io::stdout().flush()?;
-    Ok(EXIT_SUCCESS)
+    super::print_listing(|out| write!(out, "{}", format_auth_table(&payload)))
 }
 
 fn format_auth_table(payload: &AuthListPayload) -> String {
+    let auth_path = super::display::label(&payload.auth_path);
     if payload.providers.is_empty() {
-        return format!(
-            "No providers found in the model catalog.\nAuth file: {}\n",
-            payload.auth_path
-        );
+        return format!("No providers found in the model catalog.\nAuth file: {auth_path}\n");
     }
     let headers = [
         "PROVIDER", "ENV VAR", "STORED", "ENV SET", "USABLE", "SOURCE",
@@ -189,7 +184,7 @@ fn format_auth_table(payload: &AuthListPayload) -> String {
             labels.join(", ")
         ));
     }
-    output.push_str(&format!("\nAuth file: {}\n", payload.auth_path));
+    output.push_str(&format!("\nAuth file: {auth_path}\n"));
     output.push_str(
         "Key values are never printed. Store one with `opencode-rs auth set <provider>`; remove a stored key with `opencode-rs auth remove <provider>` (environment variables are untouched).\n",
     );

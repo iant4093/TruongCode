@@ -5,7 +5,7 @@ use crate::{
     tui::{
         palette::unsafe_character,
         state::pins::Scope,
-        workspace::{ChatSelection, RECENT_CHAT_LIMIT},
+        workspace::{ChatSelection, OlderChats, RECENT_CHAT_LIMIT},
     },
     worktrees::WorkspaceDirectory,
 };
@@ -25,7 +25,7 @@ pub(super) fn pin_pair(
     )))
 }
 
-fn directory(text: &str) -> Option<DirectoryId> {
+pub(super) fn directory(text: &str) -> Option<DirectoryId> {
     // Do not interpret a saved UNC path or device name as a local project.
     let path = Path::new(text);
     if text.len() > 4096
@@ -43,26 +43,74 @@ fn directory(text: &str) -> Option<DirectoryId> {
     directory_id(path).ok()
 }
 
+pub(super) fn labels(row: &SessionRecord) -> (String, String) {
+    // Match only the one-line projection that is eligible for display.
+    let title: String = row
+        .title
+        .chars()
+        .take(1024)
+        .filter(|&c| !unsafe_character(c))
+        .collect();
+    let title = one_line(&title);
+    let path = Path::new(&row.workspace_path);
+    let label = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned();
+    (
+        label,
+        if title.is_empty() {
+            "Untitled chat".to_owned()
+        } else {
+            title
+        },
+    )
+}
+
 impl Host {
-    pub(super) fn chat_rows(&self) -> Result<Vec<WorkspaceRow>> {
+    pub(super) fn chat_menu(
+        &self,
+        list: WorkspaceList,
+        query: &str,
+        selected: Option<PathBuf>,
+    ) -> Result<WorkspaceMenu> {
         let source = self.check_workspace_owner(self.session_id)?;
         let pins = self.chat_pins();
-        let (recent, pinned) = self
+        let page = self
             .runtime
             .repository
-            .primary_chat_page(
+            .primary_chat_window(
                 RECENT_CHAT_LIMIT,
                 &self.runtime.workspace_key,
                 pins.as_ref().map_or(&[], |p| p.keys.as_slice()),
             )
             .map_err(|_| STORAGE)?;
-        if !pinned.is_empty() && self.chat_pins() != pins {
+        if !page.pinned.is_empty() && self.chat_pins() != pins {
             return Err(STALE);
         }
-        self.chat_choices(source, recent, pins.map(|p| (p.scope, pinned)))
+        let rows = self.chat_choices(
+            source.clone(),
+            page.recent,
+            pins.map(|p| (p.scope, page.pinned)),
+        )?;
+        if rows.is_empty() && page.after.is_none() {
+            return Err("No saved primary chats are available in local projects.");
+        }
+        let mut menu = WorkspaceMenu::new(self.session_id, list, rows, query, selected);
+        menu.older = page.after.map(|initial| {
+            Box::new(OlderChats {
+                source,
+                initial: initial.clone(),
+                next: Some(initial),
+                base: menu.rows.len(),
+                searched: false,
+            })
+        });
+        Ok(menu)
     }
 
-    fn chat_choices(
+    pub(super) fn chat_choices(
         &self,
         source: SessionRecord,
         recent: Vec<SessionRecord>,
@@ -92,20 +140,7 @@ impl Host {
             if !shown.insert(destination.id) {
                 continue;
             }
-            // A session can have a free-form title, but never a multi-line
-            // label or terminal control sequence in this picker.
-            let title: String = destination
-                .title
-                .chars()
-                .take(1024)
-                .filter(|&c| !unsafe_character(c))
-                .collect();
-            let title = one_line(&title);
-            let resume = if title.is_empty() {
-                "Untitled chat".to_owned()
-            } else {
-                title
-            };
+            let (label, resume) = labels(&destination);
             let Some(identity) = *directories
                 .entry(destination.workspace_path.clone())
                 .or_insert_with(|| directory(&destination.workspace_path))
@@ -121,11 +156,6 @@ impl Host {
             {
                 continue;
             }
-            let label = path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned();
             rows.push(WorkspaceRow {
                 label,
                 resume,

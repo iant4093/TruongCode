@@ -14,7 +14,7 @@ export function replyImagePlan(owner: ImageDocument) {
     entries,
     add(text: string) {
       if (owner.path !== null || !/\.(?:png|jpe?g|webp)$/i.test(text)) return null;
-      const path = relativeMediaPath(text);
+      const path = relativeMediaPath(owner.workspace, text);
       if (!path) return null;
       const index = plan.add(path, '');
       if (index === null || plan.entries[index].path !== path) return null;

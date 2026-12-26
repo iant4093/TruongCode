@@ -59,7 +59,9 @@ impl Setting {
             Self::TabWidth => "vertical tabs width compact numbers resize columns drag border",
             Self::TabLayout => "vertical horizontal tabs column sidebar strip left layout",
             Self::Title => "terminal window activity",
-            Self::TerminalStatus => "program status osc 7501 terminal activity approval input",
+            Self::TerminalStatus => {
+                "program status osc 7501 terminal activity approval input results done error focus"
+            }
             Self::Bell => {
                 "alert sound notifications unfocused focus always input permission done completion"
             }

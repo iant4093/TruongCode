@@ -98,15 +98,32 @@ fn missing_or_replaced_database_or_directory_cannot_inherit_grants() {
     let path = folder.join("data.db");
     drop(seed(&path));
     let (source, _) = open(&path);
+    assert_eq!(source.effect(Shell, PATTERN).unwrap(), Some(Allow));
     let renamed = dir.path().join("moved");
+    // Windows refuses to move a directory containing a pinned child.
+    // Move that child separately while keeping both original handles live.
+    // The replacement parent must fail even with the original database.
+    let parked = dir.path().join("parked.db");
+    if cfg!(windows) {
+        fs::rename(&path, &parked).unwrap();
+        assert!(source.effect(Shell, PATTERN).is_err());
+    }
     fs::rename(&folder, &renamed).unwrap();
     assert!(source.effect(Shell, PATTERN).is_err());
     fs::create_dir(&folder).unwrap();
-    fs::rename(renamed.join("data.db"), &path).unwrap();
+    assert!(source.effect(Shell, PATTERN).is_err());
+    let original = if cfg!(windows) {
+        parked
+    } else {
+        renamed.join("data.db")
+    };
+    fs::rename(original, &path).unwrap();
     assert!(source.effect(Shell, PATTERN).is_err());
     let (source, _) = open(&path);
+    assert_eq!(source.effect(Shell, PATTERN).unwrap(), Some(Allow));
     let other = folder.join("copy.db");
     fs::rename(&path, &other).unwrap();
+    assert!(source.effect(Shell, PATTERN).is_err());
     fs::copy(&other, &path).unwrap();
     assert!(source.effect(Shell, PATTERN).is_err());
 }

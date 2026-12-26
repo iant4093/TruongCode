@@ -4824,6 +4824,24 @@ async fn artifacts_require_global_opt_in_then_survive_restart_without_credential
     assert_eq!(list[0]["title"], "Build report");
     let id = list[0]["id"].as_str().unwrap();
     let show = ["artifact", "show", id, "--session", &session];
+    for cmd in [&["artifact", "list", "--session", &session][..], &show] {
+        for json in [&[][..], &["--json"][..]] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let child = env
+                .command_in(&env.workspace, &[cmd, json].concat())
+                .stdout(writer)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_exit(&output, 0, "artifact with closed stdout");
+            assert!(output.stderr.is_empty());
+        }
+    }
     let entry = env.run_cli(&show, None, None).await;
     assert_exit(&entry, 0, "read entry");
     assert_eq!(stdout_of(&entry), "# Example\n");

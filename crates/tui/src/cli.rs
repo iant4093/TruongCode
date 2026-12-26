@@ -613,11 +613,11 @@ pub struct McpArgs {
     pub command: McpCommand,
 }
 
-/// `opencode-rs mcp auth <server> [--no-browser] [--timeout <seconds>]`.
+/// `opencode-rs mcp auth [server] [--no-browser] [--timeout <seconds>]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct McpAuthArgs {
-    /// Configured Streamable HTTP MCP server name (from the global config).
-    pub server: String,
+    /// Global Streamable HTTP server name. Omit on a terminal to choose one.
+    pub server: Option<String>,
     /// Print the authorization URL and wait instead of opening the system browser.
     #[arg(long)]
     pub no_browser: bool,
@@ -2801,15 +2801,11 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string(&review)?);
+        print_json_listing(&review)
     } else {
-        print!(
-            "{}",
-            display::prose(&format_review(&review, args.source, args.session))
-        );
-        io::stdout().flush()?;
+        let summary = format_review(&review, args.source, args.session);
+        print_listing(|out| write!(out, "{}", display::prose(&summary)))
     }
-    Ok(EXIT_SUCCESS)
 }
 
 /// Map a snapshot/git review error to a clean CLI error: `Other` messages
@@ -2870,7 +2866,10 @@ fn format_review(
             if let Some(session) = explicit_session {
                 fields.push(format!("session {}", short_id(session)));
             }
-            output.push_str(&format!("Review source: {}\n", fields.join(" · ")));
+            output.push_str(&format!(
+                "Review source: {}\n",
+                display::label(&fields.join(" · "))
+            ));
         }
     }
     output.push('\n');
@@ -2952,16 +2951,21 @@ async fn mcp_list_command(args: ListArgs) -> Result<i32, CliError> {
     let paths = mcp_add::global_paths()?;
     let list = mcp_timeout::report(&paths).await?;
     if args.json {
-        println!("{}", serde_json::to_string(&list)?);
-        return Ok(EXIT_SUCCESS);
+        return print_json_listing(&list);
     }
     if list.servers.is_empty() {
-        println!(
-            "No MCP servers configured in the global config ({}).",
-            display::label(&paths.global_config.to_string_lossy())
-        );
-        return Ok(EXIT_SUCCESS);
+        return print_listing(|out| {
+            writeln!(
+                out,
+                "No MCP servers configured in the global config ({}).",
+                display::label(&paths.global_config.to_string_lossy())
+            )
+        });
     }
+    print_listing(|out| write_mcp_list(out, &list))
+}
+
+fn write_mcp_list(out: &mut impl Write, list: &mcp_timeout::Report) -> io::Result<()> {
     let headers = [
         "NAME",
         "TRANSPORT",
@@ -2993,7 +2997,7 @@ async fn mcp_list_command(args: ListArgs) -> Result<i32, CliError> {
             ]
         })
         .collect();
-    print!("{}", render_table(&headers, &rows));
+    write!(out, "{}", render_table(&headers, &rows))?;
     let limits: Vec<Vec<String>> = list
         .servers
         .iter()
@@ -3007,11 +3011,12 @@ async fn mcp_list_command(args: ListArgs) -> Result<i32, CliError> {
             ]
         })
         .collect();
-    println!("\nTimeouts in milliseconds");
-    print!(
+    writeln!(out, "\nTimeouts in milliseconds")?;
+    write!(
+        out,
         "{}",
         render_table(&["NAME", "STARTUP", "CATALOG", "EXECUTION"], &limits)
-    );
+    )?;
     let errors: Vec<&inventory::McpServerRow> = list
         .servers
         .iter()
@@ -3019,14 +3024,15 @@ async fn mcp_list_command(args: ListArgs) -> Result<i32, CliError> {
         .filter(|server| server.error.is_some())
         .collect();
     if !errors.is_empty() {
-        println!("\nErrors:");
+        writeln!(out, "\nErrors:")?;
         for server in errors {
             if let Some(error) = &server.error {
-                println!(
+                writeln!(
+                    out,
                     "  {}: {}",
                     display::label(&server.name),
                     display::label(error)
-                );
+                )?;
             }
         }
     }
@@ -3037,22 +3043,21 @@ async fn mcp_list_command(args: ListArgs) -> Result<i32, CliError> {
         .filter(|server| server.auth.message.is_some())
         .collect();
     if !auth_notes.is_empty() {
-        println!("\nAuth notes:");
+        writeln!(out, "\nAuth notes:")?;
         for server in auth_notes {
             if let Some(message) = &server.auth.message {
-                println!(
+                writeln!(
+                    out,
                     "  {}: {}",
                     display::label(&server.name),
                     display::label(message)
-                );
+                )?;
             }
         }
     }
-    println!(
+    writeln!(out,
         "\n`mcp list` connects enabled servers to report live counts. Disabled servers remain stopped. Sign in to a remote HTTP server with `opencode-rs mcp auth <server>` or sign out with `opencode-rs mcp logout <server>`. Stored OAuth tokens refresh silently."
-    );
-    io::stdout().flush()?;
-    Ok(EXIT_SUCCESS)
+    )
 }
 
 async fn agents_command(args: AgentsArgs) -> Result<i32, CliError> {
@@ -3164,10 +3169,9 @@ async fn doctor_command(args: DoctorArgs) -> Result<i32, CliError> {
     let paths = runtime::config_paths(&workspace_root)?;
     let report = doctor::build_report(&workspace_root, &paths);
     if args.json {
-        println!("{}", serde_json::to_string(&report)?);
+        print_json_listing(&report)?;
     } else {
-        print!("{}", doctor::format_report(&report));
-        io::stdout().flush()?;
+        print_listing(|out| write!(out, "{}", doctor::format_report(&report)))?;
     }
     Ok(if report.ok { EXIT_SUCCESS } else { EXIT_ERROR })
 }

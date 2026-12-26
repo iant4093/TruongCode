@@ -86,6 +86,9 @@ pub(super) struct Tab {
     pub(super) parent: Option<Uuid>,
     pub(super) title: String,
     pub(super) unread_kind: Option<Unread>,
+    // A local terminal receipt is narrower than an unread badge. Neither
+    // database changes nor remote events can create one.
+    pub(super) terminal_result: Option<TerminalResult>,
     created: i64,
     updated: i64,
     seen: i64,
@@ -270,6 +273,7 @@ impl Tab {
     }
 
     fn settled(&mut self, failed: bool) {
+        self.terminal_result = None;
         self.unread_kind = Some(if failed {
             Unread::Failed
         } else {
@@ -291,10 +295,15 @@ impl Tab {
             parent: record.parent_id,
             title: title_text(&record.title),
             unread_kind: None,
+            terminal_result: None,
             created: record.created_at,
             updated: record.updated_at,
             seen: opencode_core::now_millis(),
         }
+    }
+
+    pub(super) fn matches_primary(&self, id: Uuid, created: i64) -> bool {
+        self.parent.is_none() && self.id == id && self.created == created
     }
 
     pub(super) fn current_mention(&self, record: &SessionRecord) -> bool {
@@ -450,6 +459,12 @@ pub(super) struct Tabs {
 pub(super) enum Unread {
     Activity,
     Failed,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) enum TerminalResult {
+    Done,
+    Error,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -624,6 +639,7 @@ impl Tabs {
         };
         let mut tab = self.open.remove(index);
         tab.unread_kind = None;
+        tab.terminal_result = None;
         self.recent.retain(|&other| other != id);
         self.visits.retain(|other| other != id);
         self.closed.retain(|(_, t)| t.id != id);

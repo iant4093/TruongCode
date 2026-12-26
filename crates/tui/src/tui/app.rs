@@ -226,6 +226,7 @@ enum Background {
     GitDiff(Box<git_diff_host::Reply>),
     Rewind(rewind_host::Reply),
     ProjectWorktrees(Box<workspace_host::ProjectReply>),
+    OlderChats(Box<workspace_host::OlderReply>),
     Aside(aside_host::Reply),
     McpPrompt {
         ticket: Uuid,
@@ -1441,27 +1442,34 @@ impl Host {
                 // Mini's replay limit only affects loading history. A live turn in
                 // its private screen can still publish anonymous activity.
                 let interactive = !native && !self.quitting && !self.options.mini_scrollback;
-                if status
-                    .update(interactive && self.state.view.terminal_status, || {
-                        self.program_activity()
-                    })
-                    .is_err()
-                {
-                    self.state.push_notice(
-                        NoticeKind::Warning,
-                        "Terminal status is unavailable for this run.",
-                    );
-                }
+                let results = interactive
+                    && self.state.view.terminal_status == super::display::TerminalStatus::Results;
                 let mode = if !interactive || self.options.mini_replay.is_some() {
                     super::display::Bell::Off
                 } else {
                     self.state.view.bell
                 };
                 let signal = self.take_bell(mode != super::display::Bell::Off);
-                if bell.update(mode, signal).is_err() {
+                if bell.update(mode, signal, results).is_err() {
                     self.state.push_notice(
                         NoticeKind::Warning,
                         "Terminal alerts are unavailable for this run.",
+                    );
+                }
+                let enabled = interactive && self.state.view.terminal_status.enabled();
+                if !results {
+                    self.bells.result = None;
+                    for tab in &mut self.state.tabs.open {
+                        tab.terminal_result = None;
+                    }
+                }
+                if status
+                    .update(enabled, || self.program_reports(results, bell.blurred()))
+                    .is_err()
+                {
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Terminal status is unavailable for this run.",
                     );
                 }
                 dirty = false;
@@ -3728,7 +3736,10 @@ impl Host {
                     let Some(target) = menu.lookup_target(ticket, id) else {
                         return;
                     };
-                    if !self.state.can_change_session_scope() || !self.permits_mention(id) {
+                    if !self.state.can_change_session_scope()
+                        || !self.permits_mention(id)
+                        || !self.older_selection_current(menu)
+                    {
                         self.state.close_overlay();
                         self.state
                             .push_notice(NoticeKind::Warning, "Chat unavailable or changed.");
@@ -6246,6 +6257,7 @@ impl Host {
             Background::ProjectWorktrees(reply) => {
                 Box::pin(self.finish_project_worktrees(*reply)).await
             }
+            Background::OlderChats(reply) => self.finish_older_chats(*reply),
             Background::Aside(reply) => self.finish_aside(reply),
             Background::Stats { id, report } => {
                 self.state
@@ -6341,6 +6353,14 @@ impl Host {
                         runner.config().session_id == self.session_id && !runner.is_cancelled()
                     })
                     && matches!(&result, Ok(outcome) if outcome.reason == TurnStopReason::Completed && outcome.session_id == self.session_id);
+                let outcome = self
+                    .outcome_turn(job_id)
+                    .then(|| match &result {
+                        Ok(turn) if turn.session_id != self.session_id => None,
+                        Ok(turn) => Some(turn.reason),
+                        Err(_) => Some(TurnStopReason::Error),
+                    })
+                    .flatten();
                 let notify = can_continue && self.bell_turn(job_id);
                 self.bells.end_turn();
                 self.active_job = None;
@@ -6485,6 +6505,21 @@ impl Host {
                     && self.state.last_stop == Some(TurnStopReason::Completed)
                 {
                     self.bells.finished = Some((self.session_id, job_id));
+                }
+                if !denied
+                    && self.active_job.is_none()
+                    && self.state.queued().is_none()
+                    && outcome == self.state.last_stop
+                {
+                    use super::tabs::TerminalResult;
+                    let result = match (outcome, self.state.last_exit_code) {
+                        (Some(TurnStopReason::Completed), 0) if can_continue => {
+                            Some(TerminalResult::Done)
+                        }
+                        (Some(TurnStopReason::Error), EXIT_ERROR) => Some(TerminalResult::Error),
+                        _ => None,
+                    };
+                    self.bells.result = result.map(|value| (self.session_id, job_id, value));
                 }
             }
             Background::Compact { job_id, result } => {
@@ -9043,6 +9078,7 @@ mod tests {
             Background::GitDiff(_) => panic!("unexpected Git review"),
             Background::Rewind(_) => panic!("unexpected rewind review"),
             Background::ProjectWorktrees(_) => panic!("unexpected worktree list"),
+            Background::OlderChats(_) => panic!("unexpected older chat list"),
             Background::Aside(_) => panic!("unexpected side answer"),
             Background::Stats { .. } => panic!("expected a turn result, got statistics"),
             Background::Files { .. } => panic!("expected a turn result, got file names"),
@@ -9083,6 +9119,7 @@ mod tests {
             Background::GitDiff(_) => panic!("unexpected Git review"),
             Background::Rewind(_) => panic!("unexpected rewind review"),
             Background::ProjectWorktrees(_) => panic!("unexpected worktree list"),
+            Background::OlderChats(_) => panic!("unexpected older chat list"),
             Background::Aside(_) => panic!("unexpected side answer"),
             Background::Stats { .. } => panic!("expected a subtask result, got statistics"),
             Background::Files { .. } => panic!("expected a subtask result, got file names"),

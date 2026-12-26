@@ -3716,6 +3716,14 @@ fn footer_with_hint(
         Overlay::Workspaces(menu) if menu.list.is_chats() => {
             if state.can_change_session_scope() {
                 add_key_hint(&mut spans, "Ctrl+A", "this project", theme);
+                if !menu.loading() && menu.older_available() {
+                    let label = if menu.older.as_ref().is_some_and(|page| page.searched) {
+                        "more older chats"
+                    } else {
+                        "search older"
+                    };
+                    add_key_hint(&mut spans, "Ctrl+G", label, theme);
+                }
             }
             if menu.visible_chat.is_some() {
                 add_key_hint(&mut spans, "Enter", "open chat", theme);

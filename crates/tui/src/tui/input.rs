@@ -2849,6 +2849,9 @@ impl AppState {
                         return self.accept_overlay_selection()
                     }
                     KeyCode::Tab if !ctrl && press => return self.refresh_workspaces(true),
+                    KeyCode::Char('g' | 'G') if press && key.modifiers == KeyModifiers::CONTROL => {
+                        return self.search_older_chats()
+                    }
                     KeyCode::Char('u' | 'U') if press && key.modifiers == KeyModifiers::CONTROL => {
                         if let Overlay::Workspaces(menu) = &mut self.overlay {
                             if self.session_id == Some(menu.session) {

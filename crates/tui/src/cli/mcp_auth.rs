@@ -1,4 +1,4 @@
-//! `mcp auth <server>` and `mcp logout <server>`: terminal OAuth sign-in and
+//! `mcp auth [server]` and `mcp logout <server>`: terminal OAuth sign-in and
 //! sign-out for remote MCP servers (T93).
 //!
 //! Sign-in reuses the T67 OAuth 2.1 machinery from
@@ -21,16 +21,18 @@
 //! local sign-out succeeds even when revocation is unavailable, rejected or
 //! times out. Output never contains tokens or client secrets.
 
+use std::collections::BTreeMap;
+use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
 use opencode_integrations::config::{load_config, ConfigPaths, McpServerConfig};
 use opencode_integrations::mcp::{
     revoke_stored_tokens, McpOAuthFlow, McpTransport, OAuthBrowserOpener, OAuthTokenStore,
-    MCP_OAUTH_FILE_NAME, REVOCATION_TIMEOUT,
+    StoredServerAuth, MCP_OAUTH_FILE_NAME, REVOCATION_TIMEOUT,
 };
 
-use crate::cli::{CliError, McpAuthArgs, McpLogoutArgs};
+use crate::cli::{display, CliError, McpAuthArgs, McpLogoutArgs};
 use crate::runtime::{EXIT_CANCELLED, EXIT_SUCCESS};
 
 fn token_store(paths: &ConfigPaths) -> Result<OAuthTokenStore, CliError> {
@@ -50,6 +52,7 @@ fn token_store(paths: &ConfigPaths) -> Result<OAuthTokenStore, CliError> {
 /// desktop `start_mcp_oauth` path): Streamable HTTP, OAuth not opted out,
 /// enabled, and a non-empty URL.
 fn validate_oauth_server(name: &str, server: &McpServerConfig) -> Result<(), CliError> {
+    let name = display::label(name);
     if server.transport != McpTransport::StreamableHttp {
         return Err(CliError::Message(format!(
             "MCP server `{name}` is a stdio server; OAuth sign-in only applies to Streamable HTTP servers"
@@ -78,10 +81,100 @@ fn validate_oauth_server(name: &str, server: &McpServerConfig) -> Result<(), Cli
     Ok(())
 }
 
-/// `opencode-rs mcp auth <server> [--no-browser] [--timeout <seconds>]`.
+struct Selection<'a> {
+    server: &'a McpServerConfig,
+    previous: Option<StoredServerAuth>,
+}
+
+fn prompt(message: &str) -> io::Result<String> {
+    eprint!("{message}");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line)
+}
+
+fn selectable(server: &McpServerConfig) -> bool {
+    // Only offer unambiguous labels. An identity with hidden controls or
+    // leading/trailing whitespace must not look like another registration.
+    let name = server.name.as_str();
+    !name.is_empty()
+        && name.trim() == name
+        && display::label(name) == name
+        && validate_oauth_server(name, server).is_ok()
+        && server.url.as_deref().is_some_and(|raw| {
+            reqwest::Url::parse(raw.trim()).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.has_host()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+        })
+}
+
+fn pick_server<'a>(
+    servers: &'a BTreeMap<String, McpServerConfig>,
+    store: &OAuthTokenStore,
+) -> Result<Option<Selection<'a>>, CliError> {
+    let choices: Vec<_> = servers
+        .values()
+        .filter(|server| selectable(server))
+        .collect();
+    if choices.is_empty() {
+        eprintln!("No enabled OAuth-capable MCP servers configured. Add a remote server with `opencode-rs mcp add` or enable one in the global config.");
+        return Ok(None);
+    }
+    let mut saved = store.read_servers(choices.iter().map(|server| server.name.as_str()))?;
+    eprintln!("Select MCP server");
+    for (i, server) in choices.iter().enumerate() {
+        let hint = match saved.get(&server.name) {
+            Some(auth) if auth.authorized_for(server.url.as_deref().unwrap_or_default()) => {
+                "saved sign-in"
+            }
+            Some(_) => "saved sign-in, needs authentication",
+            None => "not signed in",
+        };
+        eprintln!("{:>3}. {} ({hint})", i + 1, server.name);
+    }
+    let answer = prompt("Choose a server number (blank to cancel) > ")?;
+    if answer.trim().is_empty() {
+        eprintln!("Cancelled.");
+        return Ok(None);
+    }
+    let server = answer
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|index| index.checked_sub(1))
+        .and_then(|index| choices.get(index))
+        .copied()
+        .ok_or_else(|| CliError::Message("Choose a listed MCP server number.".into()))?;
+    Ok(Some(Selection {
+        server,
+        previous: saved.remove(&server.name),
+    }))
+}
+
+fn verify_registration(paths: &ConfigPaths, server: &McpServerConfig) -> Result<(), CliError> {
+    if load_config(paths)?.mcp_servers.get(&server.name) != Some(server) {
+        return Err(CliError::Message(
+            "The MCP registration changed. Review it again before signing in.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `opencode-rs mcp auth [server] [--no-browser] [--timeout <seconds>]`.
 pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
-    let name = args.server.trim();
-    if name.is_empty() {
+    let interactive =
+        io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal();
+    let requested = args.server.as_deref().map(str::trim);
+    if requested.is_none() && !interactive {
+        return Err(CliError::Message(
+            "Pass an MCP server name when running without an interactive terminal.".into(),
+        ));
+    }
+    if requested == Some("") {
         return Err(CliError::Message(
             "choose an MCP server to sign in to".to_owned(),
         ));
@@ -89,24 +182,58 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
     let paths = super::mcp_add::global_paths()?;
     let store = token_store(&paths)?;
     let config = load_config(&paths)?;
-    let server = config.mcp_servers.get(name).ok_or_else(|| {
-        CliError::Message(format!(
-            "MCP server `{name}` was not found in the global config ({})",
-            paths.global_config.display()
-        ))
-    })?;
-    validate_oauth_server(name, server)?;
+    let named = if let Some(name) = requested {
+        let server = config.mcp_servers.get(name).ok_or_else(|| {
+            CliError::Message(format!(
+                "MCP server `{}` was not found in the global config ({})",
+                display::label(name),
+                display::label(&paths.global_config.to_string_lossy())
+            ))
+        })?;
+        validate_oauth_server(name, server)?;
+        Some(server)
+    } else {
+        None
+    };
     if args.timeout == 0 {
         return Err(CliError::Message(
             "--timeout must be at least 1 second".to_owned(),
         ));
     }
+    let Selection { server, previous } = if let Some(server) = named {
+        Selection {
+            server,
+            previous: store.read_server(&server.name)?,
+        }
+    } else {
+        let Some(choice) = pick_server(&config.mcp_servers, &store)? else {
+            return Ok(EXIT_SUCCESS);
+        };
+        choice
+    };
     let server_url = server.url.clone().unwrap_or_default();
-    // Surface a malformed token store before starting an interactive flow.
-    if store.read_server(name)?.is_some() {
+    let name = server.name.as_str();
+    let label = display::label(name);
+    if previous.is_some() && interactive {
+        let answer = prompt(&format!(
+            "MCP server `{label}` has a saved sign-in. Re-authenticate? [y/N] "
+        ))?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
+            eprintln!("Cancelled.");
+            return Ok(EXIT_SUCCESS);
+        }
+    } else if previous.is_some() {
         eprintln!(
-            "Stored OAuth tokens for MCP server `{name}` will be replaced when sign-in succeeds."
+            "Stored OAuth tokens for MCP server `{label}` will be replaced when sign-in succeeds."
         );
+    }
+    if interactive {
+        verify_registration(&paths, server)?;
+        if store.read_server(name)? != previous {
+            return Err(CliError::Message(
+                "The MCP sign-in changed. Review it again.".into(),
+            ));
+        }
     }
 
     let mut flow = McpOAuthFlow::new(
@@ -118,7 +245,7 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
     .with_protocol(server.protocol)
     .with_timeout(Duration::from_secs(args.timeout));
     if args.no_browser {
-        let label = name.to_owned();
+        let label = label.to_string();
         let opener: OAuthBrowserOpener = Arc::new(move |url: &str| {
             eprintln!("Open this URL in your browser to sign in to MCP server `{label}`:");
             eprintln!("{url}");
@@ -128,7 +255,7 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
     }
 
     eprintln!(
-        "Starting OAuth sign-in for MCP server `{name}` (waiting up to {}s for the callback; Ctrl-C cancels)...",
+        "Starting OAuth sign-in for MCP server `{label}` (waiting up to {}s for the callback; Ctrl-C cancels)...",
         args.timeout
     );
     let auth = tokio::select! {
@@ -138,10 +265,11 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
             return Ok(EXIT_CANCELLED);
         }
     };
-    store.write_server(name, &auth)?;
+    verify_registration(&paths, server)?;
+    store.write_server_if_current(name, previous.as_ref(), &auth)?;
     println!(
-        "Signed in to MCP server `{name}`. OAuth tokens saved to {} (mode 0600).",
-        store.path().display()
+        "Signed in to MCP server `{label}`. OAuth tokens saved to {} (mode 0600).",
+        display::label(&store.path().to_string_lossy())
     );
     Ok(EXIT_SUCCESS)
 }

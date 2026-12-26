@@ -1,12 +1,12 @@
 //! Inspect versioned text files from one chat without starting an agent.
 
-use std::io::{self, Write};
+use std::io::Write;
 
 use clap::Subcommand;
 use opencode_storage::repository::SqliteRepository;
 use uuid::Uuid;
 
-use super::{runtime, CliError, EXIT_SUCCESS};
+use super::{display, print_json_listing, print_listing, runtime, CliError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ArtifactCommand {
@@ -38,15 +38,6 @@ pub enum ArtifactCommand {
     },
 }
 
-fn safe_text(text: &str) -> String {
-    text.chars()
-        .filter(|c| {
-            (!c.is_control() || matches!(c, '\n' | '\t'))
-                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .collect()
-}
-
 pub(super) fn command(command: ArtifactCommand) -> Result<i32, CliError> {
     let workspace = runtime::current_workspace_root()?;
     let paths = runtime::config_paths(&workspace)?;
@@ -59,27 +50,30 @@ pub(super) fn command(command: ArtifactCommand) -> Result<i32, CliError> {
         .filter(|session| session.workspace_path == opencode_core::normalize_path(&workspace))
         .ok_or_else(|| CliError::Message("Session not found in this workspace.".into()))?;
     let store = runtime::artifacts::store(&paths, &workspace);
-    let mut stdout = io::stdout().lock();
-    let failure =
-        |err: opencode_core::tool::ToolError| CliError::Message(safe_text(&err.to_string()));
+    let failure = |err: opencode_core::tool::ToolError| {
+        CliError::Message(display::label(&err.to_string()).into_owned())
+    };
     match command {
         ArtifactCommand::List { json, .. } => {
             let entries = store.list(session.id).map_err(failure)?;
             if json {
-                writeln!(stdout, "{}", serde_json::to_string(&entries)?)?;
+                print_json_listing(&entries)
             } else if entries.is_empty() {
-                writeln!(stdout, "No artifacts in this session.")?;
+                print_listing(|out| writeln!(out, "No artifacts in this session."))
             } else {
-                for entry in entries {
-                    writeln!(
-                        stdout,
-                        "{}  v{}  {}  ({})",
-                        entry.id,
-                        entry.version,
-                        safe_text(&entry.title),
-                        safe_text(&entry.entry)
-                    )?;
-                }
+                print_listing(|out| {
+                    for entry in entries {
+                        writeln!(
+                            out,
+                            "{}  v{}  {}  ({})",
+                            display::label(&entry.id),
+                            entry.version,
+                            display::label(&entry.title),
+                            display::label(&entry.entry)
+                        )?;
+                    }
+                    Ok(())
+                })
             }
         }
         ArtifactCommand::Show {
@@ -91,15 +85,14 @@ pub(super) fn command(command: ArtifactCommand) -> Result<i32, CliError> {
         } => {
             let content = store.read(session.id, &id, revision).map_err(failure)?;
             if json {
-                writeln!(stdout, "{}", serde_json::to_string(&content)?)?;
+                print_json_listing(&content)
             } else {
                 let file = file.as_deref().unwrap_or(&content.info.entry);
                 let body = content.files.get(file).ok_or_else(|| {
                     CliError::Message("File not found in this artifact version.".into())
                 })?;
-                write!(stdout, "{}", safe_text(body))?;
+                print_listing(|out| write!(out, "{}", display::prose(body)))
             }
         }
     }
-    Ok(EXIT_SUCCESS)
 }

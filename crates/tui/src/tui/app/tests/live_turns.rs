@@ -106,6 +106,11 @@ async fn simultaneous_tab_signals_survive_a_hidden_failure_and_only_clear_on_the
     ]).await;
     let fixture = TuiFixture::new(&provider.base_url);
     let mut host = test_host(&fixture).await;
+    use crate::tui::{
+        display::TerminalStatus, tabs::TerminalResult,
+        terminal::program_status::State as ProgramState,
+    };
+    host.state.view.terminal_status = TerminalStatus::Results;
     let permission = host.session_id;
     host.rename_session(permission, "First".into());
     submit_draft(&mut host, "request an action").await;
@@ -120,6 +125,10 @@ async fn simultaneous_tab_signals_survive_a_hidden_failure_and_only_clear_on_the
     let current = new_tab(&mut host).await;
     wait_for_tab(&mut host, failed, false).await;
     host.state.composer.set_text("keep this draft");
+    let identity = host.state.tabs.find(failed).unwrap().identity();
+    assert!(host
+        .program_reports(true, false)
+        .contains(&(identity, ProgramState::Unseen(TerminalResult::Error))));
     assert_eq!(
         host.state.tabs.running[&permission].state,
         RunState::Permission
@@ -171,6 +180,10 @@ async fn simultaneous_tab_signals_survive_a_hidden_failure_and_only_clear_on_the
     host.tab_action(current, TabAction::Select(failed)).await;
     assert_eq!(host.session_id, failed);
     assert!(!host.state.tabs.find(failed).unwrap().unread());
+    assert!(host
+        .program_reports(true, false)
+        .iter()
+        .all(|(id, _)| *id != identity));
     assert_eq!(
         host.state.tabs.running[&permission].state,
         RunState::Permission

@@ -199,6 +199,7 @@ pub mod provider_roots;
 mod references;
 mod settings;
 mod skills;
+pub(crate) mod store_guard;
 mod worktree;
 
 pub use crate::mcp::{McpProtocol, McpServerConfig, McpTransport};

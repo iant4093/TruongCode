@@ -75,6 +75,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
+import { optionInView, SCROLLED_AWAY } from '../lib/optionVisibility';
 import { chordFromEvent, detectMacPlatform, resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { pickerAliases } from '../lib/pickerNavigation';
 import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
@@ -229,6 +230,10 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
 };
 
 const LISTBOX_ID = 'command-palette-listbox';
+// null allows the first match to be selected. Scrolling it out of view
+// must not hand Enter to that default, even after a results refresh.
+type PaletteSelection = string | null | typeof SCROLLED_AWAY;
+
 // A session ID can reappear in a refreshed inventory. Keep the row's visible
 // DOM identity stable without transferring an explicit pick to another owner.
 function selectionKey(entry: PaletteEntry): string {
@@ -239,13 +244,8 @@ function selectionKey(entry: PaletteEntry): string {
 
 const optionDomId = (key: string) => `palette-option-${encodeURIComponent(key)}`;
 
-function draftVisible(entry: Extract<PaletteEntry, { kind: 'draft' }>): boolean {
-  const row = document.getElementById(optionDomId(paletteEntryKey(entry)));
-  const list = row?.closest('.palette-list');
-  if (!row || !list || document.hidden || row.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
-  const box = row.getBoundingClientRect();
-  const view = list.getBoundingClientRect();
-  return box.top >= Math.max(0, view.top) - 1 && box.bottom <= Math.min(window.innerHeight, view.bottom) + 1;
+function optionVisible(entry: PaletteEntry, selected = false): boolean {
+  return optionInView(document.getElementById(optionDomId(paletteEntryKey(entry))), selected);
 }
 
 const MODES: Record<PaletteMode, { title: string; hint: string; empty: string }> = {
@@ -334,7 +334,8 @@ export function CommandPalette({
 } & PaletteScope) {
   const returning = mode === 'quick' && restoreMessage?.workspace === workspacePath ? restoreMessage : undefined;
   const [query, changeText] = useState(returning?.query ?? '');
-  const [activeKey, setActiveKey] = useState<string | null>(() => returning ? quickMessageKey(returning) : null);
+  const [activeKey, setActiveKey] = useState<PaletteSelection>(() => returning ? quickMessageKey(returning) : null);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
   const [drill, setDrill] = useState<ProjectDrill | null>(null);
   const [retry, setRetry] = useState(0);
   const [scope, setScope] = useState<QuickScope | null>(null);
@@ -343,7 +344,7 @@ export function CommandPalette({
     project: SidebarProject; source: HomeOverview; owner?: string; createdAt?: number;
   } | null>(null);
   const filter = selection?.project ?? null;
-  const [pick, setPick] = useState<{ saved: ProjectInput; key: string | null } | null>(null);
+  const [pick, setPick] = useState<{ saved: ProjectInput; key: PaletteSelection } | null>(null);
   const [caret, setCaret] = useState<number | null>(null);
   const composing = useRef(false);
   const [composingQuery, setComposingQuery] = useState(false);
@@ -515,7 +516,7 @@ export function CommandPalette({
   // Default to the first available row only until a deliberate selection.
   // If that row disappears, wait for another pick or an edited query.
   const activeIndex = useMemo(() => {
-    if (entries.length === 0) return -1;
+    if (entries.length === 0 || activeKey === SCROLLED_AWAY) return -1;
     if (activeKey !== null) {
       return entries.findIndex((entry) => isPaletteEntrySelectable(entry) && selectionKey(entry) === activeKey);
     }
@@ -538,7 +539,7 @@ export function CommandPalette({
     return showQuickActions && entries[first]?.kind === 'command' ? -1 : first;
   }, [entries, activeKey, checkingClosed, restoreChat, showQuickActions, filesLoading, requestedId, picker, needle, draftScope]);
   const activeEntry = activeIndex >= 0 ? entries[activeIndex] : undefined;
-  const chooseResult = (!!requestedId || draftScope) && !activeEntry && entries.length > 0;
+  const chooseResult = (!!requestedId || draftScope || activeKey === SCROLLED_AWAY) && !activeEntry && entries.length > 0;
   const activeOptionId = activeEntry ? optionDomId(paletteEntryKey(activeEntry)) : undefined;
 
   const projectChoice = !drill && canBrowse && activeEntry?.kind === 'project' && !activeEntry.disabledReason
@@ -546,7 +547,7 @@ export function CommandPalette({
   // Keep the selected chat's identity even if a refresh removes it. Never
   // transfer Enter to the next row until a fresh selection or query.
   useLayoutEffect(() => {
-    if (activeKey?.startsWith('draft:') && !draftProject) setActiveKey(null);
+    if (typeof activeKey === 'string' && activeKey.startsWith('draft:') && !draftProject) setActiveKey(null);
     if (!activeKey && activeEntry && (project || activeEntry.kind === 'filter' || activeEntry.kind === 'message' ||
         (activeEntry.kind === 'session' && (activeEntry.reference || activeEntry.verified)))) {
       setActiveKey(selectionKey(activeEntry));
@@ -586,7 +587,7 @@ export function CommandPalette({
     input.focus();
   }
 
-  function finishFilter(saved: ProjectInput, key: string | null) {
+  function finishFilter(saved: ProjectInput, key: PaletteSelection) {
     setPick(null);
     restore.current = saved;
     changeText(saved.query);
@@ -629,7 +630,7 @@ export function CommandPalette({
     }
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!activeOptionId) return;
     document.getElementById(activeOptionId)?.scrollIntoView({ block: 'nearest' });
   }, [activeOptionId]);
@@ -639,6 +640,19 @@ export function CommandPalette({
     if (entry && isPaletteEntrySelectable(entry)) {
       setActiveKey(selectionKey(entry));
     }
+  }
+
+  function step(direction: 1 | -1) {
+    if (activeKey === SCROLLED_AWAY || (activeEntry && !optionVisible(activeEntry, true)) ||
+        (!activeEntry && document.getElementById(LISTBOX_ID)?.scrollTop)) {
+      // Re-enter at the near edge of the visible range. Skip disabled
+      // actions just as in ordinary keyboard navigation.
+      const start = direction === 1 ? 0 : entries.length - 1;
+      for (let i = start; i >= 0 && i < entries.length; i += direction) {
+        if (isPaletteEntrySelectable(entries[i]) && optionVisible(entries[i])) return activate(i);
+      }
+    }
+    activate(movePaletteIndex(entries, activeIndex, direction));
   }
 
   function execute(entry: PaletteEntry | undefined) {
@@ -655,7 +669,7 @@ export function CommandPalette({
     if (entry.kind === 'draft') {
       const field = inputRef.current;
       if (entry.project === draftProject && entries.includes(entry) && field?.isConnected &&
-          !field.closest('[hidden],[inert],[aria-hidden="true"]') && draftVisible(entry)) {
+          !field.closest('[hidden],[inert],[aria-hidden="true"]') && optionVisible(entry)) {
         onOpenProject?.(entry.project.path);
       }
       return;
@@ -721,8 +735,8 @@ export function CommandPalette({
       event.preventDefault();
       event.stopPropagation();
       switch (move) {
-        case 'next': return activate(movePaletteIndex(entries, activeIndex, 1));
-        case 'previous': return activate(movePaletteIndex(entries, activeIndex, -1));
+        case 'next': return step(1);
+        case 'previous': return step(-1);
         case 'first': return activate(firstSelectableIndex(entries));
         case 'last': return activate(movePaletteIndex(entries, -1, -1));
         case 'next-section': return activate(movePaletteSection(sections, activeIndex, 1));
@@ -753,7 +767,12 @@ export function CommandPalette({
       }
       case 'Enter': {
         event.preventDefault();
-        if (event.repeat || modified) return;
+        if (event.repeat || modified || !activeEntry || inputRef.current?.value !== query) return;
+        // The scroll event may still be pending when Enter arrives.
+        if (!optionVisible(activeEntry, true)) {
+          setActiveKey(SCROLLED_AWAY);
+          return;
+        }
         if (activeEntry?.kind === 'draft' && document.activeElement !== inputRef.current) return;
         if (!event.altKey) execute(activeEntry);
         else if (projectChoice) browse(projectChoice);
@@ -812,7 +831,10 @@ export function CommandPalette({
       'aria-selected': active,
       'aria-disabled': disabled || undefined,
       className: `palette-row palette-${entry.kind}-row${active ? ' is-active' : ''}${disabled ? ' is-disabled' : ''}`,
-      onMouseMove: () => {
+      onMouseMove: ({ clientX: x, clientY: y }: React.MouseEvent) => {
+        // WebKit can emit mousemove on the row scrolling under a still pointer.
+        if (pointer.current?.x === x && pointer.current.y === y) return;
+        pointer.current = { x, y };
         if (!disabled && (!restoreChat || picker) && !requestedId && !draftScope && !(showQuickActions && entry.kind === 'command')) setActiveKey(selectionKey(entry));
       },
       onClick: () => execute(entry),
@@ -1103,8 +1125,9 @@ export function CommandPalette({
           className="palette-list"
           id={LISTBOX_ID}
           role="listbox"
+          onWheelCapture={event => { pointer.current = { x: event.clientX, y: event.clientY }; }}
           onScroll={() => {
-            if (activeEntry?.kind === 'draft' && !draftVisible(activeEntry)) setActiveKey(null);
+            if (activeEntry && !optionVisible(activeEntry, true)) setActiveKey(SCROLLED_AWAY);
           }}
           aria-label={hint}
         >
@@ -1183,7 +1206,7 @@ export function CommandPalette({
           {sections.length > 1 && (
             <span className="palette-footer-keys"><kbd>{mac ? '⌥' : 'Alt'} ↑↓</kbd> section</span>
           )}
-          {((!requestedId && !draftScope) || activeEntry) && (
+          {activeKey !== SCROLLED_AWAY && ((!requestedId && !draftScope) || activeEntry) && (
             <span className="palette-footer-keys">
               <kbd>↵</kbd>
               {picker ? 'filter' : currentMode === 'archived' ? 'restore and open'

@@ -33,8 +33,6 @@ use writer::Writer;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use opencode_core::{ModelCatalog, ProviderKind, ProviderSpec};
@@ -44,7 +42,6 @@ use zeroize::Zeroizing;
 
 use super::error::{ConfigError, MissingApiKey};
 use super::fs_util::read_optional_text;
-use super::{wait_for_busy_rename, StagedConfigFile};
 
 fn bindings(provider_id: &str) -> Option<(&'static str, &'static [&'static str])> {
     match provider_id {
@@ -404,7 +401,7 @@ impl AuthStore {
         let previous = writer.read()?;
         let text = encode_auth(&writer, &auth)?;
         let written = Sha256::digest(text.as_bytes()).into();
-        write_auth_text(&writer, &text)?;
+        writer.replace(&text)?;
         Ok(SetupKeyReceipt {
             requested: self.path.clone(),
             destination: writer.path.clone(),
@@ -716,14 +713,8 @@ impl SetupKeyReceipt {
             return Ok(false);
         };
         match self.previous.as_deref() {
-            Some(original) => write_auth_text(&writer, original)?,
-            None => {
-                writer.verify()?;
-                fs::remove_file(&writer.path).map_err(|source| ConfigError::Write {
-                    path: writer.path.clone(),
-                    source,
-                })?;
-            }
+            Some(original) => writer.replace(original)?,
+            None => writer.remove()?,
         }
         Ok(true)
     }
@@ -739,83 +730,7 @@ fn encode_auth(writer: &Writer<'_>, auth: &AuthFile) -> Result<Zeroizing<String>
 }
 
 fn write_auth_file(writer: &Writer<'_>, auth: &AuthFile) -> Result<(), ConfigError> {
-    write_auth_text(writer, &encode_auth(writer, auth)?)
-}
-
-fn write_auth_text(writer: &Writer<'_>, serialized: &str) -> Result<(), ConfigError> {
-    let path = &writer.path;
-    let temporary_path = temporary_path_for(path);
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary_path)
-        .map_err(|source| ConfigError::Write {
-            path: temporary_path.to_path_buf(),
-            source,
-        })?;
-    let stage = StagedConfigFile::new(&file, &[serialized.as_bytes()]).map_err(|source| {
-        ConfigError::Write {
-            path: temporary_path.clone(),
-            source,
-        }
-    })?;
-    let result = (|| {
-        file.write_all(serialized.as_bytes())
-            .map_err(|source| ConfigError::Write {
-                path: temporary_path.to_path_buf(),
-                source,
-            })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|source| ConfigError::Write {
-                    path: temporary_path.to_path_buf(),
-                    source,
-                })?;
-        }
-        file.sync_all().map_err(|source| ConfigError::Write {
-            path: temporary_path.to_path_buf(),
-            source,
-        })?;
-        drop(file);
-        let start = std::time::Instant::now();
-        loop {
-            writer.verify()?;
-            stage
-                .verify(&temporary_path)
-                .map_err(|source| ConfigError::Write {
-                    path: temporary_path.clone(),
-                    source,
-                })?;
-            match fs::rename(&temporary_path, path) {
-                Err(error) if wait_for_busy_rename(start, &error) => continue,
-                result => {
-                    return result.map_err(|source| ConfigError::Write {
-                        path: path.to_path_buf(),
-                        source,
-                    })
-                }
-            }
-        }
-    })();
-    if result.is_err() && stage.owns(&temporary_path) {
-        let _ = fs::remove_file(&temporary_path);
-    }
-    result
-}
-
-fn temporary_path_for(path: &Path) -> PathBuf {
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "auth.toml".to_owned());
-    path.with_file_name(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()))
+    writer.replace(&encode_auth(writer, auth)?)
 }
 
 fn keychain_lookup(provider_id: &str) -> Option<String> {

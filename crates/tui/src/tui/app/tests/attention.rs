@@ -1,5 +1,7 @@
 use super::*;
-use crate::tui::display::{Bell, Setting, TranscriptDisplay};
+use crate::tui::display::{Bell, Setting, TerminalStatus, TranscriptDisplay};
+use crate::tui::tabs::TerminalResult;
+use crate::tui::terminal::program_status::State as ProgramState;
 use opencode_core::{PermissionAction, PermissionRequest};
 
 fn turn(host: &mut Host) {
@@ -312,14 +314,25 @@ async fn program_status_is_local_and_opt_in_and_excludes_cancelled_or_stale_owne
     let f = TuiFixture::new(&provider.base_url);
     f.write_workspace_file("tui-view.json", r#"{"terminal_status":true}"#);
     let mut host = test_host(&f).await;
-    assert!(!host.state.view.terminal_status);
+    assert_eq!(
+        host.state.view.terminal_status,
+        TerminalStatus::Activity(false)
+    );
     submit_draft(&mut host, "/settings 7501").await;
     assert!(
         matches!(&host.state.overlay,Overlay::Settings(menu) if menu.choice()==Some(Setting::TerminalStatus))
     );
-    for enabled in [true, false] {
+    for (key, enabled) in [
+        (KeyCode::Right, TerminalStatus::Activity(true)),
+        (KeyCode::Left, TerminalStatus::Activity(false)),
+        (KeyCode::Left, TerminalStatus::Results),
+        (KeyCode::Right, TerminalStatus::Activity(false)),
+        (KeyCode::Right, TerminalStatus::Activity(true)),
+        (KeyCode::Right, TerminalStatus::Results),
+        (KeyCode::Right, TerminalStatus::Activity(false)),
+    ] {
         assert!(fork_picker::draw(&mut host, 104, 26).contains("Terminal status"));
-        super::display::press(&mut host, KeyCode::Right).await;
+        super::display::press(&mut host, key).await;
         assert_eq!(host.state.view.terminal_status, enabled);
         assert_eq!(
             TranscriptDisplay::load(&f.paths.data_dir).terminal_status,
@@ -351,4 +364,160 @@ async fn program_status_is_local_and_opt_in_and_excludes_cancelled_or_stale_owne
     host.options.mini_scrollback = true;
     assert!(host.program_activity().is_empty());
     assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn program_results_require_unseen_authoritative_outcomes_and_die_on_focus() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "success",
+        "failure",
+        "error",
+        "denied",
+        "limit",
+        "cancel",
+        "cancelled runner",
+        "later",
+        "activity",
+        "focused",
+        "archived",
+        "moved",
+        "worker",
+        "stale job",
+        "scrollback",
+        "mini",
+    ] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        let owner = host.state.tabs.find(host.session_id).unwrap().identity();
+        host.state.view.terminal_status = TerminalStatus::Results;
+        turn(&mut host);
+        let mut event = synthetic_turn(&host, TurnStopReason::Completed);
+        let expected = match case {
+            "failure" => {
+                event = Background::Turn {
+                    job_id: host.job_seq,
+                    result: Err(AgentError::Storage("private".into())),
+                };
+                Some(TerminalResult::Error)
+            }
+            "error" => {
+                event = synthetic_turn(&host, TurnStopReason::Error);
+                Some(TerminalResult::Error)
+            }
+            "success" => Some(TerminalResult::Done),
+            "mini" => {
+                host.options.mini_replay = Some(0);
+                host.state.live_tab_job = None;
+                Some(TerminalResult::Done)
+            }
+            "denied" => {
+                host.runtime.permission_tracker.record_denial();
+                None
+            }
+            "limit" => {
+                event = synthetic_turn(&host, TurnStopReason::MaxSteps);
+                None
+            }
+            "cancel" => {
+                event = synthetic_turn(&host, TurnStopReason::Cancelled);
+                None
+            }
+            "cancelled runner" => {
+                host.turn_runner.as_ref().unwrap().cancel();
+                None
+            }
+            "activity" => {
+                host.state.view.terminal_status = TerminalStatus::Activity(true);
+                None
+            }
+            "worker" => {
+                host.state.worker_parent = Some(Uuid::new_v4());
+                None
+            }
+            "scrollback" => {
+                host.options.mini_scrollback = true;
+                None
+            }
+            "later" | "archived" | "moved" | "stale job" | "focused" => None,
+            _ => unreachable!(),
+        };
+        host.handle_background(event).await;
+        match case {
+            "activity" => host.state.view.terminal_status = TerminalStatus::Results,
+            "archived" => {
+                host.runtime
+                    .repository
+                    .set_session_archived(host.session_id, true)
+                    .unwrap();
+            }
+            "moved" => host.state.workspace_root.push("changed"),
+            "stale job" => host.job_seq += 1,
+            "later" => {
+                assert!(host.program_reports(false, true).is_empty());
+            }
+            _ => {}
+        }
+        let expected = expected
+            .map(|value| (owner, ProgramState::Unseen(value)))
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            host.program_reports(true, case != "focused"),
+            expected,
+            "{case}"
+        );
+        assert_eq!(host.program_reports(true, true), expected, "{case}");
+        assert!(host.program_reports(true, false).is_empty(), "{case}");
+        assert!(host.program_reports(true, true).is_empty(), "{case}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn program_results_only_survive_while_hidden_and_unread_in_this_project() {
+    use crate::tui::state::TabAction;
+    let provider = MockAnthropic::start().await;
+    for case in ["visit", "close", "disable", "archive"] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.state.view.terminal_status = TerminalStatus::Results;
+        let left = host.session_id;
+        let owner = host.state.tabs.find(left).unwrap().identity();
+        submit_draft(&mut host, "hidden run").await;
+        let right = super::live_turns::new_tab(&mut host).await;
+        super::live_turns::wait_for_tab(&mut host, left, false).await;
+        assert_eq!(
+            host.program_reports(true, false),
+            [(owner, ProgramState::Unseen(TerminalResult::Done))],
+            "{case}"
+        );
+        match case {
+            "visit" => {
+                host.tab_action(right, TabAction::Select(left)).await;
+                assert_eq!(host.session_id, left);
+            }
+            "close" => host.state.tabs.close(left),
+            "disable" => {
+                host.state.view.terminal_status = TerminalStatus::Activity(true);
+            }
+            "archive" => {
+                host.runtime
+                    .repository
+                    .set_session_archived(left, true)
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(host.program_reports(true, false).is_empty(), "{case}");
+        host.state.view.terminal_status = TerminalStatus::Results;
+        host.runtime
+            .repository
+            .set_session_archived(left, false)
+            .unwrap();
+        host.state.tabs.mark_unread(left);
+        assert!(host.program_reports(true, true).is_empty(), "{case}");
+    }
+    provider.shutdown();
 }

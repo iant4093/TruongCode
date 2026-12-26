@@ -2,7 +2,11 @@
 //! A tab carries its own deduplication state as it moves between foreground
 //! and background. No terminal I/O happens on a hidden host.
 use super::Host;
-use crate::tui::tabs::{Identity, RunState};
+use crate::tui::{
+    display::TerminalStatus,
+    tabs::{Identity, RunState, TerminalResult},
+    terminal::program_status::State,
+};
 use std::{collections::HashMap, mem};
 use uuid::Uuid;
 
@@ -13,6 +17,7 @@ pub(super) struct Signals {
     turn: Option<(Uuid, u64)>,
     waiting: HashMap<Uuid, bool>,
     pub(super) finished: Option<(Uuid, u64)>,
+    pub(super) result: Option<(Uuid, u64, TerminalResult)>,
     pub(super) hidden: Vec<Uuid>,
 }
 
@@ -21,6 +26,7 @@ impl Signals {
         self.turn = None;
         self.waiting.clear();
         self.finished = None;
+        self.result = None;
     }
 
     pub(super) fn resolve(&mut self, id: Uuid) {
@@ -78,6 +84,111 @@ impl Host {
                 Some((tab.identity(), status))
             })
             .collect()
+    }
+
+    pub(super) fn outcome_turn(&self, job: u64) -> bool {
+        self.state.view.terminal_status == TerminalStatus::Results
+            && !self.options.mini_scrollback
+            && (self.options.mini_replay.is_some() || self.state.live_tab_job == Some(job))
+            && self.primary_turn(job)
+            && self.state.pending_secret.is_none()
+            && self.state.pending_question.is_none()
+    }
+
+    // Consume once, while the original host and its provider route still
+    // exist. A session lookup or a late event alone is never an outcome.
+    pub(super) fn take_program_result(
+        &mut self,
+        unseen: bool,
+    ) -> Option<(super::SessionRecord, TerminalResult)> {
+        let (id, job, result) = self.bells.result.take()?;
+        if !unseen
+            || id != self.session_id
+            || job != self.job_seq
+            || self.active_job.is_some()
+            || self.state.busy
+            || self.state.cancelling
+            || self.state.pending_permission.is_some()
+            || !self.state.permission_backlog.is_empty()
+            || self.state.pending_question.is_some()
+            || self.state.pending_secret.is_some()
+            || self.state.queued().is_some()
+            || self.runner.is_cancelled()
+            || self.quitting
+            || self.terminal_action.is_some()
+        {
+            return None;
+        }
+        let row = self.runtime.repository.get_session(id).ok()??;
+        self.foreground_owner_matches(&row).then_some((row, result))
+    }
+
+    pub(super) fn program_reports(
+        &mut self,
+        enabled: bool,
+        blurred: bool,
+    ) -> Vec<(Identity, State)> {
+        let mut reports: Vec<_> = self
+            .program_activity()
+            .into_iter()
+            .map(|(owner, state)| (owner, State::Active(state)))
+            .collect();
+        let enabled = enabled
+            && self.state.view.terminal_status == TerminalStatus::Results
+            && !self.quitting
+            && self.terminal_action.is_none()
+            && !self.options.mini_scrollback;
+        if let Some((row, result)) = self.take_program_result(enabled && blurred) {
+            if let Some(tab) = self.state.tabs.open.iter_mut().find(|tab| tab.owns(&row)) {
+                tab.terminal_result = Some(result);
+            }
+        }
+        // Visits replace the tab. A blurred foreground result is acknowledged
+        // on focus, even if background tabs are still waiting for review.
+        let mut pending = Vec::new();
+        for tab in &mut self.state.tabs.open {
+            if tab.terminal_result.is_none() {
+                continue;
+            }
+            let visible = tab.id == self.session_id;
+            if !enabled
+                || tab.parent.is_some()
+                || (visible
+                    && (!blurred
+                        || self.active_job.is_some()
+                        || self.state.busy
+                        || self.state.session_id != Some(tab.id)))
+                || (!visible && (!tab.unread() || self.live_tabs.contains_key(&tab.id)))
+                || opencode_core::background_shells::BackgroundShells::global()
+                    .list(tab.id)
+                    .iter()
+                    .any(|job| job.completion().is_none() || !job.notice_claimed())
+            {
+                tab.terminal_result = None;
+            } else {
+                pending.push(tab.id);
+            }
+        }
+        if !pending.is_empty() {
+            let owners = self
+                .runtime
+                .repository
+                .unarchived_session_owners(&pending, false)
+                .unwrap_or_default();
+            for tab in &mut self.state.tabs.open {
+                let Some(result) = tab.terminal_result else {
+                    continue;
+                };
+                if owners.iter().any(|(id, workspace, created)| {
+                    workspace == &self.runtime.workspace_key && tab.matches_primary(*id, *created)
+                }) {
+                    reports.push((tab.identity(), State::Unseen(result)));
+                } else {
+                    tab.terminal_result = None;
+                }
+            }
+        }
+        reports
     }
 
     pub(super) fn bell_turn(&self, job: u64) -> bool {

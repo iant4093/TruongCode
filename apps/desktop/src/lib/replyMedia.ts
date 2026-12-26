@@ -5,6 +5,7 @@ import type { ImageDocument } from './markdownImage';
 import { recordingDetails, type RecordingMime } from './recordings';
 import { visibleWorkspacePath } from './visiblePath';
 import { windowVisible } from './visibility';
+import { validAccessWorkspace } from './workspaceAccess';
 
 const formats = new Map<string, RecordingMime>([
   ['wav', 'audio/wav'], ['mp3', 'audio/mpeg'], ['m4a', 'audio/mp4'], ['ogg', 'audio/ogg'],
@@ -33,10 +34,15 @@ export interface SavedClip {
   read(current: () => boolean): Promise<Blob | undefined>;
 }
 
-/** This is a file hint, never a URL, shell expression or source location.
- * Keep exactly the displayed relative spelling except for a leading "./". */
-export function relativeMediaPath(text: string) {
+/** Keep the literal source for display and revalidation. The host accepts
+ * slash-relative paths, including on Windows. A backslash on a POSIX root
+ * could instead be a literal filename character. */
+export function relativeMediaPath(workspace: string, text: string) {
   if (text.length > 512) return;
+  if (text.includes('\\')) {
+    if (text.includes('/') || !/^(?:[a-z]:\/|\/\/)/i.test(workspace) || !validAccessWorkspace(workspace)) return;
+    text = text.replaceAll('\\', '/');
+  }
   const path = text.startsWith('./') ? text.slice(2) : text;
   if (path.startsWith('/') || path.includes('//') || /(^|\/)[.-]|\.(?:secret|secrets)(?:[./]|$)/i.test(path)) return;
   if (/^[\p{L}\p{M}\p{N}\p{Extended_Pictographic}_.\/-]+$/u.test(path)) return path;
@@ -46,7 +52,7 @@ export function clipMention(workspace: string, text: string): Mention | undefine
   if (text.length > 512) return;
   const extension = /\.([a-z0-9]{3,4})$/i.exec(text)?.[1];
   const mime = extension && formats.get(extension.toLowerCase());
-  const path = mime && relativeMediaPath(text);
+  const path = mime && relativeMediaPath(workspace, text);
   if (!mime || !path || !visibleWorkspacePath(workspace, path)) return;
   return { path, mime, text };
 }

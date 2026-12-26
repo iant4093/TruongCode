@@ -676,3 +676,73 @@ it('focuses on the search row or shortcut hint and preserves command selection d
   expect(input().value).toBe('');
   expect(document.activeElement).toBe(input());
 });
+
+describe('Palette viewport selection', () => {
+  function viewport() {
+    const h = renderPalette({ recentFiles: [file('a.ts'), file('b.ts'), file('c.ts')] });
+    const list = h.container.querySelector<HTMLElement>('.palette-list')!;
+    const options = [...list.querySelectorAll<HTMLElement>('[role=option]')];
+    const rect = (top: number, height: number) => ({ top, bottom: top + height, height } as DOMRect);
+    list.getBoundingClientRect = () => rect(60, 100);
+    options.forEach((row, i) => { row.getBoundingClientRect = () => rect(60 + i * 40 - list.scrollTop, 36); });
+    const hover = (i: number, x = 140) => act(() => {
+      options[i].dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: x, clientY: 70 }));
+    });
+    const scroll = (y: number) => act(() => {
+      list.scrollTop = y;
+      list.dispatchEvent(new Event('scroll'));
+    });
+    return { h, list, options, hover, scroll };
+  }
+
+  it('does not run a hidden command before scroll delivery or revive it on a stationary pointer', () => {
+    const { h, list, options, hover, scroll } = viewport();
+    expect(activeRow(h.container)).toBe(options[0]);
+    hover(0);
+    list.scrollTop = 80;
+    h.key('Enter');
+    expect(h.onCommand).not.toHaveBeenCalled();
+    scroll(80);
+    expect(h.input().hasAttribute('aria-activedescendant')).toBe(false);
+    expect(h.input().getAttribute('aria-description')).toContain('No result selected');
+    hover(2);
+    h.key('Enter');
+    expect(activeRow(h.container)).toBeNull();
+    expect(h.onOpenFile).not.toHaveBeenCalled();
+    expect(h.onOpenSession).not.toHaveBeenCalled();
+    hover(2, 145);
+    expect(activeRow(h.container)).toBe(options[2]);
+    h.key('Enter');
+    expect(h.onOpenFile).toHaveBeenCalledExactlyOnceWith('a.ts');
+    scroll(0);
+    expect(activeRow(h.container)).toBeNull();
+    act(() => options[0].click());
+    expect(h.onCommand).toHaveBeenCalledExactlyOnceWith('settings');
+    expect(h.searchFiles).not.toHaveBeenCalled();
+  });
+
+  it.each(['ArrowDown', 'ArrowUp'])('uses %s to choose a visible file without executing after a wheel', direction => {
+    const { h, list, options, hover, scroll } = viewport();
+    act(() => {
+      list.dispatchEvent(new WheelEvent('wheel', { bubbles: true, clientX: 140, clientY: 70, deltaY: 80 }));
+    });
+    scroll(80);
+    hover(2);
+    expect(activeRow(h.container)).toBeNull();
+    h.key(direction);
+    const row = direction === 'ArrowDown' ? options[2] : options[3];
+    expect(activeRow(h.container)).toBe(row);
+    expect(h.input().getAttribute('aria-activedescendant')).toBe(row.id);
+    expect(row.getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(h.input());
+    expect(h.onOpenFile).not.toHaveBeenCalled();
+    h.key('Enter');
+    expect(h.onOpenFile).toHaveBeenCalledExactlyOnceWith(direction === 'ArrowDown' ? 'a.ts' : 'b.ts');
+    scroll(0);
+    h.key('Enter');
+    expect(h.onCommand).not.toHaveBeenCalled();
+    h.type('settings');
+    h.key('Enter');
+    expect(h.onCommand).toHaveBeenCalledExactlyOnceWith('settings');
+  });
+});
