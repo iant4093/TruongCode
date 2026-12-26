@@ -1,10 +1,12 @@
 import { FIND_HIGHLIGHT_LIMIT, findScale, type FindOverlayRect } from './findDom';
 import type { TableFindPosition } from './tableFind';
+import { localTableRow } from './tablePages';
 
 /** Read ranges on the original text nodes. Resolve only the active hit,
  * sticky headers and a bounded window starting at the first visible row. */
 export function tableLayout(
   viewport: HTMLElement, table: HTMLTableElement, find: TableFindPosition | null, reveal: boolean,
+  pageOffset = 0,
 ): FindOverlayRect[] {
   const root = viewport.parentElement;
   const header = table.tHead?.rows[0];
@@ -32,7 +34,9 @@ export function tableLayout(
     if (!hit || !cell) return;
     let nodes = resolved.get(hit.line);
     if (!nodes) {
-      const label = cell.row ? rows?.[cell.row - 1]?.cells[cell.column]
+      const row = localTableRow(cell.row, pageOffset, rows?.length ?? 0);
+      if (row === null) return;
+      const label = row ? rows?.[row - 1]?.cells[cell.column]
         : header?.cells[cell.column]?.querySelector('.file-preview-table-sort-label');
       if (!label || label.textContent !== index.lines[hit.line - 1]) return;
       nodes = Array.from(label.childNodes).filter((node): node is Text => node.nodeType === Node.TEXT_NODE);
@@ -52,7 +56,9 @@ export function tableLayout(
   }
 
   const top = (i: number) => bounds.top + (sticky && i >= firstBody ? height : 0);
-  if (reveal) {
+  const currentHit = hits.at(current);
+  const active = currentHit && index.cells[currentHit.line - 1];
+  if (reveal && active && localTableRow(active.row, pageOffset, rows.length) !== null) {
     const rect = match(current)?.[0];
     if (!rect) return [];
     const y = top(current);
@@ -87,7 +93,7 @@ export function tableLayout(
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
     const row = index.cells[hits.at(mid)!.line - 1].row;
-    if (rows[row - 1]?.getBoundingClientRect().bottom <= top(mid)) lo = mid + 1;
+    if (row <= pageOffset || rows[row - pageOffset - 1]?.getBoundingClientRect().bottom <= top(mid)) lo = mid + 1;
     else hi = mid;
   }
   // A single long cell may contain hundreds of thousands of occurrences.

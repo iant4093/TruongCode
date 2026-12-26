@@ -155,6 +155,90 @@ async fn project_tree_open_is_explicit_preserves_back_navigation_and_never_runs_
 }
 
 #[tokio::test]
+async fn workspace_pointer_selects_the_project_worktree_without_checking_out_or_moving() {
+    use super::open_chat::{gesture, workspace_point};
+    use crossterm::event::{
+        MouseButton::Left,
+        MouseEventKind::{Down, Up},
+    };
+    let provider = MockAnthropic::start().await;
+    let here = TuiFixture::new(&provider.base_url);
+    let there = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&here).await;
+    host.state.view.mouse_capture = true;
+    project(&host, &there);
+    let start = host.session_id;
+    let before = git(&there, &["worktree", "list", "--porcelain"]);
+    select_project(&mut host).await;
+    inspect(&mut host).await;
+    let index = menu(&host).matches[1];
+    let expected = menu(&host).rows[index].clone();
+    let point = workspace_point(&mut host, &expected.label);
+    gesture(&mut host, Down(Left), point).await;
+    gesture(&mut host, Up(Left), point).await;
+    assert_eq!(menu(&host).selection(), Some(&expected));
+    assert!(menu(&host).visible_folder.is_none());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    host_key(&mut host, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+    host_key(&mut host, KeyCode::Char('m'), KeyModifiers::CONTROL).await;
+    assert!(menu(&host).review.is_none() && menu(&host).checkout.is_none());
+    paint_workspace_selection(&mut host);
+    assert_eq!(menu(&host).visible_folder.as_deref(), Some(&expected));
+    host_key_plain(&mut host, KeyCode::Left).await;
+    assert_eq!(menu(&host).list, WorkspaceList::Projects);
+    assert_eq!(menu(&host).query, "oRbIt_");
+    assert_eq!(host.session_id, start);
+    assert_eq!(git(&there, &["worktree", "list", "--porcelain"]), before);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn project_tree_pages_revoke_pending_inspection_and_require_fresh_worktree_choice() {
+    let provider = MockAnthropic::start().await;
+    let here = TuiFixture::new(&provider.base_url);
+    let there = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&here).await;
+    project(&host, &there);
+    let start = host.session_id;
+    let before = git(&there, &["worktree", "list", "--porcelain"]);
+    select_project(&mut host).await;
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::Right).await;
+    let stale = reply(&mut host).await;
+    assert!(menu(&host).loading());
+    host_key_plain(&mut host, KeyCode::PageDown).await;
+    assert!(!menu(&host).loading());
+    host.handle_background(stale).await;
+    assert_eq!(menu(&host).list, WorkspaceList::Projects);
+    assert!(menu(&host).visible_folder.is_none());
+    inspect(&mut host).await;
+    assert_eq!(menu(&host).list, WorkspaceList::Worktrees);
+    assert_eq!(menu(&host).matches.len(), 2);
+    paint_workspace_selection(&mut host);
+    for (code, next) in [
+        (KeyCode::Home, 0),
+        (KeyCode::PageUp, 1),
+        (KeyCode::PageDown, 0),
+        (KeyCode::End, 1),
+    ] {
+        host_key_plain(&mut host, code).await;
+        assert_eq!(menu(&host).selected, next);
+        assert!(menu(&host).visible_folder.is_none());
+        assert!(host.state.choose_workspace(false).is_empty());
+    }
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, start);
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::Left).await;
+    assert_eq!(menu(&host).query, "oRbIt_");
+    assert_eq!(menu(&host).list, WorkspaceList::Projects);
+    assert_eq!(git(&there, &["worktree", "list", "--porcelain"]), before);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn project_tree_rejects_hidden_actions_and_invalidates_owned_worker_results() {
     let provider = MockAnthropic::start().await;
     let here = TuiFixture::new(&provider.base_url);
@@ -313,6 +397,15 @@ async fn project_tree_refuses_source_selected_and_linked_checkout_denials_and_se
         }
         let view = fork_picker::draw(&mut host, 126, 30);
         assert!(view.contains("Worktrees unavailable"), "case {case} {view}");
+        let refusal = menu(&host).scope_error;
+        assert!(refusal.is_some());
+        assert!(menu(&host).visible_folder.is_some());
+        host.state
+            .check_lookup_screen(ratatui::layout::Size::new(76, 21));
+        assert!(menu(&host).visible_folder.is_none());
+        assert!(menu(&host).lookup_ticket.is_none());
+        assert_eq!(menu(&host).scope_error, refusal);
+        assert!(fork_picker::draw(&mut host, 114, 26).contains("Worktrees unavailable"));
         for hidden in [
             "Checkout Aurora",
             "topic/review",

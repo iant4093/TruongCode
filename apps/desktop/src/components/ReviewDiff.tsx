@@ -455,6 +455,7 @@ export function ReviewDiff({
                         style={gridRow ? { gridRow, gridColumn } : undefined}
                         data-review-column={column}
                         data-review-anchor={anchor.key}
+                        data-review-hit={marks?.length ? marks.some(mark => mark.current) ? 'current' : 'match' : undefined}
                         data-review-range={range}
                         data-review-change={anchor.key === changeKey || undefined}
                         tabIndex={anchor.key === changeKey ? -1 : undefined}

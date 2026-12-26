@@ -5,7 +5,8 @@ use super::{AppState, Effect, NoticeKind, Overlay};
 use crate::tui::completions::{BuiltinCommand, SlashCommandKind};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_core::{background_shells::ShellStatus, PermissionAction, PermissionRequest};
-use std::{fmt, sync::Arc};
+use ratatui::layout::Size;
+use std::{fmt, sync::Arc, time::Instant};
 use uuid::Uuid;
 
 pub(in crate::tui) const STALE: &str = "Job changed. Press F5 to refresh before trying again.";
@@ -87,7 +88,9 @@ pub struct Menu {
     pub(in crate::tui) output: Option<Tail>,
     pub(in crate::tui) reviewed: Option<Page>,
     pub(in crate::tui) copy_interrupted: bool,
-    pub(in crate::tui) visible: bool,
+    pub(in crate::tui) screen: Option<Size>,
+    pub(in crate::tui) focused: bool,
+    pub(in crate::tui) follow: Option<Instant>,
     pub(in crate::tui) notice: Option<&'static str>,
     pub(in crate::tui) offset: usize,
     pub(in crate::tui) page: usize,
@@ -115,7 +118,9 @@ impl Menu {
             output: None,
             reviewed: None,
             copy_interrupted: false,
-            visible: false,
+            screen: None,
+            focused: true,
+            follow: None,
             notice: None,
             offset: 0,
             page: 1,
@@ -140,7 +145,14 @@ impl Menu {
     pub(in crate::tui) fn disarm(&mut self) {
         self.reviewed = None;
         self.confirm = None;
-        self.visible = false;
+        self.screen = None;
+        self.follow = None;
+    }
+
+    pub(in crate::tui) fn check_screen(&mut self, size: Size) {
+        if self.screen.is_some_and(|painted| painted != size) {
+            self.interrupt();
+        }
     }
 
     /// Keep any in-flight permission owned until its decision is consumed.
@@ -260,7 +272,7 @@ impl AppState {
             if press
                 && ctrl
                 && matches!(key.code, KeyCode::Char('y' | 'Y'))
-                && menu.visible
+                && menu.screen.is_some()
                 && menu.row().is_some_and(|r| r.key == target && r.can_stop())
             {
                 self.suppress_repeat = true;
@@ -285,6 +297,13 @@ impl AppState {
         if menu.pending.is_some() {
             return Vec::new();
         }
+        // Copy never borrows permission or a frame from live output. A new
+        // paint and a separate key are required on the paused snapshot.
+        if press && plain && key.code == KeyCode::Char('o') && menu.follow.is_some() {
+            menu.disarm();
+            menu.notice = Some("Paused. Review this page before copying.");
+            return Vec::new();
+        }
         if plain
             && matches!(
                 key.code,
@@ -297,7 +316,22 @@ impl AppState {
             );
             return Vec::new();
         }
-        if !press || !menu.visible {
+        if !press || menu.screen.is_none() {
+            return Vec::new();
+        }
+        if plain && matches!(key.code, KeyCode::Home | KeyCode::End) {
+            menu.disarm();
+            menu.notice = None;
+            let end = key.code == KeyCode::End;
+            if menu.output.is_some() {
+                menu.offset = if end { menu.limit } else { 0 };
+            } else {
+                menu.selected = if end {
+                    menu.rows.len().saturating_sub(1)
+                } else {
+                    0
+                };
+            }
             return Vec::new();
         }
         if plain && key.code == KeyCode::F(5) && menu.output.is_none() {
@@ -328,7 +362,8 @@ impl AppState {
         }
         if ctrl && matches!(key.code, KeyCode::Char('d' | 'D')) && row.can_stop() {
             menu.confirm = Some(row.key.clone());
-            menu.visible = false;
+            menu.follow = None;
+            menu.screen = None;
             self.suppress_repeat = true;
         }
         Vec::new()

@@ -117,7 +117,8 @@ impl Surface {
         // Deleting the last character is still editing. Keep the protected
         // composer and its caret on screen until the user submits, cancels
         // or explicitly returns to the footer. Pass all editing keys through.
-        if matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
+        if state.keymap.editor_key(*key, state.leader_pending())
+            || matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
             || (key.modifiers.contains(KeyModifiers::CONTROL)
                 && matches!(
                     key.code,

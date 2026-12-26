@@ -30,10 +30,11 @@ export { classifyPreviewLink, previewDestination, type PreviewLinkAction, type P
 export type FileViewMode = 'preview' | 'source';
 export type FileViewModeChoice = 'auto' | FileViewMode;
 
-/** Maximum rows rendered in the CSV/TSV preview (the rest are counted, not kept). */
+/** Default CSV/TSV preview limits. Larger previews require an explicit action. */
 export const MAX_TABLE_ROWS = 500;
-/** Maximum columns rendered in the CSV/TSV preview. */
 export const MAX_TABLE_COLUMNS = 50;
+export const EXTENDED_TABLE_ROWS = 1_000;
+export const EXTENDED_TABLE_COLUMNS = 128;
 
 /** Shown for every HTML preview — the iframe sandbox has an empty allow-list. */
 export const HTML_SANDBOX_NOTICE = 'Scripts are disabled in preview.';
@@ -204,7 +205,7 @@ export function markdownMermaidAllowed(
 
 export interface ParsedTable {
   delimiter: ',' | '\t';
-  /** First [`MAX_TABLE_ROWS`] non-blank rows, each capped to [`MAX_TABLE_COLUMNS`]. */
+  /** Retained non-blank rows, including the header, within the selected limits. */
   rows: string[][];
   /** Total non-blank rows in the source (not only the rendered ones). */
   totalRows: number;
@@ -230,12 +231,13 @@ export function tableDelimiterForExtension(extension: string | null | undefined)
  *  * quotes inside an unquoted field are kept literally (lenient), while an
  *    unterminated quoted field marks the whole table `malformed`;
  *  * blank lines are skipped, ragged rows are kept and padded at render time;
- *  * at most [`MAX_TABLE_ROWS`] rows and [`MAX_TABLE_COLUMNS`] columns are
- *    stored; the full row/column counts and truncation flags are reported.
+ *  * only the requested preview is stored. Counts span the entire input.
  *
  * The parser is linear in the input size and never throws for arbitrary text.
  */
-export function parseDelimitedTable(input: string, delimiter: ',' | '\t'): ParsedTable {
+export function parseDelimitedTable(input: string, delimiter: ',' | '\t', extended = false): ParsedTable {
+  const maxRows = extended ? EXTENDED_TABLE_ROWS : MAX_TABLE_ROWS;
+  const maxColumns = extended ? EXTENDED_TABLE_COLUMNS : MAX_TABLE_COLUMNS;
   const text = input.startsWith('\uFEFF') ? input.slice(1) : input;
   const rows: string[][] = [];
   let totalRows = 0;
@@ -252,7 +254,7 @@ export function parseDelimitedTable(input: string, delimiter: ',' | '\t'): Parse
 
   const finishField = () => {
     rowFields += 1;
-    if (row.length < MAX_TABLE_COLUMNS) row.push(field);
+    if (row.length < maxColumns) row.push(field);
     field = '';
     atFieldStart = true;
   };
@@ -267,7 +269,7 @@ export function parseDelimitedTable(input: string, delimiter: ',' | '\t'): Parse
     }
     totalRows += 1;
     if (rowFields > totalColumns) totalColumns = rowFields;
-    if (rows.length < MAX_TABLE_ROWS) rows.push(row);
+    if (rows.length < maxRows) rows.push(row);
     row = [];
     rowFields = 0;
     rowStarted = false;
@@ -336,8 +338,8 @@ export function parseDelimitedTable(input: string, delimiter: ',' | '\t'): Parse
     rows,
     totalRows,
     totalColumns,
-    rowsTruncated: totalRows > MAX_TABLE_ROWS,
-    columnsTruncated: totalColumns > MAX_TABLE_COLUMNS,
+    rowsTruncated: totalRows > maxRows,
+    columnsTruncated: totalColumns > maxColumns,
     malformed,
   };
 }
@@ -359,13 +361,14 @@ export function tablePreviewModel(
   content: string,
   extension: string | null | undefined,
   truncated: boolean,
+  extended = false,
 ): TablePreviewModel {
-  const table = parseDelimitedTable(content, tableDelimiterForExtension(extension));
+  const table = parseDelimitedTable(content, tableDelimiterForExtension(extension), extended);
   const notices: string[] = [];
   if (table.malformed) notices.push(MALFORMED_TABLE_NOTICE);
   if (truncated) notices.push(TRUNCATED_PREVIEW_NOTICE);
   if (!table.malformed) {
-    const capNotice = tableTruncationNotice(table);
+    const capNotice = tableTruncationNotice(table, extended);
     if (capNotice) notices.push(capNotice);
   }
   return {
@@ -378,16 +381,17 @@ export function tablePreviewModel(
 }
 
 /** `Showing the first 500 of 1234 rows and the first 50 of 72 columns.` */
-export function tableTruncationNotice(table: ParsedTable): string | null {
+export function tableTruncationNotice(table: ParsedTable, extended = false): string | null {
   const parts: string[] = [];
   if (table.rowsTruncated) {
     parts.push(`the first ${table.rows.length} of ${table.totalRows} rows`);
   }
   if (table.columnsTruncated) {
-    parts.push(`the first ${MAX_TABLE_COLUMNS} of ${table.totalColumns} columns`);
+    const retained = table.rows.reduce((width, row) => Math.max(width, row.length), 0);
+    parts.push(`the first ${retained} of ${table.totalColumns} columns`);
   }
   if (parts.length === 0) return null;
-  return `Showing ${parts.join(' and ')}.`;
+  return `${extended ? 'Preview includes' : 'Showing'} ${parts.join(' and ')}.`;
 }
 
 /** Compact dimensions label for the table preview meta row. */

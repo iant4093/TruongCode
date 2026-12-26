@@ -6,12 +6,18 @@ use crate::tui::{
     file_search::workspace_context,
     state::jobs::{Action, Key, Page, Pending, Row, Tail, STALE},
 };
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use opencode_core::{
     background_shells::{BackgroundShells, KillReason, ShellEntry},
-    permission::PermissionEffect,
-    AgentMode, PermissionAction, PermissionDecision, PermissionRequest, ToolContext,
+    permission::{engine::PermissionEngine, PermissionEffect},
+    AgentMode, PermissionAction, PermissionDecision, PermissionRequest, PermissionRequester,
+    ToolContext,
 };
-use std::sync::Arc;
+use ratatui::layout::Size;
+use std::{
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
 use tokio::task::AbortHandle;
 use uuid::Uuid;
 
@@ -19,6 +25,24 @@ use crate::tui::jobs_output as output;
 
 const DENIED: &str = "Shell access was denied. No action taken.";
 const UNAVAILABLE: &str = "Shell tool unavailable in this agent.";
+const MANUAL: &str = "Manual refresh only. Press F5 to check again.";
+const FOLLOW_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Bind the view to the requester that authorized its original output.
+/// Never retain a one-shot decision or an active permission task.
+pub(super) struct OutputSource {
+    key: Key,
+    session: Uuid,
+    turn: Option<u64>,
+    created: i64,
+    requester: Weak<dyn PermissionRequester>,
+}
+
+enum Update {
+    Manual,
+    Stopped(Row),
+    Following(Row, Option<Tail>),
+}
 
 pub(super) struct Active {
     op: Pending,
@@ -404,6 +428,16 @@ impl Host {
         };
         menu.pending = None;
         menu.disarm();
+        self.job_source = match &change {
+            Change::Output(row, _) | Change::Copy(row, ..) => Some(Box::new(OutputSource {
+                key: row.key.clone(),
+                session: active.ctx.session_id,
+                turn: active.turn,
+                created: active.started,
+                requester: Arc::downgrade(&active.ctx.permission_requester),
+            })),
+            _ => None,
+        };
         match change {
             Change::Listed(rows) => {
                 let selected = menu
@@ -428,6 +462,183 @@ impl Host {
                 menu.notice = Some("Stop requested. F5 checks the status.");
             }
         }
+    }
+
+    /// Check current in-memory and persisted policy before each read. A
+    /// freshly saved restriction in another client must take effect too.
+    fn job_follow_update(&self, read: bool) -> Result<Update, &'static str> {
+        let Overlay::Jobs(menu) = &self.state.overlay else {
+            return Err(STALE);
+        };
+        let source = self.job_source.as_ref().ok_or(STALE)?;
+        let key = &source.key;
+        if menu.session != source.session
+            || menu.turn != source.turn
+            || !menu.focused
+            || menu.screen.is_none()
+            || menu.pending.is_some()
+            || menu.confirm.is_some()
+            || menu.output.is_none()
+            || !menu
+                .row()
+                .is_some_and(|row| &row.key == key && row.can_stop())
+            || self.job_review.is_some()
+            || self.active_clipboard.is_some()
+            || self.active_agent.is_some()
+            || !self.runtime.handoff_settings_current()
+        {
+            return Err(STALE);
+        }
+        let op = Pending {
+            id: Uuid::new_v4(),
+            action: Action::Output(key.clone()),
+            checks: Vec::new(),
+        };
+        let (ctx, created) = self.jobs_context(menu.session, menu.turn, &op)?;
+        let owner = self.prompt_owner(menu.session).ok_or(STALE)?;
+        if created != source.created
+            || owner.created_at != created
+            || !self.visible_copy_owner(&owner)
+            || !self.foreground_owner_matches(&owner)
+            || !Weak::ptr_eq(
+                &source.requester,
+                &Arc::downgrade(&ctx.permission_requester),
+            )
+        {
+            return Err(STALE);
+        }
+        let runtime = &self.runtime;
+        let saved = runtime
+            .repository
+            .list_approvals(&runtime.workspace_key)
+            .map_err(|_| STALE)?;
+        let rules = runtime
+            .loaded
+            .config
+            .permissions
+            .iter()
+            .cloned()
+            .chain(saved.iter().map(|approval| approval.to_rule()));
+        let fresh = PermissionEngine::new(
+            runtime.events.clone(),
+            rules,
+            runtime.permission_engine.mode(),
+        )
+        .map_err(|_| STALE)?;
+        let mut manual = false;
+        for target in ["bash_output list", &format!("bash_output {}", key.id)] {
+            if ctx
+                .permission_requester
+                .is_explicitly_denied(PermissionAction::Shell, target)
+            {
+                return Err(STALE);
+            }
+            for engine in [&fresh, runtime.permission_engine.as_ref()] {
+                match engine.evaluate(PermissionAction::Shell, target) {
+                    PermissionEffect::Deny => return Err(STALE),
+                    PermissionEffect::Ask => manual = true,
+                    PermissionEffect::Allow => {}
+                }
+            }
+        }
+        if manual {
+            return Ok(Update::Manual);
+        }
+        let entry = lookup(&ctx, key)?;
+        let row = snapshot(&entry);
+        if !row.can_stop() {
+            return Ok(Update::Stopped(row));
+        }
+        if !read {
+            return Ok(Update::Following(row, None));
+        }
+        let protected = reference_protection(runtime, &self.secret_store).map_err(|_| STALE)?;
+        let tail = output::read(&entry, &protected);
+        if ctx.cancel.is_cancelled() || !Arc::ptr_eq(&entry, &lookup(&ctx, key)?) {
+            return Err(STALE);
+        }
+        let row = snapshot(&entry);
+        if !row.can_stop() {
+            return Ok(Update::Stopped(row));
+        }
+        Ok(Update::Following(row, Some(tail)))
+    }
+
+    fn update_job_follow(&mut self, now: Instant, read: bool) {
+        let update = self.job_follow_update(read);
+        let Overlay::Jobs(menu) = &mut self.state.overlay else {
+            return;
+        };
+        menu.disarm();
+        menu.offset = usize::MAX;
+        menu.notice = None;
+        match update {
+            Ok(Update::Following(row, tail)) => {
+                menu.rows[menu.selected] = row;
+                if let Some(tail) = tail {
+                    menu.output = Some(tail);
+                }
+                menu.follow = Some(now.max(Instant::now()) + FOLLOW_INTERVAL);
+            }
+            Ok(Update::Stopped(row)) => {
+                menu.rows[menu.selected] = row;
+                menu.notice = Some("Follow stopped. F5 checks the final output.");
+            }
+            Ok(Update::Manual) => menu.notice = Some(MANUAL),
+            Err(_) => {
+                menu.rows.clear();
+                menu.selected = 0;
+                menu.output = None;
+                menu.notice = Some(STALE);
+                self.job_source = None;
+            }
+        }
+    }
+
+    pub(super) fn start_job_follow(&mut self, key: KeyEvent) -> bool {
+        let Overlay::Jobs(menu) = &self.state.overlay else {
+            return false;
+        };
+        if key.code != KeyCode::End
+            || !key.modifiers.is_empty()
+            || key.kind != KeyEventKind::Press
+            || !self.state.prompt_available()
+            || self.active_agent.is_some()
+            || menu.output.is_none()
+            || menu.pending.is_some()
+            || menu.confirm.is_some()
+            || !menu.row().is_some_and(Row::can_stop)
+        {
+            return false;
+        }
+        // Focus reporting is optional. Only a fresh key on this foreground
+        // dialog can opt in. Neither a repaint nor refocusing can restart it.
+        if menu.focused && menu.screen.is_some() && menu.follow.is_none() {
+            self.update_job_follow(Instant::now(), false);
+        }
+        true
+    }
+
+    pub(super) fn job_follow_deadline(&self) -> Option<Instant> {
+        let Overlay::Jobs(menu) = &self.state.overlay else {
+            return None;
+        };
+        menu.follow
+    }
+
+    pub(super) fn poll_job_follow(&mut self, now: Instant, size: Size) -> bool {
+        let Overlay::Jobs(menu) = &mut self.state.overlay else {
+            return false;
+        };
+        if menu.follow.is_none_or(|deadline| deadline > now) {
+            return false;
+        }
+        if menu.screen != Some(size) || !menu.focused {
+            menu.interrupt();
+            return true;
+        }
+        self.update_job_follow(now, true);
+        true
     }
 
     /// Down never probes for a shell under an Ask or Deny. Unapproved
@@ -482,6 +693,9 @@ impl Host {
     }
 
     pub(super) fn sync_jobs(&mut self) {
+        if !matches!(&self.state.overlay, Overlay::Jobs(menu) if menu.output.is_some()) {
+            self.job_source = None;
+        }
         if self.state.shell_turn.is_some()
             && !self.jobs_origin(self.session_id, self.state.shell_turn)
         {

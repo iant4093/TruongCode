@@ -95,10 +95,14 @@ impl Watch {
         }
     }
 
-    pub(in crate::tui) fn record(&mut self, save: Save) {
+    pub(in crate::tui) fn invalidate(&mut self) {
         if let Some(job) = &mut self.pending {
             job.stale = true;
         }
+    }
+
+    pub(in crate::tui) fn record(&mut self, save: Save) {
+        self.invalidate();
         self.local.retain(|setting| !save.changed(*setting));
         if !save.saved {
             // Keep the "active for this run" promise for each unsaved option.
@@ -156,7 +160,7 @@ impl Watch {
             || state.selection.active()
             || state.leader_at.is_some()
             || !matches!(&state.overlay, Overlay::None | Overlay::Transcript { .. })
-                && !matches!(&state.overlay, Overlay::Settings(menu) if menu.review.is_none())
+                && !matches!(&state.overlay, Overlay::Settings(menu) if menu.review.is_none() && menu.shortcuts.is_none())
         {
             return false;
         }

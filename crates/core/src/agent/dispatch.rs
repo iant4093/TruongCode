@@ -206,27 +206,38 @@ impl AgentRunner {
             });
         }
 
-        // join_all keeps the original call order and completed results. Stop
-        // drops pending calls independently, without also dropping the join
-        // for a write or rollback that has already reached a blocking worker.
-        future::join_all(calls.iter().map(|call| async move {
-            file_commit::interruptible(&self.config.cancel, async {
-                if repeated_failure(history,call) {
-                    self.error_outcome(call, "Skipped a call that failed three consecutive times with the same arguments. Inspect the previous errors, change the approach or report the blocker.".into())
+        // A typed cancellation stops this step as soon as it is returned.
+        // Keep each call's token independent of that signal: only pending
+        // calls are interrupted. A completed launch may own background work.
+        let stop = &self.config.cancel.child_token();
+        let work = calls.iter().map(|call| async move {
+            let mut context = self.step_context(assistant_id, call.call_id.clone(), mode, directory);
+            context.cancel = context.cancel.child_token();
+            let outcome = file_commit::interruptible(stop, &context.cancel, async {
+                if repeated_failure(history, call) {
+                    self.error_outcome(
+                        call,
+                        "Skipped a call that failed three consecutive times with the same arguments. \
+                         Inspect the previous errors, change the approach or report the blocker.".into(),
+                    )
                 } else {
-                    self.execute_one_call(assistant_id, call, active_tools, mode, directory).await
+                    self.execute_one_call(call, active_tools, directory, &context).await
                 }
-            }).await.unwrap_or_else(|| CallOutcome::cancelled(call))
-        })).await
+            }).await;
+            if outcome.as_ref().is_some_and(|result| result.cancelled) {
+                stop.cancel();
+            }
+            outcome.unwrap_or_else(|| CallOutcome::cancelled(call))
+        });
+        future::join_all(work).await
     }
 
     async fn execute_one_call(
         &self,
-        assistant_id: Uuid,
         call: &ParsedCall,
         active_tools: &[Arc<dyn Tool>],
-        mode: AgentMode,
         directory: &super::cwd::StepDirectory,
+        context: &ToolContext,
     ) -> CallOutcome {
         if let Some(error) = call.invalid_arguments_error() {
             let message = ToolError::InvalidArguments(error.to_owned()).to_string();
@@ -247,6 +258,7 @@ impl AgentRunner {
                 .iter()
                 .any(|tool| tool.name() == call.name)
             {
+                let mode = context.agent_mode;
                 let message = if mode == AgentMode::Build {
                     format!("Tool `{}` is unavailable for this model. Use the editing tools listed in this request.",call.name)
                 } else {
@@ -297,17 +309,15 @@ impl AgentRunner {
                 return self.error_outcome(call,"Saved working directory unavailable. Use cd with path=null or an absolute workspace directory.".into());
             }
         }
-        let context = self.step_context(assistant_id, call.call_id.clone(), mode, directory);
-
         let execute = async {
             // A tool waiting on another call's mutation lock is not yet working.
             let run = |args| async {
                 let _resource = self.active_children.executing(context.session_id);
                 if mcp_media != crate::ToolMediaSupport::default() {
-                    tool.execute_with_native_media(args, &context, mcp_media)
+                    tool.execute_with_native_media(args, context, mcp_media)
                         .await
                 } else {
-                    tool.execute(args, &context).await
+                    tool.execute(args, context).await
                 }
             };
             if tool.is_read_only() {

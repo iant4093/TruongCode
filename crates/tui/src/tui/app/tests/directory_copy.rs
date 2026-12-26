@@ -98,10 +98,12 @@ async fn absolute_directory_copy_requires_a_complete_visible_path_and_one_physic
     let provider = MockAnthropic::start().await;
     let (f, mut host) = fixture(&provider).await;
     open(&mut host).await;
+    assert!(host.awaiting_confirmation_frame());
     let path = host.runtime.workspace_root.join(NAME);
     assert_eq!(press(&mut host, confirm()), None);
     assert_eq!(press(&mut host, enter()), None);
     let small = draw(&mut host, 35, 20);
+    assert!(host.awaiting_confirmation_frame());
     assert!(
         small.contains("Enlarge") && !small.contains(NAME),
         "{small}"
@@ -111,6 +113,7 @@ async fn absolute_directory_copy_requires_a_complete_visible_path_and_one_physic
     assert!(narrow.contains("Enlarge") && !narrow.contains(NAME));
     assert_eq!(press(&mut host, confirm()), None);
     let frame = draw(&mut host, 236, 24);
+    assert!(!host.awaiting_confirmation_frame());
     for required in [
         "Copy working directory",
         "Absolute path",
@@ -141,6 +144,38 @@ async fn absolute_directory_copy_requires_a_complete_visible_path_and_one_physic
         f.read_workspace_file(&format!("{NAME}/keep.txt")),
         "UNREAD_FILE"
     );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn unreported_geometry_change_needs_a_new_path_review_before_confirmation() {
+    let provider = MockAnthropic::start().await;
+    let (_f, mut host) = fixture(&provider).await;
+    open(&mut host).await;
+    for (width, height) in [(108, 22), (109, 21), (31, 8)] {
+        assert!(draw(&mut host, 108, 21).contains("Ctrl+Y Copy path"));
+        let Overlay::DirectoryCopy(review) = &mut host.state.overlay else {
+            panic!("missing directory preview")
+        };
+        review.check_screen(ratatui::layout::Size::new(width, height));
+        // Returning to the old size without a repaint cannot restore the review.
+        review.check_screen(ratatui::layout::Size::new(108, 21));
+        assert!(host.awaiting_confirmation_frame());
+        assert_eq!(press(&mut host, confirm()), None);
+        assert_eq!(host.state.composer.text(), CMD);
+    }
+    assert!(draw(&mut host, 108, 21).contains("Ctrl+Y Copy path"));
+    let Overlay::DirectoryCopy(review) = &mut host.state.overlay else {
+        panic!("missing directory preview")
+    };
+    review.check_screen(ratatui::layout::Size::new(108, 21));
+    let id = press(&mut host, confirm()).unwrap();
+    assert_eq!(
+        commit(&mut host, confirm(), id).await.as_deref(),
+        host.runtime.workspace_root.join(NAME).to_str()
+    );
+    private(&host);
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
@@ -179,6 +214,7 @@ async fn cancellation_resize_duplicate_keys_and_paste_cannot_redeem_an_old_ticke
         "duplicate",
         "esc",
         "focus",
+        "refocus",
         "resize",
         "repeat",
         "repaint",
@@ -198,6 +234,9 @@ async fn cancellation_resize_duplicate_keys_and_paste_cannot_redeem_an_old_ticke
             "esc" => host_key_plain(&mut host, KeyCode::Esc).await,
             "focus" => {
                 host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "refocus" => {
+                host.handle_terminal_event(Event::FocusGained).await;
             }
             "resize" => {
                 host.handle_terminal_event(Event::Resize(108, 21)).await;

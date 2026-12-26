@@ -4,9 +4,11 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::{
+    local_context::file as identity,
     runtime::canonicalize_workspace,
     tui::{app::workspace_host::directory_id, workspace::DirectoryId},
 };
@@ -22,6 +24,36 @@ pub(in crate::tui) struct Destination {
     data: PathBuf,
     identity: DirectoryId,
     folder_id: Option<DirectoryId>,
+}
+
+// Retain only the identity of the successful write and its live handle,
+// so replacing a path cannot reuse the original file identifier.
+#[derive(Clone)]
+pub(in crate::tui) struct Saved {
+    path: PathBuf,
+    file: Arc<fs::File>,
+    stamp: identity::Stamp,
+}
+
+impl PartialEq for Saved {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.stamp == other.stamp && Arc::ptr_eq(&self.file, &other.file)
+    }
+}
+
+impl Eq for Saved {}
+
+impl Saved {
+    pub(in crate::tui) fn current(
+        &self,
+        configured: &Path,
+        destination: &Destination,
+        shown: &Path,
+    ) -> bool {
+        shown == self.path
+            && Destination::capture(configured).as_ref() == Ok(destination)
+            && identity::verify(shown, &self.file, self.stamp).is_ok()
+    }
 }
 
 fn check_directory(path: &Path) -> Result<(), &'static str> {
@@ -106,7 +138,7 @@ impl Destination {
         configured: &Path,
         name: &str,
         text: &str,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Option<Saved>, &'static str> {
         self.check(configured, name)?;
         let folder = self.folder();
         if self.folder_id.is_none() {
@@ -136,8 +168,18 @@ impl Destination {
         self.check(configured, name)?;
         // Unlike the explicit CLI overwrite command, this must fail even
         // when another writer wins the race after the final metadata check.
-        file.persist_noclobber(&target)
+        let file = file
+            .persist_noclobber(&target)
             .map_err(|e| conflict(e.error.kind()))?;
-        Ok(())
+        // The file is already saved. A failed identity check can withhold
+        // the copy shortcut but must never suggest the write failed.
+        let stamp = identity::stamp(&target, false).ok().filter(|stamp| {
+            stamp.length == text.len() as u64 && identity::verify(&target, &file, *stamp).is_ok()
+        });
+        Ok(stamp.map(|stamp| Saved {
+            path: target,
+            file: Arc::new(file),
+            stamp,
+        }))
     }
 }

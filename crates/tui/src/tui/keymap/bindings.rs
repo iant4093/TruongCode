@@ -1,5 +1,6 @@
 //! A binding is one physical accelerator or one key after the leader.
 //! There are no macros, arbitrary shell commands, or synthetic text events.
+use super::Action;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as Mods};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +70,7 @@ impl Stroke {
         }
         let code = match key {
             "tab" => KeyCode::Tab,
+            "enter" | "return" => KeyCode::Enter,
             "home" => KeyCode::Home,
             "end" => KeyCode::End,
             "backspace" => KeyCode::Backspace,
@@ -93,24 +95,32 @@ impl Stroke {
             }
         };
         if chord.is_some() {
-            if !mods.is_empty() || !matches!(code, KeyCode::Char(_) | KeyCode::Tab) {
+            if !mods.is_empty()
+                || !matches!(
+                    code,
+                    KeyCode::Char(_)
+                        | KeyCode::Tab
+                        | KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Up
+                        | KeyCode::Down
+                )
+            {
                 return None;
             }
         } else {
             match code {
-                KeyCode::Char(_)
-                | KeyCode::Backspace
-                | KeyCode::Delete
-                | KeyCode::Left
-                | KeyCode::Right
-                | KeyCode::Up
-                | KeyCode::Down
-                    if !(mods - Mods::SHIFT).intersects(Mods::CONTROL | Mods::ALT) =>
-                {
+                KeyCode::Char(_) if !(mods - Mods::SHIFT).intersects(Mods::CONTROL | Mods::ALT) => {
                     return None
                 }
+                KeyCode::Enter if !matches!(mods, Mods::SHIFT | Mods::CONTROL | Mods::ALT) => {
+                    return None
+                }
+                // Up and Down are context-dependent history and activity keys.
+                KeyCode::Up | KeyCode::Down if mods.is_empty() => return None,
                 // Interruption, flow control, paste, suspend and the command
                 // menu must never turn into a configurable action.
+                KeyCode::Char('j') if mods == Mods::CONTROL => {}
                 KeyCode::Char('c' | 'p' | 'v' | 's' | 'q' | 'z' | 'b' | 'h' | 'i' | 'j' | 'm')
                     if mods.contains(Mods::CONTROL) =>
                 {
@@ -125,6 +135,40 @@ impl Stroke {
             code,
             mods,
         })
+    }
+
+    // Labels are for display. Only round-trip exact, representable
+    // physical strokes through the same parser used at startup.
+    pub(super) fn token(self) -> Option<String> {
+        let mut token = self.label("").trim().to_ascii_lowercase();
+        if token.ends_with(',') {
+            token.pop();
+            token.push_str("comma");
+        }
+        if self.leader {
+            token.insert_str(0, "<leader>");
+        }
+        (Self::parse(&token)? == self).then_some(token)
+    }
+
+    // Permit plain editing keys only within the editor. They must never
+    // switch chats, move focus out of the prompt or become a prefix.
+    pub(super) fn accepted_by(self, action: Action) -> bool {
+        match self.code {
+            KeyCode::Enter => action == Action::Newline,
+            KeyCode::Char('j') if self.mods == Mods::CONTROL => action == Action::Newline,
+            KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+                if !self.leader && (self.mods - Mods::SHIFT).is_empty() =>
+            {
+                action.editor()
+            }
+            _ => true,
+        }
     }
 
     pub(super) fn reserved(self) -> bool {

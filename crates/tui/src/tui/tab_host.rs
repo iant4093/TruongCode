@@ -100,7 +100,7 @@ impl Host {
 
     // Resolve the displayed owner and destination on both halves of a
     // click. A wheel, hover or interrupted release never reads storage.
-    fn picker_revision(&self, id: Uuid, closed: bool) -> Option<(i64, u64)> {
+    pub(super) fn picker_revision(&self, id: Uuid, closed: bool) -> Option<(i64, u64)> {
         if self.active_preview.is_some()
             || self.active_excerpt.is_some()
             || self.job_review.is_some()
@@ -118,6 +118,10 @@ impl Host {
         let owner = self.current_tab_row(tabs.find(self.session_id)?, &guard)?;
         if !self.foreground_owner_matches(&owner) || !guard.safe(&owner.title) {
             return None;
+        }
+        if matches!(self.state.overlay, Overlay::Sessions { .. }) {
+            self.checked_manager_row(id, &owner, &guard)?;
+            return (repo.saved_search_revision().ok()? == revision).then_some(revision);
         }
         let target = tabs.entries(closed).find(|tab| tab.id == id)?;
         let row = self.current_tab_row(target, &guard)?;
@@ -160,11 +164,17 @@ impl Host {
                     self.state.tabs.button_barrier = true;
                 }
             }
-            Up(Left)
-                if pressed.is_some_and(|(start, revision)| {
-                    start == point && self.picker_revision(id, closed) == Some(revision)
-                }) =>
-            {
+            Up(Left) if pressed.is_some() => {
+                let Some((_, revision)) = pressed.filter(|(start, revision)| {
+                    *start == point && self.picker_revision(id, closed) == Some(*revision)
+                }) else {
+                    return true;
+                };
+                if matches!(self.state.overlay, Overlay::Sessions { .. }) {
+                    self.visit_manager_row(id, revision);
+                    self.state.tabs.button_barrier = true;
+                    return true;
+                }
                 let action = if closed {
                     TabAction::Restore(id)
                 } else {
@@ -345,7 +355,7 @@ impl Host {
         }
         let tabs = &self.state.tabs;
         match gesture.button {
-            Button::New => {}
+            Button::New | Button::Search => {}
             Button::Closed => {
                 let access = Access {
                     base: self.runtime.permission_requester.clone(),

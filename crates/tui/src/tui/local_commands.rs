@@ -451,11 +451,12 @@ impl Host {
             model
         };
         let message = format!(
-            "{} · {} · {}\n{model}\n{}\n/status history · inspect steps and jump to replies",
+            "{} · {} · {}\n{model}\n{}{}\n/status history · inspect steps and jump to replies",
             self.session_id,
             self.state.mode.as_str(),
             self.state.active_agent.as_deref().unwrap_or("default"),
             self.state.usage_details(),
+            self.mcp_status_summary(),
         );
         self.state.follow_latest();
         self.state.selected_tool = None;

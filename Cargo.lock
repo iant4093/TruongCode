@@ -3949,6 +3949,7 @@ dependencies = [
  "blake3",
  "eventsource-stream",
  "futures",
+ "httpdate",
  "opencode-core",
  "opencode-storage",
  "reqwest",

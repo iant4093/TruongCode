@@ -545,6 +545,302 @@ async fn preview_output(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn jobs_home_and_end_navigate_the_checked_tail_and_follow_needs_a_fresh_press() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    for index in 0..60 {
+        entry.append_output(format!("VISIBLE_ROW_{index:02}\n").as_bytes());
+    }
+    preview_output(&mut host).await;
+    let tail = screen(&mut host);
+    assert!(tail.contains("VISIBLE_ROW_59") && !tail.contains("VISIBLE_ROW_00"));
+    key(&mut host, KeyCode::Home).await;
+    key(&mut host, KeyCode::End).await; // queued before Home was painted
+    let top = screen(&mut host);
+    assert!(
+        top.contains("VISIBLE_ROW_00") && !top.contains("VISIBLE_ROW_59"),
+        "{top}"
+    );
+    assert!(top.contains("End follow") && !top.contains("Following output"));
+    key(&mut host, KeyCode::End).await;
+    let following = screen(&mut host);
+    assert!(following.contains("VISIBLE_ROW_59") && !following.contains("VISIBLE_ROW_00"));
+    assert!(following.contains("Following output") && !following.contains("o Copy page"));
+    key(&mut host, KeyCode::Up).await;
+    let paused = screen(&mut host);
+    assert!(!paused.contains("Following output") && paused.contains("o Copy page"));
+    assert!(host.job_review.is_none() && !entry.notice_claimed());
+    assert!(provider.turn_requests().is_empty());
+    finish(&entry);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_follow_reads_one_filtered_snapshot_per_second_and_pauses_before_copy() {
+    use crossterm::event::KeyEventKind;
+    use opencode_integrations::env_secrets::EnvSecretScope;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    preview_output(&mut host).await;
+    key(&mut host, KeyCode::End).await;
+    assert!(host.job_follow_deadline().is_none());
+    assert!(screen(&mut host).contains("No output captured yet."));
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::End,
+            KeyModifiers::NONE,
+            kind,
+        )))
+        .await;
+        assert!(host.job_follow_deadline().is_none());
+    }
+    let start = Instant::now();
+    key(&mut host, KeyCode::End).await;
+    let due = host.job_follow_deadline().unwrap();
+    assert!(due >= start + Duration::from_secs(1));
+    let size = ratatui::layout::Size::new(104, 26);
+    assert!(screen(&mut host).contains("Following output"));
+    key(&mut host, KeyCode::End).await;
+    assert_eq!(host.job_follow_deadline(), Some(due));
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "ROTATED_KEY",
+            "fresh-value",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    entry
+        .append_output(b"VISIBLE_LATE_LINE\nsensitiveFlag\nfresh-value\n\x1b[31mCOLOR\nINCOMPLETE");
+    assert!(!host.poll_job_follow(due - Duration::from_millis(1), size));
+    assert!(!screen(&mut host).contains("VISIBLE_LATE_LINE"));
+    assert!(host.poll_job_follow(due, size));
+    let shown = screen(&mut host);
+    assert!(
+        shown.contains("VISIBLE_LATE_LINE") && shown.contains("[line hidden]"),
+        "{shown}"
+    );
+    for hidden in [
+        "fresh-value",
+        "sensitiveFlag",
+        "INCOMPLETE",
+        "COLOR",
+        "o Copy page",
+    ] {
+        assert!(!shown.contains(hidden), "{hidden}");
+    }
+    assert!(host.job_follow_deadline().unwrap() >= due + Duration::from_secs(1));
+    assert!(!host.poll_job_follow(due, size));
+    key(&mut host, KeyCode::Char('o')).await;
+    key(&mut host, KeyCode::Char('o')).await;
+    assert!(host.job_review.is_none() && host.job_follow_deadline().is_none());
+    assert!(screen(&mut host).contains("Paused. Review"));
+    key(&mut host, KeyCode::Char('o')).await;
+    let decision = copy_decision(&mut host).await;
+    let copied = capture_copy(&mut host, decision).await.unwrap();
+    assert!(copied.contains("VISIBLE_LATE_LINE"));
+    assert!(!copied.contains("fresh-value") && !copied.contains("INCOMPLETE"));
+    assert!(provider.turn_requests().is_empty() && !entry.notice_claimed());
+    finish(&entry);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_follow_never_inherits_one_shot_consent_or_requests_it_again() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config("auto_resume=false\n[permissions]\nshell=\"ask\"\n");
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    entry.append_output(b"original snapshot\n");
+    let target = format!("bash_output {}", entry.id());
+    submit_draft(&mut host, "/jobs").await;
+    consent(&mut host, "bash_output list", 'y').await;
+    consent(&mut host, &target, 'y').await;
+    settle(&mut host).await;
+    screen(&mut host);
+    key(&mut host, KeyCode::Enter).await;
+    consent(&mut host, &target, 'y').await;
+    settle(&mut host).await;
+    assert!(screen(&mut host).contains("original snapshot"));
+    entry.append_output(b"requires approval\n");
+    key(&mut host, KeyCode::End).await;
+    let manual = screen(&mut host);
+    assert!(
+        manual.contains("Manual refresh only") && !manual.contains("requires approval"),
+        "{manual}"
+    );
+    assert!(
+        host.job_follow_deadline().is_none()
+            && host.job_review.is_none()
+            && host.state.pending_permission.is_none()
+    );
+    key(&mut host, KeyCode::F(5)).await;
+    consent(&mut host, &target, 'y').await;
+    settle(&mut host).await;
+    assert!(screen(&mut host).contains("requires approval"));
+    assert!(provider.turn_requests().is_empty() && !entry.notice_claimed());
+    finish(&entry);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_follow_rejects_late_output_after_owner_policy_focus_and_layout_changes() {
+    use opencode_core::{PermissionAction, PermissionEffect, PermissionRule, PermissionScope};
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "session",
+        "workspace",
+        "archive",
+        "model",
+        "agent",
+        "turn",
+        "requester",
+        "identity",
+        "claimed",
+        "project",
+        "list",
+        "saved-id",
+        "secret",
+        "stop",
+        "done",
+        "paste",
+        "focus",
+        "resize",
+        "missed-resize",
+        "hidden",
+        "permission",
+        "close",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config(ALLOW);
+        let mut host = test_host(&fixture).await;
+        let entry = register(host.session_id, host.runtime.workspace_root.clone());
+        entry.append_output(b"FIRST_OUTPUT\n");
+        preview_output(&mut host).await;
+        screen(&mut host);
+        key(&mut host, KeyCode::End).await;
+        let due = host.job_follow_deadline().unwrap();
+        assert!(screen(&mut host).contains("Following output"));
+        let mut size = ratatui::layout::Size::new(104, 26);
+        match case {
+            "session" => host.state.session_id = Some(Uuid::new_v4()),
+            "workspace" => host.state.workspace_root.push("moved"),
+            "archive" => host
+                .runtime
+                .repository
+                .set_session_archived(host.session_id, true)
+                .unwrap(),
+            "model" => host.state.model_id = "other".into(),
+            "agent" => host.state.active_agent = Some("other".into()),
+            "turn" => host.active_job = Some(123),
+            "requester" => {
+                let mut cfg = host.runner.config().clone();
+                host.runtime.permission_requester =
+                    Arc::new(opencode_core::agent::AllowAllPermissionRequester);
+                cfg.permission_requester = host.runtime.permission_requester.clone();
+                host.runner = AgentRunner::new(cfg);
+            }
+            "identity" => {
+                let Overlay::Jobs(menu) = &mut host.state.overlay else {
+                    unreachable!()
+                };
+                menu.rows[0].key.notification = Uuid::new_v4();
+            }
+            "claimed" => assert!(entry.claim_notice()),
+            "project" => std::fs::write(
+                &fixture.paths.project_config,
+                "[permissions]\nshell=\"deny\"\n",
+            )
+            .unwrap(),
+            "list" => host
+                .runtime
+                .permission_engine
+                .add_rule(PermissionRule {
+                    action: PermissionAction::Shell,
+                    pattern: "bash_output list".into(),
+                    effect: PermissionEffect::Deny,
+                    scope: PermissionScope::Project,
+                })
+                .unwrap(),
+            "saved-id" => {
+                host.runtime
+                    .repository
+                    .upsert_approval(
+                        &host.runtime.workspace_key,
+                        PermissionAction::Shell,
+                        &format!("bash_output {}", entry.id()),
+                        PermissionEffect::Deny,
+                    )
+                    .unwrap();
+            }
+            "secret" => std::fs::write(&fixture.paths.auth_file, "invalid toml").unwrap(),
+            "stop" => assert!(entry.request_kill(KillReason::Killed)),
+            "done" => {
+                entry.finish(ShellCompletion {
+                    status: ShellStatus::Exited,
+                    exit_code: Some(0),
+                    signal: None,
+                    completed_at: opencode_core::now_millis(),
+                });
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("End".into())).await;
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+                screen(&mut host);
+                key(&mut host, KeyCode::End).await;
+                assert!(host.job_follow_deadline().is_none());
+                host.handle_terminal_event(Event::FocusGained).await;
+            }
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(101, 23)).await;
+            }
+            "missed-resize" => size.width += 1,
+            "hidden" => {
+                assert!(fork_picker::draw(&mut host, 36, 7).contains("Enlarge"));
+            }
+            "permission" => host
+                .state
+                .present_permission(opencode_core::PermissionRequest {
+                    id: Uuid::new_v4(),
+                    session_id: host.session_id,
+                    action: PermissionAction::Read,
+                    target: "pending".into(),
+                    description: None,
+                }),
+            "close" => key(&mut host, KeyCode::Esc).await,
+            _ => unreachable!(),
+        }
+        entry.append_output(b"UNREVIEWED_LATE_LINE\n");
+        host.poll_job_follow(due, size);
+        assert!(host.job_follow_deadline().is_none(), "{case}");
+        assert!(host.job_review.is_none(), "{case}");
+        let frame = screen(&mut host);
+        assert!(
+            !frame.contains("UNREVIEWED_LATE_LINE") && !frame.contains("Following output"),
+            "{case}: {frame}"
+        );
+        if matches!(case, "stop" | "done") {
+            assert!(
+                frame.contains("Follow stopped.") && !entry.notice_claimed(),
+                "{case}"
+            );
+        }
+        finish(&entry);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn jobs_copy_only_the_visible_filtered_page_once_after_rendering() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

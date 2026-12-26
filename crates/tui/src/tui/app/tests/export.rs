@@ -54,6 +54,250 @@ fn armed_save(host: &mut Host) -> Effect {
 }
 
 #[tokio::test]
+async fn saved_export_advertises_copy_only_in_a_complete_success_frame() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    conversation(&mut host);
+    submit_draft(&mut host, "/export").await;
+    assert!(!draw(&mut host, 112, 28).contains("C copy path"));
+    review(&mut host).await;
+    assert!(!draw(&mut host, 112, 28).contains("C copy path"));
+    save(&mut host).await;
+    assert!(matches!(dialog(&host).phase, Phase::Saved));
+    assert!(host.awaiting_confirmation_frame());
+    let clipped = draw(&mut host, 32, 7);
+    assert!(!clipped.contains("C copy path"));
+    assert!(host.awaiting_confirmation_frame());
+    let frame = draw(&mut host, 112, 28);
+    assert!(
+        frame.contains("C copy path") && frame.contains("Enter or Esc to close"),
+        "{frame}"
+    );
+    assert!(!host.awaiting_confirmation_frame());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(host.state.overlay.is_none());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_export_path_copy_is_one_shot_and_never_uses_the_draft_or_transcript() {
+    let provider = MockAnthropic::start().await;
+    for clipboard_error in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        conversation(&mut host);
+        host.state.composer.set_text("my draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        workspace_shortcut(&mut host, 'x').await;
+        host_type(&mut host, "Résumé_notes").await;
+        let path = dialog(&host).shown_path();
+        let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+        let never = async |_: &str| -> std::io::Result<&'static str> { panic!("unreviewed path") };
+        assert!(!host.copy_export_path(key, never).await);
+        review(&mut host).await;
+        draw(&mut host, 112, 28);
+        assert!(!host.copy_export_path(key, never).await);
+        save(&mut host).await;
+        assert!(host.copy_export_path(key, never).await);
+        assert!(draw(&mut host, 112, 28).contains("C copy path"));
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            assert!(host.copy_export_path(KeyEvent { kind, ..key }, never).await);
+        }
+        assert!(
+            !host
+                .copy_export_path(
+                    KeyEvent {
+                        modifiers: KeyModifiers::CONTROL,
+                        ..key
+                    },
+                    never
+                )
+                .await
+        );
+        let before = fs::read(&path).unwrap();
+        let mut copied = None;
+        assert!(
+            host.copy_export_path(key, async |text| {
+                assert!(copied.replace(text.to_owned()).is_none());
+                if clipboard_error {
+                    Err(std::io::Error::other("PRIVATE backend failure"))
+                } else {
+                    Ok("Copied to clipboard.")
+                }
+            })
+            .await
+        );
+        assert_eq!(copied.as_deref(), path.to_str());
+        let shown = draw(&mut host, 112, 28);
+        assert!(
+            shown.contains(if clipboard_error {
+                "Clipboard unavailable"
+            } else {
+                "Path copied"
+            }),
+            "{shown}"
+        );
+        assert!(!shown.contains("PRIVATE") && !shown.contains("C copy path"));
+        assert!(host.copy_export_path(key, never).await);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "my draft");
+        assert_eq!(host.state.composer.cursor(), cursor);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_export_path_rejects_stale_files_owners_and_interrupted_reviews() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "moved",
+        "replaced",
+        "changed",
+        "folder",
+        "hard-link",
+        "mismatched-name",
+        "late-secret",
+        "sensitive-name",
+        "archive",
+        "busy",
+        "editor",
+        "permission",
+        "workspace",
+        "owner",
+        "paste",
+        "focus",
+        "focus-regained",
+        "resize",
+        "missed-resize",
+        "clipped",
+        #[cfg(unix)]
+        "symlink",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        conversation(&mut host);
+        submit_draft(&mut host, "/export").await;
+        host_type(
+            &mut host,
+            if case == "sensitive-name" {
+                "api_token"
+            } else {
+                "reviewed_notes"
+            },
+        )
+        .await;
+        review(&mut host).await;
+        draw(&mut host, 112, 28);
+        save(&mut host).await;
+        let path = dialog(&host).shown_path();
+        assert!(path.exists());
+        let shown = draw(&mut host, 112, 28);
+        assert_eq!(
+            shown.contains("C copy path"),
+            case != "sensitive-name",
+            "{case}"
+        );
+        let folder = path.parent().unwrap();
+        let moved = folder.join("moved.md");
+        match case {
+            "moved" => fs::rename(&path, moved).unwrap(),
+            "replaced" => {
+                fs::rename(&path, &moved).unwrap();
+                fs::copy(moved, &path).unwrap();
+            }
+            "changed" => fs::write(&path, "replaced").unwrap(),
+            "folder" => {
+                let old = folder.with_file_name("old");
+                // Windows can reject moving a directory with an open child.
+                // Put the same file back at the same path under a new parent.
+                let staged = folder.with_file_name("staged.md");
+                fs::rename(&path, &staged).unwrap();
+                fs::rename(folder, &old).unwrap();
+                fs::create_dir(folder).unwrap();
+                fs::rename(staged, &path).unwrap();
+            }
+            "hard-link" => fs::hard_link(&path, moved).unwrap(),
+            #[cfg(unix)]
+            "symlink" => {
+                fs::rename(&path, &moved).unwrap();
+                std::os::unix::fs::symlink(moved, &path).unwrap();
+            }
+            "mismatched-name" => {
+                let Overlay::Export(menu) = &mut host.state.overlay else {
+                    unreachable!()
+                };
+                menu.stem = "changed".into();
+            }
+            "late-secret" => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "EXPORT_VALUE",
+                        "reviewed_notes",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            "archive" => host
+                .runtime
+                .repository
+                .set_session_archived(host.session_id, true)
+                .unwrap(),
+            "busy" => host.state.busy = true,
+            "editor" => host.terminal_action = Some(TerminalAction::Editor { slash: false }),
+            "permission" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: host.session_id,
+                action: PermissionAction::Read,
+                target: "pending".into(),
+                description: None,
+            }),
+            "workspace" => host.state.workspace_root = fixture.workspace.join("moved"),
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("c".into())).await;
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+                assert!(!draw(&mut host, 112, 28).contains("C copy path"));
+            }
+            "focus-regained" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+                assert!(!draw(&mut host, 112, 28).contains("C copy path"));
+                host.handle_terminal_event(Event::FocusGained).await;
+                assert!(host.awaiting_confirmation_frame());
+            }
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(100, 25)).await;
+            }
+            "missed-resize" => {
+                let Overlay::Export(menu) = &mut host.state.overlay else {
+                    unreachable!()
+                };
+                menu.check_screen(ratatui::layout::Size::new(113, 28));
+                assert!(host.awaiting_confirmation_frame());
+            }
+            "clipped" => {
+                assert!(!draw(&mut host, 28, 6).contains("C copy path"));
+            }
+            "sensitive-name" => {}
+            _ => unreachable!(),
+        }
+        let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+        host.copy_export_path(key, async |_| panic!("copied on {case}"))
+            .await;
+        assert!(host.state.composer.is_empty(), "{case}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn export_requires_a_visible_choice_and_distinct_confirmation_and_keeps_drafts() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);
@@ -435,7 +679,10 @@ fn destinations_refuse_overwrites_swaps_and_links() {
     let mut destination = Destination::capture(&base).unwrap();
     assert!(destination.write(&base, "../out.md", "never").is_err());
     assert!(destination.write(&base, "override.toml", "never").is_err());
-    destination.write(&base, "notes.md", "first").unwrap();
+    assert!(destination
+        .write(&base, "notes.md", "first")
+        .unwrap()
+        .is_some());
     assert!(destination.write(&base, "notes.md", "second").is_err());
     let folder = destination.folder();
     assert_eq!(

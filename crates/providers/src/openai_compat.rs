@@ -1500,7 +1500,8 @@ struct ResponseState {
     // The agent uses the same tool registry for definitions and dispatch.
     // Do not infer that a pending operation succeeded from a bare [DONE].
     tools_requested: bool,
-    malformed_tool_delta: bool,
+    chat_failure: Option<&'static str>,
+    paused: bool,
     finish_reason: Option<String>,
     conflicting_finish: bool,
     late_content: bool,
@@ -1537,7 +1538,8 @@ impl ResponseState {
             chat_billing: None,
             direct_chat: None,
             tools_requested: false,
-            malformed_tool_delta: false,
+            chat_failure: None,
+            paused: false,
             finish_reason: None,
             conflicting_finish: false,
             late_content: false,
@@ -1746,6 +1748,16 @@ impl ResponseState {
         }
     }
 
+    fn private_chat_error(&self, value: &Value) -> bool {
+        // A mixed error event may contain private tool arguments or nested
+        // choice errors. Never use that envelope as the diagnostic excerpt.
+        self.private_errors
+            || (self.chat_billing.is_some() && value.get("usage").is_some())
+            || value.get("choices").is_some_and(|choices| {
+                !choices.is_null() && !choices.as_array().is_some_and(Vec::is_empty)
+            })
+    }
+
     fn handle_event(&mut self, event_name: &str, payload: &str) {
         let trimmed = payload.trim();
         if let Some(decoder) = self.interactions.as_mut() {
@@ -1762,8 +1774,7 @@ impl ResponseState {
                         .extend(decoder.error_usage(&value).into_iter().map(Ok));
                 } else {
                     self.observe_chat_usage(&value);
-                    self.private_errors |=
-                        self.chat_billing.is_some() && value.get("usage").is_some();
+                    self.private_errors = self.private_chat_error(&value);
                 }
             } else if self.chat_billing.is_some() {
                 // Malformed billing envelopes can still contain private details.
@@ -1861,8 +1872,7 @@ impl ResponseState {
         };
         self.observe_chat_usage(value);
         if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
-            if self.private_errors || (self.chat_billing.is_some() && object.contains_key("usage"))
-            {
+            if self.private_chat_error(value) {
                 self.fail_stream("Chat provider returned an error event".into());
                 return;
             }
@@ -1875,7 +1885,7 @@ impl ResponseState {
             self.fail_stream(message);
             return;
         }
-        if self.malformed_tool_delta {
+        if self.chat_failure.is_some() {
             // Keep draining usage and charge snapshots without accepting
             // further tool arguments, visible content or private replay.
             return;
@@ -1883,11 +1893,28 @@ impl ResponseState {
         if let Some(ChatCapture::OpenRouter(capture)) = &mut self.capture {
             capture.annotations(value, self.finish_reason.is_some());
         }
-        let Some(choices) = object.get("choices").and_then(Value::as_array) else {
+        let Some(choices) = object.get("choices").filter(|v| !v.is_null()) else {
             return;
         };
-        let Some(choice) = choices.first().and_then(Value::as_object) else {
-            // Usage-only chunks carry an empty `choices` array.
+        // A request asks for one answer. Tool indexes are local to that
+        // choice, so combining deltas from alternatives could assemble an
+        // executable call that no single choice ever made. Check every
+        // frame, including those before the first call and after its finish.
+        let choice = match choices.as_array().map(Vec::as_slice) {
+            // Usage-only chunks carry an empty choices array.
+            Some([]) => return,
+            Some([choice])
+                if (choice["index"].is_null() || choice["index"] == 0)
+                    && choice["error"].is_null()
+                    && (choice["delta"].is_null() || choice["delta"].is_object())
+                    && choice["delta"]["error"].is_null() =>
+            {
+                choice.as_object()
+            }
+            _ => None,
+        };
+        let Some(choice) = choice else {
+            self.reject_chat("Chat provider did not return a single valid choice.");
             return;
         };
         // A late identity conflict can invalidate an entire frame after
@@ -1899,7 +1926,7 @@ impl ResponseState {
             && self.finish_reason.as_deref().is_some_and(|reason| {
                 matches!(crate::interruption(reason), Ok(None)) && self.unbound_tool().is_some()
             });
-        if self.terminal || self.malformed_tool_delta || unfinished {
+        if self.terminal || self.chat_failure.is_some() || unfinished {
             let pending = self.queue.split_off(start);
             self.queue.extend(pending.into_iter().filter(|item| {
                 matches!(
@@ -1917,6 +1944,14 @@ impl ResponseState {
     }
 
     fn handle_choice(&mut self, choice: &serde_json::Map<String, Value>) {
+        // A proxy may normalize a paused native answer to "tool_calls".
+        // Keep text-only pauses compatible but never authorize a pending call.
+        self.paused |= ["finish_reason", "native_finish_reason"].iter().any(|key| {
+            choice
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("pause_turn"))
+        });
         // Account for trailing usage even after a failure, but do not add
         // content or accept a new tool after a terminal marker.
         if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
@@ -2090,7 +2125,7 @@ impl ResponseState {
             let start = self.queue.len();
             for (position, item) in tool_calls.iter().enumerate() {
                 self.handle_tool_call_delta(item, position, batch_len);
-                if self.terminal || self.malformed_tool_delta {
+                if self.terminal || self.chat_failure.is_some() {
                     return;
                 }
             }
@@ -2121,7 +2156,11 @@ impl ResponseState {
     }
 
     fn reject_tool_delta(&mut self) {
-        self.malformed_tool_delta = true;
+        self.reject_chat("Chat provider sent a malformed tool call delta.");
+    }
+
+    fn reject_chat(&mut self, message: &'static str) {
+        self.chat_failure = Some(message);
         self.private_errors = true;
         self.capture = None;
         self.google = None;
@@ -2287,8 +2326,8 @@ impl ResponseState {
             self.fail_stream("Responses stream ended without a terminal response".into());
             return;
         }
-        if self.malformed_tool_delta {
-            self.fail_stream("Chat provider sent a malformed tool call delta.".into());
+        if let Some(message) = self.chat_failure {
+            self.fail_stream(message.into());
             return;
         }
         if self.conflicting_finish {
@@ -2301,11 +2340,14 @@ impl ResponseState {
         }
         // [DONE] closes the SSE connection. It cannot confirm a pending
         // tool call or authorize replay of an unfinished assistant turn.
-        let pending_operation =
-            self.tools_requested && self.tools.values().any(PendingToolCall::has_payload);
+        let pending_operation = self.tools.values().any(PendingToolCall::has_payload);
+        if self.paused && pending_operation {
+            self.fail_stream("Chat provider paused before completing the tool call.".into());
+            return;
+        }
         if (self.direct_chat.is_some()
             || self.native_chat == Some(PrivateHistory::Mistral)
-            || pending_operation)
+            || (self.tools_requested && pending_operation))
             && self.finish_reason.is_none()
         {
             let reason = if self.native_chat == Some(PrivateHistory::Mistral) {
@@ -2377,7 +2419,7 @@ impl ResponseState {
             self.fail_stream("Google Interactions stream ended before completion.".into());
         } else if self.responses.is_some()
             || self.finish_reason.is_some()
-            || self.malformed_tool_delta
+            || self.chat_failure.is_some()
         {
             self.finalize_completion();
         } else {
@@ -2437,6 +2479,7 @@ fn malformed_tool_batch(calls: &Value, format: routes::ChatArguments) -> bool {
     };
     calls.iter().any(|call| {
         if !call.is_object()
+            || !call["error"].is_null()
             || call
                 .get("index")
                 .is_some_and(|i| !i.is_null() && !i.is_u64())
@@ -2451,6 +2494,7 @@ fn malformed_tool_batch(calls: &Value, format: routes::ChatArguments) -> bool {
             return false;
         };
         !function.is_object()
+            || !function["error"].is_null()
             || function.get("name").is_some_and(invalid_identity)
             || function.get("arguments").is_some_and(|v| match v {
                 Value::String(_) | Value::Null => false,

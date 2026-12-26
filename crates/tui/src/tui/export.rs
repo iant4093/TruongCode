@@ -349,7 +349,10 @@ pub struct Dialog {
     pub(super) stem: String,
     pub(super) replace: bool,
     pub(super) phase: Phase,
-    pub(super) visible: bool,
+    pub(super) screen: Option<ratatui::layout::Size>,
+    pub(super) focused: bool,
+    pub(super) saved: Option<file::Saved>,
+    pub(super) copy_note: Option<&'static str>,
     pub(super) armed: Option<Action>,
     pub(super) error: Option<&'static str>,
     pub(super) command: Option<String>,
@@ -375,7 +378,10 @@ impl Dialog {
             stem: suggested(),
             replace: true,
             phase: Phase::Options,
-            visible: false,
+            screen: None,
+            focused: true,
+            saved: None,
+            copy_note: None,
             armed: None,
             error: None,
         }
@@ -394,8 +400,17 @@ impl Dialog {
             .join(format!("{}.{}", self.stem, self.format.extension()))
     }
 
+    pub(super) fn check_screen(&mut self, size: ratatui::layout::Size) {
+        if self.screen != Some(size) {
+            self.screen = None;
+            self.armed = None;
+        }
+    }
+
     pub(super) fn reset(&mut self, error: Option<&'static str>) {
-        self.visible = false;
+        self.screen = None;
+        self.saved = None;
+        self.copy_note = None;
         self.armed = None;
         self.phase = Phase::Options;
         self.error = error;
@@ -403,6 +418,7 @@ impl Dialog {
 
     pub(super) fn paste(&mut self, value: &str) {
         if matches!(self.phase, Phase::Saved) {
+            self.screen = None;
             return;
         }
         if matches!(self.phase, Phase::Review(_)) {
@@ -490,7 +506,7 @@ impl AppState {
                     menu.reset(None);
                 } else if plain
                     && key.code == KeyCode::Enter
-                    && menu.visible
+                    && menu.screen.is_some()
                     && menu.error != Some(INPUT)
                 {
                     if let Err(message) = menu.filename() {
@@ -499,7 +515,7 @@ impl AppState {
                     }
                     let action = Action::Review(Uuid::new_v4());
                     menu.armed = Some(action);
-                    menu.visible = false;
+                    menu.screen = None;
                     return vec![Effect::Export {
                         session: menu.session,
                         action,
@@ -513,10 +529,13 @@ impl AppState {
             Phase::Review(_) => {
                 if plain && key.code == KeyCode::Backspace {
                     menu.reset(None);
-                } else if ctrl && matches!(key.code, KeyCode::Char('y' | 'Y')) && menu.visible {
+                } else if ctrl
+                    && matches!(key.code, KeyCode::Char('y' | 'Y'))
+                    && menu.screen.is_some()
+                {
                     let action = Action::Save(Uuid::new_v4());
                     menu.armed = Some(action);
-                    menu.visible = false;
+                    menu.screen = None;
                     return vec![Effect::Export {
                         session: menu.session,
                         action,

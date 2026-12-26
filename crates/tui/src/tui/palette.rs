@@ -161,7 +161,57 @@ impl Row {
         )
     }
 
-    fn score(&self, query: &str, canonical: &str) -> Option<i64> {
+    pub(super) fn shortcut_hint(&self, state: &AppState) -> std::borrow::Cow<'static, str> {
+        let id = match self.action {
+            Action::Native(Builtin::Workers) => "session.child.first",
+            Action::Native(Builtin::Status) => "opencode.status",
+            Action::Native(Builtin::Debug) => "opencode.debug",
+            Action::Native(Builtin::Stats) => "stats.show",
+            Action::Native(Builtin::Media) => "session.media.view",
+            Action::Native(Builtin::Export) => "session.export",
+            Action::Native(Builtin::Move) => "session.move",
+            Action::Native(Builtin::Open) => "open.menu",
+            Action::Native(Builtin::Worktrees) => "worktree.list",
+            Action::Native(Builtin::Timeline) => "session.timeline",
+            Action::Native(Builtin::Find) => "session.find",
+            Action::Native(Builtin::Diff) => "diff.open",
+            Action::Native(Builtin::Aside) => "session.aside",
+            Action::Native(Builtin::Queue) => "session.queued_prompts",
+            Action::Native(Builtin::Model) => "model.list",
+            Action::Native(Builtin::Agent) => "agent.list",
+            Action::Native(Builtin::Variants) => "variant.list",
+            Action::Native(Builtin::Skills) => "prompt.skills",
+            Action::Native(Builtin::Mcps) => "mcp.list",
+            Action::Native(Builtin::Connect) => "provider.connect",
+            Action::Native(Builtin::Diagnostics) => "diagnostics.list",
+            Action::Native(Builtin::Jobs) => "jobs.list",
+            Action::Native(Builtin::Todos) => "todos.list",
+            Action::Native(Builtin::Highlights) => "highlights.list",
+            Action::Native(Builtin::Lineage) => "session.lineage",
+            Action::Native(Builtin::Sessions) => "session.list",
+            Action::Native(Builtin::Clear) => "session.new",
+            Action::Native(Builtin::Tabs) => "session.tab.list",
+            Action::Native(Builtin::View) => "settings.open",
+            Action::Native(Builtin::Parent) => "session.parent",
+            Action::Native(Builtin::Child) => "session.child.open",
+            Action::Native(Builtin::Fork) => "session.fork",
+            Action::History(false) => "session.tab.history.back",
+            Action::History(true) => "session.tab.history.forward",
+            Action::Stash => "prompt.stash.list",
+            Action::Unread => "session.tab.next_unread",
+            Action::Reopen => "session.tab.reopen",
+            Action::Debug("panel") => "app.debug",
+            Action::Debug("console") => "app.console",
+            Action::Motion(TranscriptMotion::First) => "session.first",
+            Action::Motion(TranscriptMotion::Latest) => "session.last",
+            Action::Motion(TranscriptMotion::PageUp) => "session.page.up",
+            Action::Motion(TranscriptMotion::PageDown) => "session.page.down",
+            _ => "",
+        };
+        state.key_hint(id, self.key)
+    }
+
+    fn score(&self, query: &str, canonical: &str, state: &AppState) -> Option<i64> {
         use Builtin::*;
         if query.is_empty() {
             return match self.action {
@@ -205,7 +255,13 @@ impl Row {
         if title.starts_with(query) || self.command.starts_with(query) {
             return Some(8_000);
         }
-        let search = format!("{} {title} {} {}", self.command, self.group, self.key).to_lowercase();
+        let search = format!(
+            "{} {title} {} {}",
+            self.command,
+            self.group,
+            self.shortcut_hint(state)
+        )
+        .to_lowercase();
         if query.split_whitespace().all(|term| search.contains(term)) {
             return Some(5_000);
         }
@@ -495,7 +551,7 @@ impl AppState {
         let mut ranked = Vec::new();
         let mut limited = false;
         let mut add = |row: Row| {
-            if let Some(score) = row.score(&query, canonical) {
+            if let Some(score) = row.score(&query, canonical, self) {
                 ranked.push((score, row));
                 // Keep the highest ranked entries even if hundreds of
                 // custom commands are installed after the suggested rows.
@@ -829,6 +885,90 @@ impl AppState {
         Vec::new()
     }
 
+    /// Only the named, non-preparatory pickers exposed by the keymap can
+    /// reach this path. Share the palette's current command, worker and busy
+    /// checks. No text is staged into the draft or interpreted as a command.
+    pub(super) fn shortcut_picker(&mut self, command: Builtin) -> Vec<Effect> {
+        if self.session_id.is_none() || !self.overlay.is_none() {
+            return Vec::new();
+        }
+        let row = Row::native(command);
+        if row.prepare() {
+            return Vec::new();
+        }
+        if let Some(reason) = row.blocked(self) {
+            self.push_notice(super::state::NoticeKind::Warning, reason);
+            return Vec::new();
+        }
+        self.run_native(command)
+    }
+
+    fn run_native(&mut self, native: Builtin) -> Vec<Effect> {
+        use Builtin::*;
+        match native {
+            Model => self.open_models(),
+            Agent => self.open_agents(),
+            Help => self.open_help(),
+            Highlights => self.open_highlights(false),
+            View => self.open_view(),
+            Find | Timeline => self.open_navigation(native == Timeline, ""),
+            Diagnostics => self.open_diagnostics("", false),
+            Todos => self.open_todos(false),
+            Update => return self.request_update(false),
+            Approvals => return self.request_approvals(false),
+            Handoffs => return self.request_handoffs(false),
+            Aside => return self.request_aside(false),
+            Goal => return self.request_goal(false),
+            Clear => return vec![Effect::NewSession],
+            Sessions => return vec![Effect::OpenSessions],
+            Status => return vec![Effect::ShowStatus],
+            Stats => return self.open_stats("", false),
+            Lineage => return self.request_lineage(false),
+            Debug => return self.open_debug("", false),
+            Skills => return vec![Effect::OpenSkills(String::new())],
+            Variants => return vec![Effect::OpenVariants],
+            Media => return self.request_media(false),
+            Jobs => return self.request_jobs(false),
+            Workers => return self.request_workers(false),
+            Diff => return self.request_diff(false),
+            Export => return self.request_export(false),
+            Queue => return self.queue_request(QueueAction::Inspect { slash: false }),
+            Tabs => {
+                return self.tab_request(
+                    TabAction::Browse {
+                        query: String::new(),
+                        focus: self.session_id,
+                    },
+                    false,
+                )
+            }
+            Mcps => return self.request_mcp("", false),
+            Connect | Secret => return self.request_credentials(native, false),
+            Move => return self.workspace_command(Some(WorkspaceList::Move), String::new(), false),
+            Open | Worktrees => {
+                return self.workspace_command(
+                    Some(if native == Open {
+                        WorkspaceList::Projects
+                    } else {
+                        WorkspaceList::Worktrees
+                    }),
+                    String::new(),
+                    false,
+                )
+            }
+            Parent | Child => {
+                return self.open_relative(if native == Parent {
+                    RelativeSession::Parent
+                } else {
+                    RelativeSession::FirstChild
+                })
+            }
+            Fast => return self.review_fast(false),
+            _ => {}
+        }
+        Vec::new()
+    }
+
     pub(super) fn accept_palette(&mut self) -> Vec<Effect> {
         use Builtin::*;
         let Overlay::Palette(menu) = &self.overlay else {
@@ -913,69 +1053,7 @@ impl AppState {
         }
         match row.action {
             Action::GitDiff(source) => return self.request_diff_source(false, source),
-            Action::Native(native) => match native {
-                Model => self.open_models(),
-                Agent => self.open_agents(),
-                Help => self.open_help(),
-                Highlights => self.open_highlights(false),
-                View => self.open_view(),
-                Find | Timeline => self.open_navigation(native == Timeline, ""),
-                Diagnostics => self.open_diagnostics("", false),
-                Todos => self.open_todos(false),
-                Update => return self.request_update(false),
-                Approvals => return self.request_approvals(false),
-                Handoffs => return self.request_handoffs(false),
-                Aside => return self.request_aside(false),
-                Goal => return self.request_goal(false),
-                Clear => return vec![Effect::NewSession],
-                Sessions => return vec![Effect::OpenSessions],
-                Status => return vec![Effect::ShowStatus],
-                Stats => return self.open_stats("", false),
-                Lineage => return self.request_lineage(false),
-                Debug => return self.open_debug("", false),
-                Skills => return vec![Effect::OpenSkills(String::new())],
-                Variants => return vec![Effect::OpenVariants],
-                Media => return self.request_media(false),
-                Jobs => return self.request_jobs(false),
-                Workers => return self.request_workers(false),
-                Diff => return self.request_diff(false),
-                Export => return self.request_export(false),
-                Queue => return self.queue_request(QueueAction::Inspect { slash: false }),
-                Tabs => {
-                    return self.tab_request(
-                        TabAction::Browse {
-                            query: String::new(),
-                            focus: self.session_id,
-                        },
-                        false,
-                    )
-                }
-                Mcps => return self.request_mcp("", false),
-                Connect | Secret => return self.request_credentials(native, false),
-                Move => {
-                    return self.workspace_command(Some(WorkspaceList::Move), String::new(), false)
-                }
-                Open | Worktrees => {
-                    return self.workspace_command(
-                        Some(if native == Open {
-                            WorkspaceList::Projects
-                        } else {
-                            WorkspaceList::Worktrees
-                        }),
-                        String::new(),
-                        false,
-                    )
-                }
-                Parent | Child => {
-                    return self.open_relative(if native == Parent {
-                        RelativeSession::Parent
-                    } else {
-                        RelativeSession::FirstChild
-                    })
-                }
-                Fast => return self.review_fast(false),
-                _ => {}
-            },
+            Action::Native(native) => return self.run_native(native),
             Action::Debug(target) => return self.open_debug(target, false),
             Action::Setting(selected) => self.overlay = Overlay::Transcript { selected },
             Action::Locate(id) if literal.is_some() => {

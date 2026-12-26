@@ -184,6 +184,18 @@ async fn new_worktree_generated_name_requires_a_visible_review_and_escape_restor
     host_key_plain(&mut host, KeyCode::Enter).await;
     assert!(!path.exists());
     paint(&mut host);
+    let reviewed = menu(&host).clone();
+    for code in [
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+        KeyCode::Home,
+        KeyCode::End,
+    ] {
+        host_key_plain(&mut host, code).await;
+        assert_eq!(menu(&host), &reviewed);
+        assert!(!host.state.paging_chats);
+        assert!(!path.exists());
+    }
     for (w, h) in [(1, 1), (32, 16), (100, 8)] {
         let tiny = fork_picker::draw(&mut host, w, h);
         assert!(!tiny.contains("Enter Create and open"));

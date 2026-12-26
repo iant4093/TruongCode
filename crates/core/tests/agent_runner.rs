@@ -1548,6 +1548,61 @@ async fn direct_cache_usage_triggers_at_the_boundary_without_reducing_model_outp
 }
 
 #[tokio::test]
+async fn claude_metered_input_window_keeps_the_catalog_output_for_turns_and_summaries() {
+    // A 300k estimated transcript plus the estimate margin and 128k reply
+    // would exceed 432k. This limit is for deciding when to compact, never
+    // the shared input and output window used to build either request.
+    let prior = "x".repeat(1_200_000);
+    for (id, direct, output, count) in [
+        ("claude-opus-5-6", true, 99, 1),
+        ("claude-sonnet-5-6", true, 100, 2),
+        ("claude-fable-5-2", true, 100, 2),
+        ("claude-opus-5-5", false, 100, 1),
+    ] {
+        let model = ModelSpec {
+            id: id.into(),
+            ..metered_haiku()
+        };
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    text("answer"),
+                    usage_full(245_500, output, 75_000, 25_000),
+                    done(),
+                ]),
+                Script::ok(vec![text("summary"), done()]),
+            ])
+            .with_model(model),
+        );
+        h.provider.direct_pricing.store(direct, Ordering::SeqCst);
+        h.seed(&[
+            Message::text(h.session_id, Role::User, &prior, 1),
+            Message::text(h.session_id, Role::Assistant, "old answer", 2),
+        ]);
+        assert_eq!(
+            h.run("next").await.unwrap().reason,
+            TurnStopReason::Completed
+        );
+        let calls = h.requests();
+        assert_eq!(calls.len(), count, "{id}");
+        for (index, call) in calls.iter().enumerate() {
+            assert_eq!(call.model_id, id);
+            assert_eq!(call.max_tokens, 128_000, "{id}, request {index}");
+            assert_eq!(
+                call.system_prompt == opencode_core::agent::COMPACTION_SYSTEM_PROMPT,
+                index == 1
+            );
+            assert!(
+                call.messages
+                    .iter()
+                    .any(|message| text_of(message).contains(&prior)),
+                "{id}, request {index}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_large_retained_exchange_cannot_cause_repeated_metered_summaries() {
     for prompt in ["short".to_owned(), "x".repeat(16_000)] {
         let (tool, _) = mock_read_tool("lookup", "value");
@@ -4054,7 +4109,7 @@ async fn tool_context_is_wired_with_session_message_mode_workspace_cancel_and_pe
     assert_eq!(requests[0].target, "probe.txt");
     drop(requests);
 
-    // The tool context's cancel token is a clone of the shared token.
+    // A runner stop must still reach a completed tool's retained context.
     h.cancel.cancel();
     let token = ctx_token
         .lock()
@@ -6128,6 +6183,7 @@ struct CommitTool {
     rollback_error: bool,
     entered: Arc<Notify>,
     gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    observe_cancel: Mutex<Option<tokio::sync::oneshot::Sender<CancellationToken>>>,
 }
 
 #[async_trait]
@@ -6148,8 +6204,11 @@ impl Tool for CommitTool {
     fn affected_paths(&self, _: &Value) -> Vec<PathBuf> {
         vec![self.file.clone()]
     }
-    async fn execute(&self, _: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, _: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let gate = self.gate.lock().unwrap().take().unwrap();
+        if let Some(observer) = self.observe_cancel.lock().unwrap().take() {
+            observer.send(ctx.cancel.child_token()).unwrap();
+        }
         let entered = Arc::clone(&self.entered);
         let rollback_error = self.rollback_error;
         opencode_core::agent::spawn_file_commit(move || {
@@ -6169,6 +6228,260 @@ impl Tool for CommitTool {
 }
 
 #[tokio::test]
+async fn typed_cancellation_interrupts_only_pending_siblings_and_leaves_the_runner_usable() {
+    // Exercise both join_all strategies. A late cancellation must not wait
+    // for the first unfinished call to publish a result in request order.
+    for count in [1, 48] {
+        assert_interrupted_siblings(count).await;
+    }
+}
+
+async fn assert_interrupted_siblings(count: usize) {
+    let probe = Arc::new(CancellationProbe::default());
+    let mut batch = Vec::new();
+    for index in 0..count {
+        let id = format!("pending-{index}");
+        batch.extend([call_start(&id, "step_probe"), call_args(&id, "{}")]);
+    }
+    batch.extend([
+        call_start("done", "step_probe"),
+        call_args("done", "{}"),
+        call_start("stop", "step_probe"),
+        call_args("stop", "{}"),
+        done(),
+    ]);
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(batch),
+            Script::ok(vec![text("fresh turn"), done()]),
+        ])
+        .with_tools(vec![probe.clone()]),
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(5), h.run("batch"))
+        .await
+        .expect("typed cancellation left a sibling blocked")
+        .unwrap();
+    assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+    assert_single_turn_finished(h.events(), 1, TurnStopReason::Cancelled);
+    assert!(!h.cancel.is_cancelled() && !h.runner.is_cancelled());
+    let pending = std::mem::take(&mut *probe.pending.lock().unwrap());
+    let completed = probe.completed.lock().unwrap().take().unwrap();
+    assert_eq!(pending.len(), count);
+    assert!(pending.iter().all(CancellationToken::is_cancelled));
+    assert!(!completed.is_cancelled());
+    assert_eq!(h.requests().len(), 1);
+    let results = tool_completed(h.events());
+    assert_eq!(results.len(), count + 2);
+    for (index, result) in results[..count].iter().enumerate() {
+        assert_eq!(result.call_id, format!("pending-{index}"));
+        assert!(result.is_error && result.cancelled);
+    }
+    assert_eq!(
+        results[count..]
+            .iter()
+            .map(|e| (e.call_id.as_str(), e.is_error, e.cancelled))
+            .collect::<Vec<_>>(),
+        [("done", false, false), ("stop", true, true)]
+    );
+    assert_eq!(results[count].output, "already finished");
+    assert_tool_calls_paired(&h.messages());
+    let next = tokio::time::timeout(Duration::from_secs(5), h.run("next"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.final_text.as_deref(), Some("fresh turn"));
+    assert_eq!(next.reason, TurnStopReason::Completed);
+    assert_eq!(h.requests().len(), 2);
+    assert!(!completed.is_cancelled());
+    h.cancel.cancel();
+    assert!(completed.is_cancelled());
+}
+
+#[derive(Default)]
+struct CancellationProbe {
+    started: Arc<Notify>,
+    finished: Notify,
+    pending: Mutex<Vec<CancellationToken>>,
+    completed: Mutex<Option<CancellationToken>>,
+}
+
+#[async_trait]
+impl Tool for CancellationProbe {
+    fn name(&self) -> &str {
+        "step_probe"
+    }
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            self.name(),
+            "step cancellation probe",
+            json!({"type":"object"}),
+        )
+    }
+    fn permission_action(&self) -> Option<PermissionAction> {
+        None
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+    async fn execute(&self, _args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        match ctx.call_id.as_str() {
+            id if id.starts_with("pending-") => {
+                self.pending.lock().unwrap().push(ctx.cancel.clone());
+                self.started.notify_one();
+                // A sibling need not poll its own cancellation token.
+                std::future::pending().await
+            }
+            "done" => {
+                *self.completed.lock().unwrap() = Some(ctx.cancel.child_token());
+                self.finished.notify_one();
+                Ok(ToolOutput::text("already finished"))
+            }
+            "stop" => {
+                self.started.notified().await;
+                self.finished.notified().await;
+                Err(ToolError::Cancelled)
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn typed_cancellation_is_not_inferred_from_error_text_denials_or_timeouts() {
+    for error in [
+        ToolError::Other(opencode_core::agent::CANCELLED_BY_USER_OUTPUT.to_owned()),
+        ToolError::PermissionDenied {
+            action: PermissionAction::Read,
+            target: "private".into(),
+        },
+        ToolError::Timeout("tool deadline".into()),
+    ] {
+        let expected = error.to_string();
+        let rejected = mock_failing_tool("rejected", error);
+        let (sibling, calls) = mock_read_tool("still_runs", "retained");
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("first", "rejected"),
+                    call_args("first", "{}"),
+                    call_start("other", "still_runs"),
+                    call_args("other", "{}"),
+                    done(),
+                ]),
+                Script::ok(vec![text("continued"), done()]),
+            ])
+            .with_tools(vec![rejected, sibling]),
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), h.run("run both"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(h.requests().len(), 2);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let results = tool_completed(h.events());
+        assert_eq!(results.len(), 2);
+        assert!(results[0].is_error && !results[0].cancelled);
+        assert_eq!(results[0].output, expected);
+        assert!(!results[1].is_error && !results[1].cancelled);
+        assert_eq!(results[1].output, "retained");
+    }
+}
+
+#[tokio::test]
+async fn typed_cancellation_settles_writes_and_rollbacks_before_reusing_the_same_path() {
+    for rollback_error in [false, true] {
+        let path = PathBuf::from(format!("/work/{}.txt", Uuid::new_v4()));
+        let probe = Arc::new(CancellationProbe::default());
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (observe, cancellation) = tokio::sync::oneshot::channel();
+        let committing = Arc::new(CommitTool {
+            file: path.clone(),
+            rollback_error,
+            entered: probe.started.clone(),
+            gate: Mutex::new(Some(gate)),
+            observe_cancel: Mutex::new(Some(observe)),
+        });
+        let (waiting, waiting_calls) = mock_tool_with_output(
+            "later_edit",
+            false,
+            vec![path],
+            ToolOutput::text("new turn edit"),
+        );
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("write", "commit_tool"),
+                    call_args("write", "{}"),
+                    call_start("waiter", "later_edit"),
+                    call_args("waiter", "{}"),
+                    call_start("done", "step_probe"),
+                    call_args("done", "{}"),
+                    call_start("stop", "step_probe"),
+                    call_args("stop", "{}"),
+                    done(),
+                ]),
+                Script::ok(vec![
+                    call_start("retry", "later_edit"),
+                    call_args("retry", "{}"),
+                    done(),
+                ]),
+                Script::ok(vec![text("recovered"), done()]),
+            ])
+            .with_tools(vec![committing, waiting, probe]),
+        );
+        let runner = h.runner.clone();
+        let task = tokio::spawn(async move { runner.run_turn("start").await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            cancellation.await.unwrap().cancelled().await
+        })
+        .await
+        .expect("a committing tool must see the sibling stop before it finishes");
+        assert!(!task.is_finished());
+        assert!(!h.runner.is_cancelled());
+        assert!(waiting_calls.lock().unwrap().is_empty());
+        release.send(()).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+        assert_eq!(h.requests().len(), 1);
+        assert!(waiting_calls.lock().unwrap().is_empty());
+        assert_tool_calls_paired(&h.messages());
+        h.drain_events();
+        let results = tool_completed(h.events());
+        assert_eq!(
+            results
+                .iter()
+                .map(|e| (e.call_id.as_str(), e.is_error, e.cancelled))
+                .collect::<Vec<_>>(),
+            [
+                ("write", rollback_error, false),
+                ("waiter", true, true),
+                ("done", false, false),
+                ("stop", true, true),
+            ]
+        );
+        if rollback_error {
+            assert!(results[0]
+                .output
+                .contains("rollback failures: target changed"));
+        } else {
+            assert_eq!(results[0].output, "committed");
+            assert_eq!(results[0].diff.as_deref(), Some("+saved"));
+        }
+        let next = tokio::time::timeout(Duration::from_secs(5), h.run("reuse path"))
+            .await
+            .expect("file lock left behind after settlement")
+            .unwrap();
+        assert_eq!(next.reason, TurnStopReason::Completed);
+        assert_eq!(waiting_calls.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn cancellation_settles_file_commit_without_starting_waiters_or_losing_sibling_results() {
     for rollback_error in [false, true] {
         let path = PathBuf::from(format!("/work/{}.txt", Uuid::new_v4()));
@@ -6179,6 +6492,7 @@ async fn cancellation_settles_file_commit_without_starting_waiters_or_losing_sib
             rollback_error,
             entered: entered.clone(),
             gate: Mutex::new(Some(gate)),
+            observe_cancel: Mutex::default(),
         });
         let (waiting, waiting_calls) = mock_tool_with_output(
             "later_edit",

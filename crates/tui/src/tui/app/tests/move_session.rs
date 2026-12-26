@@ -31,6 +31,84 @@ async fn review(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn workspace_pointer_never_confirms_or_opens_the_move_review() {
+    use super::open_chat::{gesture, workspace_point};
+    use crossterm::event::{
+        MouseButton::Left,
+        MouseEventKind::{Down, ScrollDown, Up},
+    };
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.mouse_capture = true;
+    let original = host.runtime.workspace_root.clone();
+    let target = second_workspace(&fixture);
+    seed(&mut host, &target);
+    submit_draft(&mut host, "/move").await;
+    let point = workspace_point(&mut host, "second project  ·  Project");
+    assert!(!rendered_screen(&host.state).contains("Destination notes"));
+    gesture(&mut host, Down(Left), point).await;
+    assert!(host.state.tabs.picker.as_ref().unwrap().waiting());
+    gesture(&mut host, Up(Left), point).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(
+        matches!(&host.state.overlay,Overlay::Workspaces(menu) if menu.visible_folder.is_none() && menu.review.is_none())
+    );
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(fork_picker::draw(&mut host, 120, 30).contains("Move this chat?"));
+    assert!(host.state.tabs.picker.is_none());
+    let review = host.state.overlay.clone();
+    for kind in [Down(Left), Up(Left), ScrollDown] {
+        gesture(&mut host, kind, point).await;
+        assert_eq!(host.state.overlay, review);
+    }
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.runtime.workspace_root, original);
+    assert!(!target.join("startup-ran").exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn terminal_move_pages_only_in_the_destination_list_and_never_confirms_a_move() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let original = host.runtime.workspace_root.clone();
+    let target = second_workspace(&fixture);
+    seed(&mut host, &target);
+    submit_draft(&mut host, "/move").await;
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::Home).await;
+    assert!(host.awaiting_confirmation_frame());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(
+        matches!(&host.state.overlay, Overlay::Workspaces(menu) if menu.review.is_none() && menu.visible_folder.is_none())
+    );
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let screen = fork_picker::draw(&mut host, 120, 30);
+    assert!(screen.contains("Move this chat?") && screen.contains("second project"));
+    let reviewed = host.state.overlay.clone();
+    for key in [
+        KeyCode::Home,
+        KeyCode::End,
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+    ] {
+        host_key_plain(&mut host, key).await;
+        assert_eq!(host.state.overlay, reviewed);
+    }
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.runtime.workspace_root, original);
+    assert!(!target.join("startup-ran").exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn terminal_move_requires_explicit_confirmation_and_rebuilds_the_destination() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);

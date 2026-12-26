@@ -5,7 +5,8 @@ use std::fmt;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::{AppState, Overlay, Setting, TranscriptDisplay};
-use crate::tui::{palette::unsafe_character, state::NoticeKind};
+use crate::tui::{keymap::editor::Editor, palette::unsafe_character, state::NoticeKind};
+use ratatui::layout::Size;
 
 const LIMIT: usize = 96;
 
@@ -161,6 +162,8 @@ pub struct Menu {
     pub(in crate::tui) selected: usize,
     pub(in crate::tui) invalid: bool,
     pub(in crate::tui) visible: bool,
+    pub(in crate::tui) shortcuts: Option<Box<Editor>>,
+    pub(in crate::tui) key_screen: Option<Size>,
     pub(in crate::tui) review: Option<(Setting, TranscriptDisplay)>,
 }
 
@@ -186,12 +189,28 @@ impl Menu {
             selected: anchor,
             invalid: false,
             visible: false,
+            shortcuts: None,
+            key_screen: None,
             review: None,
         }
     }
 
+    pub(in crate::tui) fn interrupt_keys(&mut self) {
+        if let Some(editor) = &mut self.shortcuts {
+            editor.interrupt();
+            self.key_screen = None;
+            self.visible = false;
+        }
+    }
+
+    pub(in crate::tui) fn check_keys(&mut self, size: Size) {
+        if self.key_screen.is_some_and(|last| last != size) {
+            self.interrupt_keys();
+        }
+    }
+
     pub(in crate::tui) fn choice(&self) -> Option<Setting> {
-        if self.invalid {
+        if self.invalid || self.shortcuts.is_some() {
             return None;
         }
         self.matches
@@ -201,7 +220,7 @@ impl Menu {
     }
 
     pub(in crate::tui) fn navigate(&mut self, delta: isize) {
-        if self.review.is_none() && !self.matches.is_empty() {
+        if self.shortcuts.is_none() && self.review.is_none() && !self.matches.is_empty() {
             let count = self.matches.len();
             self.selected = (self.selected + delta.rem_euclid(count as isize) as usize) % count;
             self.visible = false;
@@ -209,7 +228,8 @@ impl Menu {
     }
 
     pub(in crate::tui) fn edit(&mut self, text: Option<&str>) {
-        if self.review.is_some() {
+        if self.shortcuts.is_some() || self.review.is_some() {
+            self.interrupt_keys();
             self.visible = false;
             return;
         }
@@ -252,7 +272,15 @@ impl AppState {
             return;
         }
         let mut menu = Menu::new(0, true);
-        menu.edit(Some(query.trim()));
+        if query.trim().eq_ignore_ascii_case("keys") {
+            menu.shortcuts = Some(Box::new(Editor::new(
+                &self.keymap,
+                self.view,
+                self.session_id,
+            )));
+        } else {
+            menu.edit(Some(query.trim()));
+        }
         self.composer.clear();
         self.reset_interrupt();
         self.overlay = Overlay::Settings(Box::new(menu));
@@ -263,13 +291,21 @@ impl AppState {
         let plain = key.modifiers.is_empty();
         let press = key.kind == KeyEventKind::Press;
         let reset = ctrl && matches!(key.code, KeyCode::Char('r' | 'R'));
+        let shortcuts = press && ctrl && matches!(key.code, KeyCode::Char('k' | 'K'));
         if let Overlay::Transcript { selected } = self.overlay {
             let find = plain && key.code == KeyCode::Char('/')
                 || ctrl && matches!(key.code, KeyCode::Char('f' | 'F'));
-            if !press || !(find || reset) {
+            if !press || !(find || reset || shortcuts) {
                 return false;
             }
             let mut menu = Menu::new(selected, find);
+            if shortcuts {
+                menu.shortcuts = Some(Box::new(Editor::new(
+                    &self.keymap,
+                    self.view,
+                    self.session_id,
+                )));
+            }
             if reset {
                 menu.review = menu.choice().map(|choice| (choice, self.view));
             }
@@ -279,6 +315,18 @@ impl AppState {
         let Overlay::Settings(menu) = &mut self.overlay else {
             return false;
         };
+        if menu.shortcuts.is_some() {
+            return true;
+        }
+        if shortcuts && menu.review.is_none() {
+            menu.shortcuts = Some(Box::new(Editor::new(
+                &self.keymap,
+                self.view,
+                self.session_id,
+            )));
+            menu.visible = false;
+            return true;
+        }
         if (ctrl && matches!(key.code, KeyCode::Char('c' | 'C')))
             || (plain && key.code == KeyCode::F(3))
         {

@@ -1847,6 +1847,20 @@
   vertical-align: top;
 }
 
+.md-body :is(th, td)[align="center"] {
+  text-align: center;
+}
+
+.md-body :is(th, td)[align="right"],
+.md-body :is(th, td)[data-table-numeric]:not([align]) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.md-body :is(th, td)[data-table-compact] {
+  white-space: nowrap;
+}
+
 .md-body th {
   background: #1e1e1e;
   font-weight: 500;
@@ -17951,6 +17965,50 @@ button.file-preview-table-location:focus-visible { outline: 1px solid var(--text
   font-variant-numeric: tabular-nums;
 }
 
+.file-preview-table-meta:has([data-table-expand]) {
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  padding-block: 4px;
+}
+
+.file-preview-table-meta [data-table-expand] {
+  height: 24px;
+  min-height: 24px;
+  padding: 2px 7px;
+  margin-inline-end: auto;
+  font-size: inherit;
+  white-space: nowrap;
+}
+
+.table-pages {
+  display: inline-flex;
+  align-items: center;
+  margin-inline-start: auto;
+  gap: 4px;
+}
+
+.table-pages .icon-button {
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+}
+
+.table-pages .icon-button[aria-disabled="true"] {
+  opacity: .4;
+  cursor: default;
+  background: transparent;
+}
+
+@container file-viewer (max-width: 500px) {
+  .file-preview-table-wrap:has([data-table-expand]) {
+    .file-preview-table-tools { gap: 2px 6px; padding: 3px 7px; }
+    .file-preview-table-meta { padding: 3px 7px; font-size: 11px; }
+    .file-preview-table-filter { flex-basis: 114px; height: 26px; }
+    .file-preview-table-count { font-size: 11px; }
+    .table-pages { gap: 1px; }
+  }
+}
+
 .file-preview-table-copied {
   display: inline-grid;
   place-items: center;
@@ -18086,6 +18144,37 @@ html[data-resolved-scheme='light'] .file-preview-table-filter:focus-within {
 
 .file-preview-table-scroll:focus-visible {
   box-shadow: inset 0 0 0 1px var(--accent, #6a6a6a);
+}
+
+/* One floating action serves the whole preview. Reserve its gutter once
+   so it never hides text, Find marks or a column's sort indicator. */
+.file-preview-table-scroll[data-table-copy-ready] :is(.file-preview-table-sort, td) {
+  padding-inline-end: 30px;
+}
+
+.file-preview-table-wrap [data-table-cell-copy] {
+  position: absolute;
+  z-index: 3;
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  color: var(--text-secondary);
+  background: var(--surface-card);
+}
+
+.file-preview-table-wrap [data-table-cell-copy]:is(:hover, :focus-visible) {
+  background: var(--surface-input);
+  color: var(--text-primary);
+}
+
+.file-preview-table-wrap [data-table-cell-copy][aria-disabled="true"] {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.file-preview-table [data-table-copy-active] {
+  box-shadow: inset 0 0 0 1px var(--text-secondary);
 }
 
 .file-preview-table {
@@ -22267,6 +22356,92 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   max-width: 100%;
   overflow: auto;
   outline: none;
+}
+
+/* A fixed gutter below the sticky title. Replace only the scrollbar, not
+   scrolling. WebKit's invisible overlay hitbox would swallow rail drags.
+   Retain the native scrollbar for small panes and while editing comments. */
+.review-diff-pane:has(> .review-overview-host > [data-review-overview]:not([aria-disabled])) {
+  scrollbar-width: none;
+  padding-inline-end: var(--review-scrollbar-width, 0px);
+}
+
+.review-diff-pane:has(> .review-overview-host > [data-review-overview]:not([aria-disabled]))::-webkit-scrollbar {
+  display: none;
+}
+
+.review-overview-host {
+  position: sticky;
+  z-index: 1;
+  height: 0;
+  pointer-events: none;
+}
+
+.review-overview-host:not(:empty) ~ :is(.review-diff, .review-layout-note, .review-comments-detached, .review-diff-truncated) {
+  padding-inline-end: calc(18px - var(--review-scrollbar-width, 0px));
+}
+
+[data-review-overview] {
+  position: absolute;
+  inset-inline-end: calc(0px - var(--review-scrollbar-width, 0px));
+  width: 16px;
+  overflow: hidden;
+  background: var(--surface-card);
+  border-inline-start: 1px solid var(--border-subtle);
+  user-select: none;
+  touch-action: none;
+  cursor: ns-resize;
+  pointer-events: auto;
+}
+
+[data-review-overview][aria-disabled] {
+  visibility: hidden;
+}
+
+[data-review-overview]:focus-visible {
+  outline: 2px solid var(--info-text);
+  outline-offset: -2px;
+}
+
+[data-review-overview] > span {
+  position: absolute;
+  top: 0;
+  inset-inline: 3px;
+  border-radius: 2px;
+}
+
+[data-review-overview] [data-kind="add"] { background: var(--ok); }
+[data-review-overview] [data-kind="remove"] { background: var(--danger-text); }
+[data-review-overview] [data-kind="mixed"] {
+  background: linear-gradient(to right, var(--danger-text) 50%, var(--ok) 50%);
+}
+
+[data-review-overview] [data-kind="comment"] {
+  inset-inline: 0 auto;
+  width: 7px;
+  background: var(--info-text);
+}
+
+[data-review-overview] :is([data-kind="match"], [data-kind="current"]) {
+  inset-inline: auto 0;
+  width: 7px;
+  background: var(--warn-text);
+}
+
+[data-review-overview] [data-kind="current"] {
+  width: 10px;
+  box-shadow: 0 0 0 1px var(--text-primary);
+}
+
+[data-review-overview] > .review-overview-thumb {
+  inset-inline: 0;
+  pointer-events: none;
+  border: 1px solid var(--text-secondary);
+  background: color-mix(in srgb, var(--text-primary) 12%, transparent);
+}
+
+[data-review-overview]:is(:hover, :focus-visible) .review-overview-thumb {
+  border-color: var(--text-primary);
 }
 
 .review-diff .diff-line[data-review-change] {
@@ -29797,6 +29972,39 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
 .inspector-panel .inspector-body {
   flex: 1 1 auto;
   min-height: 0;
+}
+
+.inspector-patch-nav {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 5px 3px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.inspector-find-bar ~ .inspector-patch-nav { display: none; }
+.inspector-patch-nav .tabular { flex: none; }
+.inspector-patch-nav .icon-button { flex: none; width: 24px; height: 24px; }
+.inspector-patch-nav bdi {
+  min-width: 0;
+  flex: 1;
+  margin-left: 4px;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: pre;
+  overflow: hidden;
+}
+
+[data-inspector-file]:focus {
+  outline: 2px solid var(--text-muted);
+  outline-offset: -2px;
 }
 
 .inspector-tool .inspector-find-bar {

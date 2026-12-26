@@ -1,6 +1,7 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { ChevronRight, FileMinus, FilePenLine, FilePlus, Files, FileText, GitCompare } from 'lucide-react';
 import { fileTargetLabel, type FileNavigation } from '../lib/fileNavigation';
+import type { InspectRecorded } from '../lib/inspectorDiff';
 import type { ToolStepView, TurnView } from '../lib/ledger';
 import { changeDestinations, turnChanges, type RecordedEdit } from '../lib/turnChanges';
 
@@ -25,12 +26,28 @@ interface Disclosure {
   expanded?: number;
 }
 
+// A narrow dock can cover and reflow the transcript. When it closes,
+// restoring focus with preventScroll can leave a focused row entirely
+// outside either of its two scrollports. Leave visible origins alone.
+function revealFocusedEdit(button: HTMLElement) {
+  const row = button.getBoundingClientRect();
+  if (!row.height || button.closest('[inert]')) return;
+  for (const area of [button.closest('ol'), button.closest('.workbench-scroll')]) {
+    const bounds = area?.getBoundingClientRect();
+    if (bounds && (row.bottom <= bounds.top || row.top >= bounds.bottom)) {
+      button.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      return;
+    }
+  }
+}
+
 /** A read-only summary of recorded edits. No workspace or Review requests
  * occur until someone explicitly opens a destination. */
-export function TurnChanges({ turn, navigation, onSelectTool, onResize }: {
+export function TurnChanges({ turn, navigation, onSelectTool, onInspectRecorded, onResize }: {
   turn: TurnView;
   navigation: FileNavigation;
   onSelectTool: (callId: string, tool: ToolStepView) => void;
+  onInspectRecorded?: InspectRecorded;
   onResize?: () => void;
 }) {
   const summary = useMemo(() => navigation.currentTurn && navigation.sessionId
@@ -74,7 +91,8 @@ export function TurnChanges({ turn, navigation, onSelectTool, onResize }: {
     if (action) action();
     else {
       button.focus({ preventScroll: true });
-      onSelectTool(edit.tool.callId, edit.tool);
+      if (onInspectRecorded) onInspectRecorded(edit, button);
+      else onSelectTool(edit.tool.callId, edit.tool);
     }
   }
 
@@ -139,7 +157,10 @@ export function TurnChanges({ turn, navigation, onSelectTool, onResize }: {
             const { source, review } = targets?.get(file) ?? {};
             const title = multiple ? (expanded ? 'Hide ' : 'Show ') + edits.length + ' edits to ' + path :
               'Inspect recorded diff for ' + path + ' (' + edit.kind + ')';
-            return <li key={path} data-expanded-edit={expanded || undefined} onFocusCapture={() => setActive(i)}>
+            return <li key={path} data-expanded-edit={expanded || undefined} onFocusCapture={event => {
+              setActive(i);
+              revealFocusedEdit(event.target);
+            }}>
               <div className="turn-change-row">
                 <button type="button" data-turn-file tabIndex={tabIndex} title={title}
                   aria-label={title + ', ' + describeCounts(file)}

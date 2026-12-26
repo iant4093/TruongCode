@@ -62,6 +62,7 @@ struct CloseMark {
 pub(in crate::tui) enum Button {
     New,
     Closed,
+    Search,
     Close(Uuid),
 }
 
@@ -90,6 +91,7 @@ impl ButtonPress {
         state.suppress_repeat = true;
         let action = match self.button {
             Button::New => return Some(Effect::NewSession),
+            Button::Search => return Some(Effect::OpenSessions),
             Button::Closed => TabAction::Closed {
                 query: String::new(),
                 focus: None,
@@ -121,6 +123,7 @@ pub(super) struct Projection {
     hits: Vec<Hit>,
     button_owner: Option<LabelStamp>,
     add: Option<Rect>,
+    search: Option<Rect>,
     previous: Option<Rect>,
     next: Option<Rect>,
 }
@@ -152,6 +155,7 @@ impl Projection {
             hits: Vec::new(),
             button_owner: state.tab_button_owner(),
             add: None,
+            search: None,
             previous: None,
             next: None,
         })
@@ -205,6 +209,27 @@ impl Projection {
         self.add = Some(Rect::new(
             self.area.x + x as u16,
             self.area.y + y as u16,
+            text.len() as u16,
+            1,
+        ));
+        Some(text)
+    }
+
+    // Search consumes only spare cells, never part of a title, count,
+    // resize border or the existing new-chat button.
+    pub(super) fn search_button(&mut self, after: usize) -> Option<&'static str> {
+        self.button_owner.as_ref()?;
+        let x = after.checked_add(1)?;
+        let room = usize::from(self.area.width).checked_sub(x)?;
+        let text = ["Search chats", "Search"]
+            .into_iter()
+            .find(|text| text.len() <= room)?;
+        if self.area.height == 0 {
+            return None;
+        }
+        self.search = Some(Rect::new(
+            self.area.x + x as u16,
+            self.area.y,
             text.len() as u16,
             1,
         ));
@@ -362,6 +387,7 @@ pub(in crate::tui) struct Pointer {
     map: Option<Projection>,
     press: Option<Press>,
     pub(in crate::tui) button_press: Option<ButtonPress>,
+    hidden_search: bool,
     close: Option<CloseMark>,
     resize: Option<Resize>,
     hover: Option<Hover>,
@@ -404,6 +430,11 @@ impl Pointer {
 
     pub(super) fn bind(&mut self, map: Option<Projection>) {
         self.scroll_pending = false;
+        // Width previews replace the vertical header without changing the
+        // resize hit map. Its old search label is inert until painted again.
+        self.hidden_search = map
+            .as_ref()
+            .is_some_and(|map| map.search.is_some() && self.preview(map).is_some());
         self.window = self
             .window
             .filter(|window| map.as_ref().is_some_and(|map| window.painted(map)));
@@ -473,8 +504,9 @@ impl Pointer {
         self.hover.take().is_some_and(|hover| hover.visible) || close
     }
 
-    pub(in crate::tui) fn awaiting_close(&self) -> bool {
+    pub(in crate::tui) fn awaiting_control(&self) -> bool {
         self.close.as_ref().is_some_and(|mark| !mark.painted)
+            || (self.hidden_search && self.resize.is_none())
     }
 
     pub(super) fn paint_close(&mut self, frame: &mut ratatui::Frame) {
@@ -638,6 +670,7 @@ impl AppState {
         };
         let point = Position::new(event.column, event.row);
         map.add.is_some_and(|rect| rect.contains(point))
+            || (!pointer.hidden_search && map.search.is_some_and(|rect| rect.contains(point)))
             || (button == MouseButton::Left
                 && pointer
                     .close
@@ -665,7 +698,12 @@ impl AppState {
             MouseEventKind::Down(button) | MouseEventKind::Up(button) => button,
             _ => return None,
         };
-        let button = if map.add.is_some_and(|rect| rect.contains(point)) {
+        let button = if map.search.is_some_and(|rect| rect.contains(point)) {
+            if pointer != MouseButton::Left {
+                return None;
+            }
+            Button::Search
+        } else if map.add.is_some_and(|rect| rect.contains(point)) {
             match pointer {
                 MouseButton::Left => Button::New,
                 MouseButton::Right => Button::Closed,

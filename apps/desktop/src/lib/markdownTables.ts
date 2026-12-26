@@ -5,6 +5,84 @@ interface Scrollport {
   rtl: boolean;
 }
 
+// Only classify short, complete cell values. In particular, version numbers,
+// dates, command flags and numbered prose must stay in text columns.
+const metric = /^(?:[+\-−~≈<>≤≥$€£]\s*){0,2}(?:\d{1,3}(?:,\d{3})+|\d+(?:_\d+)*)(?:\.\d+)?(?:\s*(?:%|x|×|k|K|M|G|T|s|B|KiB|MiB|GiB|TiB|KB|MB|GB|TB|ms|µs|us|ns|sec|min|hr|px|pt|fps|Hz))?$/u;
+const missing = /^(?:—|–|-|n\/a|N\/A|never|none)$/;
+
+function numeric(value: string): boolean {
+  if (value.indexOf('-') !== value.lastIndexOf('-')) return false;
+  // A compact second measure, such as "255 (35%)".
+  if (value.endsWith(')')) {
+    const at = value.lastIndexOf('(');
+    if (at < 1 || !metric.test(value.slice(at + 1, -1).trim())) return false;
+    value = value.slice(0, at).trimEnd();
+  }
+  const range = value.split(/–|→|->/);
+  return range.length <= 2 && range.every(part => metric.test(part.trim()));
+}
+
+/** Keep the existing DOM and every source space intact for Find, quotes,
+ * selection and clipboard. Read once on final render, never on scroll. */
+function formatTables(tables: HTMLTableElement[]) {
+  let remaining = 8192;
+  const compact: HTMLTableCellElement[] = [];
+  const right: HTMLTableCellElement[] = [];
+  for (const table of tables) {
+    const head = table.tHead?.rows[0];
+    const width = head?.cells.length;
+    if (!head || !width || width > 64 || table.rows.length * width > remaining) continue;
+    const rows = Array.from(table.rows);
+    remaining -= rows.length * width;
+    if (rows.some(row => row.cells.length !== width)) continue;
+    for (let column = 0; column < width; column++) {
+      let eligible = true;
+      let values = 0, measures = 0, placeholders = 0;
+      for (const row of rows) {
+        const cell = row.cells[column];
+        if (cell.hasAttribute('align')) eligible = false;
+        const raw = cell.textContent;
+        if (raw.length > 96) {
+          if (row !== head) eligible = false;
+          continue;
+        }
+        const text = raw.trim();
+        const length = [...text].length;
+        if (row !== head && length > 24) {
+          eligible = false;
+          continue;
+        }
+        // Never use the label of a link, a formula, a code span or a
+        // control as evidence for numeric alignment or forced no-wrap.
+        if (cell.childElementCount && cell.querySelector(':not(strong,em,s,del)')) {
+          if (row !== head) values++;
+          continue;
+        }
+        if (!text) continue;
+        if (row === head) {
+          if (length <= 16 && text.includes(' ')) compact.push(cell);
+          continue;
+        }
+        values++;
+        if (missing.test(text)) placeholders++;
+        else if (numeric(text)) {
+          measures++;
+          if (text.includes(' ') && (!text.endsWith(' s') || text.includes('.'))) compact.push(cell);
+        }
+      }
+      if (eligible && measures && (measures + placeholders) * 100 >= values * 65) {
+        for (const row of rows) right.push(row.cells[column]);
+      }
+    }
+  }
+  for (const cell of right) cell.dataset.tableNumeric = '';
+  for (const cell of compact) cell.dataset.tableCompact = '';
+  return () => {
+    for (const cell of right) delete cell.dataset.tableNumeric;
+    for (const cell of compact) delete cell.dataset.tableCompact;
+  };
+}
+
 function edges({ table, extent, rtl }: Scrollport) {
   if (!extent) return;
   const x = (rtl ? extent : 0) + table.scrollLeft;
@@ -41,9 +119,10 @@ function apply(port: Scrollport) {
 
 /** The native table stays the scrollport used by Find and text selection.
  * Observe the header too, since its intrinsic width can change with fonts. */
-export function observeMarkdownTables(root: HTMLElement) {
+export function observeMarkdownTables(root: HTMLElement, complete = true) {
   const tables = [...root.querySelectorAll('table')];
   if (!tables.length) return;
+  const clearFormat = complete ? formatTables(tables) : undefined;
   const ports = new Map<HTMLTableElement, Scrollport>();
   const controller = new AbortController();
   const { signal } = controller;
@@ -98,5 +177,6 @@ export function observeMarkdownTables(root: HTMLElement) {
   return () => {
     controller.abort();
     observer?.disconnect();
+    clearFormat?.();
   };
 }

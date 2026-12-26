@@ -64,6 +64,7 @@ mod fork;
 mod goal;
 mod highlights;
 pub(super) mod jobs;
+mod keymap;
 mod mcp;
 mod mcp_prompt;
 mod media;
@@ -74,6 +75,7 @@ mod reference;
 mod review_chat;
 mod saved_search;
 mod session_images;
+mod session_pointer;
 mod session_settings;
 mod settings;
 mod sidebar;
@@ -90,6 +92,7 @@ mod usage;
 mod workers;
 mod workspace_chats;
 mod workspace_paths;
+mod workspace_pointer;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_TOOL_OUTPUT_LINES: usize = 40;
@@ -137,7 +140,8 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     if let Some(picker) = &prior_picker {
         picker.apply_wheel(state, frame.area().as_size());
     }
-    if frame.area().width >= 24 && frame.area().height >= 8 {
+    let fits = frame.area().width >= 24 && frame.area().height >= 8;
+    if fits && !state.paging_chats {
         state.tabs.button_barrier = false;
     }
     if state.picker_barrier
@@ -304,7 +308,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
         .map(|menu| directory_copy(frame, menu));
     if let Overlay::DirectoryCopy(menu) = &mut state.overlay {
         menu.disarm();
-        menu.visible = directory == Some(true);
+        menu.screen = (directory == Some(true)).then_some(frame.area().as_size());
     }
     if directory.is_some() {
         super::theme::colors::finish(frame, state.monochrome());
@@ -390,6 +394,9 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
         draw_chat(frame, state, prior_question, prior_latest);
         if let Some(picker) = &mut state.tabs.picker {
             picker.keep_press(prior_picker);
+            if picker.workspace_press.is_some() {
+                state.await_picker_frame();
+            }
         }
         if let Some(tools) = &mut state.tool_pointer {
             tools.keep_press(prior_tools);
@@ -449,11 +456,18 @@ fn draw_chat(
             link.screen = visible.then(|| area.as_size());
         }
     }
+    let shortcuts_available = state.prompt_available() && !state.selection.active();
     if let Overlay::Settings(menu) = &mut state.overlay {
+        if menu.shortcuts.is_some() && !shortcuts_available {
+            menu.interrupt_keys();
+        }
         menu.visible = state.pending_permission.is_none()
             && state.pending_question.is_none()
             && state.pending_secret.is_none()
+            && (menu.shortcuts.is_none() || shortcuts_available)
             && settings::fits(frame.area(), menu, state.view);
+        menu.key_screen =
+            (menu.visible && menu.shortcuts.is_some()).then(|| frame.area().as_size());
     }
     // Require the actual setting, value and project-specific explanation.
     // A cramped F3 shows fewer rows and can clip the hint completely.
@@ -703,9 +717,32 @@ fn draw_chat(
     if let Some(view) = &mut state.local_scope {
         view.painted = modals.local_session;
     }
+    // A short frame may show only the query, an error or another prompt.
+    // Keep the page unarmed until the highlighted row actually fits.
+    if state.paging_chats && area.width >= 24 && area.height >= 8 {
+        let ready = match &state.overlay {
+            Overlay::Tabs {
+                painted, matches, ..
+            } => painted.is_some() || matches.is_empty(),
+            Overlay::Sessions { matches, .. } => {
+                modals.local_session.is_some() || matches.is_empty()
+            }
+            Overlay::Workspaces(menu) => {
+                !menu.can_page()
+                    || menu.matches.is_empty()
+                    || menu.visible_chat.is_some()
+                    || menu.visible_folder.is_some()
+            }
+            _ => true,
+        };
+        if ready {
+            state.tabs.button_barrier = false;
+            state.paging_chats = false;
+        }
+    }
     let armed = match &state.overlay {
         Overlay::Tabs { .. } => state.tab_lookup_ticket.is_some(),
-        Overlay::Workspaces(menu) => menu.lookup_ticket.is_some(),
+        Overlay::Workspaces(menu) => menu.visible_folder.is_some() || menu.visible_chat.is_some(),
         Overlay::Sessions { query, .. } => {
             modals.local_session.is_some() && super::sessions::literal_id(query).is_some()
         }
@@ -3422,6 +3459,10 @@ fn footer_with_hint(
         Overlay::Fast(_) => {
             add_key_hint(&mut spans, "Esc", "keep draft", theme);
         }
+        Overlay::Mcp(menu) if menu.status_only() => {
+            add_key_hint(&mut spans, "↑↓", "browse", theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
         Overlay::Mcp(menu) if menu.diagnosis.is_some() => {
             if menu
                 .diagnosis
@@ -3568,12 +3609,17 @@ fn footer_with_hint(
         }
         Overlay::Transcript { .. } => {
             add_key_hint(&mut spans, "/", "search", theme);
+            add_key_hint(&mut spans, "Ctrl+K", "shortcuts", theme);
             add_key_hint(&mut spans, "←→", "change", theme);
             add_key_hint(&mut spans, "Ctrl+R", "reset one", theme);
             add_key_hint(&mut spans, "R", "reset all", theme);
             add_key_hint(&mut spans, "Esc", "done", theme);
             add_key_hint(&mut spans, "↑↓", "choose", theme);
             add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
+        }
+        Overlay::Settings(menu) if menu.shortcuts.is_some() => {
+            add_key_hint(&mut spans, "Esc", "back", theme);
+            add_key_hint(&mut spans, "Ctrl+C", "close shortcuts", theme);
         }
         Overlay::Settings(menu) => {
             if menu.review.is_some() {
@@ -4348,8 +4394,14 @@ fn render_modal_overlays(
             if let Some(panel) = state.current_saved_search() {
                 saved_ready = saved_search::draw(frame, panel, theme);
             } else {
-                local_session =
-                    render_session_picker(frame, area, state, theme, &mut delete_visible)
+                local_session = render_session_picker(
+                    frame,
+                    area,
+                    state,
+                    theme,
+                    &mut delete_visible,
+                    &mut tab_picker,
+                )
             }
         }
         Overlay::Credentials(form) if state.credential_owner() => {
@@ -4357,7 +4409,9 @@ fn render_modal_overlays(
         }
         Overlay::McpPrompt(menu) => mcp_prompt::draw(frame, area, menu, theme),
         Overlay::Mcp(menu) => mcp::draw(frame, area, menu, theme, state.empty_help_draft()),
-        Overlay::Workspaces(menu) => render_workspaces(frame, area, menu, theme),
+        Overlay::Workspaces(menu) => {
+            tab_picker = render_workspaces(frame, area, state, menu, theme)
+        }
         Overlay::Tabs { .. } => tab_picker = render_tab_picker(frame, area, state, theme),
         Overlay::Debug(_)
         | Overlay::Todos(_)
@@ -4603,7 +4657,7 @@ impl SessionPickerView<'_> {
         &self,
         session: &opencode_storage::repository::SessionRecord,
         is_selected: bool,
-    ) -> Line<'static> {
+    ) -> (Line<'static>, Option<usize>) {
         let theme = self.theme;
         let is_current = self.state.session_id == Some(session.id);
         let marker = match (is_selected, is_current) {
@@ -4641,7 +4695,7 @@ impl SessionPickerView<'_> {
             }
         }
         let prefix_width = Span::raw(format!("{marker}{badge}")).width();
-        let available = self.inner_width.saturating_sub(prefix_width);
+        let mut available = self.inner_width.saturating_sub(prefix_width);
         let display_title: String = session_display_title(&session.title)
             .chars()
             .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -4653,6 +4707,33 @@ impl SessionPickerView<'_> {
         let short_meta = format!(" · {}{current_tag}", session.model_id);
         let title_width = Span::raw(display_title.as_str()).width();
         let min_title = 12usize;
+        let status = self.status(session).map(|status| {
+            // On a narrow screen put the compact signal in the marker's
+            // trailing cell. Never displace a pin or cut a complete title
+            // just to spell out the status.
+            let short_width = Span::raw(short_meta.as_str()).width();
+            let reserve = if title_width + short_width <= available {
+                title_width + short_width
+            } else if available > short_width + min_title {
+                short_width + min_title
+            } else {
+                title_width.min(available)
+            };
+            let rich = status.label.len() + reserve <= available;
+            let text = if rich {
+                available -= status.label.len();
+                format!("{} ", status.label.trim_start())
+            } else {
+                status.compact.to_owned()
+            };
+            (
+                rich,
+                Span::styled(
+                    text,
+                    Style::new().fg(status.color).add_modifier(Modifier::BOLD),
+                ),
+            )
+        });
         let (title_text, meta) = if title_width + Span::raw(full_meta.as_str()).width() <= available
         {
             (display_title, full_meta)
@@ -4669,24 +4750,32 @@ impl SessionPickerView<'_> {
                 (truncate_display(&display_title, available), String::new())
             }
         };
-        let mut spans = vec![
-            Span::styled(
-                marker.to_owned(),
-                Style::new().fg(marker_color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
+        // Bind hits to the complete visible label, excluding selection
+        // padding. Dropping optional metadata cannot hide a clipped title.
+        let complete = title_width + Span::raw(meta.as_str()).width() <= available;
+        let marker_style = Style::new().fg(marker_color).add_modifier(Modifier::BOLD);
+        let badge = Span::styled(
+            badge,
+            Style::new().fg(mode_color).add_modifier(Modifier::BOLD),
+        );
+        let mut spans = match status {
+            Some((false, signal)) => vec![
+                Span::styled(marker.strip_suffix(' ').unwrap_or(marker), marker_style),
+                signal,
                 badge,
-                Style::new().fg(mode_color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                title_text,
-                Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
-            ),
-        ];
+            ],
+            Some((true, signal)) => vec![Span::styled(marker, marker_style), badge, signal],
+            None => vec![Span::styled(marker, marker_style), badge],
+        };
+        spans.push(Span::styled(
+            title_text,
+            Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+        ));
         if !meta.is_empty() {
             spans.push(Span::styled(meta, Style::new().fg(theme.muted)));
         }
         let mut line = Line::from(spans);
+        let hit = complete.then(|| line.width());
         if is_selected {
             let padding = self.inner_width.saturating_sub(line.width());
             if padding > 0 {
@@ -4697,7 +4786,27 @@ impl SessionPickerView<'_> {
             }
             line.style = Style::new().bg(theme.selection_bg);
         }
-        line
+        (line, hit)
+    }
+
+    // Only project an open, local, primary tab onto its own saved row.
+    // A different owner can be imported under the same UUID.
+    fn status(&self, session: &opencode_storage::repository::SessionRecord) -> Option<TabStatus> {
+        let tab = self.state.tabs.find(session.id)?;
+        if !self.action.is_browse()
+            || session.parent_id.is_some()
+            || !tab.owns(session)
+            || self.state.session_is_archived(session.id)
+            || session.workspace_path != opencode_core::normalize_path(&self.state.workspace_root)
+        {
+            return None;
+        }
+        let status = if self.state.session_id == Some(session.id) && self.state.busy {
+            activity_status(Some(super::tabs::RunState::Running), None, self.theme)
+        } else {
+            tab_status(self.state, tab, self.theme)
+        };
+        (!status.label.is_empty()).then_some(status)
     }
 
     /// Lines above the session rows (filter, inline rename/delete prompt,
@@ -4879,6 +4988,7 @@ fn render_session_picker(
     state: &AppState,
     theme: &Theme,
     delete_visible: &mut bool,
+    picker: &mut Option<Box<tab_picker::Frame>>,
 ) -> Option<uuid::Uuid> {
     if area.width < 20 || area.height < 5 {
         return None;
@@ -4935,17 +5045,37 @@ fn render_session_picker(
     let list_capacity = max_inner.saturating_sub(content.len());
     let selected = (*selected).min(matches.len().saturating_sub(1));
     let visible_rows = matches.len().min(list_capacity);
+    let mut rows = Vec::new();
     if visible_rows > 0 {
         let window = visible_window(selected, matches.len(), visible_rows);
+        // Include the full filter, cursor, separators and widest count.
+        if inner_width >= 36
+            && Span::raw(query.as_str()).width()
+                + 11
+                + format!("{} of {}", matches.len(), sessions.len()).len()
+                <= inner_width
+        {
+            *picker = tab_picker::Frame::capture(
+                state,
+                frame.area().as_size(),
+                window..window + visible_rows,
+            );
+        }
         for position in window..(window + visible_rows).min(matches.len()) {
             if let Some(session) = matches.get(position).and_then(|&index| sessions.get(index)) {
                 if position == selected
-                    && inner_width >= 36
-                    && reviewed.is_some_and(|row| row.id == session.id)
+                    && ((state.paging_chats && state.local_scope.is_none())
+                        || (inner_width >= 36 && reviewed.is_some_and(|row| row.id == session.id)))
                 {
                     shown = Some(session.id);
                 }
-                content.push(view.row_line(session, position == selected));
+                let (line, hit) = view.row_line(session, position == selected);
+                if let Some(width) =
+                    hit.filter(|_| picker.is_some() && session_pointer::eligible(state, session))
+                {
+                    rows.push((session.id, content.len(), width));
+                }
+                content.push(line);
             }
         }
     }
@@ -4984,6 +5114,9 @@ fn render_session_picker(
     }
     let more_above = offset > 0;
     let more_below = offset + inner_height < content_len;
+    if more_above || more_below {
+        *picker = None;
+    }
     let mut title = match action {
         SessionAction::Rename { .. } => "sessions · rename".to_owned(),
         SessionAction::ConfirmDelete { .. } => "sessions · delete".to_owned(),
@@ -5022,6 +5155,11 @@ fn render_session_picker(
     frame.render_widget(Clear, rect);
     let block = modal_block(title, theme.accent, theme);
     let inner = block.inner(rect);
+    if let Some(picker) = picker {
+        for (id, line, width) in rows {
+            picker.add_row(id, inner, line, width);
+        }
+    }
     frame.render_widget(block, rect);
     if inner.height == 0 || inner.width == 0 {
         return None;
@@ -5413,13 +5551,21 @@ struct TabStatus {
 }
 
 fn tab_status(state: &AppState, tab: &super::tabs::Tab, theme: &Theme) -> TabStatus {
-    use super::tabs::{RunState, Unread};
     let running = state
         .tabs
         .running
         .get(&tab.id)
         .map(|activity| activity.state);
-    let (marker, compact, label, color) = match (running, tab.unread_kind) {
+    activity_status(running, tab.unread_kind, theme)
+}
+
+fn activity_status(
+    running: Option<super::tabs::RunState>,
+    unread: Option<super::tabs::Unread>,
+    theme: &Theme,
+) -> TabStatus {
+    use super::tabs::{RunState, Unread};
+    let (marker, compact, label, color) = match (running, unread) {
         (Some(RunState::Permission), _) => (" !", "!", " [permission]", theme.warning),
         (Some(RunState::Question), _) => (" ?", "?", " [question]", theme.warning),
         (Some(RunState::Input), _) => (" ?", "?", " [needs input]", theme.warning),
@@ -5510,6 +5656,18 @@ fn preview_label(title: &str, room: usize) -> String {
     label
 }
 
+fn append_tab_search(
+    line: &mut Vec<Span<'static>>,
+    map: Option<&mut tab_strip::Projection>,
+    theme: &Theme,
+) {
+    let used = line.iter().map(Span::width).sum();
+    if let Some(label) = map.and_then(|map| map.search_button(used)) {
+        line.push(Span::raw(" "));
+        line.push(Span::styled(label, theme.keycap()));
+    }
+}
+
 fn render_tab_column(
     frame: &mut Frame,
     area: Rect,
@@ -5557,10 +5715,14 @@ fn render_tab_column(
             header.push_str(&format!("  ↑{start}"));
         }
     }
-    let mut lines = vec![Line::styled(
+    let mut heading = vec![Span::styled(
         header,
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     )];
+    if !compact {
+        append_tab_search(&mut heading, map.as_mut(), theme);
+    }
+    let mut lines = vec![Line::from(heading)];
     for (index, tab) in tabs.iter().enumerate().skip(start).take(count) {
         let (span, clipped) = tab_label(state, theme, index, tab, width, map.is_some(), compact);
         if let Some(map) = &mut map {
@@ -5672,6 +5834,7 @@ fn render_tab_strip(
         line.push(arrow);
     } else if let Some(text) = map.as_mut().and_then(|map| map.add_button(column, 0)) {
         line.push(Span::styled(text, theme.keycap()));
+        append_tab_search(&mut line, map.as_mut(), theme);
     }
     if let Some(map) = &map {
         state
@@ -6238,22 +6401,22 @@ fn render_fast_review(
 fn render_workspaces(
     frame: &mut Frame,
     area: Rect,
+    state: &AppState,
     menu: &super::workspace::WorkspaceMenu,
     theme: &Theme,
-) {
+) -> Option<Box<tab_picker::Frame>> {
     if let Some(form) = &menu.checkout {
         checkout::draw(frame, area, form, theme);
-        return;
+        return None;
     }
     if let Some(review) = &menu.review {
         move_session::draw(frame, area, review, theme);
-        return;
+        return None;
     }
     if menu.list.is_chats() {
-        workspace_chats::draw(frame, area, menu, theme);
-        return;
+        return workspace_chats::draw(frame, area, state, menu, theme);
     }
-    workspace_paths::draw(frame, area, menu, theme);
+    workspace_paths::draw(frame, area, state, menu, theme)
 }
 
 fn render_find(frame: &mut Frame, area: Rect, find: &super::find::Preview<'_>, theme: &Theme) {
@@ -6480,7 +6643,14 @@ fn render_help(
     if area.width < 30 || area.height < if leader { 5 } else { 8 } {
         return None;
     }
-    let width = area.width.saturating_sub(6).clamp(44, 136).min(area.width);
+    // The full guide pairs shortcut and command summaries. Let each column
+    // use up to 80 cells on wide terminals before stacking those rows.
+    let max_width = if leader { 136 } else { 162 };
+    let width = area
+        .width
+        .saturating_sub(6)
+        .clamp(44, max_width)
+        .min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let mut content: Vec<Line<'static>> = Vec::new();
     // Match one visible label and description at a time, before packing
@@ -6505,6 +6675,7 @@ fn render_help(
         ])
     };
     let binding = |(key, action): &(&str, &'static str)| {
+        let (key, action) = state.keymap.help_group(key, action);
         let label = match key.strip_prefix("Ctrl+X ") {
             Some(rest) if filter.is_some() => {
                 // "Ctrl+X D / U" should also be found by typing "Ctrl+X U".

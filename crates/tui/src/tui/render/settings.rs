@@ -39,6 +39,9 @@ pub(super) fn row(
 
 fn content(area: Rect, menu: &Menu, view: TranscriptDisplay, theme: &Theme) -> Vec<Line<'static>> {
     let width = usize::from(area.width.saturating_sub(4).clamp(1, 66));
+    if let Some(editor) = menu.shortcuts.as_deref() {
+        return super::keymap::content(editor, area, width, theme);
+    }
     let accent = Style::new().fg(theme.accent);
     if let Some((setting, before)) = menu.review {
         if before != view {
@@ -114,7 +117,11 @@ fn content(area: Rect, menu: &Menu, view: TranscriptDisplay, theme: &Theme) -> V
 }
 
 fn full(area: Rect, lines: &[Line<'_>]) -> bool {
-    area.width >= 32 && lines.len() + 4 <= usize::from(area.height)
+    area.width >= 32
+        && lines.len() + 4 <= usize::from(area.height)
+        && lines
+            .iter()
+            .all(|line| line.width() <= usize::from(area.width.saturating_sub(4).min(66)))
 }
 
 pub(super) fn fits(area: Rect, menu: &Menu, view: TranscriptDisplay) -> bool {
@@ -137,7 +144,9 @@ pub(super) fn draw(
         area.width.saturating_sub(2).min(68),
         (lines.len() as u16 + 2).min(area.height),
     );
-    let title = if menu.review.is_some() {
+    let title = if menu.shortcuts.is_some() {
+        "Keyboard shortcuts".to_owned()
+    } else if menu.review.is_some() {
         "Reset one setting".to_owned()
     } else {
         match menu.matches.len() {

@@ -187,8 +187,28 @@ impl Row {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum View {
+    Manage,
+    Status,
+}
+
+impl View {
+    // A connected HTTP transport may have lost its authorization after startup.
+    // Management still needs to offer Disconnect for that transport.
+    pub(super) fn auth_notice(self, auth: McpAuthState) -> Option<&'static str> {
+        match (self, auth) {
+            (Self::Status, McpAuthState::Pending) => Some("Authentication pending"),
+            (Self::Status, McpAuthState::NeedsAuth) => Some("Needs authentication"),
+            (Self::Status, McpAuthState::Error) => Some("Authentication failed"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct Picker {
+    pub(super) view: View,
     pub(super) session: Uuid,
     pub(super) rows: Vec<Row>,
     pub(super) query: String,
@@ -213,8 +233,15 @@ impl fmt::Debug for Picker {
 }
 
 impl Picker {
-    pub(super) fn new(session: Uuid, rows: Vec<Row>, query: &str, route: Route) -> Self {
+    pub(super) fn new(
+        session: Uuid,
+        rows: Vec<Row>,
+        query: &str,
+        route: Route,
+        view: View,
+    ) -> Self {
         let mut menu = Self {
+            view,
             session,
             rows,
             query: String::new(),
@@ -230,6 +257,17 @@ impl Picker {
         };
         menu.edit(Some(query));
         menu
+    }
+
+    pub(super) fn status_only(&self) -> bool {
+        self.view == View::Status
+    }
+
+    pub(super) fn same_status_owner(&self, state: &AppState) -> bool {
+        state.session_id == Some(self.session)
+            && state.worker_parent.is_none()
+            && state.prompt_available()
+            && self.route == Route::new(state, self.route.generation)
     }
 
     pub(super) fn selection(&self) -> Option<&Row> {
@@ -287,7 +325,11 @@ impl Picker {
             .iter()
             .enumerate()
             .filter_map(|(i, r)| {
-                let haystack = format!("{} {}", r.name.to_lowercase(), r.transport);
+                let mut haystack = format!("{} {}", r.name.to_lowercase(), r.transport);
+                if self.status_only() {
+                    haystack.push(' ');
+                    haystack.push_str(&r.status.to_lowercase());
+                }
                 query
                     .split_whitespace()
                     .all(|word| haystack.contains(word))
@@ -299,6 +341,24 @@ impl Picker {
 }
 
 impl AppState {
+    pub(super) fn mcp_status_request(&self) -> Option<Uuid> {
+        let session = self.session_id?;
+        let draft = self.composer.text();
+        let (command, args) = draft.split_once(' ')?;
+        ((command.eq_ignore_ascii_case("/status")
+            || (command.eq_ignore_ascii_case("/usage")
+                && self.local_alias("usage") == Some("status")))
+            && args.trim().eq_ignore_ascii_case("mcp")
+            && !draft.contains(char::is_control)
+            && self.composer.cursor() == self.composer.chars().len()
+            && !self.composer.has_recall_draft()
+            && !self.has_files()
+            && !self.overlay.is_modal()
+            && self.worker_parent.is_none()
+            && self.prompt_available())
+        .then_some(session)
+    }
+
     pub(super) fn empty_help_draft(&self) -> bool {
         self.composer.is_empty()
             && !self.has_files()
@@ -349,6 +409,20 @@ impl AppState {
         let press = key.kind == KeyEventKind::Press;
         let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        if menu.status_only() {
+            match key.code {
+                KeyCode::Esc if press && plain => {
+                    self.close_overlay();
+                    self.suppress_repeat = true;
+                }
+                KeyCode::Up if plain => self.move_overlay_selection(-1),
+                KeyCode::Down if plain => self.move_overlay_selection(1),
+                KeyCode::Backspace if plain => menu.edit(None),
+                KeyCode::Char(ch) if plain && !ch.is_control() => menu.edit(Some(&ch.to_string())),
+                _ => {}
+            }
+            return vec![];
+        }
         if let Some(ticket) = menu.ticket {
             if press && plain && key.code == KeyCode::Esc {
                 menu.ticket = None;

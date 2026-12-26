@@ -67,10 +67,11 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, menu: &Palet
         } else {
             theme.base()
         };
+        let hint = row.shortcut_hint(state);
         let tail = if width >= 60 && !row.command.is_empty() && row.group != "Custom" {
-            format!(" /{}  {}", row.command, row.key)
-        } else if width >= 36 && !row.key.is_empty() {
-            format!(" {}", row.key)
+            format!(" /{}  {}", row.command, hint)
+        } else if width >= 36 && !hint.is_empty() {
+            format!(" {hint}")
         } else {
             String::new()
         };

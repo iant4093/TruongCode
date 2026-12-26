@@ -171,3 +171,46 @@ it('makes incomplete results explicit and preserves access only to complete reco
   expect(select).toHaveBeenCalledWith('patch', turn.tools[0]);
   expect(open).not.toHaveBeenCalled();
 });
+
+it('routes every chosen file to its exact patch or individual edit, including a reused path', () => {
+  const inspect = vi.fn();
+  act(() => root.render(createElement(TurnCard, {
+    turn, onSelectTool: select, onInspectRecorded: inspect, sessionLinks: new Map(), onOpenSessionLink: noop,
+    onForkHere: noop, onQuote: noop, onRewindHere: noop, navigation,
+  })));
+  click(toggle());
+  const third = rows()[2];
+  click(third);
+  expect(inspect).toHaveBeenCalledWith(expect.objectContaining({ tool: turn.tools[0], path: 'c' }), third);
+  click(rows()[0]);
+  const [earlier, later] = rows('[data-turn-edit]');
+  click(earlier);
+  click(later);
+  expect(inspect).toHaveBeenCalledWith(expect.objectContaining({ tool: turn.tools[0], path }), earlier);
+  expect(inspect).toHaveBeenCalledWith(expect.objectContaining({ tool: turn.tools[1], path }), later);
+  current.mockReturnValueOnce(false);
+  click(later);
+  expect(inspect).toHaveBeenCalledTimes(3);
+  expect(select).not.toHaveBeenCalled();
+  expect(open).not.toHaveBeenCalled();
+});
+
+it('reveals an offscreen keyboard or return target without scrolling an already visible row', () => {
+  render();
+  click(toggle());
+  const [a, b] = rows();
+  const reveal = vi.fn();
+  a.scrollIntoView = b.scrollIntoView = reveal;
+  const bounds = (top: number) => new DOMRect(0, top, 80, 30);
+  a.closest('ol')!.getBoundingClientRect = () => bounds(0);
+  a.getBoundingClientRect = () => bounds(0);
+  b.getBoundingClientRect = () => bounds(75);
+  key('Home');
+  expect(document.activeElement).toBe(a);
+  expect(reveal).not.toHaveBeenCalled();
+  key('ArrowDown');
+  expect(document.activeElement).toBe(b);
+  expect(reveal).toHaveBeenCalledExactlyOnceWith({ block: 'nearest', inline: 'nearest' });
+  expect(open).not.toHaveBeenCalled();
+  expect(select).not.toHaveBeenCalled();
+});

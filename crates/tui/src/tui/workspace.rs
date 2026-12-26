@@ -194,6 +194,12 @@ impl WorkspaceMenu {
             .and_then(|&index| self.rows.get(index))
     }
 
+    pub(super) fn can_page(&self) -> bool {
+        self.review.is_none()
+            && self.checkout.is_none()
+            && !matches!(self.list, WorkspaceList::Folder(_))
+    }
+
     pub(super) fn lookup_target(&self, ticket: Uuid, id: Uuid) -> Option<WorkspaceTarget> {
         if !self.list.is_chats()
             || self.loading()
@@ -209,9 +215,15 @@ impl WorkspaceMenu {
     }
 
     pub(super) fn invalidate(&mut self) {
+        self.scope_error = None;
+        self.invalidate_layout();
+    }
+
+    // Resizing invalidates every reviewed target. A refusal still describes
+    // the same query and must remain visible until that selection changes.
+    pub(super) fn invalidate_layout(&mut self) {
         self.visible_chat = None;
         self.lookup_ticket = None;
-        self.scope_error = None;
         self.visible_folder = None;
         self.inspecting = None;
         self.requested = None;
@@ -362,7 +374,8 @@ impl AppState {
         let Some(row) = menu.selection() else {
             return Vec::new();
         };
-        if menu.review.is_some()
+        if self.paging_chats
+            || menu.review.is_some()
             || menu.checkout.is_some()
             || menu.loading()
             || (menu.projects.is_some() && (move_requested || row.target.project.is_none()))
@@ -484,7 +497,7 @@ impl AppState {
     }
 
     pub(super) fn inspect_project(&mut self) -> Vec<Effect> {
-        if !self.tab_idle() || self.worker_parent.is_some() {
+        if !self.tab_idle() || self.worker_parent.is_some() || self.paging_chats {
             return vec![];
         }
         let Overlay::Workspaces(menu) = &mut self.overlay else {

@@ -3,7 +3,14 @@
 //! mode. Invalid replacements do not displace a working keymap.
 mod actions;
 mod bindings;
+#[cfg(test)]
+mod edit_tests;
+pub(super) mod editor;
 mod help;
+mod profile;
+#[cfg(test)]
+mod profile_tests;
+mod store;
 #[cfg(test)]
 mod tests;
 
@@ -45,6 +52,115 @@ actions! {
     Settings => ("settings.open","Display settings","f3"),
     Thinking => ("session.thinking.toggle","Toggle thinking","f6"),
     Tools => ("session.tool.details","Toggle tool details","f7"),
+    Tab1 => ("session.tab.select.1","Switch to tab 1","ctrl+1"),
+    Tab2 => ("session.tab.select.2","Switch to tab 2","ctrl+2"),
+    Tab3 => ("session.tab.select.3","Switch to tab 3","ctrl+3"),
+    Tab4 => ("session.tab.select.4","Switch to tab 4","ctrl+4"),
+    Tab5 => ("session.tab.select.5","Switch to tab 5","ctrl+5"),
+    Tab6 => ("session.tab.select.6","Switch to tab 6","ctrl+6"),
+    Tab7 => ("session.tab.select.7","Switch to tab 7","ctrl+7"),
+    Tab8 => ("session.tab.select.8","Switch to tab 8","ctrl+8"),
+    Tab9 => ("session.tab.select.9","Switch to tab 9","ctrl+9"),
+    Tab10 => ("session.tab.select.10","Switch to tab 10","ctrl+0"),
+    Pin1 => ("session.quick_switch.1","Open pinned chat 1","alt+1"),
+    Pin2 => ("session.quick_switch.2","Open pinned chat 2","alt+2"),
+    Pin3 => ("session.quick_switch.3","Open pinned chat 3","alt+3"),
+    Pin4 => ("session.quick_switch.4","Open pinned chat 4","alt+4"),
+    Pin5 => ("session.quick_switch.5","Open pinned chat 5","alt+5"),
+    Pin6 => ("session.quick_switch.6","Open pinned chat 6","alt+6"),
+    Pin7 => ("session.quick_switch.7","Open pinned chat 7","alt+7"),
+    Pin8 => ("session.quick_switch.8","Open pinned chat 8","alt+8"),
+    Pin9 => ("session.quick_switch.9","Open pinned chat 9","alt+9"),
+    HistoryBack => ("session.tab.history.back","Back in tab history","<leader>{"),
+    HistoryForward => ("session.tab.history.forward","Forward in tab history","<leader>}"),
+    UnreadNext => ("session.tab.next_unread","Next unread tab","alt+shift+down"),
+    UnreadPrevious => ("session.tab.previous_unread","Previous unread tab","alt+shift+up"),
+    Parent => ("session.parent","Parent chat","<leader>up"),
+    Child => ("session.child.open","First worker chat","<leader>down"),
+    NextSibling => ("session.child.next","Next sibling worker","<leader>right"),
+    PreviousSibling => ("session.child.previous","Previous sibling worker","<leader>left"),
+    First => ("session.first","First message","ctrl+home,ctrl+g"),
+    Latest => ("session.last","Follow latest message","ctrl+end"),
+    PageUp => ("session.page.up","Page up in chat","pageup"),
+    PageDown => ("session.page.down","Page down in chat","pagedown"),
+    HalfPageUp => ("session.half.page.up","Half page up (additional key)","none"),
+    HalfPageDown => ("session.half.page.down","Half page down (additional key)","none"),
+    LineUp => ("session.line.up","One line up (additional key)","none"),
+    LineDown => ("session.line.down","One line down (additional key)","none"),
+    NextMessage => ("session.message.next","Next message","alt+pagedown"),
+    PreviousMessage => ("session.message.previous","Previous message","alt+pageup"),
+    NextPrompt => ("session.message.user.next","Next prompt (additional key)","none"),
+    PreviousPrompt => ("session.message.user.previous","Previous prompt (additional key)","none"),
+    LastPrompt => ("session.messages_last_user","Last prompt","alt+end"),
+    Sidebar => ("session.sidebar.toggle","Toggle session sidebar","none"),
+    Scrollbar => ("session.toggle.scrollbar","Toggle scrollbar","none"),
+    Exploration => ("session.toggle.exploration_grouping","Group related tool calls","none"),
+    Verbosity => ("session.verbosity.cycle","Cycle transcript verbosity","none"),
+    Animations => ("app.toggle.animations","Toggle animations","none"),
+    PasteSummary => ("app.toggle.paste_summary","Toggle paste summary","none"),
+    Diffs => ("app.toggle.diffwrap","Cycle diff wrapping","none"),
+    Palette => ("command.palette.show","Command palette (additional key)","none"),
+    Help => ("help.show","Show help (additional key)","none"),
+    DebugPanel => ("app.debug","Debug panel","none"),
+    Console => ("app.console","Debug console","none"),
+    StashList => ("prompt.stash.list","Browse drafts","f10,shift+f10"),
+    Fork => ("session.fork","Review a fork point","<leader>b"),
+    Recent => ("model.cycle_recent","Next recent model","f2"),
+    RecentReverse => ("model.cycle_recent_reverse","Previous recent model","shift+f2"),
+    Favorite => ("model.cycle_favorite","Next favorite model","ctrl+f2,<leader>."),
+    FavoriteReverse => ("model.cycle_favorite_reverse","Previous favorite model","ctrl+shift+f2,<leader>comma"),
+    WorkerList => ("session.child.first","Browse workers","none"),
+    Status => ("opencode.status","Show session status","none"),
+    Debug => ("opencode.debug","Show debug info","none"),
+    Stats => ("stats.show","Activity and usage stats","none"),
+    Media => ("session.media.view","Open session gallery","<leader>i"),
+    Export => ("session.export","Review export options","<leader>x"),
+    Move => ("session.move","Review moving this chat","none"),
+    Open => ("open.menu","Browse projects","<leader>p"),
+    Worktrees => ("worktree.list","Browse worktrees","<leader>w"),
+    Timeline => ("session.timeline","Session timeline","none"),
+    Find => ("session.find","Find messages","ctrl+f"),
+    Diff => ("diff.open","Review session edits","none"),
+    Aside => ("session.aside","Review a side question","none"),
+    Queue => ("session.queued_prompts","Inspect queued prompts","<leader>q"),
+    Models => ("model.list","Choose model","<leader>m"),
+    Agents => ("agent.list","Choose agent","none"),
+    Variants => ("variant.list","Choose reasoning effort","none"),
+    Skills => ("prompt.skills","Browse skills","f5"),
+    Mcp => ("mcp.list","MCP manager","none"),
+    Connect => ("provider.connect","Connect a provider","none"),
+    Diagnostics => ("diagnostics.list","Browse diagnostics","<leader>l"),
+    Jobs => ("jobs.list","Inspect background shells","none"),
+    Todos => ("todos.list","Show tasks","none"),
+    Highlights => ("highlights.list","Show highlights","none"),
+    Lineage => ("session.lineage","Browse session family","none"),
+    MoveLeft => ("input.move.left","Move left","left"),
+    MoveRight => ("input.move.right","Move right","right"),
+    MoveUp => ("input.move.up","Move up in draft","none"),
+    MoveDown => ("input.move.down","Move down in draft","none"),
+    SelectLeft => ("input.select.left","Select left","shift+left"),
+    SelectRight => ("input.select.right","Select right","shift+right"),
+    SelectUp => ("input.select.up","Select up","shift+up"),
+    SelectDown => ("input.select.down","Select down","shift+down"),
+    SelectAll => ("input.select.all","Select all (additional key)","none"),
+    SelectLineStart => ("input.select.line.home","Select to line start","ctrl+shift+a"),
+    SelectLineEnd => ("input.select.line.end","Select to line end","ctrl+shift+e"),
+    VisualStart => ("input.visual.line.home","Wrapped row start","alt+a"),
+    VisualEnd => ("input.visual.line.end","Wrapped row end","alt+e"),
+    SelectVisualStart => ("input.select.visual.line.home","Select to wrapped row start","alt+shift+a"),
+    SelectVisualEnd => ("input.select.visual.line.end","Select to wrapped row end","alt+shift+e"),
+    SelectBufferStart => ("input.select.buffer.home","Select to draft start","shift+home"),
+    SelectBufferEnd => ("input.select.buffer.end","Select to draft end","shift+end"),
+    SelectPreviousWord => ("input.select.word.backward","Select previous word","ctrl+shift+left,alt+shift+left,alt+shift+b"),
+    SelectNextWord => ("input.select.word.forward","Select next word","ctrl+shift+right,alt+shift+right,alt+shift+f"),
+    Backspace => ("input.backspace","Delete left","backspace,shift+backspace"),
+    Delete => ("input.delete","Delete right","ctrl+d,delete,shift+delete"),
+    DropLine => ("input.delete.line","Delete line or selection","ctrl+shift+d"),
+    DropToEnd => ("input.delete.to.line.end","Delete to line end","alt+k"),
+    DropToStart => ("input.delete.to.line.start","Delete to line start","alt+u"),
+    Undo => ("input.undo","Undo draft edit","ctrl+-,alt+-"),
+    Redo => ("input.redo","Redo draft edit","ctrl+.,alt+."),
+    Newline => ("input.newline","Insert line break","shift+enter,alt+enter,ctrl+enter,ctrl+j"),
     LineStart => ("input.line.home","Logical line start","ctrl+a,home"),
     LineEnd => ("input.line.end","Logical line end","ctrl+e,end"),
     BufferStart => ("input.buffer.home","Draft start","none"),
@@ -56,6 +172,40 @@ actions! {
 }
 
 impl Action {
+    fn from_id(name: &str) -> Option<Self> {
+        let canonical = match name {
+            "opencode.settings" => "settings.open",
+            "session.toggle.thinking" => "session.thinking.toggle",
+            other => other,
+        };
+        Self::ALL.iter().copied().find(|a| a.id() == canonical)
+    }
+
+    fn repeatable(self) -> bool {
+        use Action::*;
+        matches!(
+            self,
+            PageUp
+                | PageDown
+                | HalfPageUp
+                | HalfPageDown
+                | LineUp
+                | LineDown
+                | MoveLeft
+                | MoveRight
+                | MoveUp
+                | MoveDown
+                | SelectLeft
+                | SelectRight
+                | SelectUp
+                | SelectDown
+                | NextWord
+                | PreviousWord
+                | SelectPreviousWord
+                | SelectNextWord
+        )
+    }
+
     fn editor(self) -> bool {
         self.id().starts_with("input.")
     }
@@ -68,6 +218,7 @@ impl Action {
             let key = Stroke::parse(key)?;
             if keys.len() >= 4
                 || self == Self::Leader && key.leader
+                || !key.accepted_by(self)
                 || keys
                     .iter()
                     .any(|other| other.matches(key) || key.matches(*other))
@@ -88,7 +239,7 @@ struct Binding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) struct Keymap(Vec<Binding>);
+pub(super) struct Keymap(Vec<Binding>, Option<profile::Profile>);
 
 impl Keymap {
     pub(super) fn read(directory: &Path, root: &Path) -> Option<Self> {
@@ -116,6 +267,11 @@ impl Keymap {
             .any(|b| b.previous.iter().any(|key| key.matches(stroke)))
     }
 
+    pub(super) fn editor_key(&self, key: KeyEvent, leader: bool) -> bool {
+        self.bound(Stroke::pressed(key, leader))
+            .is_some_and(Action::editor)
+    }
+
     pub(super) fn is_leader(&self, view: TranscriptDisplay, key: KeyEvent) -> bool {
         let stroke = Stroke::pressed(key, false);
         match self.bound(stroke) {
@@ -127,22 +283,47 @@ impl Keymap {
 
 impl<'de> Deserialize<'de> for Keymap {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Bindings;
+        struct Bindings {
+            wrapped: bool,
+        }
+        impl<'de> de::DeserializeSeed<'de> for Bindings {
+            type Value = Keymap;
+            fn deserialize<T: Deserializer<'de>>(self, de: T) -> Result<Keymap, T::Error> {
+                de.deserialize_map(self)
+            }
+        }
         impl<'de> Visitor<'de> for Bindings {
             type Value = Keymap;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a terminal keymap")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut raw: A) -> Result<Keymap, A::Error> {
-                let mut map = Keymap::default();
+                let mut map = Keymap(Vec::new(), self.wrapped.then(profile::Profile::default));
                 let invalid = || de::Error::custom("invalid or conflicting shortcut");
-                while let Some((name, value)) = raw.next_entry::<String, String>()? {
-                    let action = Action::ALL
-                        .iter()
-                        .copied()
-                        .find(|a| a.id() == name)
-                        .ok_or_else(invalid)?;
-                    let keys = action.parse(&value).ok_or_else(invalid)?;
+                while let Some(name) = raw.next_key::<String>()? {
+                    // An explicit wrapper is the only entry into compatibility
+                    // mode. Never load an entire cli.json or a second profile.
+                    if !self.wrapped && name == "keybinds" {
+                        if !map.0.is_empty() {
+                            return Err(invalid());
+                        }
+                        let parsed = raw.next_value_seed(Bindings { wrapped: true })?;
+                        if raw.next_key::<String>()?.is_some() {
+                            return Err(invalid());
+                        }
+                        return Ok(parsed);
+                    }
+                    let action = Action::from_id(&name).ok_or_else(invalid)?;
+                    let keys = if let Some(profile) = &mut map.1 {
+                        let value = raw.next_value::<Box<serde_json::value::RawValue>>()?;
+                        profile
+                            .decode(name, action, value.get())
+                            .ok_or_else(invalid)?
+                    } else {
+                        action
+                            .parse(&raw.next_value::<String>()?)
+                            .ok_or_else(invalid)?
+                    };
                     if map.get(action).is_some()
                         || keys.iter().any(|key| {
                             // Mini owns Ctrl+L for clearing scrollback, and both
@@ -169,10 +350,10 @@ impl<'de> Deserialize<'de> for Keymap {
                 }
                 // Just like the input popup, a focused prompt owns explicitly
                 // bound editor keys before global session shortcuts.
-                map.0.sort_by_key(|b| !b.action.editor());
+                map.0.sort_by_key(|b| (!b.action.editor(), b.action.id()));
                 Ok(map)
             }
         }
-        deserializer.deserialize_map(Bindings)
+        deserializer.deserialize_map(Bindings { wrapped: false })
     }
 }

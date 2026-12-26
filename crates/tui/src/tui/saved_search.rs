@@ -160,6 +160,14 @@ impl Panel {
                     self.reset("");
                     self.query.pop();
                 }
+                KeyCode::PageUp | KeyCode::PageDown if self.pending.is_none() => {
+                    if let Some(next) =
+                        super::input::picker_jump(key, self.selected, self.hits.len())
+                    {
+                        self.selected = next;
+                        self.painted = false;
+                    }
+                }
                 KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End
                     if !self.hits.is_empty() && self.pending.is_none() =>
                 {

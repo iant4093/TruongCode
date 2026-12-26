@@ -332,6 +332,15 @@ impl AppState {
                 self.open_usage_history();
                 return Some(Vec::new());
             }
+            "status" if args.trim().eq_ignore_ascii_case("mcp") => {
+                self.suppress_repeat = true;
+                return Some(
+                    self.mcp_status_request()
+                        .map(Effect::ShowMcpStatus)
+                        .into_iter()
+                        .collect(),
+                );
+            }
             "highlights" => {
                 self.open_highlights(true);
                 return Some(Vec::new());

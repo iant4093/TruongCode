@@ -214,6 +214,7 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, context, r
     showMenu({ x: event.clientX, y: event.clientY }, event.target, selected);
   };
   const markdown = <MarkdownView key={file.path} text={body} mermaid={mermaid} math={!blocked && !file.truncated}
+    completeTables={!blocked && !file.truncated}
     previewTab={previewTab} previewCode={previewCode} imageDocument={imageDocument} />;
   return (
     <>

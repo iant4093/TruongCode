@@ -75,6 +75,162 @@ fn add_cell(host: &mut Host, vertical: bool) -> (u16, u16) {
 }
 
 #[tokio::test]
+async fn tab_search_uses_spare_cells_and_opens_the_keyboard_session_manager_without_switching() {
+    let provider = MockAnthropic::start().await;
+    for vertical in [true, false] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let (mut host, ids @ [_, b, current]) = three(&fixture).await;
+        host.restore_open_tabs();
+        host.state.view.vertical_tabs = vertical;
+        host.state.view.tab_width = 24;
+        let saved = host.runtime.repository.list_sessions().unwrap();
+        let frame = row(&mut host, 120, H);
+        let search = x(&frame, "Search");
+        if vertical {
+            assert!(frame.concat().contains("Open tabs · 3"));
+            assert!(search + 6 <= 23);
+        } else {
+            assert_eq!(x(&frame, " + "), 96);
+            assert!(search > 98);
+        }
+        at(&mut host, Down(Left), search).await;
+        assert!(host.state.overlay.is_none());
+        row(&mut host, 120, H);
+        at(&mut host, Up(Left), search).await;
+        assert!(matches!(host.state.overlay, Overlay::Sessions { .. }));
+        assert!(host.awaiting_confirmation_frame());
+        for key in [KeyCode::Down, KeyCode::Enter, KeyCode::Delete] {
+            host.handle_terminal_event(Event::Key(KeyEvent::new(key, KeyModifiers::NONE)))
+                .await;
+        }
+        assert!(
+            matches!(host.state.overlay,Overlay::Sessions{selected:0,ref action,..} if action.is_browse())
+        );
+        assert_eq!(host.session_id, current);
+        assert_eq!(host.state.composer.text(), "private gamma");
+        assert_eq!(order(&host), ids);
+        let clicked = lines(&mut host, 120, H);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host_key(&mut host, KeyCode::Char('l'), KeyModifiers::CONTROL).await;
+        assert_eq!(lines(&mut host, 120, H), clicked);
+        host_type(&mut host, "Beta").await;
+        assert_eq!(host.state.selected_session_record().unwrap().id, b);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "private gamma");
+        assert_eq!(host.runtime.repository.list_sessions().unwrap(), saved);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tab_search_keeps_compact_counts_plus_overflow_and_resize_regions_distinct() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let (mut host, ids) = three(&fixture).await;
+    host.restore_open_tabs();
+    host.state.view.vertical_tabs = true;
+    host.state.view.tab_width = 5;
+    let compact = row(&mut host, W, H).concat();
+    assert!(
+        compact.starts_with("Tabs") && !compact.contains("Search"),
+        "{compact}"
+    );
+    host.state.view.tab_width = 24;
+    let header = row(&mut host, W, H);
+    let search = x(&header, "Search");
+    let border = 23;
+    for cell in [0, search - 1, search + 6, border - 1] {
+        at(&mut host, Down(Left), cell).await;
+        at(&mut host, Up(Left), cell).await;
+        assert!(host.state.overlay.is_none());
+    }
+    at(&mut host, Down(Left), border).await;
+    at(&mut host, Drag(Left), 30).await;
+    let preview = row(&mut host, W, H).concat();
+    assert!(
+        preview.contains("31 cols") && !preview.contains("Search"),
+        "{preview}"
+    );
+    at(&mut host, Up(Left), search).await;
+    // The stale header underneath a discarded width preview cannot
+    // receive a second click before a new frame.
+    assert!(host.awaiting_confirmation_frame());
+    at(&mut host, Down(Left), search).await;
+    at(&mut host, Up(Left), search).await;
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.state.view.tab_width, 24);
+    assert!(row(&mut host, W, H).concat().contains("Search"));
+    host.state.view.vertical_tabs = false;
+    let narrow = row(&mut host, W, H).concat();
+    assert!(
+        narrow.contains(" + ") && !narrow.contains("Search"),
+        "{narrow}"
+    );
+    let overflow = row(&mut host, 52, H).concat();
+    assert!(
+        overflow.starts_with("‹1") && !overflow.contains("Search"),
+        "{overflow}"
+    );
+    assert_eq!(order(&host), ids);
+    assert_eq!(host.state.composer.text(), "private gamma");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tab_search_never_opens_from_an_unpainted_hidden_or_modified_click() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "unpainted",
+        "busy",
+        "mouse off",
+        "worker",
+        "profile",
+        "private",
+        "shift",
+        "middle",
+        "right",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let (mut host, ids @ [a, _, c]) = three(&fixture).await;
+        host.restore_open_tabs();
+        host.state.view.vertical_tabs = true;
+        host.state.view.tab_width = 24;
+        let mut button = Left;
+        let mut modifiers = KeyModifiers::NONE;
+        match case {
+            "unpainted" => {}
+            "busy" => host.state.busy = true,
+            "mouse off" => host.state.view.mouse_capture = false,
+            "worker" => host.state.worker_parent = Some(a),
+            "profile" => host.state.tabs.memory_ready = false,
+            "private" => host.state.tabs.redact_titles(|_| false),
+            "shift" => modifiers = KeyModifiers::SHIFT,
+            "middle" => button = Middle,
+            "right" => button = Right,
+            _ => unreachable!(),
+        }
+        if case != "unpainted" {
+            let header = row(&mut host, W, H).concat();
+            assert_eq!(
+                header.contains("Search"),
+                matches!(case, "shift" | "middle" | "right"),
+                "{case} {header}"
+            );
+        }
+        send(&mut host, Down(button), 15, 1, modifiers).await;
+        send(&mut host, Up(button), 15, 1, modifiers).await;
+        assert!(host.state.overlay.is_none(), "{case}");
+        assert_eq!(order(&host), ids, "{case}");
+        assert_eq!(host.session_id, c, "{case}");
+        assert_eq!(host.state.composer.text(), "private gamma", "{case}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn hover_close_needs_a_visible_mark_and_preserves_both_parked_drafts() {
     use crate::tui::state::TabAction;
     let provider = MockAnthropic::start().await;
@@ -409,7 +565,7 @@ async fn tab_add_opens_a_fresh_chat_or_the_closed_picker_without_spending_the_dr
 #[tokio::test]
 async fn tab_add_rejects_stale_or_interrupted_clicks_before_creating_or_listing() {
     let provider = MockAnthropic::start().await;
-    for button in [Left, Right] {
+    for (button, search) in [(Left, false), (Right, false), (Left, true)] {
         for reason in [
             "release only",
             "second press",
@@ -442,9 +598,14 @@ async fn tab_add_rejects_stale_or_interrupted_clicks_before_creating_or_listing(
             let (mut host, [a, _, c]) = three(&f).await;
             host.restore_open_tabs();
             let repo = host.runtime.repository.clone();
-            let vertical = button == Right;
+            let vertical = button == Right || search;
             host.state.view.vertical_tabs = vertical;
-            let (mut x, y) = add_cell(&mut host, vertical);
+            let (mut x, y) = if search {
+                host.state.view.tab_width = 24;
+                (x(&row(&mut host, W, H), "Search"), 1)
+            } else {
+                add_cell(&mut host, vertical)
+            };
             if reason != "release only" {
                 assert!(send(&mut host, Down(button), x, y, KeyModifiers::NONE).await);
                 assert!(host.state.tab_pointer.button_press.is_some(), "{reason}");
@@ -502,6 +663,10 @@ async fn tab_add_rejects_stale_or_interrupted_clicks_before_creating_or_listing(
             assert_eq!(repo.list_sessions().unwrap(), before, "{button:?} {reason}");
             assert!(
                 !matches!(host.state.overlay, Overlay::Tabs { .. }),
+                "{reason}"
+            );
+            assert!(
+                !matches!(host.state.overlay, Overlay::Sessions { .. }),
                 "{reason}"
             );
             assert_eq!(host.session_id, c, "{reason}");
@@ -636,6 +801,67 @@ async fn tab_picker_wheel_changes_only_focus_and_plain_click_opens_that_exact_ro
         assert_eq!(host.state.composer.text(), "private alpha");
         assert!(!host.state.busy);
     }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tab_picker_pages_wrap_at_endpoints_and_wait_for_visible_open_or_closed_rows() {
+    use crate::tui::state::TabAction;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let (mut host, [a, b, c]) = three(&fixture).await;
+    host.restore_open_tabs();
+    host.state.browse_tabs(String::new(), Some(b), false);
+    lines(&mut host, W, H);
+    send(&mut host, Down(Left), 12, 9, KeyModifiers::NONE).await;
+    assert!(host.state.tabs.picker.as_ref().unwrap().waiting());
+    assert!(host
+        .state
+        .tab_button_blocks(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), false));
+    lines(&mut host, W, H);
+    assert!(host.state.tabs.picker.as_ref().unwrap().waiting());
+    for (key, expected) in [
+        (KeyCode::PageDown, a),
+        (KeyCode::PageUp, c),
+        (KeyCode::Home, a),
+        (KeyCode::End, c),
+        (KeyCode::Up, b),
+    ] {
+        host_key_plain(&mut host, key).await;
+        assert!(
+            matches!(&host.state.overlay, Overlay::Tabs { matches, selected, painted:None,.. } if matches[*selected] == expected),
+            "{key:?}"
+        );
+        assert!(host.state.tabs.picker.is_none() && host.state.tabs.action_frame.is_none());
+    }
+    send(&mut host, Up(Left), 12, 9, KeyModifiers::NONE).await;
+    lines(&mut host, 25, H);
+    assert!(host.awaiting_confirmation_frame());
+    for key in [KeyCode::Enter, KeyCode::Delete, KeyCode::F(2)] {
+        host.handle_terminal_event(Event::Key(KeyEvent::new(key, KeyModifiers::NONE)))
+            .await;
+    }
+    assert!(host.state.tabs.rename.is_none());
+    assert!(host.state.accept_overlay_selection().is_empty());
+    assert_eq!(order(&host), [a, b, c]);
+    assert_eq!(host.session_id, c);
+    lines(&mut host, W, H);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, b);
+    assert_eq!(host.state.composer.text(), "private beta");
+    host.tab_action(b, TabAction::Close(a)).await;
+    host.tab_action(b, TabAction::Close(c)).await;
+    host.state.browse_tabs(String::new(), None, true);
+    lines(&mut host, W, H);
+    host_key_plain(&mut host, KeyCode::PageUp).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(order(&host), [b]);
+    let rows = lines(&mut host, W, H);
+    assert!(rows[10].contains('›') && rows[10].contains("Wide"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, a);
+    assert_eq!(host.state.composer.text(), "private alpha");
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }

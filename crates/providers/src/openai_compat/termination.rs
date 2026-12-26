@@ -32,6 +32,12 @@ enum ToolStream {
     Confirmed,
     MissingFinish,
     MalformedContinuation,
+    DifferentChoice,
+    MultipleChoices,
+    ChoiceError,
+    DeltaError,
+    Paused,
+    NativePause,
 }
 
 #[async_trait]
@@ -53,7 +59,7 @@ impl Provider for ToolStream {
                 }),
             ])));
         }
-        let start = json!({"choices":[{"delta":{"tool_calls":[{
+        let start = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
             "index":0,"id":"call_1","function":{"name":"record","arguments":"{\"n\":"}
         }]}}]});
         let mut calls = vec![json!({"index":0,"function":{"arguments":"1}"}})];
@@ -62,7 +68,21 @@ impl Provider for ToolStream {
             calls.push(json!({"index":0,"function":{"arguments":{"n":2}}}));
         }
         let reason = (!matches!(self, Self::MissingFinish)).then_some("tool_calls");
-        let end = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":reason}]});
+        let mut end = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":reason}]});
+        match self {
+            Self::DifferentChoice => end["choices"][0]["index"] = json!(1),
+            Self::MultipleChoices => end["choices"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"index":1,"delta":{}})),
+            Self::ChoiceError => {
+                end["choices"][0]["error"] = json!({"message":"hidden-stream-detail"})
+            }
+            Self::DeltaError => end["choices"][0]["delta"]["error"] = json!("hidden-stream-detail"),
+            Self::Paused => end["choices"][0]["finish_reason"] = json!("pause_turn"),
+            Self::NativePause => end["choices"][0]["native_finish_reason"] = json!("pause_turn"),
+            _ => {}
+        }
         let usage =
             json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":7,"cost":0.125}});
         let sse = format!("data: {start}\n\ndata: {end}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
@@ -109,6 +129,12 @@ async fn chat_done_sentinel_cannot_authorize_a_fragmented_tool_without_finish_re
         ToolStream::Confirmed,
         ToolStream::MissingFinish,
         ToolStream::MalformedContinuation,
+        ToolStream::DifferentChoice,
+        ToolStream::MultipleChoices,
+        ToolStream::ChoiceError,
+        ToolStream::DeltaError,
+        ToolStream::Paused,
+        ToolStream::NativePause,
     ] {
         let confirmed = matches!(stream, ToolStream::Confirmed);
         let recorder = Arc::new(Recorder::default());
@@ -146,6 +172,7 @@ async fn chat_done_sentinel_cannot_authorize_a_fragmented_tool_without_finish_re
             ));
         }
         let messages = store.load_messages(session_id).unwrap();
+        assert!(!format!("{messages:?}").contains("hidden-stream-detail"));
         assert!(messages.iter().flat_map(|m| &m.parts).any(|part| matches!(
             part,
             MessagePart::StepMeta {
@@ -158,6 +185,129 @@ async fn chat_done_sentinel_cannot_authorize_a_fragmented_tool_without_finish_re
         assert!(messages.iter().flat_map(|m|&m.parts).any(|part| matches!(
             part, MessagePart::ToolResult {call_id,is_error,..} if call_id=="call_1" && *is_error!=confirmed
         )));
+    }
+}
+
+#[tokio::test]
+async fn chat_choice_errors_before_or_after_a_tool_fail_the_entire_step_but_keep_usage() {
+    let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"call_1","function":{"name":"record","arguments":"{\"n\":1}"}
+    }]},"finish_reason":"tool_calls"}]});
+    let usage =
+        json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":7,"cost":0.125}});
+    for bad in [
+        json!({"choices":[{"index":1}]}),
+        json!({"choices":[{"index":"0"}]}),
+        json!({"choices":[{"index":-1}]}),
+        json!({"choices":[{},{}]}),
+        json!({"choices":[null]}),
+        json!({"choices":{"index":1}}),
+        json!({"choices":[{"delta":"private"}]}),
+        json!({"choices":[{"error":{"message":"private"},"delta":{"content":"private"}}]}),
+        json!({"choices":[{"delta":{"error":"private","content":"private"}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"error":"private"}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"function":{"error":"private"}}]}}]}),
+    ] {
+        for (first, last) in [(&bad, &call), (&call, &bad)] {
+            for (id, base) in [
+                ("openrouter", ROUTER),
+                ("custom", "https://example.invalid/v1"),
+            ] {
+                for tail in ["", "data: [DONE]\n\n"] {
+                    let sse = format!("data: {first}\n\ndata: {last}\n\ndata: {usage}\n\n{tail}");
+                    let mut state = stream(id, base, &sse);
+                    state.tools_requested = true;
+                    let mut items = Vec::new();
+                    while let Some(item) = state.next_item().await {
+                        items.push(item);
+                    }
+                    assert!(
+                        matches!(items.last(), Some(Err(ProviderError::Stream { .. }))),
+                        "{sse} {items:?}"
+                    );
+                    assert!(!format!("{items:?}").contains("private"));
+                    assert!(!items.iter().any(|item| matches!(
+                        item,
+                        Ok(StreamChunk::Done { .. } | StreamChunk::ProviderReplay(_))
+                    )));
+                    assert!(items.iter().any(|item| matches!(item, Ok(StreamChunk::Usage(u)) if u.input_tokens == 9 && u.output_tokens == 7)));
+                    if id == "openrouter" {
+                        assert!(items.contains(&Ok(StreamChunk::ProviderCharge { usd: 0.125 })));
+                    }
+                    if first == &bad {
+                        assert!(!items
+                            .iter()
+                            .any(|item| matches!(item, Ok(StreamChunk::ToolCallStart { .. }))));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_error_envelopes_do_not_echo_nested_choice_details() {
+    let frame = json!({
+        "error":{},
+        "choices":[{"index":0,"delta":{"error":"hidden-stream-detail"}}],
+        "usage":{"prompt_tokens":9,"completion_tokens":7}
+    });
+    for prefix in ["", "event: error\n"] {
+        let mut state = stream(
+            "custom",
+            "https://example.invalid/v1",
+            &format!("{prefix}data: {frame}\n\n"),
+        );
+        assert!(
+            matches!(state.next_item().await, Some(Ok(StreamChunk::Usage(u)))
+            if u.input_tokens == 9 && u.output_tokens == 7)
+        );
+        assert!(
+            matches!(state.next_item().await, Some(Err(ProviderError::Stream { message }))
+            if !message.contains("hidden-stream-detail"))
+        );
+        assert!(state.next_item().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn chat_single_choice_accepts_sparse_indices_finish_aliases_and_usage_trailers() {
+    for reason in [
+        "stop",
+        "end",
+        "tool_calls",
+        "tool-calls",
+        "function_call",
+        "tool_use",
+    ] {
+        let start = json!({"choices":[{"index":null,"delta":{"tool_calls":[{
+            "id":"call_1","function":{"name":"record","arguments":"{}"}
+        }]}}]});
+        let end = json!({"choices":[{"delta":null,"error":null,"finish_reason":reason}]});
+        let usage = json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":7}});
+        let mut state = stream(
+            "openrouter",
+            ROUTER,
+            &format!("data: {start}\n\ndata: {end}\n\ndata: {usage}\n\ndata: [DONE]\n\n"),
+        );
+        assert!(matches!(
+            state.next_item().await,
+            Some(Ok(StreamChunk::ToolCallStart { .. }))
+        ));
+        assert!(matches!(
+            state.next_item().await,
+            Some(Ok(StreamChunk::ToolCallArgsDelta { .. }))
+        ));
+        assert!(
+            matches!(state.next_item().await, Some(Ok(StreamChunk::Usage(u))) if u.input_tokens == 9 && u.output_tokens == 7)
+        );
+        assert_eq!(
+            state.next_item().await,
+            Some(Ok(StreamChunk::Done {
+                stop_reason: reason.into()
+            }))
+        );
+        assert!(state.next_item().await.is_none());
     }
 }
 
@@ -213,7 +363,7 @@ async fn direct_chat_preserves_usage_and_rejects_missing_blank_or_untrusted_fini
 
 #[tokio::test]
 async fn chat_explicit_finishes_work_at_eof_and_custom_sentinel_behavior_is_unchanged() {
-    for reason in ["stop", "end", "length", "content_filter"] {
+    for reason in ["stop", "end", "length", "content_filter", "pause_turn"] {
         for tail in ["", "data: [DONE]\n\n"] {
             let data = json!({"choices":[{"delta":{"content":"answer"},"finish_reason":reason}]});
             let mut direct = stream("openrouter", ROUTER, &format!("data: {data}\n\n{tail}"));

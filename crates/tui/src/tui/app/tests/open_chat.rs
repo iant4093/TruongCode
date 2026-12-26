@@ -1,5 +1,6 @@
 use super::*;
 use crate::tui::workspace::{WorkspaceList, WorkspaceMenu};
+use crossterm::event::{MouseEvent, MouseEventKind};
 use opencode_core::{normalize_path, permission::engine::PermissionMode};
 
 fn menu(host: &Host) -> &WorkspaceMenu {
@@ -47,6 +48,906 @@ fn saved(host: &Host, path: &std::path::Path, title: &str, model: &str) -> Sessi
         .repository
         .create_session(&NewSession::new(normalize_path(path), model).with_title(title))
         .unwrap()
+}
+
+#[tokio::test]
+async fn session_pointer_modal_wheels_never_reach_the_transcript() {
+    use MouseEventKind::{ScrollDown, ScrollUp};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.mouse_capture = true;
+    host.open_sessions();
+    host.state.scroll_up(8);
+    for overlay in [
+        std::mem::replace(&mut host.state.overlay, Overlay::None),
+        Overlay::Agent { selected: 0 },
+        Overlay::ConfirmExit,
+    ] {
+        host.state.overlay = overlay;
+        for kind in [ScrollUp, ScrollDown] {
+            host.state.handle_mouse(kind);
+            assert_eq!(host.state.scroll_back, 8);
+            host.handle_terminal_event(Event::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .await;
+            assert_eq!(host.state.scroll_back, 8);
+        }
+    }
+    host.state.close_overlay();
+    host.state.handle_mouse(ScrollUp);
+    assert!(host.state.scroll_back > 8);
+    provider.shutdown();
+}
+
+const MANAGER_SIZE: (u16, u16) = (108, 23);
+
+#[tokio::test]
+async fn session_pages_follow_filtered_order_and_require_a_new_frame_before_acting() {
+    use crossterm::event::{
+        MouseButton::Left,
+        MouseEventKind::{Down, Up},
+    };
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.restore_open_tabs();
+    host.state.view.mouse_capture = true;
+    let start = host.session_id;
+    for n in 0..23 {
+        saved(
+            &host,
+            &host.runtime.workspace_root,
+            &format!("Paging {n:02}"),
+            "test-model",
+        );
+    }
+    host.open_sessions();
+    host.state.handle_paste("Paging");
+    assert_eq!(host.state.session_overlay_indices().len(), 23);
+    host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+    let top = host.state.selected_session_record().unwrap().clone();
+    let at = session_point(&mut host, &top.title);
+    let before = host.runtime.repository.list_sessions().unwrap();
+    assert_eq!(host.state.pin_slots(), [top.id]);
+    host_key(&mut host, KeyCode::End, KeyModifiers::SHIFT).await;
+    assert_eq!(local(&host), ("Paging", Some(top.id)));
+    assert!(host.state.tabs.picker.is_none());
+    assert_eq!(session_point(&mut host, &top.title), at);
+    gesture(&mut host, Down(Left), at).await;
+    assert!(host.state.tabs.picker.as_ref().unwrap().waiting());
+    assert!(host
+        .state
+        .tab_button_blocks(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), false));
+    session_point(&mut host, &top.title);
+    assert!(host.state.tabs.picker.as_ref().unwrap().waiting());
+    for (code, expected) in [
+        (KeyCode::PageDown, 10),
+        (KeyCode::PageDown, 20),
+        (KeyCode::PageDown, 0),
+        (KeyCode::PageUp, 22),
+        (KeyCode::PageUp, 12),
+        (KeyCode::PageUp, 2),
+        (KeyCode::PageUp, 22),
+        (KeyCode::Home, 0),
+        (KeyCode::End, 22),
+        (KeyCode::Up, 21),
+    ] {
+        host_key_plain(&mut host, code).await;
+        assert!(
+            matches!(&host.state.overlay, Overlay::Sessions{selected, ..} if *selected == expected),
+            "{code:?} → {expected}"
+        );
+        assert!(host.awaiting_confirmation_frame());
+        assert!(host.state.tabs.picker.is_none());
+    }
+    gesture(&mut host, Up(Left), at).await;
+    let target = host.state.selected_session_record().unwrap().clone();
+    assert_ne!(target.id, top.id);
+    for code in [
+        KeyCode::Enter,
+        KeyCode::Tab,
+        KeyCode::Delete,
+        KeyCode::F(2),
+        KeyCode::F(3),
+    ] {
+        host.handle_terminal_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+            .await;
+    }
+    host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+    assert_eq!(host.session_id, start);
+    assert_eq!(host.state.pin_slots(), [top.id]);
+    assert_eq!(host.runtime.repository.list_sessions().unwrap(), before);
+    assert_eq!(local(&host), ("Paging", Some(target.id)));
+    assert!(host.state.accept_overlay_selection().is_empty());
+    session_point(&mut host, &target.title);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, target.id);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_pages_revoke_literal_receipts_and_preserve_editing_and_empty_filters() {
+    use crate::tui::sessions::SessionAction;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let row = saved(&host, &host.runtime.workspace_root, "Read me", "test-model");
+    let literal = format!("@session:{}", row.id);
+    host.open_sessions();
+    host.state.handle_paste(&literal);
+    frame(&mut host, 108, 23);
+    let old = host.state.local_scope.as_ref().unwrap();
+    assert_eq!(old.painted, Some(row.id));
+    let ticket = old.ticket;
+    host_key_plain(&mut host, KeyCode::PageDown).await;
+    let new = host.state.local_scope.as_ref().unwrap();
+    assert_eq!(new.painted, None);
+    assert_ne!(new.ticket, ticket);
+    frame(&mut host, 25, 12);
+    assert!(host.awaiting_confirmation_frame());
+    assert!(host.state.local_scope.as_ref().unwrap().painted.is_none());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(local(&host), (literal.as_str(), Some(row.id)));
+    frame(&mut host, 108, 23);
+    assert_eq!(
+        host.state.local_scope.as_ref().unwrap().painted,
+        Some(row.id)
+    );
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.open_sessions();
+    host.state.handle_paste("Read me");
+    host_key_plain(&mut host, KeyCode::End).await;
+    host_key_plain(&mut host, KeyCode::Char('z')).await;
+    host_key_plain(&mut host, KeyCode::PageUp).await;
+    assert_eq!(local(&host), ("Read mez", None));
+    host_key_plain(&mut host, KeyCode::Backspace).await;
+    assert_eq!(local(&host), ("Read me", Some(row.id)));
+    frame(&mut host, 108, 23);
+    host_key_plain(&mut host, KeyCode::F(2)).await;
+    host_key_plain(&mut host, KeyCode::Home).await;
+    host_key_plain(&mut host, KeyCode::Char('A')).await;
+    assert!(
+        matches!(&host.state.overlay, Overlay::Sessions { action: SessionAction::Rename{editor,..}, .. } if editor.text()=="ARead me")
+    );
+    assert!(!host.state.paging_chats);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_status_requires_the_original_open_owner_and_invalidates_an_old_press() {
+    use crossterm::event::{
+        MouseButton::Left,
+        MouseEventKind::{Down, Up},
+    };
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let first = host.session_id;
+    host.rename_session(first, "Pinned chat".into());
+    let active = super::live_turns::new_tab(&mut host).await;
+    host.rename_session(active, "My active chat".into());
+    host.restore_open_tabs();
+    host.state.view.mouse_capture = true;
+    host.open_sessions();
+    host.state.handle_paste("Pinned chat");
+    host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+    let point = session_point(&mut host, "Pinned chat");
+    gesture(&mut host, Down(Left), point).await;
+    assert!(host.state.tabs.picker.as_ref().unwrap().waiting());
+    host.state.tabs.mark_unread(first);
+    gesture(&mut host, Up(Left), point).await;
+    assert_eq!(host.session_id, active);
+    let visible = frame(&mut host, 108, 23);
+    assert!(
+        visible.contains("[pinned] Alt+1 [unread] Pinned chat"),
+        "{visible}"
+    );
+    assert_eq!(host.state.pin_slots(), [first]);
+    let original = host.state.selected_session_record().unwrap().clone();
+    for changed in ["created", "path", "worker", "archived"] {
+        let mut row = original.clone();
+        match changed {
+            "created" => row.created_at += 1,
+            "path" => row.workspace_path.push_str("/foreign"),
+            "worker" => row.parent_id = Some(active),
+            _ => {}
+        }
+        host.state.open_sessions(vec![row]);
+        if changed == "archived" {
+            host.state
+                .set_session_archives([first].into_iter().collect());
+        }
+        let visible = frame(&mut host, 108, 23);
+        assert!(visible.contains("Pinned chat"));
+        assert!(
+            !visible.contains("[unread] Pinned chat"),
+            "{changed}: {visible}"
+        );
+    }
+    host.open_sessions();
+    host.state.busy = true;
+    let active_view = frame(&mut host, 108, 23);
+    assert!(
+        active_view.contains("[running] My active chat"),
+        "{active_view}"
+    );
+    assert!(active_view.contains("[unread] Pinned chat"));
+    host.state.busy = false;
+    assert!(!frame(&mut host, 108, 23).contains("[running] My active chat"));
+    host.state.close_overlay();
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_pointer_rejects_interrupted_or_unreviewed_visits() {
+    use crossterm::event::{
+        MouseButton::Left,
+        MouseEventKind::{Down, Drag, Moved, Up},
+    };
+    let provider = MockAnthropic::start().await;
+    for change in [
+        "busy", "blur", "mouse", "shift", "move", "drag", "resize", "filter", "refresh", "rename",
+        "delete", "owner", "title", "archive", "agent", "policy", "revision", "id", "mention",
+        "clipped", "model", "padding",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.restore_open_tabs();
+        host.state.view.mouse_capture = true;
+        host.state.composer.set_text("private draft");
+        let start = host.session_id;
+        let title = if change == "clipped" {
+            "Local ".repeat(42)
+        } else {
+            "Local candidate".to_string()
+        };
+        let model = if change == "model" {
+            "test-cheap"
+        } else {
+            "test-model"
+        };
+        let target = saved(&host, &host.runtime.workspace_root, &title, model);
+        let repo = host.runtime.repository.clone();
+        host.open_sessions();
+        match change {
+            "id" => host.state.handle_paste(&target.id.to_string()),
+            "mention" => host.state.handle_paste(&format!("@session:{}", target.id)),
+            _ => host.state.handle_paste("Local"),
+        }
+        let mut point = session_point(&mut host, "Local");
+        if change == "padding" {
+            point.0 = 96;
+        }
+        gesture(&mut host, Down(Left), point).await;
+        match change {
+            "busy" => host.state.busy = true,
+            "mouse" => host.state.view.mouse_capture = false,
+            "blur" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "shift" => {
+                host.handle_terminal_event(Event::Mouse(MouseEvent {
+                    kind: Up(Left),
+                    column: point.0,
+                    row: point.1,
+                    modifiers: KeyModifiers::SHIFT,
+                }))
+                .await;
+            }
+            "move" => gesture(&mut host, Moved, point).await,
+            "drag" => gesture(&mut host, Drag(Left), point).await,
+            "resize" => {
+                frame(&mut host, 94, 24);
+            }
+            "filter" => {
+                host.state.backspace_session_filter();
+                host.state.push_session_filter_char('l');
+            }
+            "refresh" => host.open_sessions(),
+            "rename" => assert!(host.state.begin_session_rename()),
+            "delete" => assert!(host.state.begin_session_delete()),
+            "owner" => {
+                repo.update_session_title(start, "Changed").unwrap();
+            }
+            "title" => {
+                repo.update_session_title(target.id, "Changed").unwrap();
+            }
+            "archive" => repo.set_session_archived(target.id, true).unwrap(),
+            "agent" => {
+                repo.set_session_agent(target.id, Some("missing")).unwrap();
+            }
+            "policy" => fixture.write_global_config("[permissions]\nread='deny'\n"),
+            "revision" => {
+                repo.set_session_agent(target.id, Some("missing")).unwrap();
+                repo.set_session_agent(target.id, None).unwrap();
+            }
+            "id" | "mention" | "clipped" | "model" | "padding" => {}
+            _ => unreachable!(),
+        }
+        gesture(&mut host, Up(Left), point).await;
+        assert_eq!(host.session_id, start, "{change}");
+        assert_eq!(host.state.composer.text(), "private draft", "{change}");
+        assert!(
+            matches!(host.state.overlay, Overlay::Sessions { .. }),
+            "{change}"
+        );
+        if change == "agent" {
+            assert_eq!(
+                repo.get_session_agent(target.id).unwrap().as_deref(),
+                Some("missing")
+            );
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+fn session_point(host: &mut Host, title: &str) -> (u16, u16) {
+    let (width, height) = MANAGER_SIZE;
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut host.state))
+        .unwrap();
+    for (y, line) in terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(usize::from(width))
+        .enumerate()
+    {
+        if line
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .contains("[BUILD]")
+        {
+            if let Some(x) = (0..line.len()).find(|&x| {
+                line[x..]
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .starts_with(title)
+            }) {
+                return (x as u16, y as u16);
+            }
+        }
+    }
+    panic!("Missing session row {title}");
+}
+pub(super) fn workspace_point(host: &mut Host, title: &str) -> (u16, u16) {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(112, 26)).unwrap();
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut host.state))
+        .unwrap();
+    for (y, line) in terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(112)
+        .enumerate()
+    {
+        // The current project's title may also be painted in its tab.
+        let text = line.iter().map(|cell| cell.symbol()).collect::<String>();
+        if y < 3 || !text.contains("  ·  ") {
+            continue;
+        }
+        if let Some(x) = (0..line.len()).find(|&x| {
+            line[x..]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .starts_with(title)
+        }) {
+            return (x as u16, y as u16);
+        }
+    }
+    panic!("Missing workspace row {title}");
+}
+
+pub(super) async fn gesture(host: &mut Host, kind: MouseEventKind, (column, row): (u16, u16)) {
+    host.handle_terminal_event(Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn session_pointer_clicks_exact_rows_and_preserves_parked_drafts() {
+    use crossterm::event::{
+        MouseButton::Left,
+        MouseEventKind::{Down, Up},
+    };
+    let provider = MockAnthropic::start().await;
+    for vertical in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let start = host.session_id;
+        host.rename_session(start, "Saved 界".into());
+        host.state.composer.set_text("parked");
+        let current = super::live_turns::new_tab(&mut host).await;
+        host.rename_session(current, "Saved current".into());
+        host.state.composer.set_text("private");
+        host.restore_open_tabs();
+        host.state.view.vertical_tabs = vertical;
+        host.state.view.mouse_capture = true;
+        let target = saved(
+            &host,
+            &host.runtime.workspace_root,
+            "Saved detached",
+            "test-model",
+        );
+        let sessions = host.runtime.repository.list_sessions().unwrap();
+        for (title, id, draft) in [
+            ("Saved 界", start, "parked"),
+            ("Saved detached", target.id, ""),
+            ("Saved current", current, "private"),
+        ] {
+            host.open_sessions();
+            host.state.handle_paste("Saved");
+            let at = session_point(&mut host, title);
+            gesture(&mut host, Down(Left), at).await;
+            assert!(host.awaiting_confirmation_frame());
+            assert_eq!(session_point(&mut host, title), at);
+            gesture(&mut host, Up(Left), at).await;
+            assert_eq!(host.session_id, id, "{title}");
+            assert!(host.state.overlay.is_none());
+            for key in [KeyCode::Enter, KeyCode::Delete] {
+                host.handle_terminal_event(Event::Key(KeyEvent::new(key, KeyModifiers::NONE)))
+                    .await;
+            }
+            assert_eq!(host.state.composer.text(), draft);
+            frame(&mut host, 108, 23);
+        }
+        assert_eq!(host.runtime.repository.list_sessions().unwrap(), sessions);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_pointer_wheel_is_deferred_and_never_confirms_or_mutates() {
+    use MouseEventKind::{ScrollDown, ScrollUp};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.restore_open_tabs();
+    host.state.view.mouse_capture = true;
+    let start = host.session_id;
+    for i in 0..25 {
+        saved(
+            &host,
+            &host.runtime.workspace_root,
+            &format!("Wheel {i}"),
+            "test-model",
+        );
+    }
+    let before = host.runtime.repository.list_sessions().unwrap();
+    host.open_sessions();
+    host.state.handle_paste("Wheel");
+    let top = host.state.selected_session_record().unwrap().clone();
+    let at = session_point(&mut host, &top.title);
+    let offset = host.state.scroll_back;
+    gesture(&mut host, ScrollDown, (0, 0)).await;
+    session_point(&mut host, &top.title);
+    assert_eq!(host.state.selected_session_record(), Some(&top));
+    gesture(&mut host, ScrollDown, at).await;
+    gesture(&mut host, ScrollDown, at).await;
+    assert_eq!(host.state.selected_session_record(), Some(&top));
+    session_point(&mut host, &top.title);
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Sessions { selected: 2, .. }
+    ));
+    gesture(&mut host, ScrollUp, at).await;
+    session_point(&mut host, &top.title);
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Sessions { selected: 1, .. }
+    ));
+    for key in [
+        KeyCode::Enter,
+        KeyCode::Delete,
+        KeyCode::F(2),
+        KeyCode::F(3),
+    ] {
+        gesture(&mut host, ScrollDown, at).await;
+        host.handle_terminal_event(Event::Key(KeyEvent::new(key, KeyModifiers::NONE)))
+            .await;
+        assert!(
+            matches!(&host.state.overlay,Overlay::Sessions{selected:1,action,..} if action.is_browse())
+        );
+        session_point(&mut host, &top.title);
+    }
+    gesture(&mut host, ScrollDown, at).await;
+    host.handle_terminal_event(Event::Paste(" 12".into())).await;
+    session_point(&mut host, "Wheel 12");
+    assert_eq!(
+        host.state.selected_session_record().unwrap().title,
+        "Wheel 12"
+    );
+    assert_eq!(host.session_id, start);
+    assert_eq!(host.state.scroll_back, offset);
+    assert_eq!(host.runtime.repository.list_sessions().unwrap(), before);
+    assert!(host
+        .runtime
+        .repository
+        .session_archives()
+        .unwrap()
+        .is_empty());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn workspace_pointer_wheel_and_click_require_a_separate_review_before_switching_projects() {
+    use crossterm::event::{
+        MouseButton::Left,
+        MouseEventKind::{Down, ScrollDown, Up},
+    };
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.mouse_capture = true;
+    host.state.composer.set_text("Parked workspace draft");
+    let start = host.session_id;
+    let path = second_workspace(&fixture);
+    for n in 0..4 {
+        saved(&host, &path, &format!("ForeignHit{n}"), "test-cheap");
+    }
+    open(&mut host, "ForeignHit").await;
+    let first = menu(&host).selection().unwrap().target.session.unwrap();
+    let title = menu(&host)
+        .selection()
+        .unwrap()
+        .target
+        .chat
+        .as_ref()
+        .unwrap()
+        .destination
+        .title
+        .clone();
+    let at = workspace_point(&mut host, &title);
+    let offset = host.state.scroll_back;
+    gesture(&mut host, ScrollDown, at).await;
+    gesture(&mut host, ScrollDown, at).await;
+    assert_eq!(menu(&host).selected, 0);
+    assert!(host.awaiting_confirmation_frame());
+    assert!(host.state.choose_workspace(false).is_empty());
+    let at = workspace_point(&mut host, &title);
+    assert_eq!(menu(&host).selected, 2);
+    assert_eq!(host.state.scroll_back, offset);
+    gesture(&mut host, Down(Left), at).await;
+    assert!(host.state.tabs.picker.as_ref().unwrap().waiting());
+    assert_eq!(workspace_point(&mut host, &title), at);
+    assert!(host.state.choose_workspace(false).is_empty());
+    gesture(&mut host, Up(Left), at).await;
+    assert_eq!(menu(&host).selected, 0);
+    assert!(menu(&host).visible_chat.is_none());
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )))
+    .await;
+    assert_eq!(host.session_id, start);
+    assert_eq!(host.state.composer.text(), "Parked workspace draft");
+    workspace_point(&mut host, &title);
+    assert_eq!(menu(&host).visible_chat, Some(first));
+    host.state
+        .check_lookup_screen(ratatui::layout::Size::new(31, 11));
+    assert!(menu(&host).visible_chat.is_none() && host.state.tabs.picker.is_none());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, start);
+    workspace_point(&mut host, &title);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, first);
+    assert!(!path.join("startup-ran").exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn workspace_pointer_loses_stale_or_interrupted_gestures_in_the_folder_list() {
+    use crossterm::event::{
+        MouseButton::Left,
+        MouseEventKind::{Down, Drag, Moved, ScrollDown, Up},
+    };
+    let provider = MockAnthropic::start().await;
+    for reason in [
+        "release", "modified", "miss", "drag", "moved", "resize", "focus", "owner", "epoch",
+        "order", "title", "filter", "screen", "wheel", "key", "disabled", "pending", "busy",
+        "outside",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = true;
+        let owner = host.session_id;
+        let path = second_workspace(&fixture);
+        saved(&host, &path, "Foreign title", "test-cheap");
+        host.rename_session(owner, "Local title".into());
+        workspace_shortcut(&mut host, 'p').await;
+        assert_eq!(menu(&host).matches.len(), 2);
+        let index = menu(&host).matches[1];
+        let name = if menu(&host).rows[index].current {
+            "Local title"
+        } else {
+            "Foreign title"
+        };
+        let mut at = workspace_point(&mut host, name);
+        assert!(host.state.tabs.picker.is_some(), "{reason}: {at:?}");
+        if reason == "outside" {
+            at.0 = 0;
+        }
+        if reason != "release" {
+            gesture(&mut host, Down(Left), at).await;
+            if reason != "outside" {
+                assert!(
+                    host.state
+                        .tabs
+                        .picker
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("missing press in {reason} at {at:?}"))
+                        .waiting(),
+                    "{reason} at {at:?}"
+                );
+            }
+        }
+        match reason {
+            "modified" => {
+                host.handle_terminal_event(Event::Mouse(MouseEvent {
+                    kind: Up(Left),
+                    column: at.0,
+                    row: at.1,
+                    modifiers: KeyModifiers::SHIFT,
+                }))
+                .await;
+            }
+            "miss" => at.0 += 1,
+            "drag" => gesture(&mut host, Drag(Left), at).await,
+            "moved" => gesture(&mut host, Moved, at).await,
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(112, 26)).await;
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "epoch" => host.state.transcript_epoch += 1,
+            "order" => {
+                if let Overlay::Workspaces(menu) = &mut host.state.overlay {
+                    menu.matches.swap(0, 1);
+                }
+            }
+            "title" => {
+                if let Overlay::Workspaces(menu) = &mut host.state.overlay {
+                    menu.rows[index].resume = "Other title".into();
+                }
+            }
+            "filter" => host.state.handle_paste("title"),
+            "screen" => {
+                frame(&mut host, 110, 30);
+            }
+            "wheel" => gesture(&mut host, ScrollDown, at).await,
+            "key" => host_key_plain(&mut host, KeyCode::Enter).await,
+            "disabled" => host.state.view.mouse_capture = false,
+            "pending" => host
+                .state
+                .present_permission(opencode_core::PermissionRequest {
+                    id: Uuid::new_v4(),
+                    session_id: owner,
+                    action: opencode_core::PermissionAction::Read,
+                    target: "local".into(),
+                    description: None,
+                }),
+            "busy" => host.state.busy = true,
+            _ => {}
+        }
+        gesture(&mut host, Up(Left), at).await;
+        frame(&mut host, 112, 26);
+        assert_eq!(menu(&host).selected, 0, "{reason}");
+        assert_eq!(host.session_id, owner, "{reason}");
+        assert!(!path.join("startup-ran").exists());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn workspace_pointer_excludes_clipped_and_literal_rows_and_rejects_a_stale_wheel() {
+    use crossterm::event::{
+        MouseButton::Left,
+        MouseEventKind::{Down, ScrollDown, Up},
+    };
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.mouse_capture = true;
+    let start = host.session_id;
+    let path = second_workspace(&fixture);
+    let target = saved(&host, &path, "PointerFolderOne", "test-cheap");
+    saved(&host, &path, "PointerFolderTwo", "test-cheap");
+    for reason in [
+        "title", "padding", "filter", "geometry", "owner", "input", "tiny",
+    ] {
+        open(&mut host, "PointerFolder").await;
+        let index = menu(&host).matches[1];
+        let name = menu(&host).rows[index].resume.clone();
+        let mut at = workspace_point(&mut host, &name);
+        match reason {
+            "title" => {
+                let Overlay::Workspaces(view) = &mut host.state.overlay else {
+                    panic!()
+                };
+                view.rows[index].resume.push_str(&"X".repeat(140));
+                frame(&mut host, 112, 26);
+            }
+            "padding" => at.0 = 102,
+            "tiny" => {
+                frame(&mut host, 28, 9);
+            }
+            _ => {}
+        }
+        if matches!(reason, "title" | "padding" | "tiny") {
+            gesture(&mut host, Down(Left), at).await;
+            gesture(&mut host, Up(Left), at).await;
+        } else {
+            gesture(&mut host, ScrollDown, at).await;
+            assert!(host.state.tabs.picker.as_ref().unwrap().waiting());
+            match reason {
+                "filter" => host.state.handle_paste("o"),
+                "owner" => host.state.transcript_epoch += 1,
+                "geometry" => {
+                    frame(&mut host, 110, 31);
+                }
+                _ => {
+                    host.handle_terminal_event(Event::Key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                    )))
+                    .await;
+                }
+            }
+        }
+        frame(&mut host, 112, 26);
+        assert_eq!(menu(&host).selected, 0, "{reason}");
+        assert_eq!(host.session_id, start);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    for query in [target.id.to_string(), format!("@session:{}", target.id)] {
+        open(&mut host, &query).await;
+        let at = workspace_point(&mut host, "PointerFolderOne");
+        assert!(host.state.tabs.picker.is_none());
+        gesture(&mut host, Down(Left), at).await;
+        gesture(&mut host, Up(Left), at).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, start);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        frame(&mut host, 112, 26);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn workspace_pages_follow_filtered_projects_and_revoke_stale_ownership() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let start = host.session_id;
+    for n in 0..13 {
+        let path = fixture._root.path().join(format!("PagerFolder-{n:02}"));
+        std::fs::create_dir(&path).unwrap();
+        saved(
+            &host,
+            &crate::runtime::canonicalize_workspace(&path).unwrap(),
+            "Page chat",
+            "test-model",
+        );
+    }
+    host.state.composer.set_text("Keep this draft");
+    workspace_shortcut(&mut host, 'p').await;
+    host.state.handle_paste("PagerFolder");
+    assert_eq!(menu(&host).matches.len(), 13);
+    paint_workspace_selection(&mut host);
+    host_key(&mut host, KeyCode::PageDown, KeyModifiers::SHIFT).await;
+    assert_eq!(menu(&host).selected, 0);
+    for (key, next) in [
+        (KeyCode::PageDown, 10),
+        (KeyCode::PageDown, 0),
+        (KeyCode::PageUp, 12),
+        (KeyCode::PageUp, 2),
+        (KeyCode::Home, 0),
+        (KeyCode::End, 12),
+    ] {
+        host_key_plain(&mut host, key).await;
+        assert_eq!(menu(&host).selected, next);
+        assert!(menu(&host).visible_folder.is_none());
+        assert!(host.awaiting_confirmation_frame());
+    }
+    frame(&mut host, 24, 10);
+    for key in [KeyCode::Enter, KeyCode::Right, KeyCode::Tab] {
+        host_key_plain(&mut host, key).await;
+    }
+    for key in ['m', 'n', 'f'] {
+        host_key(&mut host, KeyCode::Char(key), KeyModifiers::CONTROL).await;
+    }
+    let view = menu(&host);
+    assert_eq!(view.list, WorkspaceList::Projects);
+    assert_eq!(view.query, "PagerFolder");
+    assert!(view.checkout.is_none() && view.review.is_none() && !view.loading());
+    assert!(host.state.choose_workspace(false).is_empty());
+    paint_workspace_selection(&mut host);
+    host.state.session_id = Some(Uuid::new_v4());
+    host_key_plain(&mut host, KeyCode::Home).await;
+    assert_eq!(menu(&host).selected, 12);
+    assert!(host.state.choose_workspace(false).is_empty());
+    frame(&mut host, 120, 30);
+    assert!(menu(&host).visible_folder.is_none());
+    host.state.session_id = Some(start);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, start);
+    assert_eq!(host.state.composer.text(), "Keep this draft");
+    paint_workspace_selection(&mut host);
+    let selected = menu(&host).selection().unwrap().target.session.unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, selected);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn workspace_pages_preserve_cross_project_choices_and_replace_literal_tickets() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let start = host.session_id;
+    let path = second_workspace(&fixture);
+    for n in 0..13 {
+        saved(&host, &path, &format!("OrbitChat{n:02}"), "test-cheap");
+    }
+    open(&mut host, "OrbitChat").await;
+    assert_eq!(menu(&host).matches.len(), 13);
+    frame(&mut host, 112, 30);
+    host_key_plain(&mut host, KeyCode::PageDown).await;
+    assert_eq!(menu(&host).selected, 10);
+    assert_eq!(menu(&host).visible_chat, None);
+    let target = menu(&host).selection().unwrap().target.session.unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    scope(&mut host).await;
+    assert_eq!(menu(&host).query, "OrbitChat");
+    assert_eq!(host.session_id, start);
+    frame(&mut host, 112, 30);
+    assert_eq!(menu(&host).visible_chat, Some(target));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    let literal = format!("@session:{target}");
+    open(&mut host, &literal).await;
+    frame(&mut host, 112, 30);
+    let ticket = menu(&host).lookup_ticket.unwrap();
+    host_key_plain(&mut host, KeyCode::PageUp).await;
+    assert!(menu(&host).lookup_ticket.is_none());
+    frame(&mut host, 32, 9);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, start);
+    frame(&mut host, 112, 30);
+    assert_ne!(menu(&host).lookup_ticket.unwrap(), ticket);
+    assert!(menu(&host).lookup_target(ticket, target).is_none());
+    assert_eq!(menu(&host).visible_chat, Some(target));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, target);
+    assert!(!path.join("startup-ran").exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
 }
 
 #[tokio::test]

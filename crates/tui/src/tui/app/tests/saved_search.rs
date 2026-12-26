@@ -47,6 +47,66 @@ async fn submit(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn saved_message_pages_revoke_review_and_leave_pending_and_detail_untouched() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let old = host.session_id;
+    for n in 0..13 {
+        let row = saved_session(&host, &format!("Archive {n:02}"), None);
+        add(&host, row.id, Role::User, &format!("Paging result {n:02}"));
+    }
+    host.state.composer.set_text("Unsent test draft");
+    begin(&mut host, "Paging result").await;
+    submit(&mut host).await;
+    paint(&mut host);
+    let panel = host.state.saved_search.as_ref().unwrap();
+    assert_eq!(panel.hits.len(), 13);
+    assert!(panel.painted);
+    host_key(&mut host, KeyCode::PageDown, KeyModifiers::SHIFT).await;
+    assert_eq!(host.state.saved_search.as_ref().unwrap().selected, 0);
+    for (key, next) in [
+        (KeyCode::PageDown, 10),
+        (KeyCode::PageDown, 0),
+        (KeyCode::PageUp, 12),
+        (KeyCode::PageUp, 2),
+    ] {
+        host_key_plain(&mut host, key).await;
+        let panel = host.state.saved_search.as_ref().unwrap();
+        assert_eq!(panel.selected, next);
+        assert!(!panel.painted && panel.pending.is_none());
+        assert!(host.awaiting_confirmation_frame());
+    }
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(host.state.saved_search.as_ref().unwrap().pending.is_none());
+    paint(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let late = receive(&mut host).await;
+    host_key_plain(&mut host, KeyCode::PageDown).await;
+    let panel = host.state.saved_search.as_ref().unwrap();
+    assert_eq!(panel.selected, 2);
+    assert!(panel.pending.is_some());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.handle_background(late).await;
+    assert_eq!(host.session_id, old);
+    assert_eq!(host.state.composer.text(), "Unsent test draft");
+    ctrl(&mut host, 'g').await;
+    host_type(&mut host, "Paging result").await;
+    paint(&mut host);
+    submit(&mut host).await;
+    let panel = host.state.saved_search.as_mut().unwrap();
+    assert_eq!(panel.hits.len(), 13);
+    panel.detail = true;
+    paint(&mut host);
+    host_key_plain(&mut host, KeyCode::PageDown).await;
+    let panel = host.state.saved_search.as_ref().unwrap();
+    assert!(panel.detail);
+    assert_eq!(panel.selected, 0);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn literal_search_navigates_only_after_two_fresh_frames_and_keeps_the_source_draft() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

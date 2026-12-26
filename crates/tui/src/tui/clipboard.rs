@@ -109,7 +109,7 @@ pub struct DirectoryCopy {
     model: String,
     agent: Option<String>,
     entries: usize,
-    pub(super) visible: bool,
+    pub(super) screen: Option<ratatui::layout::Size>,
     pub(super) ticket: Option<Uuid>,
     pub(super) paste_blocked: bool,
 }
@@ -136,15 +136,21 @@ impl DirectoryCopy {
             model: state.displayed_model().to_owned(),
             agent: state.active_agent.clone(),
             entries: state.transcript.len(),
-            visible: false,
+            screen: None,
             ticket: None,
             paste_blocked: false,
         }
     }
 
     pub(super) fn disarm(&mut self) {
-        self.visible = false;
+        self.screen = None;
         self.ticket = None;
+    }
+
+    pub(super) fn check_screen(&mut self, size: ratatui::layout::Size) {
+        if self.screen != Some(size) {
+            self.disarm();
+        }
     }
 
     pub(super) fn current(&self, state: &AppState) -> bool {
@@ -196,9 +202,9 @@ impl AppState {
         };
         if menu.ticket.is_some() {
             menu.disarm();
-        } else if menu.visible && DirectoryCopy::confirms(key) {
+        } else if menu.screen.is_some() && DirectoryCopy::confirms(key) {
             let ticket = Uuid::new_v4();
-            menu.visible = false;
+            menu.screen = None;
             menu.ticket = Some(ticket);
             self.suppress_repeat = true;
             return vec![super::state::Effect::CopyDirectory(ticket)];

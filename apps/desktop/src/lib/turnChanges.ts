@@ -16,6 +16,7 @@ interface Counts {
 
 export interface RecordedEdit extends Counts {
   tool: ToolStepView;
+  path: string;
   kind: ReturnType<typeof diffFileKind>;
   current: () => boolean;
 }
@@ -43,6 +44,31 @@ function recorded(tool: ToolStepView) {
     ? !!tool.resultId && uuid.test(tool.resultId) && tool.messageId !== tool.resultId
     : tool.changeChecked === undefined && tool.resultId === undefined && tool.finishedAt !== null &&
       Number.isSafeInteger(tool.finishedAt) && tool.finishedAt >= 0;
+}
+
+function boundedFiles(diff: string, workspace: string, name: string, size: number) {
+  if (size > maxBytes || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\ufffd]/u.test(diff)) return null;
+  let lines = 0;
+  for (let pos = diff.indexOf('\n'); pos !== -1; pos = diff.indexOf('\n', pos + 1)) {
+    if (++lines > 20_000) return null;
+  }
+  return recordedChangeFiles(diff, workspace, name);
+}
+
+/** The Inspector and summary use the same display policy and exact sections. */
+export function recordedToolFiles(tool: ToolStepView, workspace: string) {
+  const { name, diff, callId, messageId, resultId } = tool;
+  if (!native.has(name) || !validAccessWorkspace(workspace) || !recorded(tool) ||
+      !diff || typeof diff !== 'string' || diff.length > maxBytes) return null;
+  const files = boundedFiles(diff, workspace, name, utf8.encode(diff).length);
+  if (!files) return null;
+  const paths = files.map(file => (file.newPath ?? file.oldPath)!);
+  if (new Set(paths.map(path => path.normalize('NFC').toLowerCase())).size !== paths.length) return null;
+  return {
+    tool, files, diff, paths, token: Symbol(),
+    current: () => tool.diff === diff && tool.name === name && tool.callId === callId &&
+      tool.messageId === messageId && tool.resultId === resultId && recorded(tool),
+  };
 }
 
 /** Counts describe recorded editing operations, never a net working-tree
@@ -85,15 +111,7 @@ export function turnChanges(turn: TurnView, workspace: string, sessionId: string
     }
     const size = utf8.encode(diff).length;
     if (++count > 128 || (bytes += size) > 8 * maxBytes) return null;
-    if (size > maxBytes || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\ufffd]/u.test(diff)) {
-      partial = true;
-      continue;
-    }
-    let lines = 0;
-    for (let pos = diff.indexOf('\n'); pos !== -1; pos = diff.indexOf('\n', pos + 1)) {
-      if (++lines > 20_000) break;
-    }
-    const sections = lines <= 20_000 ? recordedChangeFiles(diff, workspace, name) : null;
+    const sections = boundedFiles(diff, workspace, name, size);
     if (!sections) {
       partial = true;
       continue;
@@ -108,7 +126,7 @@ export function turnChanges(turn: TurnView, workspace: string, sessionId: string
       // Distinct spellings can identify the same file on either desktop.
       if (file.path !== path) return null;
       if (file.edits.length) repeated = true;
-      file.edits.push({ tool, current, kind: diffFileKind(section),
+      file.edits.push({ tool, path, current, kind: diffFileKind(section),
         additions: section.additions, deletions: section.deletions });
       file.additions += section.additions;
       file.deletions += section.deletions;

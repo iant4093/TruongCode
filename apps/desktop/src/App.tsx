@@ -434,6 +434,7 @@ import { TurnUndoBar } from './components/TurnUndoBar';
 import { TodoIndicator } from './components/TodoIndicator';
 import { FilesPanel, FileViewer, Inspector, ReviewPanel, SettingsView, SetupView, TerminalPanel } from './components/DeferredPanels';
 import type { InspectorFindHandle } from './components/InspectorFind';
+import type { InspectRecorded, InspectorDiffJump } from './lib/inspectorDiff';
 import { PinFolderDialog, type PinControls, type PinDialog } from './components/PinFolders';
 import { movePin, type PinDestination, type PinGesture, type PinTarget } from './lib/pinOrder';
 import { editPinFolders, samePin, type PinEdit, type PinFolder, type PinOwner } from './lib/pinFolders';
@@ -1357,6 +1358,7 @@ interface AppState {
    * can reopen it. `expanded` is the T61 Review full-width state.
    */
   workspaceDock: WorkspaceDockState;
+  diffJump?: InspectorDiffJump;
   planJump?: {
     owner: number;
     tab: string | null;
@@ -2794,6 +2796,12 @@ export function App() {
         planJump.owner !== next.composerOwner || (previous.planJump === planJump &&
           (next.draft !== previous.draft || next.focusSignal !== previous.focusSignal)))) {
       next = { ...next, planJump: undefined };
+    }
+    const diffJump = next.diffJump;
+    if (diffJump && (changedOwner || next.planJump || workspacePanelOwner(next) !== diffJump.scope ||
+        !canInspectToolText(next) || !diffJump.edit.current() || selectedTool(next.board) !== diffJump.edit.tool ||
+        (previous.diffJump === diffJump && (next.draft !== previous.draft || next.focusSignal !== previous.focusSignal)))) {
+      next = { ...next, diffJump: undefined };
     }
     const goal = next.goalSession;
     if (goal && (changedOwner || next.paletteOpen || goalBlocked(next, true) || next.sideQuestion ||
@@ -13638,7 +13646,7 @@ export function App() {
   }, [state.browseEntry]);
 
   const coveredWorkbench = useCoveredWorkbench(state.workspaceDock, !!reviewCommentRequest ||
-    !!state.reviewChange || !!state.reviewFile || !!state.planJump);
+    !!state.reviewChange || !!state.reviewFile || !!state.planJump || !!state.diffJump);
   const editorFocusSignal = state.browseEntry?.signal === state.focusSignal ? 0 : state.focusSignal;
   const composeInput = useTypeToCompose(state, () => {
     const cur = ref.current;
@@ -16764,8 +16772,26 @@ export function App() {
       ...s,
       board: selectTool(s.board, callId, tool),
       planJump: undefined,
+      diffJump: undefined,
       workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'inspector'),
     }));
+  }, [update]);
+
+  const handleInspectRecorded = useCallback<InspectRecorded>((edit, anchor) => {
+    const current = ref.current;
+    if (!edit.current() || !anchor.isConnected || document.activeElement !== anchor ||
+        !current.board.turns.some(turn => turn.tools.includes(edit.tool)) ||
+        !workbenchInputAvailable(current) || selectionTransition(current) || getContextMenuRequest()) return;
+    const scope = workspacePanelOwner(current);
+    rememberPanel('dock', anchor);
+    update(s => {
+      const board = selectTool(s.board, edit.tool.callId, edit.tool);
+      if (workspacePanelOwner(s) !== scope || selectedTool(board) !== edit.tool) return s;
+      return {
+        ...s, board, planJump: undefined, diffJump: { scope, edit, anchor: new WeakRef(anchor), token: Symbol() },
+        workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'inspector'),
+      };
+    });
   }, [update]);
 
   // T36: memoized TurnCards receive stable history-action callbacks; the latest
@@ -17012,9 +17038,9 @@ export function App() {
         closeFilesPanel(restoreFocus);
         return;
       case 'inspector': {
-        const jump = ref.current.planJump;
+        const anchor = ref.current.planJump?.anchor ?? ref.current.diffJump?.anchor.deref();
         closeInspector();
-        returnFromPanel('dock', inspectorTriggerRef.current, restoreFocus, jump?.anchor);
+        returnFromPanel('dock', inspectorTriggerRef.current, restoreFocus, anchor);
         return;
       }
       default:
@@ -23147,6 +23173,7 @@ export function App() {
                             state.messageNavAnnouncement?.turnId === turn.id}
                           selectedTool={toolSelected && turn.tools.includes(toolSelected) ? toolSelected : undefined}
                           onSelectTool={handleSelectTool}
+                          onInspectRecorded={handleInspectRecorded}
                           onForkHere={handleForkHere}
                           onUndoHere={handleUndoHere}
                           onRewindHere={handleRewindHere}
@@ -23259,7 +23286,7 @@ export function App() {
         expanded={state.workspaceDock.expanded}
         reviewCount={state.reviewChangedFiles}
         reviewHasFocusTarget={!!state.reviewChange || !!state.reviewFile || !!reviewCommentRequest}
-        inspectorHasFocusTarget={!!state.planJump}
+        inspectorHasFocusTarget={!!state.planJump || !!state.diffJump}
         inspectorReady={hasSelectedTool}
         tabTitles={{
           files: shortcutTitle('Workspace files', shortcuts.files),
@@ -23327,6 +23354,7 @@ export function App() {
           todos={board.todos}
           todoSummary={board.todoInfo}
           revealPlan={state.planJump?.reveal}
+          diffJump={state.diffJump}
           warnings={board.warnings}
           diagnostics={board.diagnostics}
           diagnosticActions={diagnosticActions}

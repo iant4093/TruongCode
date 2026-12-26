@@ -59,7 +59,14 @@ fn layout(area: Rect, menu: &Dialog, theme: &Theme) -> (Rect, Vec<Line<'static>>
             ));
         }
         Phase::Saved => {
-            rows.push(Line::styled("Saved to", Style::new().fg(theme.secondary)));
+            let title = if let Some(note) = menu.copy_note {
+                note
+            } else if menu.focused && menu.saved.is_some() {
+                "Saved to · C copy path"
+            } else {
+                "Saved to"
+            };
+            rows.push(Line::styled(title, Style::new().fg(theme.secondary)));
         }
     }
     rows.push(Line::default());
@@ -117,7 +124,8 @@ fn layout(area: Rect, menu: &Dialog, theme: &Theme) -> (Rect, Vec<Line<'static>>
 }
 
 pub(super) fn prepare(area: Rect, menu: &mut Dialog, unobscured: bool) {
-    menu.visible = unobscured && layout(area, menu, &Theme::default()).2;
+    menu.screen = (menu.focused && unobscured && layout(area, menu, &Theme::default()).2)
+        .then_some(area.as_size());
     menu.armed = None;
 }
 

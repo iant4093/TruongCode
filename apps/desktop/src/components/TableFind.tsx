@@ -46,9 +46,10 @@ export const TableBody = memo(function TableBody({ rows, indices, columnCount }:
   );
 });
 
-export function TableHighlights({ viewport, find }: {
+export function TableHighlights({ viewport, find, offset = 0 }: {
   viewport: RefObject<HTMLDivElement | null>;
   find: TableFindPosition | null;
+  offset?: number;
 }) {
   const [rects, setRects] = useState<FindOverlayRect[]>([]);
   useLayoutEffect(() => {
@@ -61,7 +62,7 @@ export function TableHighlights({ viewport, find }: {
     if (!region || !(table instanceof HTMLTableElement)) return;
     let frame = 0;
     const measure = (reveal: boolean) => {
-      const next = tableLayout(region, table, find, reveal);
+      const next = tableLayout(region, table, find, reveal, offset);
       if (find) setRects(next);
     };
     const schedule = () => {
@@ -81,7 +82,7 @@ export function TableHighlights({ viewport, find }: {
       observer?.disconnect();
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [viewport, find]);
+  }, [viewport, find, offset]);
   if (!find) return null;
   return (
     <div className="file-find-highlights" aria-hidden="true">

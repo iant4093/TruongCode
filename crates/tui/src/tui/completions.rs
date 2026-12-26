@@ -462,7 +462,9 @@ impl BuiltinCommand {
             BuiltinCommand::Help => "Show keys and commands · F1",
             BuiltinCommand::Cd => "Set the chat directory with /cd path or /cd --reset",
             BuiltinCommand::Variants => "Choose reasoning effort · /effort or /thinking",
-            BuiltinCommand::Status => "Context and cache · /usage history for steps",
+            BuiltinCommand::Status => {
+                "Context and cache · /usage history for steps · /status mcp for servers"
+            }
             BuiltinCommand::Exit => "Confirm exit · /quit or /q",
             BuiltinCommand::Editor => "Edit a draft in VISUAL or EDITOR · Ctrl+X E",
             BuiltinCommand::Child => "First worker · /child next or prev for siblings",

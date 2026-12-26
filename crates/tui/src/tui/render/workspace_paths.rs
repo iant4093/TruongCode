@@ -112,7 +112,13 @@ fn label(menu: &WorkspaceMenu, row: &WorkspaceRow) -> String {
     row.label.clone()
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &WorkspaceMenu, theme: &Theme) {
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    menu: &WorkspaceMenu,
+    theme: &Theme,
+) -> Option<Box<tab_picker::Frame>> {
     let Layout { rect, rows, path } = layout(area, menu);
     let ready = !path.is_empty();
     let title = format!("{} · {}", menu.title(), menu.matches.len());
@@ -126,11 +132,13 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &WorkspaceMenu, theme: &
     } else {
         format!("{}▌", markdown::sanitize(&menu.query).replace(hidden, "�"))
     };
+    let query = format!("› {query}");
     let mut lines = vec![Line::styled(
-        truncate_display(&format!("› {query}"), width),
+        truncate_display(&query, width),
         Style::new().fg(theme.accent),
     )];
     let first = visible_window(menu.selected, menu.matches.len(), rows);
+    let mut picker = workspace_pointer::capture(state, area, inner, first, rows, &query);
     for (pos, &index) in menu.matches.iter().enumerate().skip(first).take(rows) {
         let Some(row) = menu.rows.get(index) else {
             continue;
@@ -142,8 +150,14 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &WorkspaceMenu, theme: &
             (" ", Style::new().fg(theme.text))
         };
         let current = if row.current { " [current]" } else { "" };
-        let title = format!("{marker} {}{current}  ·  {}", label(menu, row), row.resume)
-            .replace(hidden, "�");
+        let title = format!("{marker} {}{current}  ·  {}", label(menu, row), row.resume);
+        if let Some(picker) = picker
+            .as_mut()
+            .filter(|_| path_text(row).is_some() && !title.chars().any(hidden))
+        {
+            picker.add_workspace(pos, inner, lines.len(), &title);
+        }
+        let title = title.replace(hidden, "�");
         lines.push(Line::styled(truncate_display(&title, width), style));
         if selected && ready {
             lines.extend(
@@ -182,4 +196,5 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &WorkspaceMenu, theme: &
         theme.muted_style(),
     ));
     frame.render_widget(Paragraph::new(lines), inner);
+    picker
 }

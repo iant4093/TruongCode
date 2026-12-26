@@ -2,7 +2,7 @@
 //! background task receives only the reviewed entry from the global layer.
 use super::{Background, Host};
 use crate::tui::{
-    mcp::{Diagnosis, HelpAction, Issue, Picker, Route, Row, QUESTION},
+    mcp::{Diagnosis, HelpAction, Issue, Picker, Route, Row, View, QUESTION},
     state::{NoticeKind, Overlay},
 };
 use opencode_integrations::mcp::{McpAuthState, McpServerOutcome, McpTransport};
@@ -31,10 +31,17 @@ impl Host {
         let Overlay::Mcp(menu) = &self.state.overlay else {
             return changed;
         };
+        if menu.status_only()
+            && (!menu.same_status_owner(&self.state) || !self.mcp_status_owner(menu.session))
+        {
+            self.state.close_overlay();
+            self.state.suppress_repeat = true;
+            return true;
+        }
         if menu.working || menu.session != self.session_id {
             return changed;
         }
-        let mut next = self.mcp_picker(menu.session, &menu.query);
+        let mut next = self.mcp_view(menu.session, &menu.query, menu.view);
         if menu.rows == next.rows && menu.route == next.route {
             return changed;
         }
@@ -45,7 +52,7 @@ impl Host {
                 .position(|&i| next.rows[i].name == row.name)
             {
                 next.selected = index;
-                if next.selection() == Some(row) {
+                if !menu.status_only() && next.selection() == Some(row) {
                     next.ticket = menu.ticket;
                     next.visible = menu.visible;
                 }
@@ -56,12 +63,18 @@ impl Host {
     }
 
     fn mcp_picker(&self, session: Uuid, query: &str) -> Picker {
+        self.mcp_view(session, query, View::Manage)
+    }
+
+    fn mcp_view(&self, session: Uuid, query: &str, view: View) -> Picker {
         let config = &self.runtime.loaded.config.mcp_servers;
         let servers = self.runtime.mcp.servers();
         let rows = config
             .iter()
             .map(|(name, entry)| {
-                let active = servers.iter().find(|info| info.name == *name);
+                let auth = self.runtime.mcp.auth_status(name).state;
+                let notice = view.auth_notice(auth);
+                let active = servers.iter().find(|info| info.name == *name).filter(|_| notice.is_none());
                 // The manager trims names for its wire identity. Reject ambiguous
                 // matches instead of toggling a different global entry.
                 let ambiguous = name.trim() != name
@@ -70,9 +83,8 @@ impl Host {
                         .any(|other| other != name && other.trim() == name)
                     || servers.iter().filter(|info| info.name == *name).count() > 1;
                 let failed = self.runtime.mcp_outcomes.iter().any(|outcome| {
-                matches!(outcome, McpServerOutcome::Failed { name: failed, .. } if failed == name)
-            });
-                let auth = self.runtime.mcp.auth_status(name).state;
+                    matches!(outcome, McpServerOutcome::Failed { name: failed, .. } if failed == name)
+                });
                 let issue = if ambiguous {
                     Some(Issue::Ambiguous)
                 } else if active.is_some() {
@@ -89,8 +101,12 @@ impl Host {
                         count(info.prompt_count, "prompt"),
                         count(info.resource_count, "resource")
                     )
+                } else if let Some(notice) = notice {
+                    notice.to_owned()
                 } else if matches!(auth, McpAuthState::NeedsAuth | McpAuthState::Error) {
                     "Sign in with opencode-rs mcp auth <server>".to_owned()
+                } else if failed && view == View::Status {
+                    "Connection failed".to_owned()
                 } else if failed {
                     "Connection failed · Enter to retry".to_owned()
                 } else if entry.enabled {
@@ -119,7 +135,56 @@ impl Host {
             rows,
             query,
             Route::new(&self.state, self.runtime.mcp.tool_generation()),
+            view,
         )
+    }
+
+    // The active turn retains its original runner even if the catalog changes.
+    // Inspect only cached metadata, never retry or rebuild from a status query.
+    fn mcp_status_owner(&self, session: Uuid) -> bool {
+        self.active_clipboard.is_none()
+            && self.prompt_owner(session).is_some_and(|row| {
+                self.foreground_owner_matches(&row) && self.visible_copy_owner(&row)
+            })
+    }
+
+    pub(super) fn refresh_mcp_auth_status(&mut self) {
+        // Token expiry need not change the tools, prompts or resources catalog.
+        if matches!(&self.state.overlay, Overlay::Mcp(menu) if menu.status_only()
+            && menu.rows.iter().any(|row| row.auth != self.runtime.mcp.auth_status(&row.name).state))
+        {
+            self.sync_mcp_picker();
+        }
+    }
+
+    pub(super) fn mcp_status_summary(&self) -> String {
+        if !self.mcp_status_owner(self.session_id) {
+            return String::new();
+        }
+        let snapshot = self.mcp_view(self.session_id, "", View::Status);
+        let total = snapshot.rows.len();
+        if total == 0 {
+            return "\nNo MCP servers configured · /status mcp".to_owned();
+        }
+        let connected = snapshot
+            .rows
+            .iter()
+            .filter(|r| r.connected && !r.ambiguous)
+            .count();
+        let issues = snapshot.rows.iter().filter(|r| r.issue.is_some()).count();
+        format!(
+            "\nMCP · {connected}/{total} connected · {} · /status mcp",
+            count(issues, "issue")
+        )
+    }
+
+    pub(super) fn show_mcp_status(&mut self, session: Uuid) {
+        if self.state.mcp_status_request() != Some(session) || !self.mcp_status_owner(session) {
+            return;
+        }
+        let view = self.mcp_view(session, "", View::Status);
+        self.state.composer.clear();
+        self.state.overlay = Overlay::Mcp(Box::new(view));
     }
 
     pub(super) fn show_mcp(&mut self, session: Uuid, query: String) {
@@ -134,7 +199,8 @@ impl Host {
     }
 
     fn live_mcp_help(&self, menu: &Picker, index: usize) -> bool {
-        if self.session_id != menu.session
+        if menu.status_only()
+            || self.session_id != menu.session
             || self.state.workspace_root != self.runtime.workspace_root
             || !self.state.tab_idle()
             || self.active_job.is_some()
@@ -231,7 +297,7 @@ impl Host {
         let Overlay::Mcp(menu) = &self.state.overlay else {
             return;
         };
-        if menu.ticket != Some(ticket) || !menu.visible || menu.working {
+        if menu.status_only() || menu.ticket != Some(ticket) || !menu.visible || menu.working {
             return;
         }
         let Some(row) = menu.selection().filter(|row| !row.ambiguous).cloned() else {
@@ -300,7 +366,11 @@ impl Host {
         let Overlay::Mcp(menu) = &self.state.overlay else {
             return;
         };
-        if menu.ticket != Some(ticket) || !menu.working || menu.session != self.session_id {
+        if menu.status_only()
+            || menu.ticket != Some(ticket)
+            || !menu.working
+            || menu.session != self.session_id
+        {
             return;
         }
         let query = menu.query.clone();

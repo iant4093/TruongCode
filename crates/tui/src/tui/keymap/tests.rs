@@ -253,3 +253,247 @@ fn help_lists_live_shortcuts_and_omits_the_shadowed_defaults() {
     }
     assert!(!screen.contains("Ctrl+L / Ctrl+R"));
 }
+
+#[test]
+fn physical_shortcuts_round_trip_without_expanding_control_aliases() {
+    for action in Action::ALL {
+        for key in action.parse(action.defaults()).unwrap() {
+            assert_eq!(Stroke::parse(&key.token().unwrap()), Some(key));
+        }
+    }
+    for name in [
+        "ctrl+comma",
+        "<leader>comma",
+        "ctrl+\\",
+        "ctrl+shift+w",
+        "<leader>tab",
+        "alt+pageup",
+        "ctrl+home",
+    ] {
+        let key = Stroke::parse(name).unwrap();
+        assert_eq!(key.token().as_deref(), Some(name));
+    }
+    for (code, mods) in [
+        (KeyCode::Char('p'), Mods::CONTROL),
+        (KeyCode::Char('λ'), Mods::CONTROL),
+        (KeyCode::Char('x'), Mods::ALT | Mods::CONTROL),
+        (KeyCode::Char('a'), Mods::NONE),
+        (KeyCode::Char('a'), Mods::SUPER),
+        (KeyCode::F(12), Mods::NONE),
+    ] {
+        assert!(Stroke::pressed(KeyEvent::new(code, mods), false)
+            .token()
+            .is_none());
+    }
+}
+
+#[test]
+fn shortcut_writer_preserves_unrelated_alternates_and_rejects_busy_stale_and_project_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let dir = tmp.path().join("prefs");
+    for folder in [&root, &dir] {
+        fs::create_dir(folder).unwrap();
+    }
+    let path = dir.join(FILE);
+    let original=br#"{"session.list":"<leader>comma,f10","input.word.forward":"ctrl+comma,alt+right","leader":"ctrl+\\"}"#;
+    fs::write(&path, original).unwrap();
+    let base = Keymap::read(&dir, &root).unwrap();
+    let next = base
+        .revised(Action::Tabs, Some(&[Stroke::parse("f7").unwrap()]))
+        .unwrap();
+    assert!(next.save_if_current(&base, &root, &root).is_none());
+    let lock = preference_store::StoreLock::acquire(&dir.join(".tui-keys.lock")).unwrap();
+    assert!(next.save_if_current(&base, &dir, &root).is_none());
+    drop(lock);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    next.save_if_current(&base, &dir, &root).unwrap();
+    assert_eq!(Keymap::read(&dir, &root), Some(next.clone()));
+    for b in &base.0 {
+        assert_eq!(next.get(b.action), Some(b));
+    }
+    assert_eq!(next.revised(Action::Tabs, None).unwrap(), base);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
+    }
+    for bytes in [b"{}".as_slice(), b"INVALID_PRIVATE", br#"{"leader":"f7"}"#] {
+        fs::write(&path, bytes).unwrap();
+        assert!(next.save_if_current(&base, &dir, &root).is_none());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("other");
+        fs::write(&outside, original).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        assert!(next.save_if_current(&base, &dir, &root).is_none());
+        assert!(path.is_symlink());
+        assert_eq!(fs::read(&outside).unwrap(), original);
+    }
+}
+
+#[test]
+fn numbered_history_and_unread_shortcuts_validate_real_session_and_slot() {
+    use crate::tui::state::PinSource;
+    for number in 1..=10 {
+        let mut s = state(&format!(r#"{{"session.tab.select.{number}":"f5"}}"#));
+        s.composer.set_text("private draft");
+        let session = s.session_id.unwrap();
+        assert_eq!(
+            press(&mut s, KeyCode::F(5), NONE),
+            vec![Effect::Tab {
+                session,
+                action: TabAction::Slot(number - 1)
+            }]
+        );
+        let digit = char::from_digit((number % 10) as u32, 10).unwrap();
+        assert!(press(&mut s, KeyCode::Char(digit), CTRL).is_empty());
+        if number <= 9 {
+            s.keymap = serde_json::from_str(&format!(
+                r#"{{"session.quick_switch.{number}":"<leader>j"}}"#
+            ))
+            .unwrap();
+            assert!(press(&mut s, KeyCode::Char(digit), Mods::ALT).is_empty());
+            assert!(press(&mut s, KeyCode::Char('x'), CTRL).is_empty());
+            assert_eq!(
+                press(&mut s, KeyCode::Char('j'), NONE),
+                vec![Effect::OpenPin {
+                    session,
+                    slot: number - 1,
+                    source: PinSource::Shortcut
+                }]
+            );
+        }
+        assert_eq!(s.composer.text(), "private draft");
+    }
+    let mut s = state(
+        r#"{"session.tab.history.back":"f7","session.tab.previous_unread":"f4","session.tab.next_unread":"none"}"#,
+    );
+    let session = s.session_id.unwrap();
+    assert_eq!(
+        press(&mut s, KeyCode::F(7), NONE),
+        vec![Effect::Tab {
+            session,
+            action: TabAction::History { forward: false }
+        }]
+    );
+    assert_eq!(
+        press(&mut s, KeyCode::F(4), NONE),
+        vec![Effect::Tab {
+            session,
+            action: TabAction::Cycle {
+                reverse: true,
+                unread: true
+            }
+        }]
+    );
+    assert!(press(&mut s, KeyCode::Down, Mods::ALT | Mods::SHIFT).is_empty());
+    s.session_id = None;
+    assert!(press(&mut s, KeyCode::F(7), NONE).is_empty());
+}
+
+#[test]
+fn configurable_picker_and_model_keys_recheck_commands_pending_turns_and_workers() {
+    let mut s = state(
+        r#"{"prompt.skills":"f7","model.cycle_recent_reverse":"f4","opencode.status":"<leader>j","variant.list":"f3"}"#,
+    );
+    s.composer.set_text("keep this");
+    assert_eq!(
+        press(&mut s, KeyCode::F(7), NONE),
+        vec![Effect::OpenSkills(String::new())]
+    );
+    assert_eq!(
+        press(&mut s, KeyCode::F(4), NONE),
+        vec![Effect::CycleModel { reverse: true }]
+    );
+    assert_eq!(
+        press(&mut s, KeyCode::F(3), NONE),
+        vec![Effect::OpenVariants]
+    );
+    s.busy = true;
+    for key in [3, 4, 7] {
+        assert!(press(&mut s, KeyCode::F(key), NONE).is_empty());
+    }
+    s.busy = false;
+    s.worker_parent = Some(Uuid::new_v4());
+    for key in [3, 4, 7] {
+        assert!(press(&mut s, KeyCode::F(key), NONE).is_empty());
+    }
+    s.worker_parent = None;
+    assert!(press(&mut s, KeyCode::Char('x'), CTRL).is_empty());
+    assert_eq!(
+        press(&mut s, KeyCode::Char('j'), NONE),
+        vec![Effect::ShowStatus]
+    );
+    s.commands.clear();
+    assert!(press(&mut s, KeyCode::F(7), NONE).is_empty());
+    assert_eq!(s.composer.text(), "keep this");
+    assert!(s.overlay.is_none());
+}
+
+#[test]
+fn configurable_navigation_rejects_stale_pickers_and_never_replays_typed_commands() {
+    let mut s = state(
+        r#"{"session.child.open":"f6","session.parent":"<leader>h","command.palette.show":"f4","session.page.up":"f5","session.last":"f7"}"#,
+    );
+    s.composer.set_text("/exit");
+    assert!(press(&mut s, KeyCode::F(6), NONE).is_empty());
+    assert!(press(&mut s, KeyCode::Char('x'), CTRL).is_empty());
+    assert!(press(&mut s, KeyCode::Down, NONE).is_empty());
+    assert!(press(&mut s, KeyCode::F(5), NONE).is_empty());
+    assert!(!s.follow_latest);
+    assert!(press(&mut s, KeyCode::F(7), NONE).is_empty());
+    assert!(s.follow_latest);
+    s.picker_barrier = true;
+    assert!(press(&mut s, KeyCode::F(4), NONE).is_empty());
+    assert!(s.overlay.is_none());
+    s.picker_barrier = false;
+    assert!(press(&mut s, KeyCode::F(4), NONE).is_empty());
+    assert!(matches!(s.overlay, Overlay::Palette(_)));
+    assert!(press(&mut s, KeyCode::F(5), NONE).is_empty());
+    assert!(s.follow_latest);
+    assert_eq!(s.composer.text(), "/exit");
+}
+
+#[test]
+fn palette_help_and_settings_aliases_follow_live_shortcuts_without_stale_defaults() {
+    let mut s = state(
+        r#"{"session.toggle.thinking":"f7","opencode.settings":"<leader>z","session.page.up":"f4","session.media.view":"none","model.cycle_recent":"f3"}"#,
+    );
+    let thinking = s.view.hide_thinking;
+    assert!(press(&mut s, KeyCode::F(7), NONE).is_empty());
+    assert_ne!(s.view.hide_thinking, thinking);
+    assert!(press(&mut s, KeyCode::F(6), NONE).is_empty());
+    assert_ne!(s.view.hide_thinking, thinking);
+    assert!(!s.keymap.retain_help("Ctrl+X I or /media"));
+    assert!(!s.keymap.retain_help("PgUp / PgDn"));
+    assert!(!s.keymap.retain_help("F2 / Shift+F2"));
+    assert_eq!(s.key_hint("session.page.up", "PgUp"), "F4");
+    assert!(s.key_hint("session.media.view", "Ctrl+X I").is_empty());
+    let rows = s.keymap.rows(s.view, false);
+    assert!(rows
+        .iter()
+        .any(|(key, label)| key == "PageDown" && *label == "Page down in chat"));
+    assert!(press(&mut s, KeyCode::Char('x'), CTRL).is_empty());
+    assert!(press(&mut s, KeyCode::Char('z'), NONE).is_empty());
+    assert!(matches!(s.overlay, Overlay::Transcript { .. }));
+    for duplicate in [
+        r#"{"session.toggle.thinking":"f2","session.thinking.toggle":"none"}"#,
+        r#"{"opencode.settings":"f2","settings.open":"f5"}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(duplicate).is_err());
+    }
+    for key in [
+        "session.delete",
+        "prompt.submit",
+        "app.exit",
+        "session.share",
+        "prompt.editor",
+        "shell.execute",
+    ] {
+        assert!(serde_json::from_str::<Keymap>(&format!(r#"{{"{key}":"f5"}}"#)).is_err());
+    }
+}

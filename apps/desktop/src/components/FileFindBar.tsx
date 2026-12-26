@@ -18,7 +18,7 @@ import { FindPositionInput } from './FindPositionInput';
 type Preview = () => HTMLElement | null;
 
 /** One document view owns its query. Source searches original lines.
- * Preview searches rendered Markdown, HTML Reader, diagram labels, Office text or visible table cells. */
+ * Preview searches rendered Markdown, HTML Reader, diagram labels, Office text or all filtered table pages. */
 export function useFileFind(
   file: WorkspaceFileContent | null, tabs?: FileTabControls, preview?: Preview, office?: OfficeIndex | null,
   table?: TableFindScope | null, diagram?: MermaidSurface | null,

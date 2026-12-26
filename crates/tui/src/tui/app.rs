@@ -332,6 +332,7 @@ impl QuestionScreen {
 }
 
 mod background_pointer;
+mod session_pointer;
 pub(in crate::tui) mod skill_pointer;
 pub(in crate::tui) mod slash_pointer;
 mod tool_pointer;
@@ -462,6 +463,7 @@ pub(crate) struct Host {
     live_tabs: std::collections::BTreeMap<Uuid, Box<Host>>,
     live_checked: Option<std::time::Instant>,
     view_saved: Option<super::display::live::Save>,
+    keys_saved: bool,
     // Only the foreground host owns a strong reference. A parked or
     // dropped tab revokes pending checkout removals and paid handoffs.
     checkout_owner: Arc<()>,
@@ -488,6 +490,7 @@ pub(crate) struct Host {
     saved_slot: Arc<tokio::sync::Semaphore>,
     git_reviews: Arc<tokio::sync::Semaphore>,
     job_review: Option<Box<jobs_host::Active>>,
+    job_source: Option<Box<jobs_host::OutputSource>>,
     worker_review: Option<Box<workers_host::Active>>,
     deferred_shell: Option<Uuid>,
     file_index: search_host::Index,
@@ -837,6 +840,7 @@ impl Host {
             live_tabs: Default::default(),
             live_checked: None,
             view_saved: None,
+            keys_saved: false,
             checkout_owner: Arc::new(()),
             handoff_wait: None,
             proposed_move: None,
@@ -859,6 +863,7 @@ impl Host {
             saved_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             git_reviews: Arc::new(tokio::sync::Semaphore::new(2)),
             job_review: None,
+            job_source: None,
             worker_review: None,
             deferred_shell: None,
             file_index,
@@ -1131,7 +1136,16 @@ impl Host {
     /// The normal key handlers still own that input, including immediate
     /// cancellation. The next stage (or page) must earn its own fresh key.
     fn awaiting_confirmation_frame(&self) -> bool {
-        if self.completion_pointer.waiting
+        // Only lists can paint a pointer target. Rename and delete replace
+        // the list with their own editor or exact deletion confirmation.
+        let pointer_list = match &self.state.overlay {
+            Overlay::Tabs { .. } => true,
+            Overlay::Sessions { action, .. } => action.is_browse(),
+            Overlay::Workspaces(menu) => menu.can_page(),
+            _ => false,
+        };
+        if matches!(&self.state.overlay, Overlay::Settings(menu) if menu.shortcuts.is_some() && menu.key_screen.is_none())
+            || self.completion_pointer.waiting
             || self.state.context_paint_pending()
             || self
                 .state
@@ -1153,8 +1167,8 @@ impl Host {
             || self.state.awaiting_question_frame()
             || self.state.awaiting_tool_frame()
             || self.state.tab_pointer.awaiting_scroll()
-            || self.state.tab_pointer.awaiting_close()
-            || (matches!(self.state.overlay, Overlay::Tabs { .. })
+            || self.state.tab_pointer.awaiting_control()
+            || (pointer_list
                 && self.state.view.mouse_capture
                 && self
                     .state
@@ -1218,9 +1232,13 @@ impl Host {
             Overlay::PendingSteers(menu) => menu.screen.is_none(),
             Overlay::Media(menu) if menu.removing() => !menu.confirmation_visible,
             Overlay::TurnRedo(menu) => menu.screen.is_none(),
+            Overlay::DirectoryCopy(menu) => menu.screen.is_none(),
+            Overlay::Jobs(menu) => menu.output.is_some() && menu.screen.is_none(),
             Overlay::Credentials(form) => !form.visible,
             Overlay::Export(menu) => {
-                !menu.visible && matches!(menu.phase, super::export::Phase::Review(_))
+                menu.screen.is_none()
+                    && (matches!(menu.phase, super::export::Phase::Review(_))
+                        || menu.saved.is_some())
             }
             Overlay::Handoffs(menu) => !menu.visible,
             Overlay::Goal(menu) => {
@@ -1278,6 +1296,9 @@ impl Host {
         let shutdown = signals.wait();
         tokio::pin!(shutdown);
         while signals.received().is_none() {
+            if std::mem::take(&mut self.keys_saved) {
+                preferences.invalidate();
+            }
             if let Some(save) = self.view_saved.take() {
                 preferences.record(save);
             }
@@ -1422,6 +1443,7 @@ impl Host {
             let approvals = self.state.approval_deadline();
             let release = self.state.update_deadline();
             let hover = self.state.tab_pointer.hover_deadline();
+            let follow = self.job_follow_deadline();
             let wake = leader
                 .into_iter()
                 .chain(forget)
@@ -1471,10 +1493,24 @@ impl Host {
                                 dirty=true;
                                 continue;
                             }
+                            if let Overlay::Settings(menu) = &mut self.state.overlay {
+                                if menu.key_screen.is_some() {
+                                    menu.check_keys(terminal.size()?);
+                                }
+                            }
                             if let Some(menu) = &mut self.state.skill_menu {
                                 menu.pointer.check_screen(terminal.size()?);
                             }
                             if let Overlay::Update(menu) = &mut self.state.overlay {
+                                menu.check_screen(terminal.size()?);
+                            }
+                            if let Overlay::Export(menu) = &mut self.state.overlay {
+                                menu.check_screen(terminal.size()?);
+                            }
+                            if let Overlay::DirectoryCopy(menu) = &mut self.state.overlay {
+                                menu.check_screen(terminal.size()?);
+                            }
+                            if let Overlay::Jobs(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
                             }
                             if let Some(link)=&mut self.state.tab_link {
@@ -1682,6 +1718,15 @@ impl Host {
                 }
                 incoming = Client::next(&mut client) => {
                     dirty = self.receive_editor_selection(incoming);
+                }
+                // Input, ownership changes and prompts always win a tie
+                // with the active job view. No task outlives this dialog.
+                _ = async {
+                    if let Some(deadline) = follow {
+                        tokio::time::sleep_until(deadline.into()).await;
+                    }
+                }, if follow.is_some() => {
+                    dirty |= self.poll_job_follow(Instant::now(), terminal.size()?);
                 }
                 // Prefer queued input and changes of ownership over a hover.
                 _ = async {
@@ -2047,6 +2092,68 @@ impl Host {
         self.state.suppress_repeat = true;
     }
 
+    // Capture only an ordinary key in the foreground terminal. All
+    // permission and secret input still belongs to the topmost prompt.
+    fn shortcut_input(&mut self, event: &Event, interrupted: bool) -> bool {
+        use super::keymap::editor::Decision;
+        let available = self.state.prompt_available();
+        let Overlay::Settings(menu) = &mut self.state.overlay else {
+            return false;
+        };
+        let Some(editor) = &mut menu.shortcuts else {
+            return false;
+        };
+        if !available {
+            menu.interrupt_keys();
+            return false;
+        }
+        if self.state.session_id != Some(self.session_id)
+            || self.state.workspace_root != self.runtime.workspace_root
+            || !editor.current(&self.state.keymap, self.state.view, self.state.session_id)
+        {
+            self.state.close_overlay();
+            return true;
+        }
+        if interrupted
+            || matches!(
+                event,
+                Event::Paste(_) | Event::FocusGained | Event::FocusLost | Event::Resize(..)
+            )
+        {
+            menu.interrupt_keys();
+            return !matches!(
+                event,
+                Event::Resize(..) | Event::FocusLost | Event::FocusGained
+            );
+        }
+        let Event::Key(key) = event else {
+            if matches!(event,Event::Mouse(mouse) if mouse.kind!=crossterm::event::MouseEventKind::Moved)
+            {
+                menu.interrupt_keys();
+            }
+            return true;
+        };
+        if key.kind != crossterm::event::KeyEventKind::Press {
+            return true;
+        }
+        let painted = menu.key_screen.take().is_some() && std::mem::take(&mut menu.visible);
+        self.state.suppress_repeat = true;
+        match editor.input(*key, painted) {
+            Decision::Stay => {}
+            Decision::Leave => self.state.close_overlay(),
+            Decision::Save => {
+                if let Some(next) = editor.save(
+                    &self.runtime.loaded.paths.data_dir,
+                    &self.runtime.workspace_root,
+                ) {
+                    self.state.keymap = next;
+                    self.keys_saved = true;
+                }
+            }
+        }
+        true
+    }
+
     // The event loop can skip transcript layout for hover, release and
     // repeated drag reports that leave the viewport unchanged.
     fn handle_terminal_event(
@@ -2105,6 +2212,22 @@ impl Host {
             if let Overlay::Debug(view) = &mut self.state.overlay {
                 view.disarm();
             }
+            if let Overlay::DirectoryCopy(menu) = &mut self.state.overlay {
+                menu.disarm();
+            }
+            if let Overlay::Export(menu) = &mut self.state.overlay {
+                menu.screen = None;
+                menu.armed = None;
+                if matches!(event, Event::FocusLost | Event::FocusGained) {
+                    menu.focused = matches!(event, Event::FocusGained);
+                }
+            }
+            if let Overlay::Jobs(menu) = &mut self.state.overlay {
+                menu.interrupt();
+                if matches!(event, Event::FocusLost | Event::FocusGained) {
+                    menu.focused = matches!(event, Event::FocusGained);
+                }
+            }
             if let Some(link) = &mut self.state.tab_link {
                 link.screen = None;
             }
@@ -2119,6 +2242,17 @@ impl Host {
         if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
             self.state.output_target = None;
             self.state.close_activity();
+        }
+        if matches!(&self.state.overlay, Overlay::Mcp(menu) if menu.status_only()
+            && (!menu.same_status_owner(&self.state)
+                || menu.session != self.session_id
+                || self.state.workspace_root != self.runtime.workspace_root))
+        {
+            self.state.close_overlay();
+            self.state.suppress_repeat = true;
+            if !matches!(event, Event::Resize(_, _) | Event::FocusLost) {
+                return true;
+            }
         }
         if matches!(self.state.overlay, Overlay::ToolOutput(_))
             && (matches!(event, Event::FocusLost)
@@ -2153,7 +2287,8 @@ impl Host {
             if matches!(
                 self.state.overlay,
                 Overlay::DirectoryCopy(_) | Overlay::TurnRedo(_)
-            ) || self.state.timeline_menu().is_some()
+            ) || matches!(&self.state.overlay, Overlay::Mcp(menu) if menu.status_only())
+                || self.state.timeline_menu().is_some()
             {
                 self.state.close_overlay();
             }
@@ -2250,6 +2385,18 @@ impl Host {
             }
         }
         let selected = self.state.selection.active();
+        if matches!(&self.state.overlay,Overlay::Settings(menu) if menu.shortcuts.is_some()) {
+            self.state.selection.clear();
+            if self.shortcut_input(
+                &event,
+                selected || clipboard || self.quitting || self.terminal_action.is_some(),
+            ) {
+                if let Event::Paste(text) = event {
+                    drop(zeroize::Zeroizing::new(text));
+                }
+                return true;
+            }
+        }
         if matches!(self.state.overlay, Overlay::Debug(_)) {
             let interrupted = selected
                 || clipboard
@@ -2304,6 +2451,24 @@ impl Host {
                     if let Some(menu) = &mut self.state.agent_menu {
                         menu.painted = false;
                     }
+                    if let Overlay::Export(menu) = &mut self.state.overlay {
+                        menu.screen = None;
+                    }
+                    if let Overlay::DirectoryCopy(menu) = &mut self.state.overlay {
+                        menu.disarm();
+                    }
+                    if let Overlay::Jobs(menu) = &mut self.state.overlay {
+                        menu.interrupt();
+                    }
+                }
+                if self.start_job_follow(key) {
+                    return true;
+                }
+                if self
+                    .copy_export_path(key, super::clipboard::send_reviewed)
+                    .await
+                {
+                    return true;
                 }
                 if self
                     .tab_picker_key(key, windows, super::clipboard::send_reviewed)
@@ -2563,8 +2728,10 @@ impl Host {
                     || self.terminal_action.is_some()
                     || self.state.session_id != Some(self.session_id)
                     || self.state.workspace_root != self.runtime.workspace_root;
-                if matches!(self.state.overlay, Overlay::Tabs { .. })
-                    && self.state.prompt_available()
+                if matches!(
+                    self.state.overlay,
+                    Overlay::Tabs { .. } | Overlay::Sessions { .. }
+                ) && self.state.prompt_available()
                 {
                     self.state.tab_pointer.clear();
                     self.state.scrollbar_input = None;
@@ -2576,6 +2743,13 @@ impl Host {
                     self.state.tab_pointer.clear();
                     self.state.scrollbar_input = None;
                     return !blocked && !selected && self.skill_mouse(mouse, skill_press);
+                }
+                if matches!(self.state.overlay, Overlay::Workspaces(_))
+                    && self.state.prompt_available()
+                {
+                    self.state.tab_pointer.clear();
+                    self.state.scrollbar_input = None;
+                    return !blocked && !selected && self.state.workspace_mouse(mouse, tab_picker);
                 }
                 if !blocked && !selected && self.completion_mouse(mouse, completion_press) {
                     self.state.tab_pointer.clear();
@@ -2728,9 +2902,6 @@ impl Host {
                         review.reset();
                     }
                 }
-                if let Overlay::DirectoryCopy(menu) = &mut self.state.overlay {
-                    menu.disarm();
-                }
                 if let Overlay::Goal(menu) = &mut self.state.overlay {
                     menu.invalidate();
                 }
@@ -2755,9 +2926,6 @@ impl Host {
                 // No prior frame is a valid confirmation of a resized job panel.
                 if let Overlay::Workers(menu) = &mut self.state.overlay {
                     menu.disarm();
-                }
-                if let Overlay::Jobs(menu) = &mut self.state.overlay {
-                    menu.interrupt();
                 }
             }
             _ => {}
@@ -3011,6 +3179,7 @@ impl Host {
                     | Effect::SendMarkedPrompt(_)
                     | Effect::EditorLines(_)
                     | Effect::OpenMcp { .. }
+                    | Effect::ShowMcpStatus(_)
                     | Effect::ReviewMcpPrompt(_)
                     | Effect::FetchMcpPrompt(_)
                     | Effect::SendMcpPrompt(_)
@@ -3116,6 +3285,7 @@ impl Host {
             Effect::FetchMcpPrompt(ticket) => self.fetch_mcp_prompt(ticket),
             Effect::SendMcpPrompt(ticket) => self.send_mcp_prompt(ticket),
             Effect::OpenMcp { session, query } => self.show_mcp(session, query),
+            Effect::ShowMcpStatus(session) => self.show_mcp_status(session),
             Effect::ToggleMcp(ticket) => self.toggle_mcp(ticket),
             Effect::McpHelp(ticket) => self.mcp_help(ticket).await,
             Effect::SavedDraft(ticket) => self.saved_draft(ticket),
@@ -5558,6 +5728,11 @@ impl Host {
     }
 
     fn handle_agent_event(&mut self, event: AgentEvent) {
+        if matches!(&event, AgentEvent::ToolCallCompleted { session_id, is_error: true, .. }
+            if *session_id == self.session_id)
+        {
+            self.refresh_mcp_auth_status();
+        }
         // A provisional tool stream can disappear before the final
         // cancellation event. It has already gone beyond reasoning alone.
         if matches!(&event, AgentEvent::ToolInputProgress { session_id, pending_calls, .. }
@@ -6294,6 +6469,7 @@ mod tests {
     mod goal;
     mod init;
     mod jobs;
+    mod keymap;
     mod lineage;
     mod live_replay;
     mod live_turns;

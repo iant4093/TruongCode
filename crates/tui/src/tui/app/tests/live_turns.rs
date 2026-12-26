@@ -157,6 +157,17 @@ async fn simultaneous_tab_signals_survive_a_hidden_failure_and_only_clear_on_the
     }
     assert!(!picker.contains("PRIVATE_") && !picker.contains("Which area"));
     host.state.close_overlay();
+    host.open_sessions();
+    let manager = fork_picker::draw(&mut host, 112, 26);
+    for label in ["[permission] First", "[question] Second", "[failed] Third"] {
+        assert!(manager.contains(label), "{label} missing in {manager}");
+    }
+    assert!(!manager.contains("PRIVATE_") && !manager.contains("Which area"));
+    let compact = fork_picker::draw(&mut host, 24, 16);
+    for label in ["![BUILD] First", "?[BUILD] Second", "×[BUILD] Third"] {
+        assert!(compact.contains(label), "{label} missing in {compact}");
+    }
+    host.state.close_overlay();
     host.tab_action(current, TabAction::Select(failed)).await;
     assert_eq!(host.session_id, failed);
     assert!(!host.state.tabs.find(failed).unwrap().unread());
@@ -167,6 +178,11 @@ async fn simultaneous_tab_signals_survive_a_hidden_failure_and_only_clear_on_the
     assert_eq!(host.state.tabs.running[&question].state, RunState::Question);
     host.tab_action(failed, TabAction::Select(current)).await;
     assert_eq!(host.state.composer.text(), "keep this draft");
+    host.open_sessions();
+    let manager = fork_picker::draw(&mut host, 112, 26);
+    assert!(!manager.contains("[failed] Third"));
+    assert!(manager.contains("[permission] First") && manager.contains("[question] Second"));
+    host.state.close_overlay();
     assert_eq!(provider.turn_requests().len(), 3);
     host.execute_effect(Effect::Quit).await;
     assert!(host.live_tabs.is_empty());

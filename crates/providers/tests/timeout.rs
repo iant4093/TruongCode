@@ -198,7 +198,12 @@ async fn stalled_tool_stream_has_one_terminal_error_and_no_replay() {
 #[tokio::test]
 async fn excessive_retry_after_is_bounded_and_fails_without_sleeping_or_retrying() {
     for adapter in [Adapter::Anthropic, Adapter::Chat] {
-        for value in ["900", "18446744073709551615", "1e300"] {
+        for value in [
+            "900",
+            "18446744073709551615",
+            "1e300",
+            "Fri, 01 Jan 2100 00:00:00 GMT",
+        ] {
             exercise(adapter, Stall::ExcessiveRetry(value)).await;
         }
     }

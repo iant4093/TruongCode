@@ -2,8 +2,7 @@
 // string is parsed by `lib/diff.ts`; add/remove rows use tints derived from the
 // template ok/danger tokens, and long lines scroll horizontally inside the
 // drawer instead of overflowing it.
-import { Fragment, useMemo } from 'react';
-import type { FC } from 'react';
+import { Fragment, memo, useMemo } from 'react';
 import { FileText } from 'lucide-react';
 import {
   diffFileKind,
@@ -12,6 +11,7 @@ import {
   type DiffLineKind,
 } from '../lib/diff';
 import { diffFileHeading, diffLineLabel, numberedHunks } from '../lib/diffAccessibility';
+import type { InspectorPatch } from '../lib/inspectorDiff';
 
 const SIGN: Record<DiffLineKind, string> = {
   context: ' ',
@@ -25,11 +25,18 @@ const KIND_TONE: Record<'created' | 'deleted' | 'modified', string> = {
   modified: 'badge',
 };
 
-const DiffViewImpl: FC<{ diff: string; hideFileHeader?: boolean }> = ({
+export const DiffView = memo(function DiffView({
   diff,
   hideFileHeader = false,
-}) => {
-  const files = useMemo(() => parseUnifiedDiff(diff), [diff]);
+  patch,
+}: {
+  diff: string;
+  /** Omit the per-file heading (the Review pane already shows the path). */
+  hideFileHeader?: boolean;
+  patch?: InspectorPatch | null;
+}) {
+  const verified = patch?.diff === diff && patch.current() ? patch : null;
+  const files = useMemo(() => verified?.files ?? parseUnifiedDiff(diff), [diff, verified]);
   const numbered = useMemo(() => numberedHunks(files), [files]);
 
   if (files.length === 0) {
@@ -49,6 +56,7 @@ const DiffViewImpl: FC<{ diff: string; hideFileHeader?: boolean }> = ({
           <section className="diff-file" key={`${label}:${fileIndex}`}>
             {!hideFileHeader && (
               <div className="diff-file-head" role="heading" aria-level={4}
+                data-inspector-file={verified ? fileIndex : undefined} tabIndex={verified ? -1 : undefined}
                 aria-label={diffFileHeading(file, fileIndex)}>
                 <span className="diff-path-row" aria-hidden="true">
                   <FileText size={13} aria-hidden="true" />
@@ -100,15 +108,4 @@ const DiffViewImpl: FC<{ diff: string; hideFileHeader?: boolean }> = ({
       })}
     </div>
   );
-};
-
-export function DiffView({
-  diff,
-  hideFileHeader = false,
-}: {
-  diff: string;
-  /** Omit the per-file heading (the Review pane already shows the path). */
-  hideFileHeader?: boolean;
-}) {
-  return <DiffViewImpl diff={diff} hideFileHeader={hideFileHeader} />;
-}
+});

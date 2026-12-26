@@ -1,6 +1,6 @@
 // T119 CSV/TSV table inspection: pure, frontend-only sort/filter helpers.
 //
-// The T59 parser still owns parsing and the 500-row × 50-column cap; everything
+// The T59 parser owns the default and extended preview limits. Everything
 // here works on the already-parsed `string[][]` body rows (the first row is the
 // header and is never sorted, filtered or matched). Sorting and filtering are
 // client-side and never re-read the file, so rows/columns beyond the parser

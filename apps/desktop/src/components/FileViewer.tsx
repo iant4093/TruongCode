@@ -9,7 +9,7 @@
 //    escaped, no scripts), with external links opened only through the shared
 //    `openExternalUrl` helper and workspace-relative links opening in the
 //    viewer;
-//  * CSV/TSV → a bounded table (500 rows × 50 columns) from the robust quoted
+//  * CSV/TSV → a bounded table (initially 500 rows × 50 columns) from the robust quoted
 //    parser in `lib/filePreview.ts`, with sticky headers and a cap notice;
 //  * images → fetched through the path-guarded `read_workspace_media` command
 //    (8 MiB cap), shown as an `<img>` data URL with size/MIME/dimension meta
@@ -59,10 +59,8 @@
 // Markdown/table/HTML/Mermaid, Source and T83/T105 live-refresh behavior are
 // unchanged; image previews still never auto-replace on a stale badge.
 //
-// T119 adds client-side sort/filter to the CSV/TSV preview without changing
-// the T59 parser or its 500-row × 50-column caps (rows/columns beyond the cap
-// are never seen by these tools). Column headers are accessible buttons that
-// cycle ascending → descending → original order (`aria-sort` on the `th`;
+// T119 adds client-side sort/filter to the retained CSV/TSV preview. Column
+// headers cycle ascending → descending → original order (`aria-sort` on the `th`;
 // stable numeric-aware sort with empty/missing cells last); a live
 // `Filter rows…` field ANDs whitespace tokens as case-insensitive substrings
 // across body cells only, with a `Showing X of Y rows` count, a clear button
@@ -106,6 +104,10 @@ import { saveCopyAction } from '../lib/fileCopy';
 import { describeError } from '../lib/format';
 import {
   AUDIO_PLAYBACK_ERROR,
+  EXTENDED_TABLE_COLUMNS,
+  EXTENDED_TABLE_ROWS,
+  MAX_TABLE_COLUMNS,
+  MAX_TABLE_ROWS,
   PDF_VIEWER_NOTICE,
   QUICKTIME_MIME,
   VIDEO_PLAYBACK_ERROR,
@@ -203,7 +205,9 @@ import { useFileOutline, type OutlineJump } from './FileOutline';
 import { useFileDefinition } from './FileDefinition';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
 import { useTableCellMenu } from './TableCellMenu';
+import { TableCellAction } from './TableCellAction';
 import { TableBody, TableHighlights, tableText } from './TableFind';
+import { TablePages, useTablePages } from './TablePages';
 import { useFileViewerKeys, type ExpandedVideo } from '../lib/fileViewerKeys';
 import { FileTabsBar, type FileTabControls } from './FileTabsBar';
 import type { FilePosition } from '../lib/fileTabs';
@@ -388,12 +392,18 @@ export function FileViewer({
   // applies; a same-path valid refresh keeps sort and filter (validated in
   // lib/tableTools.ts). Rendering always uses the reconciled state, and the
   // effect persists resets so a transient invalid sort can never revive.
+  // Additional rows and columns come exclusively from this loaded text.
+  // A new read, even for an identical path, starts with the normal limits.
+  const tableOwner = useMemo(() => Symbol(), [file, path, previewKind, loading, error,
+    expectedWorkspace, tabs?.tabs.workspace, tabs?.tabs.root]);
+  const [extendedTable, setExtendedTable] = useState<symbol>();
+  const extended = tableOwner === extendedTable;
   const tableModel = useMemo(
     () =>
       file !== null && previewKind === 'table' && !loading && error === null
-        ? tablePreviewModel(file.content, file.extension, file.truncated)
+        ? tablePreviewModel(file.content, file.extension, file.truncated, extended)
         : null,
-    [file, previewKind, loading, error],
+    [file, previewKind, loading, error, extended],
   );
   const tableColumns = tableModel !== null && !tableModel.malformed
     ? tableColumnCount(tableModel.table)
@@ -605,8 +615,9 @@ export function FileViewer({
     () => !suspended && !refreshInFlightRef.current && !getContextMenuRequest() &&
       activePathRef.current === path && file?.path === path && (!tabs || sourceReady) && (currentFile?.() ?? true),
   );
+  const pages = useTablePages(tableView, tableColumns, find.tableMatch);
   const cellMenu = useTableCellMenu({
-    viewport: tableViewport, view: tableFind, match: find.tableMatch, file,
+    viewport: tableViewport, view: tableFind, match: pages.active, offset: pages.page.offset, file,
     source: currentFile ? paths : null, current: copyCurrent, selection: bodySelection,
   });
   useLayoutEffect(() => {
@@ -1024,6 +1035,14 @@ export function FileViewer({
     tabs, suspended: viewerInert, onClose, panel: panelRef, expandedVideo,
     handleFind: event => {
       if (definition.handleKey(event) || outline.escape(event)) return true;
+      if (event.key === 'Escape' && event.target instanceof HTMLElement &&
+          event.target.hasAttribute('data-table-cell-copy') && event.target === document.activeElement &&
+          currentTable()?.contains(event.target)) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) tableViewport.current?.focus({ preventScroll: true });
+        return true;
+      }
       if (event.key !== 'Escape' || !request) return find.handleKey(event);
       event.preventDefault();
       event.stopPropagation();
@@ -1166,6 +1185,7 @@ export function FileViewer({
 
   /** T119: ascending → descending → original order, per column (by index). */
   function toggleTableSort(column: number) {
+    if (extended && tableViewport.current) tableViewport.current.scrollTop = 0;
     setTableToolsRaw({ ...tableTools, sort: nextTableSort(tableTools.sort, column) });
   }
 
@@ -1175,18 +1195,30 @@ export function FileViewer({
    * the browser from also synthesizing a click, so one key press = one cycle.
    */
   function handleTableSortKey(event: ReactKeyboardEvent<HTMLButtonElement>, column: number) {
+    if (extended && !event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey &&
+        !event.nativeEvent.isComposing && event.keyCode !== 229 && !event.defaultPrevented) {
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? tableColumns - 1 :
+        event.key === 'ArrowRight' ? column + 1 : event.key === 'ArrowLeft' ? column - 1 : null;
+      if (next !== null && currentTable()) {
+        event.preventDefault();
+        event.stopPropagation();
+        tableViewport.current?.querySelector<HTMLButtonElement>('[data-table-sort="' + next + '"]')?.focus();
+        return;
+      }
+    }
     if (event.key !== 'Enter' && event.key !== ' ') return;
     event.preventDefault();
     toggleTableSort(column);
   }
 
   function changeTableFilter(value: string) {
+    if (extended && tableViewport.current) tableViewport.current.scrollTop = 0;
     setTableToolsRaw({ ...tableTools, filter: value });
   }
 
   /** Clear only the filter (sort stays); return focus to the filter field. */
   function clearTableFilter() {
-    setTableToolsRaw({ ...tableTools, filter: '' });
+    changeTableFilter('');
     tableFilterInputRef.current?.focus();
   }
 
@@ -1348,6 +1380,10 @@ export function FileViewer({
     const columns = Array.from({ length: tableColumns }, (_, column) => column);
     const { selection } = tableView;
     const activeSort = selection.sort;
+    const { page, indices, active } = pages;
+    const canExpand = table.totalRows > MAX_TABLE_ROWS || table.totalColumns > MAX_TABLE_COLUMNS;
+    const limits = extended ? 'Return to the first ' + MAX_TABLE_ROWS + ' rows and ' + MAX_TABLE_COLUMNS + ' columns' :
+      'Inspect up to ' + EXTENDED_TABLE_ROWS + ' rows and ' + EXTENDED_TABLE_COLUMNS + ' columns already loaded';
     return (
       <div className="file-preview file-preview-table-wrap" data-preview-kind="table"
         onContextMenu={cellMenu.onContextMenu} onKeyDown={cellMenu.onKeyDown}>
@@ -1355,15 +1391,26 @@ export function FileViewer({
           <span className="file-preview-table-shape" data-table-shape>
             {tableShapeLabel(table)}
           </span>
-          {find.tableMatch && (currentFile && paths && !loaded.truncated ? (
+          {canExpand && <button type="button" className="button button-quiet" data-table-expand
+            aria-pressed={extended} title={limits} aria-description={limits}
+            disabled={!previewReady || (!!tabs && !sourceReady)}
+            onClick={event => {
+              if (!currentTable()?.contains(event.currentTarget) || (tabs && !sourceReady)) return;
+              event.currentTarget.focus({ preventScroll: true });
+              if (tableViewport.current) tableViewport.current.scrollTop = tableViewport.current.scrollLeft = 0;
+              setExtendedTable(extended ? undefined : tableOwner);
+            }}>
+            {extended ? 'Show less' : 'Show more'}
+          </button>}
+          {active && (currentFile && paths && !loaded.truncated ? (
             <button type="button" data-table-cell-actions className="file-preview-table-location"
-              title={find.tableMatch.label} aria-label={'Cell actions for ' + find.tableMatch.label}
+              title={active.label} aria-label={'Cell actions for ' + active.label}
               aria-haspopup="menu" onPointerDown={cellMenu.onPointerDown} onClick={cellMenu.atMatch}>
-              {find.tableMatch.coordinate}<ChevronDown size={11} aria-hidden="true" />
+              {active.coordinate}<ChevronDown size={11} aria-hidden="true" />
             </button>
           ) : (
-            <span className="file-preview-table-location" title={find.tableMatch.label}>
-              {find.tableMatch.coordinate}
+            <span className="file-preview-table-location" title={active.label}>
+              {active.coordinate}
             </span>
           ))}
           <span className="file-preview-table-kind">
@@ -1408,14 +1455,19 @@ export function FileViewer({
               </button>
             )}
           </div>
-          <span
+          {page.count > 1 ? <TablePages page={page} filtered={selection.filterActive} columns={tableColumns}
+            onPage={next => {
+              if (next < 0 || next >= page.count || next === page.index || !currentTable() || (tabs && !sourceReady)) return;
+              if (tableViewport.current) tableViewport.current.scrollTop = 0;
+              pages.choose(next);
+            }} /> : <span
             className="file-preview-table-count"
             role="status"
             aria-live="polite"
             data-table-count
           >
             {tableRowCountLabel(selection)}
-          </span>
+          </span>}
         </div>
         {selection.noMatches ? (
           <div className="file-viewer-message file-preview-table-no-results" data-table-no-results>
@@ -1433,8 +1485,10 @@ export function FileViewer({
             className="file-preview-scroll file-preview-table-scroll"
             role="region"
             aria-label={`Table preview of ${loaded.path}`}
-            aria-description={currentFile && paths && !loaded.truncated
-              ? "Right-click a cell or use Find in file and open the matching cell’s actions." : undefined}
+            aria-description={cellMenu.direct
+              ? 'Hover a cell to copy, or press Enter and move with the arrow keys. Right-click a cell or use Find in file for more actions.' : undefined}
+            aria-keyshortcuts={cellMenu.direct ? 'Enter' : undefined}
+            data-table-copy-ready={cellMenu.direct ? '' : undefined}
             tabIndex={0}
           >
             <table className="file-preview-table" data-table-preview>
@@ -1449,6 +1503,8 @@ export function FileViewer({
                           type="button"
                           className={`file-preview-table-sort${sorted ? ' is-active' : ''}`}
                           aria-label={tableSortButtonLabel(header, column)}
+                          tabIndex={extended ? (activeSort?.column ?? 0) === column ? 0 : -1 : undefined}
+                          aria-description={extended ? 'Use Left or Right Arrow to move between columns, Home or End to jump to the first or last.' : undefined}
                           title={tableSortButtonTitle(header, column, activeSort)}
                           onClick={() => toggleTableSort(column)}
                           onKeyDown={(event) => handleTableSortKey(event, column)}
@@ -1472,11 +1528,12 @@ export function FileViewer({
                   })}
                 </tr>
               </thead>
-              <TableBody rows={table.rows} indices={selection.indices} columnCount={tableColumns} />
+              <TableBody rows={table.rows} indices={indices} columnCount={tableColumns} />
             </table>
           </div>
         )}
-        {!selection.noMatches && <TableHighlights viewport={tableViewport} find={find.tableMatch} />}
+        {!selection.noMatches && <TableHighlights viewport={tableViewport} find={find.tableMatch} offset={page.offset} />}
+        {!selection.noMatches && cellMenu.direct && <TableCellAction viewport={tableViewport} action={cellMenu.direct} />}
       </div>
     );
   }

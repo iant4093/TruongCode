@@ -1,6 +1,9 @@
 //! Time limits shared by both HTTP adapters. There is no total generation
 //! deadline. A long answer can keep streaming as long as it makes progress.
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    time::{Duration, SystemTime},
+};
 
 use futures::StreamExt;
 use opencode_core::{ProviderError, ProviderStream};
@@ -128,9 +131,16 @@ pub(crate) fn parse_retry_after(raw: &str) -> Option<Duration> {
 }
 
 /// Milliseconds are the more specific gateway hint. Honor zero. Invalid
-/// values fall back to numeric Retry-After seconds. Saturation at the shared
-/// cap causes the caller to surface the response without sleeping.
+/// values fall back to Retry-After seconds or an HTTP date (RFC 9110 §10.2.3).
+/// Saturation at the shared cap surfaces the response without sleeping.
 pub(crate) fn response_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    response_retry_after_at(headers, SystemTime::now())
+}
+
+fn response_retry_after_at(
+    headers: &reqwest::header::HeaderMap,
+    now: SystemTime,
+) -> Option<Duration> {
     if let Some(millis) = headers
         .get("retry-after-ms")
         .and_then(|header| header.to_str().ok())
@@ -139,11 +149,19 @@ pub(crate) fn response_retry_after(headers: &reqwest::header::HeaderMap) -> Opti
     {
         return Some(Duration::from_millis(millis.ceil() as u64).min(MAX_RETRY_AFTER));
     }
-    headers
+    let raw = headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
-        .ok()
-        .and_then(parse_retry_after)
+        .ok()?
+        .trim();
+    parse_retry_after(raw).or_else(|| {
+        let at = httpdate::parse_http_date(raw).ok()?;
+        Some(
+            at.duration_since(now)
+                .unwrap_or_default()
+                .min(MAX_RETRY_AFTER),
+        )
+    })
 }
 
 /// Only narrow the local retry policy. A remote true cannot trigger a
@@ -234,6 +252,58 @@ mod tests {
             );
         }
         assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn retry_after_dates_accept_all_http_formats_and_use_a_bounded_clock_delta() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+        let mut headers = HeaderMap::new();
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(784111777);
+        for date in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            headers.insert(RETRY_AFTER, HeaderValue::from_static(date));
+            for (now, expected) in [
+                (
+                    at - Duration::from_millis(1250),
+                    Duration::from_millis(1250),
+                ),
+                (at - MAX_RETRY_AFTER, MAX_RETRY_AFTER),
+                (at - Duration::from_secs(901), MAX_RETRY_AFTER),
+                (at, Duration::ZERO),
+                (at + Duration::from_secs(1), Duration::ZERO),
+            ] {
+                assert_eq!(
+                    response_retry_after_at(&headers, now),
+                    Some(expected),
+                    "{date}"
+                );
+            }
+        }
+        for invalid in ["2025-12-01", "Sun, 37 Nov 1994 08:49:37 GMT", "NaN", "soon"] {
+            headers.insert(RETRY_AFTER, HeaderValue::from_static(invalid));
+            assert_eq!(response_retry_after_at(&headers, at), None);
+        }
+    }
+
+    #[test]
+    fn retry_after_milliseconds_still_win_and_invalid_values_fall_back_to_dates() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+        let mut headers = HeaderMap::new();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(784111776);
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("  Sun, 06 Nov 1994 08:49:37 GMT "),
+        );
+        for (hint, expected) in [("0", 0), ("152.2", 153), ("-1", 1000), ("NaN", 1000)] {
+            headers.insert("retry-after-ms", HeaderValue::from_static(hint));
+            assert_eq!(
+                response_retry_after_at(&headers, now),
+                Some(Duration::from_millis(expected))
+            );
+        }
     }
 
     #[test]

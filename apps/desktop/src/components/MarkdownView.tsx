@@ -60,6 +60,8 @@ const MarkdownViewImpl: FC<{
   previewCode?: MarkdownOptions['previewCode'];
   imageDocument?: ImageDocument;
   math?: boolean;
+  /** Keep inferred column alignment off incomplete replies and file previews. */
+  completeTables?: boolean;
   /**
    * T104: render ```mermaid fences as live diagrams (FileViewer Markdown
    * preview passes `true` for `.md`/`.markdown`; default keeps code blocks).
@@ -71,7 +73,7 @@ const MarkdownViewImpl: FC<{
   mermaid?: boolean | 'closed';
   uiPreviews?: boolean;
 }> = ({ text, findMessageId, sessionLinks, onOpenSessionLink, navigation, previewTab, previewCode,
-  mermaid = false, uiPreviews = false, math = false, imageDocument }) => {
+  mermaid = false, uiPreviews = false, math = false, imageDocument, completeTables = true }) => {
   const [appearanceTick, setAppearanceTick] = useState(0);
   const [pageTick, setPageTick] = useState(0);
   const timers = useRef<Set<number>>(new Set());
@@ -284,8 +286,8 @@ const MarkdownViewImpl: FC<{
   useLayoutEffect(() => {
     const hasTables = rendered.kind === 'single' ? rendered.html.includes('<table>')
       : rendered.segments.some((part) => part.kind === 'markdown' && part.html.includes('<table>'));
-    if (root.current && hasTables) return observeMarkdownTables(root.current);
-  }, [rendered]);
+    if (root.current && hasTables) return observeMarkdownTables(root.current, completeTables);
+  }, [rendered, completeTables]);
 
   useLayoutEffect(() => {
     if (!navigation || !root.current) return;

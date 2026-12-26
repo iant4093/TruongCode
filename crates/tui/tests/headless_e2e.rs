@@ -1423,3 +1423,120 @@ async fn an_abandoned_anthropic_write_never_reaches_disk_or_provider_history() {
         server.shutdown().await;
     }
 }
+
+/// The same two fragments always make a valid write. Only one complete,
+/// unambiguous choice may reach the tool or trigger another HTTP request.
+#[tokio::test]
+async fn chat_write_requires_one_complete_choice_before_dispatch_or_follow_up() {
+    use opencode_core::agent::AgentError;
+    use opencode_core::provider::ProviderError;
+    use opencode_providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+    use opencode_tools::write::WriteTool;
+
+    for case in ["confirmed", "alternative", "error", "pause_turn"] {
+        let confirmed = case == "confirmed";
+        let work = TempDir::new().expect("workspace");
+        let root = canonical_workspace_root(work.path());
+        let state = TempDir::new().expect("state");
+        let store = SqliteRepository::open(state.path().join("test.db")).expect("database");
+        let model = ModelSpec {
+            id: "test/chat".into(),
+            provider: "openai_compat".into(),
+            supports_tools: Some(true),
+            supports_thinking: false,
+            supports_caching: false,
+            ..shipped_model()
+        };
+        let session = store
+            .create_session(
+                &NewSession::new(normalize_path(&root), &model.id).with_mode(AgentMode::Build),
+            )
+            .expect("session");
+        let start = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":"staged","type":"function","function":{
+                "name":"write","arguments":"{\"path\":\"checked.txt\",\"content\":"
+            }
+        }]}}]});
+        let mut finish = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"function":{"arguments":"\"ok\"}"}
+        }]},"finish_reason":"tool_calls"}]});
+        match case {
+            "alternative" => finish["choices"][0]["index"] = json!(1),
+            "error" => finish["choices"][0]["error"] = json!({"message":"hidden-stream-detail"}),
+            "pause_turn" => finish["choices"][0]["finish_reason"] = json!("pause_turn"),
+            _ => {}
+        }
+        let usage = json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":7}});
+        let done = json!({"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]});
+        let turns = [vec![start, finish, usage], vec![done]].map(|values| {
+            let mut frames = values
+                .iter()
+                .map(|v| format!("data: {v}\n\n"))
+                .collect::<Vec<_>>();
+            frames.push("data: [DONE]\n\n".into());
+            json!({"status":200,"sse_frames":frames}).to_string()
+        });
+        let cassette = state.path().join("turns.jsonl");
+        std::fs::write(&cassette, turns.join("\n")).expect("local responses");
+        let server = MockCassetteServer::start(cassette).await;
+        let provider = Arc::new(OpenAiCompatProvider::new(OpenAiCompatConfig {
+            base_url: server.base_url().into(),
+            api_key: API_KEY.into(),
+        }));
+        let events = EventBus::new(128);
+        let mut rx = events.subscribe();
+        let permissions = PermissionEngine::new(events.clone(), [], PermissionMode::AutoApprove)
+            .expect("permission engine");
+        let runner = AgentRunner::new(
+            AgentRunnerConfig::new(
+                session.id,
+                provider,
+                model,
+                "local test",
+                Arc::new(store.clone()),
+            )
+            .with_tools(vec![Arc::new(WriteTool::new())])
+            .with_workspace(root.clone(), root.clone())
+            .with_mode(AgentMode::Build)
+            .with_events(events)
+            .with_file_tracker(Arc::new(InMemoryFileTracker::new()))
+            .with_permission_requester(Arc::new(permissions)),
+        );
+        let result = runner.run_turn("Create a file").await;
+        let events = drain_events(&mut rx);
+        let history = store.load_messages(session.id).expect("history");
+        assert!(!format!("{events:?}{history:?}").contains("hidden-stream-detail"));
+        assert!(history.iter().flat_map(|m| &m.parts).any(|p| matches!(
+            p,
+            MessagePart::StepMeta {
+                input_tokens: 9,
+                output_tokens: 7,
+                ..
+            }
+        )));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::ToolCallStarted { .. }))
+                .count(),
+            usize::from(confirmed),
+            "{case}"
+        );
+        assert_eq!(server.request_count(), 1 + usize::from(confirmed), "{case}");
+        let path = root.join("checked.txt");
+        if confirmed {
+            assert_eq!(
+                result.expect("completed").final_text.as_deref(),
+                Some("Done")
+            );
+            assert_eq!(std::fs::read_to_string(path).expect("write"), "ok");
+        } else {
+            assert!(matches!(
+                result,
+                Err(AgentError::Provider(ProviderError::Stream { .. }))
+            ));
+            assert!(!path.try_exists().expect("stat"), "{case}");
+        }
+        server.shutdown().await;
+    }
+}

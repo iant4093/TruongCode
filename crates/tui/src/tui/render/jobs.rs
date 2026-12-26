@@ -52,13 +52,13 @@ pub(in crate::tui) fn copy_page(page: &Page) -> Option<zeroize::Zeroizing<String
 }
 
 pub(super) fn prepare(area: Rect, menu: &mut Menu, clear: bool) {
-    menu.visible = false;
+    menu.check_screen(area.as_size());
     menu.reviewed = None;
-    let Some(rect) = geometry(area).filter(|_| clear) else {
+    let Some(rect) = geometry(area).filter(|_| clear && menu.focused) else {
         menu.disarm();
         return;
     };
-    menu.visible = menu.pending.is_none();
+    menu.screen = menu.pending.is_none().then_some(area.as_size());
     menu.page = usize::from(rect.height.saturating_sub(6)).max(1);
     if let Some(tail) = &menu.output {
         let width = usize::from(rect.width.saturating_sub(2));
@@ -72,7 +72,8 @@ pub(super) fn prepare(area: Rect, menu: &mut Menu, clear: bool) {
         } else {
             menu.offset.min(menu.limit)
         };
-        if menu.visible
+        if menu.screen.is_some()
+            && menu.follow.is_none()
             && menu.confirm.is_none()
             && tail.captured
             && all.iter().skip(menu.offset).take(menu.page).any(has_text)
@@ -122,16 +123,30 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
         lines.push(Line::styled("Checking shell permissions…", heading));
         lines.push(Line::from("Esc  Cancel"));
     } else if let (Some(tail), Some(row)) = (&menu.output, menu.row()) {
+        let following = menu.follow.is_some();
+        let heading_text = if following {
+            "Following output"
+        } else {
+            "output snapshot"
+        };
         lines.push(Line::styled(
-            format!("{} · {} · output snapshot", row.key.id, row.label()),
+            format!("{} · {} · {heading_text}", row.key.id, row.label()),
             heading,
         ));
+        let summary = if tail.clipped {
+            "Filtered or partial output"
+        } else {
+            "Recent output"
+        };
+        let controls = if following {
+            "↑ pauses"
+        } else if row.can_stop() && menu.focused {
+            "Home · End follow"
+        } else {
+            "Home · End"
+        };
         lines.push(Line::styled(
-            if tail.clipped {
-                "Filtered or partial output"
-            } else {
-                "Recent output"
-            },
+            format!("{summary} · {controls}"),
             theme.muted_style(),
         ));
         let body = output(tail, width);
@@ -143,7 +158,9 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
             ));
         }
         lines.push(Line::styled(
-            if menu.reviewed.is_some() {
+            if following {
+                "Home pause  ↑↓ Scroll  F5 Refresh  Esc Back"
+            } else if menu.reviewed.is_some() {
                 "↑↓ Scroll  o Copy page  F5 Refresh  Esc Back"
             } else {
                 "↑↓  Scroll    F5  Refresh    Esc  Back"

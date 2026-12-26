@@ -31,7 +31,8 @@ fn review(row: &Row) -> Vec<String> {
 }
 
 pub(super) fn fits(area: Rect, menu: &Picker) -> bool {
-    !menu.working
+    !menu.status_only()
+        && !menu.working
         && area.height >= 9
         && menu.selection().is_some_and(|row| {
             review(row).iter().all(|line| {
@@ -70,6 +71,9 @@ fn list_width(menu: &Picker) -> u16 {
 
 pub(super) fn prepare(area: Rect, menu: &mut Picker, idle: bool) {
     menu.painted = None;
+    if menu.status_only() {
+        return;
+    }
     let Some(index) = menu.index() else {
         menu.disarm_help();
         return;
@@ -186,6 +190,12 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme, 
     );
     let heading = if review_open {
         "MCP connection".to_owned()
+    } else if menu.status_only() {
+        format!(
+            "MCP status · Read-only · {} of {}",
+            menu.matches.len(),
+            menu.rows.len()
+        )
     } else {
         format!(
             "MCP servers · {} of {}",
@@ -249,7 +259,9 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme, 
     )];
     if menu.rows.is_empty() {
         lines.push(Line::raw("No global MCP servers configured."));
-        lines.push(Line::raw("Add a server in Settings, then /reload."));
+        if !menu.status_only() {
+            lines.push(Line::raw("Add a server in Settings, then /reload."));
+        }
     } else if menu.matches.is_empty() {
         lines.push(Line::raw("No matching server."));
     } else {
@@ -271,7 +283,9 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme, 
                     Style::new().fg(theme.text)
                 },
             ));
-            let style = if row.connected {
+            let style = if menu.status_only() && row.issue.is_some() {
+                Style::new().fg(theme.warning)
+            } else if row.connected {
                 Style::new().fg(theme.success)
             } else {
                 theme.muted_style()
@@ -282,7 +296,9 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme, 
             ));
         }
         lines.push(Line::styled(
-            if menu.painted.is_some() {
+            if menu.status_only() {
+                "Live status · /mcps manages global servers from an idle chat"
+            } else if menu.painted.is_some() {
                 "Ctrl+D Troubleshoot · changes last until reload or workspace switch"
             } else if menu.selection().is_some_and(|row| row.issue.is_some()) {
                 "Enlarge to review server details"

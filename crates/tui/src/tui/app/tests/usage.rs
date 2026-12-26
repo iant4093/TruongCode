@@ -43,6 +43,40 @@ fn notice(host: &Host) -> &str {
 }
 
 #[tokio::test]
+async fn status_counts_only_trusted_mcp_health_and_keeps_names_out_of_the_transcript() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(
+        &(mcp::entry("private_failing", false) + &mcp::entry("private_connected", true)),
+    );
+    fixture.write_workspace_file(
+        "opencode.toml",
+        &(fixture.read_workspace_file("opencode.toml") + &mcp::entry("project_server", true)),
+    );
+    let mut host = test_host(&fixture).await;
+    host.runtime
+        .update_mcp_connection(opencode_integrations::mcp::McpServerOutcome::Failed {
+            name: "private_failing".into(),
+            error: "private_output".into(),
+        });
+    submit_draft(&mut host, "/status").await;
+    let text = notice(&host);
+    assert!(
+        text.contains("MCP · 1/2 connected · 1 issue · /status mcp"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/status history")
+            && !text.contains("private_")
+            && !text.contains("project_server")
+    );
+    assert_eq!(host.runtime.mcp.connected_servers(), ["private_connected"]);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.mcp.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn status_tracks_the_last_request_and_separate_session_costs_without_sending() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);
@@ -83,6 +117,7 @@ async fn status_tracks_the_last_request_and_separate_session_costs_without_sendi
         submit_draft(&mut host, cmd).await;
         let text = notice(&host);
         for item in [
+            "No MCP servers configured · /status mcp",
             "Last context · 60000 tokens · 30% of 200000 model tokens",
             "Last step · 50000 prompt · 10000 out · $0.04000",
             "Prompt cache · 30000 read · 10000 written · 60% cached",

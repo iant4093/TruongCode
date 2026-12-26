@@ -6,6 +6,8 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import {
   AlertTriangle,
+  ChevronDown,
+  ChevronUp,
   CheckCircle2,
   Circle,
   CircleDot,
@@ -37,6 +39,7 @@ import { toolStatusLabel, toolStatusTone } from '../lib/view';
 import { DiffView } from './DiffView';
 import { InspectorFind, type InspectorTextActions } from './InspectorFind';
 import type { InspectorPane } from '../lib/inspectorText';
+import { useInspectorFiles, type InspectorDiffJump } from '../lib/inspectorDiff';
 import { ToolResultImageGrid } from './ToolResultImages';
 import { NoticeBanner } from './Notice';
 import { Badge, EmptyState, Spinner } from './ui';
@@ -196,13 +199,14 @@ export interface InspectorProps {
   todos: readonly TodoItem[];
   todoSummary?: TodoSummary;
   revealPlan?: (target: HTMLElement) => void;
+  diffJump?: InspectorDiffJump;
   warnings: readonly string[];
   diagnostics: Record<string, LspDiagnostic[]>;
   diagnosticActions?: DiagnosticActions;
 }
 
 function InspectorImpl({
-  open, tool, textActions, todos, todoSummary, revealPlan, warnings, diagnostics, diagnosticActions,
+  open, tool, textActions, todos, todoSummary, revealPlan, warnings, diagnostics, diagnosticActions, diffJump,
 }: InspectorProps) {
   const planRef = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
@@ -229,6 +233,7 @@ function InspectorImpl({
   const plan = todoSummary ?? todoProgress(todos);
   const planPercent = plan.total > 0 ? Math.round((plan.done / plan.total) * 100) : 0;
   const effectiveTab: InspectorPane = tab === 'diff' && !hasDiff ? 'output' : tab;
+  const files = useInspectorFiles(tool, open ? textActions : undefined, body, effectiveTab, setTab, diffJump);
 
   // Pick a sensible default tab for the selected step; switch to Diff as soon
   // as a running edit reports one, and never leave a stale Diff tab open.
@@ -262,7 +267,10 @@ function InspectorImpl({
         <div className="inspector-body">
           {tool ? (
             <section className="inspector-tool" aria-label="Selected tool"
-              onKeyDown={(event) => toolKeys.current?.(event)}>
+              onKeyDown={(event) => {
+                files.key(event);
+                if (!event.defaultPrevented) toolKeys.current?.(event);
+              }}>
               <div className="inspector-tool-head">
                 <div className="inspector-tool-title-row">
                   <div className="row inspector-tool-name-row">
@@ -326,9 +334,33 @@ function InspectorImpl({
 
               {open && textActions && <InspectorFind actions={textActions} tool={tool}
                 pane={effectiveTab} body={body} keys={toolKeys} />}
+              {effectiveTab === 'diff' && files.patch && files.count > 1 && (
+                <div className="inspector-patch-nav" data-inspector-files role="group" aria-label="Files in this patch"
+                  aria-description="While focused here, press the left or right square bracket for the previous or next file.">
+                  <span className="tabular">{files.active + 1} / {files.count}</span>
+                  <bdi className="mono" dir="ltr" title={files.patch.paths[files.active]}>{files.patch.paths[files.active]}</bdi>
+                  {([-1, 1] as const).map(direction => {
+                    const previous = direction === -1;
+                    const Icon = previous ? ChevronUp : ChevronDown;
+                    const label = previous ? 'Previous file in patch' : 'Next file in patch';
+                    const shortcut = previous ? '[' : ']';
+                    const target = files.patch?.paths[(files.active + files.count + direction) % files.count];
+                    return <button type="button" key={direction} className="icon-button" aria-label={label}
+                      aria-description={target}
+                      aria-keyshortcuts={shortcut} title={label + ' (' + shortcut + ')'}
+                      onClick={event => {
+                        if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+                            event.button !== 0) return;
+                        files.step(direction, event.currentTarget);
+                      }}>
+                      <Icon size={14} aria-hidden />
+                    </button>;
+                  })}
+                </div>
+              )}
               <div ref={body} className="inspector-panel">
                 {effectiveTab === 'diff' && hasDiff && tool.diff ? (
-                  <DiffView diff={tool.diff} />
+                  <DiffView diff={tool.diff} patch={files.patch} />
                 ) : effectiveTab === 'arguments' ? (
                   <pre className="inspector-code mono">{tool.argumentsText}</pre>
                 ) : tool.status === 'unknown' ? (

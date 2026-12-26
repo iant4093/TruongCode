@@ -205,6 +205,8 @@ import {
   recallReviewFile, rememberReviewFile, retireReviewChoices, validReviewOwner, type ReviewFileMemory,
 } from '../lib/reviewFileMemory';
 import { ReviewDiff } from './ReviewDiff';
+import { ReviewOverview } from './ReviewOverview';
+import { MIN_REVIEW_OVERVIEW_ROWS } from '../lib/reviewOverview';
 import { useReviewContext } from '../lib/reviewContext';
 import { MAX_REVIEW_PATH_QUERY, reviewPaths } from '../lib/reviewPaths';
 import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
@@ -1601,6 +1603,8 @@ export function ReviewPanel({
     setFileCollapsed(path, false);
   }, [match]);
   const marks = match && match.row.file === selected ? match.marks : undefined;
+  const overviewRevision = useMemo(() => Symbol(), [view, review, selected, displayDiff,
+    layout.preferred, layout.split, layout.wrapped, marks, visibleThreads, showComments, expandedResolved]);
   const lastWrap = useRef(layout.wrapped);
   useLayoutEffect(() => {
     const pane = diffRef.current;
@@ -1935,7 +1939,7 @@ export function ReviewPanel({
     if (target?.closest('.review-state-error')) return;
     // T77: arrow/Home/End/Enter inside the comment thread/composer are ordinary
     // control navigation, never changed-file selection.
-    if (target !== null && target.closest('[data-review-comment-ui]') !== null) return;
+    if (target?.closest('[data-review-comment-ui], [data-review-overview]')) return;
     if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     if (!paths.files.length || pinnedComment || target?.closest('.review-path-tools')) return;
     if (target === diffRef.current && !paneKeysEnabled) return;
@@ -3140,6 +3144,10 @@ export function ReviewPanel({
             >
               {selected !== null ? (
                 <>
+                  {canOpenFile && selectedCollapsible && !selectedCollapsed && selectedAnchors.length >= MIN_REVIEW_OVERVIEW_ROWS &&
+                    <ReviewOverview revision={overviewRevision} path={selected.path}
+                      truncated={selected.truncated} comments={showComments}
+                      disabled={pinnedComment || patchBusy || savingComment || context.pending} />}
                   <div
                     className="review-diff-head"
                     data-review-collapsed={selectedCollapsed ? 'true' : 'false'}

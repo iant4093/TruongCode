@@ -16,7 +16,8 @@ tokio::task_local! {
 }
 
 pub(super) async fn interruptible<T>(
-    cancel: &CancellationToken,
+    stop: &CancellationToken,
+    call_cancel: &CancellationToken,
     call: impl Future<Output = T>,
 ) -> Option<T> {
     COMMITTING
@@ -24,7 +25,10 @@ pub(super) async fn interruptible<T>(
             tokio::pin!(call);
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => {
+                _ = stop.cancelled() => {
+                    // Signal the worker before waiting for its real result.
+                    // It may need to roll back while still holding path locks.
+                    call_cancel.cancel();
                     if COMMITTING.with(Cell::get) {
                         Some(call.await)
                     } else {
@@ -93,10 +97,12 @@ mod tests {
     #[tokio::test]
     async fn cancellation_before_commit_discards_pending_work() {
         let token = CancellationToken::new();
+        let call_cancel = CancellationToken::new();
         let lock = Arc::new(Mutex::new(()));
         let guards = vec![lock.clone().lock_owned().await];
         let stopped = interruptible(
             &token,
+            &call_cancel,
             with_paths(guards, async {
                 token.cancel();
                 std::future::pending::<()>().await;
@@ -105,6 +111,7 @@ mod tests {
         )
         .await;
         assert!(stopped.is_none());
+        assert!(call_cancel.is_cancelled());
         assert!(lock.try_lock().is_ok());
     }
 }

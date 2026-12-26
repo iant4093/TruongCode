@@ -1,0 +1,114 @@
+use super::*;
+use std::fs;
+const PROFILE: &str = r#"{"keybinds":{
+    "leader":{"name":"x","ctrl":true},
+    "session.list":["none",{"key":{"name":"f7"},"event":"press","preventDefault":true,"fallthrough":false},"<leader>j"],
+    "opencode.settings":{"name":"f4","meta":true,"shift":true,"hyper":false,"super":false},
+    "input.word.forward":{"name":",","meta":true},
+    "session.toggle.thinking":false,
+    "agent.cycle":[],
+    "session.new":["none","none"]
+}}"#;
+
+#[test]
+fn profile_supports_names_alternates_disabling_and_legacy_identifiers() {
+    let map: Keymap = serde_json::from_str(PROFILE).unwrap();
+    for (token, action) in [
+        ("ctrl+x", Action::Leader),
+        ("<leader>j", Action::Sessions),
+        ("f7", Action::Sessions),
+        ("alt+shift+f4", Action::Settings),
+        ("alt+comma", Action::NextWord),
+    ] {
+        assert_eq!(map.bound(Stroke::parse(token).unwrap()), Some(action));
+    }
+    for action in [Action::Thinking, Action::Agent, Action::New] {
+        assert!(map.get(action).unwrap().keys.is_empty());
+    }
+    for token in ["ctrl+n", "f6", "shift+tab"] {
+        assert!(map.replaced(Stroke::parse(token).unwrap()));
+    }
+}
+
+#[test]
+fn unsafe_or_ambiguous_profile_rejects_the_entire_change() {
+    for item in [
+        r#"true"#,
+        r#"null"#,
+        r#"[false]"#,
+        r#"[["f7"]]"#,
+        r#"{"key":["f7"]}"#,
+        r#"[["f7","press"]]"#,
+        r#"[{"name":"f4"},"f4"]"#,
+        r#"["f3","f4","f5","f6","f7"]"#,
+        r#"{"name":"p","ctrl":true}"#,
+        r#"{"name":"x","ctrl":true,"meta":true}"#,
+        r#"{"name":"f4","super":true}"#,
+        r#"{"name":"f4","hyper":true}"#,
+        r#"{"name":"f7","shift":"false"}"#,
+        r#"{"name":"f7","ctrl":null}"#,
+        r#"{"name":"f4","name":"f5"}"#,
+        r#"{"key":"f7","key":"f5"}"#,
+        r#"{"name":"f4","key":"f5"}"#,
+        r#"{"name":"ctrl+n"}"#,
+        r#"{"name":"f4,f7"}"#,
+        r#"{"key":"f7","event":"release"}"#,
+        r#"{"key":"f7","preventDefault":false}"#,
+        r#"{"key":"f7","fallthrough":true}"#,
+        r#"{"key":"f7","command":"session.new"}"#,
+        r#"{"key":{"name":"f4","ctrl":true,"ctrl":false}}"#,
+    ] {
+        let raw = format!(r#"{{"keybinds":{{"session.list":"f2","session.new":{item}}}}}"#);
+        assert!(serde_json::from_str::<Keymap>(&raw).is_err(), "{raw}");
+    }
+    for raw in [
+        r#"{"keybinds":{},"keybinds":{}}"#,
+        r#"{"session.list":"f5","keybinds":{}}"#,
+        r#"{"keybinds":{},"session.list":"f5"}"#,
+        r#"{"keybinds":{"keybinds":{}}}"#,
+        r#"{"keybinds":{"session.list":false,"session.list":"f5"}}"#,
+        r#"{"keybinds":{"opencode.settings":"f7","settings.open":"f3"}}"#,
+        r#"{"keybinds":{"session.new":"f3","session.list":["f3","f5"]}}"#,
+        r#"{"keybinds":{"prompt.submit":{"name":"f3"}}}"#,
+        r#"{"keybinds":{"leader":"<leader>l"}}"#,
+        r#"{"keybinds":{"session.list":"ctrl+l"}}"#,
+        r#"{"keybinds":{},"mcp":{"servers":{}}}"#,
+        r#"{"session.list":false}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(raw).is_err(), "{raw}");
+    }
+}
+
+#[test]
+fn profile_save_preserves_nested_keys_and_refuses_structural_stale_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let data = dir.path().join("user");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&data).unwrap();
+    let path = data.join(FILE);
+    fs::write(&path, PROFILE).unwrap();
+    let base = Keymap::read(&data, &root).unwrap();
+    let next = base
+        .revised(Action::Thinking, Some(&[Stroke::parse("f6").unwrap()]))
+        .unwrap();
+    let changed = PROFILE.replace(r#"{"name":"x","ctrl":true}"#, r#""ctrl+x""#);
+    fs::write(&path, &changed).unwrap();
+    assert!(next.save_if_current(&base, &data, &root).is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    fs::write(&path, PROFILE).unwrap();
+    next.save_if_current(&base, &data, &root).unwrap();
+    let mut expected: serde_json::Value = serde_json::from_str(PROFILE).unwrap();
+    expected["keybinds"]["session.toggle.thinking"] = serde_json::json!("f6");
+    let actual: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(Keymap::read(&data, &root), Some(next.clone()));
+    let reset = next.revised(Action::Thinking, None).unwrap();
+    reset.save_if_current(&next, &data, &root).unwrap();
+    assert_eq!(Keymap::read(&data, &root), Some(reset));
+    assert!(!fs::read_to_string(&path)
+        .unwrap()
+        .contains("session.toggle.thinking"));
+    fs::write(root.join(FILE), PROFILE).unwrap();
+    assert!(Keymap::read(&root, &root).is_none());
+}

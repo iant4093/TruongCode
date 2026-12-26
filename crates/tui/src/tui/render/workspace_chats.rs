@@ -48,7 +48,13 @@ pub(super) fn visible(area: Rect, menu: &WorkspaceMenu) -> Option<uuid::Uuid> {
     layout(area, menu).id
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &WorkspaceMenu, theme: &Theme) {
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    menu: &WorkspaceMenu,
+    theme: &Theme,
+) -> Option<Box<tab_picker::Frame>> {
     let Layout {
         rect,
         rows,
@@ -73,6 +79,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &WorkspaceMenu, theme: &
         Style::new().fg(theme.accent),
     )];
     let first = visible_window(menu.selected, menu.matches.len(), rows.max(1));
+    let mut picker = workspace_pointer::capture(state, area, inner, first, rows, &hint);
     for (pos, &index) in menu.matches.iter().enumerate().skip(first).take(rows) {
         let Some(row) = menu.rows.get(index) else {
             continue;
@@ -84,6 +91,9 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &WorkspaceMenu, theme: &
         };
         let current = if row.current { "[current] " } else { "" };
         let title = format!("{marker} {current}{}  ·  {}", row.resume, row.label);
+        if let Some(picker) = &mut picker {
+            picker.add_workspace(pos, inner, lines.len(), &title);
+        }
         lines.push(Line::styled(truncate_display(&title, width), style));
     }
     if let Some(id) = id {
@@ -105,4 +115,5 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &WorkspaceMenu, theme: &
         ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
+    picker
 }

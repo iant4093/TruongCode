@@ -2049,6 +2049,75 @@ fn diff_text_find_is_private_and_restores_the_first_file_in_both_terminal_layout
 }
 
 #[test]
+fn directory_copy_waits_for_a_fresh_press_after_typeahead_and_a_silent_resize() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let flags: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let mut command =
+            Pty::fixture_command(dir, "http://127.0.0.1:1", flags, None, None, None, None);
+        // Restrict clipboard writes to OSC 52 inside this isolated PTY.
+        command.env("SSH_CONNECTION", "fixture");
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let mut term = Pty::attach(command, false);
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        let subdirectory = "HIDDEN_CLIPBOARD_TARGET";
+        let path = paths.workspace_root.join(subdirectory);
+        fs::create_dir_all(&path).unwrap();
+        let path = path.canonicalize().unwrap();
+        assert!(db
+            .set_manual_directory(row.id, &row.workspace_path, subdirectory)
+            .unwrap());
+        term.send(b"/copy dir\r\x19");
+        term.wait("Copy working directory");
+        term.wait("Ctrl+Y Copy path");
+        term.wait("\x1b[?25l");
+        // Resize the PTY, withholding SIGWINCH until after the next key.
+        term.set_geometry(8, 31);
+        term.send(b"\x19");
+        term.wait("Enlarge to copy");
+        term.wait("\x1b[?25l");
+        term.resize(20, 212);
+        term.wait("Absolute path");
+        term.wait(path.to_str().unwrap());
+        term.wait("Ctrl+Y Copy path");
+        term.wait("\x1b[?25l");
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]52;"));
+        term.send(b"\x19");
+        let payload = opencode_core::encode_base64(path.to_str().unwrap().as_bytes());
+        term.wait(&format!("\x1b]52;c;{payload}\x07"));
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.shutdown();
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        assert_eq!(
+            String::from_utf8_lossy(&term.bytes)
+                .matches("\x1b]52;")
+                .count(),
+            1
+        );
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains(subdirectory));
+        assert!(!public.contains(&payload));
+        assert!(!public.contains("\x1b]52;"));
+    }
+}
+
+#[test]
 fn directory_copy_previews_are_private_in_both_layouts_and_require_a_full_frame() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();
@@ -4304,6 +4373,126 @@ async fn terminal_prompt_history_rejects_buffered_sends_on_recall_restore_and_ta
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_job_output_follows_only_after_end_and_stays_private_in_both_layouts() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let project = root.join("project");
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), project.clone());
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        fs::write(
+            paths.global_config,
+            "auto_resume=false\n[permissions]\nshell=\"allow\"\n",
+        )
+        .unwrap();
+        let cassette = root.join("follow-job.jsonl");
+        // Each wait also ends independently on fixture teardown or timeout,
+        // even if the client exits early. Output markers stay out of the command.
+        let command = r#"for f in first finish; do
+            n=0
+            while [ ! -f "$f" ]; do
+                [ -f greeting.txt ] && [ $n -lt 240 ] || exit 0
+                sleep 0.05
+                n=$((n+1))
+            done
+            cat "$f"
+        done"#;
+        fs::write(
+            &cassette,
+            approval_cassette(
+                "bash",
+                serde_json::json!({
+                    "command":command, "background":true, "timeout_ms":30000
+                }),
+            ),
+        )
+        .unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(root, server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root, server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.send(b"\x1b[200~PRIVATE_RUN\x1b[201~\r");
+        if mini {
+            term.wait("All done");
+            term.wait("Type to edit");
+        } else {
+            term.wait_for_draft_frame("Turn complete");
+        }
+        assert_eq!(server.request_count(), 2);
+        term.send(b"/jobs\r");
+        term.wait("Background jobs");
+        term.wait("sh_");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("End follow");
+        // The delta renderer skips spaces left blank by a previous row.
+        // Read those words in order, then inspect the whole fresh frame.
+        for word in ["No", "output", "captured", "yet."] {
+            term.wait(word);
+        }
+        term.wait("\x1b[?25l");
+        term.resize(29, 112);
+        term.wait("End follow");
+        term.wait("No output captured yet.");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[F"); // End
+        term.wait("\x1b[?25l");
+        fs::write(
+            project.join("ready"),
+            format!("REVIEWED_LATE_VALUE\n{KEY}\n"),
+        )
+        .unwrap();
+        fs::rename(project.join("ready"), project.join("first")).unwrap();
+        // No refresh, key or resize while the new line arrives.
+        term.wait("REVIEWED_LATE_VALUE");
+        term.wait("\x1b[?25l");
+        let paused = term.mark;
+        term.resize(28, 110);
+        term.wait("output snapshot");
+        term.wait("End follow");
+        term.wait("REVIEWED_LATE_VALUE");
+        term.wait("o Copy page");
+        term.wait("\x1b[?25l");
+        assert!(
+            !String::from_utf8_lossy(&term.bytes[paused..term.mark]).contains("Following output")
+        );
+        fs::write(project.join("finish"), "done").unwrap();
+        term.send(b"\x1b");
+        // The old sh_ identifier shares its h with Shell. Observe the
+        // list's selection and cursor first, then check the full heading.
+        term.wait("› sh_");
+        term.wait("\x1b[?25l");
+        term.resize(30, 120);
+        term.wait("Shell ID");
+        term.wait("› sh_");
+        term.wait("Enter  Output");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.shutdown();
+        assert_eq!(server.request_count(), 2);
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]52;"));
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "REVIEWED_LATE_VALUE",
+            "End follow",
+            "Background jobs",
+            "/jobs",
+            "PRIVATE_RUN",
+            command,
+        ] {
+            assert!(!public.contains(hidden), "mini={mini} leaked {hidden}");
+        }
+        server.shutdown().await;
+    }
+}
+
 #[test]
 fn mini_pty_keeps_jobs_and_shell_permissions_off_the_primary_screen() {
     let root = tempfile::tempdir().unwrap();
@@ -4992,6 +5181,167 @@ fn terminal_vertical_wheel_moves_the_real_tab_column_and_never_creates_one_in_mi
 }
 
 #[test]
+fn terminal_tab_search_opens_only_the_session_manager_until_a_separate_selection() {
+    for vertical in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cmd =
+            Pty::fixture_command(root, "http://127.0.0.1:1", &["tui"], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let source = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(source.id).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            serde_json::json!({"tab_strip":"always","vertical_tabs":vertical,"tab_width":24,"animations":false}).to_string(),
+        ).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("Search");
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"\x1b[200~AAAAAAXXX\x1b[201~");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.send(b"\x0e\x1b[200~BBBBBBYYY\x1b[201~");
+        term.wait_for_draft_frame("BBBBBBYYY");
+        // SGR coordinates are one-based. Both labels follow a blank
+        // cell after the count or the existing plus control.
+        let x = if vertical { 16 } else { 69 };
+        term.send(format!("\x1b[<0;{x};2M\x1b[<0;{x};2m\r").as_bytes());
+        term.wait("sessions ·");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~private_title\x1b[201~");
+        term.wait("private_title");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.send(b"\x182");
+        term.wait_for_draft_frame("BBBBBBYYY");
+        term.shutdown();
+        let sessions = db.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(db.load_messages(source.id).unwrap(), before);
+        let next = sessions.iter().find(|row| row.id != source.id).unwrap();
+        assert!(db.load_messages(next.id).unwrap().is_empty());
+        let public = Pty::primary(&term.bytes);
+        for private in ["AAAAAAXXX", "BBBBBBYYY", "private_title", "sessions ·"] {
+            assert!(!public.contains(private), "{private}");
+        }
+    }
+}
+
+#[test]
+fn terminal_session_pages_change_highlight_before_a_separate_confirm_in_both_layouts() {
+    for mini in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let source = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(source.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.send(b"\x1b[200~AAAAAAXXX\x1b[201~");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.send(b"\x0e\x1b[200~BBBBBBYYY\x1b[201~");
+        term.wait_for_draft_frame("BBBBBBYYY");
+        term.send(if mini { b"\x12" } else { b"\x0c" });
+        term.wait("sessions · newest first");
+        term.wait("\x1b[?25l");
+        // Page up from newest wraps to oldest. A buffered Enter cannot
+        // accept the new selection before its highlight has been drawn.
+        term.send(b"\x1b[5~\r");
+        term.wait("▸");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.send(b"\x18t");
+        term.wait("Open tabs · 2");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[F\r");
+        term.wait("›");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait_for_draft_frame("BBBBBBYYY");
+        term.shutdown();
+        let sessions = db.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(db.load_messages(source.id).unwrap(), before);
+        let next = sessions.iter().find(|row| row.id != source.id).unwrap();
+        assert!(db.load_messages(next.id).unwrap().is_empty());
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "AAAAAAXXX",
+            "BBBBBBYYY",
+            "private_title",
+            "sessions ·",
+            "Open tabs ·",
+        ] {
+            assert!(!public.contains(private), "{private}");
+        }
+    }
+}
+
+#[test]
+fn terminal_session_pointer_wheels_and_visits_a_filtered_chat_without_submitting() {
+    for mini in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let source = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(source.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.send(b"\x1b[200~AAAAAAXXX\x1b[201~");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.send(b"\x0e\x1b[200~BBBBBBYYY\x1b[201~");
+        term.wait_for_draft_frame("BBBBBBYYY");
+        term.send(if mini { b"\x12" } else { b"\x0c" });
+        term.wait("sessions · newest first");
+        term.wait("\x1b[?25l");
+        // The lower row is at y=16 in this 30-row PTY. A wheel event
+        // must change only the highlight, even with a queued Enter.
+        term.send(b"\x1b[<65;18;16M\r");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~private_title\x1b[201~");
+        term.wait("private_title");
+        term.wait("\x1b[?25l");
+        // After filtering, the only row is centered at y=16. Its click
+        // restores the parked draft without sending the queued Enter.
+        term.send(b"\x1b[<0;18;16M\x1b[<0;18;16m\r");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.send(b"\x182");
+        term.wait_for_draft_frame("BBBBBBYYY");
+        term.shutdown();
+        let sessions = db.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(db.load_messages(source.id).unwrap(), before);
+        let next = sessions.iter().find(|row| row.id != source.id).unwrap();
+        assert!(db.load_messages(next.id).unwrap().is_empty());
+        let public = Pty::primary(&term.bytes);
+        for private in ["AAAAAAXXX", "BBBBBBYYY", "private_title", "sessions ·"] {
+            assert!(!public.contains(private), "{private}");
+        }
+    }
+}
+
+#[test]
 fn terminal_tab_picker_click_opens_and_restores_only_visible_drafts_in_both_layouts() {
     for mini in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -5399,10 +5749,22 @@ async fn terminal_tab_status_shows_only_the_kind_of_hidden_attention_or_failure(
             .unwrap();
         term.send(b"\x0e\x1b[200~UNSENT_FOREGROUND\x1b[201~");
         term.wait_for_draft_frame("UNSENT_FOREGROUND");
+        term.send(b"\x0c");
+        term.wait("sessions ·");
+        term.wait("[running]");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
         // Release the first request only after its chat is definitely hidden.
         release.send(()).unwrap();
         term.wait_for_draft_frame(notice);
         term.send(b"\x18t");
+        term.wait(label);
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        term.send(b"\x0c");
+        term.wait("sessions ·");
         term.wait(label);
         term.wait("\x1b[?25l");
         term.send(b"\x1b");
@@ -5423,6 +5785,7 @@ async fn terminal_tab_status_shows_only_the_kind_of_hidden_attention_or_failure(
         }
         let public = Pty::primary(&term.bytes);
         assert!(!public.contains(label) && !public.contains("UNSENT_FOREGROUND"));
+        assert!(!public.contains("[running]") && !public.contains("sessions ·"));
         server.shutdown().await;
     }
 }
@@ -5481,6 +5844,207 @@ fn terminal_tab_hover_previews_the_clipped_name_without_replacing_the_draft() {
         for text in ["XXXXXX", "MY_DRAFT", "RECENT_REPLY"] {
             assert!(!public.contains(text));
         }
+    }
+}
+
+#[test]
+fn terminal_shortcut_palette_shows_the_active_motion_and_returns_to_the_private_draft() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-keys.json"),
+            r#"{"command.palette.show":"f7","session.page.up":"alt+shift+f4"}"#,
+        )
+        .unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            let mut term = Pty::launch(root.path(), url, &["--replay-limit", "1"]);
+            term.wait("Scrollback on");
+            term.send(F12);
+            term
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(ENTER);
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"\x1b[200~PRIVATE_PALETTE_DRAFT\x1b[201~");
+        term.wait_for_draft_frame("PRIVATE_PALETTE_DRAFT");
+        term.send(b"\x1b[18~");
+        term.wait("Commands");
+        term.send(b"\x1b[200~page up\x1b[201~");
+        term.resize(27, 108);
+        term.wait("Alt+Shift+F4");
+        term.send(b"\r");
+        term.resize(30, 114);
+        term.wait_for_draft_frame("PRIVATE_PALETTE_DRAFT");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PRIVATE_PALETTE_DRAFT") && !public.contains("Alt+Shift+F4"));
+    }
+}
+
+#[test]
+fn terminal_shortcut_editor_keeps_unrelated_structured_profile_entries_in_both_layouts() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let file = paths.data_dir.join("tui-keys.json");
+        let profile = r#"{"keybinds":{"session.tab.next":[{"name":"f4","meta":true},"<leader>j"],"session.toggle.thinking":false}}"#;
+        fs::write(&file, profile).unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            let mut term = Pty::launch(root.path(), url, &["--replay-limit", "1"]);
+            term.wait("Scrollback on");
+            term.send(F12);
+            term
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(ENTER);
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"\x1b[200~PRIVATE_PROFILE_DRAFT\x1b[201~");
+        term.wait_for_draft_frame("PRIVATE_PROFILE_DRAFT");
+        term.send(b"\x1bOR\x0b");
+        term.wait("Keyboard shortcuts");
+        term.wait("\x1b[?25l");
+        term.send(b"session.list");
+        term.wait("Default \u{b7} Find sessions");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("Press a shortcut");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[18~\r");
+        term.wait("Enter save");
+        term.wait("\x1b[?25l");
+        assert_eq!(fs::read_to_string(&file).unwrap(), profile);
+        term.send(b"\r");
+        term.wait("Saved for this user");
+        term.wait("\x1b[?25l");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&file).unwrap()).unwrap(),
+            serde_json::json!({"keybinds":{"session.list":"f7","session.tab.next":[{"name":"f4","meta":true},"<leader>j"],"session.toggle.thinking":false}})
+        );
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        term.send(b"\x1b[18~");
+        term.wait("sessions ·");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        term.resize(32, 119);
+        term.wait_for_draft_frame("PRIVATE_PROFILE_DRAFT");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PRIVATE_PROFILE_DRAFT") && !public.contains("private_title"));
+    }
+}
+
+#[test]
+fn terminal_shortcut_selection_and_undo_stay_inside_the_private_draft() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-keys.json"),
+            r#"{"input.select.all":"f7","input.undo":"f6","input.redo":"<leader>y"}"#,
+        )
+        .unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            let mut term = Pty::launch(root.path(), url, &["--replay-limit", "1"]);
+            term.wait("Scrollback on");
+            term.send(F12);
+            term
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(ENTER);
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"\x1b[200~PRIVATE_FIRST\x1b[201~");
+        term.wait_for_draft_frame("PRIVATE_FIRST");
+        term.send(b"\x1b[18~\x1b[200~ALT_REPLACEMENT\x1b[201~");
+        term.wait_for_draft_frame("ALT_REPLACEMENT");
+        term.send(b"\x1b[17~");
+        term.wait_for_draft_frame("PRIVATE_FIRST");
+        term.send(b"\x18y");
+        term.wait_for_draft_frame("ALT_REPLACEMENT");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PRIVATE_FIRST") && !public.contains("ALT_REPLACEMENT"));
+    }
+}
+
+#[test]
+fn terminal_shortcut_editor_uses_reviewed_physical_keys_in_full_and_mini() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let file = paths.data_dir.join("tui-keys.json");
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            let mut term = Pty::launch(root.path(), url, &["--replay-limit", "1"]);
+            term.wait("Scrollback on");
+            term.send(F12);
+            term
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(ENTER);
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"\x1b[200~PRIVATE_HOTKEY_DRAFT\x1b[201~");
+        term.wait_for_draft_frame("PRIVATE_HOTKEY_DRAFT");
+        term.send(b"\x1bOR\x0b");
+        term.wait("Keyboard shortcuts");
+        term.wait("\x1b[?25l");
+        term.send(b"find sessions");
+        term.wait("Default \u{b7} Find sessions");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("Press a shortcut");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[18~\r");
+        term.wait("Enter save");
+        term.wait("\x1b[?25l");
+        assert!(!file.exists());
+        term.send(b"\r");
+        term.wait("Saved for this user");
+        term.wait("\x1b[?25l");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&file).unwrap()).unwrap(),
+            serde_json::json!({"session.list":"f7"})
+        );
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        term.send(b"\x1b[18~");
+        term.wait("sessions ·");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        term.resize(32, 119);
+        term.wait_for_draft_frame("PRIVATE_HOTKEY_DRAFT");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PRIVATE_HOTKEY_DRAFT") && !public.contains("private_title"));
     }
 }
 
@@ -6569,6 +7133,96 @@ fn terminal_typeahead_cannot_change_the_scope_of_a_saved_secret() {
 }
 
 #[test]
+fn terminal_saved_export_copies_only_its_reviewed_path_after_a_fresh_press() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let flags: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let mut cmd =
+            Pty::fixture_command(dir, "http://127.0.0.1:1", flags, None, None, None, None);
+        // Only this synthetic remote PTY may receive clipboard requests.
+        cmd.env("SSH_CONNECTION", "fixture");
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"/export\r");
+        term.wait("Enter review");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("Backspace edit");
+        term.wait("\x1b[?25l");
+        term.resize(29, 112);
+        term.wait("Ctrl+Y save");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19c");
+        term.wait("Saved to");
+        term.wait("Enter or Esc to close");
+        term.wait("\x1b[?25l");
+        let folder = canonicalize_workspace(&paths.data_dir.join("exports")).unwrap();
+        let mut files = fs::read_dir(&folder).unwrap();
+        let path = files.next().unwrap().unwrap().path();
+        assert!(files.next().is_none());
+        let bytes = fs::read(&path).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("RECENT_REPLY"));
+        term.send(b"\x1b[200~c\x1b[201~");
+        term.wait("\x1b[?25l");
+        term.resize(7, 32);
+        term.wait("Enlarge");
+        term.wait("\x1b[?25l");
+        term.send(b"c");
+        term.wait("\x1b[?25l");
+        term.resize(26, 108);
+        term.wait("Transcript saved");
+        term.wait("C copy path");
+        term.wait("Enter or Esc to close");
+        term.wait("\x1b[?25l");
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]52;"));
+        term.send(b"c");
+        let payload = opencode_core::encode_base64(path.to_str().unwrap().as_bytes());
+        term.wait(&format!("\x1b]52;c;{payload}\x07"));
+        term.wait("\x1b[?25l");
+        term.resize(25, 109);
+        term.wait("Saved to · Path copy requested");
+        term.wait("\x1b[?25l");
+        term.send(b"c\r");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.shutdown();
+        assert_eq!(
+            String::from_utf8_lossy(&term.bytes)
+                .matches("\x1b]52;")
+                .count(),
+            1
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "C copy path",
+            "Transcript saved",
+            "/exports/",
+            "\x1b]52;",
+            &payload,
+        ] {
+            assert!(
+                !public.contains(private),
+                "private export action in scrollback"
+            );
+        }
+    }
+}
+
+#[test]
 fn terminal_typeahead_cannot_save_a_private_transcript() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();
@@ -6821,6 +7475,103 @@ fn terminal_project_worktrees_require_visible_selection_and_return_to_the_same_p
         );
         assert_eq!(db.list_sessions().unwrap(), sessions);
         assert!(branch.join("greeting.txt").is_file());
+    }
+}
+
+#[test]
+fn terminal_mcp_status_is_read_only_and_keeps_server_details_off_scrollback() {
+    check_mcp_status(false);
+}
+
+#[test]
+fn terminal_mcp_status_keeps_escape_when_resize_interrupts_typed_filter() {
+    check_mcp_status(true);
+}
+
+fn check_mcp_status(typed: bool) {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let mut command =
+            Pty::fixture_command(dir, "http://127.0.0.1:1", args, None, None, None, None);
+        command.env("SSH_CONNECTION", "fixture");
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        let config = "[mcp.servers.PRIVATE_HEALTH_LABEL]\ntransport='stdio'\nenabled=false\ncommand='PRIVATE_HEALTH_COMMAND'\n";
+        fs::write(&paths.global_config, config).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db.list_sessions().unwrap().pop().unwrap().id;
+        let history = db.load_messages(session).unwrap();
+        let mut term = Pty::attach(command, false);
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"/status mcp\r");
+        term.wait("MCP status");
+        term.wait("Read-only");
+        term.wait("PRIVATE_HEALTH_LABEL");
+        term.wait("Disabled by default");
+        term.wait("\x1b[?25l");
+        // Management shortcuts must stay inert. A filter is still editable.
+        if typed {
+            // No matches after "un". Resize while the rest of the input
+            // is queued and verify that the next Esc still reaches the UI.
+            term.send(b"\r\t\x04\x19\x1b[15~unmatched");
+        } else {
+            term.send(b"\r\t\x04\x19\x1b[15~\x1b[200~unmatched\x1b[201~");
+        }
+        term.wait("No matching server");
+        term.wait("\x1b[?25l");
+        term.resize(14, 44);
+        term.wait("MCP status");
+        term.wait("Read-only");
+        if !typed {
+            term.wait("Filter · unmatched");
+        }
+        term.wait("No matching server");
+        term.wait("\x1b[?25l");
+        if !typed {
+            // The remaining "u" matches "default" in the status text.
+            term.send(b"\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f");
+            term.wait("Disabled by default");
+            term.wait("\x1b[?25l");
+            term.resize(22, 110);
+            term.wait("MCP status");
+            term.wait("Read-only");
+            term.wait("Filter · u");
+            term.wait("PRIVATE_HEALTH_LABEL");
+            term.wait("Disabled by default");
+            term.wait("\x1b[?25l");
+        }
+        term.send(b"\x1b");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.shutdown();
+        assert_eq!(fs::read_to_string(&paths.global_config).unwrap(), config);
+        assert_eq!(db.load_messages(session).unwrap(), history);
+        let all = String::from_utf8_lossy(&term.bytes);
+        for private in [
+            "PRIVATE_HEALTH_COMMAND",
+            "MCP connection",
+            "Ctrl+Y Confirm",
+            "\x1b]52;",
+        ] {
+            assert!(!all.contains(private), "{private}");
+        }
+        let public = Pty::primary(&term.bytes);
+        for private in ["PRIVATE_HEALTH_LABEL", "No matching server", "unmatched"] {
+            assert!(!public.contains(private), "{private}");
+        }
     }
 }
 
@@ -7119,6 +7870,117 @@ fn terminal_session_scope_keeps_the_filter_and_requires_a_fresh_visible_local_ch
         assert!(!String::from_utf8_lossy(&term.bytes).contains("SCOPE_FOREIGN_BODY"));
         assert_eq!(db.list_sessions().unwrap(), start);
         assert_eq!(db.load_messages(foreign.id).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn terminal_workspace_pages_need_a_fresh_enter_and_keep_foreign_results_private() {
+    exercise_workspace_selection(false);
+}
+
+#[test]
+fn terminal_workspace_pointer_highlights_only_the_reviewed_row_in_both_layouts() {
+    exercise_workspace_selection(true);
+}
+
+fn exercise_workspace_selection(pointer: bool) {
+    for mini in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let original = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(original.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.send(b"\x1b[200~AAAAAAXXX\x1b[201~");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        let remote = root.join("PRIVATE_PAGE_LOCATION");
+        fs::create_dir_all(&remote).unwrap();
+        let remote = canonicalize_workspace(&remote).unwrap();
+        for i in 0..3 {
+            let chat = db
+                .create_session(
+                    &NewSession::new(normalize_path(&remote), "fixture")
+                        .with_title(format!("PAGE_MATCH_{i}")),
+                )
+                .unwrap();
+            db.append_message(&Message::text(
+                chat.id,
+                Role::Assistant,
+                "QQQQQQVVVVVV",
+                chat.created_at,
+            ))
+            .unwrap();
+        }
+        term.send(b"\x18p");
+        term.wait("Recent projects");
+        term.wait("\x1b[?25l");
+        term.send(b"\x06");
+        term.wait("Chats ac");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~page_match\x1b[201~");
+        term.wait("page_match");
+        term.wait("\x1b[?25l");
+        if pointer {
+            // Row 14 starts the three matching chats in this frame even
+            // when the selected path wraps onto a second line.
+            term.resize(31, 118);
+            term.wait("Chats across projects");
+            term.wait("page_match");
+            term.wait("\x1b[?25l");
+            term.send(b"\x1b[<65;18;14M");
+            term.wait("›");
+            term.wait("\x1b[?25l");
+            term.send(b"\x1b[<0;18;16M\x1b[<0;18;16m\r");
+        } else {
+            term.send(b"\x1b[5~\r");
+        }
+        term.wait("›");
+        term.wait("\x1b[?25l");
+        if pointer {
+            let rows = db.list_sessions().unwrap();
+            let last = rows
+                .iter()
+                .rev()
+                .find(|row| row.title.starts_with("PAGE_MATCH_"))
+                .unwrap();
+            term.resize(34, 122);
+            term.wait("Chats across projects");
+            term.wait(&last.id.to_string());
+            term.wait("\x1b[?25l");
+        }
+        term.send(b"\r");
+        term.wait("QQQQQQVVVVVV");
+        term.send(b"\x18p");
+        term.wait("Recent projects");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~PRIVATE_TITLE\x1b[201~");
+        term.wait("PRIVATE_TITLE");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.shutdown();
+        assert_eq!(db.load_messages(original.id).unwrap(), before);
+        assert_eq!(db.list_sessions().unwrap().len(), 4);
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "PAGE_MATCH_",
+            "page_match",
+            "QQQQQQVVVVVV",
+            "PRIVATE_PAGE_LOCATION",
+            "AAAAAAXXX",
+        ] {
+            assert!(!public.contains(private), "{private}");
+        }
     }
 }
 

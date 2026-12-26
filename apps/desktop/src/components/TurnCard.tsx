@@ -85,6 +85,7 @@ import { NoticeBanner } from './Notice';
 import { ToolTimeline } from './ToolTimeline';
 import { TurnSources } from './TurnSources';
 import { TurnChanges } from './TurnChanges';
+import type { InspectRecorded } from '../lib/inspectorDiff';
 
 /** How long the Copy action keeps its Copied / Copy failed feedback. */
 const COPY_FEEDBACK_MS = 1600;
@@ -392,6 +393,7 @@ function TurnCardImpl({
   selectedCallId = null,
   selectedTool,
   onSelectTool,
+  onInspectRecorded,
   onForkHere,
   onUndoHere,
   onRewindHere,
@@ -418,6 +420,7 @@ function TurnCardImpl({
   selectedCallId?: string | null;
   selectedTool?: ToolStepView;
   onSelectTool: (callId: string, tool: ToolStepView) => void;
+  onInspectRecorded?: InspectRecorded;
   /** T36: fork the conversation through the end of this turn into a new session. */
   onForkHere: (messageId: string) => void;
   onUndoHere?: (messageId: string) => void;
@@ -873,6 +876,7 @@ function TurnCardImpl({
                       <summary data-quote-ignore="true">Progress message</summary>
                       <StreamingText
                         streaming={false}
+                        completeTables={turn.status === 'completed'}
                         math={turn.status === 'completed'}
                         text={item.block.text}
                         sessionLinks={sessionLinks}
@@ -886,6 +890,7 @@ function TurnCardImpl({
                       key={item.block.id}
                       streaming={item.block.id === streamingTailId}
                       imageDocument={pictures?.documents.get(item.block)}
+                      completeTables={turn.status === 'completed'}
                       math={turn.status === 'completed'}
                       run={liveRun(item.block)}
                       findMessageId={revealPrompts ? item.block.messageId : undefined}
@@ -933,7 +938,7 @@ function TurnCardImpl({
 
         {navigation?.currentTurn && detail.timelineEdits !== 'hidden' && turn.status === 'completed' && turn.request &&
           turn.tools.length > 0 && <TurnChanges turn={turn} navigation={navigation} onSelectTool={onSelectTool}
-            onResize={onPromptResize} />}
+            onInspectRecorded={onInspectRecorded} onResize={onPromptResize} />}
 
         {showSources && navigation && turn.status === 'completed' && turn.request && turn.tools.length > 0 && (
           <TurnSources turn={turn} navigation={navigation} />

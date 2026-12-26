@@ -94,6 +94,45 @@ fn held(code: KeyCode) -> Event {
 }
 
 #[tokio::test]
+async fn session_pointer_waits_for_the_list_but_rename_and_delete_require_their_own_frames() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.restore_open_tabs();
+    host.state.view.mouse_capture = true;
+    let id = host.session_id;
+    host.rename_session(id, "Pointer review".into());
+    host.open_sessions();
+    assert!(host.awaiting_confirmation_frame());
+    assert!(paint(&mut host).contains("Pointer review"));
+    assert!(host.state.tabs.picker.is_some());
+    assert!(!host.awaiting_confirmation_frame());
+
+    terminal_key(&mut host, KeyCode::F(2)).await;
+    assert!(matches!(&host.state.overlay, Overlay::Sessions {
+        action: crate::tui::sessions::SessionAction::Rename { session_id, .. }, ..
+    } if *session_id == id));
+    paint(&mut host);
+    assert!(host.state.tabs.picker.is_none());
+    assert!(!host.awaiting_confirmation_frame());
+    terminal_key(&mut host, KeyCode::Esc).await;
+    assert!(host.awaiting_confirmation_frame());
+    paint(&mut host);
+    assert!(host.state.tabs.picker.is_some());
+
+    terminal_key(&mut host, KeyCode::Delete).await;
+    assert!(host.awaiting_confirmation_frame());
+    assert!(!host.state.delete_frame_current());
+    assert!(paint(&mut host).contains("Permanent deletion"));
+    assert!(host.state.tabs.picker.is_none());
+    assert!(host.state.delete_frame_current());
+    assert!(!host.awaiting_confirmation_frame());
+    host.handle_terminal_event(Event::FocusLost).await;
+    assert!(host.awaiting_confirmation_frame());
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(host.runtime.repository.get_session(id).unwrap().is_some());
+}
+
+#[tokio::test]
 async fn session_removal_credits_only_a_complete_current_frame_in_the_same_chat() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

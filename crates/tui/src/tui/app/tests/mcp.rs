@@ -267,6 +267,204 @@ async fn change_picker_peer(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn mcp_health_tracks_an_active_turn_without_exposing_management_commands() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(
+        &(entry("demo", true)
+            + "TRUONGCODE_MCP_PICKER_CHANGE = 'exit'\n"
+            + &entry("offline", false)),
+    );
+    let mut host = test_host(&fixture).await;
+    host.active_job = Some(8);
+    host.turn_runner = Some(host.runner.clone());
+    host.state.busy = true;
+    host_type(&mut host, "/status mcp").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let view = draw(&mut host);
+    assert!(
+        view.contains("MCP status") && view.contains("Read-only"),
+        "{view}"
+    );
+    assert!(
+        view.contains("Connected") && view.contains("Disabled by default"),
+        "{view}"
+    );
+    assert!(!view.contains(PRIVATE) && !view.contains("Ctrl+D") && !view.contains("F5"));
+    host_type(&mut host, "demo").await;
+    for key in [KeyCode::Enter, KeyCode::Tab, KeyCode::F(5)] {
+        host_key_plain(&mut host, key).await;
+    }
+    for key in ['d', 'y'] {
+        host_key(&mut host, KeyCode::Char(key), KeyModifiers::CONTROL).await;
+    }
+    assert!(menu(&host).ticket.is_none() && menu(&host).diagnosis.is_none());
+    assert_eq!(menu(&host).query, "demo");
+    assert_eq!(host.runtime.mcp.connected_servers(), ["demo"]);
+    change_picker_peer(&mut host).await;
+    assert!(host.sync_mcp_picker());
+    let view = draw(&mut host);
+    assert!(
+        view.contains("Disconnected") && view.contains("Read-only"),
+        "{view}"
+    );
+    assert_eq!(menu(&host).query, "demo");
+    assert_eq!(menu(&host).selection().unwrap().name, "demo");
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(menu(&host).ticket.is_none());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(host.state.overlay.is_none() && host.state.composer.is_empty());
+    assert!(host.state.busy && host.active_job == Some(8));
+    assert!(host.mcp_runner_stale() && !host.turn_runner.as_ref().unwrap().is_cancelled());
+    assert!(host.state.queued().is_none() && host.state.composer.history().is_empty());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.mcp.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_health_refreshes_auth_without_touching_connection_management() {
+    use crate::tui::mcp::View;
+    for (auth, notice) in [
+        (McpAuthState::Pending, Some("Authentication pending")),
+        (McpAuthState::NeedsAuth, Some("Needs authentication")),
+        (McpAuthState::Error, Some("Authentication failed")),
+        (McpAuthState::None, None),
+        (McpAuthState::Authorized, None),
+    ] {
+        assert_eq!(View::Status.auth_notice(auth), notice);
+        assert_eq!(View::Manage.auth_notice(auth), None);
+    }
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(&entry(TEST_ID, false));
+    let mut host = test_host(&fixture).await;
+    submit_draft(&mut host, "/status mcp").await;
+    let Overlay::Mcp(view) = &mut host.state.overlay else {
+        panic!("expected health view")
+    };
+    view.rows[0].auth = McpAuthState::NeedsAuth;
+    host.refresh_mcp_auth_status();
+    assert_eq!(menu(&host).rows[0].auth, McpAuthState::None);
+    assert!(menu(&host).status_only());
+    assert!(host.runtime.mcp.servers().is_empty() && provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_health_filters_failures_but_never_retries_or_exports_them() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_workspace_file(
+        "opencode.toml",
+        &(fixture.read_workspace_file("opencode.toml") + &entry("untrusted", true)),
+    );
+    let mut host = failed_mcp(&fixture).await;
+    let managed = fork_picker::draw(&mut host, 160, 24);
+    for action in ["Ctrl+D", "Enter", "F5"] {
+        assert!(managed.contains(action), "{action} in {managed}");
+    }
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    submit_draft(&mut host, "/status mcp").await;
+    let view = fork_picker::draw(&mut host, 160, 24);
+    assert!(view.contains("Read-only") && view.contains("Connection failed"));
+    for hidden in [
+        "untrusted",
+        PRIVATE,
+        "unsafe.invalid",
+        "retry",
+        "Ctrl+D",
+        "Enter",
+        "F5",
+        "Ctrl+Y",
+    ] {
+        assert!(!view.contains(hidden), "{hidden} in {view}");
+    }
+    assert_eq!(menu(&host).rows.len(), 1);
+    host_type(&mut host, "failed").await;
+    assert_eq!(menu(&host).matches.len(), 1);
+    host_key_plain(&mut host, KeyCode::Char('!')).await;
+    assert!(draw(&mut host).contains("No matching server"));
+    host_key_plain(&mut host, KeyCode::Backspace).await;
+    let narrow = fork_picker::draw(&mut host, 38, 13);
+    assert!(
+        narrow.contains("MCP status") && narrow.contains("Connection failed"),
+        "{narrow}"
+    );
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(menu(&host).ticket.is_none());
+    host.handle_terminal_event(Event::FocusLost).await;
+    assert!(host.state.overlay.is_none() && host.state.composer.is_empty());
+    assert!(host.runtime.mcp.servers().is_empty());
+    assert!(host
+        .runtime
+        .repository
+        .load_messages(host.session_id)
+        .unwrap()
+        .is_empty());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_health_rechecks_the_request_owner_and_closes_before_permissions() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(&entry(TEST_ID, false));
+    let mut host = test_host(&fixture).await;
+    for case in ["worker", "different", "archive", "changed", "model"] {
+        let id = host.session_id;
+        let model = host.state.model_id.clone();
+        host.state.composer.set_text("/status mcp");
+        let effects = press_key(&mut host.state, KeyCode::Enter);
+        assert!(matches!(effects.as_slice(), [Effect::ShowMcpStatus(owner)] if *owner == id));
+        match case {
+            "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "different" => host.state.session_id = Some(Uuid::new_v4()),
+            "archive" => host
+                .runtime
+                .repository
+                .set_session_archived(id, true)
+                .unwrap(),
+            "changed" => host.state.composer.set_text("unrelated draft"),
+            _ => host.state.model_id = "other".into(),
+        }
+        let draft = host.state.composer.text();
+        host.execute_effect(effects.into_iter().next().unwrap())
+            .await;
+        assert_eq!(host.state.composer.text(), draft);
+        assert!(host.state.overlay.is_none(), "{case}");
+        host.state.worker_parent = None;
+        host.state.session_id = Some(id);
+        host.state.model_id = model;
+        host.runtime
+            .repository
+            .set_session_archived(id, false)
+            .unwrap();
+        host.state.composer.clear();
+    }
+    submit_draft(&mut host, "/status mcp").await;
+    assert!(menu(&host).status_only());
+    host.state.transcript_epoch += 1;
+    assert!(host.sync_mcp_picker());
+    assert!(host.state.overlay.is_none());
+    submit_draft(&mut host, "/status mcp").await;
+    assert!(menu(&host).status_only());
+    host.state
+        .present_permission(opencode_core::PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id: host.session_id,
+            action: opencode_core::PermissionAction::Read,
+            target: "waiting".into(),
+            description: None,
+        });
+    assert!(host.state.overlay.is_none());
+    assert!(host.state.pending_permission.is_some());
+    assert!(host.runtime.mcp.servers().is_empty() && provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn mcp_process_exit_expires_visible_confirmation_and_disappears_from_default_turn() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

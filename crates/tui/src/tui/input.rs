@@ -72,10 +72,7 @@ pub(super) const EDIT_BINDINGS: &[(&str, &str)] = &[
         "Shift+arrows",
         "Select text · type or paste to replace · Esc clears selection",
     ),
-    (
-        "Shift+Home / End",
-        "Select to start / end of draft · Super+A selects all",
-    ),
+    ("Shift+Home / End", "Select to start / end of draft"),
     (
         "Ctrl+← / → or Alt+B / F",
         "Move by word · add Shift to select",
@@ -85,6 +82,7 @@ pub(super) const EDIT_BINDINGS: &[(&str, &str)] = &[
         "Logical line start / end · add Shift to select",
     ),
     ("Alt+A / E", "Wrapped row start / end · add Shift to select"),
+    ("Super+A", "Select all draft text"),
     ("Ctrl+Delete / Alt+D", "Delete next word"),
     (
         "Ctrl+↑ / ↓",
@@ -193,6 +191,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X . or Ctrl+F2", "Next favorite model"),
     ("Ctrl+X , or Ctrl+Shift+F2", "Previous favorite model"),
     ("F3 or /view", "Display and input settings · /settings [filter]"),
+    ("F3 then Ctrl+K", "Edit keyboard shortcuts · /settings keys"),
     ("Settings · / or Ctrl+F", "Find by name or keyword · Ctrl+R resets one after review"),
     ("F6", "Hide or show thinking"),
     ("F7", "Toggle tool details · /diff for live and saved edits"),
@@ -316,6 +315,25 @@ fn pin_shortcut(key: KeyEvent) -> Option<usize> {
     }
 }
 
+/// A page that crosses an edge lands on the opposite endpoint.
+pub(super) fn picker_jump(key: KeyEvent, current: usize, count: usize) -> Option<usize> {
+    if !key.modifiers.is_empty() {
+        return None;
+    }
+    let last = count.checked_sub(1)?;
+    let current = current.min(last);
+    Some(match key.code {
+        KeyCode::Home => 0,
+        KeyCode::End => last,
+        KeyCode::PageUp => current.checked_sub(10).unwrap_or(last),
+        KeyCode::PageDown => current
+            .checked_add(10)
+            .filter(|&i| i < count)
+            .unwrap_or_default(),
+        _ => return None,
+    })
+}
+
 impl AppState {
     /// Rename edits never reach the composer or dispatch a tab command.
     /// Only the host can accept a fresh Enter against a verified row.
@@ -390,13 +408,19 @@ impl AppState {
         self.handle_platform_key(key, now, cfg!(windows), protect)
     }
 
-    // A queued shortcut cannot confirm the closed picker or create another
-    // chat before the click result is visible. Keep normal typing and cancel.
+    // A queued shortcut cannot confirm a picker or create another chat
+    // before the click result is visible. Keep normal typing and cancel.
     pub(super) fn tab_button_blocks(&self, key: KeyEvent, windows: bool) -> bool {
-        if !self.tabs.button_barrier
-            || !self.prompt_available()
-            || (self.overlay.is_modal() && !matches!(self.overlay, Overlay::Tabs { .. }))
-        {
+        if !self.tabs.button_barrier || !self.prompt_available() {
+            return false;
+        }
+        let picker = match &self.overlay {
+            Overlay::Tabs { .. } => true,
+            Overlay::Sessions { action, .. } => action.is_browse(),
+            Overlay::Workspaces(menu) => self.paging_chats && menu.can_page(),
+            _ => false,
+        };
+        if self.overlay.is_modal() && !picker {
             return false;
         }
         let cancel = key.code == KeyCode::Esc
@@ -404,7 +428,20 @@ impl AppState {
                 && matches!(key.code, KeyCode::Char('c' | 'C'));
         let typing = matches!(key.code, KeyCode::Char(_))
             && (key.modifiers - KeyModifiers::SHIFT).is_empty();
-        !(cancel || typing || altgr_candidate(key, windows).is_some())
+        let navigation = self.paging_chats
+            && key.modifiers.is_empty()
+            && picker
+            && matches!(
+                key.code,
+                KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Backspace
+            );
+        !(cancel || typing || navigation || altgr_candidate(key, windows).is_some())
     }
 
     pub(super) fn handle_platform_key(
@@ -415,6 +452,12 @@ impl AppState {
         protect: impl FnOnce() -> Result<super::editor::ProtectedValues, &'static str>,
     ) -> Vec<Effect> {
         self.tab_pointer.button_press = None;
+        if matches!(
+            self.overlay,
+            Overlay::Sessions { .. } | Overlay::Workspaces(_)
+        ) {
+            self.tabs.picker = None;
+        }
         if key.kind == KeyEventKind::Release || self.tab_button_blocks(key, windows) {
             return Vec::new();
         }
@@ -715,19 +758,7 @@ impl AppState {
         }
         if !ctrl && !alt && key.kind == KeyEventKind::Press {
             match key.code {
-                KeyCode::F(2) => {
-                    if self.worker_parent.is_some() {
-                        self.worker_notice();
-                    } else if self.busy || self.cancelling {
-                        self.push_notice(
-                            NoticeKind::Warning,
-                            "Wait for this turn to finish before switching models.",
-                        );
-                    } else {
-                        return vec![Effect::CycleModel { reverse: shift }];
-                    }
-                    return Vec::new();
-                }
+                KeyCode::F(2) => return self.cycle_recent_request(shift),
                 KeyCode::F(3) if !shift => {
                     if self.overlay.is_none() {
                         self.open_view();
@@ -789,9 +820,7 @@ impl AppState {
             return Vec::new();
         }
         if alt && key.code == KeyCode::End {
-            self.navigation_cursor = None;
-            self.viewport_entry = None;
-            self.adjacent_prompt(false);
+            self.last_prompt();
             return Vec::new();
         }
         if key.modifiers == KeyModifiers::ALT
@@ -1548,6 +1577,7 @@ impl AppState {
                     // Only the host knows the painted row and pointer position.
                     | Overlay::Skills { .. }
                     | Overlay::Tabs { .. }
+                    | Overlay::Sessions { .. }
             )
         {
             return;
@@ -1671,6 +1701,10 @@ impl AppState {
                 MouseEventKind::ScrollDown => self.move_overlay_selection(1),
                 _ => {}
             }
+            return;
+        }
+        // A modal without its own wheel handler still owns the surface.
+        if self.overlay.is_modal() {
             return;
         }
         let up = match kind {
@@ -2250,8 +2284,49 @@ impl AppState {
         true
     }
 
+    fn page_chat_picker(&mut self, key: KeyEvent) -> bool {
+        let (current, count) = match &self.overlay {
+            Overlay::Sessions {
+                action: SessionAction::Browse,
+                selected,
+                matches,
+                ..
+            } if self.saved_search.is_none() => (*selected, matches.len()),
+            Overlay::Tabs {
+                selected, matches, ..
+            } if self.tabs.rename.is_none() => (*selected, matches.len()),
+            Overlay::Workspaces(menu)
+                if menu.can_page()
+                    && Some(menu.session) == self.session_id
+                    && self.worker_parent.is_none()
+                    && self.tab_idle() =>
+            {
+                (menu.selected, menu.matches.len())
+            }
+            _ => return false,
+        };
+        let Some(next) = picker_jump(key, current, count) else {
+            return false;
+        };
+        match &mut self.overlay {
+            Overlay::Sessions { pins, .. } => pins.disarm(),
+            Overlay::Tabs { .. } => {
+                self.tab_lookup_ticket = None;
+                self.tab_mention = None;
+            }
+            _ => {}
+        }
+        let current = current.min(count - 1);
+        self.move_overlay_selection(next as isize - current as isize);
+        self.await_picker_frame();
+        true
+    }
+
     fn handle_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
+        if self.page_chat_picker(key) {
+            return Vec::new();
+        }
         if matches!(self.overlay, Overlay::Help) && self.filter_help_key(key) {
             return Vec::new();
         }

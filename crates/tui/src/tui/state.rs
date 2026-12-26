@@ -240,6 +240,8 @@ pub enum Effect {
     SaveCredentials(Uuid),
     /// Inspect only the global server definitions already loaded by this runtime.
     OpenMcp { session: Uuid, query: String },
+    /// Inspect the current connection catalog without opening connection management.
+    ShowMcpStatus(Uuid),
     /// Review this exact typed command. Arguments stay out of effects.
     ReviewMcpPrompt(Uuid),
     /// Fetch from the reviewed server on an explicit confirmation.
@@ -2374,6 +2376,8 @@ pub struct AppState {
     pub(super) history_barrier: bool,
     // Drain buffered submits after a picker, history recall or tab switch.
     pub(super) picker_barrier: bool,
+    // Allow further navigation while the tab button barrier protects a page jump.
+    pub(super) paging_chats: bool,
     // A queued submit must not race an asynchronous paste or its rejection.
     pub(super) clipboard_barrier: bool,
     rewind_through: usize,
@@ -2669,6 +2673,7 @@ impl AppState {
             turn_redo: None,
             history_barrier: false,
             picker_barrier: false,
+            paging_chats: false,
             clipboard_barrier: false,
             rewind_through: 0,
             follow_latest: true,
@@ -3077,6 +3082,7 @@ impl AppState {
         self.turn_redo = None;
         self.history_barrier = false;
         self.picker_barrier = false;
+        self.paging_chats = false;
         self.clipboard_barrier = false;
         self.mini_turn = None;
         self.media_history = Default::default();
@@ -4219,6 +4225,8 @@ impl AppState {
     /// first). Starts in browse mode with an empty filter; typing any
     /// printable character begins filtering immediately.
     pub fn open_sessions(&mut self, sessions: Vec<SessionRecord>) {
+        self.paging_chats = false;
+        self.tabs.picker = None;
         self.local_scope = None;
         self.saved_search = None;
         self.reset_interrupt();
@@ -4281,7 +4289,12 @@ impl AppState {
             Overlay::Tabs { painted, .. } if self.tab_lookup_ticket.take().is_some() => {
                 *painted = None
             }
-            Overlay::Workspaces(menu) if menu.lookup_ticket.is_some() => menu.invalidate(),
+            Overlay::Workspaces(menu)
+                if menu.visible_folder.is_some() || menu.visible_chat.is_some() =>
+            {
+                menu.invalidate_layout();
+                self.tabs.picker = None;
+            }
             Overlay::Sessions { query, .. } if super::sessions::literal_id(query).is_some() => {
                 self.invalidate_local_scope()
             }
@@ -4310,6 +4323,9 @@ impl AppState {
     }
 
     pub(super) fn invalidate_local_scope(&mut self) {
+        if matches!(self.overlay, Overlay::Sessions { .. }) {
+            self.tabs.picker = None;
+        }
         if let Some(view) = &mut self.local_scope {
             view.painted = None;
             view.ticket = Uuid::new_v4();
@@ -5239,7 +5255,10 @@ impl AppState {
         self.selection.clear();
         self.variant_request = None;
         self.interrupt_queue();
-        if let Overlay::Mcp(menu) = &mut self.overlay {
+        if matches!(&self.overlay, Overlay::Mcp(menu) if menu.status_only()) {
+            self.close_overlay();
+            self.suppress_repeat = true;
+        } else if let Overlay::Mcp(menu) = &mut self.overlay {
             menu.disarm_help();
             menu.diagnosis = None;
         }
@@ -5303,7 +5322,7 @@ impl AppState {
         let interrupted_review = self.help_filter.is_some()
             || matches!(
                 &self.overlay,
-                Overlay::Mcp(menu) if menu.diagnosis.is_some() || menu.pending.is_some()
+                Overlay::Mcp(menu) if menu.status_only() || menu.diagnosis.is_some() || menu.pending.is_some()
             )
             || matches!(
                 self.overlay,
@@ -5489,6 +5508,7 @@ impl AppState {
 
     /// Close any popup/overlay and reset the idle double-tap state.
     pub fn close_overlay(&mut self) {
+        self.paging_chats = false;
         self.help_filter = None;
         self.tab_link = None;
         self.tabs.action_frame = None;
@@ -5567,6 +5587,7 @@ impl AppState {
                 if menu.checkout.is_some() {
                     return;
                 }
+                self.tabs.picker = None;
                 menu.invalidate();
                 menu.selected = wrap_index(menu.selected, menu.matches.len(), delta);
             }
@@ -5670,10 +5691,23 @@ impl AppState {
         }
     }
 
+    pub(super) fn await_picker_frame(&mut self) {
+        self.paging_chats = true;
+        self.tabs.button_barrier = true;
+    }
+
     /// Activate the selected row of the active overlay, returning the effects
     /// it triggers (running a command, switching model/session, inserting a
     /// completed file path).
     pub fn accept_overlay_selection(&mut self) -> Vec<Effect> {
+        if self.paging_chats
+            && matches!(
+                self.overlay,
+                Overlay::Tabs { .. } | Overlay::Sessions { .. } | Overlay::Workspaces(_)
+            )
+        {
+            return Vec::new();
+        }
         if matches!(self.overlay, Overlay::Palette(_)) {
             return self.accept_palette();
         }

@@ -65,7 +65,7 @@ impl AppState {
             }
             Overlay::Jobs(menu) => {
                 self.session_id == Some(menu.session)
-                    && menu.visible
+                    && menu.screen.is_some()
                     && menu.confirm.is_none()
                     && menu.pending.is_none()
                     && menu.output.is_none()
