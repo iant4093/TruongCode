@@ -110,7 +110,8 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
     }}>
     {files && <DockFileTabs {...files} />}
     <header className="source-snapshot-tools">
-      <button type="button" className="icon-button" aria-label="Show file tree" title="Show file tree"
+      <button type="button" className="icon-button" aria-label="Show file tree"
+        title="Show file tree and reveal this file if listed"
         onClick={() => { if (current()) showTree(); }}><FolderTree size={15} aria-hidden="true" /></button>
       <div className="source-snapshot-title">
         <strong className="mono" dir="auto" title={snapshot.file.path}>{snapshot.file.path}</strong>

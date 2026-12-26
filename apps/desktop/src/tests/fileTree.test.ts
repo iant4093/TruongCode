@@ -7,6 +7,9 @@ import {
   expandAncestors,
   handleTreeKey,
   pickTreeFocus,
+  restoreTreeFolders,
+  treePageIndex,
+  treePosition,
   toggleExpanded,
   truncatedTreeNotice,
   visibleTreeRows,
@@ -22,6 +25,55 @@ const PATHS = [
   'src/main.tsx',
   'Zebra.txt',
 ];
+
+describe('returning to a freshly listed file tree', () => {
+  const path = 'src/components/ui/Icon.tsx';
+
+  it('reveals the target parents and restores only verified, still-listed expanded branches', () => {
+    const rows = visibleTreeRows(buildFileTree([...PATHS, 'discard/test.rs', 'empty/test.rs']),
+      new Set(['src', 'docs', 'discard', 'empty']));
+    const position = treePosition(path, rows, 0.375, folder => folder !== 'discard');
+    expect(position).toEqual({ path, expanded: ['docs', 'empty', 'src'], offset: 0.375 });
+    expect(restoreTreeFolders(position, PATHS)).toEqual(new Set(['src', 'src/components', 'src/components/ui', 'docs']));
+    expect(restoreTreeFolders(position, [path])).toEqual(new Set(['src', 'src/components', 'src/components/ui']));
+    expect(restoreTreeFolders(position, [path.replace('Icon.tsx', 'Button.tsx')])).toBeNull();
+    expect(restoreTreeFolders(position, [path, path])).toBeNull();
+    expect(restoreTreeFolders(position, [path, 'src'])).toBeNull();
+    expect(restoreTreeFolders(position, [path, path + '/file'])).toBeNull();
+    expect(treePosition(path, rows, Number.NaN, () => false).offset).toBeNull();
+    expect(treePosition(path, rows, 1, () => false).offset).toBeNull();
+  });
+
+  it('keeps a bounded return point even when the expanded tree has many long directory names', () => {
+    for (const width of [5, 500]) {
+      const dirs = Array.from({ length: 500 }, (_, i) => String(i).padStart(width, 'a'));
+      const files = dirs.map(dir => dir + '/app.ts');
+      const rows = visibleTreeRows(buildFileTree(files), new Set(dirs));
+      const position = treePosition(path, rows, 0, () => true);
+      expect(position.expanded.length).toBeLessThanOrEqual(128);
+      expect(position.expanded.join('').length).toBeLessThanOrEqual(16_384);
+      const restored = restoreTreeFolders(position, [...files, path])!;
+      expect(restored.has('src/components/ui')).toBe(true);
+      expect(restored.size).toBeLessThanOrEqual(128);
+      expect([...restored].join('').length).toBeLessThanOrEqual(16_384);
+    }
+    const deep = 'a/'.repeat(129) + 'file.ts';
+    expect(restoreTreeFolders({ path: deep, expanded: [], offset: null }, [deep])).toBeNull();
+  });
+
+  it('pages one viewport at any scale, keeps one row of context and stops at the boundaries', () => {
+    for (const scale of [0.8, 1, 1.2, 1.5]) {
+      expect(treePageIndex(5, 200, 280 * scale, 28 * scale, true)).toBe(14);
+      expect(treePageIndex(14, 200, 280 * scale, 28 * scale, false)).toBe(5);
+    }
+    expect(treePageIndex(5, 8, 280, 28, true)).toBe(7);
+    expect(treePageIndex(1, 8, 280, 28, false)).toBe(0);
+    expect(treePageIndex(3, 8, 24, 28, false)).toBe(2);
+    expect(treePageIndex(1, 8, 0, 28, false)).toBeNull();
+    expect(treePageIndex(-1, 8, 160, 28, false)).toBeNull();
+    expect(treePageIndex(0, 8, 160, Number.NaN, false)).toBeNull();
+  });
+});
 
 function expanded(paths: string[]): ReadonlySet<string> {
   return new Set(paths);

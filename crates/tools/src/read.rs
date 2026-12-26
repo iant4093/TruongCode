@@ -34,6 +34,7 @@ use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutp
 
 use crate::path_guard::{guard_workspace_path, DenyFilter};
 
+mod budget;
 pub mod instructions;
 mod native_pdf;
 mod page;
@@ -334,7 +335,8 @@ impl Tool for ReadTool {
             .await
             .map_err(|e| read_error(&target, e))?;
         if args.native_pdf {
-            let output = native_pdf::read(file, bytes, &target, &ctx.cancel).await?;
+            let slot = source.pdf_slot(ctx, &guarded, &args.path).await?;
+            let output = native_pdf::read(file, bytes, &target, &ctx.cancel, slot).await?;
             source.verify(ctx, &guarded, &args.path).await?;
             return Ok(output);
         }
@@ -358,8 +360,17 @@ impl Tool for ReadTool {
                 agent_budget: self.agent_pages,
                 ..PdfLimits::default()
             };
-            let output =
-                read_pdf(file, bytes, &target, page_requested, limits, &ctx.cancel).await?;
+            let slot = source.pdf_slot(ctx, &guarded, &args.path).await?;
+            let output = read_pdf(
+                file,
+                bytes,
+                &target,
+                page_requested,
+                limits,
+                &ctx.cancel,
+                slot,
+            )
+            .await?;
             source.verify(ctx, &guarded, &args.path).await?;
             return Ok(output);
         }
@@ -681,12 +692,13 @@ async fn extract_pdf_guarded(
     bytes: Vec<u8>,
     limits: PdfLimits,
     cancel: &CancellationToken,
+    slot: budget::PdfSlot,
 ) -> Result<PdfExtraction, PdfFailure> {
     // Blocking parsing cannot be forcefully stopped in the middle of a
     // page. A timeout or dropped future stops it at the next page boundary.
     let worker = cancel.child_token();
     let _stop = worker.clone().drop_guard();
-    let task = tokio::task::spawn_blocking(move || extract_pdf_blocking(&bytes, limits, &worker));
+    let task = slot.spawn(move || extract_pdf_blocking(&bytes, limits, &worker));
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(PdfFailure::Cancelled),
@@ -953,6 +965,7 @@ async fn read_pdf(
     page_requested: bool,
     limits: PdfLimits,
     cancel: &CancellationToken,
+    slot: budget::PdfSlot,
 ) -> Result<ToolOutput, ToolError> {
     use tokio::io::AsyncReadExt;
     // Continue from the sniffed handle. Reopening a path after inspecting
@@ -973,7 +986,7 @@ async fn read_pdf(
             .unwrap_or(bytes.len());
         return Err(pdf_too_large(target, actual));
     }
-    let extraction = extract_pdf_guarded(bytes, limits, cancel)
+    let extraction = extract_pdf_guarded(bytes, limits, cancel, slot)
         .await
         .map_err(|failure| pdf_failure_error(target, failure))?;
     let content = render_pdf_extraction(&extraction, page_requested, limits.pages);
@@ -1176,7 +1189,9 @@ mod tests {
             timeout: Duration::from_secs(10),
             ..PdfLimits::default()
         };
-        let extraction = extract_pdf_guarded(bytes, limits, &CancellationToken::new())
+        let cancel = CancellationToken::new();
+        let slot = budget::PdfSlot::reserve(&cancel).await.unwrap();
+        let extraction = extract_pdf_guarded(bytes, limits, &cancel, slot)
             .await
             .expect("a valid PDF completes inside the budget");
         assert_eq!(extraction.pages_extracted, 2);

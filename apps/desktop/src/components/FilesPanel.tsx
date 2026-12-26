@@ -33,6 +33,8 @@ import type { PrepareFileMention } from '../lib/fileMention';
 import { useFileMention } from './FileMention';
 import { DockFileTabs, type DockFiles } from './DockFileTabs';
 import { canPreviewSource } from '../lib/fileSnapshot';
+import { validTabPath } from '../lib/fileTabs';
+import { windowVisible } from '../lib/visibility';
 import { FileTreeFilter } from './FileTreeFilter';
 import { changedFolder, fileActionKeys, fileActionsKey, gitTicket, treeGitStatus, type FileGitBadge, type TreeGitStatus } from '../lib/fileTreeGit';
 import {
@@ -41,10 +43,14 @@ import {
   expandAncestors,
   handleTreeKey,
   pickTreeFocus,
+  restoreTreeFolders,
+  treePageIndex,
+  treePosition,
   toggleExpanded,
   truncatedTreeNotice,
   visibleTreeRows,
   type FileTreeRow,
+  type TreePosition,
 } from '../lib/fileTree';
 import {
   defaultOpenInEditor,
@@ -83,8 +89,34 @@ function isTreeKey(key: string): boolean {
   );
 }
 
+function rowOffset(view: HTMLElement, row: HTMLElement) {
+  const box = view.getBoundingClientRect();
+  if (!box.height) return null;
+  const offset = (row.getBoundingClientRect().top - box.top) / box.height;
+  return offset >= 0 && offset < 1 ? offset : null;
+}
+
+/** Only the Files scroller moves. Fractions survive dock resizing and zoom. */
+function revealRow(view: HTMLElement, row: HTMLElement, offset: number | null) {
+  const box = view.getBoundingClientRect();
+  if (!box.height || !view.clientHeight) return;
+  const rect = row.getBoundingClientRect();
+  const top = Math.max(0, Math.min(box.height - rect.height, (offset ?? 0.5) * box.height));
+  const scale = view.currentCSSZoom || box.height / view.clientHeight;
+  const distance = rect.top - box.top - top;
+  view.scrollTop += distance / scale;
+  // WebKit floors scrollTop in both directions at fractional zoom. Correct
+  // that residual once so paging back up does not drift down the viewport.
+  const residual = row.getBoundingClientRect().top - box.top - top;
+  if (Math.abs(residual) >= 0.75) {
+    view.scrollTop += Math.round(residual / scale);
+  }
+}
+
 interface FilesPanelProps {
   dockFiles?: DockFiles;
+  returnPosition?: TreePosition;
+  onPositionHandled?: (position: TreePosition) => void;
   open: boolean;
   workspacePath: string;
   /** Change of active chat or agent invalidates opt-in and any pending badges. */
@@ -117,6 +149,8 @@ export function FilesPanel(props: FilesPanelProps) {
 function WorkspaceFiles({
   open,
   dockFiles,
+  returnPosition,
+  onPositionHandled,
   workspacePath,
   statusScope,
   activePath,
@@ -147,6 +181,8 @@ function WorkspaceFiles({
   // task as a focus change (Tab/click → arrow) always reads the current row.
   const activeTreePathRef = useRef<string | null>(null);
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
+  const viewport = useRef<HTMLDivElement>(null);
+  const pageAnchor = useRef<{ request: object; index: number; top: number; offset: number | null } | null>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
@@ -167,6 +203,7 @@ function WorkspaceFiles({
   const ticket = useRef<{ owner: object; value: string; shared: boolean } | null>(null);
   const pendingGit = useRef<Promise<void> | null>(null);
   const request = useMemo(() => ({}), [scope, showGit, open, workspacePath, watchTick, refreshTick]);
+  const firstRequest = useRef(request);
   const copyListing = useMemo(() => ({}), [request, filter]);
   const copyListingRef = useRef(copyListing);
   useLayoutEffect(() => { copyListingRef.current = copyListing; }, [copyListing]);
@@ -176,6 +213,15 @@ function WorkspaceFiles({
   const disclose = open && !showGit && answer?.request === request && answer.shared && !error;
   const git = open && showGit && answer?.request === request ? answer.git : null;
   const preview = open && !dockFiles?.compact ? dockFiles?.preview : undefined;
+  const previewHere = useCallback((path: string) => {
+    if (!preview) return;
+    if (filter.trim() || loading || error || answer?.request !== request) return preview(path);
+    const view = viewport.current;
+    const row = rowRefs.current.get(path);
+    const offset = view && row && view.contains(row) ? rowOffset(view, row) : null;
+    preview(path, treePosition(path, rows, offset,
+      folder => validTabPath(folder) && !!filePaths(workspacePath, folder)));
+  }, [preview, filter, loading, error, request, answer, rows, workspacePath]);
   const previewable = useMemo(() => {
     if (!preview || loading || error || answer?.request !== request || filter.trim()) return null;
     return new Set(files.filter(file => matchesFileLabel(file) &&
@@ -184,8 +230,47 @@ function WorkspaceFiles({
   const previewRow = useCallback((path: string, anchor: HTMLElement) => {
     if (previewable?.has(path) && copyListingRef.current === copyListing &&
         anchor.isConnected && !anchor.closest('[hidden],[inert]') &&
-        rowRefs.current.get(path) === anchor && anchor.dataset.treePath === path) preview?.(path);
-  }, [previewable, copyListing, preview]);
+        rowRefs.current.get(path) === anchor && anchor.dataset.treePath === path) previewHere(path);
+  }, [previewable, copyListing, previewHere]);
+
+  // Do not expand a single branch until this mount's first fresh listing
+  // verifies the displayed file. Refresh, filtering or an interruption
+  // consumes the hint without retrying it against a later answer.
+  const reveal = useRef<TreePosition | null>(null);
+  useLayoutEffect(() => {
+    if (!returnPosition) return;
+    const discard = () => onPositionHandled?.(returnPosition);
+    if (request !== firstRequest.current || !preview || filter || error || !windowVisible()) {
+      discard();
+      return;
+    }
+    if (loading || answer?.request !== request) return;
+    const view = viewport.current;
+    if (view && !view.closest('[hidden],[inert]') && files.length <= 2000 && files.length <= limit &&
+        !document.querySelector('[aria-modal="true"],dialog[open]')) {
+      const paths = files.filter(file => matchesFileLabel(file) && validTabPath(file.path) &&
+        filePaths(workspacePath, file.path)).map(file => file.path);
+      const folders = restoreTreeFolders(returnPosition, paths);
+      if (folders) {
+        reveal.current = returnPosition;
+        setExpanded(folders);
+        selectTreePath(returnPosition.path);
+      }
+    }
+    discard();
+  }, [returnPosition, onPositionHandled, request, preview, filter, error, loading, answer, files, limit,
+    workspacePath, selectTreePath]);
+
+  useLayoutEffect(() => {
+    const position = reveal.current;
+    if (!position || returnPosition) return;
+    reveal.current = null;
+    const view = viewport.current;
+    const row = rowRefs.current.get(position.path);
+    if (row && view && request === firstRequest.current && activeTreePath === position.path &&
+        view.contains(row) && row.dataset.treeKind === 'file' && !view.closest('[hidden],[inert]') &&
+        windowVisible() && !filter && !loading && !error) revealRow(view, row, position.offset);
+  }, [returnPosition, activeTreePath, request, filter, loading, error]);
 
   // Clear markers synchronously through the request identity, including
   // A → B → A and a hidden pane reopening. Coalesce watcher bursts while
@@ -254,13 +339,13 @@ function WorkspaceFiles({
   // steals focus into the tree; Tab enters the tree on the active row and the
   // tree's own ↑/↓/←/→/Home/End/Enter/Space handling is unchanged.
   useEffect(() => {
-    if (!open || loading || error !== null) return;
+    if (!open || loading || error !== null || returnPosition) return;
     const preferred = pickTreeFocus(rows, [activeTreePath, activePath]);
     if (preferred === null) return;
     if (preferred !== activeTreePathRef.current) {
       selectTreePath(preferred);
     }
-  }, [open, loading, error, rows, activeTreePath, activePath, selectTreePath]);
+  }, [open, loading, error, rows, activeTreePath, activePath, selectTreePath, returnPosition]);
 
   const toggleDir = useCallback((path: string) => {
     setExpanded((previous) => toggleExpanded(previous, path));
@@ -280,6 +365,35 @@ function WorkspaceFiles({
 
   function handleTreeKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === 'PageDown' || event.key === 'PageUp') {
+      if (!open || loading || error || filter.trim() || answer?.request !== request ||
+          event.defaultPrevented || event.shiftKey || event.nativeEvent.isComposing ||
+          event.nativeEvent.keyCode === 229 || event.getModifierState('AltGraph') || !windowVisible() ||
+          event.currentTarget.closest('[hidden],[inert]')) return;
+      const path = activeTreePathRef.current;
+      const index = rows.findIndex(row => row.path === path);
+      const row = path && rowRefs.current.get(path);
+      if (!row || row !== event.target || document.activeElement !== row || index < 0) return;
+      const view = event.currentTarget;
+      const neighbor = row.nextElementSibling ?? row.previousElementSibling;
+      const box = row.getBoundingClientRect();
+      const pitch = neighbor ? Math.abs(box.top - neighbor.getBoundingClientRect().top) : box.height;
+      const target = treePageIndex(index, rows.length, view.getBoundingClientRect().height, pitch, event.key === 'PageDown');
+      if (target === null) return;
+      const next = rowRefs.current.get(rows[target]!.path);
+      if (!next) return;
+      event.preventDefault();
+      event.stopPropagation();
+      // Reuse the fractional anchor across consecutive page keys. A scroll,
+      // tree refresh or move to another row starts a new sequence.
+      const prior = pageAnchor.current;
+      const offset = prior?.request === request && prior.index === index && prior.top === view.scrollTop ?
+        prior.offset : rowOffset(view, row);
+      next.focus({ preventScroll: true });
+      revealRow(view, next, offset);
+      pageAnchor.current = { request, index: target, top: view.scrollTop, offset };
+      return;
+    }
     if (!isTreeKey(event.key)) return;
     const result = handleTreeKey(rows, activeTreePathRef.current, event.key, expanded);
     if (result === null) return;
@@ -344,7 +458,7 @@ function WorkspaceFiles({
     const copy = filePathMenu(listed ? filePaths(workspacePath, row.path) : null, current, focus);
     const peek: ContextMenuItem | null = isFile && listed && preview && canPreviewSource(workspacePath, row.path)
       ? { id: 'file-preview-source', label: 'Preview beside chat', icon: Eye,
-          shortcut: filtered ? undefined : 'Alt+Enter', onSelect: () => { if (current()) preview(row.path); } }
+          shortcut: filtered ? undefined : 'Alt+Enter', onSelect: () => { if (current()) previewHere(row.path); } }
       : null;
     const inspect: ContextMenuItem | null = isFile && focus && review && git?.files.has(row.path)
       ? {
@@ -411,7 +525,7 @@ function WorkspaceFiles({
       ],
     });
   }, [selectTreePath, editors, revealLabel, onOpenInEditor, onOpenFile, onReveal, terminalOptions, mentions, git, review,
-    request, answer, files, copyListing, loading, error, open, workspacePath, canCopyPath, preview]);
+    request, answer, files, copyListing, loading, error, open, workspacePath, canCopyPath, preview, previewHere]);
 
   function openProjectTerminalMenu(anchor: HTMLButtonElement) {
     const bounds = anchor.getBoundingClientRect();
@@ -474,7 +588,7 @@ function WorkspaceFiles({
         } else if (!event.repeat) closeRef.current();
       }}
     >
-      {open && dockFiles && <DockFileTabs {...dockFiles} />}
+      {open && dockFiles && <DockFileTabs {...dockFiles} preview={preview ? previewHere : dockFiles.preview} />}
       <div className="files-toolbar">
         <span className="files-toolbar-path" title={workspacePath}>
           <Folder size={13} strokeWidth={1.7} aria-hidden="true" />
@@ -579,8 +693,10 @@ function WorkspaceFiles({
                 </div>
               )}
               <div
+                ref={viewport}
                 className="files-tree"
                 role="tree"
+                aria-keyshortcuts="PageDown PageUp"
                 aria-label="Workspace files"
                 aria-busy={loading}
                 onKeyDown={handleTreeKeyDown}

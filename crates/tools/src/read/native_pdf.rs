@@ -44,6 +44,7 @@ pub(super) async fn read(
     mut bytes: Vec<u8>,
     target: &str,
     cancel: &CancellationToken,
+    slot: super::budget::PdfSlot,
 ) -> Result<ToolOutput, ToolError> {
     let mut input = file.take((MAX_TOOL_DOCUMENT_BYTES + 1 - bytes.len()) as u64);
     tokio::select! {
@@ -56,7 +57,14 @@ pub(super) async fn read(
             "Whole PDF reads support up to 4 MiB. Omit native_pdf to extract text instead.".into(),
         ));
     }
-    let task = tokio::task::spawn_blocking(move || prepare(bytes));
+    let worker = cancel.child_token();
+    let _stop = worker.clone().drop_guard();
+    let task = slot.spawn(move || {
+        if worker.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        prepare(bytes)
+    });
     let (pages, data) = tokio::select! {
         biased;
         _=cancel.cancelled()=>return Err(ToolError::Cancelled),

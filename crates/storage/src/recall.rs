@@ -8,6 +8,8 @@ use uuid::Uuid;
 use crate::repository::{SqliteRepository, StorageError};
 
 const READ_BUDGET: usize = 4 * 1024 * 1024;
+/// A workspace search samples this many visible entries per candidate.
+pub const RECALL_MATCH_LIMIT: usize = 150;
 
 /// Inclusive Unix millisecond bounds. Either end may be omitted. An
 /// inverted range matches nothing.
@@ -40,6 +42,21 @@ pub struct RecallCandidate {
     pub subagent: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Exclusive continuation in descending session activity order. The timestamp
+/// detects a moved boundary. The database resolves the tie-breaker privately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecallCursor {
+    pub id: Uuid,
+    pub updated_at: i64,
+}
+
+/// A bounded set to rank locally. Stop earlier if a text budget runs out
+/// and continue from the last session actually examined.
+pub struct RecallBatch {
+    pub candidates: Vec<RecallCandidate>,
+    pub more: bool,
 }
 
 /// A visible part of a conversation. The part UUID survives appends but
@@ -303,6 +320,23 @@ impl SqliteRepository {
         range: RecallRange,
         listing: bool,
     ) -> Result<Vec<RecallCandidate>, StorageError> {
+        Ok(self
+            .recall_batch(workspace, caller, subagents, range, listing, None)?
+            .candidates)
+    }
+
+    /// Check the cursor under exactly the same ownership and date rules as
+    /// the candidates, and use one read snapshot for both statements. Never
+    /// restart from the newest rows on an inaccessible or changed cursor.
+    pub fn recall_batch(
+        &self,
+        workspace: &str,
+        caller: Uuid,
+        subagents: bool,
+        range: RecallRange,
+        listing: bool,
+        before: Option<RecallCursor>,
+    ) -> Result<RecallBatch, StorageError> {
         let (since, until) = range.bounds();
         let when = if listing || range == RecallRange::default() {
             "s.updated_at BETWEEN ?4 AND ?5".to_owned()
@@ -313,27 +347,67 @@ impl SqliteRepository {
                 WHERE m.session_id=s.id AND m.created_at BETWEEN ?4 AND ?5 AND {TEXT})"
             )
         };
+        let caller = caller.to_string();
+        let mut db = self.lock()?;
+        let tx = db.transaction()?;
+        let boundary = if let Some(cursor) = before {
+            let sql = format!(
+                "SELECT s.rowid FROM sessions s WHERE {AUTHORIZED} AND ({when})
+                 AND s.id=?6 AND s.updated_at=?7"
+            );
+            Some(
+                tx.query_row(
+                    &sql,
+                    params![
+                        workspace,
+                        caller,
+                        subagents,
+                        since,
+                        until,
+                        cursor.id.to_string(),
+                        cursor.updated_at
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .ok_or(StorageError::SessionNotFound(cursor.id))?,
+            )
+        } else {
+            None
+        };
         let sql = format!(
             "SELECT s.id, CASE WHEN length(CAST(s.title AS BLOB))>16384 THEN '[oversized title omitted]' ELSE s.title END,
                     s.parent_id IS NOT NULL, s.created_at, s.updated_at
              FROM sessions s WHERE {AUTHORIZED} AND ({when})
-             ORDER BY s.updated_at DESC,s.rowid DESC LIMIT 256"
+             AND s.updated_at <= ?6 AND (?7 IS NULL OR (s.updated_at,s.rowid) < (?6,?7))
+             ORDER BY s.updated_at DESC,s.rowid DESC LIMIT 257"
         );
-        let db = self.lock()?;
-        let mut statement = db.prepare_cached(&sql)?;
-        let rows = statement.query_map(
-            params![workspace, caller.to_string(), subagents, since, until],
-            |row| {
-                Ok(RecallCandidate {
+        let mut candidates = Vec::new();
+        let more = {
+            let mut statement = tx.prepare_cached(&sql)?;
+            let mut rows = statement.query(params![
+                workspace,
+                caller,
+                subagents,
+                since,
+                until,
+                before.map_or(i64::MAX, |c| c.updated_at),
+                boundary
+            ])?;
+            while candidates.len() < 256 {
+                let Some(row) = rows.next()? else { break };
+                candidates.push(RecallCandidate {
                     id: row_id(row)?,
                     title: row.get(1)?,
                     subagent: row.get(2)?,
                     created_at: row.get(3)?,
                     updated_at: row.get(4)?,
-                })
-            },
-        )?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+                });
+            }
+            candidates.len() == 256 && rows.next()?.is_some()
+        };
+        tx.commit()?;
+        Ok(RecallBatch { candidates, more })
     }
 
     /// Read bounded visible parts of a different top-level session. Both
@@ -384,7 +458,24 @@ impl SqliteRepository {
         budget: usize,
         subagents: bool,
     ) -> Result<Vec<RecallEntry>, StorageError> {
+        Ok(self
+            .recall_match_slice(workspace, caller, target, range, budget, subagents)?
+            .entries)
+    }
+
+    /// As for recall_matches, but report additional visible entries when
+    /// the row cap or the remaining workspace text budget ends the scan.
+    pub fn recall_match_slice(
+        &self,
+        workspace: &str,
+        caller: Uuid,
+        target: Uuid,
+        range: RecallRange,
+        budget: usize,
+        subagents: bool,
+    ) -> Result<RecallSlice, StorageError> {
         let connection = self.lock()?;
+        let mut remaining = budget.min(READ_BUDGET);
         Scope::new(
             &connection,
             workspace,
@@ -394,7 +485,7 @@ impl SqliteRepository {
             false,
             range,
         )
-        .page(0, 150, budget)
+        .slice(None, false, 0, RECALL_MATCH_LIMIT, &mut remaining)
     }
 
     /// Resolve an exact visible part and page by the pair of sequence numbers,

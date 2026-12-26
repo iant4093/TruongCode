@@ -28,6 +28,72 @@ export interface FileTreeRow {
   parentPath: string | null;
 }
 
+/** A display hint, valid only for the next listing of this exact owner.
+ * Keep no rows, results, search strings, Git markers or native handles. */
+export interface TreePosition {
+  readonly path: string;
+  readonly expanded: readonly string[];
+  /** Top of the chosen row as a fraction of the visible tree height. */
+  readonly offset: number | null;
+}
+
+const RETURN_FOLDERS = 128;
+const RETURN_UNITS = 16_384;
+
+export function treePosition(path: string, rows: readonly FileTreeRow[], offset: number | null,
+  verified: (directory: string) => boolean): TreePosition {
+  const expanded: string[] = [];
+  let remaining = RETURN_UNITS;
+  for (const row of rows) {
+    if (expanded.length === RETURN_FOLDERS || !remaining) break;
+    if (row.kind !== 'directory' || !row.expanded || row.path.length > remaining || !verified(row.path)) continue;
+    expanded.push(row.path);
+    remaining -= row.path.length;
+  }
+  return { path, expanded, offset: offset !== null && offset >= 0 && offset < 1 ? offset : null };
+}
+
+/** The caller supplies only names verified in the new native response. A
+ * missing, duplicate or file/directory-ambiguous target restores nothing.
+ * Parent folders take priority over optional branches on a very deep tree. */
+export function restoreTreeFolders(position: TreePosition, paths: readonly string[]): ReadonlySet<string> | null {
+  const { path } = position;
+  if (!path || paths.filter(p => p === path).length !== 1 || paths.some(p => p.startsWith(path + '/'))) return null;
+  const folders = new Set<string>();
+  let remaining = RETURN_UNITS;
+  for (let i = path.indexOf('/'); i > 0; i = path.indexOf('/', i + 1)) {
+    if (folders.size === RETURN_FOLDERS || i > remaining) return null;
+    const parent = path.slice(0, i);
+    if (paths.includes(parent)) return null;
+    folders.add(parent);
+    remaining -= i;
+  }
+  const wanted = new Set(position.expanded.slice(0, RETURN_FOLDERS));
+  for (const name of paths) {
+    if (!wanted.size || !remaining || folders.size === RETURN_FOLDERS) break;
+    let depth = 0;
+    for (let i = name.indexOf('/'); i > 0 && depth++ < RETURN_FOLDERS; i = name.indexOf('/', i + 1)) {
+      const dir = name.slice(0, i);
+      if (!wanted.delete(dir) || folders.has(dir) || dir.length > remaining || paths.includes(dir)) continue;
+      folders.add(dir);
+      remaining -= dir.length;
+      if (!wanted.size || folders.size === RETURN_FOLDERS) break;
+    }
+  }
+  return folders;
+}
+
+/** Move one viewport, retaining one visible row as context. Measurements
+ * are in the same coordinate space so app zoom does not affect the count. */
+export function treePageIndex(index: number, length: number, viewport: number, pitch: number, down: boolean) {
+  if (!Number.isInteger(index) || !Number.isInteger(length) || index < 0 || index >= length || !Number.isFinite(viewport) ||
+      !Number.isFinite(pitch) || pitch <= 0 || viewport <= 0) return null;
+  // Fractional zoom can place the last row a fraction of a pixel outside
+  // the viewport even when the unscaled tree fits an exact number of rows.
+  const page = Math.max(1, Math.floor((viewport + 0.5) / pitch) - 1);
+  return Math.min(length - 1, Math.max(0, index + (down ? page : -page)));
+}
+
 /** Case-insensitive alphabetical compare with a deterministic raw tie-break. */
 export function compareTreeNames(left: string, right: string): number {
   const lowerLeft = left.toLowerCase();

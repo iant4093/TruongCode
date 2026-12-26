@@ -42,8 +42,22 @@ impl Source {
         self.version.len
     }
 
+    /// Reserve room before buffering a PDF. A wait here may outlive a
+    /// permission or the file itself. Keep reading from the sniffed handle
+    /// only after confirming the approved path still denotes that version.
+    pub(super) async fn pdf_slot(
+        &self,
+        ctx: &ToolContext,
+        guarded: &GuardedPath,
+        input: &str,
+    ) -> Result<super::budget::PdfSlot, ToolError> {
+        let slot = super::budget::PdfSlot::reserve(&ctx.cancel).await?;
+        self.verify(ctx, guarded, input).await?;
+        Ok(slot)
+    }
+
     pub(super) async fn verify(
-        self,
+        &self,
         ctx: &ToolContext,
         guarded: &GuardedPath,
         input: &str,
@@ -52,7 +66,8 @@ impl Source {
             return Err(ToolError::Cancelled);
         }
         let path = guarded.canonical.clone();
-        let valid = tokio::task::spawn_blocking(move || self.version.current(&self.root, &path))
+        let (version, root) = (self.version, self.root.clone());
+        let valid = tokio::task::spawn_blocking(move || version.current(&root, &path))
             .await
             .map_err(|_| ToolError::Other("File reader could not verify its source.".into()))?;
         if ctx.cancel.is_cancelled() {

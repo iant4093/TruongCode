@@ -16,6 +16,9 @@
 //! a tool may have printed) are removed before anything reaches the terminal
 //! buffer.
 
+mod diagram;
+#[cfg(test)]
+mod diagram_tests;
 mod math;
 pub(super) mod table;
 
@@ -833,6 +836,37 @@ pub(super) fn fence_closing(trimmed: &str, marker: &str) -> bool {
     trimmed.starts_with(marker) && trimmed[marker.len()..].trim().is_empty()
 }
 
+/// Leave the source iterator untouched until a complete supported diagram
+/// is available. Streaming, annotated and oversized fences stay code.
+fn diagram_block(line: &str, lines: &mut std::str::Split<'_, char>) -> Option<diagram::Diagram> {
+    if line.len() > 256 || !line.starts_with(['~', '`']) {
+        return None;
+    }
+    let (marker, _) = fence_open(line)?;
+    if !line[marker.len()..].trim().eq_ignore_ascii_case("mermaid") {
+        return None;
+    }
+    let mut probe = lines.clone();
+    let mut body = String::new();
+    let mut first = true;
+    while let Some(raw) = probe.next() {
+        if fence_closing(raw.trim_start(), &marker) {
+            let diagram = diagram::parse(&body)?;
+            *lines = probe;
+            return Some(diagram);
+        }
+        if body.len() + raw.len() + usize::from(!first) > diagram::MAX_BYTES {
+            return None;
+        }
+        if !first {
+            body.push('\n');
+        }
+        first = false;
+        body.push_str(raw);
+    }
+    None
+}
+
 struct ListItem<'a> {
     marker: String,
     content: &'a str,
@@ -919,6 +953,10 @@ pub(super) fn search_text(text: &str, source: bool) -> std::borrow::Cow<'_, str>
             }
             continue;
         }
+        if let Some(diagram) = diagram_block(trimmed, &mut lines) {
+            shown.push_str(&diagram.text());
+            continue;
+        }
         if let Some(display) = math::display(trimmed, &mut lines) {
             shown.push_str(&display);
             continue;
@@ -1002,6 +1040,11 @@ pub(super) fn render_markdown_with(
             } else {
                 code_buffer.push(raw.to_owned());
             }
+            continue;
+        }
+        if let Some(diagram) = diagram_block(trimmed, &mut lines) {
+            out.extend(diagram.render(width, theme));
+            previous_blank = false;
             continue;
         }
         if let Some(display) = math::display(trimmed, &mut lines) {

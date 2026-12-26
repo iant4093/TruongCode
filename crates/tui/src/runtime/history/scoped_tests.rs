@@ -10,6 +10,9 @@ use opencode_tools::env_secrets::{FailingEnvSecrets, StaticEnvSecrets};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
+#[path = "catalog_tests.rs"]
+mod catalog;
+
 struct Gate {
     allowed: usize,
     targets: Mutex<Vec<String>>,

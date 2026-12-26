@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 pub(crate) struct Directory {
@@ -119,24 +119,50 @@ pub(crate) fn identity(file: &File) -> io::Result<Identity> {
     regular_identity(file, true)
 }
 
-pub(super) fn regular_identity(file: &File, single_link: bool) -> io::Result<Identity> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || linked(&metadata) {
-        return Err(super::invalid_target());
-    }
+fn handle_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
     // SAFETY: file owns a valid handle and info is writable for the call.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: the successful call initialized the complete record.
-    let info = unsafe { info.assume_init() };
+    Ok(unsafe { info.assume_init() })
+}
+
+fn volume_index(info: &BY_HANDLE_FILE_INFORMATION) -> (u64, u64) {
+    (
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    )
+}
+
+/// Identify a canonical scan root without reading content or preventing
+/// other applications from editing and moving it during a queued search.
+pub(crate) fn metadata_identity(path: &Path) -> io::Result<(u64, u64)> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    if linked(&file.metadata()?) {
+        return Err(super::invalid_target());
+    }
+    Ok(volume_index(&handle_info(&file)?))
+}
+
+pub(super) fn regular_identity(file: &File, single_link: bool) -> io::Result<Identity> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || linked(&metadata) {
+        return Err(super::invalid_target());
+    }
+    let info = handle_info(file)?;
     if single_link && info.nNumberOfLinks != 1 {
         return Err(super::invalid_target());
     }
+    let (volume, index) = volume_index(&info);
     Ok(Identity {
-        volume: u64::from(info.dwVolumeSerialNumber),
-        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        volume,
+        index,
         mode: u32::from(metadata.permissions().readonly()),
     })
 }

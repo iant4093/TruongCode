@@ -392,6 +392,7 @@ import {
   type FilePosition, type FileTabAction, type FileTabs,
 } from './lib/fileTabs';
 import { canPreviewSource, sourceFromRead, type DockRead, type FileSnapshot } from './lib/fileSnapshot';
+import type { TreePosition } from './lib/fileTree';
 import { filePaths } from './lib/filePathCopy';
 import { DockReadPanel, type DockFiles } from './components/DockFileTabs';
 import { diagnosticLocation, diagnosticSource, type DiagnosticTarget } from './lib/lspDiagnostic';
@@ -1515,6 +1516,8 @@ interface AppState {
   /** Either one displayed source or a path-only request. Neither is saved. */
   sourceSnapshot?: FileSnapshot;
   sourceRead?: DockRead;
+  /** One in-memory return point. Never an authority to list or read. */
+  treePosition?: TreePosition;
   fileViewerPath: string;
   fileViewerLine?: number;
   fileViewerColumn?: number;
@@ -1837,7 +1840,7 @@ function dockSource(s: AppState) {
 
 // Losing the preview must never cause an automatic Files tree listing.
 function retireSnapshot(s: AppState): AppState {
-  return { ...s, sourceSnapshot: undefined, sourceRead: undefined,
+  return { ...s, sourceSnapshot: undefined, sourceRead: undefined, treePosition: undefined,
     workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'files') };
 }
 
@@ -3224,11 +3227,11 @@ export function App() {
         next.preferences.openTabs.some((tab) => tab.id === row.tabId && tab.sessionId === row.id));
       if (waiting.length !== next.backgroundTabs.length) next = { ...next, backgroundTabs: waiting };
     }
-    if (dockSource(next) && (!dockTabOpen(next.workspaceDock, 'files') || next.fileViewerOpen ||
+    if ((dockSource(next) || next.treePosition) && (!dockTabOpen(next.workspaceDock, 'files') || next.fileViewerOpen ||
         next.quickOpenOpen || next.paletteOpen || !snapshotAllowed(next) || streamDocumentHidden() ||
         !sameFileOwner(previous, next) || previous.board.agent !== next.board.agent ||
         previous.preferences.rememberChatPanels !== next.preferences.rememberChatPanels)) {
-      next = retireSnapshot(next);
+      next = dockSource(next) ? retireSnapshot(next) : { ...next, treePosition: undefined };
     }
     next = reconcileChatDock(previous, next);
     // A transient blocker or edit can disappear before the native reply.
@@ -7725,6 +7728,10 @@ export function App() {
       const displayed = cur.sourceSnapshot?.file.path ?? cur.sourceRead?.path;
       if (displayed && matchWorkspaceChange(event, displayed)) {
         update(s => dockSource(s) === dockSource(cur) ? retireSnapshot(s) : s);
+      } else if (!displayed && cur.treePosition) {
+        // Any change while the return listing is in flight makes its
+        // positions stale, even before the normal debounced tree refresh.
+        update(s => s.treePosition === cur.treePosition ? { ...s, treePosition: undefined } : s);
       }
     }
     if (reviewWatch.current?.workspace === cur.board.workspacePath &&
@@ -19292,6 +19299,9 @@ export function App() {
 
   const filePanelActions = useMemo(() => ({
     onClose: () => closeFilesPanel(true),
+    onPositionHandled(position: TreePosition) {
+      update(s => s.treePosition === position ? { ...s, treePosition: undefined } : s);
+    },
     canCopyPath() {
       const cur = ref.current;
       return dockTabOpen(cur.workspaceDock, 'files') && canUseWorkbenchOverlay() &&
@@ -20036,17 +20046,25 @@ export function App() {
       return;
     }
     // A deliberate return, unlike revocation, requests the project tree.
-    update(s => ({ ...s, sourceSnapshot: undefined, sourceRead: undefined, workspaceDock: { ...s.workspaceDock } }));
+    update(s => {
+      const path = s.sourceSnapshot?.file.path ?? s.sourceRead?.path;
+      const treePosition = path && filePaths(s.board.workspacePath, path)
+        ? s.treePosition?.path === path ? s.treePosition : { path, expanded: [], offset: null }
+        : undefined;
+      return { ...s, sourceSnapshot: undefined, sourceRead: undefined, treePosition, workspaceDock: { ...s.workspaceDock } };
+    });
     document.getElementById('dock-tab-files')?.focus({ preventScroll: true });
   }
 
   useLayoutEffect(() => {
-    const snapshot = dockSource(state);
+    const snapshot = dockSource(state) ?? state.treePosition;
     if (!snapshot) return;
     const retire = () => {
       const cur = ref.current;
-      if (dockSource(cur) === snapshot && (streamDocumentHidden() || dockCoversWorkbench(cur.workspaceDock))) {
-        update(s => dockSource(s) === snapshot ? retireSnapshot(s) : s);
+      if ((dockSource(cur) ?? cur.treePosition) === snapshot &&
+          (streamDocumentHidden() || dockCoversWorkbench(cur.workspaceDock))) {
+        update(s => dockSource(s) === snapshot ? retireSnapshot(s) :
+          s.treePosition === snapshot ? { ...s, treePosition: undefined } : s);
       }
     };
     const stop = watchVisibility(retire);
@@ -20056,7 +20074,7 @@ export function App() {
       stop();
       window.removeEventListener('resize', retire);
     };
-  }, [state.sourceSnapshot, state.sourceRead, update]);
+  }, [state.sourceSnapshot, state.sourceRead, state.treePosition, update]);
 
   // Never start a read in an effect. Only an action in the visible Files
   // panel can create this exact token and pass it to the native reader.
@@ -20099,7 +20117,7 @@ export function App() {
     };
     return {
       tabs: openFiles, compact: coveredWorkbench, current,
-      preview(path) {
+      preview(path, origin) {
         if (!available() || !validTabPath(path) || !filePaths(workspace, path)) return;
         if (path === current) {
           document.querySelector<HTMLElement>('.source-snapshot .file-viewer-code')?.focus({ preventScroll: true });
@@ -20112,7 +20130,11 @@ export function App() {
           return;
         }
         const request: DockRead = { path, phase: 'loading' };
-        update(s => ({ ...s, sourceSnapshot: undefined, sourceRead: request }));
+        update(s => {
+          const treePosition = origin?.path === path && !dockSource(s) ? origin :
+            { path, expanded: dockSource(s) ? s.treePosition?.expanded ?? [] : [], offset: null };
+          return { ...s, sourceSnapshot: undefined, sourceRead: request, treePosition };
+        });
         void readDockFile(workspace, path, request);
       },
       keep: state.sourceSnapshot && current && !openFiles.paths.includes(current) ? () => {
@@ -20125,7 +20147,9 @@ export function App() {
         const next = changeFileTabs(openFiles, { type: 'close', path });
         update(s => ({
           ...s, fileTabs: next === openFiles ? s.fileTabs : putFileTabs(s.fileTabs, next),
-          ...(path === current ? { sourceSnapshot: undefined, sourceRead: { phase: 'closed' as const, path: null } } : {}),
+          ...(path === current ? {
+            sourceSnapshot: undefined, treePosition: undefined, sourceRead: { phase: 'closed' as const, path: null },
+          } : {}),
         }));
       },
     };
@@ -23632,6 +23656,7 @@ export function App() {
             showTree={() => showSnapshotTarget()} viewer={() => showSnapshotTarget(1)} />) : <FilesPanel
           key={dockScope && 'files-' + dockScope}
           dockFiles={dockFiles}
+          returnPosition={state.treePosition}
           open={filesDockActive}
           statusScope={JSON.stringify([board.activeSessionId, board.agent])}
           prepareMention={prepareFileMention}

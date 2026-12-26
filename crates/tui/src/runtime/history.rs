@@ -9,7 +9,7 @@ mod scoped_tests;
 
 use opencode_core::secret_redaction::Redactor;
 use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
-use opencode_storage::recall::{RecallRange, RecallView};
+use opencode_storage::recall::{RecallCursor, RecallRange, RecallView, RECALL_MATCH_LIMIT};
 use opencode_storage::repository::{SqliteRepository, StorageError};
 use opencode_tools::env_secrets::EnvSecretProvider;
 use query::{Frequencies, Matching, Query, Sort};
@@ -37,6 +37,27 @@ struct Args {
     column: Option<usize>,
     anchor: Option<Uuid>,
     direction: Option<anchors::Direction>,
+    #[serde(default, deserialize_with = "parse_before_session")]
+    before_session: Option<RecallCursor>,
+}
+
+// A malformed continuation must not silently restart a scan or echo an
+// untrusted value. The database checks ownership and the exact timestamp.
+fn parse_before_session<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<RecallCursor>, D::Error> {
+    let invalid = || serde::de::Error::custom("Use before_session from a history://search result.");
+    let raw = String::deserialize(de).map_err(|_| invalid())?;
+    if raw.len() > 57 {
+        return Err(invalid());
+    }
+    let (id, date) = raw.split_once(':').ok_or_else(invalid)?;
+    let id = Uuid::parse_str(id).map_err(|_| invalid())?;
+    let updated_at = date.parse::<i64>().map_err(|_| invalid())?;
+    if raw != format!("{id}:{updated_at}") {
+        return Err(invalid());
+    }
+    Ok(Some(RecallCursor { id, updated_at }))
 }
 
 fn unavailable() -> ToolError {
@@ -63,6 +84,11 @@ pub(super) async fn execute(
         })?)
     };
     let offset = args.offset.unwrap_or(1);
+    if id.is_some() && args.before_session.is_some() {
+        return Err(ToolError::InvalidInput(
+            "Use before_session only with history://search.".into(),
+        ));
+    }
     let limit = args.limit.unwrap_or(7);
     let column = args.column.unwrap_or(1);
     // A NUL is a word boundary. Do not truncate a query at it or allow an
@@ -172,7 +198,9 @@ pub(super) async fn execute(
                 recall.read_view(id, start, column, RecallView::WithCalls(limit))
             }
             Some(id) => recall.read(id, start, column, limit),
-            None => recall.search(&query, offset, limit, || cancel.is_cancelled()),
+            None => recall.search(&query, offset, limit, args.before_session, || {
+                cancel.is_cancelled()
+            }),
         };
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
@@ -216,28 +244,37 @@ impl Recall<'_> {
         query: &Query,
         offset: usize,
         limit: usize,
+        before: Option<RecallCursor>,
         cancelled: impl Fn() -> bool,
     ) -> Result<ToolOutput, ToolError> {
-        let sessions = self
+        let batch = self
             .repo
-            .recall_candidates(
+            .recall_batch(
                 self.workspace,
                 self.caller,
                 self.subagents,
                 query.range,
                 query.is_empty(),
+                before,
             )
             .map_err(storage_error)?;
+        let available = batch.candidates.len();
+        let mut scanned = 0;
+        let mut boundary = None;
+        let mut partial = None;
         let mut budget = 4 * 1024 * 1024;
         let mut hits = Vec::new();
         let mut frequencies = Frequencies::default();
         let by_time = query.is_empty() || query.sort == Sort::Recent;
         let bounded = query.range.since.is_some() || query.range.until.is_some();
-        for candidate in sessions {
+        for candidate in batch.candidates {
             let session_id = candidate.id;
             let child = candidate.subagent;
             if cancelled() {
                 return Err(ToolError::Cancelled);
+            }
+            if budget == 0 {
+                break;
             }
             let title = self.redactor.redact(&candidate.title);
             let title_time = if query.is_empty() {
@@ -257,10 +294,10 @@ impl Recall<'_> {
             };
             let mut terms = title_match.map_or(0, |hit| hit.terms);
             let mut snippets = Vec::new();
-            if !query.is_empty() && budget > 0 {
+            if !query.is_empty() {
                 let rows = self
                     .repo
-                    .recall_matches(
+                    .recall_match_slice(
                         self.workspace,
                         self.caller,
                         session_id,
@@ -269,7 +306,17 @@ impl Recall<'_> {
                         self.subagents,
                     )
                     .map_err(storage_error)?;
-                for (index, row) in rows.into_iter().enumerate() {
+                if rows.more && rows.entries.len() < RECALL_MATCH_LIMIT {
+                    // The remaining bytes could not fit a visible part. If
+                    // nothing fit, retry this whole session next time. If we
+                    // got partway through, preserve the last scanned anchor
+                    // (even on zero hits), then resume the catalog after it.
+                    let Some(last) = rows.entries.last() else {
+                        break;
+                    };
+                    partial = Some((session_id, last.anchor));
+                }
+                for (index, row) in rows.entries.into_iter().enumerate() {
                     if cancelled() {
                         return Err(ToolError::Cancelled);
                     }
@@ -315,6 +362,11 @@ impl Recall<'_> {
                 );
                 hits.push((terms, title_match.is_some(), latest, header, snippets));
             }
+            scanned += 1;
+            boundary = Some((session_id, candidate.updated_at));
+            if partial.is_some() {
+                break;
+            }
         }
         if by_time {
             hits.sort_by_key(|(_, _, time, _, _)| Reverse(*time));
@@ -344,17 +396,39 @@ impl Recall<'_> {
             out.push_str(&line);
             next += 1;
         }
-        if next <= total {
-            out.push_str(&format!("More matches: offset={next}.\n"));
-        }
+        let more_sessions = batch.more || scanned < available;
+        let cursor = boundary
+            .filter(|_| more_sessions && next > total)
+            .map(|(id, updated_at)| format!("{id}:{updated_at}"));
         if !query.is_empty() {
-            out.push_str("Search covers recent visible text only (up to 256 sessions, 150 entries each, 4 MiB total).");
+            out.push_str("Search covers recent visible text only (up to 256 sessions, 150 entries each, 4 MiB total). Matches are ranked within this batch.\n");
+        }
+        if let Some((session, anchor)) = partial {
+            out.push_str(&format!(
+                "The 4 MiB limit interrupted this session. Search history://{session} with anchor={anchor} direction=before and the same query and filters for its remaining entries. Omit offset, sort and before_session.\n"
+            ));
+        } else if scanned < available {
+            out.push_str("The 4 MiB text limit was reached before the next session.\n");
+        }
+        if next <= total {
+            out.push_str(&format!(
+                "More matches: offset={next}. Keep the same filters and batch.\n"
+            ));
+        } else if let Some(cursor) = &cursor {
+            out.push_str(&format!(
+                "Older sessions remain. Continue history://search with before_session={cursor} and the same filters, omitting offset.\n"
+            ));
         }
         let mut result = ToolOutput::text(out);
         result.metadata = serde_json::json!({
             "count":total,
             "returned":next-offset,
             "next_offset": (next<=total).then_some(next),
+            "scanned_sessions":scanned,
+            "more_sessions":more_sessions,
+            "next_before_session":cursor,
+            "partial_session":partial.map(|(id,_)|id),
+            "partial_anchor":partial.map(|(_,anchor)|anchor),
             "sort": if by_time {"recent"}else{"relevance"},
             "since":query.range.since,
             "until":query.range.until
@@ -509,7 +583,7 @@ mod tests {
         };
         let search = |text: &str, offset| {
             recall
-                .search(&Query::parse(text).unwrap(), offset, 1, || false)
+                .search(&Query::parse(text).unwrap(), offset, 1, None, || false)
                 .unwrap()
                 .content
         };
@@ -522,7 +596,7 @@ mod tests {
         assert!(search("confidential*", 1).starts_with("0 matches"));
         assert!(!search("rare NOT common", 1).contains("confidential-value"));
         assert!(matches!(
-            recall.search(&Query::default(), 1, 10, || true),
+            recall.search(&Query::default(), 1, 10, None, || true),
             Err(ToolError::Cancelled)
         ));
     }

@@ -21,7 +21,7 @@ mod windows;
 #[cfg(windows)]
 use windows::regular_identity;
 #[cfg(windows)]
-pub(crate) use windows::{identity, Directory};
+pub(crate) use windows::{identity, metadata_identity, Directory};
 
 pub(crate) fn linked(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]

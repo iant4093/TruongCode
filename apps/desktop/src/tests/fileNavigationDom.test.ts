@@ -198,16 +198,22 @@ const eye = (path: string) => dockCell(path) + ' [data-files-preview]';
 const tabLabel = (i: number) => '.dock-file-tab:nth-child(' + i + ') .dock-file-label';
 const readCalls = () => bridge.invoke.mock.calls.filter(([name]) => /read_workspace|workspace_file|list_workspace_tree|send_prompt/.test(name));
 
-async function openDockFiles(saved: string[] = []) {
+function treeListing(paths: string[], truncated = false) {
+  return {
+    files: paths.map(path => ({
+      name: path.slice(path.lastIndexOf('/') + 1), dir: path.split('/').slice(0, -1).join('/'), path,
+    })),
+    limit: 2000, truncated,
+  };
+}
+
+async function openDockFiles(saved: string[] = [], entries = [snapPath, otherSource, 'src/pic.png']) {
   if (saved.length) localStorage.setItem(FILE_TABS_KEY, JSON.stringify([{
     workspace: '/work/demo', root: SESSION_ID, paths: saved, active: saved[0], closed: [],
   }]));
   const original = bridge.invoke.getMockImplementation()!;
   bridge.invoke.mockImplementation(async (cmd: string, args: unknown) => {
-    if (cmd === 'list_workspace_tree') return {
-      files: [snapPath, otherSource, 'src/pic.png'].map(path => ({ name: path.slice(4), dir: 'src', path })),
-      limit: 2000, truncated: false,
-    };
+    if (cmd === 'list_workspace_tree') return treeListing(entries);
     return original(cmd, args);
   });
   bridge.read.mockImplementation(async (path: string) => ({ ...source(path), copy_ticket: snapshotTicket }));
@@ -222,6 +228,110 @@ async function dockClick(selector: string) {
   await activate(selector);
   await act(async () => { await vi.dynamicImportSettled(); });
 }
+
+function returnListing(answer: () => Promise<ReturnType<typeof treeListing>>) {
+  const original = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation((cmd: string, args: unknown) => cmd === 'list_workspace_tree' ? answer() : original(cmd, args));
+}
+
+it('tree return follows the currently displayed source without restoring old files, Git or a content cache', async () => {
+  await openDockFiles([otherSource], [snapPath, otherSource, 'docs/README.md', 'lib/old.ts']);
+  await activate(dockCell('docs'));
+  await activate(dockCell('lib'));
+  await dockClick(eye(snapPath));
+  await dockClick(tabLabel(1));
+  returnListing(async () => treeListing([otherSource, 'docs/new.md', 'lib2/index.ts'], true));
+  await dockClick('.source-snapshot [aria-label="Show file tree"]');
+  expect(container.querySelector(dockCell('src'))?.getAttribute('aria-expanded')).toBe('true');
+  expect(container.querySelector(dockCell('docs'))?.getAttribute('aria-expanded')).toBe('true');
+  expect(container.querySelector(dockCell('docs/new.md'))).not.toBeNull();
+  expect(container.querySelector(dockCell('docs/README.md'))).toBeNull();
+  expect(container.querySelector(dockCell('lib'))).toBeNull();
+  expect(container.querySelector(dockCell('lib2'))?.getAttribute('aria-expanded')).toBe('false');
+  expect(container.querySelector('[data-files-truncated]')).not.toBeNull();
+  expect(container.querySelector(dockCell(otherSource))?.getAttribute('tabindex')).toBe('0');
+  expect(document.activeElement?.id).toBe('dock-tab-files');
+  expect(JSON.stringify(localStorage)).not.toContain(snapPath);
+  expect(JSON.stringify(localStorage)).not.toContain('docs');
+  expect(bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'list_workspace_tree').map(([, args]) => args)).toEqual([
+    { limit: 2000, expectedWorkspace: '/work/demo', statusTicket: undefined },
+    { limit: 2000, expectedWorkspace: '/work/demo', statusTicket: undefined },
+  ]);
+  expect(readCalls().map(([name]) => name)).toEqual([
+    'list_workspace_tree', 'read_workspace_file', 'read_workspace_file', 'list_workspace_tree',
+  ]);
+});
+
+it('tree return reveals a current modal handoff only after deliberately requesting Files', async () => {
+  await displaySnapshot();
+  expect(readCalls().filter(([cmd]) => cmd === 'list_workspace_tree')).toHaveLength(0);
+  returnListing(async () => treeListing([otherSource, snapPath]));
+  await dockClick('.source-snapshot [aria-label="Show file tree"]');
+  expect(container.querySelector(dockCell(snapPath))?.getAttribute('tabindex')).toBe('0');
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+});
+
+it.each(['truncated', 'renamed', 'mismatch', 'watch', 'hidden', 'refresh', 'permission'] as const)(
+  'tree return drops stale state on %s before a delayed listing and never retries it', async reason => {
+    await openDockFiles();
+    await dockClick(eye(snapPath));
+    let finish!: (answer: ReturnType<typeof treeListing>) => void;
+    let calls = 0;
+    returnListing(async () => ++calls === 1 ? new Promise(resolve => { finish = resolve; }) :
+      treeListing([snapPath, otherSource]));
+    await dockClick('.source-snapshot [aria-label="Show file tree"]');
+    expect(container.querySelector(dockCell('src'))).toBeNull();
+    if (reason === 'watch') await changeSource(snapPath);
+    if (reason === 'hidden') {
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+      try { await act(async () => { document.dispatchEvent(new Event('visibilitychange')); }); }
+      finally { hidden.mockRestore(); }
+    }
+    if (reason === 'refresh') await activate('[aria-label="Refresh files"]');
+    if (reason === 'permission') {
+      await act(async () => bridge.agent!({ payload: { type: 'permission_requested', request: {
+        id: 'read', action: 'read', session_id: SESSION_ID, target: '/work/demo/private', description: 'Incoming read.',
+      } } }));
+      expect(container.querySelector('.permission-dialog')).not.toBeNull();
+    }
+    const listing = treeListing(reason === 'truncated' || reason === 'renamed' ? [otherSource] : [snapPath, otherSource],
+      reason === 'truncated');
+    if (reason === 'mismatch') listing.files[0]!.dir = 'elsewhere';
+    await act(async () => { finish(listing); });
+    expect(container.querySelector(dockCell('src'))?.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector(dockCell(snapPath))).toBeNull();
+    if (reason !== 'permission') {
+      await activate('[aria-label="Refresh files"]');
+      expect(container.querySelector(dockCell('src'))?.getAttribute('aria-expanded')).toBe('false');
+    }
+    expect(bridge.read).toHaveBeenCalledTimes(1);
+    expect(loadFileTabs()).toEqual([]);
+  });
+
+it('tree paging moves roving focus by measured rows only, without reading files or stealing modified keys', async () => {
+  await openDockFiles([], Array.from({ length: 30 }, (_, i) => 'src/' + String(i).padStart(2, '0') + '.rs'));
+  const view = container.querySelector<HTMLElement>('[data-files-tree]')!;
+  const rows = [...view.querySelectorAll<HTMLElement>('[role="treeitem"]')];
+  Object.defineProperty(view, 'clientHeight', { value: 280 });
+  view.getBoundingClientRect = () => new DOMRect(0, 0, 400, 336);
+  rows.forEach((row, i) => {
+    row.getBoundingClientRect = () => new DOMRect(0, (i * 28 - view.scrollTop) * 1.2, 400, 32.4);
+  });
+  await act(async () => rows[3]!.focus());
+  for (const init of [{ shiftKey: true }, { isComposing: true }, { ctrlKey: true }, { altKey: true }]) {
+    expect(await localKey(rows[3]!, 'PageDown', init)).toBe(false);
+  }
+  expect(await localKey(rows[4]!, 'PageDown')).toBe(false);
+  expect(document.activeElement).toBe(rows[3]);
+  expect(await localKey(rows[3]!, 'PageDown')).toBe(true);
+  expect(document.activeElement).toBe(rows[12]);
+  expect(rows[12]!.tabIndex).toBe(0);
+  expect(view.scrollTop).toBeCloseTo(252);
+  expect(await localKey(rows[12]!, 'PageUp')).toBe(true);
+  expect(document.activeElement).toBe(rows[3]);
+  expect(view.scrollTop).toBeCloseTo(0);
+  expect(bridge.read).not.toHaveBeenCalled();
+});
 
 it('opens one temporary source beside chat, saves just a path on Keep, and rereads on explicit activation', async () => {
   await openDockFiles();
@@ -249,6 +359,11 @@ it('opens one temporary source beside chat, saves just a path on Keep, and rerea
   await activate(tabLabel(1));
   expect(bridge.read).toHaveBeenCalledTimes(1);
   await dockClick('.source-snapshot [aria-label="Show file tree"]');
+  expect(container.querySelector(dockCell('src'))?.getAttribute('aria-expanded')).toBe('true');
+  expect(container.querySelector(dockCell(otherSource))?.getAttribute('tabindex')).toBe('0');
+  expect(document.activeElement?.id).toBe('dock-tab-files');
+  await activate(dockCell('src'));
+  expect(container.querySelector(dockCell(otherSource))).toBeNull();
   await activate(dockCell('src'));
   await dockClick(eye(snapPath));
   expect(container.querySelectorAll('.dock-file-tab')).toHaveLength(2);

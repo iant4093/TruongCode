@@ -3,12 +3,13 @@ import { Eye, FolderTree, Pin, X } from 'lucide-react';
 import { canPreviewSource, type DockRead } from '../lib/fileSnapshot';
 import { filePaths } from '../lib/filePathCopy';
 import { FILE_TAB_LIMIT, type FileTabs } from '../lib/fileTabs';
+import type { TreePosition } from '../lib/fileTree';
 
 export interface DockFiles {
   tabs: FileTabs;
   compact: boolean;
   current: string | null;
-  preview: (path: string) => void;
+  preview: (path: string, origin?: TreePosition) => void;
   close: (path: string) => void;
   keep?: () => void;
 }

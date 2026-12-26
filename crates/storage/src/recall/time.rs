@@ -133,6 +133,83 @@ fn candidates_use_the_right_clock_before_applying_the_catalog_limit() {
 }
 
 #[test]
+fn catalog_pages_cross_ties_without_repeating_a_shifted_or_missing_boundary() {
+    let db = SqliteRepository::open_in_memory().unwrap();
+    let caller = root(&db, "caller", 100, 100);
+    let ids: Vec<_> = (0..513).map(|_| root(&db, "tied", 100, 100)).collect();
+    let batch = |before| db.recall_batch("w", caller, false, RANGE, true, before);
+    let mut before = None;
+    let mut received = Vec::new();
+    for (count, more) in [(256, true), (256, true), (1, false)] {
+        let page = batch(before).unwrap();
+        assert_eq!(page.candidates.len(), count);
+        assert_eq!(page.more, more);
+        let last = page.candidates.last().unwrap();
+        before = Some(RecallCursor {
+            id: last.id,
+            updated_at: last.updated_at,
+        });
+        received.extend(page.candidates.iter().map(|r| r.id));
+        root(&db, "newer tie", 100, 100);
+    }
+    assert!(received.into_iter().eq(ids.into_iter().rev()));
+    assert!(batch(before).unwrap().candidates.is_empty());
+    let old = before.unwrap();
+    db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET updated_at=110 WHERE id=?1",
+            [old.id.to_string()],
+        )
+        .unwrap();
+    assert!(matches!(batch(before),Err(StorageError::SessionNotFound(id)) if id==old.id));
+    assert!(db.delete_session(old.id).unwrap());
+    assert!(
+        matches!(batch(Some(RecallCursor {id:old.id,updated_at:110})),Err(StorageError::SessionNotFound(id)) if id==old.id)
+    );
+}
+
+#[test]
+fn catalog_cursor_rechecks_both_sides_child_lineage_and_the_active_date_field() {
+    let db = SqliteRepository::open_in_memory().unwrap();
+    let caller = root(&db, "caller", 1, 1);
+    let parent = root(&db, "parent", 1, 1);
+    let child = db
+        .create_session(&NewSession::new("w", "m").with_parent_id(parent))
+        .unwrap();
+    let cursor = RecallCursor {
+        id: child.id,
+        updated_at: child.updated_at,
+    };
+    let page = |caller, workers, listing| {
+        db.recall_batch("w", caller, workers, RANGE, listing, Some(cursor))
+    };
+    db.save_message(&Message::text(child.id, Role::User, "eligible", 150))
+        .unwrap();
+    assert!(page(caller, true, false).is_ok());
+    assert!(page(caller, true, true).is_err());
+    assert!(page(caller, false, false).is_err());
+    assert!(page(child.id, true, false).is_err());
+    let move_to = |id: Uuid, workspace: &str| {
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET workspace_path=?2 WHERE id=?1",
+                params![id.to_string(), workspace],
+            )
+            .unwrap();
+    };
+    for id in [caller, child.id, parent] {
+        move_to(id, "another");
+        assert!(
+            matches!(page(caller,true,false),Err(StorageError::SessionNotFound(id)) if id==child.id)
+        );
+        move_to(id, "w");
+        assert!(page(caller, true, false).is_ok());
+    }
+}
+
+#[test]
 fn range_dates_apply_before_scan_skip_limits_and_never_reorder_the_transcript() {
     let db = SqliteRepository::open_in_memory().unwrap();
     let caller = root(&db, "caller", 0, 1);

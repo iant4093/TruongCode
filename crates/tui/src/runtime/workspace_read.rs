@@ -40,6 +40,7 @@ impl Tool for WorkspaceRead {
         def.parameters["properties"]["subagents"] = serde_json::json!({"type":"boolean","description":"Only for history:// search or reads. Set true when the user requests prior worker conversations. Requires separate approval."});
         def.parameters["properties"]["calls"] = serde_json::json!({"type":"boolean","description":"Only for history://<UUID> without query. When the user asks about tool usage, include one-line tool categories alongside text. No arguments or results. Requires separate consent on each read."});
         def.parameters["properties"]["anchor"] = serde_json::json!({"type":"string","description":"history://<UUID> only. Visible part UUID printed by history search or read. Use without offset."});
+        def.parameters["properties"]["before_session"] = serde_json::json!({"type":"string","description":"Only history://search. Copy the continuation for older sessions from a result. Keep the same filters and reset offset. Later offsets page that batch."});
         def.parameters["properties"]["direction"] = serde_json::json!({"type":"string","enum":["around","before","after"],"description":"history://<UUID> only. Around includes the anchor (default). Before reads older entries and after reads newer entries, excluding the anchor. After without an anchor starts at the oldest. Omit offset."});
         def.parameters["properties"]["column"] = serde_json::json!({"type":"integer","minimum":1,"description":"1-based character of first output line, selected history anchor (around), or first returned entry"});
         def.parameters["properties"]["match"] = serde_json::json!({"type":"string","enum":["all","any","literal"],"description":"Only with a history query. Match all terms (default), any, or the whole literal substring including operators."});
@@ -69,6 +70,11 @@ impl Tool for WorkspaceRead {
         {
             return super::history::execute(ctx, args, &self.repository, self.secrets.as_ref())
                 .await;
+        }
+        if args.get("before_session").is_some() {
+            return Err(ToolError::InvalidInput(
+                "Use before_session only with history://search.".into(),
+            ));
         }
         let mut output = ReadTool::for_agent().execute(args, ctx).await?;
         let mut prior: Option<HashSet<String>> = None;
