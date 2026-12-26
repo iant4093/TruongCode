@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { WORKSPACE_DOCK_OVERLAY_BREAKPOINT, type WorkspaceDockState } from './workspaceDock';
+import { splitSpace } from './dockSplit';
 
 const narrowDock = '(max-width: ' + WORKSPACE_DOCK_OVERLAY_BREAKPOINT + 'px)';
 
@@ -14,6 +15,27 @@ function watch(listener: () => void) {
 
 export function dockCoversWorkbench(dock: WorkspaceDockState, compact = narrow()) {
   return dock.open && (dock.expanded || compact);
+}
+
+/** The viewer overlays a mounted Review. Use the dock's actual logical
+ * height at the current zoom, both for display and at click time. */
+export function roomBelowReview() {
+  const body = document.querySelector<HTMLElement>('.workspace-dock-body');
+  return !!body && !narrow() && !!splitSpace(window.innerWidth, body.clientHeight, true);
+}
+
+function watchRoom(listener: () => void) {
+  const body = document.querySelector<HTMLElement>('.workspace-dock-body');
+  const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(listener);
+  if (body) observer?.observe(body);
+  const stop = watch(listener);
+  return () => { stop(); observer?.disconnect(); };
+}
+
+const unavailable = () => false;
+const idle = () => () => {};
+export function useRoomBelowReview(enabled: boolean) {
+  return useSyncExternalStore(enabled ? watchRoom : idle, enabled ? roomBelowReview : unavailable, unavailable);
 }
 
 /** Only the dock itself may obscure an otherwise usable chat during an

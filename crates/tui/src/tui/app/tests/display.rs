@@ -946,6 +946,54 @@ fn reference_links_follow_the_current_reply_in_tables_find_and_source_mode() {
     }
 }
 
+#[tokio::test]
+async fn escaped_prose_quotes_use_rendered_offsets_for_find_but_preserve_raw_copy() {
+    use crate::tui::{clipboard, find, state::CopyTarget, theme::Theme};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let host = test_host(&fixture).await;
+    let guard = Guard::new(&host.runtime, &host.secret_store).unwrap();
+    let answer = r#"[shell] hello-again
+
+Invalid arguments for tool \"prune\".
+Then \"café 界\" and \"prune\".
+```
+\"literal\"
+```"#;
+    for mini in [false, true] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.mini_replay = mini.then_some(10);
+        let id = Uuid::new_v4();
+        state.transcript.extend([
+            TranscriptEntry::User {
+                text: r#"typed \"unchanged\""#.into(),
+            },
+            TranscriptEntry::Assistant {
+                message_id: id,
+                text: answer.into(),
+            },
+        ]);
+        for source in [false, true, false] {
+            state.view.markdown_source = source;
+            let query = if source { r#"\"prune\""# } else { r#""prune""# };
+            let other = if source { r#""prune""# } else { r#"\"prune\""# };
+            let screen = rendered_screen(&state);
+            assert_eq!(screen.matches(query).count(), 2, "{screen}");
+            assert!(screen.contains(r#"typed \"unchanged\""#), "{screen}");
+            assert!(screen.contains(r#"\"literal\""#), "{screen}");
+            for width in [19, 53, 120] {
+                let hits = find::search(&state, false, query, width);
+                assert_eq!(hits.iter().map(|hit| hit.count).sum::<usize>(), 2);
+                assert!(find::search(&state, false, other, width).is_empty());
+                let (rows, _) = render::transcript_lines(&state, width, &Theme::default());
+                assert!(rows.iter().any(|row| row.to_string().contains("café")));
+            }
+            let copy = clipboard::checked(&state, CopyTarget::Reply, &guard).unwrap();
+            assert_eq!(copy.as_str(), answer);
+        }
+    }
+}
+
 #[test]
 fn table_gap_and_paragraph_spacing_are_stable_across_every_stream_cut_and_reflow() {
     use crate::tui::theme::Theme;

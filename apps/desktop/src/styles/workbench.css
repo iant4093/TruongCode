@@ -6882,6 +6882,40 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
   font-size: 10.5px;
 }
 
+.palette-worktrees .palette-row {
+  cursor: pointer;
+}
+
+.palette-worktrees .palette-row.is-disabled {
+  cursor: default;
+}
+
+.palette-worktrees .palette-row > svg {
+  flex: none;
+}
+
+.palette-worktree-info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.palette-worktree-path {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.palette-worktrees .palette-row-meta {
+  max-width: 38%;
+  white-space: normal;
+}
+
 .palette-project-filter {
   max-width: min(168px, 30%);
   color: var(--text-primary);
@@ -6931,6 +6965,7 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
 }
 
 @media (max-width: 560px) {
+  .palette-worktree-action span,
   .palette-project-filter span,
   .palette-project-filter svg:last-child {
     display: none;
@@ -30140,7 +30175,7 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   overflow: hidden;
 }
 
-.workspace-dock-body[data-inspector-below] {
+.workspace-dock-body:is([data-inspector-below], [data-source-below]) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: var(--dock-top-height, 50%) auto minmax(0, 1fr);
@@ -30186,39 +30221,39 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
 
 /* A split can give Review less height than the compact window layout.
    Keep its filter, comment editor, and code in one reachable scroller. */
-.workspace-dock-body[data-inspector-below] > .review-panel { overflow-y: auto; }
+.workspace-dock-body:is([data-inspector-below], [data-source-below]) > .review-panel { overflow-y: auto; }
 
-.workspace-dock-body[data-inspector-below] .review-panel :is(.review-body, .review-diff-pane) {
+.workspace-dock-body:is([data-inspector-below], [data-source-below]) .review-panel :is(.review-body, .review-diff-pane) {
   flex: 1 0 auto;
   overflow: visible;
 }
 
-.workspace-dock-body[data-inspector-below] .review-groups {
+.workspace-dock-body:is([data-inspector-below], [data-source-below]) .review-groups {
   max-height: clamp(76px, calc(var(--dock-top-height, 340px) * 0.24), 152px);
   padding-block: 2px;
 }
 
-.workspace-dock-body[data-inspector-below] :is(.review-toolbar, .review-diff-head, .review-path-tools) {
+.workspace-dock-body:is([data-inspector-below], [data-source-below]) :is(.review-toolbar, .review-diff-head, .review-path-tools) {
   padding-block: 3px;
   row-gap: 2px;
 }
 
-.workspace-dock-body[data-inspector-below] .review-draft-notice {
+.workspace-dock-body:is([data-inspector-below], [data-source-below]) .review-draft-notice {
   position: sticky;
   bottom: 0;
   order: 1;
   z-index: 3;
 }
 
-.workspace-dock-body[data-inspector-below] > .review-panel:has(.review-draft-notice) {
+.workspace-dock-body:is([data-inspector-below], [data-source-below]) > .review-panel:has(.review-draft-notice) {
   scroll-padding-bottom: 42px;
 }
 
-.workspace-dock-body[data-inspector-below] .review-find-bar ~ .review-diff-pane .review-diff-head {
+.workspace-dock-body:is([data-inspector-below], [data-source-below]) .review-find-bar ~ .review-diff-pane .review-diff-head {
   top: 36px;
 }
 
-/* The optional lower Inspector is a separate region. Inactive panels
+/* An optional lower panel is a separate region. Inactive panels
    remain `hidden` and inert. */
 .dock-panel {
   display: flex;

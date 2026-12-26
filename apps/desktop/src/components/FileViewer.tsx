@@ -90,6 +90,7 @@ import {
   FolderTree,
   Loader2,
   Music2,
+  PanelBottomOpen,
   PanelRightOpen,
   RefreshCw,
   Search,
@@ -218,6 +219,7 @@ import { useFileViewerKeys, type ExpandedVideo } from '../lib/fileViewerKeys';
 import { FileTabsBar, type FileTabControls } from './FileTabsBar';
 import type { FilePosition } from '../lib/fileTabs';
 import { snapshotFile, snapshotLine, type FileSnapshot } from '../lib/fileSnapshot';
+import { useRoomBelowReview } from '../lib/workspaceDockOverlay';
 
 type MediaState =
   | { status: 'idle' }
@@ -272,6 +274,7 @@ export function FileViewer({
   onClose,
   onRetry,
   onKeepSource,
+  onKeepBelowReview,
   onSearchReference,
   onRefresh,
   watchEvent,
@@ -317,6 +320,7 @@ export function FileViewer({
   onClose: () => void;
   onRetry: () => void;
   onKeepSource?: (source: FileSnapshot) => void;
+  onKeepBelowReview?: (source: FileSnapshot) => void;
   onSearchReference?: (anchor: HTMLButtonElement) => void;
   /**
    * T83: re-read the open file in place (auto refresh or the Refresh button).
@@ -604,6 +608,27 @@ export function FileViewer({
   const snapshotReady = mode === 'source' && !!paths && !!onKeepSource;
   const snapshot = useMemo(() => snapshotReady && file ? snapshotFile(file, previewKind) : null,
     [snapshotReady, file, previewKind]);
+  const reviewRoom = useRoomBelowReview(!!snapshot && !!onKeepBelowReview);
+
+  function keepButton(keep?: (source: FileSnapshot) => void, below = false) {
+    if (!snapshot || !keep) return null;
+    return <button type="button" className={below ? 'icon-button file-keep-review' : 'icon-button file-keep-source'}
+      aria-label={below ? 'Keep source below Review' : 'Keep source beside chat'}
+      title={below ? 'Keep this read-only snapshot below Review' : 'Keep this read-only snapshot beside chat'}
+      disabled={viewerInert || commentOpen || !!request || !!outline.panel || !!definition.panel}
+      onClick={event => {
+        const panel = panelRef.current;
+        if (!panel || !windowVisible() || event.defaultPrevented || event.ctrlKey || event.metaKey ||
+            event.altKey || event.shiftKey || !panel.contains(event.currentTarget) ||
+            panel.closest('[hidden], [inert]') || getContextMenuRequest() || !copyCurrent() ||
+            panel.querySelector('[data-source-editor], .file-outline') ||
+            !panel.querySelector('.file-viewer-code')) return;
+        const line = snapshotLine(panel);
+        if (line !== null) keep({ file: snapshot, line });
+      }}>
+      {below ? <PanelBottomOpen size={14} aria-hidden="true" /> : <PanelRightOpen size={14} aria-hidden="true" />}
+    </button>;
+  }
   useLayoutEffect(() => {
     copySource.current = paths;
     setCopied(false);
@@ -1966,23 +1991,8 @@ export function FileViewer({
             {readerOutline.buttons}
             {outline.button}
             {definition.button}
-            {snapshot && onKeepSource && (
-              <button type="button" className="icon-button file-keep-source" aria-label="Keep source beside chat"
-                title="Keep this read-only snapshot beside chat"
-                disabled={viewerInert || commentOpen || !!request || !!outline.panel || !!definition.panel}
-                onClick={event => {
-                  const panel = panelRef.current;
-                  if (!panel || !windowVisible() || event.defaultPrevented || event.ctrlKey || event.metaKey ||
-                      event.altKey || event.shiftKey || !panel.contains(event.currentTarget) ||
-                      panel.closest('[hidden], [inert]') || getContextMenuRequest() || !copyCurrent() ||
-                      panel.querySelector('[data-source-editor], .file-outline') ||
-                      !panel.querySelector('.file-viewer-code')) return;
-                  const line = snapshotLine(panel);
-                  if (line !== null) onKeepSource({ file: snapshot, line });
-                }}>
-                <PanelRightOpen size={14} aria-hidden="true" />
-              </button>
-            )}
+            {reviewRoom && keepButton(onKeepBelowReview, true)}
+            {keepButton(onKeepSource)}
             {mode === 'source' && find.available && onWrapLinesChange && (
               <button type="button" className="icon-button file-wrap-toggle" aria-label="Wrap file lines"
                 aria-pressed={wrapLines} title={wrapLines ? 'Stop wrapping file lines' : 'Wrap file lines'}

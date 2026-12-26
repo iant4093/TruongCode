@@ -70,3 +70,58 @@ fn shell_rows_survive_full_startup_and_exit_on_a_text_sizing_terminal() {
 fn shell_rows_survive_mini_startup_and_exit_on_a_text_sizing_terminal() {
     check_shell_rows(&["mini"], 16, 60, "Ask or type /", "opencode mini");
 }
+
+#[test]
+fn late_width_reports_never_swallow_draft_text_paste_navigation_or_quit() {
+    for args in [&[][..], &["mini"][..]] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut command, _) = Pty::session_fixture(
+            root.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            None,
+        );
+        command
+            .env("TERM", "xterm-kitty")
+            .env("TERM_PROGRAM", "kitty");
+        let mut term = Pty::attach_with_size(command, false, geometry(30, 100));
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(30.try_into().unwrap(), 100.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        let prompt = if args.is_empty() {
+            "Ask opencode-rs"
+        } else {
+            "Ask or type /"
+        };
+        term.wait_for_draft_frame(prompt);
+        // Ratatui queues Show followed by MoveTo. Consume the CUP as
+        // well, even if the PTY separated them into different reads.
+        term.wait("H");
+        screen.wait(&mut term, &[prompt, "● ready"]);
+        let start = screen.parser.screen().cursor_position();
+
+        // Simulate a late response to an earlier program. The UI doesn't
+        // issue a query. Even a split reply must terminate before the
+        // next UTF-8 input, paste, or keyboard command.
+        term.send(b"\x1b[?2027;");
+        term.pump();
+        term.send(b"0$y");
+        term.send("👍🏽".as_bytes());
+        term.wait_for_draft_frame("🏽");
+        term.wait("H");
+        screen.parser.process(&term.bytes[screen.parsed..term.mark]);
+        screen.parsed = term.mark;
+        let end = screen.parser.screen().cursor_position();
+        assert_eq!(end, (start.0, start.1 + 2));
+        term.send(b"\x1b[?2031;2$y\x1b[200~WIDE_LIMIT\x1b[201~");
+        screen.wait(&mut term, &["WIDE_LIMIT"]);
+        term.send(b"\x1b[D!");
+        screen.check(&mut term, &["WIDE_LIMI!T"], &["2027;", "2031;"]);
+        term.shutdown();
+        assert!(!Pty::primary(&term.bytes).contains("WIDE_"));
+    }
+}

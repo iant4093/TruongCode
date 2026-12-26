@@ -341,3 +341,60 @@ fn pending_calls_respect_separate_runner_limits_and_never_publish_incomplete_inp
         assert!(!String::from_utf8(out).unwrap().contains(&id));
     }
 }
+
+#[test]
+fn failed_stream_flushes_only_eligible_parent_text_without_a_step_receipt() {
+    for (error, visible) in [
+        (
+            ProviderError::Transport {
+                message: "lost connection".into(),
+            },
+            true,
+        ),
+        (
+            ProviderError::Decode {
+                message: "invalid event".into(),
+            },
+            true,
+        ),
+        (ProviderError::SchemaEnforcementFailed, false),
+    ] {
+        let session_id = Uuid::new_v4();
+        let message_id = Uuid::new_v4();
+        let mut stream = Stream::new(session_id, false);
+        let mut out = Vec::new();
+        for event in [
+            AgentEvent::TextDelta {
+                session_id,
+                message_id,
+                delta: "fragment".into(),
+            },
+            AgentEvent::ReasoningDelta {
+                session_id,
+                message_id,
+                delta: "private reasoning".into(),
+            },
+            AgentEvent::TextDelta {
+                session_id: Uuid::new_v4(),
+                message_id,
+                delta: "private child".into(),
+            },
+        ] {
+            stream.handle(&mut out, &event).unwrap();
+        }
+        stream
+            .turn_failed(&mut out, &AgentError::Provider(error), false)
+            .unwrap();
+        let rows = records(&out);
+        assert_eq!(rows[0]["type"], "step_start");
+        assert_eq!(rows.len(), 2 + usize::from(visible));
+        if visible {
+            assert_eq!(rows[1]["type"], "text");
+            assert_eq!(rows[1]["part"]["text"], "fragment");
+        }
+        assert_eq!(rows.last().unwrap()["error"]["type"], "provider");
+        let raw = String::from_utf8(out).unwrap();
+        assert!(!raw.contains("private"));
+        assert_eq!(raw.contains("fragment"), visible);
+    }
+}

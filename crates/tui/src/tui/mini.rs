@@ -4,6 +4,7 @@
 mod footer;
 mod history;
 pub(super) mod quiet;
+pub(super) mod splash;
 pub(super) mod summary;
 
 #[cfg(test)]
@@ -24,6 +25,7 @@ use std::{
 use uuid::Uuid;
 
 pub(super) struct Surface {
+    pub(super) splash: splash::Splash,
     start: Uuid,
     workspace: PathBuf,
     replay_end: Option<(u64, usize)>,
@@ -57,6 +59,7 @@ impl Surface {
             return None;
         }
         Some(Self {
+            splash: splash::Splash::default(),
             start: state.session_id?,
             workspace: state.workspace_root.clone(),
             replay_end: Some((state.transcript_epoch, state.transcript.len())),
@@ -223,9 +226,11 @@ impl Surface {
         settled: bool,
         mouse: &mut bool,
         protect: impl Fn() -> Option<ProtectedValues>,
+        review: impl FnOnce() -> Option<splash::Review>,
     ) -> io::Result<bool> {
         let size = terminal.size()?;
         if !self.home(state) {
+            self.splash = splash::Splash::default();
             self.replay_end = None;
             self.editing = false;
             self.history.reset_cursor();
@@ -243,9 +248,15 @@ impl Surface {
             inline::begin(terminal)?;
             self.primary = true;
         }
-        self.paint(terminal.backend_mut(), state, settled, size, || {
-            protect().map(Protection::from)
-        })?;
+        let header = self.splash.entry(state, size, review);
+        self.paint(
+            terminal.backend_mut(),
+            state,
+            settled,
+            size,
+            &header,
+            || protect().map(Protection::from),
+        )?;
         Ok(true)
     }
 
@@ -255,6 +266,7 @@ impl Surface {
         state: &AppState,
         settled: bool,
         size: Size,
+        header: &str,
         protect: impl Fn() -> Option<Protection>,
     ) -> io::Result<()> {
         // A startup --prompt may already be running. The visible replay
@@ -277,7 +289,12 @@ impl Surface {
         let clear = self.clear_epoch.take() == Some(state.transcript_epoch)
             && self.primary
             && !self.resized(size);
-        if !clear && saved.is_empty() && !self.resized(size) && self.last.as_ref() == Some(&frame) {
+        if !clear
+            && header.is_empty()
+            && saved.is_empty()
+            && !self.resized(size)
+            && self.last.as_ref() == Some(&frame)
+        {
             return Ok(());
         }
         // One contiguous write prevents another worker's output and escape
@@ -285,7 +302,7 @@ impl Surface {
         // On a clear, erase from home instead of the old footer row.
         // Never purge the terminal's saved lines or rewind history.
         let home = if clear { "\x1b[H" } else { "" };
-        let text = [home, inline::ERASE, &saved, &frame].concat();
+        let text = [home, inline::ERASE, header, &saved, &frame].concat();
         output.write_all(text.as_bytes())?;
         output.flush()?;
         self.last = Some(frame);

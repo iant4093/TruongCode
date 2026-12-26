@@ -3,12 +3,35 @@ import { moveDivider, splitSpace, stepDivider, topPixels } from '../lib/dockSpli
 import {
   CLOSED_WORKSPACE_DOCK, closeWorkspaceDock, closeWorkspaceDockTab, closeWorkspaceDockTabs, dockTabOpen,
   inspectorVisible, openWorkspaceDockTab, recordChatDock, restoreChatDock, revealInspector, setInspectorSplit,
-  setWorkspaceDockExpanded, toggleWorkspaceDock,
+  keepBelowReview, setWorkspaceDockExpanded, sourceBelowReview, toggleWorkspaceDock,
 } from '../lib/workspaceDock';
 
 const files = openWorkspaceDockTab(CLOSED_WORKSPACE_DOCK, 'files');
 const split = setInspectorSplit(files, true);
 const review = openWorkspaceDockTab(split, 'review');
+
+it('retains one read-only source only below an unexpanded Review and never in preferences', () => {
+  const primary = setInspectorSplit(review, false);
+  const pair = keepBelowReview(primary);
+  expect(sourceBelowReview(pair)).toBe(true);
+  expect(inspectorVisible(pair)).toBe(false);
+  expect(setInspectorSplit(pair, true)).toBe(pair);
+  expect(closeWorkspaceDockTab(pair, 'inspector')).toBe(pair);
+  expect(closeWorkspaceDockTab(pair, 'files')).toEqual(primary);
+  expect(closeWorkspaceDockTabs(pair, ['files', 'inspector'])).toEqual(primary);
+  expect(closeWorkspaceDockTab(pair, 'review')).toEqual(closeWorkspaceDock(primary));
+  for (const state of [review, files, split, openWorkspaceDockTab(pair, 'browser'), revealInspector(pair),
+    setWorkspaceDockExpanded(pair, true), closeWorkspaceDock(pair)]) {
+    expect(sourceBelowReview(state)).toBe(false);
+    expect(keepBelowReview(state)).toBe(state);
+  }
+  const owner = { workspace: '/example', session: 'chat' };
+  expect(restoreChatDock(recordChatDock([], owner, pair), owner)).toEqual(primary);
+  expect(splitSpace(1101, 511, true)).toBeNull();
+  const size = splitSpace(1101, 512, true)!;
+  expect(size).toEqual({ min: 224, max: 272, available: 482 });
+  expect(stepDivider(size, 250, 'End', false)).toBe(size.available - 210);
+});
 
 it('supports one transient lower Inspector with either primary and no duplicate Inspector tab', () => {
   expect(inspectorVisible(split)).toBe(true);

@@ -1,4 +1,4 @@
-import { Wrench, X } from 'lucide-react';
+import { FileText, Wrench, X } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   DEFAULT_TOP_SHARE, DOCK_DIVIDER_HEIGHT, moveDivider, stepDivider, topPixels, type SplitSpace,
@@ -8,6 +8,7 @@ import { getContextMenuRequest } from './ContextMenu';
 
 interface Props {
   primary: 'files' | 'review';
+  source?: boolean;
   space: SplitSpace;
   scale: number;
   onClose: () => void;
@@ -21,13 +22,15 @@ function available(handle: HTMLElement) {
 
 /** Resize locally so pointer movement never rerenders the conversation or
  * issues a panel action. Only a completed gesture updates the split ratio. */
-export function DockSplit({ primary, space, scale, onClose }: Props) {
+export function DockSplit({ primary, space, scale, source = false, onClose }: Props) {
   const handle = useRef<HTMLDivElement>(null);
   const cancel = useRef<(() => void) | null>(null);
   const [share, setShare] = useState(DEFAULT_TOP_SHARE);
   const [preview, setPreview] = useState<number | null>(null);
   const top = topPixels(space, preview ?? share * space.available);
   const label = WORKSPACE_DOCK_TAB_LABELS[primary];
+  const lower = source ? 'Source snapshot' : 'Inspector';
+  const Icon = source ? FileText : Wrench;
 
   useLayoutEffect(() => {
     const host = handle.current?.closest<HTMLElement>('.workspace-dock-body');
@@ -93,9 +96,9 @@ export function DockSplit({ primary, space, scale, onClose }: Props) {
 
   return <div className="dock-split-head" data-dock-split-head style={{ height: DOCK_DIVIDER_HEIGHT }}>
     <div ref={handle} className="dock-split-grip" role="separator" tabIndex={0}
-      aria-label={'Resize ' + label + ' and Inspector'} aria-controls={'dock-panel-' + primary}
+      aria-label={'Resize ' + label + ' and ' + lower} aria-controls={'dock-panel-' + primary}
       aria-orientation="horizontal" aria-valuemin={space.min} aria-valuemax={space.max}
-      aria-valuenow={top} aria-valuetext={label + ' ' + top + ' pixels, Inspector ' + (space.available - top) + ' pixels'}
+      aria-valuenow={top} aria-valuetext={label + ' ' + top + ' pixels, ' + lower + ' ' + (space.available - top) + ' pixels'}
       title="Drag to resize · ↑/↓ resize, Home/End min/max · Enter or double-click to reset"
       data-dragging={preview !== null || undefined}
       onPointerDown={start} onBlur={() => cancel.current?.()}
@@ -113,9 +116,9 @@ export function DockSplit({ primary, space, scale, onClose }: Props) {
         event.stopPropagation();
         setShare(event.key === 'Enter' ? DEFAULT_TOP_SHARE : next / space.available);
       }}>
-      <Wrench size={13} aria-hidden="true" /> Inspector
+      <Icon size={13} aria-hidden="true" /> {lower}
     </div>
-    <button type="button" className="icon-button" aria-label="Close lower Inspector" title="Close lower Inspector"
+    <button type="button" className="icon-button" aria-label={'Close lower ' + lower} title={'Close lower ' + lower}
       onClick={onClose}><X size={14} aria-hidden="true" /></button>
   </div>;
 }

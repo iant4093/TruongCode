@@ -4052,3 +4052,105 @@ async fn skip_existing_import_compares_the_complete_normalized_history_not_sourc
     assert!(!incomplete.to_string().contains("changed tool result"));
     assert_eq!(repo.load_messages(source.id).unwrap(), original);
 }
+
+#[tokio::test]
+async fn bundled_model_ids_do_not_send_direct_choices_to_a_gateway() {
+    let env = CliEnv::new();
+    for (provider, bare, gateway) in [
+        ("openai", "gpt-6.3-astra", "openrouter"),
+        ("google", "gemini-4-neon", "openrouter"),
+        ("meta", "muse-ember-1.1", "vercel"),
+        ("mistral", "mistral-large-4", "vercel"),
+    ] {
+        let shadow = format!("{provider}/{bare}");
+        for (selected, expected) in [
+            (provider, bare.to_owned()),
+            (gateway, format!("{gateway}/{shadow}")),
+        ] {
+            let out = env
+                .command(&["models", "--ids", "--provider", selected])
+                .env_remove("OPENCODE_RS_MODELS")
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let ids = stdout_of(&out);
+            assert!(
+                ids.lines().any(|s| s == expected),
+                "{selected} needs {expected}"
+            );
+            assert!(!ids.lines().any(|s| s == shadow));
+        }
+    }
+}
+
+#[tokio::test]
+async fn model_ids_omit_unusable_routes_without_rewriting_literals_or_echoing_unsafe_names() {
+    let env = CliEnv::new();
+    let provider = |name: &str| {
+        format!(
+            r#"
+[[providers]]
+id="{name}"
+kind="anthropic"
+base_url="http://127.0.0.1:1"
+api_key_env="TEST_API_KEY"
+"#
+        )
+    };
+    let mut catalog = [
+        provider("local"),
+        provider("ambiguous"),
+        provider("ambiguous"),
+    ]
+    .concat();
+    for (name, id) in [
+        ("local", "ordinary"),
+        ("local", "ordinary#high"),
+        ("local", r"PRIVATE\u001bunsafe"),
+        ("local", "PRIVATE_DUPLICATE"),
+        ("local", "PRIVATE_DUPLICATE"),
+        ("ambiguous", "PRIVATE_PROVIDER"),
+        ("missing", "PRIVATE_MISSING"),
+    ] {
+        catalog.push_str(&format!(
+            r#"
+[[models]]
+provider="{name}"
+id="{id}"
+context_window=4096
+max_output=512
+"#
+        ));
+    }
+    // A retired literal still shadows an active qualified name during
+    // explicit resolution, even when its provider is filtered from the list.
+    catalog.push_str(&provider("older"));
+    catalog.push_str(
+        r#"
+[[models]]
+provider="older"
+id="local/ordinary"
+context_window=4096
+max_output=512
+retired_replacement="ordinary"
+"#,
+    );
+    std::fs::write(&env.models_path, &catalog).unwrap();
+    for (args, skipped) in [
+        (vec!["models", "--ids"], 5),
+        (vec!["models", "--ids", "--provider", "local"], 3),
+    ] {
+        let out = env.run(&args, &[]).await;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(stdout_of(&out), "ordinary\nordinary#high\n");
+        let err = stderr_of(&out);
+        assert_eq!(err.lines().count(), 1);
+        assert!(err.contains(&format!("Skipped {skipped} model entries")));
+        assert!(!err.contains("PRIVATE") && !err.contains('\x1b'));
+    }
+    let json = env
+        .run_json(&["models", "--json", "--provider", "local"], &[])
+        .await;
+    assert_eq!(json["models"].as_array().unwrap().len(), 5);
+}

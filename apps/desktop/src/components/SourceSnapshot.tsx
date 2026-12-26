@@ -18,6 +18,7 @@ export interface SnapshotFindHandle {
 
 export interface SnapshotProps {
   files?: DockFiles;
+  belowReview?: boolean;
   snapshot: FileSnapshot;
   keymap: EffectiveKeymap;
   findRef: RefObject<SnapshotFindHandle | null>;
@@ -28,7 +29,7 @@ export interface SnapshotProps {
 
 /** Inert text only. The tree and the live viewer (including its stat poll,
  * definition shortcuts and quote actions) are both unmounted while reading. */
-export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showTree, reopen }: SnapshotProps) {
+export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showTree, reopen, belowReview }: SnapshotProps) {
   const panel = useRef<HTMLElement>(null);
   const [wrap, setWrap] = useState(true);
   const [line, setLine] = useState<string | null>(null);
@@ -79,8 +80,9 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
     }
   }, [snapshot]);
 
-  return <section ref={panel} className="dock-panel source-snapshot" id="dock-panel-files" role="tabpanel"
-    aria-labelledby="dock-tab-files" data-dock-panel="files" data-source-snapshot
+  return <section ref={panel} className="dock-panel source-snapshot" id="dock-panel-files"
+    role={belowReview ? 'region' : 'tabpanel'} aria-label={belowReview ? 'Source snapshot' : undefined}
+    aria-labelledby={belowReview ? undefined : 'dock-tab-files'} data-dock-panel="files" data-source-snapshot
     onKeyDown={event => {
       const key = event.nativeEvent;
       if (event.defaultPrevented || composing.current || key.isComposing || key.keyCode === 229 ||
@@ -108,11 +110,11 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
         event.stopPropagation();
       }
     }}>
-    {files && <DockFileTabs {...files} />}
+    {!belowReview && files && <DockFileTabs {...files} />}
     <header className="source-snapshot-tools">
-      <button type="button" className="icon-button" aria-label="Show file tree"
+      {!belowReview && <button type="button" className="icon-button" aria-label="Show file tree"
         title="Show file tree and reveal this file if listed"
-        onClick={() => { if (current()) showTree(); }}><FolderTree size={15} aria-hidden="true" /></button>
+        onClick={() => { if (current()) showTree(); }}><FolderTree size={15} aria-hidden="true" /></button>}
       <div className="source-snapshot-title">
         <strong className="mono" dir="auto" title={snapshot.file.path}>{snapshot.file.path}</strong>
         <span>Read-only snapshot</span>

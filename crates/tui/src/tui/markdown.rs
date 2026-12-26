@@ -499,15 +499,45 @@ fn flush_plain(spans: &mut Vec<Span<'static>>, plain: &mut String, base: Style) 
     }
 }
 
+// Only complete double-quoted phrases in ordinary prose. A backslash
+// before an apostrophe can be a real Windows path separator. Never consume
+// a path's last separator or reinterpret Markdown inside a phrase. Each
+// lookahead stops at the next backslash or earlier.
+fn quoted_phrase(chars: &[char], at: usize) -> Option<usize> {
+    if chars.get(at + 1) != Some(&'"') || (at > 0 && !chars[at - 1].is_whitespace()) {
+        return None;
+    }
+    let start = at + 2;
+    let end = start
+        + chars[start..].iter().position(|&c| {
+            matches!(
+                c,
+                '"' | '\\' | '/' | '`' | '$' | '*' | '~' | '[' | ']' | '<' | '>'
+            )
+        })?;
+    (chars[end] == '\\'
+        && chars.get(end + 1) == Some(&'"')
+        && chars
+            .get(end + 2)
+            .is_none_or(|&c| c.is_whitespace() || ".,;:!?…。！？".contains(c)))
+    .then_some(end)
+}
+
 /// Parse the inline Markdown subset (code, bold, italic, strikethrough, links)
 /// into styled spans. Unmatched markers stay literal.
 pub fn inline_spans(text: &str, base: Style, theme: &Theme) -> Vec<Span<'static>> {
+    inline_body(text, base, theme, true)
+}
+
+fn inline_body(text: &str, base: Style, theme: &Theme, mut prose: bool) -> Vec<Span<'static>> {
     let chars: Vec<char> = text.chars().collect();
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut plain = String::new();
+    let mut brackets = 0usize;
     let mut index = 0usize;
     while index < chars.len() {
         let ch = chars[index];
+        let quotes = prose && brackets == 0;
         if matches!(ch, '$' | '\\') {
             if let Some((next, formula)) = math::inline(&chars, index) {
                 flush_plain(&mut spans, &mut plain, base);
@@ -515,9 +545,24 @@ pub fn inline_spans(text: &str, base: Style, theme: &Theme) -> Vec<Span<'static>
                 index = next;
                 continue;
             }
+            // A construct may be incomplete while streaming. Keep its
+            // unparsed tail literal until the next complete render.
+            if ch == '$' || matches!(chars.get(index + 1), Some('(' | '[')) {
+                prose = false;
+            } else if quotes {
+                if let Some(close) = quoted_phrase(&chars, index) {
+                    plain.extend(&chars[index + 1..close]);
+                    plain.push(chars[close + 1]);
+                    index = close + 2;
+                    continue;
+                }
+            }
         }
         if ch == '`' {
             if let Some(close) = find_char(&chars, index + 1, '`') {
+                if close == index + 1 {
+                    prose = false;
+                }
                 flush_plain(&mut spans, &mut plain, base);
                 let content: String = chars[index + 1..close].iter().collect();
                 spans.push(Span::styled(
@@ -530,15 +575,17 @@ pub fn inline_spans(text: &str, base: Style, theme: &Theme) -> Vec<Span<'static>
                 index = close + 1;
                 continue;
             }
+            prose = false;
         } else if ch == '*' {
             if index + 1 < chars.len() && chars[index + 1] == '*' {
                 if let Some(close) = find_pair(&chars, index + 2, '*') {
                     flush_plain(&mut spans, &mut plain, base);
                     let inner: String = chars[index + 2..close].iter().collect();
-                    spans.extend(inline_spans(
+                    spans.extend(inline_body(
                         &inner,
                         base.add_modifier(Modifier::BOLD),
                         theme,
+                        quotes,
                     ));
                     index = close + 2;
                     continue;
@@ -547,10 +594,11 @@ pub fn inline_spans(text: &str, base: Style, theme: &Theme) -> Vec<Span<'static>
                 if close > index + 1 {
                     flush_plain(&mut spans, &mut plain, base);
                     let inner: String = chars[index + 1..close].iter().collect();
-                    spans.extend(inline_spans(
+                    spans.extend(inline_body(
                         &inner,
                         base.add_modifier(Modifier::ITALIC),
                         theme,
+                        quotes,
                     ));
                     index = close + 1;
                     continue;
@@ -562,17 +610,15 @@ pub fn inline_spans(text: &str, base: Style, theme: &Theme) -> Vec<Span<'static>
                 let inner: String = chars[index + 2..close].iter().collect();
                 // Apply the outer deletion last. Code and links choose
                 // their own colors and can replace inherited modifiers.
-                spans.extend(
-                    inline_spans(&inner, base, theme)
-                        .into_iter()
-                        .map(|mut span| {
-                            span.style = span
-                                .style
-                                .fg(theme.muted)
-                                .add_modifier(Modifier::CROSSED_OUT);
-                            span
-                        }),
-                );
+                spans.extend(inline_body(&inner, base, theme, quotes).into_iter().map(
+                    |mut span| {
+                        span.style = span
+                            .style
+                            .fg(theme.muted)
+                            .add_modifier(Modifier::CROSSED_OUT);
+                        span
+                    },
+                ));
                 index = close + 2;
                 continue;
             }
@@ -585,7 +631,7 @@ pub fn inline_spans(text: &str, base: Style, theme: &Theme) -> Vec<Span<'static>
                         let url: String = chars[label_end + 2..url_end].iter().collect();
                         let label_style =
                             base.fg(theme.secondary).add_modifier(Modifier::UNDERLINED);
-                        spans.extend(inline_spans(&label, label_style, theme));
+                        spans.extend(inline_body(&label, label_style, theme, false));
                         if !url.is_empty() {
                             spans.push(Span::styled(
                                 format!(" ({url})"),
@@ -596,6 +642,12 @@ pub fn inline_spans(text: &str, base: Style, theme: &Theme) -> Vec<Span<'static>
                         continue;
                     }
                 }
+            }
+            brackets += 1;
+        } else if ch == ']' {
+            brackets = brackets.saturating_sub(1);
+            if matches!(chars.get(index + 1), Some('(' | ':')) {
+                prose = false;
             }
         }
         plain.push(ch);
@@ -1283,6 +1335,61 @@ mod tests {
         assert!(lines.len() >= 4);
         assert!(lines.iter().all(|line| line.width() <= 12));
         assert_eq!(lines.iter().map(plain).collect::<String>(), token);
+    }
+
+    #[test]
+    fn escaped_prose_quotes_leave_code_math_paths_and_link_material_literal() {
+        let theme = Theme::default();
+        let line = |src: &str| Line::from(inline_spans(src, theme.base(), &theme)).to_string();
+        for (src, expected) in [
+            (
+                r#"[shell] hello-again \"prune\"."#,
+                r#"[shell] hello-again "prune"."#,
+            ),
+            (r#"\"é界\" and \"☕ café\""#, r#""é界" and "☕ café""#),
+            (r#"**\"alpha\"** ~~\"beta\"~~"#, r#""alpha" "beta""#),
+            (r#"`\"literal\"` and \"read\""#, r#"\"literal\" and "read""#),
+            (
+                r#"[say \"no\" now](https://example.com/\"slug\")"#,
+                r#"say \"no\" now (https://example.com/\"slug\")"#,
+            ),
+        ] {
+            assert_eq!(line(src), expected, "{src}");
+            assert_eq!(search_text(src, false), expected);
+            assert_eq!(search_text(src, true), src);
+        }
+        for src in [
+            r#"C:\Windows\foo\" "#,
+            r#"open "C:\Program Files\Tools\" or "\\host\share\" now"#,
+            r#"\\?\C:\path\" next"#,
+            r#"\"C:\Users\alice\""#,
+            r#"\"in progress"#,
+            r#"\\\"literal\\\" and \\"double\\""#,
+            r#"https://example.com/\"page\""#,
+            r#"\"a/b\""#,
+            r#"[node \"quoted\" here] \~~literal~~"#,
+            r#"\'path\'"#,
+            r#"`unfinished \"code\" here"#,
+            r#"[ref]: https://example.com \"label\""#,
+            r#"[label](https://example.com \"incomplete\""#,
+            r#"$x \"unknown\" y$"#,
+            r#"\(x \"unsupported\" y\)"#,
+        ] {
+            assert_eq!(search_text(src, true), src);
+            assert_eq!(line(src), src);
+            assert_eq!(search_text(src, false), src);
+        }
+        assert_eq!(line(r#"$x^2$ \"text\""#), "x² \"text\"");
+        let fence = "```\n\\\"code\\\"\n```";
+        assert!(search_text(fence, false).contains(r#"\"code\""#));
+        assert_eq!(search_text(fence, true), fence);
+        let reference = r#"[book][ref] beside \"text\".
+
+[ref]: https://example.com/book"#;
+        assert_eq!(
+            search_text(reference, false).trim(),
+            r#"book (https://example.com/book) beside "text"."#
+        );
     }
 
     #[test]

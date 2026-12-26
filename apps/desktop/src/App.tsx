@@ -600,6 +600,7 @@ import {
   dockTriggerLabel,
   initialWorkspaceDockState,
   inspectorVisible,
+  keepBelowReview,
   openWorkspaceDockTab,
   readChatDocks,
   recordChatDock,
@@ -607,6 +608,7 @@ import {
   revealInspector,
   setInspectorSplit,
   setWorkspaceDockExpanded,
+  sourceBelowReview,
   toggleWorkspaceDock,
   writeChatDocks,
   writeWorkspaceDockTab,
@@ -614,7 +616,7 @@ import {
   type WorkspaceDockState,
   type WorkspaceDockTab,
 } from './lib/workspaceDock';
-import { availableBehindDock, dockCoversWorkbench, useCoveredWorkbench } from './lib/workspaceDockOverlay';
+import { availableBehindDock, dockCoversWorkbench, roomBelowReview, useCoveredWorkbench } from './lib/workspaceDockOverlay';
 import {
   createWorkspaceWatchScheduler,
   parseWorkspaceFilesChangedEvent,
@@ -649,6 +651,7 @@ import {
 } from './lib/navigationHistory';
 import { paletteCommands, type PaletteCommandId, type PaletteMode } from './lib/palette';
 import type { PaletteInventory } from './lib/paletteProject';
+import type { PaletteCheckouts } from './lib/paletteWorktrees';
 import { quickScopeRows } from './lib/quickSwitch';
 import { closedSearchRows, sameClosedHit, type ClosedHit, type ClosedSearch } from './lib/closedTabs';
 import {
@@ -3285,9 +3288,15 @@ export function App() {
         next.preferences.openTabs.some((tab) => tab.id === row.tabId && tab.sessionId === row.id));
       if (waiting.length !== next.backgroundTabs.length) next = { ...next, backgroundTabs: waiting };
     }
-    if ((dockSource(next) || next.treePosition) && (!dockTabOpen(next.workspaceDock, 'files') || next.fileViewerOpen ||
+    const reviewSnapshot = sourceBelowReview(next.workspaceDock);
+    if (reviewSource.current && (!next.fileViewerOpen || !sameFileOwner(previous, next) ||
+        previous.board.agent !== next.board.agent || previous.board.mode !== next.board.mode ||
+        reviewSource.current.dataset.reviewSourcePath !== next.fileViewerPath)) reviewSource.current = null;
+    if (reviewSnapshot && !next.sourceSnapshot) next = retireSnapshot(next);
+    if ((dockSource(next) || next.treePosition) && ((!dockTabOpen(next.workspaceDock, 'files') && !reviewSnapshot) || next.fileViewerOpen ||
         next.quickOpenOpen || next.paletteOpen || !snapshotAllowed(next) || streamDocumentHidden() ||
         !sameFileOwner(previous, next) || previous.board.agent !== next.board.agent ||
+        (reviewSnapshot && previous.board.mode !== next.board.mode) ||
         previous.preferences.rememberChatPanels !== next.preferences.rememberChatPanels)) {
       next = dockSource(next) ? retireSnapshot(next) : { ...next, treePosition: undefined };
     }
@@ -3918,6 +3927,7 @@ export function App() {
   const findCursor = useRef<{ anchor: boolean; previous?: FindPoint } | null>(null);
   const quickOpenReturnFocusRef = useRef<HTMLElement | null>(null);
   const fileViewerReturnFocusRef = useRef<HTMLElement | null>(null);
+  const reviewSource = useRef<HTMLElement | null>(null);
   const panelOrigins = useRef<Partial<Record<Panel, PanelOrigin>>>({});
   const reviewTriggerRef = useRef<HTMLButtonElement | null>(null);
   const browserTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -12286,13 +12296,46 @@ export function App() {
     if (worktreeSwitchBlocked() || cur.worktreesLoading || cur.worktreesError ||
         cur.worktrees !== state.worktrees || !worktreesForWorkspace(cur.worktrees, cur.board.workspacePath) ||
         !cur.worktrees?.worktrees.some((row) => row.path === path && !row.is_current && !row.prunable)) return;
-    const intent = checkoutIntent(cur);
-    checkoutReading.current++;
     closeWorktreeMenu();
     closeProjectMenu();
+    openSelectedCheckout(path);
+  }
+
+  function openSelectedCheckout(path: string) {
+    const intent = checkoutIntent(ref.current);
+    checkoutReading.current++;
     void submitWorkspace(path).then((opened) => {
       if (opened) void rememberCheckout(intent, path);
     });
+  }
+
+  function paletteCheckoutActions(): PaletteCheckouts | undefined {
+    function current() {
+      const cur = ref.current;
+      return cur.paletteOpen && (cur.paletteMode === 'quick' || cur.paletteMode === 'projects') &&
+        cur.paletteMode === state.paletteMode && cur.composerOwner === state.composerOwner &&
+        cur.projectNames === state.projectNames && cur.overview === state.overview &&
+        !cur.overviewLoading && !cur.overviewError && sameSetupDraft(state, cur.board) &&
+        cur.board.workspacePath === state.board.workspacePath && !cur.board.busy && !cur.board.cancelling &&
+        !cur.worktreeMenuAnchor && !cur.pendingDelete && !cur.questions.pending.length &&
+        !cur.secretRequests.pending.length && !cur.permissionPending && !cur.attachmentRead &&
+        !navigationLocked(cur) && !worktreeSwitchBlocked();
+    }
+    if (!current()) return;
+    return {
+      owner: state.composerOwner,
+      async list() {
+        if (document.hidden || !current()) return null;
+        const list = await listWorktrees();
+        return !document.hidden && current() ? list : null;
+      },
+      open(path) {
+        if (document.hidden || !current()) return false;
+        closePalette(false);
+        openSelectedCheckout(path);
+        return true;
+      },
+    };
   }
 
   function handleOpenWorktreesFromMenu() {
@@ -15757,16 +15800,17 @@ export function App() {
     }
   }
 
-  function closeFileViewer(restoreFocus = true, snapshot?: FileSnapshot, position?: TreePosition) {
+  function closeFileViewer(restoreFocus = true, snapshot?: FileSnapshot, position?: TreePosition, belowReview = false) {
     if (!ref.current.fileViewerOpen || editingSourceComment()) return;
     watchSchedulerRef.current?.cancelViewer();
     fileViewerRequestRef.current += 1;
     const anchor = fileViewerReturnFocusRef.current;
     fileViewerReturnFocusRef.current = null;
-    if (snapshot || position?.jump) rememberPanel('dock', anchor);
+    if ((snapshot && !belowReview) || position?.jump) rememberPanel('dock', anchor);
     update((s) => ({
       ...s,
-      ...(snapshot ? { sourceSnapshot: snapshot, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files') } : {}),
+      ...(snapshot ? { sourceSnapshot: snapshot, workspaceDock: belowReview
+        ? keepBelowReview(s.workspaceDock) : openWorkspaceDockTab(s.workspaceDock, 'files') } : {}),
       ...(position?.jump ? {
         sourceSnapshot: undefined, sourceRead: undefined, treePosition: position,
         filesWatchTick: position.jump.tick, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files'),
@@ -18885,7 +18929,8 @@ export function App() {
     // The source owns its own Find. The active Files tab and multi-key
     // shortcuts arrive here, outside the snapshot's local key handler.
     if (cur.sourceSnapshot && event.target instanceof HTMLElement &&
-        event.target.closest('[data-source-snapshot], [data-dock-tab-button="files"]')) {
+        (event.target.closest('[data-source-snapshot], [data-dock-tab-button="files"]') ||
+          (sourceBelowReview(cur.workspaceDock) && event.target.closest('[data-dock-split-head]')))) {
       const search = snapshotFind.current;
       const local = search?.snapshot === cur.sourceSnapshot ? search : null;
       if (action === 'findInSession') {
@@ -19017,6 +19062,10 @@ export function App() {
       if (action === 'closeTab' && terminalChrome) {
         onCloseTerminalPanelStable();
         if (cur.terminalOpen) panelClosedAt.current = performance.now();
+      } else if (action === 'closeTab' && sourceBelowReview(cur.workspaceDock) && event.target instanceof Element &&
+          event.target.closest('[data-source-snapshot], [data-dock-split-head]')) {
+        closeReviewSnapshot();
+        panelClosedAt.current = performance.now();
       } else if (action === 'closeTab' && cur.workspaceDock.split && event.target instanceof Element &&
           event.target.closest('[data-dock-panel="inspector"], [data-dock-split-head]')) {
         closeInspector();
@@ -20409,26 +20458,44 @@ export function App() {
     }
   }
 
-  function keepSource(snapshot: FileSnapshot) {
+  // A viewer opened via another surface, switched to a sibling file, or
+  // orphaned by a Review refresh cannot borrow the original diff's control.
+  function reviewSourceOrigin(s: AppState) {
+    const dock = s.workspaceDock;
+    const anchor = fileViewerReturnFocusRef.current;
+    return dockTabOpen(dock, 'review') && !dock.expanded && !dock.split && !dock.sourceBelow &&
+      !!anchor?.isConnected && anchor === reviewSource.current && anchor.dataset.reviewSourcePath === s.fileViewerPath &&
+      !!anchor.closest('#dock-panel-review:not([hidden])');
+  }
+
+  function keepSource(snapshot: FileSnapshot, belowReview = false) {
     const cur = ref.current;
     const file = cur.fileViewerFile;
+    if (belowReview && (cur.workspaceDock !== state.workspaceDock || !reviewSourceOrigin(cur) ||
+        cur.board.agent !== state.board.agent || !roomBelowReview())) return;
     if (!file || !currentFileLink() || !snapshotAllowed(cur) || cur.fileViewerDiagnosticWorkspace ||
         file.path !== snapshot.file.path || file.content !== snapshot.file.content ||
         file.size !== snapshot.file.size || file.mtime_ms !== snapshot.file.mtime_ms ||
         getContextMenuRequest() || streamDocumentHidden() ||
-        dockCoversWorkbench(openWorkspaceDockTab(cur.workspaceDock, 'files')) || reviewCommentBlocksFiles()) return;
+        dockCoversWorkbench(openWorkspaceDockTab(cur.workspaceDock, 'files')) ||
+        (!belowReview && reviewCommentBlocksFiles())) return;
     if (changedSources.current.has(file)) {
       pushToast('info', 'Refresh the file before keeping a snapshot.');
       return;
     }
-    closeFileViewer(false, snapshot);
+    closeFileViewer(false, snapshot, undefined, belowReview);
+  }
+
+  function closeReviewSnapshot() {
+    update(s => sourceBelowReview(s.workspaceDock) && s.sourceSnapshot === state.sourceSnapshot ? retireSnapshot(s) : s);
   }
 
   function activeFileDock() {
     const cur = ref.current;
     return dockSource(cur) === dockSource(state) && snapshotAllowed(cur) && cur.board.agent === state.board.agent &&
       cur.preferences.keymapOverrides === state.preferences.keymapOverrides && sameFileOwner(cur, state) &&
-      dockTabOpen(cur.workspaceDock, 'files') && workbenchInputAvailable(cur.findOpen ? { ...cur, findOpen: false } : cur) &&
+      (dockTabOpen(cur.workspaceDock, 'files') || sourceBelowReview(cur.workspaceDock)) &&
+      workbenchInputAvailable(cur.findOpen ? { ...cur, findOpen: false } : cur) &&
       !streamDocumentHidden() && !getContextMenuRequest() && !document.querySelector('[aria-modal="true"], dialog[open]');
   }
   function activeSnapshot() {
@@ -20436,6 +20503,7 @@ export function App() {
   }
   function showSnapshotTarget(line?: number) {
     if (!dockSource(state) || !activeFileDock() || dockCoversWorkbench(ref.current.workspaceDock)) return;
+    if (sourceBelowReview(ref.current.workspaceDock) && (line === undefined || reviewCommentBlocksFiles())) return;
     if (line !== undefined) {
       const path = state.sourceSnapshot?.file.path ?? state.sourceRead?.path;
       if (!path) return;
@@ -21297,6 +21365,8 @@ export function App() {
           return;
         }
         fileViewerReturnFocusRef.current = anchor;
+        reviewSource.current = anchor.dataset.reviewSourcePath === target.path &&
+          anchor.closest('#dock-panel-review') ? anchor : null;
         const search = referenceQuery(target, anchor, origin.workspacePath);
         void loadFileViewer(target.path, target.line, undefined, { ...target, search });
       },
@@ -24175,6 +24245,11 @@ export function App() {
         reviewHasFocusTarget={!!state.reviewChange || !!state.reviewFile || !!reviewCommentRequest}
         inspectorHasFocusTarget={!!state.planJump || !!state.diffJump}
         inspectorReady={hasSelectedTool}
+        sourceBelow={sourceBelowReview(state.workspaceDock)}
+        onSourceClose={closeReviewSnapshot}
+        sourcePanel={state.sourceSnapshot && <SourceSnapshot snapshot={state.sourceSnapshot} files={dockFiles}
+          belowReview={sourceBelowReview(state.workspaceDock)} keymap={currentKeymap} findRef={snapshotFind}
+          active={activeSnapshot} showTree={() => showSnapshotTarget()} reopen={showSnapshotTarget} />}
         split={state.workspaceDock.split}
         splitOwner={panelScope}
         splitDisabled={(filesDockActive || reviewDockActive) && !state.workspaceDock.split && !canSplitDock(state)}
@@ -24201,9 +24276,7 @@ export function App() {
         onTabChange={handleDockTabChange}
         onClose={() => closeDock(true)}
       >
-        {state.sourceSnapshot ? <SourceSnapshot snapshot={state.sourceSnapshot} files={dockFiles}
-          keymap={currentKeymap} findRef={snapshotFind} active={activeSnapshot}
-          showTree={() => showSnapshotTarget()} reopen={showSnapshotTarget} /> : state.sourceRead ?
+        {state.sourceSnapshot ? null : state.sourceRead ?
           (dockFiles && <DockReadPanel files={dockFiles} read={state.sourceRead}
             showTree={() => showSnapshotTarget()} viewer={() => showSnapshotTarget(1)} />) : <FilesPanel
           key={dockScope && 'files-' + dockScope}
@@ -24614,6 +24687,7 @@ export function App() {
               initialHeading={state.fileViewerHeading?.file ? state.fileViewerHeading.heading : undefined}
               currentFile={currentFileLink}
               onKeepSource={snapshotAllowed(state) && !state.fileViewerDiagnosticWorkspace ? keepSource : undefined}
+              onKeepBelowReview={reviewSourceOrigin(state) ? (source) => keepSource(source, true) : undefined}
               findLocations={workspaceFileLocations}
               onOpenDefinition={({ file, line, column }) => {
                 if (!currentFileLink() || editingSourceComment()) return;
@@ -25175,6 +25249,7 @@ export function App() {
           onOpenHistory={pickHistory}
           archived={paletteSessions.archived}
           projects={paletteProjects}
+          checkouts={paletteCheckoutActions()}
           projectBlocked={board.busy ? 'Finish the current turn' : navigationLocked(state) ? 'Workspace in use' : undefined}
           inventory={paletteInventory}
           restoreMessage={state.quickMatch}

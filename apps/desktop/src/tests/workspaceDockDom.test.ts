@@ -514,6 +514,166 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     expect(native.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
   });
 
+  async function sourceFromReview(options: { editing?: boolean; recall?: boolean } = {}) {
+    const resize = responsiveDock();
+    await mount(!!options.recall);
+    const original = native.invoke.getMockImplementation()!;
+    const content = 'export const dock = "new";\nexport const panel = true;\nexport default dock;\n';
+    native.invoke.mockImplementation(async (name, args) => {
+      if (name === 'read_workspace_file') return {
+        path: 'src/first.ts', dir: 'src', name: 'first.ts', content, size: content.length,
+        binary: false, truncated: false, mtime_ms: 20, extension: 'ts', language: 'TypeScript',
+        copy_ticket: '88888888-1111-4111-8111-111111111111',
+      };
+      if (name === 'workspace_file_stat') return { size: content.length, mtime_ms: 20 };
+      return original(name, args);
+    });
+    await activate('.dock-trigger[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    const body = element('.workspace-dock-body');
+    const measure = (width: number, height = 700) => {
+      Object.defineProperty(body, 'clientHeight', { configurable: true, value: height });
+      return resize(width);
+    };
+    await measure(1440);
+    const review = panel('review');
+    const action = element('.review-open-file');
+    expect(action.dataset.reviewSourcePath).toBe('src/first.ts');
+    if (options.editing) {
+      await activate('[data-review-comment-button]');
+      await typeDraft(element('[data-review-comment-input]') as HTMLTextAreaElement, 'Still drafting');
+    }
+    await activate('.review-open-file');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    expect(element('.file-keep-source')).not.toBeNull();
+    return { review, action, measure };
+  }
+
+  function noExtraReads() {
+    expect(listWorkspaceTree).not.toHaveBeenCalled();
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    expect(native.invoke.mock.calls.filter(([cmd]) => cmd === 'read_workspace_file')).toHaveLength(1);
+    expect(native.invoke.mock.calls.filter(([cmd]) => ['send_prompt', 'reply_permission', 'save_chat_image',
+      'load_session', 'open_session_anywhere', 'read_workspace_media'].includes(cmd))).toEqual([]);
+  }
+
+  it('pairs an already reviewed file with the same patch and keeps Find, notes and dismissal local', async () => {
+    const { review, action } = await sourceFromReview();
+    await activate('.file-keep-review');
+    await flushTimer();
+    const source = element('[data-source-snapshot]');
+    expect(panel('review')).toBe(review);
+    expect(element('.review-open-file')).toBe(action);
+    expect(state()).toEqual(['open', 'review', 'false']);
+    expect(visiblePanels()).toEqual([review]);
+    expect(source.getAttribute('role')).toBe('region');
+    expect(source.textContent).toContain('export default dock;');
+    expect(element('.dock-split-toggle')).toBeNull();
+    expect(element('[aria-label="Show file tree"]')).toBeNull();
+    expect(panel('inspector').hidden).toBe(true);
+    const grip = element('.dock-split-grip');
+    expect(grip.textContent).toContain('Source snapshot');
+    grip.focus();
+    press(grip, 'End');
+    expect(grip.getAttribute('aria-valuetext')).toBe('Review 460 pixels, Source snapshot 210 pixels');
+    const code = element('.source-snapshot .file-viewer-code');
+    code.focus();
+    press(code, 'f', { code: 'KeyF', ctrlKey: true });
+    await flushTimer();
+    const search = element('.source-snapshot .file-find-bar input');
+    expect(document.activeElement).toBe(search);
+    expect(element('.review-find-bar')).toBeNull();
+    press(search, 'Escape');
+    expect(element('.file-find-bar')).toBeNull();
+    expect(source.isConnected).toBe(true);
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Retain this review note');
+    code.focus();
+    press(code, 'Escape');
+    expect(source.isConnected).toBe(false);
+    expect(panel('review')).toBe(review);
+    expect(element('.review-open-file')).toBe(action);
+    expect(element('[data-review-comment-input]')).toBe(note);
+    expect(note.value).toBe('Retain this review note');
+    expect(document.activeElement).toBe(tabButton('review'));
+    noExtraReads();
+  });
+
+  it.each(['resize', 'compact', 'expand', 'close', 'shortcut'])(
+    'drops only the secondary source on %s, never restoring it without another read', async (reason) => {
+      const { review, measure } = await sourceFromReview();
+      await measure(1440, 510);
+      expect(element('.file-keep-review')).toBeNull();
+      expect(element('.file-keep-source')).not.toBeNull();
+      await measure(1440);
+      await activate('.file-keep-review');
+      const source = element('[data-source-snapshot]');
+      expect(source).not.toBeNull();
+      if (reason === 'resize') {
+        element('.source-snapshot .file-viewer-code').focus();
+        await measure(1440, 510);
+        expect(document.activeElement).toBe(tabButton('review'));
+      }
+      else if (reason === 'compact') await measure(1000);
+      else if (reason === 'expand') {
+        await activate('[data-testid="review-expand-action"]');
+        await activate('[data-testid="review-expand-action"]');
+      } else if (reason === 'close') await activate('[aria-label="Close lower Source snapshot"]');
+      else {
+        const grip = element('.dock-split-grip');
+        grip.focus();
+        press(grip, 'w', { code: 'KeyW', ctrlKey: true });
+      }
+      await measure(1440);
+      await flushTimer();
+      expect(source.isConnected).toBe(false);
+      expect(element('[data-source-snapshot]')).toBeNull();
+      expect(panel('review')).toBe(review);
+      expect(state()).toEqual(['open', 'review', 'false']);
+      noExtraReads();
+    });
+
+  it('retires review source when another chat takes over, including per-chat panel recall', async () => {
+    await sourceFromReview({ recall: true });
+    await activate('.file-keep-review');
+    const source = element('[data-source-snapshot]');
+    await choose(SESSION_ID_2);
+    expect(source.isConnected).toBe(false);
+    await choose(SESSION_ID);
+    expect(element('[data-source-snapshot]')).toBeNull();
+    expect(native.invoke.mock.calls.filter(([cmd]) => cmd === 'read_workspace_file')).toHaveLength(1);
+  });
+
+  it('keeps a note already in progress when placing a previously opened source below it', async () => {
+    await sourceFromReview({ editing: true });
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await activate('.file-keep-review');
+    expect(element('[data-source-snapshot]')).not.toBeNull();
+    expect(element('[data-review-comment-input]')).toBe(note);
+    expect(note.value).toBe('Still drafting');
+    noExtraReads();
+  });
+
+  it('retires the snapshot without a listing or approval when a question takes priority', async () => {
+    const { review } = await sourceFromReview();
+    await activate('.file-keep-review');
+    const old = element('.source-snapshot [aria-label="Open current file"]');
+    await act(async () => native.question!({ payload: {
+      id: 'q1', call_id: 'c1', session_id: SESSION_ID, created_at: 3,
+      questions: [{ question: 'Continue?', options: [{ label: 'Proceed' }], multiple: false, custom: true }],
+    } }));
+    expect(old.isConnected).toBe(false);
+    click(old);
+    await flushTimer();
+    expect(element('[data-source-snapshot]')).toBeNull();
+    expect(element('[data-question-dock]')).not.toBeNull();
+    expect(panel('review')).toBe(review);
+    noExtraReads();
+  });
+
   it('retains both panel owners through a Review selection until expanded, without dropping notes', async () => {
     await splitFiles();
     const inspector = panel('inspector');

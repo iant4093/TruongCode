@@ -81,6 +81,8 @@ import { pickerAliases } from '../lib/pickerNavigation';
 import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
 import type { HomeOverview, HomeSession, WorkspaceFileMatch } from '../contract';
 import { useProjectChats, type PaletteInventory, type ProjectDrill } from '../lib/paletteProject';
+import { paletteWorktrees, type CheckoutResult, type PaletteCheckouts } from '../lib/paletteWorktrees';
+import { PaletteWorktrees } from './PaletteWorktrees';
 import { projectChoices, projectInput, projectOptions, projectToken, type ProjectInput } from '../lib/quickProject';
 import { projectRoot } from '../lib/projectQuery';
 import type { SidebarProject } from '../lib/sidebarProjects';
@@ -294,6 +296,7 @@ export function CommandPalette({
   projectBlocked,
   archived,
   onOpenProject,
+  checkouts,
   inventory,
   onPickProjectChat,
   onPickArchived,
@@ -318,6 +321,7 @@ export function CommandPalette({
   onOpenSetting?: (setting: SettingHit) => void;
   onOpenHistory?: (hit: ClosedHit, query: string) => void;
   onOpenProject?: (path: string) => void;
+  checkouts?: PaletteCheckouts;
   inventory?: PaletteInventory;
   onPickProjectChat?: (row: HomeSession, source: HomeOverview) => void;
   onPickArchived?: (row: HomeSession, source: HomeOverview) => void;
@@ -353,6 +357,10 @@ export function CommandPalette({
   const [activeKey, setActiveKey] = useState<PaletteSelection>(() => returning ? quickMessageKey(returning) : null);
   const pointer = useRef<{ x: number; y: number } | null>(null);
   const [drill, setDrill] = useState<ProjectDrill | null>(null);
+  const [trees, setTrees] = useState<{
+    saved: ProjectInput; key: string; path: string; name: string; owner: object; generation: number;
+    initial: Promise<CheckoutResult>;
+  } | null>(null);
   const [retry, setRetry] = useState(0);
   const [scope, setScope] = useState<QuickScope | null>(null);
   const restore = useRef<ProjectInput | null>(null);
@@ -408,7 +416,8 @@ export function CommandPalette({
   const currentMode = mode === 'quick' ? selected : commandsOnly ? 'commands' : mode;
   const restoreChat = switcher && selected === 'archived';
   const canFilter = switcher && selected !== 'commands' && selected !== 'projects';
-  const choices = useMemo(() => canFilter ? projectChoices(inventory, projects) : [], [canFilter, inventory, projects]);
+  const choices = useMemo(() => canFilter || checkouts ? projectChoices(inventory, projects) : [],
+    [canFilter, !!checkouts, inventory, projects]);
   const filterProjects = useMemo(() => choices.map(({ project }) => project), [choices]);
   const reserved = canFilter && /(?:^|\s)project:/i.test(query);
   const inline = reserved && !pick ? projectToken(query, caret, text =>
@@ -485,9 +494,9 @@ export function CommandPalette({
   const directFile = full !== undefined;
   const fileTarget = full ?? fileQueryTarget(directFile ? '' : fileText);
   const positionText = full?.literal ?? trimmedQuery;
-  const fileQuery = directFile && (!fileOwner || typedBy !== fileOwner) ? '' : fileTarget.query;
+  const fileQuery = trees || (directFile && (!fileOwner || typedBy !== fileOwner)) ? '' : fileTarget.query;
   const messages = useQuickMessages(
-    showQuickActions && onOpenMessage && !projectBlocked && !prefix && !composingQuery &&
+    !trees && showQuickActions && onOpenMessage && !projectBlocked && !prefix && !composingQuery &&
       !trimmedQuery.startsWith('@') && !requestedId && requestedRoot === undefined && !directFile && fileTarget.line === undefined
       ? trimmedQuery : '',
     workspacePath, inventory, pinnedIds,
@@ -596,6 +605,23 @@ export function CommandPalette({
 
   const projectChoice = !drill && canBrowse && activeEntry?.kind === 'project' && !activeEntry.disabledReason
     ? activeEntry : null;
+  const checkoutProject = canBrowse && !projectBlocked && checkouts && fileOwner &&
+    projects?.filter(row => row.isCurrent).length === 1
+    ? choices.find(row => row.project.isCurrent && row.project.path === workspacePath)?.project : undefined;
+  const worktreesAction = !!checkoutProject && projectChoice?.project.path === checkoutProject.path;
+  const worktreesShortcut = mac ? 'Meta+Enter' : 'Control+Enter';
+
+  function viewWorktrees(entry: Extract<PaletteEntry, { kind: 'project' }>) {
+    const input = inputRef.current;
+    if (!input?.isConnected || input.value !== query || composing.current || !checkoutProject || !checkouts ||
+        !entries.includes(entry) || entry.disabledReason || entry.project.path !== checkoutProject.path ||
+        !entry.project.isCurrent || !optionVisible(entry)) return;
+    const { path, name } = checkoutProject;
+    const key = selectionKey(entry);
+    setActiveKey(key);
+    setTrees({ saved: projectInput(input), key, path, name, owner, generation: checkouts.owner,
+      initial: paletteWorktrees(path, checkouts.list) });
+  }
   // Keep the selected chat's identity even if a refresh removes it. Never
   // transfer Enter to the next row until a fresh selection or query.
   useLayoutEffect(() => {
@@ -611,7 +637,7 @@ export function CommandPalette({
     restore.current = null;
     inputRef.current?.focus();
     inputRef.current?.setSelectionRange(origin.start, origin.end, origin.direction);
-  }, [activeEntry, activeKey, drill, project, query, pick, draftProject, requestedRoot, directFile]);
+  }, [activeEntry, activeKey, drill, trees, project, query, pick, draftProject, requestedRoot, directFile]);
 
   function browse(entry: Extract<PaletteEntry, { kind: 'project' }>) {
     const input = inputRef.current;
@@ -685,9 +711,9 @@ export function CommandPalette({
   }
 
   useLayoutEffect(() => {
-    if (!activeOptionId) return;
+    if (!activeOptionId || trees) return;
     document.getElementById(activeOptionId)?.scrollIntoView({ block: 'nearest' });
-  }, [activeOptionId]);
+  }, [activeOptionId, trees]);
 
   function activate(index: number) {
     const entry = entries[index];
@@ -824,6 +850,12 @@ export function CommandPalette({
       }
       case 'Enter': {
         event.preventDefault();
+        if (worktreesAction && projectChoice && !event.repeat && !event.shiftKey && !event.altKey && !altGraph &&
+            (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)) {
+          event.stopPropagation();
+          if (optionVisible(projectChoice, true)) viewWorktrees(projectChoice);
+          return;
+        }
         if (event.repeat || modified || !activeEntry || inputRef.current?.value !== query) return;
         // The scroll event may still be pending when Enter arrives.
         if (!optionVisible(activeEntry, true)) {
@@ -951,7 +983,8 @@ export function CommandPalette({
       const { project } = entry;
       return (
         <div key={key} {...common} title={entry.disabledReason ?? project.path} data-path={project.path}
-          aria-description={canBrowse && !disabled ? 'Enter for a new thread. Alt Enter to browse chats.' : undefined}>
+          aria-description={canBrowse && !disabled ? 'Enter for a new thread. Alt Enter to browse chats.' +
+            (checkoutProject?.path === project.path ? ' ' + worktreesShortcut + ' for worktrees.' : '') : undefined}>
           <span className="palette-row-icon" aria-hidden="true"><ProjectIcon path={project.path} size={15} /></span>
           <span className="palette-row-label">{project.name}</span>
           <span className="palette-row-description">{project.path}</span>
@@ -960,6 +993,17 @@ export function CommandPalette({
           ) : project.isCurrent ? (
             <span className="palette-row-meta">Current</span>
           ) : null}
+          {checkoutProject?.path === project.path && !disabled && (
+            <span className="palette-project-drill" aria-hidden="true" title={`Browse worktrees in ${project.path}`}
+              onMouseDown={event => event.preventDefault()}
+              onClick={event => {
+                event.stopPropagation();
+                if (!event.button && event.detail <= 1 && !event.ctrlKey && !event.altKey && !event.shiftKey &&
+                    !event.metaKey) viewWorktrees(entry);
+              }}>
+              <GitBranch size={15} />
+            </span>
+          )}
           {canBrowse && !disabled && (
             <span className="palette-project-drill" aria-hidden="true" title={`Browse chats in ${project.path}`}
               onMouseDown={(event) => event.preventDefault()}
@@ -1052,6 +1096,19 @@ export function CommandPalette({
     );
   }
 
+  if (trees) {
+    const current = trees.owner === owner && trees.generation === checkouts?.owner &&
+      trees.path === checkoutProject?.path && trees.name === checkoutProject.name;
+    return <PaletteWorktrees workspace={trees.path} access={current ? checkouts : undefined}
+      initial={trees.initial} mac={mac} keymap={pickerKeymap} dismiss={onDismiss}
+      back={backspace => {
+        returnedWithBackspace.current = backspace;
+        restore.current = trees.saved;
+        setActiveKey(current ? trees.key : SCROLLED_AWAY);
+        setTrees(null);
+      }} />;
+  }
+
   return (
     <div
       className="palette-backdrop"
@@ -1091,6 +1148,7 @@ export function CommandPalette({
             aria-keyshortcuts={[
               canFilter && !pick && filterShortcut,
               projectChoice && 'Alt+Enter',
+              worktreesAction && worktreesShortcut,
               sections.length > 1 && 'Alt+ArrowUp Alt+ArrowDown',
               mac && sections.length > 1 && 'Meta+ArrowUp Meta+ArrowDown',
               entries.length > 0 && pickerAliases(pickerKeymap),
@@ -1140,6 +1198,14 @@ export function CommandPalette({
               title={`Browse chats in ${projectChoice.project.path} (Alt+Enter)`}
               onMouseDown={(event) => event.preventDefault()} onClick={() => browse(projectChoice)}>
               Browse chats <kbd aria-hidden="true">{browseShortcut}</kbd>
+            </button>
+          )}
+          {worktreesAction && projectChoice && (
+            <button type="button" className="palette-project-action palette-worktree-action"
+              aria-label={`Browse worktrees in ${projectChoice.project.path}`} aria-keyshortcuts={worktreesShortcut}
+              title={`Browse worktrees in ${projectChoice.project.path} (${worktreesShortcut})`}
+              onMouseDown={event => event.preventDefault()} onClick={() => viewWorktrees(projectChoice)}>
+              <GitBranch size={14} aria-hidden="true" /><span>Worktrees</span>
             </button>
           )}
           {canFilter && !pick && (!!filter || choices.length > 1 || inline) && (

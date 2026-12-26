@@ -2,9 +2,9 @@
 //! of the bus. Here a provider step closes *after* the corresponding tool
 //! receipts, even though its token totals arrive before dispatch.
 use opencode_core::agent::{
-    MAX_TOOL_CALLS_PER_STEP, MAX_TOOL_IDENTITY_BYTES, MAX_TOOL_INPUT_BYTES,
+    AgentError, MAX_TOOL_CALLS_PER_STEP, MAX_TOOL_IDENTITY_BYTES, MAX_TOOL_INPUT_BYTES,
 };
-use opencode_core::{now_millis, AgentEvent, TokenUsage, TurnStopReason};
+use opencode_core::{now_millis, AgentEvent, ProviderError, TokenUsage, TurnStopReason};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{self, Write};
@@ -391,6 +391,33 @@ impl Stream {
         let message = "Incomplete OpenCode event stream. Use native --json for individual events.";
         self.fail(out, "unknown", message)?;
         Err(io::Error::new(io::ErrorKind::InvalidData, message))
+    }
+
+    pub(super) fn turn_failed(
+        &mut self,
+        out: &mut impl Write,
+        error: &AgentError,
+        structured: bool,
+    ) -> io::Result<()> {
+        let kind = if let AgentError::Provider(source) = error {
+            // A broken stream may still have a visible parent block in
+            // our buffer. Preserve it without inventing a step receipt
+            // or publishing an unvalidated structured answer.
+            if !structured
+                && matches!(
+                    source,
+                    ProviderError::Stream { .. }
+                        | ProviderError::Transport { .. }
+                        | ProviderError::Decode { .. }
+                )
+            {
+                self.flush(out, now_millis())?;
+            }
+            "provider"
+        } else {
+            "unknown"
+        };
+        self.fail(out, kind, &error.to_string())
     }
 
     pub(super) fn fail(&self, out: &mut impl Write, kind: &str, message: &str) -> io::Result<()> {

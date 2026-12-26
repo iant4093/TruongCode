@@ -27,6 +27,8 @@
 
 #[path = "cli_continue/foreground_wait.rs"]
 mod foreground_wait;
+#[path = "cli_continue/interrupted.rs"]
+mod interrupted;
 #[path = "cli_continue/mcp_input.rs"]
 mod mcp_input;
 #[path = "cli_continue/pressure.rs"]
@@ -6021,4 +6023,64 @@ async fn session_new_then_run_resumes_the_selected_agent_and_keeps_its_denials()
     assert_eq!(session_record(&env, id).title, before.title);
     assert!(!repo.load_messages(id).unwrap().is_empty());
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn printed_model_ids_reach_the_selected_provider_even_when_a_literal_shadows_a_route() {
+    let env = TestEnv::new();
+    let direct = MockCassetteServer::start(one_text_cassette(&env, "primary", "DIRECT")).await;
+    let bridge = MockCassetteServer::start(one_text_cassette(&env, "secondary", "BRIDGE")).await;
+    run_model_routes(&env, direct.base_url(), bridge.base_url());
+    let mut selections = Vec::new();
+    for (provider, expected) in [
+        ("anthropic", "reasoner"),
+        ("bridge", "bridge/anthropic/reasoner"),
+    ] {
+        let listing = env
+            .run_cli(&["models", "--ids", "--provider", provider], None, None)
+            .await;
+        assert_exit(&listing, 0, "filtered offline model IDs");
+        let ids = stdout_of(&listing);
+        assert!(!ids.contains("duplicate"));
+        let choices: Vec<_> = ids.lines().filter(|s| s.ends_with("reasoner")).collect();
+        assert_eq!(choices, [expected]);
+        selections.push(choices[0].to_owned());
+    }
+    let listing = env.run_cli(&["models", "--ids"], None, None).await;
+    assert_exit(&listing, 0, "unfiltered offline model IDs");
+    let ids = stdout_of(&listing);
+    for name in &selections {
+        assert_eq!(ids.lines().filter(|line| line == name).count(), 1);
+    }
+    assert!(!ids.contains("duplicate"));
+    assert_eq!(direct.request_count() + bridge.request_count(), 0);
+    assert!(!env.db_path().exists());
+    for (id, text) in selections.iter().zip(["DIRECT", "BRIDGE"]) {
+        let out = env
+            .run_cli(
+                &[
+                    "run",
+                    "--model",
+                    id,
+                    "--format=text",
+                    "--title",
+                    "Selected",
+                    "Answer",
+                ],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 0, "use a printed model ID");
+        assert_eq!(stdout_of(&out), format!("{text}\n"));
+    }
+    assert_eq!(direct.request_count(), 1);
+    assert_eq!(bridge.request_count(), 1);
+    assert_eq!(direct.recorded_requests()[0].json()["model"], "reasoner");
+    assert_eq!(
+        bridge.recorded_requests()[0].json()["model"],
+        "anthropic/reasoner"
+    );
+    direct.shutdown().await;
+    bridge.shutdown().await;
 }

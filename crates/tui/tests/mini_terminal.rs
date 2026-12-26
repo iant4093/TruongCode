@@ -23,6 +23,8 @@ mod secret_entry;
 #[path = "mini_terminal/export_location.rs"]
 mod export_location;
 
+#[path = "mini_terminal/escapes.rs"]
+mod escapes;
 #[path = "mini_terminal/failure.rs"]
 mod failure;
 #[path = "mini_terminal/fence.rs"]
@@ -57,6 +59,8 @@ mod settings_keys;
 mod shell_rows;
 #[path = "support/silent_video.rs"]
 mod silent_video;
+#[path = "mini_terminal/splash.rs"]
+mod splash;
 #[path = "mini_terminal/split_input.rs"]
 mod split_input;
 #[path = "mini_terminal/strike.rs"]

@@ -3242,7 +3242,8 @@ export function ReviewPanel({
               ref={diffRef}
               className="review-diff-pane"
               onFocus={event => {
-                if (event.target !== event.currentTarget || (!byFolder && !event.currentTarget.closest('[data-inspector-below]'))) return;
+                if (event.target !== event.currentTarget ||
+                    (!byFolder && !event.currentTarget.closest('[data-inspector-below], [data-source-below]'))) return;
                 const head = event.currentTarget.querySelector('.review-diff-head');
                 if (head) revealReviewTarget(head);
               }}
@@ -3312,6 +3313,7 @@ export function ReviewPanel({
                       >
                         {canOpenFile && fileTarget && navigation && (
                           <button type="button" className="icon-button review-diff-action review-open-file"
+                            data-review-source-path={fileTarget.path}
                             title={fileTargetLabel(fileTarget)} aria-label={fileTargetLabel(fileTarget)}
                             onClick={(event) => navigation.open(fileTarget, event.currentTarget)}>
                             <FileText size={13} aria-hidden="true" />

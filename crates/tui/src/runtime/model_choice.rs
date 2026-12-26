@@ -1,7 +1,9 @@
 //! Resolve CLI and reviewed chat model references against the same catalog.
 //! A session persists only its model ID, so ambiguous routes are rejected.
 use super::{ConfigError, Runtime};
-use opencode_core::{model::ModelCatalog, ModelSpec, ReasoningEffort, ToolError};
+use opencode_core::model::{ModelCatalog, ProviderSpec};
+use opencode_core::{ModelSpec, ReasoningEffort, ToolError};
+use std::collections::HashMap;
 
 /// Absence of a variant inherits the user's setting. An explicit `#default`
 /// suppresses it for the current invocation.
@@ -21,41 +23,107 @@ impl From<ConfigError> for SelectionError {
 /// A generated gateway ID already includes its provider. A slash in a
 /// literal upstream ID is not sufficient evidence to strip a prefix.
 pub(crate) fn qualified_id(catalog: &ModelCatalog, model: &ModelSpec) -> String {
-    if catalog
-        .provider(&model.provider)
-        .is_some_and(|p| p.model_aliases.contains_key(&model.id))
-    {
+    qualify(catalog.provider(&model.provider), model)
+}
+
+fn qualify(provider: Option<&ProviderSpec>, model: &ModelSpec) -> String {
+    if provider.is_some_and(|p| p.model_aliases.contains_key(&model.id)) {
         model.id.clone()
     } else {
         format!("{}/{}", model.provider, model.id)
     }
 }
 
-pub(crate) fn resolve(
-    catalog: &ModelCatalog,
-    requested: &str,
-) -> Result<(String, Option<Variant>), SelectionError> {
-    // A literal catalog ID can contain slashes (e.g. OpenRouter's
-    // meta/muse-ember-1.1). Never reinterpret it as a provider switch.
-    let (name, suffix) = if catalog.model(requested).is_some() {
-        (requested, None)
-    } else {
-        requested
-            .split_once('#')
-            .map_or((requested, None), |(name, variant)| (name, Some(variant)))
-    };
-    let model = catalog
-        .model(name)
+/// Share literal, provider prefix and variant precedence between a single
+/// launch and the indexed lookups used when listing the whole catalog.
+fn lookup<'m, 'r>(
+    requested: &'r str,
+    literal: impl Fn(&str) -> Option<&'m ModelSpec>,
+    qualified: impl FnOnce(&str, &str) -> Option<&'m ModelSpec>,
+) -> Result<(&'m ModelSpec, Option<&'r str>), ConfigError> {
+    // Literal IDs may themselves contain both '/' and '#'.
+    if let Some(model) = literal(requested) {
+        return Ok((model, None));
+    }
+    let (name, suffix) = requested
+        .split_once('#')
+        .map_or((requested, None), |(name, variant)| (name, Some(variant)));
+    let model = literal(name)
         .or_else(|| {
             let (provider, id) = name.split_once('/')?;
-            catalog
-                .models
-                .iter()
-                .find(|m| m.provider == provider && m.id == id)
+            qualified(provider, id)
         })
         .ok_or_else(|| ConfigError::UnknownModel {
             model: name.to_owned(),
         })?;
+    Ok((model, suffix))
+}
+
+/// Index all IDs, including shadowing entries from other providers and retired
+/// rows. Keep the first row for literal precedence and mark duplicates.
+fn index<T>(rows: &[T], id: fn(&T) -> &str) -> HashMap<&str, (&T, bool)> {
+    let mut entries: HashMap<_, (&T, bool)> = HashMap::with_capacity(rows.len());
+    for row in rows {
+        entries
+            .entry(id(row))
+            .and_modify(|(_, unique)| *unique = false)
+            .or_insert((row, true));
+    }
+    entries
+}
+
+/// Generate one reusable selector per active row, or None if the selection
+/// would be ambiguous. Filtering the display must never change the lookup.
+pub(crate) fn reusable_ids<'a>(
+    catalog: &'a ModelCatalog,
+    filter: Option<&'a str>,
+) -> impl Iterator<Item = Option<String>> + 'a {
+    let providers = index(&catalog.providers, |p| &p.id);
+    let models = index(&catalog.models, |m| &m.id);
+    catalog
+        .models
+        .iter()
+        .filter(move |m| m.retired_replacement.is_none() && filter.is_none_or(|p| p == m.provider))
+        .map(move |model| {
+            let &(provider, true) = providers.get(model.provider.as_str())? else {
+                return None;
+            };
+            if !models.get(model.id.as_str())?.1
+                || model.id.trim().is_empty()
+                || provider.id.trim().is_empty()
+            {
+                return None;
+            }
+            let literal = |name: &str| models.get(name).map(|&(m, _)| m);
+            let qualified = qualify(Some(provider), model);
+            // The bare ID is exact and unique by construction, even when
+            // another provider owns the literal spelling of the qualified ID.
+            if lookup(&qualified, literal, |p, id| {
+                literal(id).filter(|m| m.provider == p)
+            })
+            .is_ok_and(|(selected, variant)| variant.is_none() && selected.id == model.id)
+            {
+                Some(qualified)
+            } else {
+                Some(model.id.clone())
+            }
+        })
+}
+
+pub(crate) fn resolve(
+    catalog: &ModelCatalog,
+    requested: &str,
+) -> Result<(String, Option<Variant>), SelectionError> {
+    let (model, suffix) = lookup(
+        requested,
+        |id| catalog.model(id),
+        |provider, id| {
+            catalog
+                .models
+                .iter()
+                .find(|m| m.provider == provider && m.id == id)
+        },
+    )?;
 
     // Sessions store the model ID alone. Reject a duplicate rather than
     // authenticating against one provider and resuming against another.
@@ -153,5 +221,37 @@ impl Runtime {
     /// A paid handoff cannot inherit approval after a catalog or agent edit.
     pub fn handoff_settings_current(&self) -> bool {
         super::aside::settings_current(&self.loaded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_active_bundled_model_selector_resolves_to_its_catalog_provider_without_a_variant() {
+        let catalog = opencode_integrations::config::load_model_catalog(None).unwrap();
+        for filter in
+            std::iter::once(None).chain(catalog.providers.iter().map(|p| Some(p.id.as_str())))
+        {
+            let rows: Vec<_> = catalog
+                .models
+                .iter()
+                .filter(|m| {
+                    m.retired_replacement.is_none() && filter.is_none_or(|p| p == m.provider)
+                })
+                .collect();
+            let ids: Vec<_> = reusable_ids(&catalog, filter).collect();
+            assert_eq!(ids.len(), rows.len());
+            for (row, name) in rows.into_iter().zip(ids) {
+                let name = name.unwrap();
+                let Ok((stored, variant)) = resolve(&catalog, &name) else {
+                    panic!("unselectable bundled choice {name}");
+                };
+                assert!(variant.is_none());
+                assert_eq!(stored, row.id);
+                assert_eq!(catalog.model(&stored).unwrap().provider, row.provider);
+            }
+        }
     }
 }

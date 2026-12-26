@@ -4,13 +4,15 @@ export const DOCK_DIVIDER_HEIGHT = 30;
 export const DEFAULT_TOP_SHARE = 0.56;
 const MIN_TOP = 224;
 const MIN_INSPECTOR = 152;
+const MIN_SOURCE = 210;
 
-export function splitSpace(viewport: number, height: number) {
+export function splitSpace(viewport: number, height: number, source = false) {
   const available = Math.floor(height) - DOCK_DIVIDER_HEIGHT;
+  const minimum = source ? MIN_SOURCE : MIN_INSPECTOR;
   // Allow at least two ordinary keyboard steps, even at maximum app zoom.
   if (!Number.isFinite(viewport) || viewport <= WORKSPACE_DOCK_OVERLAY_BREAKPOINT ||
-      !Number.isFinite(available) || available < MIN_TOP + MIN_INSPECTOR + 48) return null;
-  return { min: MIN_TOP, max: available - MIN_INSPECTOR, available };
+      !Number.isFinite(available) || available < MIN_TOP + minimum + 48) return null;
+  return { min: MIN_TOP, max: available - minimum, available };
 }
 
 export type SplitSpace = NonNullable<ReturnType<typeof splitSpace>>;

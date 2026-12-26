@@ -181,6 +181,8 @@ pub struct TuiOptions {
     pub(crate) mini_replay: Option<usize>,
     /// Opt-in terminal retention for a single Mini session.
     pub(crate) mini_scrollback: bool,
+    /// Explicit command-line permission for a Mini scrollback banner.
+    pub(crate) mini_splash: bool,
     /// Show settled assistant answers without intermediate model steps.
     pub(crate) mini_quiet: bool,
     pub(crate) colors: theme::colors::LaunchColors,
@@ -203,6 +205,7 @@ impl TuiOptions {
             model: None,
             mini_replay: None,
             mini_scrollback: false,
+            mini_splash: false,
             mini_quiet: false,
             colors: theme::colors::LaunchColors::detect(),
             auto_approve: false,

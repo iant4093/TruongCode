@@ -721,7 +721,9 @@ pub struct DoctorArgs {
 /// `opencode-rs models [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ModelsArgs {
-    /// Print one reusable provider/model ID per line.
+    /// Print one reusable --model choice per line. Uses the exact model ID
+    /// when another model owns its provider/ID spelling. Omits retired models.
+    /// With --discover, lists gateway previews that may require setup first.
     #[arg(long, conflicts_with = "json")]
     pub ids: bool,
     /// Preview a gateway model list without saving changes. Uses this provider's key.
@@ -1756,12 +1758,13 @@ async fn execute_run(
         Ok(outcome) => outcome,
         Err(error) => {
             if let Some(stream) = &mut renderer.opencode {
-                let kind = if matches!(error, opencode_core::agent::AgentError::Provider(_)) {
-                    "provider"
-                } else {
-                    "unknown"
-                };
-                progress(stream.fail(&mut io::stdout().lock(), kind, &error.to_string()))?;
+                progress(stream.turn_failed(
+                    &mut io::stdout().lock(),
+                    &error,
+                    renderer.structured,
+                ))?;
+            } else {
+                progress(renderer.end_answer())?;
             }
             return Err(RuntimeError::from(error).into());
         }
@@ -2112,28 +2115,33 @@ impl EventRenderer {
         Ok(())
     }
 
-    /// Finish the human-readable output: trailing newline plus a final summary.
-    /// No-op in `--json` mode (stdout stays pure event JSON lines).
+    /// Keep the diagnostic or the next shell prompt off a partial answer's
+    /// last line. An interrupted turn has no successful summary to print.
+    fn end_answer(&mut self) -> io::Result<()> {
+        if let Some(text) = &mut self.text {
+            text.end_reasoning()?;
+        }
+        if self.streamed_text && !self.text_ends_with_newline {
+            match &mut self.text {
+                Some(text) => text.write(b"\n")?,
+                None => io::stdout().lock().write_all(b"\n")?,
+            }
+            self.text_ends_with_newline = true;
+        }
+        Ok(())
+    }
+
     fn finish(
         &mut self,
         outcome: &TurnOutcome,
         denied: bool,
         input_failed: bool,
     ) -> io::Result<()> {
-        if let Some(text) = &mut self.text {
-            text.end_reasoning()?;
-            if self.streamed_text && !self.text_ends_with_newline {
-                text.write(b"\n")?;
-            }
-            return Ok(());
-        }
-        if self.json || self.structured {
+        self.end_answer()?;
+        if self.text.is_some() || self.json || self.structured {
             return Ok(());
         }
         let mut stdout = io::stdout().lock();
-        if self.streamed_text && !self.text_ends_with_newline {
-            stdout.write_all(b"\n")?;
-        }
         if self.streamed_text {
             stdout.write_all(b"\n")?;
         }
@@ -2548,19 +2556,35 @@ async fn models_command(args: ModelsArgs) -> Result<i32, CliError> {
                 "Unknown catalog provider `{provider}`."
             )));
         }
-        catalog.providers.retain(|p| p.id == provider);
-        catalog.models.retain(|model| model.provider == provider);
+        if !args.ids {
+            catalog.providers.retain(|p| p.id == provider);
+            catalog.models.retain(|model| model.provider == provider);
+        }
     }
     if args.ids {
-        let mut names: Vec<_> = catalog
-            .models
-            .iter()
-            .map(|m| crate::runtime::model_choice::qualified_id(&catalog, m))
-            .collect();
+        let mut names = Vec::new();
+        let mut omitted = 0usize;
+        for choice in runtime::model_choice::reusable_ids(&catalog, args.provider.as_deref()) {
+            // Display filtering must not transform an ID into another route.
+            if let Some(name) = choice
+                .filter(|s| !s.starts_with('-') && s.trim() == s && display::label(s) == s.as_str())
+            {
+                names.push(name);
+            } else {
+                omitted += 1;
+            }
+        }
+        if omitted > 0 {
+            let noun = if omitted == 1 { "entry" } else { "entries" };
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Skipped {omitted} model {noun} without a unique, printable --model choice."
+            );
+        }
         names.sort_unstable();
         return print_listing(|out| {
             for name in names {
-                writeln!(out, "{}", display::label(&name))?;
+                writeln!(out, "{name}")?;
             }
             Ok(())
         });

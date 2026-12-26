@@ -469,6 +469,7 @@ impl Host {
 /// Event-loop host owning the runtime, the current runner/session and state.
 pub(crate) struct Host {
     runtime: Runtime,
+    mini_splash: super::mini::splash::Splash,
     workspaces: workspace_host::Workspaces,
     /// Only the foreground host owns this map. Each hidden host is a live
     /// ordinary turn in this workspace with its original prompt brokers.
@@ -855,6 +856,11 @@ impl Host {
             }
         });
         Ok(Self {
+            mini_splash: if options.mini_splash && options.mini_scrollback {
+                super::mini::splash::Splash::capture(&state, &session, &messages)
+            } else {
+                Default::default()
+            },
             variant_base: None,
             live_tabs: Default::default(),
             live_checked: None,
@@ -1339,6 +1345,30 @@ impl Host {
         }
     }
 
+    fn splash_review(&self) -> Option<super::mini::splash::Review> {
+        if !self.options.mini_splash || !self.options.mini_scrollback || !self.directory_owner() {
+            return None;
+        }
+        Some((self.prompt_owner(self.session_id)?, self.copy_guard().ok()?))
+    }
+
+    fn splash_current(&self, (row, guard): &super::mini::splash::Review) -> bool {
+        // The foreground key was confirmed. The ordinary copy guard rejects
+        // all new requests after quit, so revalidate this exact receipt.
+        self.session_id == row.id
+            && self.workspace_identity_matches()
+            && row.workspace_path == self.runtime.workspace_key
+            && self.state.active_agent == self.active_agent
+            && self
+                .runtime
+                .repository
+                .get_session_agent(row.id)
+                .is_ok_and(|agent| agent == self.active_agent)
+            && self.visible_copy_owner(row)
+            && matches!(self.runtime.repository.get_session(row.id), Ok(Some(actual)) if actual == *row)
+            && Guard::new(&self.runtime, &self.secret_store).as_ref() == Ok(guard)
+    }
+
     async fn event_loop(
         &mut self,
         terminal: &mut TuiTerminal,
@@ -1379,6 +1409,9 @@ impl Host {
             &self.state,
             self.options.mini_scrollback && super::terminal::inline::supported(),
         );
+        if let Some(surface) = &mut mini {
+            surface.splash = std::mem::take(&mut self.mini_splash);
+        }
         let shutdown = signals.wait();
         tokio::pin!(shutdown);
         while signals.received().is_none() {
@@ -1442,6 +1475,7 @@ impl Host {
                                 .ok()?;
                             super::editor::protected_values(&self.runtime.loaded, stored).ok()
                         },
+                        || self.splash_review(),
                     )?
                 } else {
                     false
@@ -1849,8 +1883,20 @@ impl Host {
                             // input submit a draft before the new view is shown.
                             let previous_session = self.session_id;
                             let choosing = self.choosing_from_picker(&event);
+                            let resume = mini.as_ref()
+                                .filter(|surface| surface.confirming_exit(&self.state, &event))
+                                .and_then(|_| self.splash_review());
                             if !self.handle_terminal_event(event).await {
                                 continue;
+                            }
+                            if self.quitting {
+                                if let (Some(surface), Some(receipt)) = (&mut mini, resume) {
+                                    if self.splash_current(&receipt) && signals.received().is_none() {
+                                        let size = terminal.size()?;
+                                        surface.finish_splash(terminal.backend_mut(), &self.state, size, &receipt)?;
+                                    }
+                                    break;
+                                }
                             }
                             if (choosing || self.session_id != previous_session)
                                 && !self.state.overlay.is_modal()
@@ -5017,9 +5063,9 @@ impl Host {
                 self.state.set_session_archives(archived);
                 self.load_session_pins(false);
             }
-            Err(error) => self.state.push_notice(
+            Err(_) => self.state.push_notice(
                 NoticeKind::Error,
-                format!("Failed to list sessions: {error}"),
+                "Could not list chats. Reopen /sessions to try again.",
             ),
         }
     }
@@ -5067,39 +5113,47 @@ impl Host {
     }
 
     async fn load_session(&mut self, id: Uuid) {
-        let session = match self.runtime.repository.get_session(id) {
-            Ok(Some(session)) => session,
-            Ok(None) => {
-                self.state
-                    .push_notice(NoticeKind::Error, format!("Session {id} was not found"));
-                return;
-            }
-            Err(error) => {
-                self.state.push_notice(
-                    NoticeKind::Error,
-                    format!("Failed to load session: {error}"),
-                );
-                return;
-            }
-        };
-        if session.workspace_path != self.runtime.workspace_key {
+        // A history decoder error can contain text copied from the
+        // failing row. Keep the old view, including its draft and runner,
+        // until we have all messages for the same local session.
+        let Some(session) = self.runtime.repository.get_session(id).ok().flatten() else {
             self.state.push_notice(
                 NoticeKind::Error,
-                "This session belongs to another workspace.",
+                "Chat unavailable. Reopen /sessions to refresh the list.",
+            );
+            return;
+        };
+        if session.workspace_path != self.runtime.workspace_key
+            || !self.workspace_identity_matches()
+        {
+            self.state.push_notice(
+                NoticeKind::Error,
+                "This chat does not belong to the active project. Check /workspaces.",
             );
             return;
         }
-        let messages =
-            match load_replay(&self.runtime.repository, &session, self.options.mini_replay) {
-                Ok(messages) => messages,
-                Err(error) => {
-                    self.state.push_notice(
-                        NoticeKind::Error,
-                        format!("Failed to load session messages: {error}"),
-                    );
-                    return;
-                }
-            };
+        let Ok(messages) =
+            load_replay(&self.runtime.repository, &session, self.options.mini_replay)
+        else {
+            self.state.push_notice(
+                NoticeKind::Error,
+                "Could not read chat history. Your current chat is unchanged. Retry in /sessions.",
+            );
+            return;
+        };
+        if !self.workspace_identity_matches()
+            || !self
+                .runtime
+                .repository
+                .get_session(id)
+                .is_ok_and(|row| row.as_ref() == Some(&session))
+        {
+            self.state.push_notice(
+                NoticeKind::Error,
+                "The chat changed while opening. Reopen /sessions to refresh the list.",
+            );
+            return;
+        }
         self.activate_session(session, &messages).await;
     }
 
@@ -6919,6 +6973,7 @@ mod tests {
     mod fork_picker;
     mod git_diff;
     mod goal;
+    mod history_load;
     mod init;
     mod jobs;
     mod keymap;
@@ -7875,6 +7930,40 @@ mod tests {
         }
         assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
         provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mini_splash_rechecks_the_owner_and_protected_values_before_public_output() {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        assert!(host.splash_review().is_none());
+        host.options.mini_replay = Some(10);
+        host.state.mini_replay = Some(10);
+        host.options.mini_splash = true;
+        assert!(host.splash_review().is_none());
+        host.options.mini_scrollback = true;
+        let review = host.splash_review().unwrap();
+        assert!(host.splash_current(&review));
+        host.state.worker_parent = Some(Uuid::new_v4());
+        assert!(host.splash_review().is_none());
+        host.state.worker_parent = None;
+        host.state.busy = true;
+        assert!(host.splash_review().is_none());
+        host.state.busy = false;
+        host.secret_store
+            .set(
+                &host.runtime.workspace_root,
+                "SPLASH_TEST",
+                "protected-later",
+                EnvSecretScope::Project,
+            )
+            .unwrap();
+        assert!(!host.splash_current(&review));
+        let after = host.splash_review().unwrap();
+        assert!(host.splash_current(&after));
+        host.state.workspace_root = fixture.state_root.clone();
+        assert!(host.splash_review().is_none());
+        assert!(!host.splash_current(&after));
     }
 
     #[tokio::test]

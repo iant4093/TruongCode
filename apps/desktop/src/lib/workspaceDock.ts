@@ -36,6 +36,8 @@ export interface WorkspaceDockState {
   tab: WorkspaceDockTab | null;
   /** Temporary for this displayed chat. Never restored from preferences. */
   split?: true;
+  /** Only for a reviewed source already in memory. Mutually exclusive with Inspector. */
+  sourceBelow?: true;
   /** T61: Review temporarily fills the whole workbench body; reset on close/tab/session change. */
   expanded: boolean;
 }
@@ -341,12 +343,22 @@ export function splitsWithInspector(tab: WorkspaceDockTab | null): tab is 'files
   return tab === 'files' || tab === 'review';
 }
 
+export function sourceBelowReview(state: WorkspaceDockState) {
+  return !!state.sourceBelow && dockTabOpen(state, 'review') && !state.expanded && !state.split;
+}
+
+export function keepBelowReview(state: WorkspaceDockState): WorkspaceDockState {
+  return dockTabOpen(state, 'review') && !state.expanded && !state.split && !state.sourceBelow
+    ? { ...state, sourceBelow: true } : state;
+}
+
 export function inspectorVisible(state: WorkspaceDockState) {
   return dockTabOpen(state, 'inspector') ||
     (state.split === true && state.open && !state.expanded && splitsWithInspector(state.tab));
 }
 
 export function setInspectorSplit(state: WorkspaceDockState, split: boolean): WorkspaceDockState {
+  if (sourceBelowReview(state)) return state;
   const next = split && state.open && !state.expanded && splitsWithInspector(state.tab);
   if (next === !!state.split) return state;
   return next ? { ...state, split: true } : { open: state.open, tab: state.tab, expanded: state.expanded };
@@ -397,6 +409,7 @@ export function closeWorkspaceDockTab(
   tab: WorkspaceDockTab,
 ): WorkspaceDockState {
   if (state.split && tab === 'inspector') return setInspectorSplit(state, false);
+  if (tab === 'files' && sourceBelowReview(state)) return { tab: 'review', open: true, expanded: false };
   return state.open && state.tab === tab ? closeWorkspaceDock(state) : state;
 }
 
@@ -407,7 +420,8 @@ export function closeWorkspaceDockTabs(
 ): WorkspaceDockState {
   return state.open && state.tab !== null && tabs.includes(state.tab)
     ? closeWorkspaceDock(state)
-    : state.split && tabs.includes('inspector') ? setInspectorSplit(state, false) : state;
+    : state.split && tabs.includes('inspector') ? setInspectorSplit(state, false)
+    : sourceBelowReview(state) && tabs.includes('files') ? closeWorkspaceDockTab(state, 'files') : state;
 }
 
 /** T61: expand/restore only applies to an open Review tab; everything else is a no-op. */

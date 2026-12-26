@@ -80,6 +80,12 @@ pub struct MiniArgs {
     /// use full screen automatically. Combine with --no-replay for new replies only.
     #[arg(long)]
     pub scrollback: bool,
+    /// Print a Mini header and, on confirmed quit, a resume command.
+    ///
+    /// Requires --scrollback. A reviewed chat title and ID can remain in
+    /// terminal history. Hidden or incomplete history gets a plain header.
+    #[arg(long, requires = "scrollback")]
+    pub splash: bool,
     /// Wait for final answers and hide tool steps. F12 reviews the transcript.
     ///
     /// This view keeps approvals, failures and explicit usage settings visible.
@@ -119,6 +125,7 @@ struct MiniLayout {
     replay: Option<usize>,
     enable_replay: bool,
     scrollback: bool,
+    splash: bool,
     quiet: Option<bool>,
 }
 
@@ -132,6 +139,7 @@ impl From<&MiniArgs> for MiniLayout {
             },
             enable_replay: args.replay,
             scrollback: args.scrollback,
+            splash: args.splash,
             quiet: (args.quiet || args.show_steps).then_some(args.quiet),
         }
     }
@@ -230,6 +238,7 @@ async fn launch_with_layout(
         options.mini_quiet = layout.quiet.unwrap_or(quiet);
         // Saving a display choice can never opt into terminal retention.
         options.mini_scrollback = layout.scrollback;
+        options.mini_splash = layout.scrollback && layout.splash;
     }
     options.auto_approve = auto;
     let runtime_options = options.runtime_options().with_repository(repository);

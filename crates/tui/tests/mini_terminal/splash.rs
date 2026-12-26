@@ -1,0 +1,204 @@
+use super::*;
+
+const HEADER: &str = "TruongCode Mini";
+const LABEL: &str = "Compiler audit";
+
+#[test]
+fn mini_splash_requires_both_explicit_mini_flags() {
+    use clap::Parser;
+    use opencode_tui::cli::{Cli, Command as Subcommand};
+    for args in [
+        vec!["opencode-rs", "mini", "--splash"],
+        vec!["opencode-rs", "tui", "--scrollback", "--splash"],
+        vec!["opencode-rs", "--splash"],
+    ] {
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+    let parsed = Cli::try_parse_from(["opencode-rs", "mini", "--scrollback"]).unwrap();
+    assert!(
+        matches!(parsed.command, Some(Subcommand::Mini(args)) if args.scrollback && !args.splash)
+    );
+}
+
+fn fixture(root: &Path, args: &[&str], title: &str) -> (Command, SqliteRepository, uuid::Uuid) {
+    let (mut cmd, id) =
+        Pty::session_fixture(root, "http://127.0.0.1:1", args, None, None, None, None);
+    let paths =
+        ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    db.update_session_title(id, title).unwrap();
+    cmd.args(["-s", &id.to_string()]);
+    (cmd, db, id)
+}
+
+#[test]
+fn mini_splash_names_only_the_reviewed_chat_once_and_prints_an_exact_resume_line() {
+    for width in [70, 120] {
+        let root = tempfile::tempdir().unwrap();
+        let (cmd, db, id) = fixture(root.path(), &["mini", "--scrollback", "--splash"], LABEL);
+        let mut term = Pty::attach_with_size(cmd, false, geometry(24, width));
+        term.wait("RECENT_REPLY");
+        term.wait("Scrollback on");
+        let resume = format!("opencode-rs mini --session {id}");
+        assert!(!String::from_utf8_lossy(&term.bytes).contains(&resume));
+        term.send(F12);
+        term.wait(ENTER);
+        term.wait("Ask or type /");
+        term.send(F12);
+        term.wait("Scrollback on");
+        term.resize(26, width);
+        term.wait("Scrollback on");
+        term.shutdown();
+        let text = Pty::primary(&term.bytes);
+        let header = format!("{HEADER} · {LABEL}\r\n");
+        assert_eq!(text.matches(&header).count(), 1, "{text:?}");
+        assert!(text.find(&header).unwrap() < text.find("older_reply").unwrap());
+        assert_eq!(text.matches("RECENT_REPLY").count(), 1);
+        assert_eq!(text.matches(&resume).count(), 1);
+        assert!(text.find(&resume).unwrap() > text.find("again to quit").unwrap());
+        let exit = if width >= 100 {
+            format!("{LABEL} · {resume}")
+        } else {
+            resume
+        };
+        assert!(text.contains(&format!("\x1b[J{exit}\r\n")), "{text:?}");
+        assert!(!text.contains("private_question") && !text.contains("private_followup"));
+        assert_eq!(db.load_messages(id).unwrap().len(), 4);
+    }
+}
+
+#[test]
+fn mini_splash_keeps_hidden_partial_unnamed_and_sensitive_chats_anonymous() {
+    for (title, flags) in [
+        (LABEL, &["--no-replay"][..]),
+        (LABEL, &["--replay-limit", "1"]),
+        ("", &[]),
+        ("private_question", &[]),
+        ("private_quest", &[]),
+        ("Password reset", &[]),
+        (KEY, &[]),
+        ("bad\u{202e}title", &[]),
+        ("bad\nTITLE", &[]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut args = vec!["mini", "--scrollback", "--splash"];
+        args.extend_from_slice(flags);
+        let (cmd, _, id) = fixture(root.path(), &args, title);
+        let mut term = Pty::attach(cmd, false);
+        term.wait("Scrollback on");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert_eq!(public.matches(HEADER).count(), 1);
+        assert!(public.contains(&format!("{HEADER}\r\n")));
+        assert!(!public.contains(&id.to_string()));
+        assert!(!public.contains("mini --session"));
+        assert!(title.is_empty() || !public.contains(title));
+        if flags.contains(&"--no-replay") {
+            assert!(!public.contains("RECENT_REPLY"));
+        }
+        assert!(!public.contains("private_question"));
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (cmd, _) = Pty::session_fixture(
+        root.path(),
+        "http://127.0.0.1:1",
+        &["mini", "--scrollback", "--splash"],
+        None,
+        None,
+        None,
+        None,
+    );
+    let mut term = Pty::attach(cmd, false);
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(public.matches(HEADER).count(), 1);
+    assert!(!public.contains("mini --session"));
+}
+
+#[test]
+fn mini_splash_never_moves_an_unsupported_screen_or_cancelled_quit_to_shell_history() {
+    for dumb in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut command, _, id) =
+            fixture(root.path(), &["mini", "--scrollback", "--splash"], LABEL);
+        if dumb {
+            command.env("TERM", "dumb");
+        }
+        let mut term = Pty::attach(command, false);
+        if dumb {
+            term.wait(ENTER);
+            term.wait("Ask or type /");
+        } else {
+            term.wait("Scrollback on");
+            term.send(b"\x03");
+            term.wait("again to quit");
+            term.send(b"\x1b[200~PRIVATE_CANCEL\x1b[201~");
+            term.wait("PRIVATE_CANCEL");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert_eq!(public.contains(HEADER), !dumb);
+        assert_eq!(public.contains(LABEL), !dumb);
+        assert!(!public.contains(&id.to_string()));
+        assert!(!public.contains("mini --session"));
+        assert!(!public.contains("PRIVATE_CANCEL"));
+    }
+}
+
+#[test]
+fn mini_splash_never_resumes_from_a_stale_or_unreviewed_terminal() {
+    for case in [
+        "default", "archive", "rename", "private", "narrow", "signal",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut args = vec!["mini", "--scrollback"];
+        if case != "default" {
+            args.push("--splash");
+        }
+        let (cmd, db, id) = fixture(root.path(), &args, LABEL);
+        let mut term = Pty::attach(cmd, false);
+        term.wait("Scrollback on");
+        match case {
+            "archive" => db.set_session_archived(id, true).unwrap(),
+            "rename" => {
+                db.update_session_title(id, "unreviewed").unwrap();
+            }
+            "private" => {
+                term.send(F12);
+                term.wait(ENTER);
+                term.wait("Ask or type /");
+            }
+            "narrow" => {
+                term.resize(16, 58);
+                term.wait("Scrollback on");
+            }
+            "signal" => {
+                term.send(b"\x03");
+                term.wait("again to quit");
+                signal_owned_terminal(&mut term, libc::SIGTERM);
+            }
+            _ => {}
+        }
+        if case == "signal" {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while term.child.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < deadline);
+                term.pump();
+            }
+            while term.pump() {}
+            assert_eq!(term.child.wait().unwrap().code(), Some(128 + libc::SIGTERM));
+            assert_eq!(flags(&term.slave), term.initial);
+        } else {
+            term.shutdown();
+        }
+        let public = Pty::primary(&term.bytes);
+        assert_eq!(public.contains(HEADER), case != "default");
+        assert_eq!(
+            public.matches(LABEL).count(),
+            usize::from(case != "default")
+        );
+        assert!(!public.contains(&id.to_string()), "{case}");
+        assert!(!public.contains("mini --session"));
+        assert!(!public.contains("unreviewed"));
+    }
+}

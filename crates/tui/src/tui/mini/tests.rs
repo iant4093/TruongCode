@@ -35,6 +35,7 @@ fn paint(view: &mut Surface, state: &AppState, width: u16) -> String {
         state,
         !state.busy,
         Size::new(width, 30),
+        "",
         protected,
     )
     .unwrap();
@@ -218,7 +219,7 @@ fn replay_bounds_recent_records_and_failed_secret_lookup_hides_every_body() {
         .transcript
         .push(answer(Uuid::new_v4(), "never expose on error"));
     let mut out = Vec::new();
-    view.paint(&mut out, &state, true, Size::new(80, 30), || None)
+    view.paint(&mut out, &state, true, Size::new(80, 30), "", || None)
         .unwrap();
     let protected = String::from_utf8(out).unwrap();
     assert!(protected.contains("Reply kept private") && !protected.contains("never expose"));
@@ -279,7 +280,7 @@ fn mini_waits_for_host_settlement_before_announcing_scrollback_or_committing_a_r
     state.busy = false;
     state.last_stop = Some(TurnStopReason::Completed);
     let mut out = Vec::new();
-    view.paint(&mut out, &state, false, Size::new(100, 30), protected)
+    view.paint(&mut out, &state, false, Size::new(100, 30), "", protected)
         .unwrap();
     let pending = String::from_utf8(out).unwrap();
     assert!(pending.contains("Finishing"));
@@ -946,7 +947,7 @@ fn compact_footer_erases_previous_text_and_does_not_request_preview_protection()
     state.view.mini_footer = MiniFooter::Compact;
     let deny = || panic!("compact footer requested protection");
     let mut out = Vec::new();
-    view.paint(&mut out, &state, false, Size::new(110, 30), deny)
+    view.paint(&mut out, &state, false, Size::new(110, 30), "", deny)
         .unwrap();
     let frame = String::from_utf8(out).unwrap();
     assert!(frame.starts_with(inline::ERASE));

@@ -164,6 +164,12 @@ tar = { version = "=0.4.47", default-features = false }
 quick-xml = "=0.42.0"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
 
+[patch.crates-io]
+# Keep Ratatui and the foreground reader on the same 0.29 parser.
+# Upstream #1106 discards completed unknown CSI ? reports instead of
+# consuming all later keystrokes. Remove when a release includes the fix.
+crossterm = { git = "https://github.com/crossterm-rs/crossterm", rev = "9a397df6dc4f5bd3ff900bb6308b728186cb914c" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
