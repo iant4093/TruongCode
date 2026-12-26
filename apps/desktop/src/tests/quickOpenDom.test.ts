@@ -387,3 +387,126 @@ it('rejects invalid search results and ignores navigation behind another focused
   expect(dismiss).not.toHaveBeenCalled();
   expect(document.activeElement).toBe(overlay);
 });
+
+it('looks up a copied path using only the relative file, keeps the original text and ignores fuzzy neighbors', async () => {
+  const exact = { path: 'src/Case Name 雪.ts', name: 'Case Name 雪.ts', dir: 'src' };
+  const full = '/sample/' + exact.path;
+  const decoy = { path: 'old/' + exact.path, name: exact.name, dir: 'old/src' };
+  search.mockResolvedValue([decoy, exact, workspaceRow]);
+  await render();
+  await type(full + ':9:4');
+  await tick(140);
+  expect(search).toHaveBeenCalledExactlyOnceWith(exact.path, 50,
+    expect.objectContaining({ expectedWorkspace: tabs.workspace }));
+  expect(rows()).toEqual([exact.path]);
+  expect(input().value).toBe(full + ':9:4');
+  expect(selected().getAttribute('aria-description')).toBe('Line 9, column 4');
+  await type(full + '#L10C6');
+  await tick(140);
+  await key('Enter');
+  expect(search).toHaveBeenCalledOnce();
+  expect(choose).toHaveBeenCalledExactlyOnceWith(exact, 10, undefined, 6);
+  await key('Enter', { shiftKey: true });
+  expect(insert).toHaveBeenCalledExactlyOnceWith(exact.path);
+  search.mockResolvedValue([decoy]);
+  await render('workspace', 1);
+  await tick(140);
+  expect(rows()).toEqual([]);
+  await key('Enter');
+  await key('Enter', { shiftKey: true });
+  expect(choose).toHaveBeenCalledOnce();
+  expect(insert).toHaveBeenCalledOnce();
+});
+
+it('blocks invalid roots, traversal, controls and ambiguous separators without querying or showing recents', async () => {
+  await render('workspace', 0, tabs, [workspaceRow]);
+  for (const text of [
+    '/sample-old/workspace.ts', '/sample/', '/sample/../workspace.ts', '/sample//workspace.ts',
+    '/sample/./workspace.ts', '/sample/dir\\workspace.ts', '/sample/dir\u202eworkspace.ts', '/sample/dir\tworkspace.ts',
+    '\u200b/sample/workspace.ts', '\u200e /sample/workspace.ts',
+    '/sample/workspace.ts :2', '/sample/workspace.ts:1:0', 'C:\\outside\\workspace.ts', 'file:///sample/workspace.ts',
+  ]) {
+    await type(text);
+    await tick(170);
+    expect(rows(), text).toEqual([]);
+    expect(host.querySelector('.quick-open-loading')).toBeNull();
+    expect(host.querySelector('[data-reopen-file]')).toBeNull();
+    await key('Enter');
+    await key('Enter', { shiftKey: true });
+  }
+  expect(search).not.toHaveBeenCalled();
+  expect(choose).not.toHaveBeenCalled();
+  expect(insert).not.toHaveBeenCalled();
+  await type('work');
+  await tick(150);
+  expect(rows()).toEqual([workspaceRow.path]);
+});
+
+it('honors literal #L names and rejects a stale match after a workspace switch', async () => {
+  const guide = { path: 'guide', name: 'guide', dir: '' };
+  const literal = { path: 'guide#L7', name: 'guide#L7', dir: '' };
+  search.mockResolvedValue([guide, literal]);
+  await render();
+  await type('/sample/guide');
+  await tick(150);
+  expect(selected().dataset.path).toBe(guide.path);
+  await type('/sample/guide#L7');
+  await tick(150);
+  expect(rows()).toEqual([literal.path]);
+  expect(selected()?.dataset.path).toBe(literal.path);
+  expect(selected().getAttribute('aria-description')).toBeNull();
+  await key('Enter');
+  expect(choose).toHaveBeenCalledExactlyOnceWith(literal);
+  search.mockResolvedValue([guide]);
+  await render('workspace', 1);
+  await tick(150);
+  expect(input().getAttribute('aria-activedescendant')).toBeNull();
+  await key('Enter');
+  expect(choose).toHaveBeenCalledOnce();
+  let finish!: (value: WorkspaceFileMatch[]) => void;
+  search.mockReturnValueOnce(new Promise<WorkspaceFileMatch[]>((resolve) => { finish = resolve; }));
+  await type('/sample/workspace.ts');
+  await tick(130);
+  await render('workspace', 0, { ...tabs, workspace: '/switched' });
+  expect(input().value).toBe('');
+  await act(async () => { finish([workspaceRow]); });
+  expect(rows()).toEqual([]);
+  await key('Enter');
+  expect(choose).toHaveBeenCalledOnce();
+});
+
+it('never inserts a tab-only path or searches the workspace while resolving a full local path', async () => {
+  await render('open');
+  await type('/sample/a/app.ts:2');
+  expect(rows()).toEqual(['a/app.ts']);
+  await key('Enter', { shiftKey: true });
+  expect(insert).not.toHaveBeenCalled();
+  await key('Enter');
+  expect(choose).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: 'a/app.ts' }), 2, 'open');
+  await key('Tab', { ctrlKey: true });
+  expect(rows()).toEqual([]);
+  await type('/sample/archive/app.ts#L7C2');
+  await key('Enter');
+  expect(choose).toHaveBeenLastCalledWith(expect.objectContaining({ path: 'archive/app.ts' }), 7, 'closed', 2);
+  expect(search).not.toHaveBeenCalled();
+});
+
+it('rejects missing, duplicate, oversize and mislabeled full-path answers as file authorities', async () => {
+  const other = { ...workspaceRow, path: 'src/workspace.ts', dir: 'src' };
+  const noise = Array.from({ length: 50 }, (_, i) => ({ ...other, path: i + '/workspace.ts', dir: String(i) }));
+  await render();
+  await type('/sample/workspace.ts:3');
+  for (const [i, answer] of [[], [other], [workspaceRow, workspaceRow], [workspaceRow, ...noise],
+    [{ ...workspaceRow, name: 'other.ts' }]].entries()) {
+    search.mockResolvedValue(answer);
+    await render('workspace', i + 1);
+    await tick(135);
+    expect(rows()).toEqual([]);
+    await key('Enter');
+    await key('Enter', { shiftKey: true });
+  }
+  expect(choose).not.toHaveBeenCalled();
+  expect(insert).not.toHaveBeenCalled();
+  expect(open).not.toHaveBeenCalled();
+  expect(reveal).not.toHaveBeenCalled();
+});

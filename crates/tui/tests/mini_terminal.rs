@@ -3672,6 +3672,81 @@ fn repeating_folded_paste_once_reveals_one_private_block_in_both_layouts() {
     }
 }
 
+#[test]
+fn reasoning_markdown_reflows_only_on_visible_private_frames_in_both_layouts() {
+    for args in [
+        &["tui"][..],
+        &["mini", "--replay-limit", "8"],
+        &["mini", "--scrollback", "--replay-limit", "8"],
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        db.append_message(&Message::new(
+            row.id,
+            Role::Assistant,
+            vec![
+                opencode_core::MessagePart::reasoning(
+                    "**PRIVATE_THOUGHT**\n\n1. `peek` checks *twice*\n2. 界",
+                    Some("SECRET_SIGNATURE".into()),
+                ),
+                opencode_core::MessagePart::text("AFTER_THOUGHT"),
+            ],
+            row.created_at + 4,
+        ))
+        .unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        if args.contains(&"--scrollback") {
+            term.wait("AFTER_THOUGHT");
+            term.wait("Scrollback on");
+        } else {
+            term.wait(ENTER);
+            term.wait("PRIVATE_THOUGHT");
+            term.wait_for_draft_frame("AFTER_THOUGHT");
+            let visible = String::from_utf8_lossy(&term.bytes[..term.mark]);
+            assert!(visible.contains("peek") && visible.contains("界"));
+            assert!(!visible.contains("**") && !visible.contains("`peek`"));
+
+            term.send(b"\x1b[17~");
+            term.wait_for_draft_frame("hidden");
+            let start = term.mark;
+            term.resize(27, 46);
+            term.wait_for_draft_frame("AFTER_THOUGHT");
+            let hidden = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+            assert!(hidden.contains("hidden"));
+            assert!(!hidden.contains("PRIVATE_THOUGHT") && !hidden.contains("peek"));
+            term.send(b"\x1b[17~");
+            term.wait_for_draft_frame("PRIVATE_THOUGHT");
+            let start = term.mark;
+            term.resize(30, 35);
+            term.wait_for_draft_frame("AFTER_THOUGHT");
+            let narrow = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+            assert!(narrow.contains("PRIVATE_THOUGHT") && narrow.contains("peek"));
+            assert!(!narrow.contains("**") && !narrow.contains("`peek`"));
+        }
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("SECRET_SIGNATURE"));
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PRIVATE_THOUGHT") && !public.contains("peek"));
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn markdown_tables_stream_and_reflow_only_on_the_private_screen_in_both_layouts() {
     for mini in [true, false] {

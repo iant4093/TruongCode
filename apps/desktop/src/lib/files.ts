@@ -2,7 +2,7 @@
 import type { WorkspaceFileContent, WorkspaceFileMatch } from '../contract';
 import { filePoint } from './fileLocation';
 
-type FileQuery = { query: string; line?: number; column?: number };
+export type FileQuery = { query: string; line?: number; column?: number };
 
 /** Keep a jump target separate from the host-supplied workspace path.
  * Parse only search text so a real filename ending in :12 stays addressable. */

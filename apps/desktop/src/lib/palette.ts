@@ -908,6 +908,8 @@ export function boundPaletteFiles(
 
 export interface PaletteScope {
   inventory?: ReferenceInventory;
+  /** A copied full file path was submitted in the active workspace. */
+  directFile?: boolean;
   verifySelection?: boolean;
   showQuickActions?: boolean;
   workers?: readonly WorkerChoice[];
@@ -1029,6 +1031,7 @@ export function paletteResults(
     ? ['project', 'session', 'setting', 'file', 'command']
     : ['command', 'setting', 'file', 'session'];
   if (reference) order.unshift(...order.splice(order.indexOf('session'), 1));
+  else if (scope.directFile && order.includes('file')) order.unshift(...order.splice(order.indexOf('file'), 1));
   const groups = { command: commandEntries, file: fileEntries, project: projects, session: sessionEntries,
     setting: settingEntries, filter: [], draft: [], closed: [], recent: [], worker: [], message: [] };
   return {

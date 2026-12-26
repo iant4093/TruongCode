@@ -28,6 +28,7 @@ import {
 } from '../lib/files';
 import type { FileTabs } from '../lib/fileTabs';
 import { filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
+import { exactFileRows, fullFileQuery } from '../lib/fileQueryPath';
 import { fileActionKeys, fileActionsKey } from '../lib/fileTreeGit';
 import { matchFileTabs, nextQuickOpenScope, quickMentionPath, type QuickOpenScope, type TabScope } from '../lib/quickOpen';
 import { SegmentedControl } from './ui';
@@ -101,26 +102,33 @@ export function QuickOpen({
   const local = useMemo(() => (
     tabs && scope !== 'workspace' ? matchFileTabs(tabs, scope, query) : null
   ), [scope, tabs, query]);
-  const target = local ?? fileQueryTarget(query);
-  const fileQuery = target.query;
+  const full = useMemo(() => fullFileQuery(tabs?.workspace, query), [tabs?.workspace, query]);
+  const blocked = full === null;
+  const absolute = full !== undefined;
+  const target = local ?? full ?? fileQueryTarget(query);
+  const fileQuery = blocked ? '' : target.query;
+  const positionText = full?.literal ?? query;
   const [retryTick, setRetryTick] = useState(0);
   // Position-only edits keep the selected file and reuse the same search.
   // They still retire actions bearing an older line or column.
-  const search = useMemo(() => ({ workspace: tabs?.workspace, scope, fileQuery }),
-    [owner, tabs?.workspace, scope, fileQuery]);
+  const search = useMemo(() => ({ workspace: tabs?.workspace, scope, fileQuery, blocked }),
+    [owner, tabs?.workspace, scope, fileQuery, blocked, absolute]);
   const request = useMemo(() => ({ search }), [search, watchTick, retryTick]);
   const action = useMemo(() => ({}), [request, query]);
   const [answer, setAnswer] = useState<{ request: object; files: WorkspaceFileMatch[]; error?: string }>();
   const fresh = answer?.request === request ? answer : undefined;
-  const matches = fresh?.files ?? [];
-  const loading = !local && !fresh;
+  const matches = full && fresh ? exactFileRows(full, fresh.files) : fresh?.files ?? [];
+  const loading = !blocked && !local && !fresh;
   const error = local ? undefined : fresh?.error;
-  const recent = fileQuery || local ? [] : recentFiles;
+  const recent = fileQuery || local || blocked ? [] : recentFiles;
   const results = local ? local.matches : recent.length
     ? [...recent, ...matches.filter((match) => !recent.some((row) => row.path === match.path))].slice(0, 50)
     : matches;
   const ready = !loading && !error;
-  const navigation = useFileFilterNavigation(search, results, ready);
+  // Typing a literal suffix can select a different file without changing
+  // the search term. A watch refresh alone must never move the selection.
+  const navigationScope = useMemo(() => ({ search, literal: full?.literal }), [search, full?.literal]);
+  const navigation = useFileFilterNavigation(navigationScope, results, ready);
   const activeIndex = navigation.index;
   const label = scope === 'open' ? 'Open files' : scope === 'closed' ? 'Recently closed files' : 'Workspace files';
   const empty = scope === 'open' ? 'No open files in this chat.' : 'No recently closed files in this chat.';
@@ -139,7 +147,7 @@ export function QuickOpen({
 
   function choose(match: WorkspaceFileMatch) {
     if (!ready || !canAct() || !results.includes(match)) return;
-    const { line, column } = fileQueryPosition(query, target, match) ?? {};
+    const { line, column } = fileQueryPosition(positionText, target, match) ?? {};
     if (column !== undefined) onChoose(match, line, scope === 'workspace' ? undefined : scope, column);
     else if (scope !== 'workspace') onChoose(match, line, scope);
     else if (line === undefined) onChoose(match);
@@ -240,7 +248,7 @@ export function QuickOpen({
   // filesystem-watch batch re-runs the same search in place (query kept).
   const searchFiles = useWorkspaceFileSearch();
   useLayoutEffect(() => {
-    if (request.search.scope !== 'workspace') return;
+    if (request.search.scope !== 'workspace' || request.search.blocked) return;
     const { workspace, fileQuery } = request.search;
     return searchFiles({
       workspace, query: fileQuery, limit: 50, delay: fileQuery.length === 0 ? 0 : 120,
@@ -392,14 +400,15 @@ export function QuickOpen({
         )}
         <div className="quick-open-meta">
           <span data-quick-open-count aria-live="polite">
-            {ready && count > 0 && activeIndex < 0 ? 'Use arrows to select a file' : loading
+            {blocked ? 'Outside this workspace or unsupported path'
+              : ready && count > 0 && activeIndex < 0 ? 'Use arrows to select a file' : loading
               ? 'Searching workspace…'
               : error
                 ? 'Search failed'
                 : local ? count + (count === 1 ? ' file' : ' files') + (query.trim() ? ' matching your search' : '')
                 : quickOpenCountLabel(count, query)}
           </span>
-          {!local && reopenPath && onReopen && !fileQuery ? (
+          {!blocked && !local && reopenPath && onReopen && !fileQuery ? (
             <button type="button" className="button button-quiet quick-open-reopen"
               data-reopen-file title={'Reopen ' + reopenPath} onClick={onReopen}>
               <RotateCcw size={12} aria-hidden="true" />
@@ -436,10 +445,11 @@ export function QuickOpen({
           ) : results.length === 0 ? (
             <div className="palette-empty quick-open-empty" role="status">
               <p className="palette-empty-title">
-                {local && !query.trim() ? empty : quickOpenEmptyLabel(query)}
+                {blocked ? 'Cannot use this path' : local && !query.trim() ? empty : quickOpenEmptyLabel(query)}
               </p>
               <p className="palette-empty-hint">
-                {local && !query.trim() ? 'Choose Workspace to browse project files.'
+                {absolute ? 'Use the exact path of a file in this workspace.'
+                  : local && !query.trim() ? 'Choose Workspace to browse project files.'
                   : 'Try a shorter file name or part of its path.'}
               </p>
               {query.length > 0 && (
@@ -459,7 +469,7 @@ export function QuickOpen({
             results.map((match, index) => {
               const parts = fileMatchParts(match);
               const active = index === activeIndex;
-              const position = fileQueryPosition(query, target, match);
+              const position = fileQueryPosition(positionText, target, match);
               return (
                 <div
                   key={match.path}

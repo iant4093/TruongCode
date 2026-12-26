@@ -29,8 +29,17 @@ impl Lab {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_in(args, None)
+    }
+
+    fn run_in(&self, args: &[&str], zone: Option<&str>) -> Output {
         let root = self.root.path();
-        Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rs"));
+        if let Some(zone) = zone {
+            // Never change the parent process's timezone or another test's.
+            command.env("TZ", zone);
+        }
+        command
             .current_dir(&self.paths.workspace_root)
             .arg("stats")
             .args(args)
@@ -46,7 +55,11 @@ impl Lab {
     }
 
     fn json(&self, args: &[&str]) -> Value {
-        let output = self.run(&[args, &["--json"]].concat());
+        self.json_in(args, None)
+    }
+
+    fn json_in(&self, args: &[&str], zone: Option<&str>) -> Value {
+        let output = self.run_in(&[args, &["--json"]].concat(), zone);
         assert!(
             output.status.success(),
             "{}",
@@ -54,6 +67,11 @@ impl Lab {
         );
         assert!(output.stderr.is_empty());
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn local(&self, zone: &str, args: &[&str]) -> Value {
+        self.json_in(&[&["--local-time"][..], args].concat(), Some(zone))
     }
 
     fn seed(&self) {
@@ -122,6 +140,340 @@ impl Lab {
             .unwrap();
         }
     }
+}
+
+#[test]
+fn stats_without_explicit_diagnostics_leave_fresh_state_config_and_data_roots_absent() {
+    let lab = Lab::new();
+    let root = lab.root.path();
+    assert!(root.is_absolute());
+    for flag in [
+        &[][..],
+        &["--local-time"],
+        &["--local-time", "--log-level=none"],
+    ] {
+        let valid = lab.run(&[flag, &["--year", "2024", "--json"]].concat());
+        assert!(valid.status.success() && valid.stderr.is_empty());
+        let invalid = lab.run(&[flag, &["--since", "2024-02-31"]].concat());
+        assert!(!invalid.status.success() && invalid.stdout.is_empty());
+        for name in ["cfg", "data", "state"] {
+            assert!(!root.join(name).exists(), "created {name} with {flag:?}");
+        }
+    }
+    let before = lab.run(&["--local-time", "--year", "2024", "--json"]);
+    let diagnostic = lab.run(&[
+        "--local-time",
+        "--year",
+        "2024",
+        "--json",
+        "--log-level=debug",
+    ]);
+    assert!(diagnostic.status.success() && diagnostic.stderr.is_empty());
+    assert_eq!(diagnostic.stdout, before.stdout);
+    let log = std::fs::read_to_string(root.join("state/opencode-rs/debug.log")).unwrap();
+    assert!(log.contains("Local CLI diagnostics enabled"));
+    assert!(!root.join("cfg").exists() && !root.join("data").exists());
+}
+
+#[test]
+fn system_local_stats_preserve_absolute_bounds_and_reject_unsupported_years_without_writes() {
+    let lab = Lab::new();
+    let exact = [
+        "--since",
+        "2000-02-29T00:00:00.123Z",
+        "--until",
+        "2000-02-29T01:00:00.123+01:00",
+    ];
+    let utc = lab.json(&exact);
+    assert!(utc.get("time_zone").is_none());
+    let mut local = lab.json(&[&exact[..], &["--local-time"]].concat());
+    assert_eq!(
+        local.as_object_mut().unwrap().remove("time_zone"),
+        Some(json!("system local"))
+    );
+    assert_eq!(local, utc);
+    for flags in [
+        ["--year", "2038"],
+        ["--since", "1969-12-31"],
+        ["--until", "2038-01-01"],
+    ] {
+        let output = lab.run(&[&flags[..], &["--local-time"]].concat());
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("1970 through 2037"));
+    }
+    assert_eq!(lab.json(&["--year", "2038"])["sessions"], 0);
+    assert!(!database_path(&lab.paths).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_stats_select_system_years_leap_days_and_offset_changes_in_child_processes() {
+    let lab = Lab::new();
+    let ny = "America/New_York";
+    let year = lab.local(ny, &["--year", "2024"]);
+    assert_eq!(year["from_ms"], 1_704_085_200_000_i64);
+    assert_eq!(year["to_ms_exclusive"], 1_735_707_600_000_i64);
+    let last = lab.local(ny, &["--until", "2037-12-31"]);
+    assert_eq!(
+        last,
+        lab.local(ny, &["--until", "2037-12-31T23:59:59.999-05:00"])
+    );
+    let day = |zone, date| lab.local(zone, &["--since", date, "--until", date]);
+    let spring = day(ny, "2024-03-10");
+    assert_eq!(spring["from_ms"], 1_710_046_800_000_i64);
+    assert_eq!(spring["to_ms_exclusive"], 1_710_129_600_000_i64);
+    let fall = day(ny, "2024-11-03");
+    assert_eq!(fall["from_ms"], 1_730_606_400_000_i64);
+    assert_eq!(fall["to_ms_exclusive"], 1_730_696_400_000_i64);
+    let half_hour = day("Australia/Lord_Howe", "2024-10-06");
+    assert_eq!(
+        half_hour["to_ms_exclusive"].as_i64().unwrap() - half_hour["from_ms"].as_i64().unwrap(),
+        23 * 3_600_000 + 1_800_000
+    );
+    let kathmandu = "Asia/Kathmandu";
+    let leap = day(kathmandu, "2024-02-29");
+    assert_eq!(leap["from_ms"], 1_709_144_100_000_i64);
+    let days = lab.local(kathmandu, &["--days", "2"]);
+    let now = days["to_ms_exclusive"].as_i64().unwrap() - 1;
+    let offset = 345 * 60_000;
+    assert_eq!(
+        days["from_ms"],
+        ((now + offset) / 86_400_000 - 1) * 86_400_000 - offset
+    );
+    assert_eq!(lab.local(ny, &["--all"])["from_ms"], 0);
+    assert!(!database_path(&lab.paths).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_stats_disambiguate_repeated_hours_and_reject_missing_civil_times() {
+    let lab = Lab::new();
+    let ny = "America/New_York";
+    let repeated = [
+        "--local-time",
+        "--since",
+        "2024-11-03T01:30:00.123-04:00",
+        "--until",
+        "2024-11-03T01:30:00.123-05:00",
+    ];
+    let data = lab.json_in(&repeated, Some(ny));
+    assert_eq!(data["from_ms"], 1_730_611_800_123_i64);
+    assert_eq!(data["to_ms_exclusive"], 1_730_615_400_124_i64);
+    let text = String::from_utf8(lab.run_in(&repeated, Some(ny)).stdout).unwrap();
+    assert!(
+        text.contains("01:30:00.123-04:00 to 2024-11-03 01:30:00.123-05:00 system local"),
+        "{text}"
+    );
+    // Compare only after conversion. Raw wall values here appear inverted.
+    let exact = lab.local(
+        ny,
+        &[
+            "--since",
+            "2024-03-10T05:00:00.001Z",
+            "--until",
+            "2024-03-10T00:00:00.001",
+        ],
+    );
+    assert_eq!(exact["from_ms"], 1_710_046_800_001_i64);
+    assert_eq!(exact["to_ms_exclusive"], 1_710_046_800_002_i64);
+    for (zone, flag, input, reason) in [
+        (ny, "--since", "2024-11-03T01:30", "occurs twice"),
+        (ny, "--until", "2024-03-10T02:30", "does not exist"),
+        ("Pacific/Apia", "--until", "2011-12-30", "skipped"),
+        ("Pacific/Apia", "--since", "2011-12-30", "skipped"),
+        (
+            "America/St_Johns",
+            "--since",
+            "1988-10-30",
+            "crossed this date twice",
+        ),
+        (
+            "America/St_Johns",
+            "--until",
+            "1988-10-29",
+            "crossed this date twice",
+        ),
+    ] {
+        let error = lab.run_in(&["--local-time", flag, input], Some(zone));
+        assert!(!error.status.success() && error.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&error.stderr).contains(reason));
+    }
+    let later = lab.run_in(
+        &[
+            "--local-time",
+            "--since",
+            "2024-03-10T01:00",
+            "--until",
+            "2024-03-10T05:59:59.999Z",
+        ],
+        Some(ny),
+    );
+    assert!(!later.status.success() && later.stdout.is_empty());
+    let missing_midnight = lab.run_in(
+        &[
+            "--local-time",
+            "--since",
+            "2018-11-04",
+            "--until",
+            "2018-11-04",
+        ],
+        Some("America/Sao_Paulo"),
+    );
+    assert!(
+        String::from_utf8_lossy(&missing_midnight.stdout).contains("2018-11-04 01:00:00.000-02:00")
+    );
+    assert!(!database_path(&lab.paths).exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn local_stats_keep_both_days_when_absolute_instants_cross_midnight_backwards() {
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let session = db.create_session(&NewSession::new(&key, "base")).unwrap();
+    for when in [594_178_230_000, 594_178_275_000] {
+        db.append_message(&Message::new(
+            session.id,
+            Role::Assistant,
+            vec![MessagePart::text("private-answer")],
+            when,
+        ))
+        .unwrap();
+    }
+    let zone = Some("America/St_Johns");
+    let args = [
+        "--local-time",
+        "--since",
+        "1988-10-30T01:30:30Z",
+        "--until",
+        "1988-10-30T01:31:15Z",
+    ];
+    let report = lab.json_in(&args, zone);
+    assert_eq!(
+        report["activity"],
+        json!([
+            {"date":"1988-10-29","replies":1}, {"date":"1988-10-30","replies":1}
+        ])
+    );
+    let output = lab.run_in(&args, zone);
+    assert!(output.status.success() && output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Sat █\nSun █"), "{text}");
+}
+
+#[test]
+#[cfg(unix)]
+fn local_stats_share_calendar_buckets_with_worker_usage_targets_and_late_tool_results() {
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let root = db.create_session(&NewSession::new(&key, "base")).unwrap();
+    let child = db
+        .create_session(&NewSession::new(&key, "worker").with_parent_id(root.id))
+        .unwrap();
+    let foreign = db
+        .create_session(&NewSession::new("another-project", "elsewhere"))
+        .unwrap();
+    let start = 1_710_046_800_000;
+    let end = 1_710_129_600_000;
+    for (id, when) in [
+        (root.id, start - 1),
+        (child.id, start),
+        (child.id, end - 1),
+        (foreign.id, start),
+    ] {
+        let mut parts = vec![MessagePart::step_meta("base", 10, 5, 0, 0, 0.125)];
+        if when == end - 1 {
+            parts.push(MessagePart::tool_call("private-call", "read", json!({})));
+        }
+        db.append_message(&Message::new(id, Role::Assistant, parts, when))
+            .unwrap();
+    }
+    db.append_message(&Message::new(
+        child.id,
+        Role::Tool,
+        vec![MessagePart::tool_result(
+            "private-call",
+            "read",
+            "private-result",
+            false,
+            false,
+        )],
+        end,
+    ))
+    .unwrap();
+    db.append_message(&Message::new(
+        root.id,
+        Role::User,
+        vec![MessagePart::text("private-prompt")],
+        end,
+    ))
+    .unwrap();
+    drop(db);
+    let original = std::fs::read(database_path(&lab.paths)).unwrap();
+    let ny = "America/New_York";
+    let utc = lab.json_in(&["--year", "2024"], Some(ny));
+    assert_eq!(utc["active_days"], 2);
+    assert_eq!(
+        utc,
+        lab.json_in(&["--year", "2024"], Some("Asia/Kathmandu"))
+    );
+    let local = lab.local(ny, &["--year", "2024"]);
+    assert_eq!(local["active_days"], 3);
+    assert_eq!(local["best_streak"], 2);
+    assert_eq!(local["reply_days"], 2);
+    assert_eq!(
+        local["activity"],
+        json!([
+            {"date":"2024-03-09","replies":1}, {"date":"2024-03-10","replies":2}
+        ])
+    );
+    assert_eq!(local["usage"], utc["usage"]);
+    let day = ["--since", "2024-03-10", "--until", "2024-03-10"];
+    let id = root.id.to_string();
+    let scoped = lab.local(
+        ny,
+        &[
+            &day[..],
+            &[
+                "--session",
+                &id,
+                "--cost-target",
+                ".25",
+                "--token-target",
+                "30",
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(scoped["active_days"], 1);
+    assert_eq!(
+        scoped["activity"],
+        json!([{"date":"2024-03-10","replies":2}])
+    );
+    assert_eq!(scoped["subagents"], 1);
+    assert_eq!(scoped["targets"]["cost_usd"]["status"], "reached");
+    assert_eq!(scoped["targets"]["tokens"]["status"], "reached");
+    assert_eq!(scoped["tool_outcomes"]["totals"]["succeeded"], 1);
+    assert!(!scoped.to_string().contains("private-"));
+    assert_eq!(
+        lab.local(ny, &[&day[..], &["--all-projects"]].concat())["usage"]["steps"],
+        3
+    );
+    let text = String::from_utf8(
+        lab.run_in(&[&day[..], &["--local-time"]].concat(), Some(ny))
+            .stdout,
+    )
+    .unwrap();
+    assert!(text.lines().any(|line| line == "Sun █"), "{text}");
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.starts_with("Mon ") && line.contains('█')),
+        "{text}"
+    );
+    assert_eq!(std::fs::read(database_path(&lab.paths)).unwrap(), original);
 }
 
 #[test]

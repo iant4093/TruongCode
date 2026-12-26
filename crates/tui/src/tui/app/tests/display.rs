@@ -687,3 +687,189 @@ async fn mini_startup_preferences_only_apply_to_future_launches() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[test]
+fn reasoning_markdown_styles_only_visible_thoughts_and_keeps_the_source_private() {
+    use crate::tui::{find, theme::Theme};
+    use ratatui::style::Modifier;
+
+    let source = "**Reading the parser**\n\n1. `next` checks *twice*\n\n| case | result |\n| --- | --- |\n| 界 | ✓ |";
+    let theme = Theme::default();
+    for mini in [false, true] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.mini_replay = mini.then_some(10);
+        let message_id = Uuid::new_v4();
+        state.transcript.push(TranscriptEntry::Reasoning {
+            message_id,
+            text: source.into(),
+        });
+        let screen = rendered_screen(&state);
+        for text in ["Reading the parser", "1. next checks twice", "┬", "界", "✓"] {
+            assert!(screen.contains(text), "missing {text} in {screen}");
+        }
+        assert!(!screen.contains("**") && !screen.contains("`next`"));
+        assert!(find::search(&state, false, "parser", 120).is_empty());
+        let (rows, cards) = render::transcript_lines(&state, 80, &theme);
+        assert!(cards.is_empty());
+        let heading = &rows[1].spans;
+        assert_eq!(heading[0].content, "│ ");
+        assert_eq!(heading[0].style, theme.muted_style());
+        assert!(heading.iter().any(|span| {
+            span.content == "Reading the parser"
+                && span.style.fg == Some(theme.reasoning)
+                && span
+                    .style
+                    .add_modifier
+                    .contains(Modifier::BOLD | Modifier::ITALIC)
+        }));
+
+        state.view.markdown_source = true;
+        let screen = rendered_screen(&state);
+        assert!(screen.contains("**Reading the parser**"));
+        assert!(screen.contains("| --- | --- |"));
+        assert!(find::search(&state, false, "parser", 120).is_empty());
+        state.view.hide_thinking = true;
+        let screen = rendered_screen(&state);
+        assert!(screen.contains("thinking hidden") && !screen.contains("parser"));
+        state.view.hide_thinking = false;
+        state.view.markdown_source = false;
+        state.change_view(Setting::Verbosity, true);
+        let completed = rendered_screen(&state);
+        assert!(completed.contains("Activity · 1 thought") && !completed.contains("parser"));
+        state.busy = true;
+        state.stream_reasoning = Some(message_id);
+        let screen = rendered_screen(&state);
+        assert!(screen.contains("thinking…") && !screen.contains("parser"));
+        state.busy = false;
+        state.stream_reasoning = None;
+        if mini {
+            state.change_view(Setting::Verbosity, false);
+            state.mini_quiet = true;
+            let screen = rendered_screen(&state);
+            assert!(!screen.contains("thinking") && !screen.contains("parser"));
+        }
+        assert!(
+            matches!(&state.transcript[0], TranscriptEntry::Reasoning {text, ..} if text == source)
+        );
+    }
+}
+
+#[test]
+fn reasoning_markdown_links_and_controls_never_become_transcript_actions() {
+    use crate::tui::clipboard::selection::Action;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    for mini in [false, true] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.mini_replay = mini.then_some(8);
+        let message_id = Uuid::new_v4();
+        state.transcript.extend([
+            TranscriptEntry::Reasoning {
+                message_id,
+                text: "[PRIVATE_LINK](https://example.invalid/)\n![PRIVATE_IMG](file:///image)\n\x1b]8;;ignored\x07".into(),
+            },
+            TranscriptEntry::Assistant {
+                message_id,
+                text: "ACTUAL_REPLY".into(),
+            },
+        ]);
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|frame| render::draw_interactive(frame, &mut state))
+            .unwrap();
+        let painted: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!painted.chars().any(char::is_control));
+        let pointer = |label: &str, kind: MouseEventKind, offset: u16| {
+            let cell = painted[..painted.find(label).unwrap()].chars().count();
+            Event::Mouse(MouseEvent {
+                kind,
+                column: (cell % 120) as u16 + offset,
+                row: (cell / 120) as u16,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let down = |label| pointer(label, MouseEventKind::Down(MouseButton::Left), 0);
+        let drag = |label| pointer(label, MouseEventKind::Drag(MouseButton::Left), 3);
+        for label in ["PRIVATE_LINK", "PRIVATE_IMG"] {
+            assert!(matches!(state.selection_action(&down(label)), Action::Skip));
+            assert!(matches!(state.selection_action(&drag(label)), Action::Skip));
+            assert!(!state.selection.active());
+        }
+        assert!(matches!(
+            state.selection_action(&down("ACTUAL_REPLY")),
+            Action::Changed
+        ));
+        assert!(matches!(
+            state.selection_action(&drag("ACTUAL_REPLY")),
+            Action::Changed
+        ));
+        assert!(state.selection.active());
+    }
+}
+
+#[test]
+fn reasoning_markdown_keeps_a_stream_cursor_on_full_rows_and_across_fence_redraws() {
+    use crate::tui::theme::Theme;
+    let theme = Theme::default();
+    let mut state = AppState::new(".");
+    let session_id = Uuid::new_v4();
+    state.session_id = Some(session_id);
+    state.busy = true;
+    let message_id = Uuid::new_v4();
+    for delta in [
+        "123456",
+        "\n```rust\nlet 界 = \"e\u{301}\";",
+        "\n```\n---\n**done**",
+    ] {
+        state.apply_event(&AgentEvent::ReasoningDelta {
+            session_id,
+            message_id,
+            delta: delta.into(),
+        });
+        if delta == "123456" {
+            let (rows, _) = render::transcript_lines(&state, 8, &theme);
+            assert_eq!(rows[1].to_string(), "│ 123456");
+            assert_eq!(rows[2].to_string(), "│ ▌");
+        }
+        for width in [120, 1, 2, 3, 4, 5, 8, 13, 27, 80] {
+            let (lines, _) = render::transcript_lines(&state, width, &theme);
+            let body = &lines[1..];
+            assert!(
+                body.iter().all(|line| line.width() <= width),
+                "{width}: {body:?}"
+            );
+            assert!(body.last().unwrap().to_string().ends_with('▌'));
+            if width >= 4 {
+                assert!(body.iter().all(|line| line.to_string().starts_with("│ ")));
+            }
+            if width >= 80 && delta != "123456" {
+                assert!(body
+                    .iter()
+                    .any(|line| line.to_string().contains("let 界 = \"e\u{301}\";")));
+                assert!(!body.iter().any(|line| line.to_string().contains("```")));
+            }
+        }
+    }
+    state.apply_event(&AgentEvent::TextDelta {
+        session_id,
+        message_id,
+        delta: "answer".into(),
+    });
+    let (rows, _) = render::transcript_lines(&state, 80, &theme);
+    assert!(rows.iter().any(|row| row.to_string() == "│ done"));
+    assert!(rows.iter().any(|row| row.to_string().contains("answer▌")));
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.to_string().contains('▌'))
+            .count(),
+        1
+    );
+}

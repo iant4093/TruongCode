@@ -4,12 +4,13 @@ use std::io::{self, IsTerminal, Write};
 use clap::Args;
 use opencode_core::{normalize_path, now_millis};
 use opencode_storage::repository::StorageError;
-use opencode_storage::stats::{Stats, StatsScan, ToolCounts};
+use opencode_storage::stats::{Stats, StatsScan, SystemCalendar, ToolCounts};
 use serde::Serialize;
 use uuid::Uuid;
 
 use super::{print_json_listing, print_listing, runtime, CliError};
 
+mod local;
 mod targets;
 
 /// Milliseconds in a UTC calendar day.
@@ -18,20 +19,24 @@ pub const DAY: i64 = 86_400_000;
 /// Select a time range, project scope and detail level for a usage report.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct StatsArgs {
-    /// Include the last N UTC calendar days, counting today.
+    /// Include the last N calendar days, counting today. Defaults to UTC.
     #[arg(long,conflicts_with_all=["year","all"],value_parser=clap::value_parser!(u32).range(1..))]
     days: Option<u32>,
-    /// Select a UTC calendar year (default: current year).
+    /// Select a calendar year. Defaults to the current UTC year.
     #[arg(long,conflicts_with="all",value_parser=clap::value_parser!(u16).range(1970..=9999))]
     year: Option<u16>,
     /// Include all retained history for the selected scope.
     #[arg(long)]
     all: bool,
-    /// Start on this UTC date or at this ISO 8601 timestamp, inclusive.
-    /// With --until alone the report starts on 1970-01-01. Offsets convert to UTC.
+    /// Use system local dates and calendar days for 1970 through 2037.
+    /// An explicit offset or Z selects an exact instant. Include one for repeated times.
+    #[arg(long)]
+    local_time: bool,
+    /// Start on this date or at this ISO 8601 timestamp, inclusive. Defaults
+    /// to UTC. With --until alone the report starts at the Unix epoch.
     #[arg(long, value_name = "DATE", conflicts_with_all = ["days", "year", "all"])]
     since: Option<String>,
-    /// Include this whole UTC date or end at an exact instant such as
+    /// Include this whole date or end at an exact instant such as
     /// 2024-02-29T12:30:00.123-05:00. With --since alone the report ends now.
     #[arg(long, value_name = "DATE", conflicts_with_all = ["days", "year", "all"])]
     until: Option<String>,
@@ -113,6 +118,8 @@ impl StatsArgs {
 #[derive(Serialize)]
 struct Report {
     scope: &'static str,
+    #[serde(skip)]
+    local: Option<local::Labels>,
     from_ms: i64,
     to_ms_exclusive: i64,
     #[serde(flatten)]
@@ -131,6 +138,8 @@ struct ReplyDay {
 struct JsonReport<'a> {
     #[serde(flatten)]
     report: &'a Report,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_zone: Option<&'static str>,
     reply_days: usize,
     best_streak: usize,
     activity: Vec<ReplyDay>,
@@ -203,12 +212,20 @@ pub(crate) fn levels(activity: &[(i64, u64)]) -> Vec<(i64, usize)> {
 }
 
 pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
-    let (from, to) = args.bounds(now_millis())?;
+    let now = now_millis();
+    let (from, to, local, scan) = if args.local_time {
+        let calendar = SystemCalendar::open()?;
+        let (from, to) = local::bounds(&args, &calendar, now)?;
+        let labels = local::Labels::new(&calendar, from, to)?;
+        (from, to, Some(labels), calendar.scan())
+    } else {
+        let (from, to) = args.bounds(now)?;
+        (from, to, None, StatsScan::default())
+    };
     let workspace = runtime::current_workspace_root()?;
     let path = runtime::database_path(&runtime::config_paths(&workspace)?);
     let selected = args.project.as_deref().unwrap_or(&workspace);
     let key = normalize_path(selected);
-    let scan = StatsScan::default();
     let scope = if args.session.is_some() {
         "session and workers"
     } else if args.all_projects {
@@ -240,6 +257,7 @@ pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
     })?;
     let mut report = Report {
         scope,
+        local,
         from_ms: from,
         to_ms_exclusive: to,
         stats,
@@ -255,6 +273,7 @@ pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
         let days = &report.stats.activity;
         print_json_listing(&JsonReport {
             report: &report,
+            time_zone: args.local_time.then_some("system local"),
             reply_days: days.len(),
             best_streak: streak(days),
             activity: days
@@ -304,7 +323,7 @@ pub(crate) fn tool_line(name: &str, calls: u64, counts: ToolCounts) -> String {
     format!("{name} · {calls} · {}", outcome_text(counts))
 }
 
-// A column is a Monday-first UTC week. Clip only the picture, never the
+// A column is a Monday-first calendar week. Clip only the picture, never the
 // totals, streak or JSON rows. Piped output gets a predictable width.
 fn calendar(out: &mut impl Write, report: &Report, width: usize) -> io::Result<()> {
     if width < 20 {
@@ -315,10 +334,26 @@ fn calendar(out: &mut impl Write, report: &Report, width: usize) -> io::Result<(
     };
     let first = if report.from_ms == 0 {
         first_reply
+    } else if let Some(labels) = &report.local {
+        labels.first.div_euclid(DAY)
     } else {
         report.from_ms / DAY
     };
-    let last = (report.to_ms_exclusive - 1) / DAY;
+    let last = report
+        .local
+        .as_ref()
+        .map_or(report.to_ms_exclusive - 1, |labels| labels.last)
+        .div_euclid(DAY);
+    // An explicit offset range can cross midnight backwards. Include the
+    // entire ordered span of reply days even if the endpoint dates reverse.
+    let first = first.min(first_reply);
+    let last = last.max(
+        report
+            .stats
+            .activity
+            .last()
+            .map_or(first_reply, |row| row.0),
+    );
     let monday = |day: i64| day - (day + 3).rem_euclid(7);
     let end = monday(last);
     let weeks = (width - 4).min(53);
@@ -390,9 +425,24 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
             date(ms)
         }
     };
-    let start = endpoint(report.from_ms);
-    let last = endpoint((report.to_ms_exclusive - 1).max(report.from_ms));
-    writeln!(out, "Usage · {} · {start} to {last} UTC", report.scope)?;
+    let end = (report.to_ms_exclusive - 1).max(report.from_ms);
+    if let Some(labels) = &report.local {
+        let mut start = endpoint(labels.first);
+        let mut last = endpoint(labels.last);
+        if args.custom_window() {
+            start.push_str(&local::offset(labels.first, report.from_ms));
+            last.push_str(&local::offset(labels.last, end));
+        }
+        writeln!(
+            out,
+            "Usage · {} · {start} to {last} system local",
+            report.scope
+        )?;
+    } else {
+        let start = endpoint(report.from_ms);
+        let last = endpoint(end);
+        writeln!(out, "Usage · {} · {start} to {last} UTC", report.scope)?;
+    }
     if !(args.models || args.tools || args.cost || args.full) {
         let width = if io::stdout().is_terminal() {
             crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns))
@@ -558,6 +608,7 @@ mod tests {
     fn calendar_bounds_long_ranges_without_clipping_the_best_streak() {
         let report = Report {
             scope: "project",
+            local: None,
             targets: None,
             from_ms: 0,
             to_ms_exclusive: 701 * DAY,
@@ -642,6 +693,7 @@ mod tests {
         };
         let report = Report {
             scope: "project",
+            local: None,
             targets: None,
             from_ms: 0,
             to_ms_exclusive: DAY,

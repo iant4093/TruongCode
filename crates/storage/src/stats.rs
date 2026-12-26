@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 use crate::repository::StorageError;
 
+mod local;
 mod outcomes;
+pub use local::SystemCalendar;
 pub use outcomes::{ToolCounts, ToolOutcomes};
 
 fn zero(n: &u64) -> bool {
@@ -73,9 +75,10 @@ pub struct Stats {
     /// User messages in top-level chats, excluding prompts sent to workers.
     pub primary_prompts: u64,
     pub assistant_messages: u64,
-    /// UTC days with a user or assistant message, including unanswered prompts.
+    /// Calendar days with a user or assistant message, including unanswered prompts.
     pub active_days: u64,
-    /// Ordered UTC epoch day and assistant message count for calendar reads.
+    /// Ordered civil day numbers since 1970-01-01 and assistant message counts.
+    /// Days are UTC unless the scan was created by a system calendar.
     #[serde(skip)]
     pub activity: Vec<(i64, u64)>,
     pub usage: Usage,
@@ -112,6 +115,7 @@ fn count(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
 pub struct StatsScan {
     cancelled: AtomicBool,
     interrupt: OnceLock<rusqlite::InterruptHandle>,
+    local_days: bool,
 }
 
 /// Coverage of retained local usage. Positive costs can be provider charges
@@ -163,7 +167,7 @@ impl StatsScan {
     }
 
     /// Read daily replies and totals in one snapshot. None combines matching
-    /// activity from all workspaces before grouping by UTC day.
+    /// activity from all workspaces before grouping by calendar day.
     pub fn read_with_activity(
         &self,
         path: &Path,
@@ -260,6 +264,10 @@ fn read(
     mut detail: Detail<'_>,
 ) -> Result<Stats, StorageError> {
     scan.check()?;
+    if scan.local_days {
+        local::check(from)?;
+        local::check(to.saturating_sub(1).max(from))?;
+    }
     if !path.try_exists()? {
         if let Some(id) = root {
             return Err(StorageError::SessionNotFound(id));
@@ -328,6 +336,13 @@ fn read(
         ""
     };
     scan.check()?;
+    // Local conversion can consult the system timezone database for each
+    // instant. Count active dates from the same groups as replies below.
+    let active_days = if scan.local_days {
+        "0"
+    } else {
+        "count(DISTINCT m.created_at / 86400000)"
+    };
     let mut stats = tx.query_row(
         &format!(
             "WITH RECURSIVE {scope}
@@ -335,7 +350,7 @@ fn read(
                 count(DISTINCT CASE WHEN s.parent_id IS NOT NULL THEN s.id END),
                 count(CASE WHEN m.role='user' THEN 1 END),
                 count(CASE WHEN m.role='assistant' THEN 1 END),
-                count(DISTINCT m.created_at / 86400000),
+                {active_days},
                 count(CASE WHEN m.role='user' AND s.parent_id IS NULL THEN 1 END)
          FROM scope s {join} messages m ON s.id=m.session_id
          WHERE m.created_at>=?2 AND m.created_at<?3
@@ -355,20 +370,35 @@ fn read(
         },
     )?;
 
-    if !matches!(detail, Detail::Totals) {
+    if scan.local_days || !matches!(detail, Detail::Totals) {
         scan.check()?;
+        let (date, replies, roles) = if scan.local_days {
+            (
+                "unixepoch(m.created_at/1000,'unixepoch','localtime','start of day')/86400",
+                "sum(m.role='assistant')",
+                "m.role IN ('user','assistant')",
+            )
+        } else {
+            ("m.created_at / 86400000", "count(*)", "m.role='assistant'")
+        };
         let mut days = tx.prepare(&format!(
             "WITH RECURSIVE {scope}
-             SELECT m.created_at / 86400000 AS day,count(*)
+             SELECT {date} AS day,{replies}
              FROM scope s {join} messages m ON s.id=m.session_id
              WHERE m.created_at>=?2 AND m.created_at<?3
-             AND m.role='assistant' {original}
+             AND {roles} {original}
              GROUP BY day ORDER BY day"
         ))?;
         let rows = days.query_map(window, |row| Ok((row.get(0)?, count(row, 1)?)))?;
         for day in rows {
             scan.check()?;
-            stats.activity.push(day?);
+            let (date, replies) = day?;
+            if scan.local_days {
+                stats.active_days += 1;
+            }
+            if replies > 0 {
+                stats.activity.push((date, replies));
+            }
         }
     }
 

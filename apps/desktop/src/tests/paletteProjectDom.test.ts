@@ -1212,3 +1212,155 @@ describe('Exact project paths', () => {
     expect(open).not.toHaveBeenCalled();
   });
 });
+
+describe('Copied full paths in file-capable palettes', () => {
+  const file = { path: 'src/Case Name 雪.ts', name: 'Case Name 雪.ts', dir: 'src' };
+  const neighbor = { ...file, path: 'older/' + file.path, dir: 'older/src' };
+  const full = here + '/' + file.path;
+  const native = full.replaceAll('/', '\\');
+  const openFile = vi.fn();
+  const onSession = vi.fn();
+  const command = vi.fn();
+  const lookup = vi.fn(async () => [neighbor, file]);
+  const controls: Partial<ComponentProps<typeof CommandPalette>> = {
+    workspacePath: here, onOpenFile: openFile, onOpenMessage: vi.fn(), onOpenSession: onSession,
+    onCommand: command, searchFiles: lookup,
+    sessions: [{ ...local, title: full }],
+    commands: [{ id: 'settings', label: full, description: 'A command with the same name', keywords: ['/todos'] }],
+  };
+  const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(400); });
+  const listed = () => [...host.querySelectorAll<HTMLElement>('.palette-file-row')].map(el => el.title);
+
+  it.each(['quick', 'all'] as const)('resolves only the exact row ahead of commands and chats in %s', async mode => {
+    await render({ ...controls, mode });
+    await type(full);
+    expect(active()).toBeNull();
+    await key('Enter');
+    await tick();
+    expect(lookup).toHaveBeenCalledExactlyOnceWith(file.path, 8);
+    expect(listed()).toEqual([file.path]);
+    expect(active()?.title).toBe(file.path);
+    expect(host.querySelector('.palette-row')).toBe(active());
+    await key('Enter');
+    expect(openFile).toHaveBeenCalledExactlyOnceWith(file.path);
+    expect(onSession).not.toHaveBeenCalled();
+    expect(command).not.toHaveBeenCalled();
+    await type(native + ':23:4');
+    await tick();
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(input().value).toBe(native + ':23:4');
+    expect(active()?.textContent).toContain('Line 23, column 4');
+    await key('Enter');
+    expect(openFile).toHaveBeenLastCalledWith(file.path, 23, 4);
+    await type(full);
+    await tick();
+    await key('ArrowDown');
+    await key('Enter');
+    if (mode === 'quick') expect(onSession).toHaveBeenCalledWith(local.id);
+    else expect(command).toHaveBeenCalledWith('settings');
+  });
+
+  it('does not hand Enter to a title after incomplete, mislabeled or stale answers', async () => {
+    const noise = Array.from({ length: 8 }, (_, i) => ({ ...file, path: i + '/' + file.name, dir: String(i) }));
+    await render(controls);
+    await type(full);
+    await tick();
+    expect(active()?.title).toBe(file.path);
+    for (const [index, answer] of [[neighbor], [file, file], [{ ...file, name: 'wrong' }], [file, ...noise]].entries()) {
+      lookup.mockResolvedValueOnce(answer);
+      await render({ ...controls, watchTick: index + 1 });
+      await key('Enter');
+      await tick();
+      expect(listed()).toEqual([]);
+      expect(active()).toBeNull();
+      await key('Enter');
+    }
+    expect(onSession).not.toHaveBeenCalled();
+    expect(openFile).not.toHaveBeenCalled();
+    expect(command).not.toHaveBeenCalled();
+    await click('.palette-session-row');
+    expect(onSession).toHaveBeenCalledWith(local.id);
+  });
+
+  it('retires a delayed lookup on owner change and does not revive it on return', async () => {
+    let finish!: (files: typeof file[]) => void;
+    lookup.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await render(controls);
+    await type(full);
+    await tick();
+    const next = { ...inventory, board: { ...inventory.board, activeSession: { ...local, created_at: local.created_at + 1 } } };
+    await render({ ...controls, inventory: next });
+    await act(async () => { finish([file]); });
+    await render(controls);
+    await tick();
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(active()).toBeNull();
+    expect(listed()).toEqual([]);
+    await key('Enter');
+    expect(onSession).not.toHaveBeenCalled();
+    expect(openFile).not.toHaveBeenCalled();
+    await type(native);
+    await tick();
+    await key('Enter');
+    expect(openFile).toHaveBeenCalledWith(file.path);
+  });
+
+  it('preserves slash commands even when the current workspace is the filesystem root', async () => {
+    const board = { ...inventory.board, workspacePath: '/' };
+    await render({ ...controls, mode: 'all', inventory: { ...inventory, board }, workspacePath: '/' });
+    await type('/todos');
+    await key('Enter');
+    expect(command).toHaveBeenCalledExactlyOnceWith('settings');
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it('prefers an exact literal suffix to a jump, with no automatic transfer after a watcher refresh', async () => {
+    const literal = { ...file, path: file.path + '#L3', name: file.name + '#L3' };
+    lookup.mockResolvedValueOnce([file, literal]);
+    await render(controls);
+    await type(full + '#L3');
+    await tick();
+    expect(listed()).toEqual([literal.path]);
+    expect(active()?.getAttribute('aria-description')).toBeNull();
+    await key('Enter');
+    expect(openFile).toHaveBeenCalledExactlyOnceWith(literal.path);
+    await render({ ...controls, watchTick: 1 });
+    await tick();
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(openFile).toHaveBeenCalledOnce();
+    await key('ArrowDown');
+    await key('Enter');
+    expect(openFile).toHaveBeenLastCalledWith(file.path, 3);
+  });
+
+  it('never submits an external, unsafe or ownerless path and leaves known projects and explicit commands alone', async () => {
+    await render(controls);
+    for (const path of ['D:/outside/code.rs', 'C:/work/app-old/src/a.rs', here + '/../outside.rs',
+      '\\\\?\\C:\\work\\app\\f.rs', here + '/a/\u202eb.rs', 'file:///etc/hosts']) {
+      await type(path);
+      await tick();
+      await key('Enter');
+      expect(active()).toBeNull();
+    }
+    await render({ ...controls, inventory: undefined, workspacePath: undefined });
+    await type(full);
+    await tick();
+    await key('Enter');
+    expect(onSession).not.toHaveBeenCalled();
+    expect(command).not.toHaveBeenCalled();
+    expect(openFile).not.toHaveBeenCalled();
+    await render({ ...controls, projects: [...projects, { ...projects[1]!, path: full }] });
+    await type(native);
+    await tick();
+    await key('Enter');
+    expect(open).toHaveBeenCalledWith(full);
+    expect(lookup).not.toHaveBeenCalled();
+    await type('>' + full);
+    await key('Enter');
+    expect(command).toHaveBeenCalledWith('settings');
+    await type('>/todos');
+    await key('Enter');
+    expect(command).toHaveBeenCalledTimes(2);
+  });
+});

@@ -110,6 +110,8 @@ import {
 } from '../lib/palette';
 import { formatRelativeTime } from '../lib/format';
 import { fileQueryPosition, fileQueryTarget } from '../lib/files';
+import { exactFileRows, fullFileQuery } from '../lib/fileQueryPath';
+import { validFileResults } from '../lib/fileFilterNavigation';
 import type { SettingHit } from '../lib/settingsSearch';
 import { homeSessionProject, homeSessionTitle } from '../lib/home';
 import { parseSessionReference } from '../lib/sessionReference';
@@ -262,6 +264,14 @@ const MODES: Record<PaletteMode, { title: string; hint: string; empty: string }>
   archived: { title: 'Archived sessions', hint: 'Choose a session to restore and open', empty: 'Only archived sessions are shown here.' },
 };
 
+function paletteFilePath(workspace: string | undefined, query: string, commands: readonly PaletteCommand[]) {
+  const text = query.trim();
+  if (/^\/[^\\/]*$/.test(text) && (workspace !== '/' ||
+      commands.some(c => c.keywords.some(word => word.toLowerCase().startsWith(text.toLowerCase()))))) return;
+  if (/^[a-z][a-z+.\d-]+:\/\//i.test(text) && !/^file:/i.test(text)) return;
+  return fullFileQuery(workspace, query);
+}
+
 function fileSearchError(reason: unknown): string {
   if (typeof reason === 'string' && reason.trim().length > 0) return reason.trim();
   if (reason instanceof Error && reason.message.trim().length > 0) return reason.message.trim();
@@ -335,6 +345,11 @@ export function CommandPalette({
 } & PaletteScope) {
   const returning = mode === 'quick' && restoreMessage?.workspace === workspacePath ? restoreMessage : undefined;
   const [query, changeText] = useState(returning?.query ?? '');
+  const origin = inventory?.board.activeSession;
+  // Returning to the same chat later does not revive text from its earlier visit.
+  const owner = useMemo(() => ({}), [workspacePath, inventory?.board.workspacePath, origin?.id, origin?.created_at]);
+  const fileOwner = workspacePath && inventory?.board.workspacePath === workspacePath ? owner : null;
+  const [typedBy, setTypedBy] = useState(fileOwner);
   const [activeKey, setActiveKey] = useState<PaletteSelection>(() => returning ? quickMessageKey(returning) : null);
   const pointer = useRef<{ x: number; y: number } | null>(null);
   const [drill, setDrill] = useState<ProjectDrill | null>(null);
@@ -347,7 +362,7 @@ export function CommandPalette({
   const filter = selection?.project ?? null;
   const [pick, setPick] = useState<{ saved: ProjectInput; key: PaletteSelection } | null>(null);
   const [heldRoot, setHeldRoot] = useState<{
-    scope: string; text: string; path: string | null; owner: string;
+    scope: string; text: string; path: string | null; owner: object;
   } | null>(null);
   const [caret, setCaret] = useState<number | null>(null);
   const composing = useRef(false);
@@ -359,6 +374,7 @@ export function CommandPalette({
   const returnedWithBackspace = useRef(false);
   function setQuery(text: string, position: number | null = null) {
     changeText(text);
+    setTypedBy(fileOwner);
     setCaret(position);
     setActiveKey(null);
     if (!pick && scope === 'quick' && !text.trimStart().startsWith('>')) setScope(null);
@@ -453,27 +469,26 @@ export function CommandPalette({
   const currentRoot = useMemo(() => rootScope === null ? undefined :
     projectRoot(rootText, rootScope === 'filter' ? filterProjects : projects ?? []),
     [rootScope, rootText, filterProjects, projects]);
-  const origin = inventory?.board.activeSession;
-  const rootOwner = currentRoot ? JSON.stringify([
-    workspacePath, inventory?.board.workspacePath, origin?.id, origin?.created_at,
-  ]) : '';
   const retained = heldRoot?.scope === rootScope && heldRoot.text === rootText ? heldRoot : null;
-  const requestedRoot = retained && retained.owner !== rootOwner ? null : retained ? retained.path : currentRoot;
+  const requestedRoot = retained && retained.owner !== owner ? null : retained ? retained.path : currentRoot;
   useLayoutEffect(() => {
     if (retained) return;
     if (rootScope && currentRoot !== undefined) {
-      setHeldRoot({ scope: rootScope, text: rootText, path: currentRoot, owner: rootOwner });
+      setHeldRoot({ scope: rootScope, text: rootText, path: currentRoot, owner });
     } else if (heldRoot) setHeldRoot(null);
-  }, [rootScope, rootText, currentRoot, rootOwner, heldRoot, retained]);
-  const fileTarget = fileQueryTarget(
-    globalQuery && !requestedId && requestedRoot === undefined &&
-      (currentMode === 'all' || currentMode === 'quick') ? trimmedQuery : '',
-  );
-
-  const fileQuery = fileTarget.query;
+  }, [rootScope, rootText, currentRoot, owner, heldRoot, retained]);
+  const fileText = globalQuery && !requestedId && requestedRoot === undefined &&
+    (currentMode === 'all' || currentMode === 'quick') ? query : '';
+  // A copied path is distinct from a slash command or ordinary search
+  // text. Do not send it to body search or activate a same-named chat.
+  const full = useMemo(() => paletteFilePath(workspacePath, fileText, commands), [workspacePath, fileText, commands]);
+  const directFile = full !== undefined;
+  const fileTarget = full ?? fileQueryTarget(directFile ? '' : fileText);
+  const positionText = full?.literal ?? trimmedQuery;
+  const fileQuery = directFile && (!fileOwner || typedBy !== fileOwner) ? '' : fileTarget.query;
   const messages = useQuickMessages(
     showQuickActions && onOpenMessage && !projectBlocked && !prefix && !composingQuery &&
-      !trimmedQuery.startsWith('@') && !requestedId && requestedRoot === undefined && fileTarget.line === undefined
+      !trimmedQuery.startsWith('@') && !requestedId && requestedRoot === undefined && !directFile && fileTarget.line === undefined
       ? trimmedQuery : '',
     workspacePath, inventory, pinnedIds,
   );
@@ -492,16 +507,18 @@ export function CommandPalette({
       workspace: workspacePath, query: fileQuery, limit: PALETTE_FILE_LIMIT,
       delay: PALETTE_FILE_DEBOUNCE_MS, lookup: searchFilesRef.current,
       result(rows) {
-        setFileResults(boundPaletteFiles(Array.isArray(rows) ? rows : []));
+        if (directFile && !validFileResults(rows, PALETTE_FILE_LIMIT)) {
+          setFilesError('The file list could not be verified.');
+        } else setFileResults(boundPaletteFiles(Array.isArray(rows) ? rows : []));
         setFilesLoading(false);
       },
       error(reason) {
         setFileResults([]);
         setFilesLoading(false);
-        setFilesError(fileSearchError(reason));
+        setFilesError(directFile ? 'Could not verify this workspace file.' : fileSearchError(reason));
       },
     });
-  }, [fileQuery, watchTick, currentMode, workspacePath, scheduleFiles]);
+  }, [fileQuery, directFile, watchTick, currentMode, workspacePath, scheduleFiles]);
 
   const results = useMemo(
     () => options ?? chats.results ??
@@ -510,11 +527,11 @@ export function CommandPalette({
         verifySelection ? scoped.filtered : sessions,
         trimmedQuery,
         pinnedIds,
-        fileQuery ? fileResults : [],
-        { mode: currentMode, projects, projectBlocked, archived: restoreChat ? scoped.filtered : archived,
+        !fileQuery ? [] : full ? exactFileRows(full, fileResults) : fileResults,
+        { mode: currentMode, directFile, projects, projectBlocked, archived: restoreChat ? scoped.filtered : archived,
           recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, showLanguageServers, inventory, verifySelection, showQuickActions },
       ),
-    [options, chats.results, commands, sessions, pinnedIds, trimmedQuery, fileQuery, fileResults, currentMode, projects, projectBlocked,
+    [options, chats.results, commands, sessions, pinnedIds, trimmedQuery, fileQuery, full, directFile, fileResults, currentMode, projects, projectBlocked,
       archived, recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, showLanguageServers, inventory,
       verifySelection, scoped.filtered, restoreChat, showQuickActions],
   );
@@ -552,6 +569,7 @@ export function CommandPalette({
       return entries.findIndex(entry => (entry.kind === 'project' || entry.kind === 'filter') &&
         entry.project?.path === requestedRoot && isPaletteEntrySelectable(entry));
     }
+    if (directFile) return entries.findIndex(entry => entry.kind === 'file');
     if (picker) return entries.length === 1 || !needle?.trim() ? 0 : -1;
     // Choosing a filter never arms Enter to start a draft or open a chat.
     if (draftScope) return -1;
@@ -570,9 +588,9 @@ export function CommandPalette({
     if (entries[first]?.kind === 'message' && filesLoading) return -1;
     return showQuickActions && entries[first]?.kind === 'command' ? -1 : first;
   }, [entries, activeKey, checkingClosed, restoreChat, showQuickActions, filesLoading, requestedId, picker, needle, draftScope,
-    requestedRoot, currentRoot]);
+    requestedRoot, currentRoot, directFile]);
   const activeEntry = activeIndex >= 0 ? entries[activeIndex] : undefined;
-  const chooseResult = (!!requestedId || requestedRoot !== undefined || draftScope || activeKey === SCROLLED_AWAY) &&
+  const chooseResult = (!!requestedId || requestedRoot !== undefined || directFile || draftScope || activeKey === SCROLLED_AWAY) &&
     !activeEntry && entries.length > 0;
   const activeOptionId = activeEntry ? optionDomId(paletteEntryKey(activeEntry)) : undefined;
 
@@ -583,6 +601,7 @@ export function CommandPalette({
   useLayoutEffect(() => {
     if (typeof activeKey === 'string' && activeKey.startsWith('draft:') && !draftProject) setActiveKey(null);
     if (!activeKey && activeEntry && (project || (activeEntry.kind === 'filter' && requestedRoot === undefined) ||
+        (directFile && activeEntry.kind === 'file') ||
         activeEntry.kind === 'message' ||
         (activeEntry.kind === 'session' && (activeEntry.reference || activeEntry.verified)))) {
       setActiveKey(selectionKey(activeEntry));
@@ -592,7 +611,7 @@ export function CommandPalette({
     restore.current = null;
     inputRef.current?.focus();
     inputRef.current?.setSelectionRange(origin.start, origin.end, origin.direction);
-  }, [activeEntry, activeKey, drill, project, query, pick, draftProject, requestedRoot]);
+  }, [activeEntry, activeKey, drill, project, query, pick, draftProject, requestedRoot, directFile]);
 
   function browse(entry: Extract<PaletteEntry, { kind: 'project' }>) {
     const input = inputRef.current;
@@ -732,7 +751,10 @@ export function CommandPalette({
     } else if (entry.kind === 'project') {
       onOpenProject?.(entry.project.path);
     } else if (entry.kind === 'file') {
-      const position = fileQueryPosition(trimmedQuery, fileTarget, entry.file);
+      if (directFile && (!fileQuery || filesLoading || filesError || !entries.includes(entry) ||
+          !inputRef.current?.isConnected || inputRef.current.closest('[hidden],[inert],[aria-hidden="true"]') ||
+          document.hidden || !optionVisible(entry))) return;
+      const position = fileQueryPosition(positionText, fileTarget, entry.file);
       if (!position) onOpenFile(entry.file.path);
       else if (position.column === undefined) onOpenFile(entry.file.path, position.line);
       else onOpenFile(entry.file.path, position.line, position.column);
@@ -950,7 +972,7 @@ export function CommandPalette({
     }
     if (entry.kind === 'file') {
       const { file } = entry;
-      const position = fileQueryPosition(trimmedQuery, fileTarget, file);
+      const position = fileQueryPosition(positionText, fileTarget, file);
       return (
         <div key={key} {...common} aria-label={file.path} aria-description={position?.label} data-path={file.path} title={file.path}>
           <span className="palette-row-icon" aria-hidden="true"><FileText size={15} strokeWidth={1.7} /></span>
@@ -1194,6 +1216,7 @@ export function CommandPalette({
               <p className="palette-empty-hint">
                 {currentMode === 'closed' && !filtered ? 'Chats you close will appear here.' : fileQuery && filesError !== null
                   ? 'File search failed. Try a command or session title.'
+                  : directFile ? 'Use the exact path of a file in this workspace.'
                   : requestedId ? 'Check the session ID or search by title.'
                   : includeSettings ? 'Try a page, setting, file or session title.' : display.empty}
               </p>
@@ -1241,7 +1264,7 @@ export function CommandPalette({
           {sections.length > 1 && (
             <span className="palette-footer-keys"><kbd>{mac ? '⌥' : 'Alt'} ↑↓</kbd> section</span>
           )}
-          {activeKey !== SCROLLED_AWAY && ((!requestedId && !draftScope) || activeEntry) && (
+          {activeKey !== SCROLLED_AWAY && ((!requestedId && requestedRoot === undefined && !directFile && !draftScope) || activeEntry) && (
             <span className="palette-footer-keys">
               <kbd>↵</kbd>
               {picker ? 'filter' : currentMode === 'archived' ? 'restore and open'

@@ -68,3 +68,39 @@ it('wraps through all three scopes in both directions', () => {
   expect(nextQuickOpenScope('open', false)).toBe('closed');
   expect(nextQuickOpenScope('closed', false)).toBe('workspace');
 });
+
+it('round-trips copied Windows and UNC paths using only the selected scope and exact spelling', () => {
+  for (const workspace of ['C:/demo', '//storage/share/demo']) {
+    const owner = { ...files, workspace };
+    const native = workspace.replaceAll('/', '\\');
+    expect(matchFileTabs(owner, 'open', native + '\\src\\私の文書.md:3:7')).toMatchObject({
+      query: 'src/私の文書.md', line: 3, column: 7, matches: [{ path: 'src/私の文書.md' }],
+    });
+    expect(matchFileTabs(owner, 'closed', native + '/a\\b.ts#L8')).toMatchObject({
+      query: 'a/b.ts', line: 8, matches: [{ path: 'a/b.ts' }],
+    });
+    expect(matchFileTabs(owner, 'open', native + '/a/b.ts').matches).toEqual([]);
+    expect(matchFileTabs(owner, 'open', workspace + '/src/app.tsx').matches).toEqual([]);
+    expect(matchFileTabs(owner, 'open', workspace + '/src/App').matches).toEqual([]);
+    expect(matchFileTabs(owner, 'open', workspace + '/guide#L7')).toMatchObject({
+      query: 'guide#L7', matches: [{ path: 'guide#L7' }],
+    });
+    expect(matchFileTabs(owner, 'open', workspace + '/guide#L7').line).toBeUndefined();
+    expect(matchFileTabs(owner, 'open', workspace + '/guide#L7:4').line).toBe(4);
+  }
+});
+
+it('rejects duplicate exact names, untrusted roots and native device syntax', () => {
+  expect(matchFileTabs({ ...files, paths: [...files.paths, 'src/App.tsx'] }, 'open', 'C:/demo/src/App.tsx').matches)
+    .toEqual([]);
+  for (const root of ['D:/demo', 'C:/demo-other', 'C:/demo/..', 'C:demo', '\\\\?\\C:\\demo', '//./C:/demo']) {
+    expect(paths(root + '/src/App.tsx')).toEqual([]);
+  }
+  expect(paths('C:/demo/guide :12')).toEqual([]);
+  expect(paths('C:/demo/guide:0:2')).toEqual([]);
+  const single = { ...files, paths: ['x'] };
+  expect(matchFileTabs(single, 'open', 'x:12').matches).toEqual([]);
+  expect(matchFileTabs({ ...single, workspace: '/work' }, 'open', 'x:12')).toMatchObject({
+    query: 'x', line: 12, matches: [{ path: 'x' }],
+  });
+});

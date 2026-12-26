@@ -948,6 +948,7 @@ pub async fn run(cli: Cli) -> i32 {
         opencode_integrations::config::provider_roots::capture();
         if !matches!(&command, Command::Run(args) if args.ephemeral)
             && !matches!(&command, Command::Session(args) if args.creates_session())
+            && (!matches!(&command, Command::Stats(_)) || cli.log_level.is_some())
         {
             logging::init(cli.log_level);
         }

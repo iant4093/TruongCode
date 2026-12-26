@@ -1791,6 +1791,61 @@ pub(super) fn message_body(
     }
 }
 
+/// Style only a visible thought. Use the same inert Markdown or source
+/// projection as an answer, without registering any message actions.
+fn reasoning_body(
+    state: &AppState,
+    text: &str,
+    width: usize,
+    theme: &Theme,
+    streaming: bool,
+) -> Vec<Line<'static>> {
+    let rail = match width {
+        0..=2 => "",
+        3 => "│",
+        _ => "│ ",
+    };
+    let gutter = Span::styled(rail, theme.muted_style());
+    let available = width.saturating_sub(gutter.width()).max(1);
+    let mut body = message_body(state, text, available, theme);
+    // A fence header or fixed list prefix can be wider than a narrow
+    // terminal. Fit it before adding the rail, keeping graphemes intact.
+    if body.iter().any(|line| line.width() > available) {
+        let mut fitted = Vec::with_capacity(body.len());
+        for line in body {
+            if line.width() > available {
+                fitted.extend(markdown::wrap_line(line, available, WrapMode::Hard, &[]));
+            } else {
+                fitted.push(line);
+            }
+        }
+        body = fitted;
+    }
+    let style = Style::new()
+        .fg(theme.reasoning)
+        .add_modifier(Modifier::ITALIC);
+    for line in &mut body {
+        if available == 1 && line.width() > available {
+            *line = Line::from("…");
+        }
+        for span in &mut line.spans {
+            span.style = span.style.patch(style);
+        }
+    }
+    if streaming {
+        if body.last().is_some_and(|line| line.width() >= available) {
+            body.push(Line::default());
+        }
+        append_cursor(&mut body, theme.reasoning);
+    }
+    if !rail.is_empty() {
+        for line in &mut body {
+            line.spans.insert(0, gutter.clone());
+        }
+    }
+    body
+}
+
 /// The clipboard preserves the original Markdown. A partial summary must
 /// therefore be opened before we can copy it, never silently shortened.
 pub(super) fn check_summary_copy(
@@ -2077,19 +2132,7 @@ fn transcript_layout(
                         .fg(theme.reasoning)
                         .add_modifier(Modifier::ITALIC),
                 )));
-                let bar = vec![Span::styled("│ ", theme.muted_style())];
-                let mut body = render_text_block(
-                    text,
-                    width,
-                    Style::new()
-                        .fg(theme.reasoning)
-                        .add_modifier(Modifier::ITALIC),
-                    &bar,
-                );
-                if streaming {
-                    append_cursor(&mut body, theme.reasoning);
-                }
-                out.extend(body);
+                out.extend(reasoning_body(state, text, width, theme, streaming));
             }
             TranscriptEntry::Tool(card) => {
                 let ordinal = card_ranges.len();
