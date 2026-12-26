@@ -461,6 +461,7 @@ pub(crate) struct Host {
     /// ordinary turn in this workspace with its original prompt brokers.
     live_tabs: std::collections::BTreeMap<Uuid, Box<Host>>,
     live_checked: Option<std::time::Instant>,
+    view_saved: Option<super::display::live::Save>,
     // Only the foreground host owns a strong reference. A parked or
     // dropped tab revokes pending checkout removals and paid handoffs.
     checkout_owner: Arc<()>,
@@ -776,6 +777,9 @@ impl Host {
         state.auto_approve = runtime.permission_engine.mode()
             == opencode_core::permission::engine::PermissionMode::AutoApprove;
         state.view = super::display::TranscriptDisplay::load(&runtime.loaded.paths.data_dir);
+        state.keymap =
+            super::keymap::Keymap::read(&runtime.loaded.paths.data_dir, &runtime.workspace_root)
+                .unwrap_or_default();
         state.load_favorites(&runtime.loaded.paths.data_dir);
         mcp_prompt_host::install_catalog(&mut state, &runtime);
         state.usage.catalog(&runtime.loaded.catalog);
@@ -832,6 +836,7 @@ impl Host {
             variant_base: None,
             live_tabs: Default::default(),
             live_checked: None,
+            view_saved: None,
             checkout_owner: Arc::new(()),
             handoff_wait: None,
             proposed_move: None,
@@ -1132,6 +1137,7 @@ impl Host {
                 .state
                 .current_agent_menu()
                 .is_some_and(|menu| !menu.painted)
+            || matches!(&self.state.overlay, Overlay::Debug(view) if view.awaiting_highlight())
             || self
                 .state
                 .skill_menu
@@ -1148,6 +1154,14 @@ impl Host {
             || self.state.awaiting_tool_frame()
             || self.state.tab_pointer.awaiting_scroll()
             || self.state.tab_pointer.awaiting_close()
+            || (matches!(self.state.overlay, Overlay::Tabs { .. })
+                && self.state.view.mouse_capture
+                && self
+                    .state
+                    .tabs
+                    .picker
+                    .as_ref()
+                    .is_none_or(|frame| frame.waiting()))
             || (matches!(self.state.overlay, Overlay::Tabs { closed: false, .. })
                 && self.state.tabs.action_frame.is_none())
             || (self.state.remembering_setting() && self.state.tabs.memory_frame.is_none())
@@ -1238,6 +1252,7 @@ impl Host {
         let start_root = self.runtime.workspace_root.clone();
         let mut client = None;
         let mut input = EventStream::new().peekable();
+        let mut preferences = super::display::live::Watch::new();
         let mut live = tokio::time::interval(TICK_INTERVAL);
         live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticker = tokio::time::interval(TICK_INTERVAL);
@@ -1262,6 +1277,9 @@ impl Host {
         let shutdown = signals.wait();
         tokio::pin!(shutdown);
         while signals.received().is_none() {
+            if let Some(save) = self.view_saved.take() {
+                preferences.record(save);
+            }
             self.expire_turn_redo();
             self.retire_update();
             self.sync_workers();
@@ -1336,6 +1354,7 @@ impl Host {
                     self.state.selection.clear();
                     self.state.prompt_images = None;
                     self.state.tab_pointer.clear();
+                    self.state.tabs.picker = None;
                     self.state.scrollbar_input = None;
                 } else {
                     if cursor_enabled
@@ -1520,11 +1539,12 @@ impl Host {
                                 // corresponding resize event reached this stream.
                                 use crossterm::event::MouseEventKind::{Down, Drag, Up, ScrollUp, ScrollDown, ScrollLeft, ScrollRight};
                                 if mouse_capture && (matches!(mouse.kind, Down(_) | Drag(_) | Up(_))
-                                    || (self.state.tab_pointer.captures_tab_scroll()
+                                    || ((self.state.tab_pointer.captures_tab_scroll() || self.state.tabs.picker.is_some())
                                         && matches!(mouse.kind, ScrollUp | ScrollDown | ScrollLeft | ScrollRight))) {
                                     let size=terminal.size()?;
                                     if self.state.selection.moved_screen(size)
                                         || self.state.tab_pointer.moved_screen(size)
+                                        || self.state.tabs.picker.as_ref().is_some_and(|frame| frame.screen != size)
                                         || self.background_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.queue_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.state.latest_pointer.as_ref().is_some_and(|target|target.screen!=size)
@@ -1536,6 +1556,7 @@ impl Host {
                                 self.completion_pointer.invalidate();
                                         self.state.tool_pointer=None;
                                         self.state.tab_pointer.clear();
+                                        self.state.tabs.picker = None;
                                         self.state.scrollbar_input = None;
                                         dirty = true;
                                         continue;
@@ -1543,6 +1564,7 @@ impl Host {
                                 }
                             }
                             if !mouse_capture && matches!(event, Event::Mouse(_)) {
+                                self.state.tabs.picker = None;
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
                                 self.state.latest_pointer=None;
@@ -1554,6 +1576,7 @@ impl Host {
                             }
                             if mini.as_mut().is_some_and(|surface| surface.toggle(&mut self.state, &event))
                                 || self.state.toggle_quiet_review(&event) {
+                                self.state.tabs.picker = None;
                                 self.interrupt_clipboard(&event);
                                 self.state.close_activity();
                                 self.background_pointer=None;
@@ -1676,6 +1699,13 @@ impl Host {
                 _ = live.tick(), if !self.live_tabs.is_empty() => {
                     dirty |= self.poll_live_tabs().await;
                 }
+                change = preferences.next(
+                    &self.runtime.loaded.paths.data_dir, &self.runtime.workspace_root
+                ) => {
+                    if let Some(next) = change {
+                        dirty |= preferences.refresh(&mut self.state, next);
+                    }
+                }
                 _ = ticker.tick(), if self.state.busy => {
                     // Without animations, refresh elapsed tool time about
                     // once a second. Real output always triggers a draw.
@@ -1700,16 +1730,21 @@ impl Host {
             );
             prior_view.remember_tabs = self.state.view.remember_tabs;
         }
-        if prior_view != self.state.view
-            && self
-                .state
-                .view
-                .save(
-                    &self.runtime.loaded.paths.data_dir,
-                    (!reset).then_some(prior_view),
-                )
-                .is_err()
-        {
+        if prior_view == self.state.view {
+            return;
+        }
+        let previous = (!reset).then_some(prior_view);
+        let saved = self
+            .state
+            .view
+            .save(&self.runtime.loaded.paths.data_dir, previous)
+            .is_ok();
+        self.view_saved = Some(super::display::live::Save::new(
+            previous,
+            self.state.view,
+            saved,
+        ));
+        if !saved {
             self.state.push_notice(
                 NoticeKind::Warning,
                 "Transcript changes are active for this run. Could not save display preferences.",
@@ -1893,6 +1928,39 @@ impl Host {
             })
     }
 
+    async fn copy_debug(
+        &mut self,
+        ticket: Uuid,
+        send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
+    ) {
+        // The console can be inspected mid-turn. Require the same live
+        // session and directory, without demanding an idle model.
+        if self.quitting
+            || self.terminal_action.is_some()
+            || self.active_clipboard.is_some()
+            || self.state.session_id != Some(self.session_id)
+            || self.runner.config().session_id != self.session_id
+            || !self.workspace_identity_matches()
+            || !self
+                .runtime
+                .repository
+                .get_session(self.session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|owner| {
+                    owner.workspace_path == self.runtime.workspace_key
+                        && owner.parent_id == self.state.worker_parent
+                        && self.visible_copy_owner(&owner)
+                })
+        {
+            if let Overlay::Debug(view) = &mut self.state.overlay {
+                view.disarm();
+            }
+            return;
+        }
+        self.state.copy_debug(ticket, send).await;
+    }
+
     fn owns_tool_output(&self) -> bool {
         if self.quitting
             || self.terminal_action.is_some()
@@ -1999,6 +2067,7 @@ impl Host {
         // selection) breaks a background gesture, even between frames.
         let background = self.background_pointer.take();
         let button_press = self.state.tab_pointer.button_press.take();
+        let tab_picker = self.state.tabs.picker.take();
         let queue = self.queue_pointer.take();
         let completion_press = self.completion_pointer.take_press();
         let skill_press = self
@@ -2033,6 +2102,9 @@ impl Host {
         ) {
             self.state.tab_mention = None;
             self.state.tabs.action_frame = None;
+            if let Overlay::Debug(view) = &mut self.state.overlay {
+                view.disarm();
+            }
             if let Some(link) = &mut self.state.tab_link {
                 link.screen = None;
             }
@@ -2178,6 +2250,18 @@ impl Host {
             }
         }
         let selected = self.state.selection.active();
+        if matches!(self.state.overlay, Overlay::Debug(_)) {
+            let interrupted = selected
+                || clipboard
+                || self.quitting
+                || self.terminal_action.is_some()
+                || self.state.session_id != Some(self.session_id)
+                || self.state.workspace_root != self.runtime.workspace_root;
+            self.state.selection.clear();
+            if self.state.debug_input(&event, interrupted) {
+                return true;
+            }
+        }
         if clipboard
             || self.quitting
             || self.terminal_action.is_some()
@@ -2479,6 +2563,13 @@ impl Host {
                     || self.terminal_action.is_some()
                     || self.state.session_id != Some(self.session_id)
                     || self.state.workspace_root != self.runtime.workspace_root;
+                if matches!(self.state.overlay, Overlay::Tabs { .. })
+                    && self.state.prompt_available()
+                {
+                    self.state.tab_pointer.clear();
+                    self.state.scrollbar_input = None;
+                    return !blocked && !selected && self.tab_picker_mouse(mouse, tab_picker).await;
+                }
                 if matches!(self.state.overlay, Overlay::Skills { .. })
                     && self.state.prompt_available()
                 {
@@ -3083,7 +3174,7 @@ impl Host {
                     });
                 }
             }
-            Effect::CopyDebug(ticket) => self.state.copy_debug(ticket).await,
+            Effect::CopyDebug(ticket) => self.copy_debug(ticket, super::clipboard::send).await,
             // Only handle_terminal_event carries proof of a physical key.
             Effect::AsideAnswer(_)
             | Effect::CopyDirectory(_)

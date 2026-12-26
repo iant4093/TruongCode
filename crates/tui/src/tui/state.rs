@@ -2290,6 +2290,7 @@ pub struct AppState {
     variant_request: Option<Box<VariantRequest>>,
     /// Display controls only, independent from model effort and tool execution.
     pub(super) view: super::display::TranscriptDisplay,
+    pub(super) keymap: super::keymap::Keymap,
     pub(super) colors: super::theme::colors::LaunchColors,
     pub(super) wheel: super::display::Wheel,
     /// Coordinate mapping for the last unobscured interactive frame.
@@ -2498,6 +2499,7 @@ impl AppState {
         swap(&mut self.favorites, &mut other.favorites);
         swap(&mut self.recent_models, &mut other.recent_models);
         swap(&mut self.view, &mut other.view);
+        swap(&mut self.keymap, &mut other.keymap);
         swap(&mut self.colors, &mut other.colors);
         swap(&mut self.editor_context, &mut other.editor_context);
     }
@@ -2617,6 +2619,7 @@ impl AppState {
             favorites: Default::default(),
             model_menu: Default::default(),
             view: Default::default(),
+            keymap: Default::default(),
             colors: Default::default(),
             wheel: Default::default(),
             scrollbar_input: None,
@@ -5490,6 +5493,7 @@ impl AppState {
         self.tab_link = None;
         self.tabs.action_frame = None;
         self.tabs.rename = None;
+        self.tabs.picker = None;
         self.tab_lookup_ticket = None;
         self.lookup_screen = None;
         self.painted_delete = None;
@@ -5605,6 +5609,7 @@ impl AppState {
                 painted,
                 ..
             } => {
+                self.tabs.picker = None;
                 self.tabs.action_frame = None;
                 *painted = None;
                 *selected = wrap_index(*selected, matches.len(), delta);

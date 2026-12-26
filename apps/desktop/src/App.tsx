@@ -20312,6 +20312,9 @@ export function App() {
     };
   }, [board.activeSession, board.activeSessionId, board.workspacePath, board.turns,
     state.composerOwner, state.preferences.activeTabId, state.sessionUi, state.pendingDelete]);
+  const primaryTranscript = !!board.activeSessionId && board.activeSession?.id === board.activeSessionId &&
+    board.activeSession.parent_id === null && !isSessionArchived(state.sessionUi, board.activeSessionId) &&
+    !isSessionHidden(state.sessionUi, board.activeSessionId) && !pendingDeletedIds.includes(board.activeSessionId);
   const fileNavigation = useMemo<FileNavigation>(() => {
     const origin = { workspacePath: board.workspacePath, activeSessionId: board.activeSessionId };
     const owner = state.composerOwner;
@@ -20321,6 +20324,40 @@ export function App() {
     return {
       workspace: origin.workspacePath,
       sessionId: origin.activeSessionId,
+      currentTurn: primaryTranscript && root && created !== undefined ? (turn, tool, anchor) => {
+        const cur = ref.current;
+        const chat = cur.board.activeSession;
+        const viewport = scrollerRef.current;
+        if (!chat || chat.parent_id !== null || chat.id !== origin.activeSessionId || chat.created_at !== created ||
+            !sameComposerOrigin(origin, cur.board) || cur.composerOwner !== owner || cur.preferences.activeTabId !== tab ||
+            filesForBoard(cur.fileTabs, cur.board).root !== root || isSessionArchived(cur.sessionUi, chat.id) ||
+            isSessionHidden(cur.sessionUi, chat.id) || cur.pendingDelete?.hiddenIds.includes(chat.id) ||
+            !windowVisible() || !document.hasFocus() || !canUseWorkbenchOverlay() || !workbenchInputAvailable(cur) ||
+            selectionTransition(cur) || getContextMenuRequest() || !anchor.isConnected || !viewport?.contains(anchor) ||
+            !anchor.closest('[data-turn-changes]') || anchor.closest<HTMLElement>('.turn')?.dataset.turnId !== turn.id ||
+            anchor.closest('[inert],[hidden],[aria-hidden="true"]') || turn.status !== 'completed' ||
+            !turn.request || !tool.messageId || !turn.tools.includes(tool)) return false;
+        const list = anchor.closest('ol');
+        if (!list) return false;
+        const target = anchor.getBoundingClientRect();
+        for (const area of [viewport, list]) {
+          const bounds = area.getBoundingClientRect();
+          if (!(target.width > 0 && target.height > 0 && target.bottom > bounds.top && target.top < bounds.bottom &&
+              target.right > bounds.left && target.left < bounds.right)) return false;
+        }
+        // An import or replacement may reuse both a provider call ID and an
+        // assistant ID. Require the exact rendered owner across the transcript.
+        let found = false;
+        for (const row of cur.board.turns) {
+          if (row.id === turn.id && row !== turn) return false;
+          for (const step of row.tools) {
+            if (step.messageId !== tool.messageId || step.callId !== tool.callId) continue;
+            if (found || row !== turn || step !== tool) return false;
+            found = true;
+          }
+        }
+        return found;
+      } : undefined,
       pictures: origin.activeSessionId && board.activeSession?.id === origin.activeSessionId && root && created !== undefined ? {
         budget: imageBudget(),
         clips: replyMediaSlot(),
@@ -20440,7 +20477,7 @@ export function App() {
       },
     };
   }, [board.activeSessionId, board.activeSession?.id, board.activeSession?.created_at, board.workspacePath,
-    state.composerOwner, state.preferences.activeTabId, openFiles.root]);
+    state.composerOwner, state.preferences.activeTabId, openFiles.root, primaryTranscript]);
   // Retire an active clip even if an incoming prompt did not take keyboard
   // focus. The memoized reply may itself skip this render.
   useLayoutEffect(() => { fileNavigation.pictures?.clips?.verify(); });

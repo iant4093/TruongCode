@@ -101,6 +101,7 @@ pub use global_settings::commit_preference_change;
 mod goal;
 mod highlights;
 mod jobs_output;
+mod keymap;
 mod leader;
 mod lineage;
 mod mcp;

@@ -80,6 +80,7 @@ mod sidebar;
 mod stash;
 mod stats;
 mod steers;
+pub(super) mod tab_picker;
 pub(super) mod tab_strip;
 mod timeline;
 mod todos;
@@ -132,6 +133,10 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    let prior_picker = state.tabs.picker.take();
+    if let Some(picker) = &prior_picker {
+        picker.apply_wheel(state, frame.area().as_size());
+    }
     if frame.area().width >= 24 && frame.area().height >= 8 {
         state.tabs.button_barrier = false;
     }
@@ -383,6 +388,9 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
         }
     } else {
         draw_chat(frame, state, prior_question, prior_latest);
+        if let Some(picker) = &mut state.tabs.picker {
+            picker.keep_press(prior_picker);
+        }
         if let Some(tools) = &mut state.tool_pointer {
             tools.keep_press(prior_tools);
         }
@@ -721,6 +729,7 @@ fn draw_chat(
     }
     state.bind_scrollbar(viewport.as_ref().and_then(|view| view.track));
     state.tab_pointer.bind(modals.tabs);
+    state.tabs.picker = modals.tab_picker;
     state.tab_pointer.paint_close(frame);
     state.queue_labels = modals.queue_labels;
     state.completion_labels = modals.completion_labels;
@@ -819,6 +828,7 @@ struct ModalLayout {
     completion_labels: Option<CompletionLabels>,
     navigation: Option<super::find::Selection>,
     tabs: Option<tab_strip::Projection>,
+    tab_picker: Option<Box<tab_picker::Frame>>,
     queue_labels: super::queue::Labels,
     latest: Option<Rect>,
     background_hint: Option<Rect>,
@@ -859,6 +869,7 @@ fn draw_frame(
                 file_path: None,
                 completion_labels: None,
                 tabs: None,
+                tab_picker: None,
                 queue_labels: Default::default(),
                 latest: None,
                 background_hint: None,
@@ -2365,7 +2376,7 @@ fn render_tool_card(
                         .is_some_and(|id| state.paired_outputs.get(&entry) == Some(&id))
                     && card.name != "request_secret"
                 {
-                    let shortcut = format!("{} O inspect", state.view.leader_label());
+                    let shortcut = format!("{} O inspect", state.leader_label());
                     let prefix = if width < 65 {
                         "  … ".into()
                     } else {
@@ -2891,7 +2902,7 @@ fn footer_with_hint(
     let mut spans: Vec<Span<'static>> = Vec::new();
     if state.leader_pending() {
         spans.push(Span::styled(
-            format!(" {} ", state.view.leader_label()),
+            format!(" {} ", state.leader_label()),
             theme.keycap(),
         ));
         for (key, label) in [
@@ -4327,6 +4338,7 @@ fn render_modal_overlays(
     let mut navigation = None;
     let mut agent_page = None;
     let mut painted_skill = None;
+    let mut tab_picker = None;
     let mut local_session = None;
     let mut saved_ready = false;
     let mut delete_visible = false;
@@ -4346,7 +4358,7 @@ fn render_modal_overlays(
         Overlay::McpPrompt(menu) => mcp_prompt::draw(frame, area, menu, theme),
         Overlay::Mcp(menu) => mcp::draw(frame, area, menu, theme, state.empty_help_draft()),
         Overlay::Workspaces(menu) => render_workspaces(frame, area, menu, theme),
-        Overlay::Tabs { .. } => render_tab_picker(frame, area, state, theme),
+        Overlay::Tabs { .. } => tab_picker = render_tab_picker(frame, area, state, theme),
         Overlay::Debug(_)
         | Overlay::Todos(_)
         | Overlay::Handoffs(_)
@@ -4466,6 +4478,7 @@ fn render_modal_overlays(
         completion_labels: None,
         navigation,
         tabs: None,
+        tab_picker,
         queue_labels: Default::default(),
         latest: None,
         background_hint: None,
@@ -5949,7 +5962,12 @@ fn tab_query_fits(area: Rect, query: &str) -> bool {
         || usize::from(area.width) >= 7 + super::tabs::MENTION_LEN
 }
 
-fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+fn render_tab_picker(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> Option<Box<tab_picker::Frame>> {
     let Overlay::Tabs {
         query,
         matches,
@@ -5958,7 +5976,7 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         ..
     } = &state.overlay
     else {
-        return;
+        return None;
     };
     let closed = *closed;
     let unread_count = state.tabs.open.iter().filter(|t| t.unread()).count();
@@ -6000,21 +6018,23 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     frame.render_widget(block, rect);
     if !tab_query_fits(area, query) {
         frame.render_widget(Paragraph::new("Widen for chat ID"), inner);
-        return;
+        return None;
     }
     if closed && !tab_picker_fits(area) {
         frame.render_widget(Paragraph::new("Resize to reopen a tab"), inner);
-        return;
+        return None;
     }
     if state.tabs.rename.is_some() && state.tabs.action_frame.is_none() {
         frame.render_widget(
             Paragraph::new("Tab changed or too little room · Esc back"),
             inner,
         );
-        return;
+        return None;
     }
     let width = usize::from(inner.width);
-    let query = if query.is_empty() {
+    let filter_fits = Span::raw(query.as_str()).width() + 3 <= width;
+    let unfiltered = query.is_empty();
+    let query = if unfiltered {
         if width >= 44 {
             "Type to filter · paste @session:ID".to_owned()
         } else {
@@ -6037,6 +6057,15 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     };
     let rows = usize::from(inner.height.saturating_sub(2)).max(1);
     let start = visible_window(*selected, matches.len(), rows);
+    let mut picker = if filter_fits && tab_picker_fits(area) {
+        tab_picker::Frame::capture(
+            state,
+            frame.area().as_size(),
+            start..(start + rows).min(matches.len()),
+        )
+    } else {
+        None
+    };
     if matches.is_empty() {
         let empty = if closed && state.tabs.recently_closed().is_none() {
             "No recently closed tabs."
@@ -6085,7 +6114,21 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
                 tab.title
             )
         };
+        if let Some(picker) = &mut picker {
+            picker.add(tab, inner, lines.len(), Span::raw(row.as_str()).width());
+        }
         lines.push(Line::styled(truncate_display(&row, width), style));
+    }
+    if unfiltered && picker.as_ref().is_some_and(|frame| frame.all_clickable()) {
+        let hint = if closed {
+            " · Wheel to browse · Click to reopen"
+        } else {
+            " · Wheel to browse · Click to switch"
+        };
+        let span = Span::styled(hint, theme.muted_style());
+        if lines[0].width() + span.width() <= width {
+            lines[0].spans.push(span);
+        }
     }
     let hint = if let Some(rename) = &state.tabs.rename {
         rename
@@ -6117,6 +6160,7 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         theme.muted_style(),
     ));
     frame.render_widget(Paragraph::new(lines), inner);
+    picker
 }
 
 fn fast_review_fits(area: Rect) -> bool {
@@ -6453,6 +6497,13 @@ fn render_help(
         .unwrap_or_default();
     let include =
         |line: &Line<'_>| query.is_empty() || normalize(&line.to_string()).contains(&query);
+    let present = |label: String, action: &str| {
+        Line::from(vec![
+            Span::styled(label, theme.keycap()),
+            Span::raw("  "),
+            Span::styled(state.shortcut_text(action), Style::new().fg(theme.text)),
+        ])
+    };
     let binding = |(key, action): &(&str, &'static str)| {
         let label = match key.strip_prefix("Ctrl+X ") {
             Some(rest) if filter.is_some() => {
@@ -6460,7 +6511,7 @@ fn render_help(
                 // Keep any trailing "or /command" alias on the same row.
                 let (chords, alias) = rest.split_at(rest.find(" or ").unwrap_or(rest.len()));
                 let primary = chords.replace(" / ", " / Ctrl+X ");
-                if state.view.f11_leader {
+                if state.leader_label() == "Ctrl+X/F11" {
                     let alternate = chords.replace(" / ", " / F11 ");
                     format!(" Ctrl+X {primary} / F11 {alternate}{alias} ")
                 } else {
@@ -6469,14 +6520,19 @@ fn render_help(
             }
             _ => format!(" {key} "),
         };
-        Line::from(vec![
-            Span::styled(label, theme.keycap()),
-            Span::raw("  "),
-            Span::styled(
-                state.view.binding_action(key, action),
-                Style::new().fg(theme.text),
-            ),
-        ])
+        let label = if state.leader_label() == "Ctrl+X/F11" {
+            label
+        } else {
+            state.shortcut_text(&label)
+        };
+        present(label, state.view.binding_action(key, action))
+    };
+    let custom = || {
+        state
+            .keymap
+            .rows(state.view, leader)
+            .into_iter()
+            .map(|(label, action)| present(format!(" {label} "), action))
     };
     // A bare "/" opens the palette. Named commands belong alongside
     // the slash list, leaving shortcuts and permission controls together.
@@ -6484,7 +6540,11 @@ fn render_help(
     let keys = |leader: bool| {
         KEY_BINDINGS
             .iter()
-            .filter(move |(key, _)| !named_command(key) && key.starts_with("Ctrl+X ") == leader)
+            .filter(move |(key, _)| {
+                !named_command(key)
+                    && key.starts_with("Ctrl+X ") == leader
+                    && state.keymap.retain_help(key)
+            })
             .map(binding)
     };
     if !leader {
@@ -6494,7 +6554,11 @@ fn render_help(
                 Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
             )));
         }
-        append_help_rows(&mut content, inner_width, keys(false).filter(include));
+        append_help_rows(
+            &mut content,
+            inner_width,
+            custom().chain(keys(false)).filter(include),
+        );
         // Show the safety controls before the extensible list of commands.
         let safety = [
             "Permission modal: y allow once · a allow always · n / Esc deny",
@@ -6545,12 +6609,15 @@ fn render_help(
     if filter.is_none() {
         content.push(Line::from(Span::styled(
             if leader {
-                format!("Press {}, then the key", state.view.leader_label())
+                format!("Press {}, then the key", state.leader_label())
             } else {
-                format!("{} shortcuts", state.view.leader_label())
+                format!("{} shortcuts", state.leader_label())
             },
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         )));
+    }
+    if leader {
+        append_help_rows(&mut content, inner_width, custom().filter(include));
     }
     append_help_rows(&mut content, inner_width, keys(true).filter(include));
     if !leader {
@@ -6563,7 +6630,11 @@ fn render_help(
         append_help_rows(
             &mut content,
             inner_width,
-            EDIT_BINDINGS.iter().map(binding).filter(include),
+            EDIT_BINDINGS
+                .iter()
+                .filter(|(key, _)| state.keymap.retain_help(key))
+                .map(binding)
+                .filter(include),
         );
     }
     if content.is_empty() {
@@ -6585,7 +6656,7 @@ fn render_help(
             let tail = file_paths::tail(&filter.query, inner_width.saturating_sub(16));
             format!("Find help · {tail}▏")
         } else if leader {
-            format!("{} shortcuts · Esc close", state.view.leader_label())
+            format!("{} shortcuts · Esc close", state.leader_label())
         } else {
             "help · keymap & commands · Press Esc to close".to_owned()
         },

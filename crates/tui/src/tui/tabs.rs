@@ -428,6 +428,7 @@ pub(super) struct Tabs {
     pub(super) memory_ready: bool,
     pub(super) memory_frame: Option<SettingFrame>,
     pub(super) button_barrier: bool,
+    pub(super) picker: Option<Box<super::render::tab_picker::Frame>>,
     pub(super) action_frame: Option<Box<ActionFrame>>,
     pub(super) rename: Option<Box<Rename>>,
     pub(super) open: Vec<Tab>,
@@ -443,7 +444,7 @@ pub(super) struct Tabs {
     pub(super) running: HashMap<Uuid, Activity>,
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub(super) enum Unread {
     Activity,
     Failed,
@@ -924,6 +925,7 @@ impl AppState {
     pub(super) fn tab_request(&mut self, action: TabAction, slash: bool) -> Vec<Effect> {
         // Even requesting the already-active tab should bring it back into view.
         self.tab_pointer.clear();
+        self.tabs.picker = None;
         // A reducer-only activation cannot prove the clicked source is
         // still visible and authorized. Only the host clears this guard.
         if self.tab_link.is_some() && matches!(action, TabAction::Select(_) | TabAction::Close(_)) {
@@ -1051,7 +1053,71 @@ impl AppState {
         self.tab_request(action, true)
     }
 
+    // Bind a mouse gesture to the exact owner, filter, highlight and visible
+    // tab identities without keeping a second copy of chat titles or input.
+    pub(super) fn picker_stamp(&self, visible: std::ops::Range<usize>) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let Overlay::Tabs {
+            closed,
+            query,
+            matches,
+            selected,
+            painted: Some(id),
+        } = &self.overlay
+        else {
+            return None;
+        };
+        if !self.view.mouse_capture
+            || !self.tab_idle()
+            || self.leader_at.is_some()
+            || self.selection.active()
+            || self.worker_parent.is_some()
+            || self.picker_barrier
+            || self.clipboard_barrier
+            || self.history_barrier
+            || self.tabs.rename.is_some()
+            || !self.tabs.running.is_empty()
+            || self.tab_link.is_some()
+            || super::sessions::literal_id(query).is_some()
+            || matches.get(*selected) != Some(id)
+            || !visible.contains(selected)
+        {
+            return None;
+        }
+        let active = self.tabs.find(self.session_id?)?;
+        let mut stamp = DefaultHasher::new();
+        self.workspace_root.hash(&mut stamp);
+        self.transcript_epoch.hash(&mut stamp);
+        self.mode.as_str().hash(&mut stamp);
+        self.active_agent.hash(&mut stamp);
+        self.displayed_model().hash(&mut stamp);
+        self.mini_replay.hash(&mut stamp);
+        active.id.hash(&mut stamp);
+        active.created.hash(&mut stamp);
+        active.updated.hash(&mut stamp);
+        query.hash(&mut stamp);
+        selected.hash(&mut stamp);
+        closed.hash(&mut stamp);
+        matches.hash(&mut stamp);
+        for id in matches.get(visible)? {
+            let (index, tab) = self
+                .tabs
+                .entries(*closed)
+                .enumerate()
+                .find(|(_, tab)| tab.id == *id)?;
+            index.hash(&mut stamp);
+            tab.parent.hash(&mut stamp);
+            tab.created.hash(&mut stamp);
+            tab.updated.hash(&mut stamp);
+            tab.title.hash(&mut stamp);
+            tab.unread_kind.hash(&mut stamp);
+            self.tab_has_draft(*id).hash(&mut stamp);
+        }
+        Some(stamp.finish())
+    }
+
     pub(super) fn browse_tabs(&mut self, query: String, focus: Option<Uuid>, closed: bool) {
+        self.tabs.picker = None;
         self.tab_link = None;
         self.tab_lookup_ticket = None;
         self.tabs.rename = None;
@@ -1074,6 +1140,7 @@ impl AppState {
     }
 
     pub(super) fn edit_tab_query(&mut self, text: Option<&str>) {
+        self.tabs.picker = None;
         self.tab_lookup_ticket = None;
         self.tabs.action_frame = None;
         if let Some(rename) = &mut self.tabs.rename {

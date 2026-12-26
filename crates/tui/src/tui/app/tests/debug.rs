@@ -1,5 +1,5 @@
 use super::*;
-use crossterm::event::{KeyEventKind, MouseEventKind};
+use crossterm::event::{KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use opencode_core::{PermissionAction, PermissionRequest, TokenUsage};
 
 fn draw(host: &mut Host) -> String {
@@ -41,6 +41,262 @@ fn check_redacted(host: &Host, output: &str) {
             "leaked {forbidden:?} in {output}"
         );
     }
+}
+
+async fn open_console(host: &mut Host) {
+    for fatal in [false, true, false] {
+        host.handle_agent_event(AgentEvent::Error {
+            session_id: Some(host.session_id),
+            message: "PRIVATE event payload".into(),
+            fatal,
+        });
+    }
+    submit_draft(host, "/debug console").await;
+    let screen = draw(host);
+    assert!(screen.contains("Warning") && screen.contains("Turn error"));
+    check_redacted(host, &screen);
+}
+
+#[tokio::test]
+async fn console_copy_needs_a_highlighted_range_and_returns_only_safe_visible_rows() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    open_console(&mut host).await;
+    assert!(copy_key(&mut host, KeyEventKind::Press).is_empty());
+    draw(&mut host);
+    host_key(&mut host, KeyCode::Down, KeyModifiers::SHIFT).await;
+    host_key(&mut host, KeyCode::Down, KeyModifiers::SHIFT).await;
+    assert!(host.awaiting_confirmation_frame());
+    assert!(copy_key(&mut host, KeyEventKind::Press).is_empty());
+    let screen = draw(&mut host);
+    assert!(!host.awaiting_confirmation_frame());
+    assert!(
+        screen.contains("2 selected") && screen.contains("Ctrl+Y copy"),
+        "{screen}"
+    );
+    let Effect::CopyDebug(token) = copy_key(&mut host, KeyEventKind::Press).pop().unwrap() else {
+        panic!("expected selection copy");
+    };
+    let text = host.state.take_debug_summary(token).unwrap();
+    check_redacted(&host, &text);
+    let rows: Vec<Vec<_>> = text
+        .lines()
+        .map(|s| s.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        rows,
+        [vec!["3", "—", "Warning"], vec!["2", "—", "Turn", "error"]]
+    );
+    assert!(host.state.take_debug_summary(token).is_none());
+    assert!(!draw(&mut host).contains(" selected"));
+    assert!(copy_key(&mut host, KeyEventKind::Press).is_empty());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn console_drag_highlights_only_complete_rows_and_uses_one_reviewed_copy() {
+    use MouseEventKind::*;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.mouse_capture = true;
+    open_console(&mut host).await;
+    let pointer = |kind, row| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 8,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let down = Down(MouseButton::Left);
+    let drag = Drag(MouseButton::Left);
+    let up = Up(MouseButton::Left);
+    for (from, to) in [(1, 2), (3, 5), (2, 2)] {
+        draw(&mut host);
+        host.handle_terminal_event(pointer(down, from)).await;
+        host.handle_terminal_event(pointer(drag, to)).await;
+        host.handle_terminal_event(pointer(up, to)).await;
+        assert!(!draw(&mut host).contains(" selected"));
+        assert!(copy_key(&mut host, KeyEventKind::Press).is_empty());
+    }
+    host.handle_terminal_event(pointer(down, 4)).await;
+    host.handle_terminal_event(pointer(drag, 3)).await;
+    assert!(draw(&mut host).contains("Release to select"));
+    assert!(copy_key(&mut host, KeyEventKind::Press).is_empty());
+    host.handle_terminal_event(pointer(up, 3)).await;
+    assert!(copy_key(&mut host, KeyEventKind::Press).is_empty());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(112, 26)).unwrap();
+    host.state.colors.choice = Some(crate::tui::theme::ColorMode::Always);
+    terminal
+        .draw(|f| crate::tui::render::draw_interactive(f, &mut host.state))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let selection = crate::tui::theme::Theme::default().selection_bg;
+    for row in 1..=5 {
+        assert_eq!(
+            buffer[(4, row)].bg == selection,
+            (3..=4).contains(&row),
+            "row {row}"
+        );
+    }
+    host.state.colors.choice = Some(crate::tui::theme::ColorMode::Never);
+    terminal
+        .draw(|f| crate::tui::render::draw_interactive(f, &mut host.state))
+        .unwrap();
+    for row in 1..=5 {
+        for col in [4, 12, 22] {
+            assert_eq!(
+                terminal.backend().buffer()[(col, row)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::REVERSED),
+                (3..=4).contains(&row),
+                "cell {col},{row}"
+            );
+        }
+    }
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        assert!(copy_key(&mut host, kind).is_empty());
+    }
+    let Effect::CopyDebug(ticket) = copy_key(&mut host, KeyEventKind::Press).pop().unwrap() else {
+        panic!("expected drag copy");
+    };
+    assert!(copy_key(&mut host, KeyEventKind::Press).is_empty());
+    let mut copied = None;
+    host.copy_debug(ticket, async |payload| {
+        copied = Some(payload.to_owned());
+        Err(std::io::Error::other("PRIVATE clipboard backend failure"))
+    })
+    .await;
+    let text = copied.unwrap();
+    check_redacted(&host, &text);
+    let rows: Vec<Vec<_>> = text
+        .lines()
+        .map(|row| row.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        rows,
+        [vec!["2", "—", "Turn", "error"], vec!["1", "—", "Warning"]]
+    );
+    let status = draw(&mut host);
+    assert!(status.contains("Clipboard unavailable.") && !status.contains(" selected"));
+    check_redacted(&host, &status);
+    assert!(host.state.take_debug_summary(ticket).is_none());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn console_cannot_copy_a_clipped_row_or_reuse_a_review_after_an_interruption() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for interrupt in [
+        "clipped",
+        "resize",
+        "blur",
+        "focus",
+        "paste",
+        "scroll",
+        "tab",
+        "delete",
+        "editor",
+        "archive",
+        "owner",
+        "workspace",
+        "rollover",
+        "permission",
+        "stale-drag",
+    ] {
+        let mut host = test_host(&fixture).await;
+        let session_id = host.session_id;
+        open_console(&mut host).await;
+        if interrupt == "clipped" {
+            host.handle_agent_event(AgentEvent::ContextCompacted {
+                session_id,
+                summary: "PRIVATE".into(),
+                compacted_up_to_message_id: Uuid::new_v4(),
+            });
+            let screen = fork_picker::draw(&mut host, 36, 7);
+            assert!(screen.contains("Context compact") && !screen.contains("Context compacted"));
+            host_key(&mut host, KeyCode::Down, KeyModifiers::SHIFT).await;
+            assert!(!fork_picker::draw(&mut host, 36, 7).contains(" selected"));
+            assert!(copy_key(&mut host, KeyEventKind::Press).is_empty());
+            continue;
+        }
+        host_key(&mut host, KeyCode::Up, KeyModifiers::SHIFT).await;
+        assert!(draw(&mut host).contains("1 selected"));
+        let Effect::CopyDebug(ticket) = copy_key(&mut host, KeyEventKind::Press).pop().unwrap()
+        else {
+            panic!("expected selection ticket");
+        };
+        match interrupt {
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(100, 20)).await;
+            }
+            "blur" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusGained).await;
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("PRIVATE".into()))
+                    .await;
+            }
+            "scroll" => host.state.handle_mouse(MouseEventKind::ScrollDown),
+            "tab" => host_key_plain(&mut host, KeyCode::Tab).await,
+            "delete" => host_key_plain(&mut host, KeyCode::Delete).await,
+            "editor" => host.terminal_action = Some(TerminalAction::Editor { slash: false }),
+            "archive" => host
+                .runtime
+                .repository
+                .set_session_archived(session_id, true)
+                .unwrap(),
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "workspace" => host.state.workspace_root = fixture.workspace.join("other"),
+            "rollover" => {
+                for _ in 0..81 {
+                    host.handle_agent_event(AgentEvent::Error {
+                        session_id: Some(session_id),
+                        message: "PRIVATE".into(),
+                        fatal: false,
+                    });
+                }
+            }
+            "permission" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id,
+                action: PermissionAction::Read,
+                target: "PRIVATE".into(),
+                description: None,
+            }),
+            "stale-drag" => {
+                host.state.view.mouse_capture = false;
+                host.handle_terminal_event(Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    row: 2,
+                    column: 5,
+                    modifiers: KeyModifiers::NONE,
+                }))
+                .await;
+            }
+            _ => unreachable!(),
+        }
+        host.copy_debug(ticket, async |_| {
+            panic!("stale selection copied on {interrupt}")
+        })
+        .await;
+        assert!(
+            host.state.take_debug_summary(ticket).is_none(),
+            "{interrupt}"
+        );
+        assert!(!draw(&mut host).contains(" selected"), "{interrupt}");
+        assert!(host.state.composer.is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
 }
 
 #[tokio::test]

@@ -84,6 +84,7 @@ import type { FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
 import { ToolTimeline } from './ToolTimeline';
 import { TurnSources } from './TurnSources';
+import { TurnChanges } from './TurnChanges';
 
 /** How long the Copy action keeps its Copied / Copy failed feedback. */
 const COPY_FEEDBACK_MS = 1600;
@@ -929,6 +930,10 @@ function TurnCardImpl({
             ) : turn.notices.map(renderNotice)}
           </div>
         )}
+
+        {navigation?.currentTurn && detail.timelineEdits !== 'hidden' && turn.status === 'completed' && turn.request &&
+          turn.tools.length > 0 && <TurnChanges turn={turn} navigation={navigation} onSelectTool={onSelectTool}
+            onResize={onPromptResize} />}
 
         {showSources && navigation && turn.status === 'completed' && turn.request && turn.tools.length > 0 && (
           <TurnSources turn={turn} navigation={navigation} />

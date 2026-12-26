@@ -98,6 +98,90 @@ impl Host {
         .then_some(row)
     }
 
+    // Resolve the displayed owner and destination on both halves of a
+    // click. A wheel, hover or interrupted release never reads storage.
+    fn picker_revision(&self, id: Uuid, closed: bool) -> Option<(i64, u64)> {
+        if self.active_preview.is_some()
+            || self.active_excerpt.is_some()
+            || self.job_review.is_some()
+            || self.worker_review.is_some()
+            || self.subtask.is_some()
+            || !self.live_tabs.is_empty()
+            || !self.permits_mention(id)
+        {
+            return None;
+        }
+        let repo = &self.runtime.repository;
+        let revision = repo.saved_search_revision().ok()?;
+        let guard = super::Guard::new(&self.runtime, &self.secret_store).ok()?;
+        let tabs = &self.state.tabs;
+        let owner = self.current_tab_row(tabs.find(self.session_id)?, &guard)?;
+        if !self.foreground_owner_matches(&owner) || !guard.safe(&owner.title) {
+            return None;
+        }
+        let target = tabs.entries(closed).find(|tab| tab.id == id)?;
+        let row = self.current_tab_row(target, &guard)?;
+        (guard.safe(&row.title) && repo.saved_search_revision().ok()? == revision)
+            .then_some(revision)
+    }
+
+    pub(super) async fn tab_picker_mouse(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+        picker: Option<Box<crate::tui::render::tab_picker::Frame>>,
+    ) -> bool {
+        use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+        use ratatui::layout::Position;
+        let Some(mut frame) = picker else {
+            return false;
+        };
+        let pressed = frame.pressed.take();
+        let point = Position::new(mouse.column, mouse.row);
+        if mouse.kind == Moved || !mouse.modifiers.is_empty() {
+            self.state.tabs.picker = Some(frame);
+            return pressed.is_some();
+        }
+        if !frame.current(&self.state) {
+            return true;
+        }
+        let Some(id) = frame.hit(point) else {
+            self.state.tabs.picker = Some(frame);
+            return pressed.is_some();
+        };
+        let closed = matches!(self.state.overlay, Overlay::Tabs { closed: true, .. });
+        match mouse.kind {
+            ScrollUp | ScrollDown => {
+                frame.wheel(&self.state, mouse.kind == ScrollUp);
+                self.state.tabs.button_barrier = true;
+            }
+            Down(Left) if pressed.is_none() && !frame.waiting() => {
+                if let Some(revision) = self.picker_revision(id, closed) {
+                    frame.pressed = Some((point, revision));
+                    self.state.tabs.button_barrier = true;
+                }
+            }
+            Up(Left)
+                if pressed.is_some_and(|(start, revision)| {
+                    start == point && self.picker_revision(id, closed) == Some(revision)
+                }) =>
+            {
+                let action = if closed {
+                    TabAction::Restore(id)
+                } else {
+                    TabAction::Select(id)
+                };
+                for effect in self.state.tab_request(action, false) {
+                    self.execute_effect(effect).await;
+                }
+                self.state.tabs.button_barrier = true;
+                return true;
+            }
+            _ => {}
+        }
+        self.state.tabs.picker = Some(frame);
+        true
+    }
+
     // The host owns the only path from a physical picker key to either
     // operation. Neither a parsed prompt nor an Effect can mint a receipt.
     pub(super) async fn tab_picker_key(

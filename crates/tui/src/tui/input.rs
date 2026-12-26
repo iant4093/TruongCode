@@ -419,6 +419,7 @@ impl AppState {
             return Vec::new();
         }
         if matches!(self.overlay, Overlay::Tabs { .. }) {
+            self.tabs.picker = None;
             self.tabs.action_frame = None;
             if self.tabs.rename.is_some() && self.prompt_available() {
                 self.edit_tab_name(key, windows);
@@ -554,6 +555,9 @@ impl AppState {
             return self.saved_search_key(key);
         }
         if leader {
+            if let Some(effects) = self.mapped_key(key, true) {
+                return effects;
+            }
             return self.leader_key(key);
         }
         // A shortcut must never end up in a masked value, a form or a
@@ -587,7 +591,7 @@ impl AppState {
             return self.handle_overlay_key(key);
         }
 
-        if key.kind == KeyEventKind::Press && self.view.leader_key(key) {
+        if key.kind == KeyEventKind::Press && self.keymap.is_leader(self.view, key) {
             self.reset_interrupt();
             self.leader_at = Some(now);
             self.suppress_repeat = true;
@@ -597,6 +601,10 @@ impl AppState {
                 self.interrupt_leader();
             }
             return Vec::new();
+        }
+
+        if let Some(effects) = self.mapped_key(key, false) {
+            return effects;
         }
 
         if !self.user_shell.running()
@@ -697,19 +705,7 @@ impl AppState {
             if key.kind != KeyEventKind::Press || self.overlay.is_completion() {
                 return Vec::new();
             }
-            if self.worker_parent.is_some() {
-                self.worker_notice();
-            } else if self.busy || self.cancelling {
-                self.push_notice(
-                    NoticeKind::Warning,
-                    "Wait for this turn to finish before changing the agent or reasoning effort.",
-                );
-            } else if cycle_variant {
-                return self.stage_variant(Effect::CycleVariant, false);
-            } else {
-                return self.cycle_agent(previous_agent);
-            }
-            return Vec::new();
+            return self.cycle_primary_or_variant(previous_agent, cycle_variant);
         }
 
         // Session-manager F2 and modal approvals have priority. No shortcut
@@ -1533,9 +1529,6 @@ impl AppState {
     /// host routes coordinate-bearing scrollbar gestures separately.
     pub fn handle_mouse(&mut self, kind: MouseEventKind) {
         self.scrollbar_input = None;
-        if matches!(self.overlay, Overlay::Tabs { .. }) && self.tabs.rename.is_some() {
-            return;
-        }
         if self.pending_question.is_some() || self.pending_secret.is_some() {
             return;
         }
@@ -1554,6 +1547,7 @@ impl AppState {
                     | Overlay::Update(_)
                     // Only the host knows the painted row and pointer position.
                     | Overlay::Skills { .. }
+                    | Overlay::Tabs { .. }
             )
         {
             return;
@@ -1667,7 +1661,6 @@ impl AppState {
                 | Overlay::Mcp(_)
                 | Overlay::McpPrompt(_)
                 | Overlay::Workspaces(_)
-                | Overlay::Tabs { .. }
                 | Overlay::Navigation { .. }
                 | Overlay::Queue(_)
                 | Overlay::Media(_)

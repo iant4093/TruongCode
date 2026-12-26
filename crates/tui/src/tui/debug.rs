@@ -6,7 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use opencode_core::AgentEvent;
 use ratatui::{
     layout::Rect,
@@ -140,13 +142,51 @@ impl Monitor {
     }
 }
 
+// Geometry of the complete console rows in the most recent frame.
+// The text itself comes only from the fixed labels in Monitor.
+#[derive(Clone, PartialEq, Eq)]
+struct ConsolePage {
+    area: Rect,
+    widths: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Selection {
+    anchor: usize,
+    edge: usize,
+    pressed: Option<u16>,
+}
+
+impl Selection {
+    fn rows(self) -> std::ops::RangeInclusive<usize> {
+        self.anchor.min(self.edge)..=self.anchor.max(self.edge)
+    }
+}
+
+impl ConsolePage {
+    fn complete(&self, selection: Selection) -> bool {
+        self.widths.get(selection.rows()).is_some_and(|widths| {
+            widths
+                .iter()
+                .all(|&width| width <= usize::from(self.area.width))
+        })
+    }
+
+    fn hit(&self, mouse: MouseEvent) -> Option<usize> {
+        let row = usize::from(mouse.row.checked_sub(self.area.y)?);
+        let column = usize::from(mouse.column.checked_sub(self.area.x)?);
+        (column < *self.widths.get(row)? && column < usize::from(self.area.width)).then_some(row)
+    }
+}
+
 #[derive(Default, Clone, PartialEq, Eq)]
 pub(super) struct Layout {
     offset: usize,
     page: usize,
     limit: usize,
     sequence: u64,
-    // This is built only from the allowlisted overview below.
+    console: Option<ConsolePage>,
+    // Built only from the allowlisted overview or selected activity rows.
     summary: Option<String>,
 }
 
@@ -155,6 +195,7 @@ pub struct View {
     owner: Uuid,
     console: bool,
     layout: Layout,
+    selection: Option<Selection>,
     ticket: Option<Uuid>,
     status: Option<&'static str>,
 }
@@ -172,13 +213,108 @@ impl View {
         if self.layout != layout {
             self.ticket = None;
         }
+        if self.layout.sequence != layout.sequence
+            || self.layout.offset != layout.offset
+            || self.layout.console != layout.console
+        {
+            self.selection = None;
+        }
         self.layout = layout;
     }
 
     pub(super) fn disarm(&mut self) {
+        self.set_selection(None);
+        self.layout.console = None;
+    }
+
+    fn set_selection(&mut self, selection: Option<Selection>) {
         self.layout.summary = None;
         self.ticket = None;
         self.status = None;
+        self.selection = selection.filter(|&selection| {
+            self.layout
+                .console
+                .as_ref()
+                .is_some_and(|page| page.complete(selection))
+        });
+    }
+
+    fn extend(&mut self, down: bool) {
+        let Some(last) = self
+            .layout
+            .console
+            .as_ref()
+            .and_then(|page| page.widths.len().checked_sub(1))
+        else {
+            self.disarm();
+            return;
+        };
+        let next = match self.selection {
+            Some(current) if current.pressed.is_none() => {
+                let edge = if down {
+                    current.edge.saturating_add(1).min(last)
+                } else {
+                    current.edge.saturating_sub(1)
+                };
+                Selection { edge, ..current }
+            }
+            _ => {
+                let edge = if down { 0 } else { last };
+                Selection {
+                    anchor: edge,
+                    edge,
+                    pressed: None,
+                }
+            }
+        };
+        self.set_selection(Some(next));
+    }
+
+    fn point(&mut self, mouse: MouseEvent) {
+        use MouseEventKind::*;
+        let Some(edge) = self
+            .layout
+            .console
+            .as_ref()
+            .and_then(|page| page.hit(mouse))
+        else {
+            self.disarm();
+            return;
+        };
+        let selection = match mouse.kind {
+            Down(MouseButton::Left) => Some(Selection {
+                anchor: edge,
+                edge,
+                pressed: Some(mouse.column),
+            }),
+            Drag(MouseButton::Left) | Up(MouseButton::Left) => self.selection.and_then(|current| {
+                let column = current.pressed?;
+                let release = matches!(mouse.kind, Up(_));
+                if release && current.anchor == edge && column == mouse.column {
+                    return None;
+                }
+                Some(Selection {
+                    edge,
+                    pressed: (!release).then_some(column),
+                    ..current
+                })
+            }),
+            _ => None,
+        };
+        self.set_selection(selection);
+    }
+
+    pub(super) fn awaiting_highlight(&self) -> bool {
+        self.console
+            && self.selection.is_some_and(|mark| mark.pressed.is_none())
+            && self.layout.summary.is_none()
+    }
+
+    fn can_copy(&self, sequence: u64) -> bool {
+        self.layout.summary.is_some()
+            && (!self.console
+                || self.layout.sequence == sequence
+                    && self.selection.is_some_and(|mark| mark.pressed.is_none()))
     }
 
     pub(super) fn scroll(&mut self, delta: isize) {
@@ -236,11 +372,43 @@ impl AppState {
                 owner,
                 console,
                 layout: Layout::default(),
+                selection: None,
                 ticket: None,
                 status: None,
             }));
         }
         Vec::new()
+    }
+
+    pub(super) fn debug_input(&mut self, event: &Event, interrupted: bool) -> bool {
+        let available = self.prompt_available();
+        let Overlay::Debug(view) = &mut self.overlay else {
+            return false;
+        };
+        if interrupted
+            || !available
+            || self.session_id != Some(view.owner)
+            || view.console && view.layout.sequence != self.debug.sequence
+        {
+            view.disarm();
+        }
+        let Event::Mouse(mouse) = event else {
+            return false;
+        };
+        if !view.console
+            || matches!(
+                mouse.kind,
+                MouseEventKind::Moved | MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+            )
+        {
+            return false;
+        }
+        if !mouse.modifiers.is_empty() || !self.view.mouse_capture {
+            view.disarm();
+        } else {
+            view.point(*mouse);
+        }
+        true
     }
 
     pub(super) fn debug_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -262,16 +430,22 @@ impl AppState {
             return Vec::new();
         }
         let pressed = key.kind == KeyEventKind::Press;
-        if pressed
-            && key.modifiers == KeyModifiers::CONTROL
-            && matches!(key.code, KeyCode::Char('y' | 'Y'))
-            && !view.console
-            && view.layout.summary.is_some()
-        {
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('y' | 'Y')) {
+            if !pressed || !view.can_copy(self.debug.sequence) || view.ticket.is_some() {
+                return Vec::new();
+            }
             self.suppress_repeat = true;
             let ticket = Uuid::new_v4();
             view.ticket = Some(ticket);
             return vec![Effect::CopyDebug(ticket)];
+        }
+        if view.console
+            && key.modifiers == KeyModifiers::SHIFT
+            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && view.layout.sequence == self.debug.sequence
+        {
+            view.extend(key.code == KeyCode::Down);
+            return Vec::new();
         }
         view.disarm();
         if !key.modifiers.is_empty() {
@@ -305,20 +479,26 @@ impl AppState {
         let Overlay::Debug(view) = &mut self.overlay else {
             return None;
         };
-        if view.console || self.session_id != Some(view.owner) || view.ticket != Some(ticket) {
+        if self.session_id != Some(view.owner)
+            || view.ticket != Some(ticket)
+            || !view.can_copy(self.debug.sequence)
+        {
             return None;
         }
-        view.ticket = None;
-        view.layout.summary.take()
+        let text = view.layout.summary.take();
+        view.disarm();
+        text
     }
 
-    pub(super) async fn copy_debug(&mut self, ticket: Uuid) {
+    pub(super) async fn copy_debug(
+        &mut self,
+        ticket: Uuid,
+        send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
+    ) {
         let Some(text) = self.take_debug_summary(ticket) else {
             return;
         };
-        let status = super::clipboard::send(&text)
-            .await
-            .unwrap_or("Clipboard unavailable.");
+        let status = send(&text).await.unwrap_or("Clipboard unavailable.");
         if let Overlay::Debug(view) = &mut self.overlay {
             view.status = Some(status);
         }
@@ -511,7 +691,10 @@ pub(super) fn draw(frame: &mut Frame, state: &AppState) -> Option<Layout> {
     if view.console {
         for item in state.debug.history.iter().rev() {
             rows.push(Line::from(vec![
-                Span::styled(format!(" {:>4}  ", item.sequence), theme.muted_style()),
+                Span::styled(
+                    format!(" {:>4}  ", item.sequence),
+                    Style::new().fg(theme.muted),
+                ),
                 Span::styled(
                     format!("{:>9}  ", duration(item.elapsed)),
                     Style::new().fg(theme.secondary),
@@ -563,8 +746,49 @@ pub(super) fn draw(frame: &mut Frame, state: &AppState) -> Option<Layout> {
         Style::new().fg(theme.secondary),
     )];
     lines.extend(rows.into_iter().skip(offset).take(page));
+    let console = (view.console && !state.debug.history.is_empty()).then(|| ConsolePage {
+        area: Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 2),
+        widths: lines[1..].iter().map(Line::width).collect(),
+    });
+    // Never transfer a highlight to a row that moved during a redraw.
+    // Only the complete visible lines below the range label can be copied.
+    let selected = view.selection.filter(|&mark| {
+        view.layout.sequence == sequence
+            && view.layout.offset == offset
+            && view.layout.console == console
+            && console.as_ref().is_some_and(|page| page.complete(mark))
+    });
+    if let Some(mark) = selected {
+        let highlighted = &mut lines[1..][mark.rows()];
+        if mark.pressed.is_none() {
+            summary = Some(
+                highlighted
+                    .iter()
+                    .map(|line| line.to_string().trim().to_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+        for row in highlighted {
+            row.style = Style::new().bg(theme.selection_bg);
+        }
+    }
     lines.resize(page + 1, Line::default());
-    let hint = if view.console {
+    let selected_hint;
+    let hint = if let Some(mark) = selected {
+        if mark.pressed.is_some() {
+            "Release to select · Esc back"
+        } else {
+            selected_hint = format!("{} selected · Ctrl+Y copy · Esc", mark.rows().count());
+            &selected_hint
+        }
+    } else if view.console && console.is_some() {
+        if width >= 67 {
+            "Shift+↑↓ or drag to select · Tab overview · Del clear · Esc back"
+        } else {
+            "Shift+↑↓ select · Tab · Del · Esc"
+        }
+    } else if view.console {
         "Tab overview · Del clear · Esc back"
     } else if width >= 65 {
         "Tab console · P panel · ↑↓ scroll · Ctrl+Y copy summary · Esc back"
@@ -581,6 +805,7 @@ pub(super) fn draw(frame: &mut Frame, state: &AppState) -> Option<Layout> {
         page,
         limit,
         sequence,
+        console,
         summary,
     })
 }

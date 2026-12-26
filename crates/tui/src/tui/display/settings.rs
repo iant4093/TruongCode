@@ -99,7 +99,10 @@ impl Setting {
 
 impl TranscriptDisplay {
     fn reset(&mut self, option: Setting) {
-        let initial = Self::default();
+        self.copy_setting(option, Self::default());
+    }
+
+    pub(super) fn copy_setting(&mut self, option: Setting, initial: Self) {
         match option {
             Setting::Verbosity => self.verbosity = initial.verbosity,
             Setting::Scrollbar => self.scrollbar = initial.scrollbar,

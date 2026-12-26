@@ -65,12 +65,18 @@ function verifiedFiles(diff: string, workspace: string): DiffFile[] | null {
 }
 
 export function completeSavedChange(diff: string, workspace: string, name: string): boolean {
-  if (!diff.startsWith('--- ') || !diff.endsWith('\n')) return false;
+  return recordedChangeFiles(diff, workspace, name) !== null;
+}
+
+/** A display-only view of the exact native file sections. Navigation
+ * separately requires the stricter source and Review target checks. */
+export function recordedChangeFiles(diff: string, workspace: string, name: string): DiffFile[] | null {
+  if (!diff.startsWith('--- ') || !diff.endsWith('\n')) return null;
   // Compare the complete parsed layout with the approved input. Hunk
   // contents can themselves resemble ---/+++ headers. Keep navigation's
   // more conservative checks separate from this display-only validation.
   const files = parseUnifiedDiff(diff);
-  if (!files.length || files.length > (name === 'apply_patch' ? 128 : 1)) return false;
+  if (!files.length || files.length > (name === 'apply_patch' ? 128 : 1)) return null;
   const lines = diff.replace(/\r\n/g, '\n').split('\n');
   let index = 0;
   const seen = new Set<string>();
@@ -79,10 +85,10 @@ export function completeSavedChange(diff: string, workspace: string, name: strin
     if (!path || seen.has(path) || !visibleWorkspacePath(workspace, path) ||
         (file.newPath && file.oldPath && file.newPath !== file.oldPath) ||
         lines[index++] !== '--- ' + (file.oldPath ? 'a/' + path : '/dev/null') ||
-        lines[index++] !== '+++ ' + (file.newPath ? 'b/' + path : '/dev/null')) return false;
+        lines[index++] !== '+++ ' + (file.newPath ? 'b/' + path : '/dev/null')) return null;
     seen.add(path);
     // The native writer emits only the headers for an empty add/delete.
-    if (file.newPath && file.oldPath && !file.additions && !file.deletions) return false;
+    if (file.newPath && file.oldPath && !file.additions && !file.deletions) return null;
     let oldEnd = 0;
     let newEnd = 0;
     for (const hunk of file.hunks) {
@@ -91,10 +97,10 @@ export function completeSavedChange(diff: string, workspace: string, name: strin
       const newAt = hunk.newStart - Number(newCount > 0);
       if (lines[index++] !== hunk.header || !hunk.header.endsWith(' @@') || hunk.section ||
           oldAt < oldEnd || oldAt - oldEnd !== newAt - newEnd || (!oldCount && !newCount) ||
-          (!file.oldPath && oldCount) || (!file.newPath && newCount)) return false;
+          (!file.oldPath && oldCount) || (!file.newPath && newCount)) return null;
       oldEnd = oldAt + oldCount;
       newEnd = newAt + newCount;
-      if (!Number.isSafeInteger(oldEnd) || !Number.isSafeInteger(newEnd)) return false;
+      if (!Number.isSafeInteger(oldEnd) || !Number.isSafeInteger(newEnd)) return null;
       let before = 0;
       let after = 0;
       for (const line of hunk.lines) {
@@ -102,12 +108,12 @@ export function completeSavedChange(diff: string, workspace: string, name: strin
         if (line.kind !== 'remove') after++;
         const prefix = line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : ' ';
         if (lines[index++] !== prefix + line.text ||
-            (line.noNewline && lines[index++] !== '\\ No newline at end of file')) return false;
+            (line.noNewline && lines[index++] !== '\\ No newline at end of file')) return null;
       }
-      if (before !== oldCount || after !== newCount) return false;
+      if (before !== oldCount || after !== newCount) return null;
     }
   }
-  return index === lines.length - 1;
+  return index === lines.length - 1 ? files : null;
 }
 
 function verifiedFile(diff: string, workspace: string): DiffFile | null {

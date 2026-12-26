@@ -54,7 +54,7 @@ impl AppState {
         let active = self.leader_deadline().is_some_and(|end| now < end);
         self.leader_at = None;
         let interrupted = self.interrupted_leader.take().is_some_and(|end| now < end);
-        if (!interrupted && (!active || self.view.leader_key(key)))
+        if (!interrupted && (!active || self.keymap.is_leader(self.view, key)))
             || (key.code != KeyCode::Enter
                 && !reference_key(key)
                 && !(key.modifiers - KeyModifiers::SHIFT).is_empty())

@@ -47,7 +47,7 @@ fn has_notice(state: &AppState) -> bool {
 
 fn compact_title(state: &AppState, status: &str, room: usize) -> String {
     if state.leader_pending() {
-        return format!(" {}   ? guide   Esc cancel", state.view.leader_label());
+        return format!(" {}   ? guide   Esc cancel", state.leader_label());
     }
     let (label, short) = if state.mini_quiet {
         ("Mini quiet", "quiet")
@@ -277,7 +277,7 @@ impl Preview {
             }
         }
         let detail = if leader {
-            format!(" {}   ? guide   Esc cancel", state.view.leader_label())
+            format!(" {}   ? guide   Esc cancel", state.leader_label())
         } else if let Some(partial) = self.partial(state, protect) {
             format!(" | {}", tail(&partial, room.saturating_sub(3)))
         } else if state.busy {

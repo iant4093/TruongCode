@@ -307,7 +307,11 @@ impl Composer {
     }
 
     pub(in crate::tui) fn select_buffer_edge(&mut self, end: bool) {
-        self.place(if end { self.chars.len() } else { 0 }, true);
+        self.buffer_edge(end, true);
+    }
+
+    pub(in crate::tui) fn buffer_edge(&mut self, end: bool, extend: bool) {
+        self.place(if end { self.chars.len() } else { 0 }, extend);
     }
 
     /// Move the cursor to the start of the current logical line.

@@ -15,6 +15,8 @@ export interface FileNavigation {
   workspace: string;
   /** Review jumps require an active session. Source links work without one. */
   sessionId?: string | null;
+  /** Only the active primary transcript may act on a recorded turn edit. */
+  currentTurn?: (turn: TurnView, tool: ToolStepView, anchor: HTMLElement) => boolean;
   /** Only the live, primary transcript may request explicit local media. */
   pictures?: {
     budget: ReturnType<typeof imageBudget>;

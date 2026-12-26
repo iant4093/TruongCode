@@ -200,7 +200,12 @@ impl<'a> Installed<'a> {
     }
 
     fn validate(&self) -> Result<(), CliError> {
-        same_file(&self.original, &open_target(self.path)?)
+        let current = open_target(self.path)?;
+        #[cfg(windows)]
+        if let Some(launch) = self.interactive {
+            launch.compare(&current)?;
+        }
+        same_file(&self.original, &current)
     }
 
     pub(super) fn replace(self, bytes: &[u8]) -> Result<Option<PathBuf>, CliError> {
@@ -216,17 +221,16 @@ impl<'a> Installed<'a> {
                 .set_permissions(fs::Permissions::from_mode(mode))?;
         }
         staged.as_file().sync_all()?;
+        #[cfg(windows)]
+        let proof =
+            opencode_integrations::config::StagedConfigFile::new(staged.as_file(), &[bytes])?;
         let staged = staged.into_temp_path();
-        self.validate()?;
         #[cfg(windows)]
         {
-            // Windows locks the running image. Rename it out of the way
-            // first. Neither installation nor rollback clobbers a new file.
-            let retired = windows::retire(self.path)?;
-            if let Err(error) = staged.persist_noclobber(self.path) {
-                windows::restore(&retired, self.path)?;
-                return Err(error.error.into());
-            }
+            // A launching process or a scanner may temporarily hold the
+            // image without delete sharing. Keep the installation lock
+            // across retirement, commit and (if necessary) rollback.
+            let retired = windows::replace(&self, staged, &proof)?;
             let interactive = self.interactive;
             drop(self);
             Ok(match interactive {
@@ -236,23 +240,46 @@ impl<'a> Installed<'a> {
         }
         #[cfg(not(windows))]
         {
+            self.validate()?;
             staged.persist(self.path).map_err(|error| error.error)?;
             Ok(None)
         }
     }
 
     pub(super) fn remove(self) -> Result<Option<PathBuf>, CliError> {
-        self.validate()?;
         #[cfg(windows)]
         {
-            let retired = windows::retire(self.path)?;
+            let retired = windows::retire(&self)?;
             drop(self);
             Ok(windows::cleanup(retired))
         }
         #[cfg(not(windows))]
         {
+            self.validate()?;
             fs::remove_file(self.path)?;
             Ok(None)
+        }
+    }
+}
+
+/// Retry only Windows ERROR_SHARING_VIOLATION from the actual move.
+/// Each new attempt must pass the same ownership checks as the first.
+/// The source may be a TempPath returned by persist_noclobber.
+#[cfg(any(windows, test))]
+fn checked_move<S>(
+    mut source: S,
+    mut validate: impl FnMut(&mut S) -> Result<(), CliError>,
+    mut move_once: impl FnMut(S) -> Result<(), (S, std::io::Error)>,
+    mut wait: impl FnMut(&std::io::Error) -> bool,
+) -> Result<(), CliError> {
+    loop {
+        validate(&mut source)?;
+        match move_once(source) {
+            Ok(()) => return Ok(()),
+            Err((returned, error)) if error.raw_os_error() == Some(32) && wait(&error) => {
+                source = returned;
+            }
+            Err((_, error)) => return Err(error.into()),
         }
     }
 }
@@ -316,19 +343,90 @@ mod windows {
             .open(path)
     }
 
-    pub(super) fn retire(path: &Path) -> Result<PathBuf, CliError> {
-        let backup = path.with_file_name(format!(".opencode-rs-{}.old", uuid::Uuid::new_v4()));
-        rename_new(path, &backup)?;
+    pub(super) fn move_checked(
+        from: &Path,
+        to: &Path,
+        mut validate: impl FnMut() -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        let start = std::time::Instant::now();
+        checked_move(
+            (),
+            |_| validate(),
+            |()| rename_new(from, to).map_err(|err| ((), err)),
+            |err| opencode_integrations::config::wait_for_busy_rename(start, err),
+        )
+    }
+
+    pub(super) fn retire(installed: &Installed<'_>) -> Result<PathBuf, CliError> {
+        let backup = installed
+            .path
+            .with_file_name(format!(".opencode-rs-{}.old", uuid::Uuid::new_v4()));
+        move_checked(installed.path, &backup, || installed.validate())?;
         Ok(backup)
     }
 
-    pub(super) fn restore(backup: &Path, path: &Path) -> Result<(), CliError> {
-        rename_new(backup, path).map_err(|_| {
-            CliError::Message(format!(
-                "Could not restore the CLI. The original executable is safe at {}.",
-                backup.display()
-            ))
-        })
+    pub(super) fn replace(
+        installed: &Installed<'_>,
+        mut staged: tempfile::TempPath,
+        proof: &opencode_integrations::config::StagedConfigFile,
+    ) -> Result<PathBuf, CliError> {
+        // Cleanup may only unlink our own staging name. A substituted
+        // object must survive even when retirement or validation fails.
+        let name = staged.to_path_buf();
+        staged.disable_cleanup(true);
+        let result = install_verified(installed, staged, proof);
+        if result.is_err() && proof.owns(&name) {
+            let _ = fs::remove_file(name);
+        }
+        result
+    }
+
+    fn install_verified(
+        installed: &Installed<'_>,
+        staged: tempfile::TempPath,
+        proof: &opencode_integrations::config::StagedConfigFile,
+    ) -> Result<PathBuf, CliError> {
+        let retired = retire(installed)?;
+        let verify_backup = || {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            // Match the old handle without asking other readers to give
+            // up write/delete sharing while the destination is absent.
+            let held = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&retired)?;
+            same_file(&installed.original, &held)?;
+            if let Some(launch) = installed.interactive {
+                launch.compare(&held)?;
+            }
+            Ok(())
+        };
+        let start = std::time::Instant::now();
+        let result = checked_move(
+            staged,
+            |temp| {
+                verify_backup()?;
+                proof.verify(temp)?;
+                Ok(())
+            },
+            |temp| {
+                temp.persist_noclobber(installed.path)
+                    .map_err(|err| (err.path, err.error))
+            },
+            |err| opencode_integrations::config::wait_for_busy_rename(start, err),
+        );
+        if let Err(error) = result {
+            // Never publish an unrelated backup or overwrite a new owner.
+            move_checked(&retired, installed.path, verify_backup).map_err(|_| {
+                CliError::Message(format!(
+                    "Could not restore the CLI. Check the previous image at {}.",
+                    retired.display()
+                ))
+            })?;
+            return Err(error);
+        }
+        Ok(retired)
     }
 
     // A running image can remain locked until this process exits. Start the
@@ -463,6 +561,9 @@ mod tests {
         // The child is a copy of this test binary. It only holds the
         // image open until the parent explicitly finishes the scenario.
         if image.file_name() == path.file_name() {
+            // CreateProcess returns before the loader has necessarily
+            // closed its startup handles. Test an initialized, live image.
+            std::io::stderr().write_all(b"ready").unwrap();
             let mut release = [0u8; 1];
             std::io::stdin().read_exact(&mut release).unwrap();
             assert_eq!(release, [1]);
@@ -482,6 +583,15 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut ready = [0; 5];
+        child
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(&ready, b"ready");
+        assert!(child.try_wait().unwrap().is_none());
         let launch = Launch::capture(path.clone()).unwrap();
         assert!(launch
             .lock()
@@ -516,6 +626,131 @@ mod tests {
         drop(launch);
         assert_eq!(fs::read(&path).unwrap(), b"replacement");
         assert!(!previous.exists());
+    }
+
+    #[test]
+    fn sharing_retry_rechecks_the_original_and_stops_before_a_new_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = executable(tmp.path());
+        fs::write(&path, b"first").unwrap();
+        let held = Installed::lock(&path).unwrap();
+        let mut attempts = 0;
+        let mut waits = 0;
+        let result = checked_move(
+            (),
+            |_| held.validate(),
+            |()| {
+                attempts += 1;
+                Err(((), std::io::Error::from_raw_os_error(32)))
+            },
+            |_| {
+                waits += 1;
+                fs::rename(&path, tmp.path().join("was")).unwrap();
+                fs::write(&path, b"other").unwrap();
+                true
+            },
+        );
+        assert!(matches!(result, Err(CliError::Message(_))));
+        assert_eq!((attempts, waits), (1, 1));
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        assert_eq!(fs::read(tmp.path().join("was")).unwrap(), b"first");
+    }
+
+    #[test]
+    fn only_a_sharing_violation_during_publication_can_retry_and_only_within_budget() {
+        for (code, limit, expected) in [(32, 2, 3), (5, 2, 1), (80, 2, 1), (33, 2, 1)] {
+            let mut attempts = 0;
+            let mut checks = 0;
+            let mut waits = 0;
+            let result = checked_move(
+                String::from("same source"),
+                |source| {
+                    assert_eq!(source, "same source");
+                    checks += 1;
+                    Ok(())
+                },
+                |source| {
+                    attempts += 1;
+                    Err((source, std::io::Error::from_raw_os_error(code)))
+                },
+                |_| {
+                    waits += 1;
+                    waits <= limit
+                },
+            );
+            assert!(matches!(result,Err(CliError::Io(e)) if e.raw_os_error()==Some(code)));
+            assert_eq!((attempts, checks), (expected, expected));
+            assert_eq!(waits, if code == 32 { 3 } else { 0 });
+        }
+        let result = checked_move(
+            (),
+            |_| Err(std::io::Error::from_raw_os_error(32).into()),
+            |_| panic!("a failed ownership check cannot move a file"),
+            |_| panic!("validation failures are final"),
+        );
+        assert!(result.is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_live_reader_denying_delete_is_rechecked_before_a_non_clobbering_move() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = executable(tmp.path());
+        let next = tmp.path().join("previous");
+        fs::write(&path, b"original").unwrap();
+        let held = Installed::lock(&path).unwrap();
+        let mut reader = Some(
+            OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&path)
+                .unwrap(),
+        );
+        let mut checks = 0;
+        windows::move_checked(&path, &next, || {
+            checks += 1;
+            if checks == 2 {
+                drop(reader.take());
+            }
+            held.validate()
+        })
+        .unwrap();
+        assert!(checks >= 2 && reader.is_none());
+        assert!(!path.exists());
+        drop(held);
+        assert_eq!(fs::read(next).unwrap(), b"original");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rejects_changed_staging_and_restores_the_original_without_clobbering_a_substitute() {
+        use opencode_integrations::config::StagedConfigFile;
+        for substitute in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = executable(tmp.path());
+            fs::write(&path, b"original").unwrap();
+            let held = Installed::lock(&path).unwrap();
+            let mut stage = NamedTempFile::new_in(tmp.path()).unwrap();
+            stage.write_all(b"expected").unwrap();
+            let proof = StagedConfigFile::new(stage.as_file(), &[b"expected"]).unwrap();
+            let stage = stage.into_temp_path();
+            let target = stage.to_path_buf();
+            if substitute {
+                fs::rename(&target, tmp.path().join("other")).unwrap();
+            }
+            fs::write(&target, b"modified").unwrap();
+            assert!(windows::replace(&held, stage, &proof).is_err());
+            held.validate().unwrap();
+            drop(held);
+            assert_eq!(fs::read(path).unwrap(), b"original");
+            if substitute {
+                assert_eq!(fs::read(target).unwrap(), b"modified");
+            } else {
+                assert!(!target.exists());
+            }
+        }
     }
 
     #[cfg(windows)]

@@ -3955,6 +3955,96 @@ fn settings_change_color_live_under_no_color_then_restore_auto() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_debug_console_copies_one_selected_row_only_to_a_private_remote_pty() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("turn.jsonl");
+        let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{answer}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let mut command =
+            Pty::fixture_command(root.path(), server.base_url(), args, None, None, None, None);
+        // Capture OSC 52 exclusively in this synthetic remote terminal.
+        command.env("SSH_CONNECTION", "fixture");
+        let mut term = Pty::attach(command, false);
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"local question\r");
+        if mini {
+            term.wait("All done");
+            term.wait("Scrollback on");
+        } else {
+            term.wait_for_draft_frame("Turn complete");
+        }
+        term.send(b"/debug console\r");
+        term.wait("Activity console");
+        term.wait("\x1b[?25l");
+        term.resize(23, 106);
+        term.wait("Turn finished");
+        term.wait("Shift+");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[1;2B");
+        term.wait("1 selected");
+        // A differential repaint can skip the unchanged space using
+        // cursor movement between the key label and the action.
+        term.wait("Ctrl+Y");
+        term.wait("copy ·");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        term.wait("\x1b]52;c;");
+        term.wait("\x07");
+        term.wait("Copy sent to");
+        term.wait("Requires OSC 52 clipboard support.");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.shutdown();
+        let raw = String::from_utf8_lossy(&term.bytes);
+        assert_eq!(raw.matches("\x1b]52;").count(), 1);
+        let payload = raw
+            .split_once("\x1b]52;c;")
+            .unwrap()
+            .1
+            .split_once('\x07')
+            .unwrap()
+            .0;
+        let row = String::from_utf8(opencode_core::decode_base64(payload).unwrap()).unwrap();
+        assert_eq!(row.lines().count(), 1);
+        let words: Vec<_> = row.split_whitespace().collect();
+        assert!(
+            matches!(words.as_slice(),
+            [seq,"—","Turn","finished"] if seq.parse::<u64>().is_ok())
+                || matches!(words.as_slice(),
+            [seq,ms,"ms","Turn","finished"] if seq.parse::<u64>().is_ok() && ms.parse::<u64>().is_ok())
+        );
+        let public = Pty::primary(&term.bytes);
+        for private in ["Activity console", "1 selected", "Ctrl+Y copy", "\x1b]52;"] {
+            assert!(!public.contains(private), "exposed {private}");
+        }
+        assert_eq!(server.request_count(), 1);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mini_usage_history_opens_only_on_the_alternate_screen_and_never_submits() {
     let root = tempfile::tempdir().unwrap();
     let cassette = root.path().join("turn.jsonl");
@@ -4887,6 +4977,73 @@ fn terminal_vertical_wheel_moves_the_real_tab_column_and_never_creates_one_in_mi
 }
 
 #[test]
+fn terminal_tab_picker_click_opens_and_restores_only_visible_drafts_in_both_layouts() {
+    for mini in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let source = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(source.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.send(b"\x1b[200~AAAAAAXXX\x1b[201~");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.send(b"\x0e\x1b[200~BBBBBBYYY\x1b[201~");
+        term.wait_for_draft_frame("BBBBBBYYY");
+        term.send(b"\x18t");
+        term.wait("Open tabs · 2");
+        term.wait("\x1b[?25l");
+        // The first result is on row 15 of the 30-row PTY. The wheel
+        // changes the highlight only, and Enter following a click must
+        // never submit the draft the click restores.
+        term.send(b"\x1b[<64;18;15M");
+        term.wait("›");
+        term.wait("\x1b[?25l");
+        let click = b"\x1b[<0;18;15M\x1b[<0;18;15m\r";
+        term.send(click);
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.send(b"\x18d");
+        term.wait_for_draft_frame("BBBBBBYYY");
+        term.send(b"\x18t");
+        term.wait("Open tabs · 1");
+        term.wait("\x1b[?25l");
+        term.send(b"\x0c");
+        term.wait("\x1b[?25l");
+        // The two picker titles share some glyphs. Force a complete paint
+        // so a differential update cannot skip part of the new heading.
+        term.resize(30, 122);
+        term.wait("Recently closed tabs · 1");
+        term.wait("\x1b[?25l");
+        term.send(click);
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.shutdown();
+        let sessions = db.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(db.load_messages(source.id).unwrap(), before);
+        let next = sessions.iter().find(|row| row.id != source.id).unwrap();
+        assert!(db.load_messages(next.id).unwrap().is_empty());
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "private_title",
+            "AAAAAAXXX",
+            "BBBBBBYYY",
+            "Recently closed tabs",
+        ] {
+            assert!(!public.contains(private), "{private}");
+        }
+    }
+}
+
+#[test]
 fn terminal_tab_horizontal_overflow_scrolls_and_clicks_without_activating_hidden_chats() {
     let root = tempfile::tempdir().unwrap();
     let paths = ConfigPaths::from_roots(
@@ -5309,6 +5466,99 @@ fn terminal_tab_hover_previews_the_clipped_name_without_replacing_the_draft() {
         for text in ["XXXXXX", "MY_DRAFT", "RECENT_REPLY"] {
             assert!(!public.contains(text));
         }
+    }
+}
+
+#[test]
+fn terminal_user_shortcuts_accept_legacy_and_kitty_leaders_without_editing_the_prompt() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let keys = paths.data_dir.join("tui-keys.json");
+        let original = r#"{"leader":"ctrl+\\","session.list":"f7,<leader>j"}"#;
+        fs::write(&keys, original).unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            let mut term = Pty::launch(root.path(), url, &["--replay-limit", "1"]);
+            term.wait("Scrollback on");
+            term.send(F12);
+            term
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(ENTER);
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"\x1b[200~PRIVATE_KEY_TEST\x1b[201~");
+        term.wait_for_draft_frame("PRIVATE_KEY_TEST");
+        for key in [b"\x1c".as_slice(), b"\x1b[92;5u", b"\x1b[92;133u"] {
+            term.send(key);
+            term.wait_for_draft_frame("guide");
+            term.send(b"j");
+            term.wait("sessions ·");
+            term.wait("\x1b[?25l");
+            term.send(b"\x1b");
+            term.wait("\x1b[?25h");
+        }
+        term.send(b"\x1b[18~");
+        term.wait("sessions ·");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        term.resize(33, 124);
+        term.wait_for_draft_frame("PRIVATE_KEY_TEST");
+        assert_eq!(fs::read_to_string(keys).unwrap(), original);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PRIVATE_KEY_TEST") && !public.contains("private_title"));
+    }
+}
+
+#[test]
+fn running_terminal_reloads_tab_layout_and_leader_key_together_without_input() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let url = "http://127.0.0.1:1";
+        let change = r#"{"tab_strip":"always","vertical_tabs":true,"leader_ms":5000,"f11_leader":true,"mini_footer":"compact"}"#;
+        let file = paths.data_dir.join("tui-view.json");
+        let mut term = if mini {
+            let mut term = Pty::launch(root.path(), url, &["--replay-limit", "1", "--mono"]);
+            term.wait("Scrollback on");
+            // Mini has no tab rail. Its compact footer is the observable
+            // change before opening the private screen to test the key.
+            fs::write(&file, change).unwrap();
+            term.wait("F12 chat");
+            term.send(F12);
+            term
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(ENTER);
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"\x1b[200~DRAFT_LIVE_SETTINGS\x1b[201~");
+        term.wait_for_draft_frame("DRAFT_LIVE_SETTINGS");
+        if !mini {
+            fs::write(&file, change).unwrap();
+            term.wait_for_draft_frame("Open tabs · 1");
+        }
+        term.send(b"\x1b[23~");
+        term.wait_for_draft_frame("guide");
+        term.send(b"\x1b");
+        term.resize(32, 122);
+        term.wait_for_draft_frame("DRAFT_LIVE_SETTINGS");
+        assert_eq!(fs::read_to_string(file).unwrap(), change);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("DRAFT_LIVE_SETTINGS") && !public.contains("Open tabs ·"));
     }
 }
 

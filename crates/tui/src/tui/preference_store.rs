@@ -71,12 +71,21 @@ pub(super) fn open(path: &Path, lock: bool) -> io::Result<File> {
 }
 
 pub(super) fn check_private(file: &File) -> io::Result<()> {
+    check_owned(file, true)
+}
+
+fn check_owned(file: &File, private: bool) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = private;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let meta = file.metadata()?;
+        let forbidden = if private { 0o077 } else { 0o022 };
         // SAFETY: geteuid takes no arguments and reads the process identity.
-        if meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() }
+        if meta.nlink() != 1
+            || meta.mode() & forbidden != 0
+            || meta.uid() != unsafe { libc::geteuid() }
         {
             return Err(invalid());
         }
@@ -103,8 +112,10 @@ pub(super) fn check_private(file: &File) -> io::Result<()> {
 /// Resolve the trusted user data directory separately from project files.
 /// Reading preferences must not create the directory or a lock.
 pub(super) fn private_directory(runtime: &crate::runtime::Runtime) -> Option<std::path::PathBuf> {
-    let root = &runtime.workspace_root;
-    let configured = &runtime.loaded.paths.data_dir;
+    trusted_directory(&runtime.loaded.paths.data_dir, &runtime.workspace_root)
+}
+
+pub(super) fn trusted_directory(configured: &Path, root: &Path) -> Option<std::path::PathBuf> {
     if !configured.is_absolute() || !fs::symlink_metadata(configured).ok()?.is_dir() {
         return None;
     }
@@ -125,21 +136,29 @@ pub(super) fn private_directory(runtime: &crate::runtime::Runtime) -> Option<std
 }
 
 pub(super) fn read(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
-    read_checked(path, limit, false)
+    read_checked(path, limit, |_| Ok(()))
 }
 
 pub(super) fn read_private(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
-    read_checked(path, limit, true)
+    read_checked(path, limit, check_private)
 }
 
-fn read_checked(path: &Path, limit: u64, private: bool) -> io::Result<Option<Vec<u8>>> {
+/// Live settings may be user-edited, but other users must not be able
+/// to edit shortcuts or tab layout while the terminal is running.
+pub(super) fn read_owned(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    read_checked(path, limit, |file| check_owned(file, false))
+}
+
+fn read_checked(
+    path: &Path,
+    limit: u64,
+    validate: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<Option<Vec<u8>>> {
     let file = match open(path, false) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
-    if private {
-        check_private(&file)?;
-    }
+    validate(&file)?;
     if file.metadata()?.len() > limit {
         return Err(invalid());
     }

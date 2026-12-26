@@ -594,6 +594,298 @@ async fn tab_buttons_use_the_painted_cells_keep_drafts_and_open_the_correct_pick
 }
 
 #[tokio::test]
+async fn tab_picker_wheel_changes_only_focus_and_plain_click_opens_that_exact_row() {
+    let provider = MockAnthropic::start().await;
+    for vertical in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let (mut host, ids @ [a, b, c]) = three(&fixture).await;
+        host.restore_open_tabs();
+        host.state.view.vertical_tabs = vertical;
+        host.state.browse_tabs(String::new(), Some(c), false);
+        let before = lines(&mut host, W, H);
+        assert!(before[9].contains("Beta"), "{before:?}");
+        assert!(before[7].contains("Wheel to browse · Click to switch"));
+        send(
+            &mut host,
+            MouseEventKind::ScrollUp,
+            12,
+            9,
+            KeyModifiers::NONE,
+        )
+        .await;
+        let after = lines(&mut host, W, H);
+        assert!(after[9].contains("›  2"), "{after:?}");
+        assert_eq!(host.session_id, c);
+        assert_eq!(host.state.composer.text(), "private gamma");
+        // Clicking an unselected row activates the painted ID, never the
+        // current highlight or the same numeric slot in another list.
+        assert!(send(&mut host, Down(Left), 12, 8, KeyModifiers::NONE).await);
+        assert_eq!(host.session_id, c);
+        lines(&mut host, W, H);
+        assert!(send(&mut host, Up(Left), 12, 8, KeyModifiers::NONE).await);
+        assert_eq!(host.session_id, a);
+        assert_eq!(host.state.composer.text(), "private alpha");
+        assert_eq!(order(&host), ids);
+        assert!(host.state.tabs.find(b).is_some());
+        assert!(host.state.overlay.is_none());
+        host.handle_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))
+        .await;
+        assert_eq!(host.state.composer.text(), "private alpha");
+        assert!(!host.state.busy);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tab_picker_reopens_only_a_complete_visible_closed_row_after_a_new_gesture() {
+    use crate::tui::state::TabAction;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let (mut host, [a, b, c]) = three(&fixture).await;
+    host.restore_open_tabs();
+    host.tab_action(c, TabAction::Close(a)).await;
+    host.tab_action(c, TabAction::Close(b)).await;
+    host.state.browse_tabs(String::new(), None, true);
+    let rows = lines(&mut host, W, H);
+    assert!(
+        rows[9].contains("Beta") && rows[10].contains("Wide"),
+        "{rows:?}"
+    );
+    assert!(rows[8].contains("Wheel to browse · Click to reopen"));
+    // A wheel burst and buffered click cannot switch sessions before paint.
+    for kind in [
+        MouseEventKind::ScrollDown,
+        MouseEventKind::ScrollDown,
+        Down(Left),
+        Up(Left),
+    ] {
+        send(&mut host, kind, 12, 9, KeyModifiers::NONE).await;
+    }
+    assert!(host.awaiting_confirmation_frame());
+    assert_eq!(order(&host), [c]);
+    let rows = lines(&mut host, W, H);
+    assert!(rows[10].contains('›'), "{rows:?}");
+    assert_eq!(host.session_id, c);
+    for kind in [Down(Left), Up(Left)] {
+        send(&mut host, kind, 12, 10, KeyModifiers::NONE).await;
+    }
+    assert_eq!(host.session_id, a);
+    assert_eq!(order(&host), [a, c]);
+    assert_eq!(host.state.composer.text(), "private alpha");
+    assert_eq!(host.state.tabs.recently_closed().unwrap().id, b);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tab_picker_rejects_interrupted_clicks_and_stale_or_hidden_rows() {
+    let provider = MockAnthropic::start().await;
+    for reason in [
+        "unpainted",
+        "release only",
+        "modified down",
+        "modified up",
+        "second down",
+        "movement",
+        "drag",
+        "wheel",
+        "other button",
+        "other cell",
+        "filter",
+        "focus",
+        "resize",
+        "stale size",
+        "capture",
+        "leader",
+        "worker",
+        "busy",
+        "model",
+        "epoch",
+        "policy",
+        "profile",
+        "archive",
+        "foreign",
+        "revision",
+        "redacted",
+        "renamed",
+        "reorder",
+        "layout",
+        "overlay",
+        "escaped",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let (mut host, [a, b, c]) = three(&fixture).await;
+        host.restore_open_tabs();
+        host.state.browse_tabs(String::new(), Some(c), false);
+        let repo = host.runtime.repository.clone();
+        if reason != "unpainted" {
+            assert!(lines(&mut host, W, H)[9].contains("Beta"));
+        }
+        if reason != "release only" {
+            let modifiers = if reason == "modified down" {
+                KeyModifiers::ALT
+            } else {
+                KeyModifiers::NONE
+            };
+            send(&mut host, Down(Left), 12, 9, modifiers).await;
+            if !matches!(reason, "unpainted" | "modified down") {
+                assert!(
+                    host.state
+                        .tabs
+                        .picker
+                        .as_ref()
+                        .is_some_and(|frame| frame.pressed.is_some()),
+                    "{reason}"
+                );
+            }
+        }
+        let mut up = Left;
+        let mut x = 12;
+        let mut modifiers = KeyModifiers::NONE;
+        match reason {
+            "unpainted" | "release only" | "modified down" => {}
+            "modified up" => modifiers = KeyModifiers::SHIFT,
+            "other cell" => x += 1,
+            "other button" => up = Right,
+            "second down" | "movement" | "drag" | "wheel" => {
+                let kind = match reason {
+                    "second down" => Down(Left),
+                    "movement" => Moved,
+                    "drag" => Drag(Left),
+                    _ => MouseEventKind::ScrollUp,
+                };
+                send(&mut host, kind, x, 9, KeyModifiers::NONE).await;
+            }
+            "filter" => host.state.edit_tab_query(Some("B")),
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(W, H - 1)).await;
+            }
+            "stale size" => {
+                lines(&mut host, W + 1, H);
+            }
+            "capture" => host.state.view.mouse_capture = false,
+            "leader" => host.state.leader_at = Some(Instant::now()),
+            "worker" => host.state.worker_parent = Some(a),
+            "busy" => host.state.busy = true,
+            "model" => host.state.model_id = "another".into(),
+            "epoch" => host.state.transcript_epoch += 1,
+            "policy" => {
+                fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n")
+            }
+            "profile" => host.runtime.loaded.paths.data_dir = fixture.workspace.clone(),
+            "archive" => repo.set_session_archived(b, true).unwrap(),
+            "foreign" => {
+                repo.move_session_to_workspace(b, "elsewhere").unwrap();
+            }
+            "revision" => {
+                repo.update_session_title(a, "Changed elsewhere").unwrap();
+            }
+            "redacted" => host.state.tabs.redact_titles(|_| false),
+            "renamed" => changed_title(&mut host, b, "New title"),
+            "reorder" => host.state.tabs.open.swap(0, 1),
+            "layout" => host.state.view.vertical_tabs = !host.state.view.vertical_tabs,
+            "overlay" => host.state.open_help(),
+            "escaped" => {
+                host.state.close_overlay();
+                host.state.browse_tabs(String::new(), Some(c), false);
+                lines(&mut host, W, H);
+            }
+            _ => unreachable!(),
+        }
+        send(&mut host, Up(up), x, 9, modifiers).await;
+        assert_eq!(host.session_id, c, "{reason}");
+        assert_eq!(host.state.composer.text(), "private gamma", "{reason}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tab_picker_never_browses_from_hidden_rows_padding_rename_or_an_id_lookup() {
+    let provider = MockAnthropic::start().await;
+    for reason in [
+        "query",
+        "footer",
+        "padding",
+        "outside",
+        "modifier",
+        "tiny",
+        "clipped",
+        "private",
+        "worker",
+        "busy",
+        "mouse disabled",
+        "rename",
+        "literal",
+        "unpainted",
+        "stale epoch",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let (mut host, [a, b, c]) = three(&fixture).await;
+        host.restore_open_tabs();
+        host.state.browse_tabs(String::new(), Some(c), false);
+        let (mut x, mut y, mut width) = (12, 9, W);
+        let mut modifiers = KeyModifiers::NONE;
+        match reason {
+            "query" => y = 7,
+            "footer" => y = 11,
+            "padding" => x = 90,
+            "outside" => x = 1,
+            "modifier" => modifiers = KeyModifiers::CONTROL,
+            "tiny" => width = 24,
+            "clipped" => changed_title(&mut host, b, &LONG.repeat(2)),
+            "private" => host.state.tabs.open[1].title = "Private chat".into(),
+            "worker" => host.state.tabs.open[1].parent = Some(a),
+            "busy" => host.state.busy = true,
+            "mouse disabled" => host.state.view.mouse_capture = false,
+            "rename" => {
+                lines(&mut host, W, H);
+                host.handle_terminal_event(Event::Key(KeyEvent::new(
+                    KeyCode::F(2),
+                    KeyModifiers::NONE,
+                )))
+                .await;
+                assert!(host.state.tabs.rename.is_some());
+            }
+            "literal" => host.state.edit_tab_query(Some(&format!("@session:{b}"))),
+            "unpainted" | "stale epoch" => {}
+            _ => unreachable!(),
+        }
+        if reason != "unpainted" {
+            lines(&mut host, width, H);
+        }
+        if reason == "stale epoch" {
+            host.state.transcript_epoch += 1;
+        }
+        for kind in [MouseEventKind::ScrollUp, Down(Left), Up(Left)] {
+            send(&mut host, kind, x, y, modifiers).await;
+        }
+        lines(&mut host, width, H);
+        let expected = if reason == "literal" { b } else { c };
+        assert!(
+            matches!(&host.state.overlay,Overlay::Tabs{matches,selected,..} if matches[*selected]==expected),
+            "{reason}"
+        );
+        assert_eq!(
+            host.state.tabs.rename.is_some(),
+            reason == "rename",
+            "{reason}"
+        );
+        assert_eq!(host.session_id, c, "{reason}");
+        assert_eq!(host.state.composer.text(), "private gamma", "{reason}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn drag_preview_moves_only_painted_labels_and_commits_against_the_original_slots() {
     let provider = MockAnthropic::start().await;
     for vertical in [false, true] {

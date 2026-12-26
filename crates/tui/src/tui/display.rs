@@ -9,6 +9,7 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub(super) mod live;
 mod prompts;
 pub(super) mod settings;
 
@@ -449,7 +450,11 @@ impl TranscriptDisplay {
         else {
             return Ok(Self::default());
         };
-        let view = serde_json::from_slice::<Self>(&bytes)?;
+        Self::decode(&bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let view = serde_json::from_slice::<Self>(bytes)?;
         if (1..=40).contains(&view.wheel_quarters)
             && (250..=10_000).contains(&view.leader_ms)
             && view.leader_ms.is_multiple_of(250)
