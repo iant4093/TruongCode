@@ -996,6 +996,176 @@ Then \"café 界\" and \"prune\".
     }
 }
 
+#[tokio::test]
+async fn held_formula_is_private_to_the_live_answer_and_preserves_source_copy() {
+    use crate::tui::{clipboard, find, state::CopyTarget};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let host = test_host(&fixture).await;
+    let guard = Guard::new(&host.runtime, &host.secret_store).unwrap();
+    let formula = "Math:\n\n```latex\nx^2";
+    for mini in [false, true] {
+        let mut state = AppState::new(".");
+        let session_id = Uuid::new_v4();
+        let message_id = Uuid::new_v4();
+        state.session_id = Some(session_id);
+        state.mini_replay = mini.then_some(10);
+        state.busy = true;
+        state.apply_event(&AgentEvent::TextDelta {
+            session_id,
+            message_id,
+            delta: formula.into(),
+        });
+        let screen = rendered_screen(&state);
+        assert!(screen.contains("x²"), "{screen}");
+        assert!(!screen.contains("x^2"));
+        assert_eq!(find::search(&state, false, "x²", 100).len(), 1);
+        assert!(find::search(&state, false, "x^2", 100).is_empty());
+        assert_eq!(
+            clipboard::checked(&state, CopyTarget::Reply, &guard)
+                .unwrap()
+                .as_str(),
+            formula
+        );
+        state.view.markdown_source = true;
+        let source = rendered_screen(&state);
+        assert!(source.contains("```latex") && source.contains("x^2"));
+        assert!(find::search(&state, false, "x²", 100).is_empty());
+        state.view.markdown_source = false;
+        state.cancelling = true;
+        assert!(rendered_screen(&state).contains("x^2"));
+        state.cancelling = false;
+        state.busy = false;
+        assert!(rendered_screen(&state).contains("x^2"));
+        assert!(find::search(&state, false, "x²", 100).is_empty());
+        assert!(
+            matches!(state.transcript.as_slice(),[TranscriptEntry::Assistant{text,..}] if text==formula)
+        );
+    }
+}
+
+#[test]
+fn held_formula_switches_back_to_source_on_the_first_unsupported_update() {
+    use crate::tui::{find, theme::Theme};
+    for mini in [false, true] {
+        let mut state = AppState::new(".");
+        let session_id = Uuid::new_v4();
+        let message_id = Uuid::new_v4();
+        state.session_id = Some(session_id);
+        state.mini_replay = mini.then_some(10);
+        state.busy = true;
+        let chunks = [
+            "Math:\n\n```latex\nx^2",
+            " + \\unsupported{x}\n```",
+            "\n\nDone.",
+        ];
+        for (step, delta) in chunks.into_iter().enumerate() {
+            state.apply_event(&AgentEvent::TextDelta {
+                session_id,
+                message_id,
+                delta: delta.to_owned(),
+            });
+            let screen = rendered_screen(&state);
+            assert_eq!(screen.contains("x²"), step == 0);
+            assert_eq!(screen.contains("x^2 + \\unsupported{x}"), step != 0);
+            assert_eq!(screen.contains("Done."), step == 2);
+            assert_eq!(
+                find::search(&state, false, "unsupported", 100).is_empty(),
+                step == 0
+            );
+            for width in [14, 20, 87] {
+                let (rows, _) = render::transcript_lines(&state, width, &Theme::default());
+                assert!(rows.last().unwrap().to_string().ends_with('▌'));
+                assert!(rows.iter().all(|row| row.width() <= width), "{rows:?}");
+            }
+        }
+        assert!(
+            matches!(state.transcript.as_slice(),[TranscriptEntry::Assistant{text,..}] if text==&chunks.concat())
+        );
+    }
+}
+
+#[test]
+fn held_formula_needs_the_actual_last_stream_entry_in_both_find_projections() {
+    use crate::tui::{display::DiffWrap, find, theme::Theme};
+    let text = "~~~TeX\nx^2 + y^2 = z^2\n";
+    for mini in [false, true] {
+        let id = Uuid::new_v4();
+        let mut state = AppState::new(".");
+        state.mini_replay = mini.then_some(12);
+        state.busy = true;
+        for _ in 0..2 {
+            state.transcript.push(TranscriptEntry::Assistant {
+                message_id: id,
+                text: text.into(),
+            });
+        }
+        for wrap in [DiffWrap::Word, DiffWrap::Off] {
+            state.view.diff_wrap = wrap;
+            state.stream_assistant = Some(Uuid::new_v4());
+            assert!(find::search(&state, false, "x²", 112).is_empty());
+            state.stream_assistant = Some(id);
+            let screen = rendered_screen(&state);
+            assert_eq!(screen.matches("x² + y² = z²").count(), 1, "{screen}");
+            assert_eq!(screen.matches("x^2 + y^2 = z^2").count(), 1);
+            let hits = find::search(&state, false, "x²", 112);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].index, 1);
+            let raw = find::search(&state, false, "x^2", 112);
+            assert_eq!(raw.len(), 1);
+            assert_eq!(raw[0].index, 0);
+            for width in [14, 16, 33] {
+                let (rows, _) = render::transcript_lines(&state, width, &Theme::default());
+                assert!(rows.last().unwrap().to_string().ends_with('▌'));
+                assert!(rows.iter().all(|row| row.width() <= width));
+            }
+        }
+        state.transcript.push(TranscriptEntry::Reasoning {
+            message_id: id,
+            text: text.into(),
+        });
+        state.stream_reasoning = Some(id);
+        assert!(!rendered_screen(&state).contains("x²"));
+        assert!(find::search(&state, false, "x²", 112).is_empty());
+    }
+}
+
+#[test]
+fn held_formula_keeps_malformed_and_over_budget_input_visible() {
+    use crate::tui::{find, theme::Theme};
+    let mut state = AppState::new(".");
+    let id = Uuid::new_v4();
+    state.busy = true;
+    state.stream_assistant = Some(id);
+    let long = format!("~~~math\nx^2{} + y", " ".repeat(2050));
+    let many = format!("~~~tex\nx^2{}\n+ y", "\n+y".repeat(24));
+    for text in [
+        "```latex\nx^2 + \\bad{x}",
+        "~~~tex\nx^2 + y^",
+        "~~~math\nx^2 + \\sqrt{1",
+        "```math\nx^2 +",
+        "~~~tex\nx^2 + (y",
+        "~~~latex\nx^2\n~~",
+        "```latex\nx^2\n\nmore",
+        "~~~tex info\nx^2",
+        "~~~txt\nx^2",
+        "~~~tex\nx^2\u{7}",
+        "~~~tex\nx^2 + y}",
+        &long,
+        &many,
+    ] {
+        state.transcript = vec![TranscriptEntry::Assistant {
+            message_id: id,
+            text: text.into(),
+        }];
+        let (rows, _) = render::transcript_lines(&state, 80, &Theme::default());
+        let shown = rows.iter().map(ToString::to_string).collect::<String>();
+        assert!(shown.contains("x^2"), "{text}");
+        assert!(!shown.contains("x²") && !shown.contains('\u{7}'));
+        assert!(find::search(&state, false, "x²", 80).is_empty());
+        assert_eq!(find::search(&state, false, "x^2", 80).len(), 1);
+    }
+}
+
 #[test]
 fn table_gap_and_paragraph_spacing_are_stable_across_every_stream_cut_and_reflow() {
     use crate::tui::theme::Theme;

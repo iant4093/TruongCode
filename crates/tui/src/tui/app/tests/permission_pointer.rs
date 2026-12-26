@@ -13,7 +13,7 @@ fn read_request(owner: Uuid) -> PermissionRequest {
     }
 }
 
-async fn pending(
+pub(super) async fn pending(
     host: &mut Host,
     req: PermissionRequest,
 ) -> tokio::task::JoinHandle<PermissionDecision> {

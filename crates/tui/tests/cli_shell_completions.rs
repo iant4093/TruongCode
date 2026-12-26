@@ -62,6 +62,7 @@ fn shell_scripts_cover_nested_commands_and_visible_flags_without_setup() {
             "/session/list/",
             "/session/create/",
             "/session/new/",
+            "/session/rename/",
             "--max-count",
             "--no-replay",
             "--from-opencode",
@@ -80,6 +81,7 @@ fn shell_scripts_cover_nested_commands_and_visible_flags_without_setup() {
             ("/login/", &["--answer", "--profile", "--method"][..]),
             ("/sessions/", &["--search-offset", "--match-offset"][..]),
             ("/session/list/", &["--search-offset", "--match-offset"][..]),
+            ("/session/rename/", &["--title", "--json"][..]),
             ("/mcp/skills/", &["--uri", "--file", "--json"][..]),
         ] {
             let section = &script[script.find(scope).unwrap()..];

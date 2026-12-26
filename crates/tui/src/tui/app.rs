@@ -293,20 +293,52 @@ enum Background {
     Subtask(Box<SubtaskOutcome>),
 }
 
-/// Ratatui may already have drawn the new geometry on an animation tick
-/// before Crossterm delivers the matching resize. Only acknowledge that
-/// *one* event for the exact page. Never transfer it across input, pages
-/// or a real second change in screen size.
-#[derive(Default)]
-struct QuestionScreen {
-    drawn: Option<ratatui::layout::Size>,
-    reflow: Option<super::state::QuestionPage>,
+/// Ratatui can finish a redraw at the new size before Crossterm delivers
+/// the matching resize. Retire one such event, only for the exact review.
+/// Retain no draft, shell command, permission target or secret material.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewPage {
+    Question(super::state::QuestionPage),
+    Tool(
+        super::state::ToolFrame,
+        Option<super::state::PermissionViewport>,
+    ),
 }
 
-impl QuestionScreen {
+impl ReviewPage {
+    fn current(state: &AppState) -> Option<Self> {
+        if state.pending_question.is_some() {
+            return state
+                .question_page
+                .filter(|page| page.shown)
+                .map(Self::Question);
+        }
+        if !state.overlay.is_none() || state.directory_blurred || !state.tool_frame_current() {
+            return None;
+        }
+        let frame = state.painted_tool?;
+        let view = if state.pending_secret.is_some() {
+            None
+        } else {
+            Some(state.permission_view.filter(|view| view.press.is_none())?)
+        };
+        Some(Self::Tool(frame, view))
+    }
+}
+
+#[derive(Default)]
+struct ReviewScreen {
+    drawn: Option<ratatui::layout::Size>,
+    reflow: Option<ReviewPage>,
+}
+
+impl ReviewScreen {
     fn painted(&mut self, size: ratatui::layout::Size, state: &AppState) {
-        let page = state.question_page.filter(|page| page.shown);
-        if state.pending_question.is_none() {
+        let page = ReviewPage::current(state);
+        if state.pending_question.is_none()
+            && state.pending_permission.is_none()
+            && state.pending_secret.is_none()
+        {
             *self = Self::default();
         } else if self.drawn.replace(size).is_some_and(|prior| prior != size) {
             self.reflow = page;
@@ -316,26 +348,31 @@ impl QuestionScreen {
     }
 
     fn verify(&mut self, physical: ratatui::layout::Size, state: &mut AppState) {
-        if self.drawn.is_some_and(|size| size != physical) {
+        if self.drawn != Some(physical) {
             state.question_page = None;
             state.question_pointer.cancel();
+            if state.painted_tool.is_some() {
+                state.invalidate_permission_frame();
+            }
             *self = Self::default();
         }
     }
 
-    fn acknowledged(&mut self, event: &Event, state: &AppState) -> bool {
+    fn acknowledged(&mut self, event: &Event, state: &AppState) -> Option<ReviewPage> {
+        // Any intervening input consumes the exception, even if a higher
+        // priority handler ignores the event or returns early.
         let reflow = self.reflow.take();
         let Event::Resize(width, height) = event else {
-            return false;
+            return None;
         };
         if self.drawn == Some(ratatui::layout::Size::new(*width, *height))
             && reflow.is_some()
-            && reflow == state.question_page
+            && reflow == ReviewPage::current(state)
         {
-            true
+            reflow
         } else {
             self.drawn = None;
-            false
+            None
         }
     }
 }
@@ -538,7 +575,7 @@ pub(crate) struct Host {
     shell_listener: tokio::task::JoinHandle<()>,
     /// T101: pending-question broker shared with the attached `question` tool.
     questions: Arc<QuestionBroker>,
-    question_screen: QuestionScreen,
+    review_screen: ReviewScreen,
     background_pointer: Option<Box<BackgroundPointer>>,
     queue_pointer: Option<Box<QueuePointer>>,
     attachment_pointer: Option<Box<attachment_pointer::Receipt>>,
@@ -913,7 +950,7 @@ impl Host {
             terminal_action: None,
             shell_listener,
             questions,
-            question_screen: QuestionScreen::default(),
+            review_screen: ReviewScreen::default(),
             background_pointer: None,
             queue_pointer: None,
             paste_pointer: None,
@@ -1386,7 +1423,6 @@ impl Host {
             Some(existing) => existing,
             None => Input::new()?,
         };
-        let mut tool_screen = None;
         let mut preferences = super::display::live::Watch::new();
         let mut terminals = tokio::time::interval(Duration::from_millis(33));
         terminals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1445,10 +1481,12 @@ impl Host {
             }
             // A key already waiting before a new prompt was drawn cannot
             // confirm it. Leave the prompt unarmed until typeahead drains.
-            // A spinner tick can also reveal a new question layout. Drain
-            // queued input before any such redraw as well.
+            // A spinner can expose a new layout before the resize event.
+            // Drain queued input before redrawing a form or tool review.
             let buffered = if dirty
-                && (self.awaiting_confirmation_frame() || self.state.question_page.is_some())
+                && (self.awaiting_confirmation_frame()
+                    || self.state.question_page.is_some()
+                    || self.state.painted_tool.is_some())
             {
                 input.buffered().await?
             } else {
@@ -1544,12 +1582,11 @@ impl Host {
                         })
                         .map_err(TuiError::Io)?;
                     startup_ready = self.state.debug.finish_startup();
-                    tool_screen = self.state.painted_tool.map(|_| completed.area.as_size());
                     self.paint_background_hint(completed.area.as_size());
                     self.paint_queue_labels(completed.area.as_size());
                     self.paint_paste_labels(completed.area.as_size());
                     self.paint_completions(completed.area.as_size());
-                    self.question_screen
+                    self.review_screen
                         .painted(completed.area.as_size(), &self.state);
                     self.request_session_image();
                 }
@@ -1760,13 +1797,9 @@ impl Host {
                                     self.state.close_activity();
                                 }
                             }
-                            if self.question_screen.drawn.is_some() {
-                                self.question_screen.verify(terminal.size()?, &mut self.state);
-                            }
                             // A key and resize can become ready together in either order.
-                            if self.state.painted_tool.is_some() && tool_screen!=Some(terminal.size()?) {
-                                self.state.invalidate_permission_frame();
-                                tool_screen=None;
+                            if self.review_screen.drawn.is_some() || self.state.painted_tool.is_some() {
+                                self.review_screen.verify(terminal.size()?, &mut self.state);
                             }
                             if let Some(review) = self.state.timeline_menu_mut().and_then(|menu| menu.review.as_mut()) {
                                 if review.screen.is_some() && review.screen != Some(terminal.size()?) {
@@ -2485,6 +2518,8 @@ impl Host {
     }
 
     async fn handle_chat_event(&mut self, event: Event, windows: bool) -> bool {
+        let reflowed = self.review_screen.acknowledged(&event, &self.state);
+        let same_tool = matches!(reflowed, Some(ReviewPage::Tool(..)));
         if self.state.user_shell != UserShell::Editing
             || matches!(event, Event::Paste(_) | Event::FocusLost)
         {
@@ -2512,6 +2547,7 @@ impl Host {
             Event::Resize(_, _) | Event::Paste(_) | Event::FocusLost | Event::FocusGained
         ) {
             self.completion_pointer.invalidate();
+            self.state.composer.clear_file_selection();
         }
         let permission_press = self
             .state
@@ -2634,7 +2670,6 @@ impl Host {
         if reviewing && !matches!(self.state.overlay, Overlay::TurnRedo(_)) {
             return true;
         }
-        let reflowed = self.question_screen.acknowledged(&event, &self.state);
         if !matches!(event, Event::Mouse(_)) {
             self.state.question_pointer.cancel();
             if matches!(event, Event::Key(_) | Event::Paste(_)) {
@@ -2677,11 +2712,13 @@ impl Host {
             Event::Resize(_, _) | Event::FocusLost | Event::Paste(_)
         ) {
             self.state.invalidate_navigation_page();
-            if !reflowed {
+            if !matches!(reflowed, Some(ReviewPage::Question(_))) {
                 self.state.question_page = None;
             }
             self.state.composer.invalidate_steer();
-            self.state.painted_tool = None;
+            if !same_tool {
+                self.state.painted_tool = None;
+            }
             self.state.painted_delete = None;
             if let Some(panel) = &mut self.state.saved_search {
                 panel.reset("");
@@ -3395,7 +3432,9 @@ impl Host {
             }
             Event::Resize(_, _) => {
                 self.state.summary_reflow_pending = true;
-                self.state.invalidate_permission_frame();
+                if !same_tool {
+                    self.state.invalidate_permission_frame();
+                }
                 if let Some(menu) = self.state.timeline_menu_mut() {
                     menu.invalidate_rows();
                     if let Some(review) = &mut menu.review {

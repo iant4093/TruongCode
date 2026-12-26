@@ -1307,7 +1307,7 @@ pub(super) struct PermissionChoices {
 }
 
 /// Scroll bounds from the most recent unobscured permission frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PermissionViewport {
     pub id: Uuid,
     pub choices: Option<PermissionChoices>,

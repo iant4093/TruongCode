@@ -1,6 +1,6 @@
 //! A small, non-evaluating TeX projection for terminal text. Recognize only
 //! complete, bounded expressions. Unsupported macros, malformed groups and
-//! unclosed fences fall back to ordinary Markdown, preserving the source.
+//! unfinished answers fall back to ordinary Markdown, preserving the source.
 use super::{fence_closing, fence_open};
 use std::str::Split;
 
@@ -67,7 +67,7 @@ pub(super) fn inline(chars: &[char], at: usize) -> Option<(usize, String)> {
     Some((next, formula(content)?))
 }
 
-pub(super) fn display<'a>(line: &str, lines: &mut Split<'a, char>) -> Option<String> {
+pub(super) fn display<'a>(line: &str, lines: &mut Split<'a, char>, live: bool) -> Option<String> {
     let trimmed = line.trim_end();
     let (close, fence) = if trimmed.starts_with("$$") || trimmed.starts_with("\\[") {
         let end = if trimmed.starts_with("$$") {
@@ -90,12 +90,27 @@ pub(super) fn display<'a>(line: &str, lines: &mut Split<'a, char>) -> Option<Str
         }
         (marker, true)
     };
-    // Speculative lookahead. Consume nothing until both the end delimiter
-    // and complete expression have been verified.
+    // Speculative lookahead. An active answer may temporarily lack only
+    // its closing fence. Never consume an unsupported or partial update.
     let mut probe = lines.clone();
     let mut body = String::new();
+    let mut can_preview = live
+        && fence
+        && ["math", "latex", "tex"]
+            .iter()
+            .any(|name| trimmed[close.len()..].trim().eq_ignore_ascii_case(name));
+    let mut bytes = line.len();
     for _ in 0..=MAX_LINES {
-        let row = probe.next()?.trim();
+        let raw = probe.next();
+        if can_preview && (raw.is_none() || (raw == Some("") && probe.clone().next().is_none())) {
+            let rendered = live_formula(&body)?;
+            *lines = probe;
+            return Some(rendered);
+        }
+        let raw = raw?;
+        bytes = bytes.saturating_add(raw.len()).saturating_add(1);
+        can_preview &= bytes <= MAX_INPUT;
+        let row = raw.trim();
         if if fence {
             fence_closing(row, &close)
         } else {
@@ -114,6 +129,29 @@ pub(super) fn display<'a>(line: &str, lines: &mut Split<'a, char>) -> Option<Str
         body.push_str(row);
     }
     None
+}
+
+/// A fence can still receive more bytes. Avoid flashing a partial
+/// expression while a group, operand, control word or closer is arriving.
+fn live_formula(body: &str) -> Option<String> {
+    if body.contains('~') {
+        return None;
+    }
+    let rendered = formula(&body.chars().collect::<Vec<_>>())?;
+    let last = rendered.chars().next_back()?;
+    if rendered == body || !(last.is_alphanumeric() || matches!(last, ')' | ']' | '∞')) {
+        return None;
+    }
+    let mut pending = Vec::new();
+    for ch in rendered.chars() {
+        match ch {
+            '(' => pending.push(')'),
+            '[' => pending.push(']'),
+            ')' | ']' if pending.pop() != Some(ch) => return None,
+            _ => {}
+        }
+    }
+    pending.is_empty().then_some(rendered)
 }
 
 fn formula(chars: &[char]) -> Option<String> {

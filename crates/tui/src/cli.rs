@@ -99,7 +99,8 @@ use opencode_core::normalize_path;
 use opencode_core::permission::engine::PermissionMode;
 use opencode_core::snapshot::SnapshotError;
 use opencode_integrations::config::{
-    catalog_for, load_config, ConfigError, ConfigLoader, ConfigPaths, MissingApiKey,
+    catalog_for, load_config, ConfigError, ConfigLoader, ConfigPaths, CustomAgentDefinition,
+    MissingApiKey,
 };
 use opencode_integrations::mcp::{McpServerOutcome, OAuthError};
 use opencode_storage::git_review::review_git_changes;
@@ -1016,21 +1017,32 @@ pub async fn run(cli: Cli) -> i32 {
             })
     ) {
         opencode_integrations::config::provider_roots::capture();
-        if !matches!(&command, Command::Run(args) if args.ephemeral)
+        // An explicit agent is checked against the launch snapshot before
+        // creating either the diagnostic log or a new session database.
+        let check_agent = match &command {
+            Command::Run(args) => args.agent.is_some(),
+            Command::Tui(args) => args.agent.is_some(),
+            Command::Mini(args) => args.interactive.agent.is_some(),
+            _ => false,
+        };
+        let explicit_log_only = matches!(&command, Command::Stats(_) | Command::Sessions(_))
+            || matches!(&command, Command::Session(args) if args.explicit_log_only());
+        if !check_agent
+            && !matches!(&command, Command::Run(args) if args.ephemeral)
             && !matches!(&command, Command::Session(args) if args.creates_session())
             && !matches!(
                 &command,
                 Command::Login(args) | Command::Auth(AuthArgs { command: AuthCommand::Login(args) })
                     if !args.answer.is_empty()
             )
-            && (!matches!(&command, Command::Stats(_)) || cli.log_level.is_some())
+            && (!explicit_log_only || cli.log_level.is_some())
         {
             logging::init(cli.log_level);
         }
     }
     // A launch can construct a runtime, terminal and agent in one call.
     // Keep their state out of the platform main thread's entry future.
-    match Box::pin(dispatch(command, auto)).await {
+    match Box::pin(dispatch(command, auto, cli.log_level)).await {
         Ok(code) => code,
         Err(error) => {
             if let Some(code) = tui::terminal::prompt_exit() {
@@ -1047,15 +1059,19 @@ pub async fn run(cli: Cli) -> i32 {
     }
 }
 
-async fn dispatch(command: Command, auto: bool) -> Result<i32, CliError> {
+async fn dispatch(
+    command: Command,
+    auto: bool,
+    log_level: Option<LogLevel>,
+) -> Result<i32, CliError> {
     match command {
-        Command::Tui(args) => Box::pin(interactive::launch(args, auto)).await,
-        Command::Mini(args) => Box::pin(interactive::launch_mini(args)).await,
+        Command::Tui(args) => Box::pin(interactive::launch(args, auto, log_level)).await,
+        Command::Mini(args) => Box::pin(interactive::launch_mini(args, log_level)).await,
         Command::Worktree(operation) => worktree::command(operation).await,
         Command::Run(args) => {
             let compatible = args.format == Some(RunFormat::OpenCode);
             let mut stage = RunStage::Options;
-            let result = Box::pin(run_command(args, &mut stage)).await;
+            let result = Box::pin(run_command(args, &mut stage, log_level)).await;
             if compatible && !matches!(stage, RunStage::Streaming) {
                 if let Err(error) = &result {
                     // Startup failed even if the consumer has closed its pipe.
@@ -1113,7 +1129,11 @@ struct RunSetup<'a> {
     output: final_output::RunOutput,
 }
 
-async fn run_command(mut args: RunArgs, stage: &mut RunStage) -> Result<i32, CliError> {
+async fn run_command(
+    mut args: RunArgs,
+    stage: &mut RunStage,
+    log_level: Option<LogLevel>,
+) -> Result<i32, CliError> {
     // Keep callers constructing RunArgs directly subject to the same
     // conflicts as Clap, before reading stdin or selecting local files.
     if args.ephemeral
@@ -1207,23 +1227,25 @@ async fn run_command(mut args: RunArgs, stage: &mut RunStage) -> Result<i32, Cli
             target.outside_profile(&paths)?;
         }
         options.ephemeral = true;
-        let _ = writeln!(
-            io::stderr().lock(),
-            "Temporary run. No saved chat, usage stats or undo. Edits, tool actions, provider charges and requested output files still apply."
-        );
         None
     } else {
         *stage = RunStage::Session;
         // Resolve the session before starting MCP or creating a chat.
-        let repository = SqliteRepository::open(runtime::database_path(&paths))?;
+        let repository = launch_repository(
+            &paths,
+            args.agent.is_some(),
+            args.session.is_some() || args.continue_session,
+        )?;
         let existing = resolve_continued_session(
-            &repository,
+            repository.as_ref(),
             &workspace_key,
             args.session,
             args.continue_session,
             args.fork,
         )?;
-        options = options.with_repository(repository);
+        if let Some(repository) = repository {
+            options = options.with_repository(repository);
+        }
         existing
     };
 
@@ -1239,20 +1261,52 @@ async fn run_command(mut args: RunArgs, stage: &mut RunStage) -> Result<i32, Cli
         (_, Some(mode)) => mode.as_agent_mode(),
         (None, None) => AgentMode::Build,
     };
-    let options = options
+    let mut options = options
         .with_mode(mode)
         .with_permission_mode(permission_mode);
     *stage = RunStage::Model;
-    let (mut runtime, model_note, variant) = if let Some(requested) = &args.model {
-        let loaded = ConfigLoader::new(paths).load()?;
-        let (id, variant) = model::resolve(&loaded.catalog, requested)?;
-        let runtime = Runtime::build_loaded(options.with_model(id), loaded).await?;
-        (runtime, None, variant)
-    } else {
-        let (runtime, note) =
-            build_run_runtime(options.with_paths(paths), existing.as_ref()).await?;
-        (runtime, note, None)
-    };
+    let loaded = ConfigLoader::new(paths).load()?;
+    let mut model_note = None;
+    let mut variant = None;
+    if let Some(requested) = &args.model {
+        let (id, selected) = model::resolve(&loaded.catalog, requested)?;
+        options = options.with_model(id);
+        variant = selected;
+    } else if let Some(session) = existing.as_ref() {
+        // A removed model falls back within this snapshot. Never build a
+        // second runtime or reload agent definitions for that fallback.
+        match loaded.resolve_model(&session.model_id) {
+            Ok(_) => options = options.with_model(session.model_id.clone()),
+            Err(ConfigError::UnknownModel { .. } | ConfigError::UnknownProvider { .. }) => {
+                model_note = Some(format!(
+                    "session `{}` was recorded with model `{}`, which is no longer in the model catalog; using the configured mode model instead",
+                    session.id, session.model_id
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if let Some(requested) = args.agent.as_deref() {
+        // Keep model selection errors ahead of agent errors, but do not
+        // resolve a key, build a provider or start MCP to validate a name.
+        match options.model.as_deref() {
+            Some(id) => loaded.resolve_model(id)?,
+            None => loaded.resolve_mode_model(mode)?,
+        };
+        *stage = RunStage::Agent;
+        primary_agent(loaded.custom_agents.values(), requested)?;
+        if !args.ephemeral {
+            logging::init(log_level);
+        }
+        *stage = RunStage::Model;
+    }
+    if args.ephemeral {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Temporary run. No saved chat, usage stats or undo. Edits, tool actions, provider charges and requested output files still apply."
+        );
+    }
+    let mut runtime = Runtime::build_loaded(options, loaded).await?;
 
     let result = Box::pin(run_with_runtime(
         &mut runtime,
@@ -1283,10 +1337,28 @@ enum Continuation {
     Empty,
 }
 
+// Only open a store before agent validation when one already exists
+// and a session must be resolved first. A valid launch without a
+// repository opens its persistent store during runtime construction.
+fn launch_repository(
+    paths: &ConfigPaths,
+    check_agent: bool,
+    needs_session: bool,
+) -> Result<Option<SqliteRepository>, CliError> {
+    let path = runtime::database_path(paths);
+    if check_agent && (!needs_session || matches!(path.try_exists(), Ok(false))) {
+        return Ok(None);
+    }
+    Ok(Some(SqliteRepository::open(path)?))
+}
+
 fn latest_continuation(
-    repository: &SqliteRepository,
+    repository: Option<&SqliteRepository>,
     workspace_key: &str,
 ) -> Result<Continuation, CliError> {
+    let Some(repository) = repository else {
+        return Ok(Continuation::Empty);
+    };
     let sessions = repository.list_sessions_for_workspace(workspace_key, None)?;
     let archives = repository.session_archives()?;
     let mut missing = Continuation::Empty;
@@ -1302,13 +1374,14 @@ fn latest_continuation(
 /// Resolve `--session` / `--continue` against the workspace's persisted
 /// top-level sessions. `None` means a new session.
 fn resolve_continued_session(
-    repository: &SqliteRepository,
+    repository: Option<&SqliteRepository>,
     workspace_key: &str,
     session_id: Option<Uuid>,
     resume: bool,
     fork: bool,
 ) -> Result<Option<SessionRecord>, CliError> {
     if let Some(id) = session_id {
+        let repository = repository.ok_or(RuntimeError::SessionNotFound(id))?;
         let Some(session) = repository.get_session(id)? else {
             return Err(RuntimeError::SessionNotFound(id).into());
         };
@@ -1351,34 +1424,22 @@ fn resolve_continued_session(
     Ok(None)
 }
 
-/// Build the runtime without an explicit `--model`. For a continued
-/// session the recorded model is preferred and an unknown/removed model falls
-/// back (with a warning) to the configured mode model, like the desktop.
-async fn build_run_runtime(
-    options: RuntimeOptions,
-    existing: Option<&SessionRecord>,
-) -> Result<(Runtime, Option<String>), CliError> {
-    let Some(session) = existing else {
-        return Ok((Runtime::build(options).await?, None));
-    };
-    match Runtime::build(options.clone().with_model(session.model_id.clone())).await {
-        Ok(runtime) => Ok((runtime, None)),
-        Err(RuntimeError::Config(
-            ConfigError::UnknownModel { .. } | ConfigError::UnknownProvider { .. },
-        )) => {
-            let note = format!(
-                "session `{}` was recorded with model `{}`, which is no longer in the model catalog; using the configured mode model instead",
-                session.id, session.model_id
-            );
-            Ok((Runtime::build(options).await?, Some(note)))
-        }
-        Err(error) => Err(error.into()),
-    }
+/// Repeat the launch check against the actual wired agents before
+/// applying an override, forking a chat or writing its selection.
+fn resolve_requested_agent(runtime: &Runtime, requested: &str) -> Result<Option<String>, CliError> {
+    primary_agent(
+        runtime
+            .custom_agents
+            .iter()
+            .map(|custom| &custom.definition),
+        requested,
+    )
 }
 
-/// Validate an explicit `--agent` value against the runtime's loaded custom
-/// primary agents. `Ok(None)` selects the default Build agent.
-fn resolve_requested_agent(runtime: &Runtime, requested: &str) -> Result<Option<String>, CliError> {
+fn primary_agent<'a>(
+    definitions: impl Iterator<Item = &'a CustomAgentDefinition>,
+    requested: &str,
+) -> Result<Option<String>, CliError> {
     let requested = requested.trim();
     if requested.is_empty() {
         return Err(CliError::Message(
@@ -1388,22 +1449,21 @@ fn resolve_requested_agent(runtime: &Runtime, requested: &str) -> Result<Option<
     if requested == "build" {
         return Ok(None);
     }
-    if runtime.custom_primary_agent(requested).is_some() {
-        return Ok(Some(requested.to_owned()));
+    let mut available = vec!["build"];
+    let mut subagent = false;
+    for definition in definitions {
+        if definition.mode.is_primary_selectable() {
+            if definition.name == requested {
+                return Ok(Some(requested.to_owned()));
+            }
+            available.push(&definition.name);
+        } else if definition.name == requested {
+            subagent = true;
+        }
     }
-    let mut available = vec!["build".to_owned()];
-    available.extend(
-        runtime
-            .primary_agents()
-            .iter()
-            .map(|custom| custom.definition.name.clone()),
-    );
     let available = available.join(", ");
-    if runtime
-        .custom_agents
-        .iter()
-        .any(|custom| custom.definition.name == requested)
-    {
+    let requested = display::label(requested);
+    if subagent {
         return Err(CliError::Message(format!(
             "agent `{requested}` is a subagent and cannot be selected as the main agent (available primary agents: {available})"
         )));
@@ -2347,7 +2407,12 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
     let bounded = range != RecallRange::default();
     let workspace_root = runtime::current_workspace_root()?;
     let paths = runtime::config_paths(&workspace_root)?;
-    let repository = SqliteRepository::open(runtime::database_path(&paths))?;
+    // Let empty profiles use the same search, pagination, hints and JSON
+    // renderer, without creating persistent history as a side effect.
+    let repository = match session::existing_repository(&paths)? {
+        Some(repository) => repository,
+        None => SqliteRepository::open_in_memory()?,
+    };
     let archive = (args.archived || workspace_only).then_some(args.archived);
     let mut sessions = if args.search.is_some() && bounded {
         let workspace = archive.map(|_| normalize_path(&workspace_root));

@@ -11,9 +11,9 @@ use clap::Args;
 use uuid::Uuid;
 
 use super::{
-    display, latest_continuation, model, normalize_path, resolve_continued_session, runtime,
-    select_session, tui, CliError, CliMode, ConfigError, ConfigLoader, Continuation, LaunchNotice,
-    Runtime, SqliteRepository, TuiOptions,
+    display, latest_continuation, launch_repository, logging, model, normalize_path, primary_agent,
+    resolve_continued_session, runtime, select_session, tui, CliError, CliMode, ConfigError,
+    ConfigLoader, Continuation, LaunchNotice, LogLevel, Runtime, TuiOptions,
 };
 
 /// Options accepted by both the root command and the explicit TUI subcommand.
@@ -116,8 +116,12 @@ fn prompt(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-pub(super) async fn launch(args: InteractiveArgs, auto: bool) -> Result<i32, CliError> {
-    Box::pin(launch_with_layout(args, None, auto, 0)).await
+pub(super) async fn launch(
+    args: InteractiveArgs,
+    auto: bool,
+    log_level: Option<LogLevel>,
+) -> Result<i32, CliError> {
+    Box::pin(launch_with_layout(args, None, auto, 0, log_level)).await
 }
 
 #[derive(Clone, Copy)]
@@ -162,7 +166,10 @@ impl MiniArgs {
     }
 }
 
-pub(super) async fn launch_mini(mut args: MiniArgs) -> Result<i32, CliError> {
+pub(super) async fn launch_mini(
+    mut args: MiniArgs,
+    log_level: Option<LogLevel>,
+) -> Result<i32, CliError> {
     let layout = MiniLayout::from(&args);
     // Do this before config, event readers, a signal handler or a session
     // exists. Keep the input guard until the terminal has been restored.
@@ -180,6 +187,7 @@ pub(super) async fn launch_mini(mut args: MiniArgs) -> Result<i32, CliError> {
         Some(layout),
         false,
         piped_bytes,
+        log_level,
     ))
     .await
 }
@@ -189,24 +197,29 @@ async fn launch_with_layout(
     mini: Option<MiniLayout>,
     auto: bool,
     piped_bytes: usize,
+    log_level: Option<LogLevel>,
 ) -> Result<i32, CliError> {
     let root = match args.directory {
         Some(dir) => dir,
         None => runtime::current_workspace_root()?,
     };
     let paths = runtime::config_paths(&root)?;
-    let repository = SqliteRepository::open(runtime::database_path(&paths))?;
+    let repository = launch_repository(
+        &paths,
+        args.agent.is_some(),
+        args.session.is_some() || args.resume,
+    )?;
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
     let workspace = normalize_path(&root);
     let allow_draft = interactive && args.resume && args.session.is_none() && !args.fork;
     let existing = if allow_draft {
-        match latest_continuation(&repository, &workspace)? {
+        match latest_continuation(repository.as_ref(), &workspace)? {
             Continuation::Found(row) => Some(row),
             Continuation::Archived | Continuation::Empty => None,
         }
     } else {
         resolve_continued_session(
-            &repository,
+            repository.as_ref(),
             &workspace,
             args.session,
             args.resume,
@@ -241,7 +254,10 @@ async fn launch_with_layout(
         options.mini_splash = layout.scrollback && layout.splash;
     }
     options.auto_approve = auto;
-    let runtime_options = options.runtime_options().with_repository(repository);
+    let mut runtime_options = options.runtime_options();
+    if let Some(repository) = repository {
+        runtime_options = runtime_options.with_repository(repository);
+    }
     tui::terminal::install_panic_hook();
     // Resolve the explicit variant, continued chat or mode default once.
     // The same immutable snapshot owns both key setup and the live runtime.
@@ -273,6 +289,13 @@ async fn launch_with_layout(
         }
         (id, None)
     };
+    if let Some(requested) = args.agent.as_deref() {
+        if let Some(id) = id.as_deref() {
+            loaded.resolve_model(id)?;
+        }
+        primary_agent(loaded.custom_agents.values(), requested)?;
+        logging::init(log_level);
+    }
     let launch = tui::onboarding::Launch {
         colors: options.colors,
         alternatives: existing.is_none()

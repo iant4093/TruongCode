@@ -1,4 +1,4 @@
-//! Keyboard routes for the two local activity panels. Suggestions, history,
+//! Keyboard and pointer routes for the two local activity panels. Suggestions, history,
 //! tool cards and pending decisions retain priority over these defaults.
 use super::{AppState, Effect, Overlay};
 use crate::tui::completions::{BuiltinCommand, SlashCommandKind};
@@ -148,6 +148,23 @@ impl AppState {
                     && self.native_activity(BuiltinCommand::Workers)
             }
             _ => false,
+        }
+    }
+
+    pub(in crate::tui) fn activity_tab(&self) -> Option<BuiltinCommand> {
+        if !self.view.mouse_capture
+            || self.directory_blurred
+            || self.selection.active()
+            || self.quit_armed
+            || self.leader_pending()
+            || !self.activity_switch_available()
+        {
+            return None;
+        }
+        match &self.overlay {
+            Overlay::Workers(_) => Some(BuiltinCommand::Jobs),
+            Overlay::Jobs(menu) if menu.focused => Some(BuiltinCommand::Workers),
+            _ => None,
         }
     }
 

@@ -23,6 +23,7 @@ import type { WorktreeList } from '../contract';
 import { checkoutRowText } from '../lib/paletteWorktrees';
 import { useProjectMenuNavigation } from '../lib/projectMenuNavigation';
 import { placePopover } from '../lib/popover';
+import { watchVisibility } from '../lib/visibility';
 import {
   compactWorktreePath,
   isNotGitRepository,
@@ -50,6 +51,7 @@ export function WorktreeMenu({
   switchLocked,
   createLocked,
   settingsUnavailable = false,
+  offerDraftRevision,
   startupConfigured,
   onRefresh,
   onOpen,
@@ -70,12 +72,13 @@ export function WorktreeMenu({
   /** Creating is unavailable (switch lock + running turn). */
   createLocked: boolean;
   settingsUnavailable?: boolean;
+  offerDraftRevision?: number;
   /** T48: the active repo has a non-empty startup script; creating takes longer. */
   startupConfigured: boolean;
   onRefresh: () => void;
   onOpen: (path: string) => void;
   onRememberCurrent?: () => void;
-  onCreate: (name: string, base: string) => Promise<boolean>;
+  onCreate: (name: string, base: string, offerDraft?: boolean) => Promise<boolean>;
   onClose: () => void;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
@@ -89,6 +92,22 @@ export function WorktreeMenu({
   const [name, setName] = useState('');
   const selection = useWorktreeBase(list, !!list && !loading && !error);
   const { base } = selection;
+  const [offerDraft, setOfferDraft] = useState(false);
+  useLayoutEffect(() => {
+    setOfferDraft(false);
+  }, [name, base, list, loading, offerDraftRevision, settingsUnavailable]);
+  useLayoutEffect(() => {
+    if (!offerDraft) return;
+    const forget = () => setOfferDraft(false);
+    window.addEventListener('blur', forget);
+    window.addEventListener('storage', forget);
+    const unwatch = watchVisibility(forget);
+    return () => {
+      window.removeEventListener('blur', forget);
+      window.removeEventListener('storage', forget);
+      unwatch();
+    };
+  }, [offerDraft]);
   const [localError, setLocalError] = useState<string | null>(null);
   const focusedOnce = useRef(false);
 
@@ -201,7 +220,9 @@ export function WorktreeMenu({
       return;
     }
     setLocalError(null);
-    const ok = await onCreate(name.trim(), base);
+    const ok = offerDraft && offerDraftRevision !== undefined
+      ? await onCreate(name.trim(), base, true)
+      : await onCreate(name.trim(), base);
     if (ok) {
       setName('');
       selection.choose('');
@@ -278,6 +299,13 @@ export function WorktreeMenu({
         <p className="muted worktree-menu-busy-note" role="status">
           Creating the worktree, then running the startup script…
         </p>
+      )}
+      {offerDraftRevision !== undefined && (
+        <label className="worktree-menu-draft">
+          <input type="checkbox" checked={offerDraft} disabled={createBlocked || !!validateWorktreeName(name)}
+            onChange={event => setOfferDraft(event.currentTarget.checked)} />
+          Offer to copy my draft text after opening
+        </label>
       )}
       <button
         type="submit"

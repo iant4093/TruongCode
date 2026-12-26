@@ -139,6 +139,15 @@ fn entry_text<'a>(
         {
             ("You", Cow::Borrowed("Multipart or unavailable prompt"))
         }
+        TranscriptEntry::User { text }
+            if opencode_core::agent::starts_with_background_result(text) =>
+        {
+            let report = render::background_report::describe(
+                text,
+                state.quiet_mini() || state.view.hide_tool_details,
+            );
+            ("Report", Cow::Owned(report.label))
+        }
         TranscriptEntry::User { text } if state.prompt_folded(index) => {
             if !prompts_only {
                 return None;
@@ -153,7 +162,7 @@ fn entry_text<'a>(
         TranscriptEntry::Assistant { message_id, text }
             if !hidden.is_some_and(|set| set.contains(message_id)) =>
         {
-            ("Reply", render::search_body(state, text, width, None))
+            ("Reply", render::search_reply(state, index, text, width))
         }
         TranscriptEntry::Compaction { summary } if !state.summary_folded(index) => {
             let shown = render::search_body(state, summary, width, Some(index));

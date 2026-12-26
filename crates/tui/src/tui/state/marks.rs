@@ -51,6 +51,14 @@ struct Anchor {
     index: usize,
 }
 
+#[derive(Clone)]
+pub(super) struct SelectedFile {
+    index: usize,
+    width: usize,
+    epoch: u64,
+    revision: Weak<()>,
+}
+
 /// Several labels can occupy the same source boundary. Keep the count
 /// to the caret's right, independent of label length and wrapping.
 fn boundary(points: &[Anchor], at: usize, right: usize) -> usize {
@@ -813,8 +821,49 @@ impl AppState {
         (item.at == self.composer.cursor).then_some(item.index)
     }
 
+    pub(in crate::tui) fn selected_attachment(&self) -> Option<usize> {
+        let selected = self.composer.edit.selected_file.as_ref()?;
+        (selected.width == self.composer_width
+            && !self.directory_blurred
+            && selected.epoch == self.transcript_epoch
+            && selected
+                .revision
+                .ptr_eq(&self.composer.projection_revision())
+            && [false, true]
+                .into_iter()
+                .any(|forward| self.adjacent_attachment(forward) == Some(selected.index)))
+        .then_some(selected.index)
+    }
+
+    /// Point to one edge of a verified label. Selecting a file never
+    /// makes its name, label or body available as selected text.
+    pub(in crate::tui) fn point_at_label(&mut self, index: usize, after: bool, select: bool) {
+        let Some(points) = self.staged_positions(self.composer_width) else {
+            return;
+        };
+        let Some(slot) = points.iter().position(|p| p.index == index) else {
+            return;
+        };
+        let at = points[slot].at;
+        let right = points.partition_point(|p| p.at <= at) - slot - usize::from(after);
+        self.composer.point_at_attachment(at, (at, right));
+        if select {
+            self.composer.edit.selected_file = Some(Box::new(SelectedFile {
+                index,
+                width: self.composer_width,
+                epoch: self.transcript_epoch,
+                revision: self.composer.projection_revision(),
+            }));
+        }
+    }
+
+    pub(in crate::tui) fn review_file_index(&self, forward: bool) -> Option<usize> {
+        self.selected_attachment()
+            .or_else(|| self.adjacent_attachment(forward))
+    }
+
     pub(in crate::tui) fn review_adjacent_attachment(&self, forward: bool) -> Option<Vec<Effect>> {
-        let index = self.adjacent_attachment(forward)?;
+        let index = self.review_file_index(forward)?;
         Some(vec![Effect::Media {
             session: self.session_id?,
             action: MediaAction::ReviewStaged {
@@ -825,18 +874,55 @@ impl AppState {
         }])
     }
 
-    pub(in crate::tui) fn move_prompt(&mut self, forward: bool, word: bool, extend: bool) {
-        let active = self.inline_attachments(self.composer_width);
-        if !word && self.adjacent_attachment(forward).is_some() {
-            let right = self.composer.attachment_right();
-            self.composer.place(self.composer.cursor, extend);
-            self.composer.edit.selection.right = if forward {
-                right.saturating_sub(1)
-            } else {
-                right + 1
-            };
-            return;
+    fn folded_paste_edge(&self, forward: bool) -> Option<usize> {
+        let composer = &self.composer;
+        if composer.selection().is_some()
+            || !self.view.paste_summary
+            || self.user_shell != UserShell::Off
+        {
+            return None;
         }
+        // Check the sparse journal first. A character movement away
+        // from the label must not construct a second copy of the draft.
+        let adjacent =
+            |span: &Range<usize>| composer.cursor == if forward { span.start } else { span.end };
+        if !composer.marks.entries.iter().any(|mark| {
+            matches!(mark.kind, Kind::Paste { folded: true, .. }) && adjacent(&mark.span)
+        }) {
+            return None;
+        }
+        // Use the same projection as rendering. Commands, opened ranges
+        // and partial selections can suppress one or all paste labels.
+        let draft = self.projected_draft();
+        let (_, source) = draft.folds.iter().find(|(_, span)| adjacent(span))?;
+        composer
+            .valid_anchors(&[source.start, source.end])
+            .then_some(if forward { source.end } else { source.start })
+    }
+
+    pub(in crate::tui) fn move_prompt(&mut self, forward: bool, word: bool, extend: bool) {
+        if !word && !extend {
+            if let Some(edge) = self.folded_paste_edge(forward) {
+                self.composer.place(edge, false);
+                return;
+            }
+        }
+        self.move_across_files(forward, word, extend);
+    }
+
+    pub(in crate::tui) fn move_across_files(&mut self, forward: bool, word: bool, extend: bool) {
+        if !word {
+            let selection = self.selected_attachment();
+            if let Some(index) = selection.filter(|_| !extend) {
+                self.point_at_label(index, forward, false);
+                return;
+            }
+            if let Some(index) = self.adjacent_attachment(forward) {
+                self.point_at_label(index, forward, extend && selection != Some(index));
+                return;
+            }
+        }
+        let active = self.inline_attachments(self.composer_width);
         self.composer.horizontal(forward, word, extend);
         if active && forward {
             self.composer.before_attachments();

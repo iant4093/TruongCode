@@ -4,6 +4,7 @@ import {
 } from '../contract';
 import { goalCommand, isSetupCommand, sideCommand } from './secretCommands';
 import { compileLiteralSearch } from './textSearch';
+import { startsBackgroundReport } from './backgroundReport';
 import { validAccessWorkspace } from './workspaceAccess';
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -246,8 +247,8 @@ export function chatMatches(messages: readonly ChatWindowMessage[], query: strin
   let total = 0;
   if (query && query.length <= QUERY_LIMIT) {
     const scan = compileLiteralSearch(query);
-    for (const { id, text } of messages) {
-      if (text.length > MAX_TEXT) continue;
+    for (const { id, role, text } of messages) {
+      if (text.length > MAX_TEXT || (role === 'user' && startsBackgroundReport(text))) continue;
       const first = total;
       scan(text, (start, end) => {
         const pos = (total++ % BLOCK) * 2;

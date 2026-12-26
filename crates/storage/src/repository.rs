@@ -254,6 +254,77 @@ impl SqliteRepository {
         Self::from_connection(Connection::open(path)?)
     }
 
+    /// Open an existing native history, including its normal runtime tables.
+    ///
+    /// A missing profile is distinct from damaged or detached SQLite files.
+    /// Never create the database or its directory, even if it disappears
+    /// during open. This is not read-only. SQLite can rebuild a WAL index and
+    /// the usual migrations run after the native schema is recognized.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Option<Self>, StorageError> {
+        use approvals::readonly::{entry, parent_id};
+        use rusqlite::OpenFlags;
+
+        let path = existing_database_path(path.as_ref())?;
+        let parent = path.parent().ok_or_else(invalid_history)?;
+        let directory = parent_id(parent).map_err(|_| invalid_history())?;
+        let files = |suffix: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            entry(Path::new(&name), false).map_err(|_| invalid_history())
+        };
+        let main = files("")?;
+        let wal = files("-wal")?;
+        let shm = files("-shm")?;
+        let journal = files("-journal")?;
+        let Some((database, metadata)) = main else {
+            if wal.is_none()
+                && shm.is_none()
+                && journal.is_none()
+                && parent_id(parent).map_err(|_| invalid_history())? == directory
+                && files("")?.is_none()
+            {
+                return Ok(None);
+            }
+            return Err(invalid_history());
+        };
+        // A missing SHM is recoverable. Do not touch detached, linked or
+        // incomplete sidecars, or attempt to recover a hot rollback journal.
+        if directory.is_none()
+            || metadata.len() < 100
+            || journal.is_some_and(|(_, f)| f.len() != 0 || wal.is_some())
+            || wal
+                .as_ref()
+                .is_some_and(|(_, f)| (1..32).contains(&f.len()))
+            || shm.is_some_and(|(_, f)| wal.is_none() || f.len() == 0 || f.len() % 32768 != 0)
+        {
+            return Err(invalid_history());
+        }
+        if wal.as_ref().is_some_and(|(_, metadata)| metadata.len() > 0) {
+            validate_wal_header(&path)?;
+        }
+        let verify = || {
+            if parent_id(parent).map_err(|_| invalid_history())? != directory
+                || files("")?.map(|(key, _)| key) != Some(database)
+            {
+                return Err(invalid_history());
+            }
+            Ok(())
+        };
+        verify()?;
+        let connection = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        verify()?;
+        validate_history(&connection)?;
+        verify()?;
+        let repo = Self::from_connection(connection)?;
+        verify()?;
+        Ok(Some(repo))
+    }
+
     /// Open a private in-memory SQLite database and apply migrations.
     ///
     /// The database lives as long as any clone of this repository (or a
@@ -1858,6 +1929,94 @@ fn session_info(record: SessionRecord) -> opencode_core::agent::SessionInfo {
 // Migration and connection helpers
 // ---------------------------------------------------------------------------
 
+fn invalid_history() -> StorageError {
+    std::io::Error::other("The local session database is unavailable or incomplete.").into()
+}
+
+fn existing_database_path(input: &Path) -> Result<std::path::PathBuf, StorageError> {
+    use std::path::Component;
+    if input
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(invalid_history());
+    }
+    let path = std::path::absolute(input)?;
+    #[cfg(windows)]
+    if !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(
+        p.kind(),std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+        || input.components().any(|c| {
+            matches!(c, Component::Normal(name)
+            if name.to_str().is_none_or(|s| s.contains(':') || s.ends_with(['.', ' '])))
+        })
+    {
+        return Err(invalid_history());
+    }
+    // Normalize only the standard macOS temporary-directory aliases.
+    // Resolving the final component would hide a redirected database.
+    #[cfg(target_os = "macos")]
+    if path.starts_with("/var") || path.starts_with("/tmp") {
+        return Ok(
+            Path::new("/private").join(path.strip_prefix("/").map_err(|_| invalid_history())?)
+        );
+    }
+    Ok(path)
+}
+
+// SQLite can discard an unrecognized WAL when rebuilding its index. Check
+// the file signature before opening the database. Leave frame checks and
+// recovery to SQLite. Never open the main DB or shared lock file by hand.
+fn validate_wal_header(path: &Path) -> Result<(), StorageError> {
+    let parent = path.parent().ok_or_else(invalid_history)?.canonicalize()?;
+    let mut name = path.file_name().ok_or_else(invalid_history)?.to_owned();
+    name.push("-wal");
+    let header = crate::guarded_file::read_regular_prefix(&parent, Path::new(&name), 12)
+        .ok_or_else(invalid_history)?;
+    let mut fields = header
+        .chunks_exact(4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    // SQLite database file format, §4.1 (magic, version, page size).
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some(0x377f_0682 | 0x377f_0683), Some(3_007_000), Some(size))
+            if (512..=65536).contains(&size) && size.is_power_of_two() =>
+        {
+            Ok(())
+        }
+        _ => Err(invalid_history()),
+    }
+}
+
+// Check the original native schema before any journal-mode change, index
+// installation or migration. A valid SQLite file alone is not a chat store.
+fn validate_history(db: &Connection) -> Result<(), StorageError> {
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+    let version = read_user_version(db)?;
+    if version > LATEST_SCHEMA_VERSION {
+        return Err(StorageError::UnsupportedSchema {
+            found: version,
+            supported: LATEST_SCHEMA_VERSION,
+        });
+    }
+    let native: bool = db.query_row(
+        "SELECT count(*)=5 FROM sqlite_schema WHERE type='table' AND name IN
+         ('sessions','messages','message_parts','permission_approvals','snapshots')",
+        [],
+        |row| row.get(0),
+    )?;
+    if version == 0 || !native {
+        return Err(invalid_history());
+    }
+    db.prepare(
+        "SELECT s.id,s.parent_id,s.title,s.workspace_path,s.mode,s.model_id,s.created_at,s.updated_at,
+                m.id,m.session_id,m.seq,m.role,m.created_at,p.id,p.message_id,p.seq,p.kind,p.payload_json,
+                a.id,a.workspace_path,a.action,a.pattern,a.effect,a.created_at,
+                b.id,b.session_id,b.message_id,b.git_tree_oid,b.files_json,b.created_at
+         FROM sessions s, messages m, message_parts p, permission_approvals a, snapshots b LIMIT 0",
+    )?;
+    Ok(())
+}
+
 fn configure_connection(connection: &Connection) -> Result<(), StorageError> {
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -2156,6 +2315,96 @@ mod tests {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     use super::*;
+
+    #[test]
+    fn open_existing_requires_native_history_before_upgrades_and_never_recreates_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("profile");
+        let db = dir.join("sessions#%2f.db");
+        assert!(SqliteRepository::open_existing(&db).unwrap().is_none());
+        assert!(!dir.exists());
+        std::fs::create_dir(&dir).unwrap();
+        assert!(SqliteRepository::open_existing(&db).unwrap().is_none());
+        assert!(!db.exists());
+
+        // Valid SQLite does not prove this application's ownership. Ensure
+        // even a matching version and table names cannot trigger upgrades.
+        for sql in [
+            "CREATE TABLE unrelated(private TEXT)",
+            "PRAGMA user_version=1; CREATE TABLE sessions(private TEXT)",
+            "PRAGMA user_version=1; CREATE TABLE sessions(id); CREATE TABLE messages(id);
+             CREATE TABLE message_parts(id); CREATE TABLE snapshots(id); CREATE TABLE permission_approvals(id)",
+        ] {
+            Connection::open(&db).unwrap().execute_batch(sql).unwrap();
+            let bytes = std::fs::read(&db).unwrap();
+            assert!(SqliteRepository::open_existing(&db).is_err());
+            assert_eq!(std::fs::read(&db).unwrap(), bytes);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            std::fs::remove_file(&db).unwrap();
+        }
+        // An original native profile, without the later runtime tables.
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(MIGRATIONS[0].sql)
+            .unwrap();
+        let existing = SqliteRepository::open_existing(&db).unwrap().unwrap();
+        assert!(existing
+            .lock()
+            .unwrap()
+            .table_exists(None, "session_archives")
+            .unwrap());
+        let row = existing
+            .create_session(&NewSession::new("/scope", "test"))
+            .unwrap();
+        drop(existing);
+        let reopened = SqliteRepository::open_existing(&db).unwrap().unwrap();
+        assert_eq!(reopened.list_sessions().unwrap(), [row]);
+        drop(reopened);
+        std::fs::remove_file(&db).unwrap();
+        assert!(SqliteRepository::open_existing(&db).unwrap().is_none());
+        assert!(!db.exists());
+    }
+
+    #[test]
+    fn open_existing_lets_sqlite_rebuild_a_missing_wal_index_from_committed_frames() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.db");
+        let copy = temp.path().join("copy.db");
+        drop(SqliteRepository::open(&source).unwrap());
+        // Copy the checkpoint only while no process has the database open.
+        std::fs::copy(&source, &copy).unwrap();
+        let writer = SqliteRepository::open(&source).unwrap();
+        let row = writer
+            .create_session(&NewSession::new("/scope", "model"))
+            .unwrap();
+        // The writer is idle. Copy just its committed WAL to simulate a
+        // reopened profile without the transient shared memory index.
+        std::fs::copy(
+            temp.path().join("source.db-wal"),
+            temp.path().join("copy.db-wal"),
+        )
+        .unwrap();
+        assert!(!temp.path().join("copy.db-shm").exists());
+        let repo = SqliteRepository::open_existing(&copy).unwrap().unwrap();
+        assert_eq!(repo.list_sessions().unwrap(), [row]);
+        assert!(temp.path().join("copy.db-shm").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_existing_rejects_windows_streams_and_ambiguous_names() {
+        for path in [
+            r"C:\history.db:extra",
+            r"C:\history.db ",
+            r"C:\history.db.",
+            r"\\server\share\history.db",
+        ] {
+            assert!(existing_database_path(Path::new(path)).is_err(), "{path}");
+        }
+        for path in [r"C:\store\history#%2f.db", r"\\?\C:\store\history.db"] {
+            assert!(existing_database_path(Path::new(path)).is_ok(), "{path}");
+        }
+    }
 
     #[test]
     fn picker_older_pages_bound_archives_before_filtering_and_walk_ties_exactly_once() {

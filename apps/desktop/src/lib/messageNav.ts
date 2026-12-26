@@ -28,7 +28,7 @@ export function promptRows(turns: readonly PromptTurn[]): PromptRow[] {
   const rows: PromptRow[] = [];
   for (const turn of turns) {
     const prompt = turn.request;
-    if (!prompt || turn.steerPending) continue;
+    if (!prompt || prompt.report || turn.steerPending) continue;
     const attachments = prompt.attachments ?? prompt.images ?? [];
     const history = historyContext(prompt);
     const visible = history?.prompt ?? prompt.text;

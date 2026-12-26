@@ -5,14 +5,37 @@ use crate::tui::{
     fork_picker::unsafe_character,
     state::jobs::Tail,
 };
-use opencode_core::background_shells::{ShellEntry, BACKGROUND_OUTPUT_CAPACITY};
+use opencode_core::background_shells::ShellEntry;
+use ratatui::{style::Style, text::Span};
 
+// The command inspection, expanded tabs and verified clipboard page keep
+// their smaller byte budgets. The private viewer counts UTF-16 code units.
+const REVIEW_UNITS: usize = 64 * 1024;
 const MAX_BYTES: usize = 16 * 1024;
 const MAX_ROWS: usize = 256;
 
+/// Only cut the oldest already-filtered row. Ratatui's grapheme iterator
+/// keeps combining marks, emoji sequences and flags attached to their base.
+fn suffix_start(line: &str, units: usize, bytes: usize) -> usize {
+    let mut excess = line.encode_utf16().count().saturating_sub(units);
+    let first = line.len().saturating_sub(bytes);
+    if excess == 0 && first == 0 {
+        return 0;
+    }
+    let mut start = 0;
+    for grapheme in Span::raw(line).styled_graphemes(Style::new()) {
+        start += grapheme.symbol.len();
+        excess = excess.saturating_sub(grapheme.symbol.encode_utf16().count());
+        if start >= first && excess == 0 {
+            break;
+        }
+    }
+    start
+}
+
 pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
     let finished = entry.status().is_finished();
-    let snapshot = entry.output(BACKGROUND_OUTPUT_CAPACITY);
+    let snapshot = entry.review_output();
     let mut bytes = snapshot.bytes;
     let mut clipped = snapshot.truncated;
     let filters = [entry.redactor(), Some(protected.output_redactor())];
@@ -33,7 +56,7 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
             .map_or(bytes.len(), |(i, _)| i + 1);
         bytes.drain(..skip);
     }
-    for filter in filters.into_iter().flatten() {
+    for filter in filters.iter().flatten() {
         let mut stream = filter.streaming();
         let mut cleaned = stream.push_bytes(&bytes);
         if finished {
@@ -48,15 +71,6 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
         bytes.truncate(bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
         clipped = true;
     }
-    if bytes.len() > MAX_BYTES {
-        let start = bytes.len() - MAX_BYTES;
-        let cut = bytes[start..]
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(bytes.len(), |i| start + i + 1);
-        bytes.drain(..cut);
-        clipped = true;
-    }
     let text = String::from_utf8_lossy(&bytes);
     let command = entry.command().trim();
     let command_safe = command.len() <= MAX_BYTES;
@@ -69,7 +83,8 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
         .filter(|word| !word.is_empty())
         .take(257)
         .collect::<Vec<_>>();
-    let mut remaining = MAX_BYTES;
+    let mut remaining = REVIEW_UNITS;
+    let mut shown_bytes = 0usize;
     let mut lines = Vec::new();
     for line in text.lines().rev() {
         if lines.len() >= MAX_ROWS {
@@ -77,6 +92,7 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
             break;
         }
         let safe = line.replace('\t', "    ");
+        let expanded = safe.len() != line.len();
         let private = !command_safe
             || arguments.len() > 256
             || (!command.is_empty() && line.contains(command))
@@ -90,7 +106,13 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
             })
             || sensitive_line(line)
             || protected.contains_diff_value(line)
-            || protected.contains_diff_value(&safe)
+            || (expanded
+                && (protected.contains_diff_value(&safe)
+                    || sensitive_line(&safe)
+                    || filters
+                        .iter()
+                        .flatten()
+                        .any(|filter| filter.redact(&safe) != safe)))
             || line.chars().any(|c| {
                 unsafe_character(c)
                     || matches!(c, '\u{200b}' | '\u{2060}'..='\u{206f}' | '\u{fffd}')
@@ -101,12 +123,28 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
         } else {
             safe
         };
-        let cost = displayed.len() + usize::from(!lines.is_empty());
-        if cost > remaining {
+        // Check every original line before taking a suffix. In particular,
+        // dropping a leading argument or header must not reveal the value.
+        let newline = usize::from(!lines.is_empty());
+        let bytes = if expanded && !private {
+            MAX_BYTES.saturating_sub(shown_bytes + newline)
+        } else {
+            usize::MAX
+        };
+        let Some(units) = remaining.checked_sub(newline) else {
             clipped = true;
             break;
+        };
+        let start = suffix_start(&displayed, units, bytes);
+        if start > 0 {
+            clipped = true;
+            if !private && start < displayed.len() {
+                lines.push(displayed[start..].to_owned());
+            }
+            break;
         }
-        remaining -= cost;
+        remaining = units - displayed.encode_utf16().count();
+        shown_bytes += displayed.len() + newline;
         lines.push(displayed);
     }
     let captured = !lines.is_empty();
@@ -153,6 +191,86 @@ pub(super) fn verify_copy(
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    fn completed(text: &str) -> ShellEntry {
+        use opencode_core::background_shells::{ShellCompletion, ShellStatus};
+        let entry = ShellEntry::new(Uuid::new_v4(), ".", "demo", None);
+        entry.append_output(text.as_bytes());
+        entry.finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(0),
+            signal: None,
+            completed_at: opencode_core::now_millis(),
+        });
+        entry
+    }
+
+    #[test]
+    fn review_starts_after_an_entire_emoji_at_the_utf16_limit() {
+        let protected = ProtectedValues::from_values(Vec::new());
+        let rest = vec!["x".repeat(1023); 64].join("\n");
+        assert_eq!(rest.len(), REVIEW_UNITS - 1);
+        for prefix in ["😀", "y\u{301}", "🧑‍💻", "🇻🇳"] {
+            let tail = read(&completed(&format!("{prefix}{rest}")), &protected);
+            assert!(tail.captured && tail.clipped);
+            assert_eq!(tail.lines.len(), 64);
+            assert_eq!(tail.lines.join("\n"), rest);
+        }
+
+        let exact = "界".repeat(REVIEW_UNITS);
+        let entry = completed(&exact);
+        let tail = read(&entry, &protected);
+        assert!(tail.captured && !tail.clipped);
+        assert_eq!(tail.lines.as_ref(), [exact.as_str()]);
+        assert!(verify_copy(&exact, &entry, &protected).is_err());
+    }
+
+    #[test]
+    fn review_keeps_the_complete_safe_suffix_of_one_line_but_never_a_partial_private_line() {
+        let protected = ProtectedValues::from_values(vec!["multi\nsecondpart".into()]);
+        let end = "z".repeat(REVIEW_UNITS);
+        let entry = completed(&format!("old{end}"));
+        let tail = read(&entry, &protected);
+        assert!(tail.captured && tail.clipped);
+        assert_eq!(tail.lines.as_ref(), [end.as_str()]);
+        for header in [
+            "API_KEY: ",
+            "Bearer ",
+            "secondpart ",
+            "\u{1b}[31m",
+            "demo ",
+            "api-key=",
+        ] {
+            let entry = completed(&format!("{header}{end}\npublic"));
+            let tail = read(&entry, &protected);
+            assert!(tail.clipped);
+            assert_eq!(tail.lines.as_ref(), ["[line hidden]", "public"]);
+        }
+
+        let entry = ShellEntry::new(Uuid::new_v4(), ".", "demo --input opaque", None);
+        entry.append_output(format!("opaque {end}\nconcealed\tvalue\nvisible\n{end}").as_bytes());
+        entry.set_redaction_values(vec!["concealed    value".into()]);
+        let tail = read(&entry, &protected);
+        assert!(tail.clipped);
+        assert_eq!(
+            tail.lines.as_ref(),
+            ["[line hidden]", "[line hidden]", "visible"]
+        );
+    }
+
+    #[test]
+    fn review_drops_evicted_prefixes_even_when_the_suffix_seems_safe() {
+        let protected = ProtectedValues::from_values(vec!["opaque-credential".into()]);
+        let long = "x".repeat(REVIEW_UNITS * 4);
+        let entry = completed(&format!("password={long}unsafe_tail"));
+        let tail = read(&entry, &protected);
+        assert!(tail.clipped && !tail.captured);
+        assert!(!tail.lines.join("").contains("unsafe_tail"));
+        let entry = completed(&format!("{long}\nvisible only"));
+        let tail = read(&entry, &protected);
+        assert!(tail.clipped && tail.captured);
+        assert_eq!(tail.lines.as_ref(), ["visible only"]);
+    }
 
     #[test]
     fn jobs_output_omits_multiline_credential_fragments_and_verifies_the_wrapped_page() {

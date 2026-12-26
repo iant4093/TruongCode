@@ -18,6 +18,10 @@ fn paint(host: &mut Host, width: u16) -> Buffer {
 }
 
 fn at(frame: &Buffer, needle: &str) -> Point {
+    locate(frame, needle).unwrap_or_else(|| panic!("missing {needle} in {frame:?}"))
+}
+
+fn locate(frame: &Buffer, needle: &str) -> Option<Point> {
     for y in 0..frame.area.height {
         let mut text = String::new();
         let mut offsets = Vec::new();
@@ -26,13 +30,13 @@ fn at(frame: &Buffer, needle: &str) -> Point {
             text.push_str(frame[(x, y)].symbol());
         }
         if let Some(n) = text.find(needle) {
-            return (
+            return Some((
                 offsets.iter().position(|&offset| offset == n).unwrap() as u16,
                 y,
-            );
+            ));
         }
     }
-    panic!("missing {needle} in {frame:?}");
+    None
 }
 
 fn reply(text: &str) -> TranscriptEntry {
@@ -334,7 +338,13 @@ async fn selections_check_protected_source_entire_answer_and_synthetic_rows() {
         .push_notice(NoticeKind::Warning, "private notice");
     for label in ["file.png", "job report", "placeholder", "private notice"] {
         let frame = paint(&mut host, 90);
-        let a = at(&frame, label);
+        let a = if label == "job report" {
+            assert!(locate(&frame, label).is_none());
+            assert!(locate(&frame, "background-result").is_none());
+            at(&frame, "Shell report")
+        } else {
+            at(&frame, label)
+        };
         let b = (a.0 + 2, a.1);
         drag(&mut host, 90, a, b).await;
         assert!(!host.state.selection.active(), "{label}");
@@ -753,7 +763,14 @@ async fn prompt_click_never_previews_protected_generated_or_shell_text() {
                 EnvSecretScope::Project,
             )
             .unwrap();
-        let point = at(&paint(&mut host, 98), text);
+        let frame = paint(&mut host, 98);
+        let point = if text.starts_with("<background-result>") {
+            assert!(locate(&frame, text).is_none());
+            assert!(locate(&frame, "details").is_none());
+            at(&frame, "Shell report")
+        } else {
+            at(&frame, text)
+        };
         event(&mut host, mouse(Down(Left), point)).await;
         paint(&mut host, 98);
         assert!(event(&mut host, mouse(Up(Left), point)).await.is_none());

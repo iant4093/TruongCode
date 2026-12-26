@@ -12,7 +12,8 @@ export function mergeHandoffTurns(
   let start = history.length;
   for (let index = history.length - 1; index >= 0; index--) {
     const saved = history[index].request;
-    if (request?.id ? request.id === saved?.id : request && saved?.text === request.text && !saved.steered) {
+    if (request?.id ? request.id === saved?.id :
+        request && !request.report && saved?.text === request.text && !saved.report && !saved.steered) {
       start = index;
       break;
     }

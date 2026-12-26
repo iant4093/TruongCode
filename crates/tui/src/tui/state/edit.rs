@@ -40,6 +40,8 @@ impl Change {
 #[derive(Clone, Default)]
 pub(super) struct Editor {
     pub(super) selection: Selection,
+    // This is a view selection, never part of a raw range or undo entry.
+    pub(super) selected_file: Option<Box<super::marks::SelectedFile>>,
     undo: VecDeque<Change>,
     redo: Vec<Change>,
     typing: bool,
@@ -110,6 +112,7 @@ impl Composer {
     }
 
     pub(super) fn place(&mut self, to: usize, extend: bool) {
+        self.clear_file_selection();
         let anchor = extend.then(|| self.edit.selection.anchor.unwrap_or(self.cursor));
         self.cursor = to.min(self.chars.len());
         self.edit.selection = Selection {
@@ -121,6 +124,10 @@ impl Composer {
 
     pub(in crate::tui) fn deselect(&mut self) {
         self.place(self.cursor, false);
+    }
+
+    pub(in crate::tui) fn clear_file_selection(&mut self) {
+        self.edit.selected_file = None;
     }
 
     pub(in crate::tui) fn point_at_attachment(
@@ -173,6 +180,7 @@ impl Composer {
         } else {
             0
         };
+        self.clear_file_selection();
         let right = self.marks.edit_at(span.clone(), inserted.len(), right);
         let removed = self.chars.splice(span, inserted).collect();
         let selection = std::mem::take(&mut self.edit.selection);
@@ -208,6 +216,7 @@ impl Composer {
     }
 
     pub(in crate::tui) fn undo_edit(&mut self, redo: bool) {
+        self.clear_file_selection();
         let next = if redo {
             self.edit.redo.pop()
         } else {

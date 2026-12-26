@@ -29,6 +29,103 @@ fn key(state: &mut AppState, code: KeyCode, mods: KeyModifiers) {
 }
 
 #[test]
+fn plain_arrows_cross_one_visible_paste_and_keep_the_cjk_boundary() {
+    for mini in [false, true] {
+        let mut state = AppState::new(".");
+        state.mini_replay = mini.then_some(8);
+        state.composer_width = 11;
+        let prefix = "a界";
+        let a = "one\nemoji 👨‍👧\nthree";
+        let b = "four\nfive\nsix";
+        state.composer.insert_str(prefix);
+        state.handle_paste(a);
+        state.handle_paste(b);
+        let middle = prefix.chars().count() + a.chars().count();
+        let end = middle + b.chars().count();
+        assert_eq!(state.editor_layout(80).preview.folds.len(), 2);
+        key(&mut state, KeyCode::Left, NONE);
+        assert_eq!(state.composer.cursor(), middle);
+        key(&mut state, KeyCode::Left, NONE);
+        assert_eq!(state.composer.cursor(), 2);
+        assert_eq!(state.editor_layout(80).column, 3);
+        assert_eq!(state.editor_layout(80).preview.folds.len(), 2);
+        key(&mut state, KeyCode::Left, NONE);
+        assert_eq!(state.composer.cursor(), 1);
+        key(&mut state, KeyCode::Right, NONE);
+        key(&mut state, KeyCode::Right, NONE);
+        assert_eq!(state.composer.cursor(), middle);
+        key(&mut state, KeyCode::Right, NONE);
+        assert_eq!(state.composer.cursor(), end);
+        key(&mut state, KeyCode::Left, NONE);
+        key(&mut state, KeyCode::Char('X'), NONE);
+        assert_eq!(state.composer.text(), format!("{prefix}{a}X{b}"));
+        state.composer.undo_edit(false);
+        assert_eq!(state.composer.cursor(), middle);
+        assert_eq!(state.editor_layout(80).preview.folds.len(), 2);
+        assert_eq!(
+            state.composer.take_prompt(),
+            Some(format!("{prefix}{a}{b}"))
+        );
+    }
+}
+
+#[test]
+fn folded_arrows_leave_selection_modifiers_literals_and_open_ranges_alone() {
+    let paste = "alpha\nbeta\ngamma";
+    let end = paste.chars().count();
+    for (mods, offset) in [
+        (SHIFT, end - 1),
+        (CTRL, end - 5),
+        (ALT, end - 5),
+        (SUPER, end - 1),
+    ] {
+        let mut state = AppState::new(".");
+        state.handle_paste(paste);
+        key(&mut state, KeyCode::Left, mods);
+        assert_eq!(state.composer.cursor(), offset);
+        assert_eq!(
+            state.composer.selection(),
+            (mods == SHIFT).then_some(end - 1..end)
+        );
+        assert!(state.editor_layout(80).preview.folds.is_empty());
+    }
+    let mut state = AppState::new(".");
+    state.handle_paste(paste);
+    state.view.paste_summary = false;
+    key(&mut state, KeyCode::Left, NONE);
+    assert_eq!(state.composer.cursor(), end - 1);
+    state.view.paste_summary = true;
+    key(&mut state, KeyCode::Left, NONE);
+    assert_eq!(state.composer.cursor(), end - 2);
+    state.composer.set_text("[Pasted 3 lines]");
+    key(&mut state, KeyCode::Left, NONE);
+    assert_eq!(state.composer.cursor(), 15);
+    state.composer.set_text("e");
+    state.handle_paste("\u{301}one\ntwo\nthree");
+    let end = state.composer.cursor();
+    key(&mut state, KeyCode::Left, NONE);
+    assert_eq!(
+        state.composer.cursor(),
+        end - 1,
+        "never split a merged grapheme"
+    );
+    state.composer.clear();
+    state.handle_paste(paste);
+    key(&mut state, KeyCode::Backspace, NONE);
+    assert_eq!(state.composer.text(), "alpha\nbeta\ngamm");
+    state.composer.undo_edit(false);
+    assert_eq!(state.editor_layout(80).preview.folds.len(), 1);
+    state.keymap =
+        serde_json::from_str(r#"{"input.move.left":"f10","input.move.right":"none"}"#).unwrap();
+    key(&mut state, KeyCode::Left, NONE);
+    assert_eq!(state.composer.cursor(), paste.chars().count());
+    key(&mut state, KeyCode::F(10), NONE);
+    assert_eq!(state.composer.cursor(), 0);
+    key(&mut state, KeyCode::Right, NONE);
+    assert_eq!(state.composer.cursor(), 0);
+}
+
+#[test]
 fn word_line_and_buffer_edits_preserve_the_workspace_undo_shortcut() {
     use KeyCode::*;
     let mut state = AppState::new(".");

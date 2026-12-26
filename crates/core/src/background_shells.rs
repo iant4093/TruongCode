@@ -15,8 +15,9 @@
 //!   `workspace_root`. A lookup requires **both** the owning session id and
 //!   workspace root, so session A can never read session B's shells and a
 //!   shell cannot be reached from another workspace.
-//! * Output is an in-memory **tail** ring of [`BACKGROUND_OUTPUT_CAPACITY`]
-//!   bytes (64 KiB). Older bytes are dropped and counted. T90 adds an optional
+//! * A single in-memory tail serves the 64 KiB tool window and the local
+//!   review window (up to 192 KiB to fit 64K UTF-16 units). Each reader
+//!   counts bytes outside its own window as dropped. T90 adds an optional
 //!   **full log file** per shell (written by the tools crate under
 //!   `<state_root>/opencode-rs/background-shells/<session_uuid>/<shell_id>.log`,
 //!   capped at [`BACKGROUND_LOG_CAP_BYTES`]); this registry only records the
@@ -55,7 +56,7 @@ mod windows_job;
 #[cfg(windows)]
 pub use windows_job::WindowsJob;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -69,8 +70,12 @@ use uuid::Uuid;
 use crate::now_millis;
 use crate::secret_redaction::Redactor;
 
-/// Bytes of output retained per background shell (the most recent 64 KiB).
+/// Maximum raw bytes returned to tools and completion notices.
 pub const BACKGROUND_OUTPUT_CAPACITY: usize = 64 * 1024;
+
+/// A UTF-16 unit needs at most three UTF-8 bytes. Keep enough to filter
+/// the whole private review window without reading the on-disk log.
+const REVIEW_BYTES: usize = 3 * BACKGROUND_OUTPUT_CAPACITY;
 
 /// Bytes of output tail included in a completion notice.
 pub const NOTICE_OUTPUT_TAIL_BYTES: usize = 4 * 1024;
@@ -193,8 +198,7 @@ pub struct ShellOutput {
     pub bytes: Vec<u8>,
     /// Number of bytes returned in `bytes`.
     pub returned_bytes: usize,
-    /// Bytes currently retained in the ring (at most
-    /// [`BACKGROUND_OUTPUT_CAPACITY`]).
+    /// Bytes available to this reader before its requested limit.
     pub retained_bytes: usize,
     /// Total bytes appended over the shell's lifetime.
     pub total_bytes: u64,
@@ -207,54 +211,37 @@ pub struct ShellOutput {
 
 #[derive(Debug, Default)]
 struct OutputTail {
-    bytes: Vec<u8>,
+    bytes: VecDeque<u8>,
     total_bytes: u64,
-    dropped_bytes: u64,
 }
 
 impl OutputTail {
     fn append(&mut self, chunk: &[u8]) {
-        let chunk_len = chunk.len() as u64;
-        self.total_bytes = self.total_bytes.saturating_add(chunk_len);
-        if chunk.len() >= BACKGROUND_OUTPUT_CAPACITY {
-            // Keep only the newest capacity bytes of this chunk. Everything
-            // previously retained is dropped as well.
-            let keep_from = chunk.len() - BACKGROUND_OUTPUT_CAPACITY;
-            self.dropped_bytes = self
-                .dropped_bytes
-                .saturating_add(self.bytes.len() as u64)
-                .saturating_add(keep_from as u64);
-            self.bytes.clear();
-            self.bytes.extend_from_slice(&chunk[keep_from..]);
-            return;
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
+        let newest = &chunk[chunk.len().saturating_sub(REVIEW_BYTES)..];
+        let size = self.bytes.len() + newest.len();
+        // Evict before appending, including a single over-capacity chunk.
+        // A deque avoids shifting the entire review tail on tiny writes.
+        self.bytes.drain(..size.saturating_sub(REVIEW_BYTES));
+        if self.bytes.capacity() < size.min(REVIEW_BYTES) {
+            let desired = size.max(self.bytes.capacity() * 2).min(REVIEW_BYTES);
+            self.bytes.reserve_exact(desired - self.bytes.len());
         }
-        let overflow = (self.bytes.len() + chunk.len()).saturating_sub(BACKGROUND_OUTPUT_CAPACITY);
-        if overflow > 0 {
-            self.bytes.drain(..overflow);
-            self.dropped_bytes = self.dropped_bytes.saturating_add(overflow as u64);
-        }
-        self.bytes.extend_from_slice(chunk);
+        self.bytes.extend(newest);
     }
 
-    fn window(&self, max_bytes: usize) -> ShellOutput {
-        let limit = max_bytes.min(BACKGROUND_OUTPUT_CAPACITY);
-        let retained_bytes = self.bytes.len();
-        let start = retained_bytes.saturating_sub(limit);
-        let bytes = self.bytes[start..].to_vec();
-        let excluded_from_ring = self.dropped_bytes.saturating_add(start as u64);
+    fn window(&self, max_bytes: usize, capacity: usize) -> ShellOutput {
+        let retained_bytes = self.bytes.len().min(capacity);
+        let returned_bytes = max_bytes.min(retained_bytes);
+        let start = self.bytes.len() - returned_bytes;
+        let dropped_bytes = self.total_bytes.saturating_sub(returned_bytes as u64);
         ShellOutput {
-            returned_bytes: bytes.len(),
+            bytes: self.bytes.range(start..).copied().collect(),
+            returned_bytes,
             retained_bytes,
             total_bytes: self.total_bytes,
-            dropped_bytes: if start > 0 {
-                // `dropped_bytes` reports all output not returned, including
-                // the part of the retained ring excluded by `max_bytes`.
-                self.dropped_bytes.saturating_add(start as u64)
-            } else {
-                self.dropped_bytes
-            },
-            truncated: excluded_from_ring > 0,
-            bytes,
+            dropped_bytes,
+            truncated: dropped_bytes > 0,
         }
     }
 }
@@ -595,9 +582,17 @@ impl ShellEntry {
     }
 
     /// Return the trailing `max_bytes` of captured output (clamped to the
-    /// retained ring size).
+    /// tool window size).
     pub fn output(&self, max_bytes: usize) -> ShellOutput {
-        self.lock_output().window(max_bytes)
+        self.lock_output()
+            .window(max_bytes, BACKGROUND_OUTPUT_CAPACITY)
+    }
+
+    /// Raw, bounded tail for a local viewer after checking shell access.
+    /// Filter the complete window before clipping or displaying any text.
+    /// Tools and model-bound notices must continue to use [`Self::output`].
+    pub fn review_output(&self) -> ShellOutput {
+        self.lock_output().window(REVIEW_BYTES, REVIEW_BYTES)
     }
 
     /// Subscribe to output-growth events (the value is the new total byte
@@ -1474,6 +1469,48 @@ mod tests {
         }
         for good in ["sh_00000000", "sh_deadbeef", "sh_01234567"] {
             assert!(is_valid_shell_id(good), "`{good}` must be valid");
+        }
+    }
+
+    #[test]
+    fn private_review_tail_wraps_without_widening_any_tool_window() {
+        let entry = ShellEntry::new(Uuid::new_v4(), ".", "demo", None);
+        let mut raw = Vec::new();
+        for len in [
+            0,
+            1,
+            113,
+            BACKGROUND_OUTPUT_CAPACITY,
+            REVIEW_BYTES / 2,
+            333,
+            REVIEW_BYTES,
+            REVIEW_BYTES + 137,
+            602,
+        ] {
+            let chunk = (0..len)
+                .map(|i| ((raw.len() + i) % 251) as u8)
+                .collect::<Vec<_>>();
+            entry.append_output(&chunk);
+            raw.extend(chunk);
+            for (result, cap, asked) in [
+                (entry.output(73), BACKGROUND_OUTPUT_CAPACITY, 73),
+                (
+                    entry.output(usize::MAX),
+                    BACKGROUND_OUTPUT_CAPACITY,
+                    usize::MAX,
+                ),
+                (entry.review_output(), REVIEW_BYTES, REVIEW_BYTES),
+            ] {
+                let n = raw.len().min(cap);
+                let skip = raw.len() - n.min(asked);
+                assert_eq!(result.bytes, raw[skip..]);
+                assert_eq!(result.returned_bytes, raw.len() - skip);
+                assert_eq!(result.retained_bytes, n);
+                assert_eq!(result.dropped_bytes, skip as u64);
+                assert_eq!(result.total_bytes, raw.len() as u64);
+                assert_eq!(result.truncated, skip > 0);
+            }
+            assert!(entry.lock_output().bytes.capacity() <= REVIEW_BYTES);
         }
     }
 

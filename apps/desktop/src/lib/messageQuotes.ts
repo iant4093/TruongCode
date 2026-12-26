@@ -456,6 +456,7 @@ export function hasQueueablePrompt(prompt: string): boolean {
 
 /** The persisted user message id for a turn's request (null when optimistic). */
 export function turnUserQuoteMessageId(turn: Pick<TurnView, 'request'>): string | null {
+  if (turn.request?.report) return null;
   const id = turn.request?.id;
   return typeof id === 'string' && id.length > 0 ? id : null;
 }

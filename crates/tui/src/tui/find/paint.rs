@@ -241,7 +241,9 @@ impl Hit<'_> {
         let compact = state.mini_replay.is_some();
         let entry = state.transcript.get(self.index)?;
         let summary = matches!(entry, TranscriptEntry::Compaction { .. });
-        let first = *starts.get(self.index)? + usize::from(!compact || summary);
+        // Background reports have one inline arrow and no sender row.
+        let report = matches!(entry, TranscriptEntry::User { text } if opencode_core::agent::starts_with_background_result(text));
+        let first = *starts.get(self.index)? + usize::from(!report && (!compact || summary));
         let end = starts.get(self.index + 1).copied().unwrap_or(lines.len());
         let prefix =
             usize::from(matches!(entry, TranscriptEntry::User { .. }) || (compact && !summary));

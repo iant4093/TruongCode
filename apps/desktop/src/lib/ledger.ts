@@ -19,6 +19,7 @@ import type {
   TurnStopReason,
 } from '../contract';
 import { displayDocumentName } from './attachments';
+import { backgroundReport, type BackgroundReport } from './backgroundReport';
 import { rememberRequest } from './requestDraft';
 import { MAX_RECORDING_BYTES, recordingBytes, recordingMime, recordingName, type RecordingMime } from './recordings';
 import { displaySummary } from './todos';
@@ -156,6 +157,8 @@ export interface TurnRequest {
   /** Persisted user message id (null for an optimistic send). */
   id: string | null;
   text: string;
+  /** A display-only observation. No user text, attachments or prompt receipt. */
+  report?: BackgroundReport;
   createdAt: number | null;
   /**
    * T55: this user message steered a turn already in progress rather than
@@ -782,6 +785,19 @@ export function buildTurnsFromMessages(
         (part): part is Extract<MessageDto['parts'][number], { type: 'text' }> =>
           part.type === 'text' && part.text.length > 0,
       );
+      const steered = lastMeaningful !== null && isMidTurnSteerPredecessor(lastMeaningful);
+      const first = texts.find(part => /[^\s\u0085]/.test(part.text));
+      const report = backgroundReport(first?.text ?? '');
+      if (report) {
+        // Retain the actual message id for event reconciliation. Never treat
+        // an envelope as a prompt or extract actions from its other parts.
+        startTurn(`turn-${message.id}`, {
+          id: message.id, text: '', report, createdAt: message.created_at,
+          ...(steered ? { steered: true } : {}),
+        }, message.created_at);
+        lastMeaningful = message;
+        continue;
+      }
       const compactions = message.parts.filter(
         (part): part is Extract<MessageDto['parts'][number], { type: 'compaction' }> =>
           part.type === 'compaction',
@@ -793,7 +809,6 @@ export function buildTurnsFromMessages(
           (part.type === 'document' && part.media_type === 'application/pdf'),
       ));
       if (texts.length > 0 || files.images || files.attachments) {
-        const steered = lastMeaningful !== null && isMidTurnSteerPredecessor(lastMeaningful);
         const request: TurnRequest = {
           id: message.id,
           text: texts.map((part) => part.text).join('\n\n'),

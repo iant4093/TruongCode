@@ -1,5 +1,64 @@
 use super::*;
 
+#[test]
+fn folded_paste_boundaries_are_atomic_with_an_adjacent_staged_file() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[mode],
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        let original = db.load_messages(row.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        let path = paths.workspace_root.join("local.pdf");
+        fs::write(&path, b"%PDF-1.7\nsynthetic\n%%EOF").unwrap();
+        term.send(b"/attach local.pdf\r");
+        screen.wait(&mut term, &["1 staged", "1 local.pdf"]);
+        fs::remove_file(path).unwrap();
+        term.send("a界".as_bytes());
+        screen.wait(&mut term, &["[PDF 1]a界"]);
+        term.send(b"\x1b[200~ONE\nPRIVATE_MIDDLE\nTHREE\x1b[201~");
+        screen.check(
+            &mut term,
+            &["1 local.pdf", "a界[Pasted 3 lines]"],
+            &["[PDF 1]", "PRIVATE_MIDDLE"],
+        );
+        term.send(b"\x1b[DX");
+        screen.check(&mut term, &["a界X[Pasted 3 lines]"], &["PRIVATE_MIDDLE"]);
+        term.send(b"\x1b[CY");
+        screen.check(&mut term, &["a界X[Pasted 3 lines]Y"], &["PRIVATE_MIDDLE"]);
+        term.send(b"\x18v");
+        screen.check(
+            &mut term,
+            &["a界XONE", "PRIVATE_MIDDLE", "THREEY"],
+            &["[Pasted"],
+        );
+        term.send(b"\x1b[D\x1b[DR");
+        screen.wait(&mut term, &["THREREY"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(row.id).unwrap(), original);
+        let primary = Pty::primary(&term.bytes);
+        for private in ["PRIVATE_MIDDLE", "local.pdf", "[Pasted 3 lines]", "a界"] {
+            assert!(!primary.contains(private));
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]52;"));
+    }
+}
+
 fn click_file(term: &mut Pty, screen: &WorkbenchScreen, label: &str, offset: usize) {
     let text = screen.parser.screen().contents();
     let (y, x) = text
@@ -17,6 +76,62 @@ fn click_file(term: &mut Pty, screen: &WorkbenchScreen, label: &str, offset: usi
         })
         .unwrap();
     term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+}
+
+#[test]
+fn double_click_and_shift_arrow_select_only_the_virtual_label() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[mode],
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        let original = db.load_messages(row.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        let file = paths.workspace_root.join("private.pdf");
+        fs::write(&file, b"%PDF-1.7\nsynthetic\n%%EOF").unwrap();
+        term.send(b"/attach private.pdf\r");
+        screen.wait(&mut term, &["1 staged", "1 private.pdf"]);
+        fs::remove_file(file).unwrap();
+        term.send("界tail".as_bytes());
+        screen.wait(&mut term, &["[PDF 1]界tail"]);
+        for _ in 0..2 {
+            click_file(&mut term, &screen, "[PDF 1]", 5);
+        }
+        // An ordinary click would put X *after* the wide character.
+        term.send(b"\x1b[CX");
+        screen.wait(&mut term, &["[PDF 1]X界tail"]);
+        term.send(b"\x1b[H\x1b[1;2C\x1b[CY");
+        screen.wait(&mut term, &["[PDF 1]YX界tail"]);
+        term.send(b"\x1b[H\x1b[1;2C\r\rZ");
+        screen.check(
+            &mut term,
+            &["1 staged", "[PDF 1]ZYX界tail"],
+            &["private.pdf", "Attachments ·"],
+        );
+        term.shutdown();
+        assert_eq!(db.load_messages(row.id).unwrap(), original);
+        let primary = Pty::primary(&term.bytes);
+        for value in ["[PDF 1]", "界tail", "private.pdf"] {
+            assert!(!primary.contains(value));
+        }
+        let raw = String::from_utf8_lossy(&term.bytes);
+        assert!(!raw.contains("JVBER") && !raw.contains("\x1b]52;"));
+    }
 }
 
 #[test]

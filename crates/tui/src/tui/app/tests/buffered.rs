@@ -2,6 +2,8 @@
 //! A declined or hidden review never prevents a cancellation.
 use super::*;
 
+mod tool_resize;
+
 fn paint(host: &mut Host) -> String {
     super::fork_picker::draw(host, 110, 30)
 }
@@ -1504,7 +1506,7 @@ async fn question_fresh_enter_after_spinner_reflow_survives_late_resize() {
         let frame = terminal
             .draw(|frame| render::draw_interactive(frame, &mut host.state))
             .unwrap();
-        host.question_screen
+        host.review_screen
             .painted(frame.area.as_size(), &host.state);
         frame
             .buffer
@@ -1531,12 +1533,12 @@ async fn question_fresh_enter_after_spinner_reflow_survives_late_resize() {
         assert!(large.contains(label), "{label}: {large}");
     }
     assert!(host.can_answer_question());
-    assert!(host.question_screen.reflow.is_some());
-    host.question_screen
+    assert!(host.review_screen.reflow.is_some());
+    host.review_screen
         .verify(ratatui::layout::Size::new(112, 32), &mut host.state);
     host.handle_terminal_event(Event::Resize(112, 32)).await;
-    assert!(host.question_screen.reflow.is_none());
-    host.question_screen
+    assert!(host.review_screen.reflow.is_none());
+    host.review_screen
         .verify(ratatui::layout::Size::new(112, 32), &mut host.state);
     terminal_key(&mut host, KeyCode::Enter).await;
     assert!(
@@ -1571,7 +1573,7 @@ async fn question_reflow_cannot_outlive_a_changed_or_unpainted_screen() {
         let wait = ask_form(&mut host, session, question_args_one());
         let show = |host: &mut Host, w, h| {
             super::fork_picker::draw(host, w, h);
-            host.question_screen.painted(Size::new(w, h), &host.state);
+            host.review_screen.painted(Size::new(w, h), &host.state);
         };
         let target = Size::new(110, 30);
         if case == "unchanged" {
@@ -1582,15 +1584,14 @@ async fn question_reflow_cannot_outlive_a_changed_or_unpainted_screen() {
         if case != "before repaint" {
             show(&mut host, 110, 30);
             assert!(host.can_answer_question());
-            assert_eq!(host.question_screen.reflow.is_some(), case != "unchanged");
+            assert_eq!(host.review_screen.reflow.is_some(), case != "unchanged");
         }
         let resize = Event::Resize(110, 30);
         match case {
-            "before repaint" => host.question_screen.verify(target, &mut host.state),
+            "before repaint" => host.review_screen.verify(target, &mut host.state),
             "new size" => {
                 host.handle_terminal_event(resize).await;
-                host.question_screen
-                    .verify(Size::new(8, 4), &mut host.state);
+                host.review_screen.verify(Size::new(8, 4), &mut host.state);
             }
             "stale notification" => {
                 host.handle_terminal_event(Event::Resize(60, 12)).await;

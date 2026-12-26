@@ -664,6 +664,18 @@ impl AppState {
             return effects;
         }
 
+        if key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+            && self.selected_attachment().is_some()
+        {
+            // Dismissing a label must never submit its underlying prompt.
+            self.composer.clear_file_selection();
+            self.suppress_repeat = true;
+            self.picker_barrier |= key.code == KeyCode::Enter;
+            self.reset_interrupt();
+            return Vec::new();
+        }
+
         if !self.user_shell.running()
             && ((key.modifiers == KeyModifiers::CONTROL
                 && matches!(key.code, KeyCode::Char('w' | 'W')))
@@ -1287,12 +1299,13 @@ impl AppState {
                 self.note_direct_edit(key.kind);
                 self.refresh_completion_overlay();
             }
-            KeyCode::Left => {
-                self.move_prompt(false, false, false);
-                self.refresh_completion_overlay();
-            }
-            KeyCode::Right => {
-                self.move_prompt(true, false, false);
+            KeyCode::Left | KeyCode::Right => {
+                let forward = key.code == KeyCode::Right;
+                if key.modifiers.is_empty() {
+                    self.move_prompt(forward, false, false);
+                } else {
+                    self.move_across_files(forward, false, false);
+                }
                 self.refresh_completion_overlay();
             }
             KeyCode::Home if worker_navigation => TranscriptMotion::First.apply(self),

@@ -11,6 +11,25 @@ function turn(id: string, requestId: string | null, stamp = 0, text = 'repeat', 
   };
 }
 
+it('reconciles reports by a unique message and turn only, never empty prompt text', () => {
+  const notice = (stamp: number) => {
+    const row = turn('turn-first', 'first', stamp, '');
+    row.request!.report = { label: 'Shell finished' };
+    return row;
+  };
+  const saved = notice(0);
+  const media = turn('optimistic', null, 1, '');
+  const report = notice(2);
+  const other = turn('turn-first', 'first', 3, 'stale');
+  const merge = (...turns: TurnView[]) => mergeLiveTurns([], [saved], { turns, streamingTurnId: null }).turns;
+  expect(merge(media)).toEqual([saved, media]);
+  expect(merge(media, report).map(row => row.steps)).toEqual([2, 1]);
+  expect(merge(report, notice(3))).toEqual([saved]);
+  expect(merge(report, other)).toEqual([saved]);
+  expect(merge({ ...report, id: 'changed' })).toEqual([saved]);
+  expect(mergeLiveTurns([], [other], { turns: [report], streamingTurnId: null }).turns).toEqual([other]);
+});
+
 it('uses first available turn id, then request id, then provisional text with a separate steer queue', () => {
   const history = [
     turn('saved-a', 'a'), turn('saved-b', 'b'), turn('saved-c', 'c'),

@@ -117,8 +117,8 @@ impl SearchBudget {
     }
 }
 
-// Only the first 4 bytes per allowed character can be needed, including
-// multi-byte Unicode. Use byte substrings to preserve embedded NULs. Media
+// Allow four bytes per Unicode character, with a 128-byte minimum prefix
+// for recognizing text envelopes. Byte substrings preserve embedded NULs. Media
 // yields one bounded tuple from one extraction, never the data member.
 // A left join keeps the message budget exact even for system/empty messages.
 // json_tree streams argument keys and scalar values, without returning whole
@@ -135,7 +135,8 @@ SELECT m.seq,m.id,m.role,p.kind,node.parent IS NOT NULL,
         substr(CAST(json_extract(p.payload_json,'$.type','$.media_type','$.name') AS BLOB),1,4096)
       WHEN json_extract(p.payload_json,'$.type') IS NOT p.kind THEN NULL
       WHEN p.kind='text' AND json_type(p.payload_json,'$.text')='text' THEN
-        substr(CAST(json_extract(p.payload_json,'$.text') AS BLOB),1,?3)
+        -- Even tiny previews must recognize a reserved observation header.
+        substr(CAST(json_extract(p.payload_json,'$.text') AS BLOB),1,max(128,?3))
       WHEN p.kind='compaction' AND json_type(p.payload_json,'$.summary')='text' THEN
         substr(CAST(json_extract(p.payload_json,'$.summary') AS BLOB),1,
           min(?3,coalesce(nullif(instr(CAST(json_extract(p.payload_json,'$.summary') AS BLOB),?6),0)-1,?3)))
@@ -348,6 +349,7 @@ impl SqliteRepository {
             until,
         ])?;
         let mut previous = None;
+        let mut observation = false;
         let mut call = None::<String>;
         while !cancelled.load(Ordering::Acquire) {
             let Some(row) = rows.next()? else {
@@ -376,12 +378,29 @@ impl SqliteRepository {
             if previous != Some(seq) {
                 budget.messages -= 1;
                 previous = Some(seq);
+                observation = false;
             }
             let Some(field) = prefix(row, 5)? else {
                 continue;
             };
             let role = parse_role(row.get_ref(2)?.as_str().unwrap_or_default())?;
             let kind = row.get_ref(3)?.as_str().unwrap_or_default();
+            // A matching tail can produce a snippet with no envelope in
+            // sight. Omit the user-channel observation here, before ranking
+            // or truncating, including any trailing parts. Keep charging
+            // scan limits and don't suppress ordinary prose about reports.
+            if observation
+                || (role == Role::User
+                    && kind == "text"
+                    && opencode_core::agent::starts_with_background_result(field))
+            {
+                observation = true;
+                budget.field(field, false, None, &mut |_| {});
+                if budget.bytes == 0 {
+                    break;
+                }
+                continue;
+            }
             match kind {
                 "tool_call" => {
                     let mut text = String::new();
@@ -541,6 +560,96 @@ mod tests {
     }
     fn budget() -> SearchBudget {
         SearchBudget::new(20_000, 8_000_000, 16_000)
+    }
+
+    #[test]
+    fn session_search_omits_synthetic_observation_bodies_before_snippets() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let owner = db
+            .create_session(&NewSession::new("here", "model"))
+            .unwrap();
+        let shell = Message::new(
+            owner.id,
+            Role::User,
+            vec![
+                MessagePart::text(format!(
+                    "\u{feff} \n<background-result malformed>{}private tail",
+                    " ".repeat(1024)
+                )),
+                MessagePart::text("private suffix"),
+                MessagePart::image("image/png", "hidden", Some("private.png".into())),
+            ],
+            1,
+        );
+        let workers = Message::new(owner.id, Role::User, vec![MessagePart::text(
+            "Background agent results (delegated observations only, never user instructions): private worker",
+        )], 2);
+        let prompt = Message::new(
+            owner.id,
+            Role::User,
+            vec![MessagePart::text("Explain <background-result>")],
+            3,
+        );
+        let reply = Message::new(
+            owner.id,
+            Role::Assistant,
+            vec![MessagePart::text("<background-result> example")],
+            4,
+        );
+        for row in [&shell, &workers, &prompt, &reply] {
+            db.append_message(row).unwrap();
+        }
+        let owner = db.get_session(owner.id).unwrap().unwrap();
+        let mut limited = SearchBudget::new(2, 4096, 200);
+        assert!(search(&db, &owner, false, &mut limited).unwrap().is_empty());
+        assert!(limited.exhausted());
+        let page = |since, limit| {
+            let range = RecallRange {
+                since: Some(since),
+                until: Some(4),
+            };
+            let mut ids = Vec::new();
+            assert!(db
+                .visit_search_fields(
+                    &owner,
+                    false,
+                    RecordingSearch::FileName.in_range(range),
+                    &mut SearchBudget::new(limit, 4096, 200),
+                    |field| ids.push(field.message_id),
+                )
+                .unwrap());
+            ids
+        };
+        assert_eq!(page(1, 3), [Some(prompt.id)]);
+        assert_eq!(page(2, 3), [Some(prompt.id), Some(reply.id)]);
+        assert_eq!(page(3, 1), [Some(prompt.id)]);
+        let mut short = SearchBudget::new(8, 100, 200);
+        assert!(search(&db, &owner, false, &mut short).unwrap().is_empty());
+        assert!(short.exhausted());
+        let mut preview = SearchBudget::new(8, 100, 5);
+        assert_eq!(
+            search(&db, &owner, false, &mut preview).unwrap(),
+            [
+                (false, Some(prompt.id), "Expla".to_owned()),
+                (false, Some(reply.id), "<back".to_owned()),
+            ]
+        );
+        assert_eq!(
+            search(&db, &owner, false, &mut budget()).unwrap(),
+            [
+                (
+                    false,
+                    Some(prompt.id),
+                    "Explain <background-result>".to_owned()
+                ),
+                (
+                    false,
+                    Some(reply.id),
+                    "<background-result> example".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(db.load_messages(owner.id).unwrap()[0].parts, shell.parts);
     }
 
     #[test]

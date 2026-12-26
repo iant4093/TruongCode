@@ -994,6 +994,7 @@ impl Wheel {
 pub(super) struct ActivityLinks {
     pub workers: Option<ratatui::layout::Rect>,
     pub shells: Option<ratatui::layout::Rect>,
+    pub switch: Option<(ratatui::layout::Rect, super::completions::BuiltinCommand)>,
 }
 
 // Pure navigation. The receipt identifies a painted viewport, never the
@@ -1003,6 +1004,8 @@ pub(super) struct Latest {
     pub(super) screen: ratatui::layout::Size,
     pub(super) hit: ratatui::layout::Rect,
     links: ActivityLinks,
+    mode: opencode_core::AgentMode,
+    turn: Option<u64>,
     workers: Vec<usize>,
     shells: Option<(uuid::Uuid, usize)>,
     pub(super) pressed: Option<(u16, u16)>,
@@ -1021,7 +1024,13 @@ pub(super) struct Latest {
 
 impl Latest {
     fn current(&self, state: &AppState) -> bool {
-        state.offers_latest()
+        let offered = match self.links.switch {
+            Some((_, tab)) => state.activity_tab() == Some(tab),
+            None => state.offers_latest(),
+        };
+        offered
+            && self.mode == state.mode
+            && self.turn == state.shell_turn
             && state.active_workers().eq(self.workers.iter().copied())
             && state.running_shells() == self.shells
             && (self.links.workers.is_none() || state.worker_link())
@@ -1081,6 +1090,8 @@ impl AppState {
             screen,
             hit,
             links,
+            mode: self.mode,
+            turn: self.shell_turn,
             workers: self.active_workers().collect(),
             shells: self.running_shells(),
             pressed: None,
@@ -1120,7 +1131,13 @@ impl AppState {
             .links
             .shells
             .is_some_and(|r| r.contains(point.into()));
-        if !(workers || shells || pointer.hit.contains(point.into())) || !pointer.current(self) {
+        let switch = pointer
+            .links
+            .switch
+            .is_some_and(|(rect, _)| rect.contains(point.into()));
+        if !(switch || workers || shells || pointer.hit.contains(point.into()))
+            || !pointer.current(self)
+        {
             return None;
         }
         let effects = if mouse.kind == Down(Left) {
@@ -1128,6 +1145,8 @@ impl AppState {
             Vec::new()
         } else if pressed != Some(point) {
             return None;
+        } else if switch {
+            self.switch_activity()
         } else if workers {
             self.request_workers(false)
         } else if shells {

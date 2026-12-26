@@ -1353,3 +1353,381 @@ fn skip_existing_opencode_import_preserves_workspace_scope_and_mixed_media_choic
     let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
     assert_eq!(repo.list_sessions().unwrap().len(), 6);
 }
+
+#[test]
+fn absent_history_keeps_both_listing_renderers_and_search_hints_without_files() {
+    for prefix in [&["sessions"][..], &["session", "list"]] {
+        let lab = Lab::new();
+        let run = |suffix: &[&str]| lab.offline(&[prefix, suffix].concat());
+        for (options, text) in [
+            (&[][..], "No sessions yet."),
+            (&["--archived"], "No archived sessions in this workspace."),
+            (
+                &["--since", "2000-12-31", "--until", "2001-01-01"],
+                "No sessions were updated in this date range.",
+            ),
+            (&["--search", "x"], "Search needs at least 2 characters."),
+            (
+                &["--search", "old", "--since", "2020-02-29"],
+                "No sessions matched",
+            ),
+            (&["--json"], "[]"),
+            (&["--json", "--archived", "--search", "old"], "[]"),
+        ] {
+            let result = run(options);
+            assert!(
+                result.status.success() && result.stderr.is_empty(),
+                "{result:?}"
+            );
+            assert!(String::from_utf8(result.stdout).unwrap().starts_with(text));
+        }
+        let beyond = run(&["--json", "--search", "old", "--search-offset", "1"]);
+        assert!(beyond.status.success());
+        assert_eq!(beyond.stdout, b"[]\n");
+        assert!(String::from_utf8(beyond.stderr)
+            .unwrap()
+            .contains("--search-offset"));
+        for bad in [&["--since", "2023-02-29"][..], &["--sort", "relevance"]] {
+            let result = run(bad);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty() && !result.stderr.is_empty());
+        }
+        for name in ["cfg", "state", "data"] {
+            assert!(!lab.root.path().join(name).exists(), "{name}");
+        }
+
+        let debug = run(&["--log-level", "debug", "--json"]);
+        assert!(
+            debug.status.success() && debug.stderr.is_empty(),
+            "{debug:?}"
+        );
+        assert_eq!(debug.stdout, b"[]\n");
+        assert!(
+            std::fs::read_to_string(lab.root.path().join("state/opencode-rs/debug.log"))
+                .unwrap()
+                .contains("Local CLI diagnostics enabled")
+        );
+        assert!(!lab.root.path().join("data").exists());
+    }
+    let lab = Lab::new();
+    let alias = lab.offline(&["session", "list", "--format", "json", "--max-count", "1"]);
+    assert!(alias.status.success() && alias.stderr.is_empty());
+    assert_eq!(alias.stdout, b"[]\n");
+    assert!(!lab.root.path().join("state").exists());
+    assert!(!lab.root.path().join("data").exists());
+}
+
+fn assert_listing_unavailable(lab: &Lab) {
+    for command in [
+        &["sessions", "--json"][..],
+        &["session", "list", "--search", "old"],
+    ] {
+        let output = lab.offline(command);
+        assert_eq!(output.status.code(), Some(1), "{command:?} {output:?}");
+        assert!(output.stdout.is_empty());
+        let detail = String::from_utf8(output.stderr).unwrap();
+        assert!(detail.contains("local session history"), "{detail}");
+        assert!(
+            !detail.contains("private") && !detail.contains(&*lab.root.path().to_string_lossy())
+        );
+        assert!(!lab.root.path().join("state").exists());
+    }
+}
+
+#[test]
+fn absent_history_never_substitutes_for_detached_sidecars_or_damaged_stores() {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let lab = Lab::new();
+        let db = database_path(&lab.paths);
+        std::fs::create_dir_all(&lab.paths.data_dir).unwrap();
+        let bad = lab.paths.data_dir.join(format!("opencode.db{suffix}"));
+        std::fs::write(&bad, b"private bytes").unwrap();
+        assert_listing_unavailable(&lab);
+        assert_eq!(std::fs::read(&bad).unwrap(), b"private bytes");
+        assert_eq!(std::fs::read_dir(&lab.paths.data_dir).unwrap().count(), 1);
+        if !suffix.is_empty() {
+            assert!(!db.exists());
+            let source = lab.root.path().join("private.db");
+            drop(SqliteRepository::open(&source).unwrap());
+            std::fs::copy(&source, &db).unwrap();
+            assert_listing_unavailable(&lab);
+            assert_eq!(std::fs::read(&source).unwrap(), std::fs::read(&db).unwrap());
+            assert_eq!(std::fs::read(&bad).unwrap(), b"private bytes");
+            if suffix == "-wal" {
+                let unrelated = [b'x'; 128];
+                std::fs::write(&bad, unrelated).unwrap();
+                assert_listing_unavailable(&lab);
+                assert_eq!(std::fs::read(&bad).unwrap(), unrelated);
+                assert_eq!(std::fs::read(&source).unwrap(), std::fs::read(&db).unwrap());
+            }
+        }
+    }
+    let lab = Lab::new();
+    std::fs::write(lab.root.path().join("data"), b"private").unwrap();
+    assert_listing_unavailable(&lab);
+}
+
+#[cfg(unix)]
+#[test]
+fn absent_history_rejects_redirected_roots_database_or_companions() {
+    use std::os::unix::fs::symlink;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let lab = Lab::new();
+        std::fs::create_dir_all(&lab.paths.data_dir).unwrap();
+        let source = lab.root.path().join("private.db");
+        drop(SqliteRepository::open(&source).unwrap());
+        let data = std::fs::read(&source).unwrap();
+        let bad = lab.paths.data_dir.join(format!("opencode.db{suffix}"));
+        if !suffix.is_empty() {
+            drop(SqliteRepository::open(database_path(&lab.paths)).unwrap());
+        }
+        symlink(&source, &bad).unwrap();
+        assert_listing_unavailable(&lab);
+        assert_eq!(std::fs::read(&source).unwrap(), data);
+        assert!(bad.is_symlink());
+    }
+    let lab = Lab::new();
+    let target = lab.root.path().join("private");
+    symlink(&target, lab.root.path().join("data")).unwrap();
+    assert_listing_unavailable(&lab);
+    assert!(!target.exists());
+    std::fs::create_dir(&target).unwrap();
+    assert_listing_unavailable(&lab);
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+}
+
+#[test]
+fn listing_reads_committed_wal_and_closed_history_without_implicit_logs() {
+    let lab = Lab::new();
+    let path = database_path(&lab.paths);
+    let repo = SqliteRepository::open(&path).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let first = seed(&repo, &key, None);
+    let listed = |id: Uuid, length: usize| {
+        for command in [
+            &["sessions", "--json"][..],
+            &[
+                "session",
+                "list",
+                "--search",
+                "prompt",
+                "--since",
+                "1970-01-01",
+                "--json",
+            ],
+        ] {
+            let result = lab.offline(command);
+            assert!(
+                result.status.success() && result.stderr.is_empty(),
+                "{result:?}"
+            );
+            let rows: Vec<Value> = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(rows.len(), length);
+            assert!(rows.iter().any(|s| s["id"] == json!(id)));
+            assert!(!lab.root.path().join("state").exists());
+        }
+    };
+    listed(first, 1);
+    let second = seed(&repo, &key, None);
+    assert!(
+        lab.paths
+            .data_dir
+            .join("opencode.db-wal")
+            .metadata()
+            .unwrap()
+            .len()
+            > 32
+    );
+    listed(second, 2);
+    drop(repo);
+    listed(second, 2);
+}
+
+#[test]
+fn session_rename_changes_only_title_and_activity_and_returns_a_private_receipt() {
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let workspace = normalize_path(&lab.paths.workspace_root);
+    let id = seed(&db, &workspace, None);
+    let child = seed(&db, &workspace, Some(id));
+    let prior = db.get_session(id).unwrap().unwrap();
+    let child_before = db.get_session(child).unwrap();
+    let transcript = db.load_messages(id).unwrap();
+    let empty = db
+        .create_session(&NewSession::new(&workspace, "other"))
+        .unwrap();
+    let title = format!("🦦  {}", "界".repeat(117));
+    let out = lab.offline(&[
+        "session",
+        "rename",
+        &id.to_string(),
+        "--title",
+        &format!("\u{feff}  {title}　"),
+        "--json",
+    ]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!({"session_id": id, "renamed":true})
+    );
+    let changed = db.get_session(id).unwrap().unwrap();
+    assert!(changed.updated_at > prior.updated_at);
+    assert_eq!(changed.title, title);
+    let mut expected = prior;
+    expected.title = title;
+    expected.updated_at = changed.updated_at;
+    assert_eq!(changed, expected);
+    assert_eq!(db.load_messages(id).unwrap(), transcript);
+    assert_eq!(
+        db.get_session_agent(id).unwrap().as_deref(),
+        Some("reviewer")
+    );
+    assert_eq!(db.get_session(child).unwrap(), child_before);
+    assert_eq!(db.get_session(empty.id).unwrap(), Some(empty.clone()));
+    assert_eq!(db.list_sessions().unwrap().len(), 3);
+    let other = lab.offline(&[
+        "session",
+        "rename",
+        &empty.id.to_string(),
+        "--title",
+        "empty chat private name",
+    ]);
+    assert!(other.status.success() && other.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(other.stdout).unwrap(),
+        format!("Renamed local session {}.\n", empty.id)
+    );
+    assert_eq!(
+        db.get_session(empty.id).unwrap().unwrap().title,
+        "empty chat private name"
+    );
+    assert!(db.load_messages(empty.id).unwrap().is_empty());
+    assert!(db.session_archives().unwrap().is_empty());
+    assert!(!lab.paths.auth_file.exists());
+    assert!(!lab.root.path().join("state").exists());
+}
+
+#[test]
+fn session_rename_requires_an_active_workspace_primary_and_a_safe_different_title() {
+    let lab = Lab::new();
+    let reject = |id: Uuid, title: &str| {
+        let output = lab.offline(&[
+            "session",
+            "rename",
+            &id.to_string(),
+            "--title",
+            title,
+            "--json",
+        ]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !err.contains("private") && !err.contains("reviewer") && !err.contains(&id.to_string())
+        );
+        assert!(!err.contains(&*lab.root.path().to_string_lossy()));
+        assert!(!lab.root.path().join("state").exists());
+        err
+    };
+    let missing = Uuid::new_v4();
+    let missing_error = reject(missing, "private new");
+    assert!(missing_error.contains("active top-level session"));
+    assert!(!lab.root.path().join("data").exists());
+    assert_eq!(
+        lab.offline(&["session", "rename", &missing.to_string()])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert!(!lab.root.path().join("data").exists());
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let workspace = normalize_path(&lab.paths.workspace_root);
+    let active = seed(&db, &workspace, None);
+    let child = seed(&db, &workspace, Some(active));
+    let foreign = seed(&db, "private elsewhere", None);
+    let archived = seed(&db, &workspace, None);
+    db.set_session_archived(archived, true).unwrap();
+    let before = db.list_sessions().unwrap();
+    for id in [missing, child, foreign, archived] {
+        assert_eq!(reject(id, "private new"), missing_error);
+        assert_eq!(reject(id, "private title"), missing_error);
+    }
+    assert!(reject(active, "private title  ").contains("different"));
+    for invalid in [
+        "  ",
+        "\u{feff} Untitled\u{3000}",
+        "private\nname",
+        "private\r",
+        "private\u{2028}line",
+        "private\u{2029}line",
+        "private\u{1b}[2J",
+        &"🦦".repeat(121),
+    ] {
+        assert!(reject(active, invalid).contains("--title"));
+    }
+    assert_eq!(db.list_sessions().unwrap(), before);
+    assert_eq!(db.session_archives().unwrap().get(&archived), Some(&true));
+}
+
+#[test]
+fn session_rename_reports_receipt_failure_without_reverting_the_committed_title() {
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let id = seed(&db, &normalize_path(&lab.paths.workspace_root), None);
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let result = lab
+        .command(&[
+            "session",
+            "rename",
+            &id.to_string(),
+            "--title",
+            "private change",
+            "--json",
+            "--log-level",
+            "debug",
+        ])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let err = String::from_utf8(result.stderr).unwrap();
+    assert!(err.contains("was renamed") && err.contains("session list --full"));
+    assert!(!err.contains("private"));
+    assert_eq!(db.get_session(id).unwrap().unwrap().title, "private change");
+    let log = std::fs::read_to_string(lab.root.path().join("state/opencode-rs/debug.log")).unwrap();
+    assert!(log.contains("Local CLI diagnostics enabled"));
+    assert!(!log.contains("private"));
+}
+
+#[cfg(unix)]
+#[test]
+fn session_rename_never_starts_trusted_mcp_or_worktree_commands() {
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let id = seed(&db, &normalize_path(&lab.paths.workspace_root), None);
+    std::fs::write(
+        &lab.paths.project_config,
+        "[worktree]\nstartup = \"echo startup > marker\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&lab.paths.global_config_dir).unwrap();
+    let marker = lab.root.path().join("mcp-started");
+    std::fs::write(
+        &lab.paths.global_config,
+        format!(
+            r#"[mcp.servers.fixture]
+transport = "stdio"
+command = "/bin/sh"
+args = ["-c", 'printf started > "$1"', "marker", {}]
+"#,
+            serde_json::to_string(&marker).unwrap()
+        ),
+    )
+    .unwrap();
+    let output = lab.offline(&["session", "rename", &id.to_string(), "--title", "offline"]);
+    assert!(output.status.success() && output.stderr.is_empty());
+    assert!(!marker.exists());
+    assert!(!lab.paths.workspace_root.join("marker").exists());
+    assert!(!lab.paths.auth_file.exists());
+}

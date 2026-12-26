@@ -868,6 +868,15 @@
   justify-content: flex-end;
 }
 
+.turn-background-report {
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 /* T55: a steered user message injected into a running turn. The quiet tag sits
    inside the normal user bubble so the transcript reads like any other user
    request while still showing it steered the turn rather than starting one. */
@@ -23609,6 +23618,19 @@ html[data-resolved-scheme='light'] .composer-worktree-switcher.is-worktree-activ
   color: var(--warn-text);
   font-size: 10.5px;
   line-height: 1.4;
+}
+
+.worktree-menu-draft {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.worktree-menu-draft input {
+  flex: none;
+  margin: 0;
 }
 
 .worktree-menu-create {

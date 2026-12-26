@@ -28,6 +28,8 @@ function absolute(value: unknown): value is string {
     !/(?:^|\/)\.{1,2}(?:\/|$)/.test(value);
 }
 
+export { absolute as absoluteCheckoutPath };
+
 function validId(value: unknown) {
   return typeof value === 'string' && value.length <= 200 && /^[0-9:]+-[0-9:]+$/.test(value);
 }

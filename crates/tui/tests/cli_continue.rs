@@ -6084,3 +6084,214 @@ async fn printed_model_ids_reach_the_selected_provider_even_when_a_literal_shado
     direct.shutdown().await;
     bridge.shutdown().await;
 }
+
+#[tokio::test]
+async fn agent_preflight_preserves_input_workspace_session_and_model_error_order_without_a_key() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_models("http://127.0.0.1:9");
+    env.write_global_agent("helper", "---\nmode: primary\n---\nGLOBAL PRIMARY\n");
+    env.write_project_agent("helper", "---\nmode: subagent\n---\nWORKER ONLY\n");
+    let missing = Uuid::new_v4().to_string();
+    for (flags, stage) in [
+        (&[" "][..], "prompt"),
+        (
+            &["test", "--worktree=refused", "--mode", "plan"],
+            "worktree",
+        ),
+        (
+            &["test", "--session", &missing, "--model", "unknown"],
+            "requested session",
+        ),
+        (&["test", "--continue"], "requested session"),
+        (&["test", "--model", "unknown"], "selected model"),
+        (&["test"], "primary agent"),
+        (&["test", "--ephemeral"], "primary agent"),
+        (&["test", "--model", TEST_MODEL], "primary agent"),
+    ] {
+        let args = [
+            &["run", "--format=opencode", "--agent", "private-spelling"][..],
+            flags,
+        ]
+        .concat();
+        let output = env.run_cli(&args, None, None).await;
+        assert_exit(&output, 1, stage);
+        assert!(output.stderr.is_empty(), "{stage}");
+        let stream = stdout_of(&output);
+        assert_eq!(stream.lines().count(), 1);
+        let event: Value = serde_json::from_str(&stream).unwrap();
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["sessionID"], "");
+        assert!(
+            event["error"]["message"].as_str().unwrap().contains(stage),
+            "{event}"
+        );
+        assert!(!stream.contains("private-spelling") && !stream.contains(&missing));
+        assert!(!env.db_path().exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
+    }
+    for command in ["tui", "mini"] {
+        let output = env
+            .run_cli(&[command, "--agent", "absent"], None, None)
+            .await;
+        assert_exit(&output, 1, command);
+        assert!(
+            stderr_of(&output).contains("requires a terminal"),
+            "{output:?}"
+        );
+        assert!(output.stdout.is_empty());
+        assert!(!env.data_home.join("opencode-rs").exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
+    }
+    for (name, error) in [
+        ("helper", "is a subagent"),
+        ("  ", "must not be empty"),
+        ("missing", "unknown agent"),
+    ] {
+        let output = env
+            .run_cli(&["run", "--json", "--agent", name, "hello"], None, None)
+            .await;
+        assert_exit(&output, 1, error);
+        assert!(output.stdout.is_empty());
+        assert!(stderr_of(&output).contains(error), "{output:?}");
+        assert!(!stderr_of(&output).contains("API key"));
+        assert!(!env.data_home.join("opencode-rs").exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_preflight_blocks_mcp_and_session_writes_until_a_real_primary_is_selected() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "primary", "ready")).await;
+    env.write_models(server.base_url());
+    let marker = env.root.path().join("mcp-started");
+    let global = env.config_home.join("opencode-rs/config.toml");
+    std::fs::write(
+        global,
+        format!(
+            r#"[mcp.servers.sentinel]
+transport = "stdio"
+command = "/bin/sh"
+args = ["-c", 'printf started > "$1"', "probe", {}]
+"#,
+            serde_json::to_string(&marker).unwrap()
+        ),
+    )
+    .unwrap();
+    env.write_project_agent(
+        "worker",
+        "---\ndescription: Worker\nmode: subagent\n---\nWORKER\n",
+    );
+    env.write_workspace_file(
+        ".opencode/agent/both.md",
+        "---\ndescription: Dual\nmode: all\n---\nDUAL AGENT\n",
+    );
+
+    for name in ["typo", "worker", " "] {
+        let out = env
+            .run_cli(
+                &["run", "test", "--agent", name, "--json"],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 1, name);
+        assert!(out.stdout.is_empty() && stderr_of(&out).contains("agent"));
+        assert!(!marker.exists());
+        assert!(!env.db_path().exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
+    }
+    let db = env.repository();
+    let source = db
+        .create_session(&NewSession::new(
+            normalize_path(&env.workspace),
+            "removed-model",
+        ))
+        .unwrap();
+    db.set_session_agent(source.id, Some("both")).unwrap();
+    for source_flags in [
+        &["--continue", "--fork"][..],
+        &["--session", &source.id.to_string()],
+    ] {
+        let out = env
+            .run_cli(
+                &[
+                    &[
+                        "run",
+                        "test",
+                        "--agent",
+                        "worker",
+                        "--mode",
+                        "plan",
+                        "--format=opencode",
+                    ][..],
+                    source_flags,
+                ]
+                .concat(),
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 1, "continued agent check");
+        let event: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(event["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("primary agent"));
+        assert!(out.stderr.is_empty());
+        assert!(!marker.exists());
+        assert_eq!(
+            db.list_sessions().unwrap().as_slice(),
+            std::slice::from_ref(&source)
+        );
+        assert_eq!(
+            db.get_session_agent(source.id).unwrap().as_deref(),
+            Some("both")
+        );
+        assert!(db.load_messages(source.id).unwrap().is_empty());
+    }
+    assert_eq!(server.request_count(), 0);
+
+    // Prove the synthetic registration actually launches after a valid
+    // primary selection, including an alias directory and a padded name.
+    let output = env
+        .run_cli(
+            &[
+                "run",
+                "hello",
+                "--agent",
+                "  both  ",
+                "--json",
+                "--title",
+                "Selected",
+                "--log-level",
+                "debug",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "valid primary");
+    assert!(
+        std::fs::read_to_string(env.state_home.join("opencode-rs/debug.log"))
+            .unwrap()
+            .contains("Local CLI diagnostics enabled")
+    );
+    assert_eq!(std::fs::read(&marker).unwrap(), b"started");
+    assert_eq!(server.request_count(), 1);
+    assert!(system_text(&server.recorded_requests()[0].json()).contains("DUAL AGENT"));
+    let created = db
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id != source.id)
+        .unwrap();
+    assert_eq!(
+        db.get_session_agent(created.id).unwrap().as_deref(),
+        Some("both")
+    );
+    server.shutdown().await;
+}

@@ -6,7 +6,12 @@ use crate::tui::completions::{BuiltinCommand, SlashCommandKind};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_core::{background_shells::ShellStatus, PermissionAction, PermissionRequest};
 use ratatui::layout::Size;
-use std::{fmt, sync::Arc, time::Instant};
+use std::{
+    fmt,
+    ops::Range,
+    sync::{Arc, Weak},
+    time::Instant,
+};
 use uuid::Uuid;
 
 pub(in crate::tui) const STALE: &str = "Job changed. Press F5 to refresh before trying again.";
@@ -77,6 +82,21 @@ impl fmt::Debug for Page {
     }
 }
 
+/// Only byte ranges and a weak identity survive invalidation. The cache
+/// cannot keep the text alive when permissions or selection change.
+pub(in crate::tui) struct OutputLayout {
+    pub(in crate::tui) source: Weak<[String]>,
+    pub(in crate::tui) width: usize,
+    pub(in crate::tui) rows: Vec<(usize, Range<usize>)>,
+}
+
+impl PartialEq for OutputLayout {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.source.ptr_eq(&other.source) && self.rows == other.rows
+    }
+}
+impl Eq for OutputLayout {}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Menu {
     pub(in crate::tui) session: Uuid,
@@ -86,6 +106,7 @@ pub struct Menu {
     pub(in crate::tui) pending: Option<Pending>,
     pub(in crate::tui) confirm: Option<Key>,
     pub(in crate::tui) output: Option<Tail>,
+    pub(in crate::tui) layout: Option<Arc<OutputLayout>>,
     pub(in crate::tui) reviewed: Option<Page>,
     pub(in crate::tui) copy_interrupted: bool,
     pub(in crate::tui) screen: Option<Size>,
@@ -116,6 +137,7 @@ impl Menu {
             pending: None,
             confirm: None,
             output: None,
+            layout: None,
             reviewed: None,
             copy_interrupted: false,
             screen: None,

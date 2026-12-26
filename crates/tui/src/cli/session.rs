@@ -3,9 +3,11 @@
 use clap::{Args, Subcommand, ValueEnum};
 use opencode_core::normalize_path;
 use opencode_storage::fork_origin::{read_session_lineage, ForkBoundary};
-use opencode_storage::repository::SqliteRepository;
+use opencode_storage::repository::{SessionRecord, SqliteRepository};
 use serde_json::json;
 use uuid::Uuid;
+
+use crate::worktrees::WorkspaceDirectory;
 
 mod create;
 
@@ -40,6 +42,13 @@ pub struct SessionArgs {
 }
 
 impl SessionArgs {
+    pub(super) fn explicit_log_only(&self) -> bool {
+        matches!(
+            self.operation,
+            Operation::List(_) | Operation::Rename { .. }
+        )
+    }
+
     pub(super) fn creates_session(&self) -> bool {
         matches!(self.operation, Operation::New(_))
     }
@@ -66,6 +75,21 @@ enum Operation {
     /// new active chat is eligible for --continue.
     #[command(visible_alias = "create")]
     New(create::NewArgs),
+    /// Rename an active top-level chat here without sending a prompt.
+    ///
+    /// Updates the chat's activity time, so it can become the next chat
+    /// selected by --continue. No API key is required.
+    Rename {
+        /// Session ID from session list --full.
+        #[arg(value_name = "UUID")]
+        id: Uuid,
+        /// A different one-line title, up to 120 characters.
+        #[arg(long, value_name = "TEXT")]
+        title: String,
+        /// Print only session_id and renamed as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the direct fork source and copies in this workspace.
     Lineage {
         /// UUID of a top-level conversation.
@@ -97,9 +121,25 @@ enum Operation {
     },
 }
 
+pub(super) fn existing_repository(
+    paths: &opencode_integrations::config::ConfigPaths,
+) -> Result<Option<SqliteRepository>, CliError> {
+    let unavailable = || {
+        CliError::Message(
+            "Cannot open local session history. Check the database and its SQLite files.".into(),
+        )
+    };
+    let data = crate::worktrees::checked_user_directory(
+        &std::path::absolute(&paths.data_dir).map_err(|_| unavailable())?,
+    )
+    .map_err(|_| unavailable())?;
+    SqliteRepository::open_existing(data.join(runtime::DB_FILENAME)).map_err(|_| unavailable())
+}
+
 pub(super) async fn command(args: SessionArgs) -> Result<i32, CliError> {
     let (id, yes, json) = match args.operation {
         Operation::New(args) => return create::command(args),
+        Operation::Rename { id, title, json } => return rename_command(id, &title, json),
         Operation::List(args) => {
             let mut options = args.options;
             options.json |= args.format == Some(ListFormat::Json);
@@ -145,6 +185,81 @@ pub(super) async fn command(args: SessionArgs) -> Result<i32, CliError> {
         println!("Deleted local conversation {id} ({deleted} sessions including children).");
     }
     Ok(EXIT_SUCCESS)
+}
+
+fn rename_unavailable() -> CliError {
+    CliError::Message(
+        "Cannot rename this chat. Choose an active top-level session in this workspace and check that it has not changed.".into(),
+    )
+}
+
+fn rename_command(id: Uuid, title: &str, json: bool) -> Result<i32, CliError> {
+    use std::io::{self, Write};
+
+    let title = create::title(title)?;
+    let root = runtime::current_workspace_root().map_err(|_| rename_unavailable())?;
+    let directory = WorkspaceDirectory::open(&root).map_err(|_| rename_unavailable())?;
+    let paths = runtime::config_paths(&root).map_err(|_| rename_unavailable())?;
+    let repo = existing_repository(&paths)?.ok_or_else(rename_unavailable)?;
+    let row = review_rename(&repo, &normalize_path(&root), id)?;
+    if row.title == title {
+        return Err(CliError::Message(
+            "This chat already has that title. Choose a different --title.".into(),
+        ));
+    }
+    if !directory.is_current() {
+        return Err(rename_unavailable());
+    }
+    apply_rename(&repo, &row, &title)?;
+
+    // The change is already committed. Report delivery separately, and
+    // never put either title or the workspace on the output streams.
+    let mut out = io::stdout().lock();
+    let receipt = if json {
+        writeln!(out, "{}", json!({"session_id": id, "renamed": true}))
+    } else {
+        writeln!(out, "Renamed local session {id}.")
+    };
+    receipt.and_then(|()| out.flush()).map_err(|_| {
+        CliError::Message(
+            "The chat was renamed but printing failed. Check session list --full before retrying."
+                .into(),
+        )
+    })?;
+    Ok(EXIT_SUCCESS)
+}
+
+fn review_rename(
+    repo: &SqliteRepository,
+    workspace: &str,
+    id: Uuid,
+) -> Result<SessionRecord, CliError> {
+    // Check visibility before reading a title, including for empty chats.
+    let (_, _, created) = repo
+        .unarchived_session_owners(&[id], false)
+        .map_err(|_| rename_unavailable())?
+        .pop()
+        .filter(|(_, owner, _)| owner == workspace)
+        .ok_or_else(rename_unavailable)?;
+    repo.get_session(id)
+        .map_err(|_| rename_unavailable())?
+        .filter(|row| {
+            row.parent_id.is_none() && row.workspace_path == workspace && row.created_at == created
+        })
+        .ok_or_else(rename_unavailable)
+}
+
+fn apply_rename(
+    repo: &SqliteRepository,
+    expected: &SessionRecord,
+    title: &str,
+) -> Result<(), CliError> {
+    // Recheck identity, previous title and active status in the write
+    // transaction. A later message alone does not invalidate the rename.
+    repo.rename_reviewed_session(expected, title)
+        .map_err(|_| rename_unavailable())?
+        .map(|_| ())
+        .ok_or_else(rename_unavailable)
 }
 
 fn archive_command(args: ArchiveArgs, archived: bool) -> Result<i32, CliError> {
@@ -227,4 +342,57 @@ fn boundary_label(boundary: ForkBoundary, count: u64) -> String {
     };
     let noun = if count == 1 { "message" } else { "messages" };
     format!("{location} · {count} {noun} copied")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencode_core::AgentMode;
+    use opencode_storage::repository::NewSession;
+
+    #[test]
+    fn reviewed_cli_rename_refuses_a_changed_owner_title_mode_model_or_archive_decision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("history.db");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let other = SqliteRepository::open_existing(&path).unwrap().unwrap();
+        for change in ["workspace", "title", "mode", "model", "archive"] {
+            let row = repo
+                .create_session(&NewSession::new("here", "original").with_title("old"))
+                .unwrap();
+            let expected = review_rename(&repo, "here", row.id).unwrap();
+            match change {
+                "workspace" => {
+                    other
+                        .move_session_to_workspace(row.id, "elsewhere")
+                        .unwrap();
+                }
+                "title" => {
+                    other.update_session_title(row.id, "another name").unwrap();
+                }
+                "mode" => {
+                    other.update_session_mode(row.id, AgentMode::Plan).unwrap();
+                }
+                "model" => {
+                    other.update_session_model(row.id, "another model").unwrap();
+                }
+                "archive" => other.set_session_archived(row.id, true).unwrap(),
+                _ => unreachable!(),
+            }
+            let after = other.get_session(row.id).unwrap().unwrap();
+            assert!(
+                apply_rename(&repo, &expected, "replacement").is_err(),
+                "{change}"
+            );
+            assert_eq!(repo.get_session(row.id).unwrap(), Some(after));
+            assert_eq!(
+                repo.session_archives()
+                    .unwrap()
+                    .get(&row.id)
+                    .copied()
+                    .unwrap_or(false),
+                change == "archive"
+            );
+        }
+    }
 }

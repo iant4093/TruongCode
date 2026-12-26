@@ -38,6 +38,7 @@ import {
   X,
 } from 'lucide-react';
 import type { McpAppLink } from '../contract';
+import { reportLabel } from '../lib/backgroundReport';
 import { ImageThumbnail } from './ImageThumbnail';
 import { formatImageSize } from '../lib/attachments';
 import { recordingKind, recordingLabel } from '../lib/recordings';
@@ -496,6 +497,7 @@ function TurnCardImpl({
   const waiting =
     streaming &&
     !steeringPending &&
+    !turn.request?.report &&
     turn.blocks.length === 0 &&
     turn.tools.length === 0 &&
     turn.notices.length === 0;
@@ -599,6 +601,10 @@ function TurnCardImpl({
     if (event.defaultPrevented || chipMenu(event)) return;
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
+    if (target.closest('.turn-background-report')) {
+      event.preventDefault();
+      return;
+    }
     if (
       target.closest('button, a[href], input, textarea, select, [contenteditable="true"]') &&
       !target.closest('.turn-request-row .turn-attachments button')
@@ -736,6 +742,7 @@ function TurnCardImpl({
   const copyTitle =
     copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy response';
   const request = turn.request;
+  const report = request?.report;
   const prompt = (text: string, folded = false) => (
     <UserMessageText text={text} finding={revealPrompts} sessionLinks={sessionLinks}
       onOpenLink={!folded && !history && request?.id && !turn.steerPending && request.text === text && navigation?.openPromptLink
@@ -760,16 +767,21 @@ function TurnCardImpl({
       className={`turn${streaming ? ' is-streaming' : ''}`}
       data-turn-id={turn.id}
       aria-label={loadedPosition}
-      data-prompt-turn={turn.request && !turn.steerPending ? '' : undefined}
+      data-prompt-turn={turn.request && !report && !turn.steerPending ? '' : undefined}
       aria-current={navigationTarget ? 'true' : undefined}
       onContextMenu={handleTurnContextMenu}
       onKeyDown={handleChipKey}
     >
-      {navigationTarget && turn.request && (
+      {navigationTarget && turn.request && !report && (
         <span role="heading" aria-level={3} aria-label={loadedPosition}
           className="sr-only" data-prompt-focus="" tabIndex={-1} />
       )}
-      {turn.request && (
+      {report ? (
+        <div className="turn-background-report" data-quote-ignore="true">
+          <span className="sr-only">Background report. </span>
+          {reportLabel(report, detail.timelineNotices === 'hidden' || detail.timelineShell === 'hidden')}
+        </div>
+      ) : turn.request && (
         <div className="turn-request-row">
           <div
             className={`turn-bubble${
@@ -852,7 +864,7 @@ function TurnCardImpl({
           </div>
         ) : (
           <ImageGallery owner={galleryOwner} fallback={composerFallback}>
-            {turn.blocks.length === 0 && turn.tools.length === 0 && (
+            {!report && turn.blocks.length === 0 && turn.tools.length === 0 && (
               <p className="muted turn-empty">No response content was recorded for this turn.</p>
             )}
             <div

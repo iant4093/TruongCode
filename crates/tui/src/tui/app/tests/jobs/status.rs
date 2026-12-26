@@ -192,3 +192,126 @@ async fn same_count_replacements_drag_denial_and_stale_frames_never_reuse_a_shel
     }
     server.shutdown();
 }
+
+fn tab(host: &mut Host, label: &str, width: u16, height: u16) -> Option<(u16, u16)> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|f| render::draw_interactive(f, &mut host.state))
+        .unwrap();
+    let b = terminal.backend().buffer();
+    for y in 1..height {
+        for x in 0..width.saturating_sub(label.len() as u16) {
+            if label.chars().enumerate().all(|(i, c)| {
+                let cell = &b[(x + i as u16, y)];
+                cell.symbol() == c.to_string() && cell.modifier.contains(Modifier::UNDERLINED)
+            }) {
+                return Some((x, y));
+            }
+        }
+    }
+    None
+}
+
+async fn point(host: &mut Host, kind: MouseEventKind, (column, row): (u16, u16)) {
+    host.handle_terminal_event(Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn activity_tab_click_switches_only_between_visible_lists_in_both_layouts() {
+    let server = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&server.base_url);
+        fixture.write_global_config(ALLOW);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(4);
+        host.state.composer.set_text("still mine");
+        let entry = register(host.session_id, host.runtime.workspace_root.clone());
+        entry.append_output(b"PRIVATE_OUTPUT\n");
+        assert!(host.sync_shell_activity());
+        let x = hit(&mut host, "1 shell");
+        host.handle_terminal_event(event(Down(Left), x)).await;
+        host.handle_terminal_event(event(Up(Left), x)).await;
+        settle(&mut host).await;
+        let worker_tab = tab(&mut host, "Workers", 104, 26).unwrap();
+        assert!(tab(&mut host, "Jobs", 104, 26).is_none());
+        point(&mut host, Down(Left), worker_tab).await;
+        assert!(matches!(host.state.overlay, Overlay::Jobs(_)));
+        assert_eq!(tab(&mut host, "Workers", 104, 26), Some(worker_tab));
+        point(&mut host, Up(Left), worker_tab).await;
+        assert!(screen(&mut host).contains("No active workers"));
+        let jobs_tab = tab(&mut host, "Jobs", 64, 14).unwrap();
+        point(&mut host, Down(Left), jobs_tab).await;
+        point(&mut host, Up(Left), jobs_tab).await;
+        settle(&mut host).await;
+        let shown = screen(&mut host);
+        assert!(shown.contains(entry.id()) && !shown.contains("PRIVATE_OUTPUT"));
+        key(&mut host, KeyCode::Enter).await;
+        settle(&mut host).await;
+        assert!(tab(&mut host, "Workers", 104, 26).is_none());
+        point(&mut host, Down(Left), worker_tab).await;
+        point(&mut host, Up(Left), worker_tab).await;
+        assert!(panel(&host).output.is_some());
+        key(&mut host, KeyCode::Esc).await;
+        screen(&mut host);
+        ctrl(&mut host, 'd').await;
+        assert!(panel(&host).confirm.is_some());
+        assert!(tab(&mut host, "Workers", 104, 26).is_none());
+        assert_eq!(host.state.composer.text(), "still mine");
+        assert!(entry.kill_reason().is_none() && !entry.notice_claimed());
+        finish(&entry);
+    }
+    assert!(server.turn_requests().is_empty());
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn activity_tab_stale_drag_resize_or_blur_never_bypass_fresh_shell_approval() {
+    let server = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&server.base_url);
+    fixture.write_global_config("auto_resume=false\n[permissions]\nshell=\"ask\"\n");
+    let mut host = test_host(&fixture).await;
+    key(&mut host, KeyCode::Down).await;
+    let clean = screen(&mut host);
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    assert_eq!(clean, screen(&mut host));
+    let pos = tab(&mut host, "Jobs", 104, 26).unwrap();
+    for interruption in [MouseEventKind::Drag(Left), MouseEventKind::Moved] {
+        point(&mut host, Down(Left), pos).await;
+        point(&mut host, interruption, pos).await;
+        point(&mut host, Up(Left), pos).await;
+        assert!(matches!(host.state.overlay, Overlay::Workers(_)));
+        assert_eq!(tab(&mut host, "Jobs", 104, 26), Some(pos));
+    }
+    point(&mut host, Down(Left), pos).await;
+    assert!(tab(&mut host, "Jobs", 63, 13).is_none());
+    tab(&mut host, "Jobs", 104, 26).unwrap();
+    point(&mut host, Up(Left), pos).await;
+    point(&mut host, Down(Left), pos).await;
+    host.handle_terminal_event(Event::FocusLost).await;
+    assert!(tab(&mut host, "Jobs", 104, 26).is_none());
+    host.handle_terminal_event(Event::FocusGained).await;
+    tab(&mut host, "Jobs", 104, 26).unwrap();
+    point(&mut host, Up(Left), pos).await;
+    point(&mut host, Down(Left), pos).await;
+    host.state.transcript_epoch += 1;
+    point(&mut host, Up(Left), pos).await;
+    assert!(host.job_review.is_none() && host.state.pending_permission.is_none());
+    assert!(matches!(host.state.overlay, Overlay::Workers(_)));
+    assert_eq!(tab(&mut host, "Jobs", 104, 26), Some(pos));
+    point(&mut host, Down(Left), pos).await;
+    point(&mut host, Up(Left), pos).await;
+    consent(&mut host, "bash_output list", 'y').await;
+    consent(&mut host, &format!("bash_output {}", entry.id()), 'y').await;
+    settle(&mut host).await;
+    assert!(screen(&mut host).contains(entry.id()));
+    assert!(entry.kill_reason().is_none() && !entry.notice_claimed());
+    assert!(server.turn_requests().is_empty());
+    finish(&entry);
+    server.shutdown();
+}

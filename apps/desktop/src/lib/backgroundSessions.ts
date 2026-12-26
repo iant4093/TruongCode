@@ -248,6 +248,7 @@ function indexLiveTurns(
   for (let i = live.length - 1; i >= 0; i--) {
     const turn = live[i];
     const request = turn.request;
+    if (used[i] || request?.report) continue;
     if (request && isPendingLocalRequest(request)) {
       // This turn has no persisted ID yet and the placeholder prompt does
       // not include the upload. Exclude it from all loose text/ID matches.
@@ -301,6 +302,36 @@ function indexLiveTurns(
     }
     const request = turn.request;
     return request ? first((request.steered ? steers : prompts).get(request.text)) : -1;
+  };
+}
+
+/** Report text is deliberately empty. It must not collide with a pending
+ * image prompt or supply a fallback identity. Prefer the restored row on
+ * conflicting or repeated IDs and discard stale cache extras for that ID. */
+function matchReports(saved: readonly TurnView[], live: readonly TurnView[], used: Uint8Array) {
+  const owners = new Map<string, { saved?: TurnView | null; live?: number | null }>();
+  for (const turns of [saved, live]) {
+    for (const { request } of turns) {
+      if (request?.report && request.id) owners.set(request.id, {});
+    }
+  }
+  if (!owners.size) return;
+  for (const turn of saved) {
+    const entry = turn.request?.id && owners.get(turn.request.id);
+    if (entry) entry.saved = entry.saved === undefined ? turn : null;
+  }
+  for (let i = 0; i < live.length; i++) {
+    const request = live[i].request;
+    const entry = request?.id && owners.get(request.id);
+    if (!entry || entry.saved === undefined) continue;
+    used[i] = 1;
+    entry.live = entry.live === undefined ? i : null;
+  }
+  return (turn: TurnView) => {
+    const entry = turn.request?.id && owners.get(turn.request.id);
+    if (!entry) return undefined;
+    return entry.saved === turn && turn.request?.report && entry.live != null &&
+      live[entry.live].request?.report && live[entry.live].id === turn.id ? entry.live : -1;
   };
 }
 
@@ -472,12 +503,14 @@ export function mergeLiveTurns(
   const persistedCompactions = compactionSummariesOf(persistedMessages);
   const calls = indexToolCalls(persistedTurns, live.turns);
   const usedLive = new Uint8Array(live.turns.length);
+  const reportMatch = matchReports(persistedTurns, live.turns, usedLive);
   const matchLiveTurn = indexLiveTurns(live.turns, usedLive, persistedMessages, live.activeSessionId);
   let streamingTurnId: string | null = null;
   const turns: TurnView[] = [];
 
   for (const persisted of persistedTurns) {
-    const liveIndex = matchLiveTurn(persisted, turns.length);
+    const liveIndex = reportMatch?.(persisted) ??
+      (persisted.request?.report ? -1 : matchLiveTurn(persisted, turns.length));
     if (liveIndex < 0) {
       turns.push(persisted);
       continue;

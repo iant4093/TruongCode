@@ -991,28 +991,34 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
 
 // Both projections must agree on visible definitions. Never form a new
 // Markdown token by deleting a control from an untrusted label or URL.
-fn document(text: &str, source: bool) -> std::borrow::Cow<'_, str> {
+fn document(text: &str, source: bool, live: bool) -> (std::borrow::Cow<'_, str>, bool) {
     use std::borrow::Cow;
     let control = |ch: char| ch.is_control() && ch != '\n';
-    let clean = if text.chars().any(control) {
+    let has_control = text.chars().any(control);
+    let preview = live && !has_control;
+    let clean = if has_control {
         Cow::Owned(sanitize(text))
     } else {
         Cow::Borrowed(text)
     };
     if !source && clean.contains("]:") && text.split("\r\n").all(|s| !s.chars().any(control)) {
         if let Some(resolved) = references::resolve(&clean) {
-            return Cow::Owned(resolved);
+            return (Cow::Owned(resolved), preview);
         }
     }
-    clean
+    (clean, preview)
 }
 
 /// Plain text visible in normal Markdown mode. Reuse the renderer's
 /// parsing for inline styles, link labels and fenced blocks. Fence
 /// metadata is never rendered except for the displayed language.
 pub(super) fn search_text(text: &str, source: bool) -> std::borrow::Cow<'_, str> {
+    search_projection(text, source, false)
+}
+
+pub(super) fn search_projection(text: &str, source: bool, live: bool) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
-    let clean = document(text, source);
+    let (clean, preview) = document(text, source, live);
     let inline = |text: &str| {
         text.contains(['*', '`', '$', '\\']) || text.contains("~~") || text.contains("](")
     };
@@ -1049,7 +1055,7 @@ pub(super) fn search_text(text: &str, source: bool) -> std::borrow::Cow<'_, str>
             shown.push_str(&diagram.text());
             continue;
         }
-        if let Some(display) = math::display(trimmed, &mut lines) {
+        if let Some(display) = math::display(trimmed, &mut lines, preview) {
             shown.push_str(&display);
             continue;
         }
@@ -1103,7 +1109,17 @@ pub(super) fn render_markdown_with(
     theme: &Theme,
     diff_wrap: DiffWrap,
 ) -> Vec<Line<'static>> {
-    let clean = document(text, false);
+    render_projection(text, width, theme, diff_wrap, false)
+}
+
+pub(super) fn render_projection(
+    text: &str,
+    width: usize,
+    theme: &Theme,
+    diff_wrap: DiffWrap,
+    live: bool,
+) -> Vec<Line<'static>> {
+    let (clean, preview) = document(text, false, live);
     let width = width.max(1);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut in_fence = false;
@@ -1139,7 +1155,7 @@ pub(super) fn render_markdown_with(
             previous_blank = false;
             continue;
         }
-        if let Some(display) = math::display(trimmed, &mut lines) {
+        if let Some(display) = math::display(trimmed, &mut lines, preview) {
             let line = Line::styled(display, Style::new().fg(theme.secondary));
             if width >= 8 {
                 let bar = [Span::styled("│ ", Style::new().fg(theme.border_focus))];

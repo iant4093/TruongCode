@@ -725,6 +725,8 @@ describe('Git draft workspace commands', () => {
   const field = (name: string) => menu()!.querySelector<HTMLElement>('[name="worktree-' + name + '"]')!;
   const row = (name: string) => container.querySelector<HTMLElement>('.palette-command-row[aria-label="' + name + '…"]');
   const create = () => menu()!.querySelector<HTMLButtonElement>('.worktree-menu-create')!;
+  const optIn = () => menu()?.querySelector<HTMLInputElement>('.worktree-menu-draft input');
+  const draftOffer = () => container.querySelector<HTMLElement>('[data-worktree-draft]');
   const location = { key: 'o', code: 'KeyO', ctrlKey: true, altKey: true };
   const branch = { key: 'B', code: 'KeyB', ctrlKey: true, altKey: true, shiftKey: true };
   const palette = { key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true };
@@ -816,6 +818,7 @@ describe('Git draft workspace commands', () => {
     await mount();
     await type('Alpha only');
     await prepare();
+    expect(optIn()?.checked).toBe(false);
     noWrites();
     await act(async () => create().click());
     expect(calls('create_worktree')).toEqual([['create_worktree', { expectedWorkspace: alpha, name: 'ticket', base: 'release' }]]);
@@ -824,8 +827,157 @@ describe('Git draft workspace commands', () => {
       { path: created.worktree.path, expectedWorkspace: alpha, reviewId: createdReview }]]);
     expect(input().value).toBe('');
     expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe('Alpha only');
+    expect(draftOffer()).toBeNull();
     expectNoSideEffects();
   });
+
+  const plain = '  Fix the sorting issue.\nKeep 日本語 labels.  ';
+  async function askForDraft() {
+    await mount();
+    await type(plain);
+    await prepare();
+    expect(optIn()?.disabled).toBe(false);
+    await act(async () => optIn()!.click());
+    expect(optIn()?.checked).toBe(true);
+    noWrites();
+    await act(async () => create().click());
+  }
+
+  it('copies only plain text on explicit acceptance after a successful creation and checkout', async () => {
+    git();
+    displayed = pending(alpha, { model_id: 'special', base_model_id: 'special' });
+    await askForDraft();
+    expect(input().value).toBe('');
+    expect(draftAt(loadWorkspaceDrafts(), created.worktree.path)).toBeUndefined();
+    expect(draftOffer()?.textContent).toContain('Copy draft');
+    expect(draftOffer()?.textContent).not.toContain('sorting');
+    await click('[data-worktree-draft] .button');
+    expect(input().value).toBe(plain);
+    expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe(plain);
+    expect(draftAt(loadWorkspaceDrafts(), alpha)?.choice?.modelId).toBe('special');
+    // The ordinary draft saver attaches the destination model, never the source model.
+    expect(draftAt(loadWorkspaceDrafts(), created.worktree.path)).toEqual({
+      workspace: created.worktree.path, text: plain,
+      choice: { modelId: 'base', baselineModelId: 'base', agent: 'build' },
+    });
+    expect(draftOffer()).toBeNull();
+    expectNoSideEffects();
+  });
+
+  it('accepts the first new checkout only after native issues its review ticket', async () => {
+    const list = inventory();
+    list.worktrees = [list.worktrees[0]];
+    delete list.review_id;
+    git(list);
+    await askForDraft();
+    expect(calls('open_worktree')).toEqual([['open_worktree',
+      { path: created.worktree.path, expectedWorkspace: alpha, reviewId: createdReview }]]);
+    expect(draftOffer()?.textContent).toContain('Copy draft');
+    expect(input().value).toBe('');
+    expectNoSideEffects();
+  });
+
+  it('invalidates the optional draft choice on name and branch changes', async () => {
+    git();
+    await mount();
+    await type(plain);
+    await prepare();
+    await act(async () => optIn()!.click());
+    expect(optIn()?.checked).toBe(true);
+    for (const name of ['other', 'ticket']) {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field('name'), name);
+        field('name').dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(optIn()?.checked).toBe(false);
+    }
+    await act(async () => optIn()!.click());
+    await act(async () => {
+      (field('base') as HTMLSelectElement).value = 'main';
+      field('base').dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(optIn()?.checked).toBe(false);
+    noWrites();
+  });
+
+  it.each(['dismiss', 'escape', 'blur', 'storage', 'edit', 'permission', 'remount'])(
+    'retires a draft suggestion permanently after %s', async (reason) => {
+      git();
+      await askForDraft();
+      const button = draftOffer()!.querySelector<HTMLButtonElement>('.button')!;
+      if (reason === 'dismiss') await click('[data-worktree-draft] .icon-button');
+      if (reason === 'escape') await key({ key: 'Escape' }, button);
+      if (reason === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
+      if (reason === 'storage') await act(async () => {
+        window.dispatchEvent(new StorageEvent('storage', { key: WORKSPACE_DRAFTS_KEY }));
+      });
+      if (reason === 'edit') {
+        await type('Replace');
+        await type('');
+      }
+      if (reason === 'permission') await act(async () => {
+        bridge.agent!({ payload: { type: 'permission_requested', request: {
+          id: 'ask', session_id: SESSION_ID, action: 'read', target: 'Review permission first',
+        } } });
+      });
+      if (reason === 'remount') {
+        await act(async () => root.unmount());
+        root = createRoot(container);
+        await mount();
+      }
+      expect(draftOffer()).toBeNull();
+      await act(async () => button.click());
+      expect(input().value).toBe('');
+      expect(draftAt(loadWorkspaceDrafts(), created.worktree.path)).toBeUndefined();
+      expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe(plain);
+      expectNoSideEffects();
+    },
+  );
+
+  it('keeps a pre-existing destination draft intact', async () => {
+    saveWorkspaceDrafts({ entries: [{ workspace: created.worktree.path, text: 'Existing text' }] });
+    git();
+    await askForDraft();
+    expect(draftOffer()).toBeNull();
+    expect(input().value).toBe('Existing text');
+    expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe(plain);
+    expectNoSideEffects();
+  });
+
+  it.each(['source', 'destination'])('refuses a changed %s draft on disk without a storage event', async (where) => {
+    git();
+    await askForDraft();
+    const book = loadWorkspaceDrafts();
+    if (where === 'source') book.entries[0].text = 'Changed';
+    else book.entries.push({ workspace: created.worktree.path, text: 'Other chat' });
+    expect(saveWorkspaceDrafts(book)).toBe(true);
+    await click('[data-worktree-draft] .button');
+    expect(draftOffer()).toBeNull();
+    expect(input().value).toBe('');
+    expect(loadWorkspaceDrafts()).toEqual(book);
+    expectNoSideEffects();
+  });
+
+  it.each(['startup', 'settings', 'replacement', 'interrupted'])(
+    'does not copy after a changed or failed %s during creation', async (why) => {
+      const list = inventory();
+      const host = git(list);
+      host.create.mockImplementationOnce(async () => {
+        list.worktrees.push(why === 'replacement' ? { ...created.worktree, head: 'changed' } : created.worktree);
+        list.review_id = createdReview;
+        if (why === 'settings') host.settings.mockResolvedValue({ startup: 'changed', config_path: alpha + '/opencode.toml' });
+        if (why === 'interrupted') window.dispatchEvent(new Event('blur'));
+        return why === 'startup' ? {
+          ...created, startup: { ...created.startup, status: 'failed', exit_code: 1 },
+        } : created;
+      });
+      await askForDraft();
+      expect(draftOffer()).toBeNull();
+      expect(draftAt(loadWorkspaceDrafts(), created.worktree.path)).toBeUndefined();
+      expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe(plain);
+      expectNoSideEffects();
+    },
+  );
 
   it('does not open a checkout after the user dismisses a pending creation', async () => {
     const list = inventory();

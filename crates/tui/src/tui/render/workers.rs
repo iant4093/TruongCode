@@ -92,7 +92,7 @@ fn detail_lines(
     lines
 }
 
-fn rect(area: Rect) -> Option<Rect> {
+pub(super) fn rect(area: Rect) -> Option<Rect> {
     (area.width >= 64 && area.height >= 14).then(|| {
         centered_rect(
             area,

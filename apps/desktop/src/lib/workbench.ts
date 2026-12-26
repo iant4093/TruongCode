@@ -57,6 +57,7 @@ import {
   type TurnView,
   projectToolResult,
 } from './ledger';
+import { backgroundReport } from './backgroundReport';
 import { trackPendingContext } from './localContextHistory';
 import { activeAgentLabel } from './toolSummary';
 import { permissionActionLabel, permissionDecisionLabel } from './permission';
@@ -1465,6 +1466,11 @@ function applySteerInjected(
   now: number,
 ): WorkbenchState {
   const id = `turn-${event.message_id}`;
+  const report = backgroundReport(event.text);
+  const received = {
+    id: event.message_id, text: report ? '' : event.text, createdAt: now, steered: true,
+    ...(report && { report }),
+  };
   const existing = state.turns.findIndex(
     (turn) => turn.id === id || turn.request?.id === event.message_id,
   );
@@ -1472,6 +1478,10 @@ function applySteerInjected(
   let targetId: string;
   if (existing >= 0) {
     const current = state.turns[existing];
+    // Never replace an unrelated prompt (or reinterpret an observation)
+    // solely because a late event repeated its message id.
+    if (current.request && !!current.request.report !== !!report &&
+        !(current.steerPending && report && current.request.text === event.text)) return state;
     targetId = current.id;
     turns = state.turns.map((turn, index) =>
       index === existing
@@ -1479,9 +1489,9 @@ function applySteerInjected(
             ...turn,
             steerPending: false,
             status: 'streaming' as const,
-            request: turn.request
+            request: turn.request && (!report || turn.request.report)
               ? { ...turn.request, steered: true }
-              : { id: event.message_id, text: event.text, createdAt: now, steered: true },
+              : received,
           }
         : turn,
     );
@@ -1489,11 +1499,7 @@ function applySteerInjected(
     targetId = id;
     turns = [
       ...state.turns,
-      createTurn(
-        id,
-        { id: event.message_id, text: event.text, createdAt: now, steered: true },
-        now,
-      ),
+      createTurn(id, received, now),
     ];
   }
   const current = runningSessionIdsOf(state);
@@ -1509,7 +1515,7 @@ function applySteerInjected(
     runningSessionIds,
     runningSessionId: state.activeSessionId ?? legacyRunningId(runningSessionIds, null, false),
     streamingTurnId: targetId,
-    announcement: 'Steered the running turn.',
+    announcement: report?.label ?? 'Steered the running turn.',
   };
 }
 

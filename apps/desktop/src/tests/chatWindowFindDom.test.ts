@@ -51,6 +51,23 @@ afterEach(() => {
 });
 
 const mount = () => act(async () => root.render(createElement(ChatWindow)));
+it('keeps detached reports quiet, out of prompt navigation and free of raw Find matches', async () => {
+  const messages = [
+    { ...data.messages[0], text: '<background-result shell_id="sh_01234567" status="killed" signal="15">\nprivate text\n</background-result>' },
+    { ...data.messages[1], text: 'A literal <background-result> example' },
+  ];
+  invoke.mockResolvedValue({ ...data, messages });
+  await mount();
+  expect(get('.turn-background-report').textContent).toContain('Shell cancelled · signal 15');
+  expect(host.querySelector('[data-prompt-turn]')).toBeNull();
+  expect(host.innerHTML).not.toMatch(/private text|sh_01234567/);
+  expect(chatMatches(messages, 'private').total).toBe(0);
+  expect(chatMatches(messages, 'background-result').total).toBe(1);
+  await refresh({ ...data, messages: [{ ...messages[0], clipped: true, text: '<background-result id=private' }] });
+  expect(get('.turn-background-report').textContent).toContain('Shell report');
+  expect(host.innerHTML).not.toContain('private');
+});
+
 async function refresh(snapshot: ChatWindowSnapshot) {
   invoke.mockResolvedValueOnce(snapshot);
   await act(async () => { window.dispatchEvent(new Event('focus')); });

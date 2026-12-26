@@ -35,7 +35,7 @@ fn error(message: &str) -> CliError {
     CliError::Message(message.to_owned())
 }
 
-fn title(raw: &str) -> Result<String, CliError> {
+pub(super) fn title(raw: &str) -> Result<String, CliError> {
     if raw
         .chars()
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))

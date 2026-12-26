@@ -42,7 +42,7 @@ export const REWOUND_TOAST = 'Rewound to this message.';
 export function turnAnchorMessageId(
   turn: Pick<TurnView, 'request' | 'blocks' | 'tools'>,
 ): string | null {
-  const requestId = turn.request?.id;
+  const requestId = turn.request?.report ? null : turn.request?.id;
   if (typeof requestId === 'string' && requestId.length > 0) return requestId;
   for (const block of turn.blocks) {
     if (block.kind === 'compaction') continue;

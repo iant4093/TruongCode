@@ -54,6 +54,7 @@ use crate::tui::theme::Theme;
 
 mod approvals;
 mod aside;
+pub(super) mod background_report;
 mod checkout;
 pub(super) mod credentials;
 mod diagnostics;
@@ -895,7 +896,7 @@ fn draw_chat(
             state.bind_directory(frame.area().as_size(), hit, prior_directory);
         }
         let links = modals.status.activity;
-        if modals.status.latest.is_some() || links.workers.is_some() || links.shells.is_some() {
+        if modals.status.latest.is_some() || links != super::display::ActivityLinks::default() {
             state.bind_latest(
                 frame.area().as_size(),
                 modals.status.latest.unwrap_or_default(),
@@ -1181,6 +1182,9 @@ fn draw_frame(
     modals.tabs = tabs;
     modals.animated_tabs = animated_tabs;
     modals.status = status;
+    if interactive {
+        modals.status.activity.switch = activity_tabs(frame, area, state, &theme);
+    }
     modals.queue_labels = queue_labels;
     modals.composer_targets = composer_targets;
     modals.background_hint = background_hint;
@@ -1191,6 +1195,45 @@ fn draw_frame(
 // ---------------------------------------------------------------------------
 // Status rail
 // ---------------------------------------------------------------------------
+
+/// The right side of the list border is free at the minimum size shared
+/// by both dialogs. Only the inactive tab is a target, never a row or a
+/// confirmation. A permission dialog suppresses both labels.
+fn activity_tabs(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> Option<(Rect, BuiltinCommand)> {
+    let destination = state.activity_tab()?;
+    let workers = workers::rect(area)?;
+    let jobs = jobs::geometry(area)?;
+    let rect = match destination {
+        BuiltinCommand::Jobs => workers,
+        BuiltinCommand::Workers => jobs,
+        _ => return None,
+    };
+    let active = Style::new()
+        .fg(theme.accent)
+        .bg(theme.surface)
+        .add_modifier(Modifier::BOLD);
+    let link = Style::new()
+        .fg(theme.accent_soft)
+        .bg(theme.surface)
+        .add_modifier(Modifier::UNDERLINED);
+    let workers = Rect::new(rect.right() - 16, rect.y, 7, 1);
+    let jobs = Rect::new(rect.right() - 6, rect.y, 4, 1);
+    let to_jobs = destination == BuiltinCommand::Jobs;
+    frame.render_widget(
+        Span::styled("Workers", if to_jobs { active } else { link }),
+        workers,
+    );
+    frame.render_widget(
+        Span::styled("Jobs", if to_jobs { link } else { active }),
+        jobs,
+    );
+    Some((if to_jobs { jobs } else { workers }, destination))
+}
 
 fn workspace_label(name: &str) -> String {
     name.replace(|c:char|c.is_control() || matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}' | '\u{feff}'), " ")
@@ -1948,11 +1991,49 @@ pub(super) fn message_body(
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
+    projected_body(state, text, width, theme, false)
+}
+
+fn projected_body(
+    state: &AppState,
+    text: &str,
+    width: usize,
+    theme: &Theme,
+    live: bool,
+) -> Vec<Line<'static>> {
     if state.view.markdown_source {
         render_text_block(text, width, theme.base(), &[])
     } else {
-        render_markdown_with(text, width, theme, state.view.diff_wrap)
+        markdown::render_projection(text, width, theme, state.view.diff_wrap, live)
     }
+}
+
+fn streaming_reply(state: &AppState, index: usize) -> bool {
+    state.busy
+        && state.transcript.len().checked_sub(1) == Some(index)
+        && matches!(
+            state.transcript.get(index),
+            Some(TranscriptEntry::Assistant { message_id, .. })
+                if state.stream_assistant == Some(*message_id)
+        )
+}
+
+fn assistant_body(
+    state: &AppState,
+    index: usize,
+    text: &str,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let streaming = streaming_reply(state, index);
+    let mut body = projected_body(state, text, width, theme, streaming && !state.cancelling);
+    if streaming {
+        if body.last().is_some_and(|line| line.width() >= width) {
+            body.push(Line::default());
+        }
+        append_cursor(&mut body, theme.accent);
+    }
+    body
 }
 
 /// Style only a visible thought. Use the same inert Markdown or source
@@ -2064,12 +2145,32 @@ pub(super) fn search_body<'a>(
     width: usize,
     summary: Option<usize>,
 ) -> std::borrow::Cow<'a, str> {
+    search_projection(state, text, width, summary, false)
+}
+
+pub(super) fn search_reply<'a>(
+    state: &AppState,
+    index: usize,
+    text: &'a str,
+    width: usize,
+) -> std::borrow::Cow<'a, str> {
+    let live = streaming_reply(state, index) && !state.cancelling;
+    search_projection(state, text, width, None, live)
+}
+
+fn search_projection<'a>(
+    state: &AppState,
+    text: &'a str,
+    width: usize,
+    summary: Option<usize>,
+    live: bool,
+) -> std::borrow::Cow<'a, str> {
     let preview = summary.is_some_and(|index| state.summary_preview(index));
     let clipped_diff = !state.view.markdown_source
         && state.view.diff_wrap == super::display::DiffWrap::Off
         && (text.contains("```") || text.contains("~~~"));
     if !preview && !clipped_diff {
-        return markdown::search_text(text, state.view.markdown_source);
+        return markdown::search_projection(text, state.view.markdown_source, live);
     }
     let width = if summary.is_none() && state.mini_replay.is_some() {
         width.saturating_sub(2).max(1)
@@ -2077,9 +2178,9 @@ pub(super) fn search_body<'a>(
         width
     };
     let theme = Theme::default();
-    let body = message_body(state, text, width, &theme);
+    let body = projected_body(state, text, width, &theme, live);
     if !clipped_diff && body.len() <= MAX_COMPACTION_LINES {
-        return markdown::search_text(text, state.view.markdown_source);
+        return markdown::search_projection(text, state.view.markdown_source, live);
     }
     let limit = if preview {
         MAX_COMPACTION_LINES
@@ -2133,7 +2234,6 @@ fn transcript_layout(
     let total_entries = state.transcript.len();
     let quiet = state.quiet_mini();
     let hidden = quiet.then(|| super::mini::quiet::hidden(state, 0, total_entries));
-    let body_lines = |text: &str, width| message_body(state, text, width, theme);
     let mut index = 0;
     while index < total_entries {
         let compact = state.mini_replay.is_some();
@@ -2212,6 +2312,18 @@ fn transcript_layout(
         starts.push(out.len());
         index += 1;
         match entry {
+            TranscriptEntry::User { text }
+                if opencode_core::agent::starts_with_background_result(text) =>
+            {
+                let report =
+                    background_report::describe(text, quiet || state.view.hide_tool_details);
+                out.extend(render_text_block(
+                    &report.label,
+                    width,
+                    report.style(theme),
+                    &[Span::styled("↳ ", theme.muted_style())],
+                ));
+            }
             TranscriptEntry::User { text } if state.prompt_folded(entry_index) => {
                 let prefix = if compact { "› " } else { "▌ you · " };
                 let hint = format!(
@@ -2231,11 +2343,14 @@ fn transcript_layout(
             TranscriptEntry::Assistant { message_id, .. }
                 if hidden.as_ref().is_some_and(|ids| ids.contains(message_id)) => {}
             TranscriptEntry::Reasoning { .. } if quiet => {}
-            TranscriptEntry::Assistant { message_id, text } if compact => {
-                let mut body = body_lines(text, width.saturating_sub(2).max(1));
-                if state.busy && is_last && state.stream_assistant == Some(*message_id) {
-                    append_cursor(&mut body, theme.accent);
-                }
+            TranscriptEntry::Assistant { text, .. } if compact => {
+                let body = assistant_body(
+                    state,
+                    entry_index,
+                    text,
+                    width.saturating_sub(2).max(1),
+                    theme,
+                );
                 for (index, mut line) in body.into_iter().enumerate() {
                     line.spans.insert(
                         0,
@@ -2271,9 +2386,7 @@ fn transcript_layout(
                 ));
                 images.reserve(state, entry_index, width, &mut out);
             }
-            TranscriptEntry::Assistant { message_id, text } => {
-                let streaming =
-                    state.busy && is_last && state.stream_assistant == Some(*message_id);
+            TranscriptEntry::Assistant { text, .. } => {
                 out.push(Line::from(vec![
                     Span::styled(
                         "◆ ",
@@ -2284,11 +2397,7 @@ fn transcript_layout(
                         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
                     ),
                 ]));
-                let mut body = body_lines(text, width);
-                if streaming {
-                    append_cursor(&mut body, theme.accent);
-                }
-                out.extend(body);
+                out.extend(assistant_body(state, entry_index, text, width, theme));
             }
             TranscriptEntry::Reasoning { .. } if state.view.hide_thinking => {
                 out.push(Line::styled("┄ thinking hidden · F6", theme.muted_style()));
@@ -2389,7 +2498,7 @@ fn transcript_layout(
                             .add_modifier(Modifier::BOLD),
                     ),
                 ]));
-                let mut body = body_lines(summary, width);
+                let mut body = message_body(state, summary, width, theme);
                 let clipped =
                     state.summary_preview(entry_index) && body.len() > MAX_COMPACTION_LINES;
                 // A complete short preview can already be folded by clicking

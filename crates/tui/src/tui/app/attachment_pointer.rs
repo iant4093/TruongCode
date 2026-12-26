@@ -18,12 +18,34 @@ use ratatui::{
     text::Span,
     Frame,
 };
-use std::{ops::Range, sync::Weak};
+use std::{
+    ops::Range,
+    sync::Weak,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 pub(super) type Receipt = Pointer<Attachments>;
 
 type Edge = (usize, usize);
+
+#[derive(Debug)]
+struct Click {
+    at: Instant,
+    point: (u16, u16),
+    index: usize,
+}
+
+impl Click {
+    fn follows(&self, earlier: &Self) -> bool {
+        self.point == earlier.point
+            && self.index == earlier.index
+            && self
+                .at
+                .checked_duration_since(earlier.at)
+                .is_some_and(|elapsed| elapsed <= Duration::from_millis(500))
+    }
+}
 
 #[derive(Debug, PartialEq)]
 struct Cell {
@@ -49,12 +71,16 @@ pub(in crate::tui) struct Attachments {
     batch: Uuid,
     caret: (usize, bool, Option<usize>),
     right: usize,
+    selected: Option<usize>,
     area: Rect,
     mini: Option<usize>,
     quiet: bool,
     view: TranscriptDisplay,
     cells: Vec<Cell>,
     press: Option<(u16, u16)>,
+    dragged: bool,
+    clicked: Option<Click>,
+    awaiting_paint: bool,
 }
 
 impl Attachments {
@@ -154,12 +180,16 @@ impl Attachments {
                 batch: state.pending_files.batch_id(),
                 caret,
                 right: state.composer.attachment_right(),
+                selected: state.selected_attachment(),
                 area,
                 mini: state.mini_replay,
                 quiet: state.mini_quiet,
                 view: state.view,
                 cells,
                 press: None,
+                dragged: false,
+                clicked: None,
+                awaiting_paint: false,
             })
     }
 
@@ -172,6 +202,7 @@ impl Attachments {
             && state.pending_files.batch_id() == self.batch
             && state.composer.wheel_caret() == Some(self.caret)
             && state.composer.attachment_right() == self.right
+            && state.selected_attachment() == self.selected
             && self.revision.ptr_eq(&state.composer.projection_revision())
             && state.inline_attachments(state.composer_width)
     }
@@ -216,14 +247,16 @@ impl Host {
         };
         let labels = &receipt.labels;
         let caret = (labels.caret.0, labels.right);
-        labels.cells.iter().any(|cell| {
-            cell.file.is_some()
-                && if forward {
-                    cell.start == caret
-                } else {
-                    cell.end == caret
-                }
-        }) && (!receipt.current(self) || !labels.current(&self.state))
+        (labels.selected.is_some()
+            || labels.cells.iter().any(|cell| {
+                cell.file.is_some()
+                    && if forward {
+                        cell.start == caret
+                    } else {
+                        cell.end == caret
+                    }
+            }))
+            && (!receipt.current(self) || !labels.current(&self.state))
     }
 
     pub(super) fn paint_attachment_pointer(&mut self, screen: Size, map: Option<Attachments>) {
@@ -237,6 +270,8 @@ impl Host {
                 && old.labels.current(&self.state)
         }) {
             labels.press = old.labels.press;
+            labels.dragged = old.labels.dragged;
+            labels.clicked = old.labels.clicked;
         }
         self.attachment_pointer = Pointer::bind(self, screen, labels);
     }
@@ -246,11 +281,15 @@ impl Host {
         let point = (mouse.column, mouse.row);
         let press = labels.press.take();
         let here = labels.hit(point);
+        if labels.awaiting_paint {
+            return here.is_some();
+        }
         if !self.state.view.mouse_capture
             || !mouse.modifiers.is_empty()
             || !matches!(mouse.kind, Down(Left) | Drag(Left) | Up(Left))
             || (press.is_none() && here.is_none())
         {
+            receipt.labels.clicked = None;
             self.attachment_pointer = Some(receipt);
             return false;
         }
@@ -259,14 +298,61 @@ impl Host {
         }
         match (mouse.kind, press, here) {
             (Down(Left), None, Some(_)) | (Drag(Left), Some(_), Some(_)) => {
+                receipt.labels.dragged = press.is_some();
+                if press.is_some()
+                    || receipt
+                        .labels
+                        .clicked
+                        .as_ref()
+                        .is_some_and(|last| last.point != point)
+                {
+                    receipt.labels.clicked = None;
+                }
                 receipt.labels.press = press.or(Some(point));
                 self.attachment_pointer = Some(receipt);
             }
             (Up(Left), Some(start), Some(to)) => {
-                if let Some((from, _)) = receipt.labels.hit(start) {
-                    if self.wheel_owner(receipt.tab.id) {
-                        self.state.composer.point_at_attachment(from, to);
+                let Some((from, _)) = receipt.labels.hit(start) else {
+                    return true;
+                };
+                if !self.wheel_owner(receipt.tab.id) {
+                    return true;
+                }
+                let file = receipt
+                    .labels
+                    .cells
+                    .iter()
+                    .find(|cell| cell.area.contains(point.into()))
+                    .and_then(|cell| cell.file);
+                if let Some(index) = file.filter(|_| start == point && !receipt.labels.dragged) {
+                    let click = Click {
+                        at: Instant::now(),
+                        point,
+                        index,
+                    };
+                    if receipt
+                        .labels
+                        .clicked
+                        .as_ref()
+                        .is_some_and(|prior| click.follows(prior))
+                    {
+                        self.state.point_at_label(index, true, true);
+                        return true;
                     }
+                    self.state.composer.point_at_attachment(from, to);
+                    // The first release moved the caret and can reflow the
+                    // viewport. Only carry the timestamp across a matching
+                    // fresh frame with the same cells and owner.
+                    if let Some(caret) = self.state.composer.wheel_caret() {
+                        receipt.labels.caret = caret;
+                        receipt.labels.right = self.state.composer.attachment_right();
+                        receipt.labels.selected = None;
+                        receipt.labels.clicked = Some(click);
+                        receipt.labels.awaiting_paint = true;
+                        self.attachment_pointer = Some(receipt);
+                    }
+                } else {
+                    self.state.composer.point_at_attachment(from, to);
                 }
             }
             _ => {}
@@ -285,6 +371,7 @@ impl Host {
         if receipt.tab.id == session
             && receipt.labels.batch == batch
             && receipt.labels.press.is_none()
+            && !receipt.labels.awaiting_paint
             && receipt.current(self)
             && receipt.labels.current(&self.state)
             && receipt
@@ -292,10 +379,42 @@ impl Host {
                 .cells
                 .iter()
                 .any(|cell| cell.file == Some(index))
-            && self.state.adjacent_attachment(forward) == Some(index)
+            && self.state.review_file_index(forward) == Some(index)
             && self.wheel_owner(session)
         {
             self.review_staged_file(session, index, batch);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_release_needs_same_cell_label_and_a_recent_monotone_clock() {
+        let at = Instant::now();
+        let first = Click {
+            at,
+            point: (5, 9),
+            index: 1,
+        };
+        let second = Click {
+            at: at + Duration::from_millis(500),
+            ..first
+        };
+        assert!(second.follows(&first));
+        assert!(!first.follows(&second));
+        assert!(!Click {
+            at: at + Duration::from_millis(501),
+            ..first
+        }
+        .follows(&first));
+        assert!(!Click {
+            point: (4, 9),
+            ..second
+        }
+        .follows(&first));
+        assert!(!Click { index: 0, ..second }.follows(&first));
     }
 }

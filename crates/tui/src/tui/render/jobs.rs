@@ -4,11 +4,13 @@ use super::{
     Span, Style, Theme,
 };
 use crate::tui::{
-    markdown::{wrap_line, WrapMode},
-    state::jobs::{Menu, Page, Tail},
+    markdown::{wrap_ranges, WrapMode},
+    state::jobs::{Menu, OutputLayout, Page, Tail},
 };
 
-fn geometry(area: Rect) -> Option<Rect> {
+use std::sync::Arc;
+
+pub(super) fn geometry(area: Rect) -> Option<Rect> {
     if area.width < 52 || area.height < 11 {
         return None;
     }
@@ -19,34 +21,70 @@ fn geometry(area: Rect) -> Option<Rect> {
     ))
 }
 
-fn output(tail: &Tail, width: usize) -> Vec<Line<'static>> {
-    tail.lines
-        .iter()
-        .flat_map(|line| wrap_line(Line::from(line.clone()), width, WrapMode::Word, &[]))
-        .collect()
+impl OutputLayout {
+    fn new(tail: &Tail, width: usize) -> Self {
+        // Shell output is literal. Preserve indentation and continuation
+        // spaces without allocating a styled string for each grapheme.
+        let rows = tail
+            .lines
+            .iter()
+            .enumerate()
+            .flat_map(|(index, line)| {
+                wrap_ranges(line, width, WrapMode::Word)
+                    .into_iter()
+                    .map(move |range| (index, range))
+            })
+            .collect();
+        Self {
+            source: Arc::downgrade(&tail.lines),
+            width,
+            rows,
+        }
+    }
+
+    fn for_view(menu: &Menu, tail: &Tail, width: usize) -> Arc<Self> {
+        menu.layout
+            .as_ref()
+            .filter(|layout| {
+                layout.width == width && layout.source.ptr_eq(&Arc::downgrade(&tail.lines))
+            })
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Self::new(tail, width)))
+    }
+
+    fn page<'a, 'b: 'a>(
+        &'a self,
+        tail: &'b Tail,
+        offset: usize,
+        count: usize,
+    ) -> impl Iterator<Item = &'b str> + 'a {
+        self.rows
+            .iter()
+            .skip(offset)
+            .take(count)
+            .map(move |(index, range)| &tail.lines[*index][range.clone()])
+    }
 }
 
-fn has_text(line: &Line<'_>) -> bool {
-    line.spans
-        .iter()
-        .any(|span| !span.content.trim().is_empty())
-        && line.to_string() != "[line hidden]"
+fn has_text(line: &str) -> bool {
+    !line.trim().is_empty() && line != "[line hidden]"
 }
 
 /// Reconstruct the exact displayed rows. A wrapped line cut off above or
 /// below the viewport must never bring unseen text to the clipboard.
 pub(in crate::tui) fn copy_page(page: &Page) -> Option<zeroize::Zeroizing<String>> {
-    let lines = output(&page.snapshot, page.width);
+    let layout = OutputLayout::new(&page.snapshot, page.width);
     let mut text = zeroize::Zeroizing::new(String::new());
     let mut visible = false;
-    for (i, line) in lines.iter().skip(page.offset).take(page.rows).enumerate() {
+    for (i, line) in layout
+        .page(&page.snapshot, page.offset, page.rows)
+        .enumerate()
+    {
         if i != 0 {
             text.push('\n');
         }
         visible |= has_text(line);
-        for span in &line.spans {
-            text.push_str(&span.content);
-        }
+        text.push_str(line);
     }
     visible.then_some(text)
 }
@@ -62,11 +100,12 @@ pub(super) fn prepare(area: Rect, menu: &mut Menu, clear: bool) {
     menu.page = usize::from(rect.height.saturating_sub(6)).max(1);
     if let Some(tail) = &menu.output {
         let width = usize::from(rect.width.saturating_sub(2));
-        let all = output(tail, width);
+        let layout = OutputLayout::for_view(menu, tail, width);
+        menu.layout = Some(layout.clone());
         // Keep a reader at the end of the same reviewed output when a
         // resize wraps its final lines. Preserve an earlier scroll position.
         let at_end = menu.offset >= menu.limit;
-        menu.limit = all.len().saturating_sub(menu.page);
+        menu.limit = layout.rows.len().saturating_sub(menu.page);
         menu.offset = if at_end {
             menu.limit
         } else {
@@ -76,7 +115,7 @@ pub(super) fn prepare(area: Rect, menu: &mut Menu, clear: bool) {
             && menu.follow.is_none()
             && menu.confirm.is_none()
             && tail.captured
-            && all.iter().skip(menu.offset).take(menu.page).any(has_text)
+            && layout.page(tail, menu.offset, menu.page).any(has_text)
         {
             menu.reviewed = menu.row().map(|row| Page {
                 key: row.key.clone(),
@@ -149,8 +188,8 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
             format!("{summary} · {controls}"),
             theme.muted_style(),
         ));
-        let body = output(tail, width);
-        lines.extend(body.into_iter().skip(menu.offset).take(page));
+        let body = OutputLayout::for_view(menu, tail, width);
+        lines.extend(body.page(tail, menu.offset, page).map(Line::from));
         if let Some(notice) = menu.notice {
             lines.push(Line::styled(
                 truncate_display(notice, width),

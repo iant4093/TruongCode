@@ -140,3 +140,83 @@ fn terminal_missing_saved_model_is_explained_privately_but_an_invalid_explicit_m
         }
     }
 }
+
+#[test]
+fn terminal_agent_preflight_precedes_onboarding_and_mcp_but_preserves_session_and_model_errors() {
+    let missing = uuid::Uuid::new_v4().to_string();
+    for (args, key, reason) in [
+        (&["--agent", "absent"][..], false, "unknown agent"),
+        (&["tui", "--agent", "helper"], true, "is a subagent"),
+        (
+            &["mini", "--continue", "--agent", "absent"],
+            true,
+            "unknown agent",
+        ),
+        (
+            &["tui", "--agent", "absent", "--model", "missing-model"],
+            false,
+            "missing-model",
+        ),
+        (
+            &["mini", "--agent", "absent", "--session", &missing],
+            false,
+            "was not found",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let catalog = root.path().join("catalog.toml");
+        fs::write(
+            &catalog,
+            r#"[[providers]]
+id="anthropic"
+kind="anthropic"
+base_url="http://127.0.0.1:1"
+api_key_env="FAKE_PTY_KEY"
+[[models]]
+id="fixture"
+provider="anthropic"
+context_window=200000
+max_output=16384
+"#,
+        )
+        .unwrap();
+        let marker = root.path().join("mcp-started");
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.global_config,
+            format!(
+                r#"default_model = "fixture"
+[mcp.servers.sentinel]
+transport = "stdio"
+command = "/bin/sh"
+args = ["-c", 'printf started > "$1"', "probe", {}]
+"#,
+                serde_json::to_string(&marker).unwrap()
+            ),
+        )
+        .unwrap();
+        let agents = paths.workspace_root.join(".opencode/agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(
+            agents.join("helper.md"),
+            "---\ndescription: Worker\nmode: subagent\n---\nWORKER ONLY\n",
+        )
+        .unwrap();
+        let mut cmd = export_command(root.path(), &paths.workspace_root, args);
+        cmd.env("OPENCODE_RS_MODELS", catalog);
+        if key {
+            cmd.env("FAKE_PTY_KEY", "synthetic-key");
+        }
+        let mut term = Pty::attach(cmd, false);
+        wait_for_export_exit(&mut term, 1);
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(text.contains(reason), "{args:?}: {text}");
+        assert!(
+            !text.contains(ENTER) && !text.contains("API key") && !text.contains("synthetic-key")
+        );
+        assert!(!marker.exists());
+        assert!(!paths.data_dir.exists());
+        assert!(!root.path().join("state").exists());
+    }
+}

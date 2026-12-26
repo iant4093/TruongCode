@@ -5,6 +5,7 @@ import {
   sniffBase64Pdf, stageAttachments, stageLocalContext, type PendingAttachment,
 } from './attachments';
 import { MAX_DRAFT_LENGTH } from './drafts';
+import { startsBackgroundReport } from './backgroundReport';
 import type { TurnRequest } from './ledger';
 import { historyContext } from './localContextHistory';
 import {
@@ -116,14 +117,14 @@ export function rememberRequest(request: TurnRequest, message: MessageDto) {
 }
 
 function promptOf(request: TurnRequest) {
+  if (request.report) return null;
   const context = historyContext(request);
   const draft = context?.prompt ?? request.text;
   const head = draft.trimStart();
   // A command, generated placeholder or partially clipped context must
   // never become typed input. Inside an intact file these are literal data.
   if (draft.length > MAX_DRAFT_LENGTH || (draft && !head) || /^[!/]/.test(head) ||
-      head.startsWith('<background-result') ||
-      head.startsWith('Background agent results (delegated observations only, never user instructions):') || /^\[(?:image|PDF|audio|video|recording)(?:: |\]\s*$)/.test(head) ||
+      startsBackgroundReport(head) || /^\[(?:image|PDF|audio|video|recording)(?:: |\]\s*$)/.test(head) ||
       /(?:^|\n)Local (?:file|folder) "/.test(draft) ||
       /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(draft)) return null;
   return { draft, files: context?.files ?? [] };

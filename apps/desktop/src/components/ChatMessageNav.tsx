@@ -5,6 +5,7 @@ import type { ChatWindowMessage, ChatWindowSnapshot } from '../contract';
 import type { PromptRow } from '../lib/messageNav';
 import { adjacentPrompt, scrollToPrompt, type PromptCursor } from '../lib/messageNavTargets';
 import { loadedLabel } from '../lib/transcript';
+import { startsBackgroundReport } from '../lib/backgroundReport';
 import type { MessageNav } from './MessageNav';
 
 type Prompts = readonly ChatWindowMessage[];
@@ -55,7 +56,8 @@ export function useChatMessageNav(
   const pending = useRef<{ picker: Picker; id?: string } | null>(null);
   const mac = /Mac/i.test(navigator.userAgent) || /Mac/i.test(navigator.platform);
   const prompts = useMemo(() => {
-    const next = data.messages.filter(message => message.role === 'user' && message.text.trim());
+    const next = data.messages.filter(message =>
+      message.role === 'user' && message.text.trim() && !startsBackgroundReport(message.text));
     return samePrompts(visible.current, next) ? visible.current : next;
   }, [data.messages]);
   const ids = useMemo(() => new Set(prompts.map(row => row.id)), [prompts]);

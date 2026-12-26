@@ -6,6 +6,7 @@ import {
   type ChatIdentity, type ChatMatch,
 } from '../lib/chatWindow';
 import { setupCommand } from '../lib/secretCommands';
+import { backgroundReport } from '../lib/backgroundReport';
 import { loadedLabel, moveChatWindowFocus, prepareLatestJump, transcriptShortcuts } from '../lib/transcript';
 import { CaptionButtons, isWindowsPlatform } from './WindowControls';
 import { FindPositionInput } from './FindPositionInput';
@@ -121,6 +122,8 @@ function Transcript({ data, showWorkbench, livePrompt, zoom }: {
   });
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<ChatMatch>();
+  const reports = useMemo(() => data.messages.map(message =>
+    message.role === 'user' ? backgroundReport(message.text) : undefined), [data.messages]);
   const results = useMemo(() => chatMatches(data.messages, query), [data.messages, query]);
   const { total, limited } = results;
   const { grouped, index, match, stale } = useMemo(
@@ -353,7 +356,13 @@ function Transcript({ data, showWorkbench, livePrompt, zoom }: {
               <span>New messages from the workbench will appear here.</span>
             </div>
           )}
-          {data.messages.map((message, position) => (
+          {data.messages.map((message, position) => reports[position] ? (
+            <article className="chat-window-message turn-background-report" key={message.id}
+              aria-label={loadedLabel('Message', position + 1, data.messages.length)}>
+              <h2>Background report</h2>
+              {reports[position].label}
+            </article>
+          ) : (
             <article className="chat-window-message" key={message.id} data-role={message.role}
               data-prompt-turn={navigation.ids.has(message.id) || undefined}
               data-turn-id={navigation.ids.has(message.id) ? message.id : undefined}

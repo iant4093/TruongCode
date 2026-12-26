@@ -14,7 +14,7 @@ export function loadedPromptLabel(
   let count = 0;
   let current = 0;
   for (const turn of turns) {
-    if (!turn.request || turn.steerPending) continue;
+    if (!turn.request || turn.request.report || turn.steerPending) continue;
     count++;
     if (turn.id === turnId) current = count;
   }

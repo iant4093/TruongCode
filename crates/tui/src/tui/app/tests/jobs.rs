@@ -1,6 +1,7 @@
 use super::*;
 
 mod activity;
+mod reports;
 mod status;
 
 use crate::tui::state::jobs::Menu;
@@ -1061,6 +1062,45 @@ async fn jobs_copy_respects_soft_wrap_boundaries_and_requires_a_repaint_after_re
     let text = capture_copy(&mut host, decision).await.unwrap();
     assert_eq!(text, rows[1..].join("\n"));
     assert_eq!(panel(&host).offset, 1);
+    assert!(!entry.notice_claimed() && provider.turn_requests().is_empty());
+    finish(&entry);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_long_output_scroll_reuses_the_same_layout_and_copies_only_checked_rows() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    let middle = "r".repeat(65_500);
+    entry.append_output(format!("FIRST {middle}  LAST\n").as_bytes());
+    preview_output(&mut host).await;
+    let tail = screen(&mut host);
+    assert!(tail.contains("LAST") && !tail.contains("FIRST"));
+    let initial = panel(&host).layout.clone().unwrap();
+    key(&mut host, KeyCode::Home).await;
+    let start = screen(&mut host);
+    assert!(start.contains("FIRST") && !start.contains("LAST"));
+    assert!(Arc::ptr_eq(&initial, panel(&host).layout.as_ref().unwrap()));
+    host.handle_terminal_event(Event::Resize(54, 11)).await;
+    let resized = fork_picker::draw(&mut host, 54, 11);
+    assert!(resized.contains("FIRST") && !resized.contains("LAST"));
+    let narrow = panel(&host).layout.clone().unwrap();
+    assert!(!Arc::ptr_eq(&initial, &narrow));
+    key(&mut host, KeyCode::Char('o')).await;
+    let decision = copy_decision(&mut host).await;
+    let text = capture_copy(&mut host, decision).await.unwrap();
+    assert_eq!(text, format!("FIRST \n{0}\n{0}", "r".repeat(48)));
+    entry.append_output(b"REPLACEMENT\n");
+    fork_picker::draw(&mut host, 54, 11);
+    key(&mut host, KeyCode::F(5)).await;
+    settle(&mut host).await;
+    let refreshed = fork_picker::draw(&mut host, 54, 11);
+    assert!(refreshed.contains("REPLACEMENT"));
+    assert!(!Arc::ptr_eq(&narrow, panel(&host).layout.as_ref().unwrap()));
+    assert!(initial.source.upgrade().is_none());
     assert!(!entry.notice_claimed() && provider.turn_requests().is_empty());
     finish(&entry);
     provider.shutdown();

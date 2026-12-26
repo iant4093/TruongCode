@@ -4,6 +4,7 @@
 
 import type { HomeOverview, HomeSession, MessageDto, ProjectDto, SearchHighlight, SearchSource, SessionSearchCriteria, SessionSearchHit, SessionSearchVisibility, VisibleSessionSearch } from '../contract';
 import { closedOwner } from './closedTabHistory';
+import { startsBackgroundReport } from './backgroundReport';
 import type { HomeBoard } from './homeQuick';
 import { normalizeSessionId } from './sessionMentions';
 import { validAccessWorkspace } from './workspaceAccess';
@@ -77,6 +78,8 @@ export function matchesSearchMessage(target: SearchTarget, messages: readonly Me
   const message = matches[0];
   if (matches.length !== 1 || !message || message.session_id !== target.sessionId ||
       (message.role !== 'user' && message.role !== 'assistant')) return false;
+  if (message.role === 'user' &&
+      message.parts.some(part => part.type === 'text' && startsBackgroundReport(part.text))) return false;
   const needle = target.query.toLowerCase();
   return message.parts.some((part) => part.type === 'text' && part.text.toLowerCase().includes(needle));
 }

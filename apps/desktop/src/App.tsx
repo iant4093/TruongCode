@@ -1046,6 +1046,10 @@ import {
   sameCheckout, saveCheckoutChoice, validCheckout, checkoutMode, type CheckoutMode, type CheckoutChoice,
 } from './lib/worktreeChoice';
 import {
+  confirmedWorktreeDraft, copyWorktreeDraft, plainWorktreeDraft, prepareWorktreeDraft,
+  worktreeDraftSource, type WorktreeDraftOffer,
+} from './lib/worktreeDraft';
+import {
   canCheckForUpdates,
   canInstallUpdate,
   confirmedVersion,
@@ -1386,6 +1390,7 @@ interface AppState {
   worktreeMenuAnchor: HTMLElement | null;
   worktreeMenuTarget: WorktreePickerTarget;
   checkoutOffer?: CheckoutChoice;
+  worktreeDraftOffer?: WorktreeDraftOffer;
   /** Busy worktree action: `create`, `remove:<path>` (null when idle). */
   worktreeBusy: string | null;
   worktreeCreateError: string | null;
@@ -2511,12 +2516,14 @@ export function App() {
   }, [state.composerEditor]);
   const [draftBook, setDraftBook] = useState(() => loadWorkspaceDrafts());
   const draftBookRef = useRef(draftBook);
+  const worktreeDraftEpoch = useRef(0);
   const [draftQueues] = useState(() => new WorkspaceDraftQueues());
   const [draftStorageFailed, setDraftStorageFailed] = useState(false);
   useEffect(() => { migrateWorkspaceDrafts(draftBookRef.current); }, []);
 
   function commitDraftBook(next: DraftBook) {
     if (next === draftBookRef.current) return;
+    worktreeDraftEpoch.current++;
     draftBookRef.current = next;
     setDraftBook(next);
     setDraftStorageFailed(!saveWorkspaceDrafts(next));
@@ -3190,6 +3197,17 @@ export function App() {
     }
     // Suggestions only belong to the untouched, still-visible draft. Never
     // resurface one after the user types, stages context or chooses a checkout.
+    if (previous.worktreeMenuAnchor || previous.worktreeBusy === 'create' || previous.worktreeDraftOffer) {
+      if ((!changedOwner && (previous.worktreeMenuAnchor !== next.worktreeMenuAnchor ||
+          previous.preferences.activeTabId !== next.preferences.activeTabId)) ||
+          next.view !== 'workbench' || next.board.permissions.length || next.questions.pending.length ||
+          next.secretRequests.pending.length || next.selection || next.switchingEffort || next.paletteOpen ||
+          next.workspaceAccessDialog || next.terminalOpen || next.resyncing) worktreeDraftEpoch.current++;
+    }
+    if (next.worktreeDraftOffer && (changedOwner || previous.composerRevision !== next.composerRevision ||
+        !canCopyWorktreeDraft(next, next.worktreeDraftOffer))) {
+      next = { ...next, worktreeDraftOffer: undefined };
+    }
     if (next.checkoutOffer && (changedOwner || changedInputs(previous, next) ||
         next.worktreeMenuAnchor || next.workspaceBusy || next.worktreeBusy || next.shellMode ||
         next.preferences.activeTabId !== previous.preferences.activeTabId ||
@@ -5466,6 +5484,7 @@ export function App() {
         queue: next.new, held: restoring || heldQueuesRef.current.has(NEW_THREAD_QUEUE_KEY) || undefined,
       }, candidate => replaceSavedDraftQueue(book, candidate, target.workspace));
       if (changed === book) return false;
+      worktreeDraftEpoch.current++;
       draftBookRef.current = changed;
       setDraftBook(changed);
       setDraftStorageFailed(false);
@@ -5962,6 +5981,7 @@ export function App() {
   useEffect(() => {
     const changed = (event: StorageEvent) => {
       if (event.key === null || event.key === WORKSPACE_DRAFTS_KEY) {
+        retireWorktreeDraft();
         checkoutReading.current++;
         const cur = ref.current;
         if (cur.checkoutOffer && draftAt(loadWorkspaceDrafts(), cur.board.workspacePath)) {
@@ -5977,6 +5997,7 @@ export function App() {
     };
     window.addEventListener('storage', changed);
     return () => {
+      worktreeDraftEpoch.current++;
       checkoutReading.current++;
       checkoutWrite.current++;
       checkoutAnchor.current?.finish(null);
@@ -6081,14 +6102,14 @@ export function App() {
     if (!saved) pushToast('warning', 'Could not update the checkout setting. Try again.');
   }
 
-  function untouchedCheckoutDraft(cur: AppState) {
+  function untouchedCheckoutDraft(cur: AppState, recordingCheckout = false) {
     const { board } = cur;
     return !board.activeSessionId && !board.activeSession && !board.turns.length && !board.busy &&
       !board.cancelling && !runningSessionIdsOf(board).length && !cur.draft && !cur.quotes.length &&
       !cur.pendingAttachments.length && !cur.attachmentRead && !cur.pendingDelete && !cur.workspaceAccess &&
       !cur.selection && !cur.switchingEffort && !cur.draftEffort && !cur.workspaceDock.expanded &&
       !cur.worktreeSettingsSaving && !cur.terminalOpen && !cur.sendingTurnId && !cur.shellMode &&
-      !checkoutSavingRef.current && !firstSendRef.current && !sendInFlightRef.current &&
+      (recordingCheckout || !checkoutSavingRef.current) && !firstSendRef.current && !sendInFlightRef.current &&
       !mcpPromptBusyRef.current && !selectionTransition(cur) && workbenchInputAvailable(cur);
   }
 
@@ -10283,6 +10304,7 @@ export function App() {
       pushToast('error', 'The draft could not be saved. Try again after freeing some space.');
       return;
     }
+    worktreeDraftEpoch.current++;
     draftBookRef.current = next;
     setDraftBook(next);
     setDraftStorageFailed(false);
@@ -12198,6 +12220,54 @@ export function App() {
   // work runs through the host's list/create/remove commands. A reviewed
   // checkout uses open_worktree inside the ordinary project switch flow
   // so tabs, drafts, models and snapshots stay consistent.
+  function retireWorktreeDraft() {
+    worktreeDraftEpoch.current++;
+    if (ref.current.worktreeDraftOffer) update(s => ({ ...s, worktreeDraftOffer: undefined }));
+  }
+
+  function worktreeDraftVisible(s: AppState) {
+    return windowVisible() && s.historyCursor === null && !s.retainedSubmission &&
+      !s.rejected.some(row => ownsRejectedDraft(s, row)) && !s.workspaceAccessDialog;
+  }
+
+  function canOfferWorktreeDraft(s: AppState) {
+    return worktreeDraftVisible(s) && !draftStorageFailed && !draftWorktreeBlocked(s) &&
+      !s.pendingDelete && !s.selection && !s.switchingEffort && !s.terminalOpen && !s.paletteOpen &&
+      worktreeDraftSource(s.worktrees, s.board.workspacePath) &&
+      plainWorktreeDraft(draftBookRef.current, s.board.workspacePath, s.draft);
+  }
+
+  function canCopyWorktreeDraft(s: AppState, offer: WorktreeDraftOffer) {
+    return offer.epoch === worktreeDraftEpoch.current && worktreeDraftVisible(s) &&
+      s.board.workspacePath === offer.destination && !s.checkoutOffer && untouchedCheckoutDraft(s, true) &&
+      !draftAt(draftBookRef.current, offer.destination) && !draftBookRef.current.unassigned;
+  }
+
+  function closeWorktreeDraft(offer: WorktreeDraftOffer, copy: boolean) {
+    const cur = ref.current;
+    if (cur.worktreeDraftOffer !== offer || state.composerOwner !== cur.composerOwner) return;
+    const apply = copy && canCopyWorktreeDraft(cur, offer) && !document.querySelector('[aria-modal="true"]');
+    retireWorktreeDraft();
+    if (apply) {
+      const saved = copyWorktreeDraft(draftBookRef.current, offer);
+      if (!saved) {
+        pushToast('warning', 'Could not copy the draft. The original is unchanged.');
+        return;
+      }
+      draftBookRef.current = saved.next;
+      setDraftBook(saved.next);
+      setDraftStorageFailed(false);
+      composerScroll.forget(offer.destination, null);
+      draftsRef.current = projectPending(draftsRef.current, saved.text);
+      setDraftsRevision(revision => revision + 1);
+      update(s => ({
+        ...s, draft: saved.text, historyCursor: null, historyDraft: '', focusSignal: s.focusSignal + 1,
+      }));
+    } else if (!copy && untouchedCheckoutDraft(cur, true)) {
+      update(s => ({ ...s, focusSignal: s.focusSignal + 1 }));
+    }
+  }
+
   function draftWorktreeBlocked(s: AppState): string | undefined {
     const { board } = s;
     if (s.view !== 'workbench' || board.activeSessionId !== null || board.activeSession ||
@@ -12375,6 +12445,7 @@ export function App() {
     name: string,
     base: string,
     surface: 'menu' | 'settings',
+    offerDraft = false,
   ): Promise<boolean> {
     const cur = ref.current;
     if (
@@ -12392,6 +12463,10 @@ export function App() {
     ) {
       return false;
     }
+    const offer = offerDraft && surface === 'menu' && state.composerRevision === cur.composerRevision &&
+      canOfferWorktreeDraft(cur) ? prepareWorktreeDraft(
+        draftBookRef.current, cur.board.workspacePath, cur.worktrees, name.trim(), worktreeDraftEpoch.current,
+      ) : undefined;
     update((s) => ({ ...s, worktreeBusy: 'create', worktreeCreateError: null }));
     let created: WorktreeCreateResult;
     try {
@@ -12461,6 +12536,10 @@ export function App() {
     // worktree was created but open_worktree failed: do not yank focus back
     // to the composer — a focus move would dismiss the popover.
     const intent = checkoutIntent(cur);
+    const verified = offer && offer.epoch === worktreeDraftEpoch.current &&
+      !latest.worktreeSettingsLoading && !latest.worktreeSettingsError && canOfferWorktreeDraft(latest) &&
+      confirmedWorktreeDraft(offer, cur.worktrees, cur.worktreeSettings, base, created,
+        latest.worktrees, latest.worktreeSettings);
     const opened = await submitWorkspace(
       info.path,
       toast.text,
@@ -12469,11 +12548,18 @@ export function App() {
     );
     if (opened) {
       void rememberCheckout(intent, info.path);
+      // Only the start of workspaceBusy and its successful owner change
+      // may advance the composer while this reviewed switch is in flight.
+      const next = ref.current;
+      const show = verified && offer && next.composerOwner === cur.composerOwner + 1 &&
+        next.composerRevision === cur.composerRevision + 2 &&
+        !draftAt(loadWorkspaceDrafts(), offer.destination);
       update((s) => ({
         ...s,
         worktreeBusy: null,
         worktreeCreateError: null,
         worktreeMenuAnchor: null,
+        worktreeDraftOffer: show ? offer : undefined,
       }));
       return true;
     }
@@ -22005,6 +22091,8 @@ export function App() {
     !state.worktreesError && !state.worktreesLoading && untouchedCheckoutDraft(state)
     ? state.checkoutOffer : undefined;
   const pickerOpen = state.worktreeMenuAnchor !== null;
+  const draftOffer = state.worktreeDraftOffer && canCopyWorktreeDraft(state, state.worktreeDraftOffer)
+    ? state.worktreeDraftOffer : undefined;
   const staleWorktrees = state.worktrees !== null && !worktreesForWorkspace(state.worktrees, board.workspacePath);
   const worktreesError = staleWorktrees ? 'These checkouts no longer match this workspace. Refresh the list.' :
     state.worktreesError;
@@ -22706,6 +22794,7 @@ export function App() {
     };
     const disarmPanelClose = () => { panelClosedAt.current = null; };
     const onBlur = () => {
+      retireWorktreeDraft();
       focusReturnTicket.current += 1;
       disarmPanelClose();
       windowFocusedRef.current = false;
@@ -22718,6 +22807,7 @@ export function App() {
     };
     const onVisibility = () => {
       const hidden = streamDocumentHidden();
+      if (hidden) retireWorktreeDraft();
       if (hidden) windowFocusedRef.current = false;
       deltaCoalescerRef.current?.setHidden(hidden);
       if (!hidden && document.hasFocus()) {
@@ -23796,6 +23886,30 @@ export function App() {
                 onReview={() => handleTurnRedo(turnRedo, 'review')}
                 onReuse={() => handleTurnRedo(turnRedo, 'reuse')}
                 onDiscard={() => handleTurnRedo(turnRedo, 'forget')} />
+            )}
+            {draftOffer && !recoveries.length && (
+              <div className="composer-recovery checkout-offer" data-worktree-draft=""
+                onKeyDown={event => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                  if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    closeWorktreeDraft(draftOffer, false);
+                  }
+                }}>
+                <div role="status">
+                  <strong>Copy your draft into this worktree?</strong>
+                  <span className="muted">Text only. The original stays in {workspaceBasename(draftOffer.source)}.</span>
+                </div>
+                <button type="button" className="button" onClick={() => closeWorktreeDraft(draftOffer, true)}>
+                  Copy draft
+                </button>
+                <button type="button" className="icon-button" aria-label="Dismiss draft offer"
+                  title="Dismiss draft offer" onClick={() => closeWorktreeDraft(draftOffer, false)}>
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
             )}
             {checkoutOffer && !recoveries.length && (
               <div className="composer-recovery checkout-offer" data-checkout-offer="">
@@ -24912,7 +25026,8 @@ export function App() {
                 closeWorktreeMenu();
                 void rememberCheckout(intent, board.workspacePath, 'remember');
               } : undefined}
-            onCreate={(name, base) => handleCreateWorktree(name, base, 'menu')}
+            offerDraftRevision={canOfferWorktreeDraft(state) ? state.composerRevision : undefined}
+            onCreate={(name, base, offerDraft) => handleCreateWorktree(name, base, 'menu', offerDraft)}
             onClose={closeWorktreeMenu}
           />
         )}

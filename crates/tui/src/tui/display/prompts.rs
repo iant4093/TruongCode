@@ -16,7 +16,9 @@ impl AppState {
         };
         // Bound the line count check. Even multi-megabyte unbroken input
         // must reach the folded branch before any wrapping or scanning.
-        Self::would_fold(text) && !self.media_history.contains(index)
+        Self::would_fold(text)
+            && !self.media_history.contains(index)
+            && !opencode_core::agent::starts_with_background_result(text)
     }
 
     pub(in crate::tui) fn prompt_folded(&self, index: usize) -> bool {

@@ -39,6 +39,8 @@ mod launch_session;
 mod leader_editor;
 #[path = "mini_terminal/link_references.rs"]
 mod link_references;
+#[path = "mini_terminal/math_stream.rs"]
+mod math_stream;
 #[path = "mini_terminal/mcp_auth.rs"]
 mod mcp_auth;
 #[path = "support/mcp_form.rs"]

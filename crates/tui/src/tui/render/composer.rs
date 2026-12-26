@@ -20,6 +20,7 @@ pub(super) fn draw(
     let top = layout.row.saturating_sub(visible - 1);
     let plain = Style::new().fg(theme.text).bg(theme.ink);
     let selected = plain.bg(theme.selection_bg);
+    let selected_file = state.selected_attachment();
     let chars = &layout.preview.chars;
     let highlight = layout
         .preview
@@ -64,7 +65,12 @@ pub(super) fn draw(
                 let label = &file.label;
                 if label.start >= row.start && label.end <= row.end {
                     push(start, label.start, plain);
-                    push(label.start, label.end, theme.keycap());
+                    let style = if Some(file.index) == selected_file {
+                        selected
+                    } else {
+                        theme.keycap()
+                    };
+                    push(label.start, label.end, style);
                     start = label.end;
                 }
             }
