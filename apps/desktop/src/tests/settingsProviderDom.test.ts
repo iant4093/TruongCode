@@ -123,8 +123,144 @@ const catalog = () => info.providers.map((row) => model({
 }));
 const countLink = (id: string) => host.querySelector<HTMLButtonElement>('[data-provider-models="' + id + '"]')!;
 const searchProviders = 'input[aria-label="Search providers"]';
+const searchModels = '#onboarding-model-search';
 const group = (id: string) => node('[data-model-provider="' + id + '"]');
 const backLink = '.settings-provider-return';
+
+it('carries verified model terms to Manage and returns to the original provider filter, link, focus and draft', async () => {
+  await mount(snapshot({ models: catalog() }));
+  await stage();
+  await open();
+  const query = 'BeTa  beta-MODEL Chat';
+  await type(field(searchProviders), query);
+  expect(action('alpha')).toBeNull();
+  expect(action('beta').closest('.settings-provider-row')?.textContent).toContain('Matches beta chat (beta-model)');
+  expect(countLink('beta')).toBeTruthy();
+  await click(action('beta'));
+  expect(field(searchModels).value).toBe('beta-model chat');
+  await type(field(searchModels), 'another filter');
+  await click(close);
+  expect(document.activeElement).toBe(action('beta'));
+  expect(field(searchProviders).value).toBe(query);
+  expect(action('alpha')).toBeNull();
+  await click(countLink('beta'));
+  expect(document.activeElement).toBe(group('beta'));
+  await click(backLink);
+  expect(field(searchProviders).value).toBe(query);
+  await click('.settings-back-link');
+  expect(field().value).toBe('Keep this exact draft.');
+  expect(node('.composer-attachment')).toBeTruthy();
+  expect(JSON.stringify([localStorage, sessionStorage])).not.toContain(query);
+  expect(bridge.save).not.toHaveBeenCalled();
+});
+
+it('finds a nondefault model through its display name and never uses the saved default in its place', async () => {
+  const beta = { ...selected, models: [
+    ...selected.models, { ...selected.models[0], id: 'special', label: 'École coding' },
+  ] };
+  bridge.setup.mockResolvedValue({ ...info, providers: [beta], configured_model: 'beta-model' });
+  await mount();
+  await open();
+  await type(field(searchProviders), 'Beta E\u0301cole');
+  await click(action('beta'));
+  expect(field(searchModels).value).toBe('école');
+  expect(node('[data-model=beta-model]')).toBeNull();
+  expect(node('[data-model=special]')).toBeTruthy();
+  await click('.onboarding-start');
+  expect(node('.onboarding-summary-model').textContent).toContain('École coding');
+  await click(close);
+  expect(field(searchProviders).value).toBe('Beta E\u0301cole');
+  expect(bridge.save).not.toHaveBeenCalled();
+});
+
+it('requires the same model ID, name and provider after refresh and rejects ambiguous or unbounded search routes', async () => {
+  const request = { ...target, search: 'Beta Chat' };
+  const item = selected.models[0];
+  for (const models of [[], [{ ...item, id: 'replacement' }], [{ ...item, label: 'Beta Chat changed' }], [item, item]]) {
+    const stale = { ...info, providers: [{ ...selected, models }] };
+    expect(resolveSetupDestination(stale, request)).toBeNull();
+  }
+  for (const search of ['wrong provider', 'Beta\nChat', 'Beta '.repeat(120)]) {
+    expect(resolveSetupDestination(info, { ...target, search })).toBeNull();
+  }
+  await mount();
+  await open();
+  await type(field(searchProviders), request.search);
+  bridge.setup.mockResolvedValue({ ...info, providers: [{ ...selected, models: [{ ...item, id: 'replacement' }] }] });
+  await click(action('beta'));
+  expect(node('.onboarding-fallback-error').textContent).toContain('provider details changed');
+  expect(field(searchModels)).toBeNull();
+  await click(close);
+  expect(field(searchProviders).value).toBe('');
+  expect(bridge.save).not.toHaveBeenCalled();
+});
+
+it('restores a Connect filter without any key draft and never displaces a new query after delayed refresh', async () => {
+  await mount();
+  await open();
+  await type(field(searchProviders), 'gamma-model');
+  await click(action('gamma'));
+  expect(field(searchModels).value).toBe('gamma-model');
+  await type(field('#onboarding-api-key'), 'synthetic-field');
+  await click(close);
+  expect(field(searchProviders).value).toBe('gamma-model');
+  expect(document.activeElement).toBe(action('gamma'));
+  await click(action('gamma'));
+  expect(field('#onboarding-api-key').value).toBe('');
+  let finish!: (value: SetupInfo) => void;
+  bridge.setup.mockReturnValueOnce(new Promise<SetupInfo>((resolve) => { finish = resolve; }));
+  await click(close);
+  const input = field(searchProviders);
+  input.focus();
+  await type(input, 'beta');
+  await act(async () => finish(info));
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe('beta');
+  expect(action('gamma')).toBeNull();
+  expect(bridge.save).not.toHaveBeenCalled();
+});
+
+it('clears search back to its field and moves by keyboard only to visible provider actions', async () => {
+  await mount(snapshot({ models: catalog() }));
+  await open();
+  const input = field(searchProviders);
+  const press = (key: string, init?: KeyboardEventInit) => act(async () => {
+    input.dispatchEvent(new KeyboardEvent('keydown', { ...init, key, bubbles: true, cancelable: true }));
+  });
+  await type(input, 'x'.repeat(400));
+  expect(node('.settings-projects-empty')?.textContent).not.toContain(input.value);
+  await click('.settings-projects-empty button');
+  expect(document.activeElement).toBe(input);
+  await type(input, 'beta-model');
+  await press('ArrowDown', { isComposing: true });
+  await press('ArrowDown', { ctrlKey: true });
+  expect(document.activeElement).toBe(input);
+  await press('ArrowDown');
+  expect(document.activeElement).toBe(action('beta'));
+  await click('[aria-label="Clear provider search"]');
+  expect(document.activeElement).toBe(input);
+  await press('ArrowUp');
+  expect(document.activeElement).toBe(action('gamma'));
+  expect(bridge.save).not.toHaveBeenCalled();
+});
+
+it('retires the provider filter with an interrupted setup, even when its old request resolves later', async () => {
+  await mount();
+  await open();
+  await type(field(searchProviders), 'beta-model');
+  let finish!: (value: SetupInfo) => void;
+  bridge.setup.mockReturnValueOnce(new Promise<SetupInfo>((resolve) => { finish = resolve; }));
+  await click(action('beta'));
+  await act(async () => bridge.event?.({ payload: {
+    type: 'external_prompt', workspace_path: project, session_id: SESSION_ID, message_id: MESSAGE_ID,
+    text: 'Independent request',
+  } }));
+  await act(async () => finish(info));
+  expect(host.textContent).toContain('Setup closed');
+  expect(field(searchProviders).value).toBe('');
+  expect(action('alpha')).toBeTruthy();
+  expect(bridge.save).not.toHaveBeenCalled();
+});
 
 it('links only connected exact live groups and rejects stale, duplicate and shadowed routes', () => {
   const models = catalog();

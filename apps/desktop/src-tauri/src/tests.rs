@@ -37490,6 +37490,7 @@ mod jobs;
 mod language_servers;
 mod local_context;
 mod local_features;
+mod local_tools;
 mod markdown_export;
 mod mcp_apps;
 mod mcp_forms;

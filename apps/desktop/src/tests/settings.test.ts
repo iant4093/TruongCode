@@ -187,6 +187,10 @@ describe('providers page helpers (T9)', () => {
     expect(filterSetupProviders(providers, 'openai').map((p) => p.id)).toEqual(['openai']);
     expect(filterSetupProviders(providers, '  ').length).toBe(4);
     expect(filterSetupProviders(providers, 'zzz')).toEqual([]);
+    expect(filterSetupProviders(providers, 'OpEnAI Astra').map((p) => p.id)).toEqual(['openai']);
+    expect(filterSetupProviders(providers, 'gpt-4.1').map((p) => p.id)).toEqual(['openai']);
+    expect(filterSetupProviders(providers, 'astra 4.1')).toEqual([]);
+    expect(filterSetupProviders(providers, 'ANTHROPIC_API_KEY')).toEqual([]);
   });
 
   it('shows OpenCode as requiring a real key (no keyless free gateway, T16)', () => {

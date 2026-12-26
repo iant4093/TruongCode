@@ -7,7 +7,7 @@
 // Updates card and external links.
 import { ProjectIcon } from './ProjectIcon';
 import { memo, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { providerBlurb, type ProviderAction } from '../lib/onboarding';
+import { PROVIDER_SEARCH_LIMIT, providerBlurb, type ProviderAction } from '../lib/onboarding';
 import type { ProjectNames } from '../lib/projectNames';
 import { ChevronLeft, ChevronRight, ExternalLink, Folder, KeyRound, MoreHorizontal, Play, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
 import type {
@@ -130,7 +130,7 @@ import {
 } from '../lib/terminalPalette';
 import { useTerminalShells } from '../lib/useTerminalShells';
 import {
-  filterSetupProviders,
+  setupProviderResults,
   groupModelsByProvider,
   type ModelGroup,
   type ModelGroupReview,
@@ -2410,10 +2410,18 @@ export function ProvidersPanel({
   loading: boolean;
   error: string | null;
   onRetry: () => void;
-  onOpenSetup: (action?: ProviderAction) => void;
+  onOpenSetup: (action?: ProviderAction, search?: string) => void;
   canChangeSetup: boolean;
 }) {
-  const [query, setQuery] = useState(initialSearch);
+  // The refreshed provider may arrive after the panel. Any typing (even
+  // clearing the field) takes precedence over the pending return filter.
+  const [edited, setQuery] = useState<string>();
+  const query = edited ?? initialSearch;
+  const search = useRef<HTMLInputElement>(null);
+  const clear = () => {
+    setQuery('');
+    search.current?.focus();
+  };
   const providers = info?.providers ?? [];
   const linked = (id: string) => onViewModels && modelLinks?.has(id);
   // Count before filtering so an ID stays visible even when its namesake
@@ -2421,10 +2429,19 @@ export function ProvidersPanel({
   const labels = new Map<string, number>();
   for (const { label } of providers) labels.set(label, (labels.get(label) ?? 0) + 1);
   const name = (row: SetupProvider) => (labels.get(row.label) ?? 0) > 1 ? `${row.label} (${row.id})` : row.label;
-  const filtered = filterSetupProviders(providers, query);
+  const { providers: filtered, models } = useMemo(() => setupProviderResults(providers, query), [providers, query]);
   const sections = splitProvidersByConnection(filtered);
   const allSections = splitProvidersByConnection(providers);
   const filtering = query.trim().length > 0;
+  const openProvider = (provider: SetupProvider) => {
+    if (search.current?.value === query && canChangeSetup && !loading && !error) {
+      onOpenSetup(provider, filtering ? query : undefined);
+    }
+  };
+  const modelHint = (provider: SetupProvider) => {
+    const hint = models.get(provider);
+    return hint && <div className="settings-provider-desc">Matches <bdi>{hint}</bdi></div>;
+  };
   return (
     <section aria-labelledby="settings-providers-title">
       <div className="settings-page-head">
@@ -2489,10 +2506,29 @@ export function ProvidersPanel({
               <input
                 type="search"
                 className="text-input settings-search-input"
-                placeholder="Search providers…"
+                ref={search}
+                placeholder="Search providers or models…"
                 aria-label="Search providers"
+                aria-description="Down and Up move to the first or last visible provider."
+                maxLength={PROVIDER_SEARCH_LIMIT}
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229 || event.ctrlKey ||
+                      event.metaKey || event.shiftKey || event.altKey) return;
+                  if (event.key === 'Escape' && query) {
+                    event.stopPropagation();
+                    event.preventDefault();
+                    clear();
+                  } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && !event.repeat) {
+                    const rows = event.currentTarget.closest('section')?.querySelectorAll<HTMLButtonElement>(
+                      '.settings-provider-row button:not([data-provider-models]):enabled');
+                    if (!rows?.length) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    rows[event.key === 'ArrowDown' ? 0 : rows.length - 1].focus();
+                  }
+                }}
                 autoComplete="off"
                 spellCheck={false}
               />
@@ -2500,7 +2536,7 @@ export function ProvidersPanel({
                 <button
                   type="button"
                   className="icon-button settings-search-clear"
-                  onClick={() => setQuery('')}
+                  onClick={clear}
                   aria-label="Clear provider search"
                   title="Clear provider search"
                 >
@@ -2518,12 +2554,10 @@ export function ProvidersPanel({
           {filtering && filtered.length === 0 ? (
             <div className="card settings-projects-empty">
               <div className="card-body stack-sm">
-                <div className="settings-card-title">
-                  No providers match &ldquo;{query.trim()}&rdquo;
-                </div>
-                <p className="muted settings-card-description">Try a name or protocol.</p>
+                <div className="settings-card-title" role="status">No providers match this search.</div>
+                <p className="muted settings-card-description">Try a provider or model name.</p>
                 <div>
-                  <button type="button" className="button" onClick={() => setQuery('')}>
+                  <button type="button" className="button" onClick={clear}>
                     Clear search
                   </button>
                 </div>
@@ -2557,12 +2591,13 @@ export function ProvidersPanel({
                           {!linked(provider.id) && ' · ' + providerModelCount(provider)}
                           {provider.key_required ? '' : ' · local endpoints may omit the key'}
                         </div>
+                        {modelHint(provider)}
                       </div>
                       <div className="settings-provider-links">
                         <button
                           type="button"
                           className="button"
-                          onClick={() => onOpenSetup(provider)}
+                          onClick={() => openProvider(provider)}
                           disabled={!canChangeSetup || loading || !!error}
                           aria-label={`Manage ${provider.label} (${provider.id})`}
                           title={`Manage ${provider.label} in guided setup (rotate key / change model)`}
@@ -2610,6 +2645,7 @@ export function ProvidersPanel({
                         <div className="muted settings-provider-desc">
                           {providerBlurb(provider)} · {providerModelCount(provider)}
                         </div>
+                        {modelHint(provider)}
                         {!provider.key_required && (
                           <div className="muted settings-provider-desc">
                             {providerKeySourceLabel(provider)}
@@ -2619,7 +2655,7 @@ export function ProvidersPanel({
                       <button
                         type="button"
                         className="button"
-                        onClick={() => onOpenSetup(provider)}
+                        onClick={() => openProvider(provider)}
                         disabled={!canChangeSetup || loading || !!error}
                         aria-label={`Connect ${provider.label} (${provider.id})`}
                         title={`Connect ${provider.label} in guided setup`}

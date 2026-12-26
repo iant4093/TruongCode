@@ -13704,6 +13704,7 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 
 .settings-provider-name {
   overflow-wrap: anywhere;
+  word-break: break-word;
   color: var(--text-primary);
   font-size: 12.5px;
   font-weight: 500;
@@ -13714,6 +13715,7 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   font-size: 11px;
   line-height: 1.45;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .settings-provider-row .button {

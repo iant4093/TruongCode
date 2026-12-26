@@ -447,8 +447,8 @@ pub struct UndoArgs {
 /// `opencode-rs export [session | --pick] [-o <file>] [--include-recordings] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ExportArgs {
-    /// Session UUID to export (default: the most recently updated session in
-    /// the current workspace).
+    /// Session UUID to export. Defaults to the most recently updated active
+    /// top-level chat in the current workspace.
     #[arg(conflicts_with = "session_flag")]
     pub session: Option<Uuid>,
     /// Explicit alternative to a positional session UUID.
@@ -1793,8 +1793,8 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 // `sessions`
 // ---------------------------------------------------------------------------
 
-// Only the final write of a read-only listing can treat an early
-// reader exit (for example, piping a table into head) as success.
+// Only the final write to stdout may treat an early reader exit as success.
+// Finish all reads and any requested file save before calling this helper.
 fn write_listing<W: Write>(
     out: &mut W,
     render: impl FnOnce(&mut W) -> io::Result<()>,
@@ -2309,27 +2309,28 @@ fn explicit_or_latest_export(
     paths: &ConfigPaths,
     workspace_key: &str,
 ) -> Result<(SqliteRepository, SessionRecord), CliError> {
-    let repository = SqliteRepository::open(runtime::database_path(paths))?;
-    let session = match args.session.or(args.session_flag) {
-        Some(id) => repository
+    let path = runtime::database_path(paths);
+    if let Some(id) = args.session.or(args.session_flag) {
+        let repository = SqliteRepository::open(path)?;
+        let session = repository
             .get_session(id)?
-            .ok_or_else(|| CliError::Message(format!("session `{id}` was not found")))?,
-        None => {
-            let mut chosen = None;
-            for candidate in repository.list_sessions()? {
-                if candidate.workspace_path == workspace_key {
-                    chosen = Some(candidate);
-                    break;
-                }
-            }
-            chosen.ok_or_else(|| {
-                CliError::Message(
-                    "no sessions in this workspace to export: pass a session id or run a turn first"
-                        .to_owned(),
-                )
-            })?
-        }
-    };
+            .ok_or_else(|| CliError::Message(format!("session `{id}` was not found")))?;
+        return Ok((repository, session));
+    }
+    // Use the same eligible rows as --pick. Revalidate the exact selection
+    // in the snapshot used for both the summary and the full export.
+    let session = SqliteRepository::export_candidates(&path, workspace_key)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| CliError::Message(
+            "no sessions in this workspace available for export. Pass a session ID or start an active chat.".into(),
+        ))?;
+    let changed = || CliError::Message("The chat or workspace changed. Run export again.".into());
+    if runtime::current_workspace_root()? != paths.workspace_root {
+        return Err(changed());
+    }
+    let repository =
+        SqliteRepository::reviewed_export(&path, workspace_key, &session)?.ok_or_else(changed)?;
     Ok((repository, session))
 }
 
@@ -2371,72 +2372,75 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
         }
         let (messages, bytes) = target.save(repository, &session)?;
         if args.json {
-            println!(
-                "{}",
-                serde_json::json!({"recordings":true, "messages":messages, "bytes":bytes})
+            return print_json_listing(
+                &serde_json::json!({"recordings":true, "messages":messages, "bytes":bytes}),
             );
-        } else {
-            println!("Saved the full chat including recordings ({messages} messages).");
         }
-        return Ok(EXIT_SUCCESS);
+        return print_listing(|out| {
+            writeln!(
+                out,
+                "Saved the full chat including recordings ({messages} messages)."
+            )
+        });
     }
     let (payload, message_count) = if args.sanitize {
         transfer::export_sanitized_session_json(&repository, &session)?
     } else {
         transfer::ordinary_session_json(&repository, &session)?
     };
-    // A picker keeps one SQLite read snapshot through the final read.
-    // Release it before writing, in case a downstream process is slow.
+    // Release the read snapshot before writing to a potentially slow pipe.
     drop(repository);
-    match &args.output {
-        None => {
-            // stdout exports are always the T20 JSON payload, with or without --json.
-            print!("{payload}");
-            io::stdout().flush()?;
+    let Some(path) = &args.output else {
+        return print_listing(|out| out.write_all(payload.as_bytes()));
+    };
+    transfer::write_export_atomic(path, &payload)?;
+    if args.sanitize {
+        if args.json {
+            return print_json_listing(
+                &serde_json::json!({"sanitized":true, "messages":message_count, "bytes":payload.len()}),
+            );
         }
-        Some(path) => {
-            transfer::write_export_atomic(path, &payload)?;
-            if args.sanitize {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({"sanitized":true, "messages":message_count, "bytes":payload.len()})
-                    );
-                } else {
-                    println!("Exported sanitized summary ({message_count} messages).");
-                }
-                return Ok(EXIT_SUCCESS);
-            }
-            if args.pick && !args.json {
-                println!("Exported the selected session ({message_count} messages).");
-            } else if args.json {
-                let summary = ExportJson {
-                    session_id: session.id,
-                    title: if args.pick {
-                        export_pick::label(&paths, &session.title)
-                    } else {
-                        &session.title
-                    },
-                    path: path.display().to_string(),
-                    messages: message_count,
-                    bytes: payload.len(),
-                };
-                println!("{}", serde_json::to_string(&summary)?);
-            } else {
-                let title = if session.title.trim().is_empty() {
-                    "(untitled)"
-                } else {
-                    session.title.trim()
-                };
-                println!(
-                    "Exported session {} \"{title}\" ({message_count} messages) to {}",
-                    session.id,
-                    path.display()
-                );
-            }
-        }
+        return print_listing(|out| {
+            writeln!(
+                out,
+                "Exported sanitized summary ({message_count} messages)."
+            )
+        });
     }
-    Ok(EXIT_SUCCESS)
+    if args.json {
+        return print_json_listing(&ExportJson {
+            session_id: session.id,
+            title: if args.pick {
+                export_pick::label(&paths, &session.title)
+            } else {
+                &session.title
+            },
+            path: path.display().to_string(),
+            messages: message_count,
+            bytes: payload.len(),
+        });
+    }
+    if args.pick {
+        return print_listing(|out| {
+            writeln!(
+                out,
+                "Exported the selected session ({message_count} messages)."
+            )
+        });
+    }
+    let title = match session.title.trim() {
+        "" => "(untitled)",
+        title => title,
+    };
+    print_listing(|out| {
+        writeln!(
+            out,
+            "Exported session {} \"{}\" ({message_count} messages) to {}",
+            session.id,
+            display::label(title),
+            display::label(&path.to_string_lossy())
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------

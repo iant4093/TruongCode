@@ -23,7 +23,7 @@ import type {
   SetupProvider,
 } from '../contract';
 import { modelDisplayLabel, providerLabel } from './view';
-import { setupWorkspaceKey } from './onboarding';
+import { providerBrowser, setupWorkspaceKey } from './onboarding';
 import { firstModelChoices, matchModels } from './modelSearch';
 import { modelCost, type ModelCost } from './modelPicker';
 
@@ -199,16 +199,23 @@ export function splitProvidersByConnection(providers: readonly SetupProvider[]):
   return { connected, available };
 }
 
-/** Search providers by label, id or description (case-insensitive). */
+/** Same matches as guided setup, including a single model's ID or label. */
 export function filterSetupProviders(
   providers: readonly SetupProvider[],
   query: string,
 ): SetupProvider[] {
-  const needle = query.trim().toLowerCase();
-  if (needle.length === 0) return providers.slice();
-  return providers.filter((provider) =>
-    `${provider.label} ${provider.id} ${provider.description}`.toLowerCase().includes(needle),
-  );
+  return setupProviderResults(providers, query).providers;
+}
+
+export function setupProviderResults(providers: readonly SetupProvider[], query: string) {
+  const { matching } = providerBrowser({ providers }, query);
+  const models = new Map<SetupProvider, string>();
+  for (const { provider, modelMatch } of matching) {
+    if (!modelMatch) continue;
+    const { id, label } = modelMatch.model;
+    models.set(provider, id === label ? id : `${label} (${id})`);
+  }
+  return { providers: matching.map((item) => item.provider), models };
 }
 
 /** Human explanation of where a provider's key comes from (Providers page). */

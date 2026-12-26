@@ -353,7 +353,7 @@ export function SettingsView({
   onCancelInstall: () => void;
   onConfirmInstall: (acknowledged: boolean) => void;
   onOpenWorkspace: () => void;
-  onOpenSetup: (action?: ProviderAction) => void;
+  onOpenSetup: (action?: ProviderAction, search?: string) => void;
   onBack: () => void;
   onPopOut?: () => void;
   popOutBlocked?: boolean;
@@ -517,13 +517,18 @@ export function SettingsView({
   // Wait for the refreshed rows after cancellation. Only focus the same
   // provider or the general setup action, and never steal focus from a user.
   const restoredSetup = useRef<typeof setupReturn>(undefined);
+  const returnAction = useMemo(() => setupInfo && setupReturn && !setupLoading && !setupError &&
+    setupReturn.target.workspace === board.workspacePath ? resolveSetupDestination(setupInfo, setupReturn.target) : null,
+  [setupReturn, setupInfo, setupLoading, setupError, board.workspacePath]);
+  const returnSearch = returnAction && returnAction !== 'custom' && !setupReturn?.interrupted && canVisit
+    ? setupReturn?.target.search : undefined;
   useEffect(() => {
     if (!setupReturn || setupLoading || activeTab !== 'providers' || restoredSetup.current === setupReturn) return;
     restoredSetup.current = setupReturn;
     if (document.activeElement && document.activeElement !== document.body) return;
     const root = rootRef.current;
     if (!root) return;
-    const action = setupInfo && resolveSetupDestination(setupInfo, setupReturn.target);
+    const action = returnAction;
     const specific = action === 'custom'
       ? root.querySelector<HTMLButtonElement>('[data-setup-start="custom"]')
       : action && [...root.querySelectorAll<HTMLElement>('.settings-provider-row')]
@@ -531,7 +536,7 @@ export function SettingsView({
     const fallback = root.querySelector<HTMLButtonElement>('[data-setup-start="browse"]:enabled') ??
       root.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
     (specific && !specific.disabled ? specific : fallback)?.focus();
-  }, [activeTab, setupInfo, setupLoading, setupReturn]);
+  }, [activeTab, returnAction, setupLoading, setupReturn]);
 
   // A jump on the already-open page must reveal even a filtered-out row.
   const [shortcutVisit, resetShortcutsView] = useReducer((visit: number) => visit + 1, 0);
@@ -739,7 +744,7 @@ export function SettingsView({
               key={board.workspacePath}
               modelLinks={links}
               onViewModels={openProviderModels}
-              initialSearch={destination?.search}
+              initialSearch={destination?.search ?? returnSearch}
               phase={phase}
               info={setupInfo}
               loading={setupLoading}

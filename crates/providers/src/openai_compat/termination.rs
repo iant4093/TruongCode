@@ -39,6 +39,9 @@ enum ToolStream {
     DeltaError,
     Paused,
     NativePause,
+    NativeRejected(Value),
+    NativeTrailer(Value),
+    NativeEarly,
 }
 
 #[async_trait]
@@ -60,7 +63,7 @@ impl Provider for ToolStream {
                 }),
             ])));
         }
-        let start = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        let mut start = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
             "index":0,"id":"call_1","function":{"name":"record","arguments":"{\"n\":"}
         }]}}]});
         let mut calls = vec![json!({"index":0,"function":{"arguments":"1}"}})];
@@ -82,18 +85,41 @@ impl Provider for ToolStream {
             Self::DeltaError => end["choices"][0]["delta"]["error"] = json!("hidden-stream-detail"),
             Self::Paused => end["choices"][0]["finish_reason"] = json!("pause_turn"),
             Self::NativePause => end["choices"][0]["native_finish_reason"] = json!("pause_turn"),
+            Self::NativeRejected(reason) => {
+                end["choices"][0]["native_finish_reason"] = reason.clone()
+            }
+            Self::NativeTrailer(_) => end["choices"][0]["native_finish_reason"] = json!("tool_use"),
+            Self::NativeEarly => start["choices"][0]["native_finish_reason"] = json!("STOP"),
             _ => {}
         }
-        let usage =
+        let mut usage =
             json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":7,"cost":0.125}});
+        if let Self::NativeTrailer(reason) = self {
+            usage["choices"] = json!([{"index":0, "delta":{}, "finish_reason":"tool_calls", "native_finish_reason":reason}]);
+        }
         let middle = if matches!(self, Self::CorruptEnvelope) {
             "data: [\"hidden-stream-detail\"]\n\n"
         } else {
             ""
         };
-        let sse =
-            format!("data: {start}\n\n{middle}data: {end}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
-        let state = stream(self.name(), ROUTER, &sse);
+        let proof = json!({"choices":[{"delta":{"reasoning_details":[
+            {"type":"reasoning.encrypted","data":"hidden-stream-detail","index":0}
+        ]}}]});
+        let sse = format!(
+            "data: {proof}\n\ndata: {start}\n\n{middle}data: {end}\n\ndata: {usage}\n\ndata: [DONE]\n\n"
+        );
+        let client = OpenAiCompatProvider::new(OpenAiCompatConfig {
+            base_url: ROUTER.into(),
+            api_key: "fixture-key".into(),
+        })
+        .with_provider_id(self.name());
+        let (_, protocol, _) = client.prepare(&request, false)?;
+        let mut state = ResponseState::new(
+            Box::pin(futures::stream::iter([Ok(sse.into_bytes())])),
+            "fixture-key".into(),
+        );
+        state.configure(&client, protocol);
+        state.tools_requested = true;
         Ok(Box::pin(futures::stream::unfold(
             state,
             |mut state| async move {
@@ -143,6 +169,17 @@ async fn chat_done_sentinel_cannot_authorize_a_fragmented_tool_without_finish_re
         ToolStream::DeltaError,
         ToolStream::Paused,
         ToolStream::NativePause,
+        ToolStream::NativeRejected(json!("MAX_TOKENS")),
+        ToolStream::NativeRejected(json!("SAFETY")),
+        ToolStream::NativeRejected(json!("MALFORMED_FUNCTION_CALL")),
+        ToolStream::NativeRejected(json!("hidden-stream-detail")),
+        ToolStream::NativeRejected(json!("")),
+        ToolStream::NativeRejected(json!({"private":"hidden-stream-detail"})),
+        ToolStream::NativeRejected(json!(false)),
+        ToolStream::NativeTrailer(json!("STOP")),
+        ToolStream::NativeTrailer(json!("MAX_TOKENS")),
+        ToolStream::NativeTrailer(json!(["hidden-stream-detail"])),
+        ToolStream::NativeEarly,
     ] {
         let confirmed = matches!(stream, ToolStream::Confirmed);
         let recorder = Arc::new(Recorder::default());
@@ -181,6 +218,14 @@ async fn chat_done_sentinel_cannot_authorize_a_fragmented_tool_without_finish_re
         }
         let messages = store.load_messages(session_id).unwrap();
         assert!(!format!("{messages:?}").contains("hidden-stream-detail"));
+        assert_eq!(
+            messages
+                .iter()
+                .flat_map(|m| &m.parts)
+                .filter(|p| matches!(p, MessagePart::ProviderReplay(_)))
+                .count(),
+            usize::from(confirmed),
+        );
         assert!(messages.iter().flat_map(|m| &m.parts).any(|part| matches!(
             part,
             MessagePart::StepMeta {
@@ -212,6 +257,10 @@ async fn chat_choice_errors_before_or_after_a_tool_fail_the_entire_step_but_keep
         json!({"choices":[{"index":"0"}]}),
         json!({"choices":[{"index":-1}]}),
         json!({"choices":[{},{}]}),
+        json!({"choices":[{"index":0,"native_finish_reason":"tool_use"},{"index":1,"native_finish_reason":"MAX_TOKENS"}]}),
+        json!({"choices":[{"native_finish_reason":{"private":true}}]}),
+        json!({"choices":[{"native_finish_reason":"MAX_TOKENS"}]}),
+        json!({"choices":[{"native_finish_reason":"private"}]}),
         json!({"choices":[null]}),
         json!({"choices":{"index":1}}),
         json!({"choices":[{"delta":"private"}]}),
@@ -253,6 +302,67 @@ async fn chat_choice_errors_before_or_after_a_tool_fail_the_entire_step_but_keep
                     }
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_native_finish_allows_consistent_usage_trailers_and_normalized_limits() {
+    for (finish, native) in [
+        ("stop", "end_turn"),
+        ("stop", "pause_turn"),
+        ("tool_calls", "STOP"),
+        ("tool_calls", "tool_use"),
+        ("tool_calls", "tool_calls"),
+        ("length", "MAX_TOKENS"),
+        ("content_filter", "SAFETY"),
+        ("refusal", "refusal"),
+    ] {
+        let delta = if finish == "tool_calls" {
+            json!({"tool_calls":[{"index":0,"id":"call_1","function":{"name":"record","arguments":"{}"}}]})
+        } else {
+            json!({"content":"answer"})
+        };
+        let start = json!({"choices":[{"delta":delta,"native_finish_reason":null}]});
+        let end =
+            json!({"choices":[{"delta":{},"finish_reason":finish,"native_finish_reason":native}]});
+        let usage = json!({"choices":[{"delta":{},"finish_reason":finish,"native_finish_reason":native}],
+            "usage":{"prompt_tokens":9,"completion_tokens":7,"cost":0.125}});
+        for tail in ["", "data: [DONE]\n\n"] {
+            let mut state = stream(
+                "openrouter",
+                ROUTER,
+                &format!("data: {start}\n\ndata: {end}\n\ndata: {usage}\n\n{tail}"),
+            );
+            if finish == "tool_calls" {
+                assert!(matches!(
+                    state.next_item().await,
+                    Some(Ok(StreamChunk::ToolCallStart { .. }))
+                ));
+                assert!(matches!(
+                    state.next_item().await,
+                    Some(Ok(StreamChunk::ToolCallArgsDelta { .. }))
+                ));
+            } else {
+                assert_eq!(
+                    state.next_item().await,
+                    Some(Ok(StreamChunk::TextDelta("answer".into())))
+                );
+            }
+            assert_eq!(
+                state.next_item().await,
+                Some(Ok(StreamChunk::ProviderCharge { usd: 0.125 }))
+            );
+            assert!(
+                matches!(state.next_item().await, Some(Ok(StreamChunk::Usage(u))) if u.input_tokens == 9 && u.output_tokens == 7)
+            );
+            assert_eq!(
+                state.next_item().await,
+                Some(Ok(StreamChunk::Done {
+                    stop_reason: finish.into()
+                }))
+            );
+            assert!(state.next_item().await.is_none());
         }
     }
 }

@@ -2,8 +2,8 @@
 //! the next send or a change of owner. No transcript or file payload is
 //! serialized to a webview, shadow database or user-visible backup.
 use super::{
-    content, io_error, nearest, parent, run_blocking, stale, stamp, storage, storage_path, Batch,
-    Directory, GitSnapshotManager, Identity, Inner, RestoreTarget, RewindAction, RewindOutcome,
+    content, io_error, nearest, parent, run_blocking, stale, stamp, storage, storage_path, Anchor,
+    Batch, Directory, GitSnapshotManager, Inner, RestoreTarget, RewindAction, RewindOutcome,
     RewindPreview, SnapshotError, SqliteRepository, Stamp, Swap,
 };
 use crate::{
@@ -104,7 +104,7 @@ struct Original {
 
 struct Point {
     name: String,
-    parent: (usize, Identity),
+    parent: Anchor,
     installed: Option<Stamp>,
     digest: Option<blake3::Hash>,
     original: Option<Original>,
@@ -186,7 +186,8 @@ impl GitSnapshotManager {
                     .iter()
                     .zip(digests)
                     .map(|(swap, digest)| {
-                        Point::capture(stash, swap, digest, &mut remaining).map_err(io_error)
+                        Point::capture(&batch.root, stash, swap, digest, &mut remaining)
+                            .map_err(io_error)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 inner.verify_root().map_err(io_error)?;
@@ -237,7 +238,7 @@ impl GitSnapshotManager {
                 for point in &receipt.points {
                     let path = batch.root.join(&point.name);
                     if storage_path(&path, &git, &db)
-                        || nearest(&path).map_err(io_error)? != point.parent
+                        || nearest(&batch.root, &path).map_err(io_error)? != point.parent
                     {
                         return Err(io_error(stale()));
                     }
@@ -245,6 +246,7 @@ impl GitSnapshotManager {
                         &inner,
                         RestoreTarget {
                             name: point.name.clone(),
+                            parent: point.parent,
                             path,
                             entry: None,
                         },
@@ -292,6 +294,7 @@ fn proposed_digests(files: Option<&Batch>) -> Result<Vec<Option<blake3::Hash>>, 
 
 impl Point {
     fn capture(
+        root: &std::path::Path,
         stash: &Directory,
         swap: &Swap,
         digest: Option<blake3::Hash>,
@@ -327,7 +330,7 @@ impl Point {
         }
         Ok(Self {
             name: swap.name.clone(),
-            parent: nearest(&swap.path)?,
+            parent: nearest(root, &swap.path)?,
             installed: swap.after.clone(),
             digest,
             original,
@@ -335,10 +338,12 @@ impl Point {
     }
 
     fn propose(&self, stash: &Directory, swap: &mut Swap) -> io::Result<()> {
-        if swap.before != self.installed {
+        if swap.before != self.installed
+            || swap.reviewed_parent != self.parent
+            || (self.parent.blocked() && self.original.is_some())
+        {
             return Err(stale());
         }
-        swap.reviewed_parent = Some(self.parent);
         swap.reviewed_content = self.digest;
         if let Some(original) = &self.original {
             let mut file = stash.file(&swap.proposed, true)?;

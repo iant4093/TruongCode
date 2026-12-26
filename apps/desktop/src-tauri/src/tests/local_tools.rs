@@ -1,0 +1,208 @@
+//! Exercise the complete desktop inventory on the actual compatible wire.
+use super::*;
+
+const EXTRA: &str = "browser_network";
+
+fn calls(pairs: &[(&str, &str, Value)]) -> ScriptedTurn {
+    let calls = pairs
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name, args))| {
+            json!({
+                "index":index,"id":id,"type":"function",
+                "function":{"name":name,"arguments":args.to_string()}
+            })
+        })
+        .collect::<Vec<_>>();
+    let frame = |delta: Value, end: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "id":"chatcmpl-tools","object":"chat.completion.chunk","created":1734134400,
+                "model":TEST_MODEL,"choices":[{"index":0,"delta":delta,"finish_reason":end}]
+            })
+        )
+    };
+    ScriptedTurn::new(vec![
+        frame(json!({"role":"assistant","tool_calls":calls}), Value::Null),
+        frame(json!({}), json!("tool_calls")),
+        "data: [DONE]\n\n".into(),
+    ])
+}
+
+fn desktop(base: &str, window: u32) -> WorkspaceFixture {
+    let fixture = WorkspaceFixture::new(&format!("{base}/v1"));
+    let path = fixture._root.path().join("models.toml");
+    let catalog = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("kind = \"anthropic\"", "kind = \"openai_compat\"")
+        .replace(
+            "context_window = 200000",
+            &format!("context_window = {window}"),
+        )
+        .replace("max_output = 16384", "max_output = 1024");
+    std::fs::write(path, catalog).unwrap();
+    let project = fixture.workspace.join("opencode.toml");
+    let mut config = std::fs::read_to_string(&project).unwrap();
+    config.push_str("\n[permissions]\nbrowser = \"deny\"\n");
+    std::fs::write(project, config).unwrap();
+    fixture
+}
+
+fn offered<'a>(request: &'a Value, name: &str) -> Option<&'a Value> {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["function"])
+        .find(|t| t["name"] == name)
+}
+
+fn outcome(snapshot: &WorkspaceSnapshot, id: &str, error: bool) -> String {
+    let (is_error, text) = snapshot
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .find_map(|part| match part {
+            MessagePart::ToolResult {
+                call_id,
+                output,
+                is_error,
+                ..
+            } if call_id == id => Some((*is_error, output.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing receipt for {id}"));
+    assert_eq!(is_error, error, "{text}");
+    text
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_desktop_reveals_browser_tools_only_on_a_fresh_step_and_keeps_project_denials() {
+    let provider = MockProvider::start(vec![
+        calls(&[
+            ("pick", "select_tools", json!({"names":[EXTRA]})),
+            ("premature", EXTRA, json!({})),
+        ]),
+        calls(&[("actual", EXTRA, json!({"failed_only":true}))]),
+        ScriptedTurn::new(openai_text_turn("Respected the project.")),
+        ScriptedTurn::new(openai_text_turn("New task.")),
+    ])
+    .await;
+    let fixture = desktop(&provider.base_url, 4096);
+    let runtime = AppRuntime::start(
+        fixture
+            .options()
+            .with_browser(Arc::new(crate::browser::BrowserManager::detached())),
+        Arc::new(RecordingSink::new()),
+    )
+    .await;
+    assert!(runtime.active_tool_names().await.iter().any(|n| n == EXTRA));
+    runtime.send_prompt("Check requests.").await.unwrap();
+    let done = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let turns = non_title_requests(&provider);
+    let wire: Vec<Value> = turns
+        .iter()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(wire.len(), 3);
+    assert!(offered(&wire[0], "select_tools").is_some());
+    assert!(offered(&wire[0], "read").is_some());
+    assert!(offered(&wire[0], EXTRA).is_none());
+    assert!(outcome(&done, "pick", false).contains(EXTRA));
+    assert!(outcome(&done, "premature", true).contains("select_tools"));
+    let selected = offered(&wire[1], EXTRA).unwrap();
+    assert_eq!(
+        selected["parameters"]["properties"]["failed_only"]["type"],
+        "boolean"
+    );
+    let error = outcome(&done, "actual", true);
+    assert!(error.to_ascii_lowercase().contains("denied"), "{error}");
+    for request in &wire {
+        assert!(request["max_tokens"].as_u64().unwrap() >= 512);
+        // A regression to all desktop schemas is larger than this entire window.
+        assert!(request.to_string().len() < 4 * 4096);
+    }
+    runtime.send_prompt("New task").await.unwrap();
+    let _ = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let turns = non_title_requests(&provider);
+    assert_eq!(turns.len(), 4);
+    assert!(offered(&serde_json::from_str(&turns[3]).unwrap(), EXTRA).is_none());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+async fn first_payload(window: u32, mode: AgentMode) -> Value {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(openai_text_turn("Ready."))]).await;
+    let fixture = desktop(&provider.base_url, window);
+    let runtime = AppRuntime::start(
+        fixture
+            .options()
+            .with_mode(mode)
+            .with_browser(Arc::new(crate::browser::BrowserManager::detached())),
+        Arc::new(RecordingSink::new()),
+    )
+    .await;
+    runtime.send_prompt("Inspect files").await.unwrap();
+    let done = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(done.mode, mode);
+    let turns = non_title_requests(&provider);
+    assert_eq!(turns.len(), 1);
+    let request: Value = serde_json::from_str(&turns[0]).unwrap();
+    runtime.shutdown().await;
+    provider.shutdown().await;
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_context_projection_keeps_real_read_and_normal_large_context_behavior() {
+    for window in [2048, 4096, 8192, 32768] {
+        let request = first_payload(window, AgentMode::Build).await;
+        assert!(offered(&request, "read").is_some(), "{window}");
+        assert!(request["max_tokens"].as_u64().unwrap() >= u64::from(window / 8).min(1024));
+        if window == 8192 {
+            assert!(offered(&request, "select_tools").is_some());
+            assert!(request.to_string().len() < (window as usize - 1024) * 4);
+        }
+        if window == 32768 {
+            assert!(offered(&request, "select_tools").is_none());
+            assert!(offered(&request, EXTRA).is_some());
+            assert!(request["tools"].as_array().unwrap().len() >= 35);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_plan_cannot_select_a_hidden_browser_mutation() {
+    let provider = MockProvider::start(vec![
+        calls(&[("pick", "select_tools", json!({"names":[EXTRA]}))]),
+        ScriptedTurn::new(openai_text_turn("Only reading.")),
+    ])
+    .await;
+    let fixture = desktop(&provider.base_url, 2048);
+    let runtime = AppRuntime::start(
+        fixture
+            .options()
+            .with_mode(AgentMode::Plan)
+            .with_browser(Arc::new(crate::browser::BrowserManager::detached())),
+        Arc::new(RecordingSink::new()),
+    )
+    .await;
+    runtime.send_prompt("Investigate.").await.unwrap();
+    let done = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(done.mode, AgentMode::Plan);
+    let turns = non_title_requests(&provider);
+    assert_eq!(turns.len(), 2);
+    for turn in &turns {
+        let wire: Value = serde_json::from_str(turn).unwrap();
+        assert!(offered(&wire, "read").is_some());
+        assert!(offered(&wire, "select_tools").is_some());
+        assert!(offered(&wire, EXTRA).is_none());
+        assert!(offered(&wire, "edit").is_none());
+        assert!(offered(&wire, "bash").is_none());
+        assert!(wire["max_tokens"].as_u64().unwrap() >= 256);
+    }
+    assert!(outcome(&done, "pick", true).contains("Unknown tool in this mode"));
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

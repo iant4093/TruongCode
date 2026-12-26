@@ -271,7 +271,21 @@ impl AgentRunner {
                 .any(|tool| tool.name() == call.name)
             {
                 let mode = context.agent_mode;
-                let message = if mode == AgentMode::Build {
+                let message = if self
+                    .config
+                    .tools
+                    .iter()
+                    .all(|t| t.name() != super::runner::SELECTOR)
+                    && active_tools
+                        .iter()
+                        .any(|t| t.name() == super::runner::SELECTOR)
+                    && self
+                        .tools_for_mode(mode)
+                        .iter()
+                        .any(|t| t.name() == call.name)
+                {
+                    format!("Tool {} is not in this step. Request it with select_tools and wait for its definition before calling it.",call.name)
+                } else if mode == AgentMode::Build {
                     format!("Tool `{}` is unavailable for this model. Use the editing tools listed in this request.",call.name)
                 } else {
                     format!("Tool `{}` is not available in {mode} mode", call.name)

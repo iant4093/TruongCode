@@ -69,6 +69,64 @@ fn seed(repo: &SqliteRepository, workspace: &str, parent: Option<Uuid>) -> Uuid 
 }
 
 #[test]
+fn implicit_export_selects_the_latest_active_primary_in_this_workspace() {
+    let lab = Lab::new();
+    let path = database_path(&lab.paths);
+    assert_eq!(lab.run(&["export"]).status.code(), Some(1));
+    assert!(!path.exists());
+    let repo = SqliteRepository::open(path).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let previous = seed(&repo, &key, None);
+    let primary = seed(&repo, &key, None);
+    repo.append_message(&Message::text(
+        primary,
+        Role::Assistant,
+        "reply",
+        now_millis(),
+    ))
+    .unwrap();
+    let worker = seed(&repo, &key, Some(primary));
+    let archived = seed(&repo, &key, None);
+    repo.set_session_archived(archived, true).unwrap();
+    let foreign = seed(&repo, "other-project", None);
+
+    let latest = lab.run(&["session", "list", "-n", "1", "--json"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&latest.stdout).unwrap()[0]["id"],
+        json!(primary)
+    );
+    let explicit = lab.run(&["export", &primary.to_string()]);
+    assert!(explicit.status.success());
+    for command in [&["export"][..], &["session", "export"]] {
+        let result = lab.run(command);
+        assert!(result.status.success() && result.stderr.is_empty());
+        assert_eq!(result.stdout, explicit.stdout);
+        let summary = lab.run(&[command, &["--sanitize"]].concat());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&summary.stdout).unwrap()["message_count"],
+            2
+        );
+    }
+    repo.set_session_archived(primary, true).unwrap();
+    assert_eq!(
+        lab.run(&["export"]).stdout,
+        lab.run(&["export", &previous.to_string()]).stdout
+    );
+    repo.set_session_archived(previous, true).unwrap();
+    let missing = lab.run(&["session", "export", "-o", "ignored.json"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert!(!lab.paths.workspace_root.join("ignored.json").exists());
+    for id in [worker, archived, foreign] {
+        let selected = lab.run(&["session", "export", "--session", &id.to_string()]);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&selected.stdout).unwrap()["session"]["id"],
+            json!(id)
+        );
+    }
+}
+
+#[test]
 fn archive_and_unarchive_are_workspace_scoped_and_preserve_default_inventory() {
     let lab = Lab::new();
     let missing = Uuid::new_v4().to_string();

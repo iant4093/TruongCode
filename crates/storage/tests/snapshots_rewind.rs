@@ -884,6 +884,100 @@ mod turn_undo {
     }
 
     #[tokio::test]
+    async fn blocked_deletion_round_trips_a_turn_without_touching_the_blocker() {
+        let case = Case::new();
+        let selected = case.message(Role::User, "work");
+        case.write("sibling", "before");
+        case.snapshot(selected, &["sibling", "slot/path/gone", "slot/direct"])
+            .await;
+        case.write("sibling", "after");
+        case.write("slot", "keep me");
+        let preview = case
+            .manager
+            .preview_rewind(&case.repo, case.review(selected))
+            .await
+            .unwrap();
+        assert_eq!(
+            preview
+                .files()
+                .filter(|(_, action)| *action == RewindAction::AlreadyAbsent)
+                .count(),
+            2
+        );
+        let redo = stage(&case, selected).await;
+        assert_eq!(case.read("slot"), "keep me");
+        assert_eq!(case.read("sibling"), "before");
+        assert_eq!(
+            redo.files()
+                .filter(|(_, action)| *action == RewindAction::AlreadyAbsent)
+                .count(),
+            2
+        );
+        case.manager
+            .redo_turn(&case.repo, redo, || true)
+            .await
+            .unwrap();
+        assert_eq!(case.read("slot"), "keep me");
+        assert_eq!(case.read("sibling"), "after");
+        assert_eq!(case.repo.load_messages(case.session.id).unwrap().len(), 1);
+        case.assert_clean();
+    }
+
+    #[tokio::test]
+    async fn blocked_deletion_rejects_late_parent_replacement_and_compensates_siblings() {
+        let case = Case::new();
+        let selected = case.message(Role::User, "task");
+        case.write("sibling", "before");
+        case.snapshot(selected, &["sibling", "slot/direct"]).await;
+        case.write("sibling", "after");
+        case.write("slot", "independent");
+        let preview = case
+            .manager
+            .preview_rewind(&case.repo, case.review(selected))
+            .await
+            .unwrap();
+        let root = case.project.clone();
+        let changed = case
+            .manager
+            .confirm_rewind(&case.repo, preview.into(), move || {
+                fs::rename(root.join("slot"), root.join("previous")).unwrap();
+                fs::create_dir(root.join("slot")).unwrap();
+                fs::write(root.join("slot/direct"), "new file").unwrap();
+                true
+            })
+            .await;
+        assert!(changed.is_err());
+        assert_eq!(case.read("slot/direct"), "new file");
+        assert_eq!(case.read("previous"), "independent");
+        assert_eq!(case.read("sibling"), "after");
+        assert_eq!(case.repo.load_messages(case.session.id).unwrap().len(), 1);
+        case.assert_clean();
+    }
+
+    #[tokio::test]
+    async fn blocked_deletion_cannot_reuse_a_redo_for_a_new_identical_file() {
+        let case = Case::new();
+        let selected = case.message(Role::User, "task");
+        case.write("sibling", "before");
+        case.snapshot(selected, &["sibling", "slot/path/gone"])
+            .await;
+        case.write("sibling", "after");
+        case.write("slot", "independent");
+        let redo = stage(&case, selected).await;
+        fs::rename(case.project.join("slot"), case.project.join("previous")).unwrap();
+        case.write("slot", "independent");
+        assert!(case
+            .manager
+            .redo_turn(&case.repo, redo, || true)
+            .await
+            .is_err());
+        assert_eq!(case.read("slot"), "independent");
+        assert_eq!(case.read("sibling"), "before");
+        assert!(case.repo.load_messages(case.session.id).unwrap().is_empty());
+        case.assert_clean();
+    }
+
+    #[tokio::test]
     async fn exact_turn_redo_includes_current_user_edits_new_deleted_and_missing_files_once() {
         let case = Case::new();
         case.message(Role::User, "previous");

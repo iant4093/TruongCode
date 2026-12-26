@@ -335,16 +335,13 @@ impl ContextEstimate {
         .fold(0_u64, u64::saturating_add)
     }
 
-    fn header(request: &CompletionRequest) -> Self {
+    pub(super) fn header(request: &CompletionRequest) -> Self {
         let mut report = Self {
             instructions: tokens(units(&request.system_prompt)),
             ..Self::default()
         };
         for tool in &request.tools {
-            let chars = units(&tool.name)
-                .saturating_add(units(&tool.description))
-                .saturating_add(json_units(&tool.parameters));
-            report.tool_definitions = report.tool_definitions.saturating_add(tokens(chars));
+            report.tool_definitions = report.tool_definitions.saturating_add(tool_tokens(tool));
         }
         report
     }
@@ -417,6 +414,14 @@ impl ContextEstimate {
             }
         }
     }
+}
+
+pub(super) fn tool_tokens(tool: &crate::ToolDefinition) -> u64 {
+    tokens(
+        units(&tool.name)
+            .saturating_add(units(&tool.description))
+            .saturating_add(json_units(&tool.parameters)),
+    )
 }
 
 fn header_tokens(request: &CompletionRequest) -> u64 {

@@ -2308,6 +2308,56 @@ async fn closed_stdout(env: &CliEnv, args: &[&str]) {
 }
 
 #[tokio::test]
+async fn export_handles_closed_stdout_after_reading_or_saving_the_requested_bytes() {
+    let env = CliEnv::new();
+    let (source, _) = rich_session(&env);
+    let id = source.id.to_string();
+    for (suffix, flag) in [("full", &[][..]), ("summary", &["--sanitize"][..])] {
+        let args = [&["session", "export", &id][..], flag].concat();
+        let expected = env.run(&args, &[]).await;
+        assert_success(&expected, "export payload");
+        closed_stdout(&env, &args).await;
+        for (name, extra) in [("text", &[][..]), ("json", &["--json"][..])] {
+            let path = format!("{suffix}-{name}.json");
+            closed_stdout(&env, &[&["export", "-o", &path][..], flag, extra].concat()).await;
+            assert_eq!(
+                std::fs::read(env.workspace.join(path)).unwrap(),
+                expected.stdout
+            );
+        }
+    }
+    let failed =
+        output_without_reader(&env, &["session", "export", "-o", "missing/out.json"]).await;
+    assert_clean_failure(&failed, "export to missing folder", "parent directory");
+}
+
+#[tokio::test]
+async fn export_filters_only_the_human_confirmation_and_preserves_the_real_path() {
+    let env = CliEnv::new();
+    let title = "hello\nline\t\u{1b}red\u{202e}end";
+    env.seed_session(title, TEST_MODEL);
+    let path = "report\u{202e}name.json";
+    let original = env.run(&["export"], &[]).await;
+    assert_success(&original, "original payload");
+    let result = env.run(&["session", "export", "-o", path], &[]).await;
+    assert_success(&result, "human confirmation");
+    let shown = stdout_of(&result);
+    assert_eq!(shown.lines().count(), 1);
+    assert!(shown.contains("hello line  red end") && shown.contains("report name.json"));
+    assert_eq!(
+        std::fs::read(env.workspace.join(path)).unwrap(),
+        original.stdout
+    );
+    let json = env.run_json(&["export", "-o", path, "--json"], &[]).await;
+    assert_eq!(json["title"], title);
+    assert_eq!(json["path"], path);
+    assert_eq!(
+        std::fs::read(env.workspace.join(path)).unwrap(),
+        original.stdout
+    );
+}
+
+#[tokio::test]
 async fn read_only_inventories_handle_early_pipe_exit_without_changing_output_or_state() {
     let env = CliEnv::new();
     let row = env.seed_session("unchanged", TEST_MODEL);

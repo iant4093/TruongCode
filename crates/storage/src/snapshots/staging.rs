@@ -383,7 +383,7 @@ struct Tree<'a> {
     git_dir: &'a Path,
 }
 
-fn link(metadata: &fs::Metadata) -> bool {
+pub(super) fn link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

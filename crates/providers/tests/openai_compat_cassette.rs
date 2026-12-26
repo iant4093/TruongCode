@@ -3411,6 +3411,31 @@ mod gateway_dispatch {
     }
 
     #[tokio::test]
+    async fn chat_gateway_native_finish_cannot_be_overridden_by_a_delayed_normalized_marker() {
+        for (native, valid) in [
+            (json!("MAX_TOKENS"), false),
+            (json!("SAFETY"), false),
+            (json!("pause_turn"), false),
+            (json!({"private-marker":true}), false),
+            (json!("private-marker"), false),
+            (json!("tool_use"), true),
+            (json!("STOP"), true),
+            (Value::Null, true),
+        ] {
+            let last = json!({"choices":[{"index":0, "native_finish_reason":native, "delta":{
+                "tool_calls":[{"index":0,"function":{"arguments":"1}"}}]
+            }}]});
+            check_frame(
+                json!("{\"n\":"),
+                Some(last),
+                json!("tool_calls"),
+                valid.then(|| json!({"n":1})),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn chat_gateway_corruption_cannot_authorize_a_staged_tool() {
         for bad in [
             json!(["private-marker"]),
@@ -3428,6 +3453,86 @@ mod gateway_dispatch {
                 Some(json!({"n":1})),
             )
             .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_native_interruption_prevents_dispatch_replay_and_automatic_continuation() {
+        for (outer, nested, valid) in [
+            (json!("MAX_TOKENS"), Value::Null, false),
+            (Value::Null, json!("SAFETY"), false),
+            (json!({"private":true}), Value::Null, false),
+            (json!("STOP"), json!("tool_use"), false),
+            (Value::Null, json!("MALFORMED_FUNCTION_CALL"), false),
+            (json!("STOP"), json!("stop"), true),
+            (Value::Null, json!("tool_use"), true),
+        ] {
+            for staged in [false, true] {
+                let output = json!([
+                    {"type":"reasoning","id":"rs_1","encrypted_content":"private-proof","summary":[]},
+                    {"type":"function_call","id":"fc_1","call_id":"c","name":"record",
+                        "arguments":"{\"n\":7}","status":"completed"}
+                ]);
+                let mut events = Vec::new();
+                if staged {
+                    events.push(json!({"type":"response.output_item.done","output_index":1,
+                        "response_id":"resp_1","item":output[1]}));
+                }
+                events.push(
+                    json!({"type":"response.completed","native_finish_reason":outer,
+                    "response":{"id":"resp_1","status":"completed","output":output,
+                        "finish_reason":"tool_calls","native_finish_reason":nested,
+                        "usage":{"input_tokens":9,"output_tokens":7}}}),
+                );
+                let server = MockServer::start(vec![
+                    responses_turn(events),
+                    responses_turn(vec![json!({"type":"response.completed","response":{
+                        "status":"completed","output":[{"type":"message","id":"msg_ok",
+                            "content":[{"type":"output_text","text":"Recorded once."}]}]
+                    }})]),
+                ])
+                .await;
+                let adapter =
+                    provider(&format!("{}/v1/responses", server.base_url)).with_provider_id("lab");
+                let id = Uuid::new_v4();
+                let store = Arc::new(InMemoryMessageStore::new());
+                let recorder = Arc::new(Record::default());
+                let runner = replay_runner(id, Arc::new(adapter), store.clone(), recorder.clone());
+                let result = runner.run_turn("record once").await;
+                let requests = server.requests();
+                assert_eq!(requests.len(), 1 + usize::from(valid));
+                let messages = store.load_messages(id).unwrap();
+                assert!(!format!("{messages:?}").contains("private"));
+                assert!(messages.iter().flat_map(|m| &m.parts).any(|part| matches!(
+                    part,
+                    MessagePart::StepMeta {
+                        input_tokens: 9,
+                        output_tokens: 7,
+                        ..
+                    }
+                )));
+                if valid {
+                    assert!(result.is_ok());
+                    assert!(messages.iter().flat_map(|m| &m.parts).any(|part| matches!(
+                        part, MessagePart::Text{text} if text=="Recorded once."
+                    )));
+                    assert_eq!(*recorder.0.lock().unwrap(), [json!({"n":7})]);
+                    assert!(requests[1].body["input"]
+                        .to_string()
+                        .contains("private-proof"));
+                } else {
+                    assert!(recorder.0.lock().unwrap().is_empty());
+                    assert!(matches!(result,
+                        Err(AgentError::Provider(ProviderError::Stream { message })) if !message.contains("private")
+                    ));
+                    assert!(!messages.iter().flat_map(|m| &m.parts).any(|part| matches!(
+                        part,
+                        MessagePart::ToolCall { .. }
+                            | MessagePart::ToolResult { .. }
+                            | MessagePart::ProviderReplay(_)
+                    )));
+                }
+            }
         }
     }
 

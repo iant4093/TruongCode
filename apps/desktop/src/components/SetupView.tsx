@@ -83,6 +83,7 @@ import {
   providerBrowser,
   providerById,
   resolveSetupDestination,
+  setupProviderMatch,
   setupWorkspaceKey,
   type SetupDestination,
   providerAccessHint,
@@ -428,7 +429,7 @@ export function SetupView({
         setStep(action === 'custom' ? 'custom' : selected ? 'connect' : 'provider');
         setProviderQuery('');
         setShowAllProviders(false);
-        setModelQuery('');
+        setModelQuery(selected ? setupProviderMatch(selected, destination?.search)?.modelMatch?.query ?? '' : '');
         setCustomKeyCleared(false);
         setCustomErrors({});
         setCustomActive(false);

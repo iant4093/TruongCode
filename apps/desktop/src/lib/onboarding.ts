@@ -19,6 +19,16 @@ export type ProviderAction = SetupProvider | 'custom';
 export interface SetupDestination {
   workspace: string;
   action: ProviderAction;
+  /** A short-lived filter from the provider row. Never part of complete_setup. */
+  search?: string;
+}
+
+export const PROVIDER_SEARCH_LIMIT = 512;
+
+/** Recompute a filter against one provider's public catalog, never key fields. */
+export function setupProviderMatch(provider: SetupProvider, search?: string): ProviderChoice | null {
+  if (!search?.trim() || search.length > PROVIDER_SEARCH_LIMIT || /[\p{Cc}\p{Cs}]/u.test(search)) return null;
+  return providerBrowser({ providers: [provider] }, search).matching[0] ?? null;
 }
 
 /** On Windows the folder picker needs native separators while snapshots use
@@ -45,6 +55,18 @@ export function resolveSetupDestination(info: SetupInfo, target: SetupDestinatio
   if (matches.length !== 1 || provider.custom !== action.custom ||
       provider.label !== action.label || provider.key_required !== action.key_required ||
       provider.key_source !== action.key_source || provider.env_var !== action.env_var) return null;
+  if (target.search) {
+    const prior = setupProviderMatch(action, target.search);
+    const fresh = setupProviderMatch(provider, target.search);
+    if (!prior || !fresh || prior.modelMatch?.query !== fresh.modelMatch?.query) return null;
+    if (prior.modelMatch) {
+      const before = prior.modelMatch.model;
+      const after = fresh.modelMatch?.model;
+      if (!after || before.id !== after.id || before.label !== after.label ||
+          action.models.filter((model) => model.id === before.id).length !== 1 ||
+          provider.models.filter((model) => model.id === after.id).length !== 1) return null;
+    }
+  }
   return provider;
 }
 
@@ -91,7 +113,7 @@ export const POPULAR_PROVIDER_IDS: readonly string[] = [
 ];
 
 /** Provider rows in catalog order, with recommended/key-detected badges. */
-export function providerChoices(info: SetupInfo): ProviderChoice[] {
+export function providerChoices(info: { providers: readonly SetupProvider[] }): ProviderChoice[] {
   return info.providers.map((provider, index) => ({
     provider,
     recommended: index === 0,
@@ -119,7 +141,7 @@ export interface ProviderBrowser {
  * precede names, descriptions and individual models. Avoid combining one
  * model's name with a different model's ID to invent a match.
  */
-export function providerBrowser(info: SetupInfo, query: string): ProviderBrowser {
+export function providerBrowser(info: { providers: readonly SetupProvider[] }, query: string): ProviderBrowser {
   const all = providerChoices(info);
   const fold = (text: string) => text.normalize().toLowerCase();
   const needle = fold(query.trim());

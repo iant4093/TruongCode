@@ -1165,3 +1165,85 @@ async fn missing_parent_does_not_stage_deletions_of_its_indexed_children() {
         "keep"
     );
 }
+
+#[tokio::test]
+async fn blocked_deletion_skips_only_missing_targets_and_restores_a_sibling() {
+    let fixture = fixture().await;
+    let sibling = fixture.write("tracked", "before");
+    let snapshot = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[
+                sibling,
+                fixture.workspace.join("folder/item"),
+                fixture.workspace.join("folder/deeper/nested"),
+            ],
+        )
+        .await
+        .unwrap();
+    fixture.write("tracked", "changed");
+    let blocker = fixture.write("folder", "independent");
+    fixture.manager.restore(snapshot.id).await.unwrap();
+    assert_eq!(fixture.read("tracked"), "before");
+    assert_eq!(fixture.read("folder"), "independent");
+    assert!(std::fs::symlink_metadata(blocker).unwrap().is_file());
+}
+
+#[tokio::test]
+async fn blocked_deletion_never_suppresses_required_writes() {
+    let fixture = fixture().await;
+    let sibling = fixture.write("tracked", "before");
+    let needed = fixture.write("folder/deeper/nested", "must restore");
+    let snapshot = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[sibling, needed.clone()],
+        )
+        .await
+        .unwrap();
+    fixture.write("tracked", "changed");
+    std::fs::remove_file(needed).unwrap();
+    std::fs::remove_dir(fixture.workspace.join("folder/deeper")).unwrap();
+    std::fs::remove_dir(fixture.workspace.join("folder")).unwrap();
+    fixture.write("folder", "independent");
+    assert!(fixture.manager.restore(snapshot.id).await.is_err());
+    assert_eq!(fixture.read("tracked"), "changed");
+    assert_eq!(fixture.read("folder"), "independent");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn blocked_deletion_rejects_a_link_to_a_regular_file_or_its_parent() {
+    use std::os::unix::fs::symlink;
+    let fixture = fixture().await;
+    let sibling = fixture.write("tracked", "before");
+    let snapshot = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[sibling, fixture.workspace.join("x/deeper/nested")],
+        )
+        .await
+        .unwrap();
+    fixture.write("tracked", "after");
+    let slot = fixture.workspace.join("x");
+    let plain = fixture.write("plain", "independent");
+    symlink(&plain, &slot).unwrap();
+    assert!(fixture.manager.restore(snapshot.id).await.is_err());
+    assert_eq!(fixture.read("tracked"), "after");
+    assert_eq!(std::fs::read_link(&slot).unwrap(), plain);
+    std::fs::remove_file(&slot).unwrap();
+    let target = fixture.workspace.join("inner");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("deeper"), "blocker").unwrap();
+    symlink(&target, &slot).unwrap();
+    assert!(fixture.manager.restore(snapshot.id).await.is_err());
+    assert_eq!(fixture.read("tracked"), "after");
+    assert_eq!(fixture.read("plain"), "independent");
+    assert_eq!(std::fs::read_link(&slot).unwrap(), target);
+}

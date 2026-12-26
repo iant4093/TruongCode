@@ -484,7 +484,13 @@ import { modelName } from './lib/modelLabel';
 import { sameCompaction, validCompaction } from './lib/compactionSettings';
 import type { CompactionResult } from './components/CompactionCard';
 import type { SettingHit } from './lib/settingsSearch';
-import { setupWorkspaceKey, type ProviderAction, type SetupDestination } from './lib/onboarding';
+import {
+  resolveSetupDestination,
+  setupProviderMatch,
+  setupWorkspaceKey,
+  type ProviderAction,
+  type SetupDestination,
+} from './lib/onboarding';
 import { resolveTextRendering } from './lib/textRendering';
 import { TerminalToggleButton } from './components/TerminalToggleButton';
 import { Sidebar } from './components/Sidebar';
@@ -2596,9 +2602,10 @@ export function App() {
     )) {
       next = { ...next, secretEditor: null };
     }
-    if (next.setupDestination && next.setupDestination === prior.setupDestination && next.setupReconfigure &&
-        (providerSetupBusy(next) || next.preferences.activeTabId !== prior.preferences.activeTabId ||
-          prior.composerOwner !== next.composerOwner || !sameSetupDraft(prior, next.board))) {
+    const setupInterrupted = !!(next.setupDestination || next.setupReturn?.target.search) &&
+      (providerSetupBusy(next) || next.preferences.activeTabId !== prior.preferences.activeTabId ||
+        prior.composerOwner !== next.composerOwner || !sameSetupDraft(prior, next.board));
+    if (next.setupDestination && next.setupDestination === prior.setupDestination && next.setupReconfigure && setupInterrupted) {
       next = {
         ...next, setupReconfigure: false, view: next.phase === 'ready' ? 'settings' : next.view,
         setupReturn: { target: next.setupDestination, interrupted: true },
@@ -2609,6 +2616,13 @@ export function App() {
     }
     if (next.setupReturn && (next.view !== 'settings' || next.settingsTab !== 'providers')) {
       next = { ...next, setupReturn: undefined };
+    } else if (next.setupReturn?.target.search && (setupInterrupted || next.settingsSetupError ||
+        (next.settingsSetup !== prior.settingsSetup && (!next.settingsSetup ||
+          !resolveSetupDestination(next.settingsSetup, next.setupReturn.target))))) {
+      // Retain the return control, never the query, after interruption or a
+      // mismatched refresh. A later successful retry cannot revive old text.
+      const { action, workspace } = next.setupReturn.target;
+      next = { ...next, setupReturn: { target: { action, workspace }, interrupted: setupInterrupted } };
     }
     if (next.switchingEffort && (selectionTransition(next) || next.selection ||
         !ownsEffortSelection(next.board, next.switchingEffort))) {
@@ -18245,14 +18259,14 @@ export function App() {
 
   // Re-open guided setup from Settings while the runtime is already running:
   // switch provider, rotate an API key or choose another default model.
-  function openProviderSetup(fromComposer: boolean, action?: ProviderAction) {
+  function openProviderSetup(fromComposer: boolean, action?: ProviderAction, search?: string) {
     const cur = ref.current;
     if (!fromComposer && (cur.view !== 'settings' || settingsWindowLocked(cur) || providerSetupBusy(cur))) return;
     if (action && (cur.settingsTab !== 'providers' || cur.preferences.activeTabId !== state.preferences.activeTabId ||
         cur.composerOwner !== state.composerOwner || !sameSetupDraft(state, cur.board) ||
         (action !== 'custom' && (cur.settingsSetupLoading || cur.settingsSetupError ||
           !cur.settingsSetup || setupWorkspaceKey(cur.settingsSetup) !== cur.board.workspacePath ||
-          !cur.settingsSetup.providers.includes(action))))) {
+          !cur.settingsSetup.providers.includes(action) || (search && !setupProviderMatch(action, search)))))) {
       pushToast('info', 'The provider list changed. Choose a provider again.');
       void refreshSettingsSetup();
       return;
@@ -18271,7 +18285,9 @@ export function App() {
       view: 'workbench',
       setupReconfigure: true,
       setupFromComposer: fromComposer,
-      setupDestination: action ? { action, workspace: cur.board.workspacePath } : undefined,
+      setupDestination: action ? {
+        action, workspace: cur.board.workspacePath, search: action === 'custom' ? undefined : search,
+      } : undefined,
       settingsReveal: undefined,
       workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
       followLatest: true,
@@ -23041,7 +23057,7 @@ export function App() {
         onCancelInstall={() => handleCancelInstall()}
         onConfirmInstall={(acknowledged) => void handleConfirmInstall(acknowledged)}
         onOpenWorkspace={openWorkspaceDialog}
-        onOpenSetup={(action) => openProviderSetup(false, action)}
+        onOpenSetup={(action, search) => openProviderSetup(false, action, search)}
         onBack={handleOpenWorkbench}
         onRefreshOverview={() => void refreshSettingsOverview()}
         onSetPermission={(action, effect, replaceRevision) => void savePermission({

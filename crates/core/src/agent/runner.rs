@@ -171,6 +171,8 @@ use crate::todo::TodoItem;
 use crate::tool::{Tool, ToolDefinition};
 
 use super::call::ParsedCall;
+
+mod catalog;
 use super::compaction::{
     context_tokens, is_context_overflow, AutoCompaction, CompactionAttempt, CompactionTrigger,
     DEFAULT_COMPACTION_THRESHOLD,
@@ -191,6 +193,7 @@ use super::support::{DenyAllPermissionRequester, NoopFileTracker, NoopSnapshotMa
 use super::title::{self, DEFAULT_TITLE_TIMEOUT};
 use super::view::latest_step_usage;
 use super::AgentError;
+pub(super) use catalog::NAME as SELECTOR;
 
 enum Interruption<'a> {
     Cancelled,
@@ -1961,6 +1964,8 @@ impl AgentRunner {
             automatic.is_some_and(|budget| budget.window < config.model.context_window);
         let mut overflow_retried = false;
         let mut shortened_notice = false;
+        // Never resurrect a selection from a stored or imported transcript.
+        let mut requested_tools = catalog::Selection::default();
         // Discard only the rejected batch on the outbound view. A subsequent
         // tool step can still use fresh reasoning from the repaired request.
         let mut rejected_replay = HashSet::new();
@@ -2092,7 +2097,7 @@ impl AgentRunner {
                 }
                 *mode
             };
-            let active_tools = self.tools_for_mode(step_mode);
+            let mut active_tools = self.tools_for_mode(step_mode);
             let mut tool_definitions: Vec<ToolDefinition> =
                 active_tools.iter().map(|tool| tool.definition()).collect();
             super::tool_documents::configure_read(config, &mut tool_definitions);
@@ -2183,6 +2188,8 @@ impl AgentRunner {
                     fatal: false,
                 });
             }
+            let catalog =
+                requested_tools.prepare(config, step_mode, &mut active_tools, &mut request);
             if super::budget::reserve_reply(
                 &mut request,
                 &config.model,
@@ -2734,6 +2741,9 @@ impl AgentRunner {
                             &history,
                         )
                         .await;
+                    if let Some(catalog) = catalog {
+                        requested_tools.observe(&catalog, &calls, &outcomes);
+                    }
                     if let Some(active) = &mut goal {
                         active.tools(outcomes.len(), outcomes.iter().any(|item| item.is_error));
                     }

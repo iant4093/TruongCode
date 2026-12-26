@@ -22,7 +22,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod blocked;
 mod undo;
+pub(super) use blocked::{nearest, Anchor};
 pub use undo::{turn_undo_too_large, TurnRedo};
 
 fn review_limit() -> SnapshotError {
@@ -84,20 +86,9 @@ impl RewindPreview {
 struct ReviewedFile {
     name: String,
     blob: Option<String>,
-    parent: (usize, Identity),
+    parent: Anchor,
     before: Option<Stamp>,
     content: Option<blake3::Hash>,
-}
-
-fn nearest(path: &Path) -> io::Result<(usize, Identity)> {
-    for (depth, path) in path.ancestors().skip(1).enumerate() {
-        match fs::symlink_metadata(path) {
-            Ok(_) => return Ok((depth, Directory::at(path)?.identity()?)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(stale())
 }
 
 fn content(dir: &Directory, leaf: &str, len: u64) -> io::Result<blake3::Hash> {
@@ -116,7 +107,7 @@ impl ReviewedFile {
         target: RestoreTarget,
         remaining: &mut u64,
     ) -> Result<Self, SnapshotError> {
-        let (before, digest) = match staging::disk_entry(root, &target.name)? {
+        let (before, digest) = match target.entry_on_disk(root)? {
             DiskEntry::Missing => (None, None),
             DiskEntry::Link => return Err(io_error(stale())),
             DiskEntry::Name(_) => {
@@ -133,7 +124,7 @@ impl ReviewedFile {
         Ok(Self {
             name: target.name,
             blob: target.entry.map(|entry| entry.oid),
-            parent: nearest(&target.path).map_err(io_error)?,
+            parent: target.parent,
             before,
             content: digest,
         })
@@ -222,7 +213,8 @@ impl Inner {
         let mut files = Batch::new(root).map_err(io_error)?;
         let mut seen = HashMap::new();
         for target in targets {
-            let name = match staging::disk_entry(root, &target.name)? {
+            target.check_blocker(root, &git, &database)?;
+            let name = match target.entry_on_disk(root)? {
                 DiskEntry::Name(name) => name,
                 DiskEntry::Link | DiskEntry::Missing => target.name.clone(),
             };
@@ -238,10 +230,7 @@ impl Inner {
                 }
                 continue;
             }
-            let parent = nearest(&target.path).map_err(io_error)?;
             files.prepare_item(self, target, Leaf::ReplaceLink)?;
-            let swap = files.swaps.last_mut().ok_or_else(|| io_error(stale()))?;
-            swap.reviewed_parent = Some(parent);
         }
         self.verify_root().map_err(io_error)?;
         if let Err(error) = files.install().and_then(|_| self.verify_root()) {
@@ -316,11 +305,10 @@ impl Inner {
                 prepared.prepare(self, target)?;
                 if let Some(file) = checked {
                     let swap = &mut prepared.swaps[index];
-                    if swap.before != file.before {
+                    if swap.before != file.before || swap.reviewed_parent != file.parent {
                         return Err(io_error(stale()));
                     }
                     swap.reviewed_content = file.content;
-                    swap.reviewed_parent = Some(file.parent);
                 }
             }
             files = Some(prepared);
@@ -367,10 +355,8 @@ impl Inner {
         };
         self.verify_root().map_err(io_error)?;
         for swap in &files.swaps {
-            if let Some(expected) = swap.reviewed_parent {
-                if nearest(&swap.path).map_err(io_error)? != expected {
-                    return Err(io_error(stale()));
-                }
+            if nearest(&files.root, &swap.path).map_err(io_error)? != swap.reviewed_parent {
+                return Err(io_error(stale()));
             }
         }
         if !still_allowed() {
@@ -423,7 +409,8 @@ impl Inner {
                 {
                     return Err(SnapshotError::Other("unsafe rewind target".into()));
                 }
-                let disk = staging::disk_entry(root, &target.name)?;
+                target.check_blocker(root, &git, db_path)?;
+                let disk = target.entry_on_disk(root)?;
                 let physical = match disk {
                     DiskEntry::Link => {
                         return Err(SnapshotError::Other("cannot rewind through a link".into()))
@@ -539,7 +526,7 @@ struct Swap {
     before: Option<Stamp>,
     after: Option<Stamp>,
     reviewed_content: Option<blake3::Hash>,
-    reviewed_parent: Option<(usize, Identity)>,
+    reviewed_parent: Anchor,
     installed_parent: Option<Identity>,
     saved: String,
     proposed: String,
@@ -556,8 +543,12 @@ impl Swap {
         child: &Path,
         created: &[(PathBuf, Identity)],
     ) -> io::Result<()> {
-        let Some((missing, reviewed)) = self.reviewed_parent else {
-            return Ok(());
+        let Anchor::Directory {
+            missing,
+            id: reviewed,
+        } = self.reviewed_parent
+        else {
+            return Err(stale());
         };
         let ancestor = self.path.ancestors().nth(missing + 1).ok_or_else(stale)?;
         let parent = child.parent().ok_or_else(stale)?;
@@ -601,11 +592,7 @@ impl Swap {
     ) -> io::Result<()> {
         let vacant = self.before.is_none() && self.link.is_none();
         if vacant && self.after.is_none() {
-            if fs::symlink_metadata(&self.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-            {
-                return Ok(());
-            }
-            return Err(stale());
+            return self.verify_absence(root);
         }
         if vacant {
             let mut parents = Vec::new();
@@ -735,6 +722,7 @@ impl Batch {
         target: RestoreTarget,
         policy: Leaf,
     ) -> Result<(), SnapshotError> {
+        let disk = target.entry_on_disk(&self.root)?;
         let slot = self.swaps.len();
         self.swaps.push(Swap {
             name: target.name,
@@ -743,7 +731,7 @@ impl Batch {
             link: None,
             after: None,
             reviewed_content: None,
-            reviewed_parent: None,
+            reviewed_parent: target.parent,
             installed_parent: None,
             proposed: format!("new-{slot}"),
             saved: format!("old-{slot}"),
@@ -752,7 +740,7 @@ impl Batch {
         });
         let swap = &mut self.swaps[slot];
         let stash = self.stash.as_ref().ok_or_else(|| io_error(stale()))?;
-        match staging::disk_entry(&self.root, &swap.name)? {
+        match disk {
             DiskEntry::Missing => {}
             DiskEntry::Link => {
                 if matches!(policy, Leaf::RegularOnly) {
@@ -803,10 +791,8 @@ impl Batch {
                 if &stamp(&dir, leaf)? != after {
                     return Err(stale());
                 }
-            } else if !fs::symlink_metadata(&swap.path)
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-            {
-                return Err(stale());
+            } else {
+                swap.verify_absence(&self.root)?;
             }
         }
         Ok(())
@@ -890,6 +876,7 @@ mod tests {
                     &manager.inner,
                     RestoreTarget {
                         name: name.into(),
+                        parent: nearest(&root, &root.join(name)).unwrap(),
                         path: root.join(name),
                         entry: None,
                     },
@@ -927,6 +914,7 @@ mod tests {
                         &manager.inner,
                         RestoreTarget {
                             name: name.into(),
+                            parent: nearest(&root, &path).unwrap(),
                             path,
                             entry: None,
                         },

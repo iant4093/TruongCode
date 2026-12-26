@@ -1510,6 +1510,48 @@ impl PendingWireMessage {
 // SSE stream decoding
 // =============================================================================
 
+/// Relays may repeat a native reason on a usage trailer. Their normalized
+/// reason can differ (e.g. STOP for tool_calls), but the original marker
+/// must stay consistent. Never retain an unknown provider-controlled label.
+#[derive(Default)]
+struct NativeFinish(Option<Box<str>>);
+
+impl NativeFinish {
+    fn observe(&mut self, value: &Value) -> Result<(), &'static str> {
+        if value.is_null() {
+            return Ok(());
+        }
+        let reason = value
+            .as_str()
+            .ok_or("Provider sent a malformed native finish reason.")?
+            .trim();
+        if reason.len() > 64 || crate::interruption(reason).is_err() {
+            return Err("Provider did not confirm its native finish reason.");
+        }
+        match &self.0 {
+            Some(previous) if !previous.eq_ignore_ascii_case(reason) => {
+                Err("Provider changed its native finish reason.")
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.0 = Some(reason.into());
+                Ok(())
+            }
+        }
+    }
+
+    fn reported(&self) -> bool {
+        self.0.is_some()
+    }
+
+    // A contradictory limit must never trigger automatic continuation.
+    fn conflicts(&self, normalized: &str) -> bool {
+        self.0
+            .as_deref()
+            .is_some_and(|native| crate::interruption(native) != crate::interruption(normalized))
+    }
+}
+
 /// Per-response streaming state. Everything runs inside the returned stream, so
 /// dropping it drops the response body and cancels the HTTP request.
 struct ResponseState {
@@ -1545,6 +1587,7 @@ struct ResponseState {
     chat_failure: Option<&'static str>,
     paused: bool,
     finish_reason: Option<String>,
+    native_finish: NativeFinish,
     conflicting_finish: bool,
     late_content: bool,
     refused: bool,
@@ -1586,6 +1629,7 @@ impl ResponseState {
             chat_failure: None,
             paused: false,
             finish_reason: None,
+            native_finish: NativeFinish::default(),
             conflicting_finish: false,
             late_content: false,
             refused: false,
@@ -2007,6 +2051,13 @@ impl ResponseState {
     }
 
     fn handle_choice(&mut self, choice: &serde_json::Map<String, Value>) {
+        let native_closed = self.native_finish.reported();
+        if let Some(value) = choice.get("native_finish_reason") {
+            if let Err(message) = self.native_finish.observe(value) {
+                self.reject_chat(message);
+                return;
+            }
+        }
         // A proxy may normalize a paused native answer to "tool_calls".
         // Keep text-only pauses compatible but never authorize a pending call.
         self.paused |= ["finish_reason", "native_finish_reason"]
@@ -2032,6 +2083,8 @@ impl ResponseState {
             if let Some(reason) = self.finish_reason.as_deref() {
                 self.late_content |=
                     matches!(crate::interruption(reason), Ok(None)) && content::has_payload(delta);
+            } else if native_closed {
+                self.late_content |= content::has_payload(delta);
             } else {
                 self.handle_delta(delta);
             }
@@ -2041,7 +2094,7 @@ impl ResponseState {
             .filter(|reason| !reason.is_null())
         {
             let Some(finish_reason) = reason.as_str() else {
-                self.fail_stream("Malformed provider finish reason.".into());
+                self.reject_chat("Malformed provider finish reason.");
                 return;
             };
             if !finish_reason.trim().is_empty() {
@@ -2053,6 +2106,13 @@ impl ResponseState {
                     .is_some_and(|previous| previous != finish_reason);
                 self.finish_reason = Some(finish_reason.to_string());
             }
+        }
+        if self
+            .finish_reason
+            .as_deref()
+            .is_some_and(|reason| self.native_finish.conflicts(reason))
+        {
+            self.reject_chat("Chat provider reported inconsistent finish reasons.");
         }
     }
 
@@ -2411,6 +2471,7 @@ impl ResponseState {
             return;
         }
         if (self.direct_chat.is_some()
+            || self.native_finish.reported()
             || self.native_chat == Some(PrivateHistory::Mistral)
             || (self.tools_requested && pending_operation))
             && self.finish_reason.is_none()
@@ -2446,10 +2507,12 @@ impl ResponseState {
                 return;
             }
         }
-        if matches!(
-            self.finish_reason.as_deref(),
-            Some("stop" | "tool_calls" | "function_call")
-        ) {
+        if !self.paused
+            && matches!(
+                self.finish_reason.as_deref(),
+                Some("stop" | "tool_calls" | "function_call")
+            )
+        {
             if let Some(replay) = self.google.take().and_then(google::Capture::finish) {
                 self.queue.push_back(Ok(replay));
             }

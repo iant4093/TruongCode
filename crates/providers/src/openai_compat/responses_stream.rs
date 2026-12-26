@@ -480,6 +480,9 @@ impl Decoder {
         };
         // Some relays also carry Chat-style finish markers. No completed
         // envelope can override a failure, truncation or safety decision.
+        let mut native = super::NativeFinish::default();
+        native.observe(&event["native_finish_reason"])?;
+        native.observe(&response["native_finish_reason"])?;
         let mut paused = super::is_pause(&event["native_finish_reason"])
             || super::is_pause(&response["native_finish_reason"]);
         for reason in [
@@ -498,6 +501,11 @@ impl Decoder {
                 }
                 stop = marker;
             }
+        }
+        // Check both envelopes before merging completion-only output. A
+        // contradictory native limit must not initiate a new request.
+        if native.conflicts(stop) {
+            return Err("Inconsistent Responses finish reasons.".into());
         }
         if let Some(items) = response.get("output") {
             let items = items.as_array().ok_or(INVALID)?;
@@ -573,6 +581,7 @@ impl Decoder {
             if let Some(replay) = self
                 .scope
                 .as_ref()
+                .filter(|_| !paused)
                 .and_then(|scope| scope.save(self, &out.transcript))
             {
                 out.chunks.push(replay);
@@ -1085,6 +1094,74 @@ mod tests {
             let error = decoder.event(&terminal).unwrap_err();
             assert!(!error.contains("PRIVATE"));
             assert!(decoder.event(&completed(json!([first]))).is_err());
+        }
+    }
+
+    #[test]
+    fn interrupted_native_responses_cannot_commit_staged_calls_or_siblings() {
+        let output = json!([call("fc_a", "a", "{}"), call("fc_b", "b", "{}")]);
+        let last = completed(output.clone());
+        for (outer, nested) in [
+            (json!("MAX_TOKENS"), Value::Null),
+            (json!("SAFETY"), Value::Null),
+            (json!("refusal"), Value::Null),
+            (json!("network_error"), Value::Null),
+            (json!("MALFORMED_FUNCTION_CALL"), Value::Null),
+            (json!("private"), Value::Null),
+            (json!(""), Value::Null),
+            (json!({"private":true}), Value::Null),
+            (json!(false), Value::Null),
+            (json!("STOP"), json!("tool_use")),
+            (json!("tool_calls"), json!("max_tokens")),
+        ] {
+            for (a, b) in [(&outer, &nested), (&nested, &outer)] {
+                for staged in [false, true] {
+                    let mut decoder = Decoder::default();
+                    if staged {
+                        assert!(decoder
+                            .event(&json!({"type":"response.output_item.done",
+                            "output_index":0,"item":output[0]}))
+                            .unwrap()
+                            .is_empty());
+                    }
+                    let mut event = last.clone();
+                    event["native_finish_reason"] = a.clone();
+                    event["response"]["native_finish_reason"] = b.clone();
+                    event["response"]["finish_reason"] = json!("tool_calls");
+                    event["response"]["usage"] = json!({"input_tokens":3,"output_tokens":2});
+                    assert!(!decoder.event(&event).unwrap_err().contains("private"));
+                    assert!(matches!(decoder.error_usage(&event).as_slice(), [Usage(u)]
+                        if u.input_tokens == 3 && u.output_tokens == 2));
+                    assert!(decoder.event(&last).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn responses_native_finish_agrees_with_normalized_stops_and_incomplete_details() {
+        for label in ["tool_use", "tool_calls", "STOP", "end_turn"] {
+            let mut event = completed(json!([call("fc", "a", "{}")]));
+            event["native_finish_reason"] = json!(label);
+            event["response"]["native_finish_reason"] = json!(label.to_ascii_lowercase());
+            event["finish_reason"] = json!("tool_calls");
+            let chunks = Decoder::default().event(&event).unwrap();
+            assert!(
+                matches!(&chunks[..], [ToolCallStart {..}, ToolCallArgsDelta {..}, Done {stop_reason}] if stop_reason == "tool_calls")
+            );
+        }
+        for (reason, native, stop) in [
+            ("max_output_tokens", "MAX_TOKENS", "length"),
+            ("content_filter", "SAFETY", "content_filter"),
+            ("refusal", "REFUSAL", "refusal"),
+        ] {
+            let mut event = json!({"type":"response.incomplete","response":{
+                "status":"incomplete","incomplete_details":{"reason":reason},
+                "native_finish_reason":native,"output":[call("fc","a","{}")]
+            }});
+            assert_eq!(Decoder::default().event(&event).unwrap(), [done(stop)]);
+            event["response"]["native_finish_reason"] = json!("STOP");
+            assert!(Decoder::default().event(&event).is_err());
         }
     }
 

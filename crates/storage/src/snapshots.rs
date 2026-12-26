@@ -159,6 +159,7 @@ fn restore_live_permissions(
 }
 
 struct RestoreTarget {
+    parent: rewind::Anchor,
     name: String,
     path: PathBuf,
     entry: Option<TreeEntry>,
@@ -602,9 +603,6 @@ impl Inner {
         for relative in &record.files {
             let path = validate_relative_path(relative)?;
             let absolute = self.canonical_workspace_root.join(path);
-            if let Some(parent) = absolute.parent() {
-                ensure_restore_parent_inside(parent, &self.canonical_workspace_root)?;
-            }
             plan.push((relative, absolute, entries.get(relative.as_bytes())));
         }
         #[cfg(target_os = "macos")]
@@ -679,14 +677,32 @@ impl Inner {
                 }
             }
         }
-        Ok(plan
-            .into_iter()
-            .map(|(name, path, entry)| RestoreTarget {
-                name: name.clone(),
-                path,
-                entry: entry.cloned(),
+        let root = &self.canonical_workspace_root;
+        plan.into_iter()
+            .map(|(name, path, entry)| {
+                // Inspect each parent without following links. A regular file
+                // proves absence only after all blob aliases have been resolved.
+                let anchor = rewind::nearest(root, &path);
+                if entry.is_some() || !anchor.as_ref().is_ok_and(|place| place.blocked()) {
+                    if let Some(parent) = path.parent() {
+                        ensure_restore_parent_inside(parent, root)?;
+                    }
+                }
+                let parent = anchor
+                    .map_err(|e| SnapshotError::Io(format!("refusing to restore {name}: {e}")))?;
+                if entry.is_some() && parent.blocked() {
+                    return Err(SnapshotError::Other(format!(
+                        "refusing to restore a file behind a non-directory: {name}"
+                    )));
+                }
+                Ok(RestoreTarget {
+                    parent,
+                    name: name.clone(),
+                    path,
+                    entry: entry.cloned(),
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// T30: build a bounded session review (earliest tree → worktree) under the

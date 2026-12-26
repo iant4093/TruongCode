@@ -504,6 +504,64 @@ async fn encrypted_socket_items_return_only_with_the_unchanged_prompt() {
 }
 
 #[tokio::test]
+async fn interrupted_native_socket_finish_discards_pending_replay_and_its_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = url(&listener);
+    let worker = tokio::spawn(async move {
+        let output = json!([
+            {"type":"reasoning","id":"rs_a","encrypted_content":"private-state","summary":[]},
+            function("a"),
+        ]);
+        for outer in [true, false] {
+            let mut socket = open(&listener).await;
+            let body = incoming(&mut socket).await;
+            assert!(!body.to_string().contains("private-state"));
+            let mut event = completed("resp_bad", output.clone());
+            if outer {
+                event["native_finish_reason"] = json!("MAX_TOKENS");
+            } else {
+                event["response"]["native_finish_reason"] = json!({"private":true});
+            }
+            event["response"]["usage"] = json!({"input_tokens":12,"output_tokens":4});
+            send(&mut socket, event, &body["stream_id"]).await;
+            assert!(matches!(
+                timeout(LIMIT, socket.next()).await.unwrap(),
+                None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+            ));
+        }
+        let mut fresh = open(&listener).await;
+        let body = incoming(&mut fresh).await;
+        assert!(!body.to_string().contains("private-state"));
+        let mut event = completed("resp_fresh", output);
+        event["response"]["native_finish_reason"] = json!("tool_use");
+        send(&mut fresh, event, &body["stream_id"]).await;
+        let next = raw_incoming(&mut fresh).await;
+        check_tail(&next, "resp_fresh", "a");
+        send(
+            &mut fresh,
+            completed("resp_next", json!([function("b")])),
+            &next["stream_id"],
+        )
+        .await;
+    });
+    let provider = client();
+    let id = Uuid::new_v4();
+    let mut request = tool_request(id);
+    for _ in 0..2 {
+        let stream = begin(&provider, &endpoint, request.clone()).await;
+        let chunks: Vec<_> = timeout(LIMIT, stream.collect()).await.unwrap();
+        assert!(matches!(&chunks[..], [
+            Ok(StreamChunk::Usage(usage)), Err(ProviderError::Stream { .. })
+        ] if usage.input_tokens == 12 && usage.output_tokens == 4));
+        assert!(!format!("{chunks:?}").contains("private"));
+    }
+    let proof = run_calls(&provider, &endpoint, &request).await.unwrap();
+    append(&mut request, id, "a", Some(proof));
+    run_calls(&provider, &endpoint, &request).await;
+    timeout(LIMIT, worker).await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn namespaced_socket_call_rejects_siblings_and_cannot_resume_or_retry() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = url(&listener);
