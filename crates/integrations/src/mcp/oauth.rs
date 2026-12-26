@@ -2241,7 +2241,8 @@ impl RevocationOutcome {
 /// no redirects, no retries. The token, client secret and response body are never logged, echoed
 /// or returned: the outcome carries only booleans and a clean message. A missing endpoint,
 /// unsafe endpoint URL, network error, timeout or non-2xx answer is reported in the outcome;
-/// the caller still deletes local tokens (sign-out must succeed regardless).
+/// the caller can still delete the reviewed entry with
+/// [`OAuthTokenStore::remove_server_if_current`] regardless of this outcome.
 pub async fn revoke_stored_tokens(
     server: &str,
     auth: &StoredServerAuth,
@@ -3053,8 +3054,9 @@ impl McpOAuthFlow {
     pub async fn run_and_store(self) -> Result<McpAuthStatus, OAuthError> {
         let server = self.server.trim().to_owned();
         let store = self.store.clone();
+        let previous = store.read_server(&server)?;
         let auth = self.run().await?;
-        store.write_server(&server, &auth)?;
+        store.write_server_if_current(&server, previous.as_ref(), &auth)?;
         Ok(McpAuthStatus::authorized())
     }
 }

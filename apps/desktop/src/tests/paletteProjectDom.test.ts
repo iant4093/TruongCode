@@ -1063,3 +1063,152 @@ describe('Command palette scrolled projects and sessions', () => {
     expect(pick).toHaveBeenCalledExactlyOnceWith(visible, scope.source);
   });
 });
+
+describe('Exact project paths', () => {
+  const prefix = { ...projects[0]!, name: 'Work', path: 'D:/work/app-old' };
+  const target = { ...projects[1]!, name: 'Work' };
+  const listed = [prefix, target];
+  const literal = { ...local, title: other };
+  const controls = {
+    sessions: [literal], projects: listed, onOpenMessage: vi.fn(), workspacePath: here,
+  };
+
+  it.each(['quick', 'projects'] as const)('orders the matching root before extensions and chat titles in %s', async mode => {
+    await render({ ...controls, mode });
+    for (const text of [other, 'D:\\work\\app\\', 'd:/WORK\\App/']) {
+      await type(text);
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(active()?.title).toBe(other);
+      expect(host.querySelector<HTMLElement>('.palette-project-row')?.title).toBe(other);
+      await key('Enter');
+      expect(open).toHaveBeenLastCalledWith(other);
+      expect(files).not.toHaveBeenCalled();
+    }
+    expect(open).toHaveBeenCalledTimes(3);
+    await type(other);
+    await key('ArrowDown');
+    expect(active()?.title).toBe(prefix.path);
+    await key('Enter');
+    expect(open).toHaveBeenLastCalledWith(prefix.path);
+  });
+
+  it('waits after loss or replacement of the exact result, including before later searches', async () => {
+    const session = vi.fn();
+    await render({ ...controls, onOpenSession: session });
+    await type(other);
+    expect(active()?.title).toBe(other);
+    for (const rows of [[prefix], [prefix, { ...target, path: 'D:/work/APP' }]]) {
+      await render({ ...controls, onOpenSession: session, projects: rows });
+      await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+      expect(active()).toBeNull();
+      await key('Enter');
+      await key('Enter', { altKey: true });
+    }
+    expect(files).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    expect(session).not.toHaveBeenCalled();
+    await key('ArrowDown');
+    await key('Enter');
+    expect(open).toHaveBeenCalledWith('D:/work/APP');
+    await render({ projects: listed });
+    await type('app-old');
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(files).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a colliding Windows fold or a disabled target without handing Enter to a title', async () => {
+    const session = vi.fn();
+    await render({ ...controls, onOpenSession: session, projects: [...listed, { ...target, path: 'D:/work/APP' }] });
+    await type('d:\\work\\App');
+    expect(active()).toBeNull();
+    await key('Enter');
+    await key('ArrowDown');
+    await key('Enter');
+    expect(open).toHaveBeenCalledTimes(1);
+    await type(other);
+    expect(active()?.title).toBe(other);
+    await render({ ...controls, onOpenSession: session, projectBlocked: 'Busy' });
+    expect(active()).toBeNull();
+    await key('Enter');
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(session).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(files).not.toHaveBeenCalled();
+  });
+
+  it('does not infer a different Unix path from case folding or retain a pick across owners', async () => {
+    const path = '/work/Case';
+    const entries = [{ ...prefix, path: path + '-extended' }, { ...target, path }];
+    await render({ ...controls, projects: entries });
+    await type(path.toLowerCase());
+    expect(active()).toBeNull();
+    await key('Enter');
+    await type(path);
+    expect(active()?.title).toBe(path);
+    const activeSession = { ...local, created_at: local.created_at + 1 };
+    await render({ ...controls, projects: entries, inventory: { ...inventory, board: { ...inventory.board, activeSession } } });
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(open).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+    expect(files).not.toHaveBeenCalled();
+  });
+
+  it('narrows to the verified path in the filter and keeps the saved query', async () => {
+    const peers = [...projects, prefix];
+    const info = { ...inventory, source: {
+      ...source, projects: [...groups, { ...groups[0]!, path: prefix.path }],
+    } };
+    await render({ inventory: info, projects: peers });
+    await chooseScope('sessions');
+    await type('Visible project:D:/work\\app');
+    expect(active()?.dataset.path).toBe(other);
+    await key('Enter');
+    expect(input().value).toBe('Visible');
+    expect(titles()).toEqual(['Visible']);
+    expect(open).not.toHaveBeenCalled();
+    expect(files).not.toHaveBeenCalled();
+  });
+
+  it('supports spaces in the explicit picker, leaves extra path matches reachable and restores Escape', async () => {
+    const spaced = 'D:/Work Zone/App 雪';
+    const rows = [projects[0]!, { ...prefix, path: spaced + '-old' }, { ...target, path: spaced }];
+    const info = { ...inventory, source: {
+      ...source, projects: rows.map(({ name, path }) => ({ name, path, session_count: 1, updated_at: NOW })),
+    } };
+    await render({ inventory: info, projects: rows });
+    await type('Bug');
+    await click('.palette-project-filter');
+    await type('D:\\Work Zone\\App 雪\\');
+    expect(active()?.dataset.path).toBe(spaced);
+    await type(spaced);
+    expect(active()?.dataset.path).toBe(spaced);
+    await key('ArrowDown');
+    expect(active()?.dataset.path).toBe(spaced + '-old');
+    await key('Escape');
+    expect(input().value).toBe('Bug');
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('accepts a whole pasted project: path with spaces, never a replacement alias after refresh', async () => {
+    const spaced = 'D:/Work Zone/App 雪';
+    const peer = { ...prefix, name: 'Alias', path: spaced + '-old' };
+    const folder = { ...target, path: spaced };
+    const list = [projects[0]!, peer, folder];
+    const info = { ...inventory, source: {
+      ...source, projects: list.map(({ name, path }) => ({ name, path, session_count: 1, updated_at: NOW })),
+    } };
+    await render({ inventory: info, projects: list });
+    await type('project:D:\\Work Zone\\App 雪');
+    expect(active()?.dataset.path).toBe(spaced);
+    await render({ inventory: info, projects: [projects[0]!, peer] });
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(input().value).toBe('project:D:\\Work Zone\\App 雪');
+    expect(host.querySelector('.palette-filter-row')?.getAttribute('data-path')).toBe(peer.path);
+    await key('Escape');
+    expect(input().value).toBe('');
+    expect(files).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+});

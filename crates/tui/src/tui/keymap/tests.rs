@@ -789,3 +789,83 @@ fn shortcut_groups_handle_narrow_terminals_paging_and_repeated_keys() {
     assert_eq!(s.help_scroll.browser.unwrap().label(), "All keys");
     assert!(s.composer.is_empty());
 }
+
+#[test]
+fn workspace_reload_key_reuses_idle_checks_and_releases_the_old_leader_binding() {
+    use crate::tui::workspace::WorkspaceAction;
+    let mut s = state(r#"{"keybinds":{"location.reload":"f4"}}"#);
+    let id = s.session_id.unwrap();
+    s.composer.set_text("draft with /reload");
+    assert_eq!(s.key_hint("location.reload", "Ctrl+X R"), "F4");
+    assert!(press(&mut s, KeyCode::Char('x'), CTRL).is_empty());
+    assert!(press(&mut s, KeyCode::Char('r'), NONE).is_empty());
+    for (busy, parent) in [(true, None), (false, Some(Uuid::new_v4()))] {
+        s.busy = busy;
+        s.worker_parent = parent;
+        assert!(press(&mut s, KeyCode::F(4), NONE).is_empty());
+        assert_eq!(s.composer.text(), "draft with /reload");
+    }
+    s.busy = false;
+    s.worker_parent = None;
+    assert_eq!(
+        press(&mut s, KeyCode::F(4), NONE),
+        [Effect::Workspace {
+            session: id,
+            action: WorkspaceAction::Reload
+        }]
+    );
+    assert_eq!(s.composer.text(), "draft with /reload");
+}
+
+#[test]
+fn function_key_toggles_leave_queue_stash_restore_and_other_modifiers_protected() {
+    let mut s = state(
+        r#"{"app.toggle.paste_summary":"f8","terminal.title.toggle":"f9","opencode.settings":"f10"}"#,
+    );
+    assert_eq!(
+        s.keymap.help_group("Ctrl+Q or F8 / Ctrl+K", "queue").0,
+        "Ctrl+Q / Ctrl+K"
+    );
+    assert_eq!(
+        s.keymap.help_group("F9 / Shift+F9 / F10", "drafts").0,
+        "Shift+F9"
+    );
+    for forbidden in [
+        r#"{"session.new":"f8"}"#,
+        r#"{"session.new":"f9"}"#,
+        r#"{"app.toggle.diffwrap":"shift+f9"}"#,
+        r#"{"app.toggle.animations":"alt+f8"}"#,
+        r#"{"app.toggle.file_context":"<leader>f9"}"#,
+        r#"{"terminal.title.toggle":"f12"}"#,
+        r#"{"opencode.settings":"f1"}"#,
+        r#"{"location.reload":"f8"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Keymap>(forbidden).is_err(),
+            "{forbidden}"
+        );
+    }
+    s.composer.set_text("keep draft");
+    s.busy = true;
+    let view = s.view;
+    assert!(press(&mut s, KeyCode::F(8), NONE).is_empty());
+    assert_ne!(s.view.paste_summary, view.paste_summary);
+    assert_eq!(s.composer.text(), "keep draft");
+    assert!(matches!(
+        press(&mut s, KeyCode::Char('q'), CTRL).as_slice(),
+        [Effect::Queue(_)]
+    ));
+    s.busy = false;
+    assert!(press(&mut s, KeyCode::F(9), NONE).is_empty());
+    assert_ne!(s.view.terminal_title, view.terminal_title);
+    assert_eq!(s.stash_len(), 0);
+    assert_eq!(s.composer.text(), "keep draft");
+    s.stash_draft();
+    assert_eq!(s.stash_len(), 1);
+    assert!(s.composer.is_empty());
+    assert!(press(&mut s, KeyCode::F(9), Mods::SHIFT).is_empty());
+    assert_eq!(s.stash_len(), 0);
+    assert_eq!(s.composer.text(), "keep draft");
+    let defaults = Keymap::default();
+    assert!(defaults.queue_on_f8() && defaults.stash_on_f9());
+}

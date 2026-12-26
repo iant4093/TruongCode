@@ -492,6 +492,10 @@ struct MockState {
     token_forms: Vec<BTreeMap<String, String>>,
     revoke_forms: Vec<BTreeMap<String, String>>,
     revoke_status: u16,
+    revocation_gate: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     mcp_requests: Vec<McpRequestRecord>,
 }
 
@@ -511,6 +515,7 @@ impl MockState {
             token_forms: Vec::new(),
             revoke_forms: Vec::new(),
             revoke_status: 200,
+            revocation_gate: None,
             mcp_requests: Vec::new(),
         }
     }
@@ -1079,6 +1084,17 @@ async fn handle_mock_connection(mut stream: TcpStream, state: Arc<Mutex<MockStat
         return;
     };
     let reply = route(&state, &request);
+    if request.target == "/revoke" && request.method == "POST" {
+        let gate = state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .revocation_gate
+            .take();
+        if let Some((arrived, resume)) = gate {
+            let _ = arrived.send(());
+            let _ = resume.await;
+        }
+    }
     write_reply(&mut stream, reply).await;
 }
 
@@ -1499,6 +1515,55 @@ async fn mcp_auth_re_authentication_replaces_the_stored_tokens_and_keeps_0600() 
 // ---------------------------------------------------------------------------
 // 3. `mcp logout` still signs out locally when revocation fails
 // ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_logout_preserves_replacement_during_revocation() {
+    for response in [200, 500] {
+        let env = TestEnv::new();
+        let mock = MockServer::start().await;
+        env.write_oauth_config(&mock.base);
+        let (status, _, _) = login_with_browser(&env, 20).await;
+        assert!(status.success());
+        let store = opencode_integrations::mcp::OAuthTokenStore::new(env.auth_store_path());
+        let old = store.read_server(SERVER_NAME).unwrap().unwrap();
+        let mut next = old.clone();
+        next.tokens.access_token = "synthetic-newer".into();
+        next.tokens.refresh_token = Some("synthetic-next-refresh".into());
+        let (arrived, waiting) = tokio::sync::oneshot::channel();
+        let (resume, held) = tokio::sync::oneshot::channel();
+        mock.with(|state| {
+            state.revoke_status = response;
+            state.revocation_gate = Some((arrived, held));
+        });
+        let update = async {
+            tokio::time::timeout(Duration::from_secs(10), waiting)
+                .await
+                .unwrap()
+                .unwrap();
+            store.write_server(SERVER_NAME, &next).unwrap();
+            store.write_server("other", &next).unwrap();
+            let disk = std::fs::read(store.path()).unwrap();
+            resume.send(()).unwrap();
+            disk
+        };
+        let (logout, before) = tokio::join!(env.run_cli(&["mcp", "logout", SERVER_NAME]), update);
+        assert_eq!(logout.status.code(), Some(1));
+        assert!(logout.stdout.is_empty());
+        let error = String::from_utf8_lossy(&logout.stderr);
+        assert!(error.contains("sign-in changed"), "{error}");
+        assert_no_tokens(
+            &error,
+            &[
+                &old.tokens.access_token,
+                old.tokens.refresh_token.as_deref().unwrap(),
+                &next.tokens.access_token,
+                next.tokens.refresh_token.as_deref().unwrap(),
+            ],
+            "stale logout",
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_logout_deletes_local_tokens_even_when_revocation_fails() {

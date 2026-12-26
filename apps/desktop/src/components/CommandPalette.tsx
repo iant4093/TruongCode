@@ -82,6 +82,7 @@ import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
 import type { HomeOverview, HomeSession, WorkspaceFileMatch } from '../contract';
 import { useProjectChats, type PaletteInventory, type ProjectDrill } from '../lib/paletteProject';
 import { projectChoices, projectInput, projectOptions, projectToken, type ProjectInput } from '../lib/quickProject';
+import { projectRoot } from '../lib/projectQuery';
 import type { SidebarProject } from '../lib/sidebarProjects';
 import { edgeScope, quickMessageKey, SCOPE_LABELS, type QuickScope } from '../lib/quickSwitch';
 import { useQuickMessages } from '../lib/quickSwitchMessages';
@@ -345,6 +346,9 @@ export function CommandPalette({
   } | null>(null);
   const filter = selection?.project ?? null;
   const [pick, setPick] = useState<{ saved: ProjectInput; key: PaletteSelection } | null>(null);
+  const [heldRoot, setHeldRoot] = useState<{
+    scope: string; text: string; path: string | null; owner: string;
+  } | null>(null);
   const [caret, setCaret] = useState<number | null>(null);
   const composing = useRef(false);
   const [composingQuery, setComposingQuery] = useState(false);
@@ -389,8 +393,10 @@ export function CommandPalette({
   const restoreChat = switcher && selected === 'archived';
   const canFilter = switcher && selected !== 'commands' && selected !== 'projects';
   const choices = useMemo(() => canFilter ? projectChoices(inventory, projects) : [], [canFilter, inventory, projects]);
+  const filterProjects = useMemo(() => choices.map(({ project }) => project), [choices]);
   const reserved = canFilter && /(?:^|\s)project:/i.test(query);
-  const inline = reserved && !pick ? projectToken(query, caret) : null;
+  const inline = reserved && !pick ? projectToken(query, caret, text =>
+    (heldRoot?.scope === 'filter' && heldRoot.text === text) || projectRoot(text, filterProjects) !== undefined) : null;
   const picker = pick || inline;
   const needle = pick ? query : inline?.needle;
   const options = useMemo(() => needle === undefined ? null : projectOptions(choices, needle), [choices, needle]);
@@ -439,14 +445,35 @@ export function CommandPalette({
     currentMode === 'sessions' || currentMode === 'archived';
   const requestedId = !picker && (parseSessionMention(trimmedQuery) ||
     (sessionMode && parseSessionReference(trimmedQuery)));
+  // Once an absolute path identifies a root, a project refresh must not
+  // redirect Enter to a prefix, a case variant or a chat bearing its name.
+  const rootScope = picker ? 'filter' : globalQuery && (currentMode === 'quick' || currentMode === 'projects')
+    ? currentMode : null;
+  const rootText = needle ?? trimmedQuery;
+  const currentRoot = useMemo(() => rootScope === null ? undefined :
+    projectRoot(rootText, rootScope === 'filter' ? filterProjects : projects ?? []),
+    [rootScope, rootText, filterProjects, projects]);
+  const origin = inventory?.board.activeSession;
+  const rootOwner = currentRoot ? JSON.stringify([
+    workspacePath, inventory?.board.workspacePath, origin?.id, origin?.created_at,
+  ]) : '';
+  const retained = heldRoot?.scope === rootScope && heldRoot.text === rootText ? heldRoot : null;
+  const requestedRoot = retained && retained.owner !== rootOwner ? null : retained ? retained.path : currentRoot;
+  useLayoutEffect(() => {
+    if (retained) return;
+    if (rootScope && currentRoot !== undefined) {
+      setHeldRoot({ scope: rootScope, text: rootText, path: currentRoot, owner: rootOwner });
+    } else if (heldRoot) setHeldRoot(null);
+  }, [rootScope, rootText, currentRoot, rootOwner, heldRoot, retained]);
   const fileTarget = fileQueryTarget(
-    globalQuery && !requestedId && (currentMode === 'all' || currentMode === 'quick') ? trimmedQuery : '',
+    globalQuery && !requestedId && requestedRoot === undefined &&
+      (currentMode === 'all' || currentMode === 'quick') ? trimmedQuery : '',
   );
 
   const fileQuery = fileTarget.query;
   const messages = useQuickMessages(
     showQuickActions && onOpenMessage && !projectBlocked && !prefix && !composingQuery &&
-      !trimmedQuery.startsWith('@') && !requestedId && fileTarget.line === undefined
+      !trimmedQuery.startsWith('@') && !requestedId && requestedRoot === undefined && fileTarget.line === undefined
       ? trimmedQuery : '',
     workspacePath, inventory, pinnedIds,
   );
@@ -520,6 +547,11 @@ export function CommandPalette({
     if (activeKey !== null) {
       return entries.findIndex((entry) => isPaletteEntrySelectable(entry) && selectionKey(entry) === activeKey);
     }
+    if (requestedRoot !== undefined) {
+      if (!requestedRoot || requestedRoot !== currentRoot) return -1;
+      return entries.findIndex(entry => (entry.kind === 'project' || entry.kind === 'filter') &&
+        entry.project?.path === requestedRoot && isPaletteEntrySelectable(entry));
+    }
     if (picker) return entries.length === 1 || !needle?.trim() ? 0 : -1;
     // Choosing a filter never arms Enter to start a draft or open a chat.
     if (draftScope) return -1;
@@ -537,9 +569,11 @@ export function CommandPalette({
     const first = firstSelectableIndex(entries);
     if (entries[first]?.kind === 'message' && filesLoading) return -1;
     return showQuickActions && entries[first]?.kind === 'command' ? -1 : first;
-  }, [entries, activeKey, checkingClosed, restoreChat, showQuickActions, filesLoading, requestedId, picker, needle, draftScope]);
+  }, [entries, activeKey, checkingClosed, restoreChat, showQuickActions, filesLoading, requestedId, picker, needle, draftScope,
+    requestedRoot, currentRoot]);
   const activeEntry = activeIndex >= 0 ? entries[activeIndex] : undefined;
-  const chooseResult = (!!requestedId || draftScope || activeKey === SCROLLED_AWAY) && !activeEntry && entries.length > 0;
+  const chooseResult = (!!requestedId || requestedRoot !== undefined || draftScope || activeKey === SCROLLED_AWAY) &&
+    !activeEntry && entries.length > 0;
   const activeOptionId = activeEntry ? optionDomId(paletteEntryKey(activeEntry)) : undefined;
 
   const projectChoice = !drill && canBrowse && activeEntry?.kind === 'project' && !activeEntry.disabledReason
@@ -548,7 +582,8 @@ export function CommandPalette({
   // transfer Enter to the next row until a fresh selection or query.
   useLayoutEffect(() => {
     if (typeof activeKey === 'string' && activeKey.startsWith('draft:') && !draftProject) setActiveKey(null);
-    if (!activeKey && activeEntry && (project || activeEntry.kind === 'filter' || activeEntry.kind === 'message' ||
+    if (!activeKey && activeEntry && (project || (activeEntry.kind === 'filter' && requestedRoot === undefined) ||
+        activeEntry.kind === 'message' ||
         (activeEntry.kind === 'session' && (activeEntry.reference || activeEntry.verified)))) {
       setActiveKey(selectionKey(activeEntry));
     }
@@ -557,7 +592,7 @@ export function CommandPalette({
     restore.current = null;
     inputRef.current?.focus();
     inputRef.current?.setSelectionRange(origin.start, origin.end, origin.direction);
-  }, [activeEntry, activeKey, drill, project, query, pick, draftProject]);
+  }, [activeEntry, activeKey, drill, project, query, pick, draftProject, requestedRoot]);
 
   function browse(entry: Extract<PaletteEntry, { kind: 'project' }>) {
     const input = inputRef.current;

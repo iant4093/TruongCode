@@ -8,6 +8,17 @@ interface Draft {
   composerOwner: number;
   composerRevision: number;
   draft: string;
+  preferences: { activeTabId: string | null };
+}
+
+interface ReturnFocus {
+  field: WeakRef<HTMLTextAreaElement>;
+  owner: number;
+  revision: number;
+  tab: string | null;
+  start: number;
+  end: number;
+  direction: HTMLTextAreaElement['selectionDirection'];
 }
 
 export interface ComposeTarget {
@@ -29,12 +40,51 @@ export function printablePromptKey(event: KeyboardEvent): boolean {
     /^[^\p{C}\p{Z}]$/u.test(event.key);
 }
 
-export function useTypeToCompose(rendered: Draft, current: () => Draft | null) {
+export function useTypeToCompose(rendered: Draft, current: (reason?: 'return') => Draft | null) {
   const target = useRef<ComposeTarget | null>(null);
   const latest = useRef({ rendered, current });
   useLayoutEffect(() => { latest.current = { rendered, current }; });
   const composing = useRef(false);
   const clickedTranscript = useRef<Element | null>(null);
+  const pending = useRef<ReturnFocus | null>(null);
+
+  // A visible draft is eligible only after React has committed the same
+  // owner and revision. Never retain the draft or its window while away.
+  const ready = useCallback((reason?: 'return') => {
+    const surface = target.current;
+    const field = surface?.field;
+    const origin = latest.current.current(reason);
+    if (!origin || !field || !surface || origin.composerOwner !== latest.current.rendered.composerOwner ||
+        origin.composerRevision !== latest.current.rendered.composerRevision ||
+        origin.preferences.activeTabId !== latest.current.rendered.preferences.activeTabId ||
+        field.value !== origin.draft || !field.closest('.workbench-shell') ||
+        !canReceive(field) || document.getSelection()?.isCollapsed === false) return;
+    return { surface, field, origin };
+  }, []);
+
+  const unclaimed = useCallback(() => {
+    if (document.activeElement !== document.body || document.body.isContentEditable ||
+        document.body.hasAttribute('contenteditable') || document.designMode === 'on' ||
+        document.fullscreenElement || composing.current) return;
+    const editor = ready('return');
+    if (editor && editor.field.ownerDocument === document && !editor.field.dataset.composing) return editor;
+  }, [ready]);
+
+  const restoreFocus = useCallback((visible: boolean) => {
+    const saved = pending.current;
+    pending.current = null;
+    if (!visible || !saved || !document.hasFocus()) return;
+    const editor = unclaimed();
+    if (!editor) return;
+    const { field, origin } = editor;
+    if (field !== saved.field.deref() || saved.owner !== origin.composerOwner ||
+        saved.revision !== origin.composerRevision || saved.tab !== origin.preferences.activeTabId ||
+        field.selectionStart !== saved.start || field.selectionEnd !== saved.end ||
+        field.selectionDirection !== saved.direction) return;
+    // Native focus preserves the textarea's own selection, scroll and undo.
+    // Do not issue an edit or override a focus listener's newer choice.
+    field.focus({ preventScroll: true });
+  }, [unclaimed]);
 
   const receive = useCallback((event: KeyboardEvent | ClipboardEvent) => {
     if (event.defaultPrevented || !event.cancelable || composing.current || document.hidden ||
@@ -45,15 +95,9 @@ export function useTypeToCompose(rendered: Draft, current: () => Draft | null) {
           ![window, document, document.body, document.documentElement].some((node) => node === event.target)) return;
     } else if (!active || active !== clickedTranscript.current || event.target !== active) return;
 
-    const surface = target.current;
-    const field = surface?.field;
-    const origin = latest.current.current();
-    // Refuse a host transition before React commits its new composer. Never
-    // overwrite an unsynchronized native edit or read the clipboard too early.
-    if (!origin || !field || !surface || origin.composerOwner !== latest.current.rendered.composerOwner ||
-        origin.composerRevision !== latest.current.rendered.composerRevision ||
-        field.value !== origin.draft || !field.closest('.workbench-shell') ||
-        !canReceive(field) || document.getSelection()?.isCollapsed === false) return;
+    const editor = ready();
+    if (!editor) return;
+    const { surface, field, origin } = editor;
 
     let text: string;
     let files: File[] = [];
@@ -93,7 +137,7 @@ export function useTypeToCompose(rendered: Draft, current: () => Draft | null) {
       }
       insertFieldText(field, range, text);
     }
-  }, []);
+  }, [ready]);
 
   useEffect(() => {
     // Only an ordinary click on the transcript permits routing from its
@@ -106,24 +150,42 @@ export function useTypeToCompose(rendered: Draft, current: () => Draft | null) {
         node instanceof Element && node.closest('[tabindex]') === active &&
         !node.closest(controls) ? active : null;
     }
-    function start() { composing.current = true; }
+    function cancel() { pending.current = null; }
+    function start() { cancel(); composing.current = true; }
     function end() { composing.current = false; }
-    function clear() { end(); clickedTranscript.current = null; }
+    function clear(event: FocusEvent) {
+      // Ignore blur captured from a child field in the same document.
+      if (event.target === event.currentTarget) {
+        const editor = unclaimed();
+        pending.current = editor ? {
+          field: new WeakRef(editor.field), owner: editor.origin.composerOwner,
+          revision: editor.origin.composerRevision, tab: editor.origin.preferences.activeTabId,
+          start: editor.field.selectionStart, end: editor.field.selectionEnd, direction: editor.field.selectionDirection,
+        } : null;
+      }
+      end();
+      clickedTranscript.current = null;
+    }
+    window.addEventListener('focusin', cancel, true);
+    window.addEventListener('pointerdown', cancel, true);
     window.addEventListener('click', click, true);
     window.addEventListener('compositionstart', start, true);
     window.addEventListener('compositionend', end, true);
     window.addEventListener('blur', clear, true);
     window.addEventListener('paste', receive);
     return () => {
+      cancel();
+      window.removeEventListener('focusin', cancel, true);
+      window.removeEventListener('pointerdown', cancel, true);
       window.removeEventListener('click', click, true);
       window.removeEventListener('compositionstart', start, true);
       window.removeEventListener('compositionend', end, true);
       window.removeEventListener('blur', clear, true);
       window.removeEventListener('paste', receive);
     };
-  }, [receive]);
+  }, [receive, unclaimed]);
 
-  return { target, key: (event: KeyboardEvent) => {
+  return { target, restoreFocus, key: (event: KeyboardEvent) => {
     if (printablePromptKey(event)) receive(event);
   } };
 }

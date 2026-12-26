@@ -1,6 +1,6 @@
 //! A reviewed MCP import can replace commands and credentials. Keep the
 //! authority native and short-lived, including fields hidden in the preview.
-use super::{AppRuntime, Inner, Runtime, SessionOwner};
+use super::{AppRuntime, Inner, McpSignOut, Runtime, SessionOwner};
 use crate::dto::{McpImportApplyResult, McpImportPreview};
 use crate::mcp_import::{
     build_mcp_import_preview, imported_server_to_input, select_import_servers,
@@ -244,7 +244,7 @@ impl AppRuntime {
             tokio::task::spawn_blocking(move || prepare(&path, &destination, &files, &names))
                 .await
                 .unwrap_or_else(|_| Err(FAILED.into()));
-        let prepared = {
+        let (prepared, cleanup) = {
             let mut state = self.inner.lock().await;
             Review::checked(&state, self, id)?;
             if !state.idle_for_maintenance() || state.aside.is_some() {
@@ -252,8 +252,9 @@ impl AppRuntime {
             }
             state.mcp_import_review = None;
             let prepared = outcome?;
+            let cleanup = McpSignOut::capture_many(&state, &prepared.forget)?;
             Self::claim_idle_transition(&mut state, &[], BUSY)?;
-            prepared
+            (prepared, cleanup)
         };
         // The guarded commit compares the exact previous bytes once more
         // under the shared config lock and rolls back failed live rebuilds.
@@ -267,8 +268,8 @@ impl AppRuntime {
             .await;
         self.end_transition().await;
         result.map_err(|_| "failed to apply the MCP server change. Review the file again.")?;
-        for name in prepared.forget {
-            self.forget_mcp_auth(&name).await;
+        for review in cleanup {
+            self.forget_mcp_auth(review).await;
         }
         Ok(prepared.result)
     }

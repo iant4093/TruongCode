@@ -17,9 +17,9 @@
 //! cases the loopback listener is dropped and no tokens are stored.
 //!
 //! Sign-out performs the T87 best-effort RFC 7009 revocation at the stored
-//! revocation endpoint and then **always** deletes the local token entry:
-//! local sign-out succeeds even when revocation is unavailable, rejected or
-//! times out. Output never contains tokens or client secrets.
+//! revocation endpoint and then deletes the reviewed local token entry even
+//! when revocation is unavailable, rejected or times out. A newer sign-in
+//! survives. Output never contains tokens or client secrets.
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
@@ -275,7 +275,7 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
 }
 
 /// `opencode-rs mcp logout <server>`: best-effort RFC 7009 revocation followed
-/// by unconditional local token deletion.
+/// by deletion of the reviewed sign-in only.
 pub async fn logout_command(args: McpLogoutArgs) -> Result<i32, CliError> {
     let name = args.server.trim();
     if name.is_empty() {
@@ -302,11 +302,13 @@ pub async fn logout_command(args: McpLogoutArgs) -> Result<i32, CliError> {
         return Err(CliError::Message(message));
     };
 
-    eprintln!("Signing out of MCP server `{name}`...");
+    let label = display::label(name);
+    eprintln!("Signing out of MCP server `{label}`...");
     let outcome = revoke_stored_tokens(name, &stored, REVOCATION_TIMEOUT).await;
-    // Local deletion is unconditional: sign-out must succeed even when the
-    // authorization server has no revocation endpoint or rejects the request.
-    store.remove_server(name)?;
+    // A failed revocation still permits local sign-out. Another process
+    // replacing the reviewed sign-in while we waited does not.
+    store.remove_server_if_current(name, &stored)?;
+    let name = label;
     if outcome.attempted && outcome.revoked {
         println!("Signed out of MCP server `{name}`: token revoked and local tokens deleted.");
     } else if outcome.attempted {
@@ -315,14 +317,18 @@ pub async fn logout_command(args: McpLogoutArgs) -> Result<i32, CliError> {
             .as_deref()
             .unwrap_or("the revocation request was not accepted");
         println!(
-            "Signed out of MCP server `{name}` locally: local tokens deleted, but token revocation failed ({detail})."
+            "Signed out of MCP server `{name}` locally: local tokens deleted, but token revocation failed ({}).",
+            display::label(detail)
         );
     } else {
         let detail = outcome
             .message
             .as_deref()
             .unwrap_or("the authorization server advertised no revocation endpoint");
-        println!("Signed out of MCP server `{name}` locally: local tokens deleted ({detail}).");
+        println!(
+            "Signed out of MCP server `{name}` locally: local tokens deleted ({}).",
+            display::label(detail)
+        );
     }
     Ok(EXIT_SUCCESS)
 }

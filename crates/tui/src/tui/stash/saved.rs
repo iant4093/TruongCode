@@ -173,7 +173,7 @@ impl AppState {
             || self.has_files()
             || self.composer.rejected_setup
         {
-            return Err("Use F9 to keep your current draft and attachments before restoring.");
+            return Err("Stash your current draft and attachments before restoring.");
         }
         self.composer.set_text(&entry.text);
         self.composer.cursor = entry.cursor;
@@ -202,7 +202,7 @@ impl AppState {
             self.push_notice(
                 NoticeKind::Warning,
                 if save && self.stash_len() == 0 {
-                    "Use F9 first to keep a draft in memory."
+                    "Stash a draft first to keep it in memory."
                 } else {
                     IDLE
                 },

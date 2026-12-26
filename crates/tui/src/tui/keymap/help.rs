@@ -2,6 +2,19 @@ use super::{Action, Keymap, Stroke};
 use crate::tui::{display::TranscriptDisplay, state::AppState};
 
 impl Keymap {
+    pub(in crate::tui) fn queue_on_f8(&self) -> bool {
+        self.function_key_free(8)
+    }
+
+    pub(in crate::tui) fn stash_on_f9(&self) -> bool {
+        self.function_key_free(9)
+    }
+
+    fn function_key_free(&self, number: u8) -> bool {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        self.unassigned(KeyEvent::new(KeyCode::F(number), KeyModifiers::NONE))
+    }
+
     pub(super) fn active(&self, action: Action) -> Vec<Stroke> {
         if let Some(binding) = self.get(action) {
             return binding
@@ -110,6 +123,19 @@ impl Keymap {
             match key {
                 "F3 then Ctrl+K" if self.changed(Action::Settings) => {
                     return ("Settings · Ctrl+K", action)
+                }
+                "Ctrl+Q or F8 / Ctrl+K" if !self.queue_on_f8() => {
+                    return ("Ctrl+Q / Ctrl+K", action)
+                }
+                "F9 / Shift+F9 / F10" if !self.stash_on_f9() => {
+                    return if self.changed(Action::StashList) {
+                        ("Shift+F9", "Restore a draft · Ctrl+P to stash")
+                    } else {
+                        (
+                            "Shift+F9 / F10",
+                            "Restore / browse drafts · Ctrl+P to stash",
+                        )
+                    }
                 }
                 "F9 / Shift+F9 / F10" if self.changed(Action::StashList) => {
                     return ("F9 / Shift+F9", "Stash or restore a draft")

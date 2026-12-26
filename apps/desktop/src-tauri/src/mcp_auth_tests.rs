@@ -30,7 +30,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use opencode_integrations::mcp::{McpAuthState, OAuthBrowserOpener, OAuthError};
+use opencode_integrations::mcp::{McpAuthState, OAuthBrowserOpener, OAuthError, OAuthTokenStore};
 use serde_json::{json, Value};
 use tauri::test::mock_builder;
 use tauri::{Manager, WebviewWindowBuilder};
@@ -81,6 +81,10 @@ struct MockOAuthState {
     last_revocation_auth: Option<String>,
     revocation_status: u16,
     revocation_delay_ms: u64,
+    revocation_gate: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 
 impl MockOAuthState {
@@ -107,6 +111,7 @@ impl MockOAuthState {
             last_revocation_auth: None,
             revocation_status: 200,
             revocation_delay_ms: 0,
+            revocation_gate: None,
         }
     }
 
@@ -380,7 +385,7 @@ async fn revoke(
     headers: HeaderMap,
     Form(form): Form<BTreeMap<String, String>>,
 ) -> Response {
-    let (status, delay) = {
+    let (status, delay, gate) = {
         let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.revocation_requests += 1;
         guard.last_revocation_form = form;
@@ -388,8 +393,16 @@ async fn revoke(
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        (guard.revocation_status, guard.revocation_delay_ms)
+        (
+            guard.revocation_status,
+            guard.revocation_delay_ms,
+            guard.revocation_gate.take(),
+        )
     };
+    if let Some((arrived, resume)) = gate {
+        let _ = arrived.send(());
+        let _ = resume.await;
+    }
     if delay > 0 {
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
@@ -1354,6 +1367,118 @@ async fn mcp_oauth_stdio_servers_and_bad_inputs_are_refused_cleanly() {
             .all(|row| row["name"] != "remote"),
         "invalid OAuth input writes nothing"
     );
+    lab.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_oauth_sign_out_and_deletion_preserve_a_replacement_during_revocation() {
+    let _env = ENV_LOCK.lock().await;
+    let mut lab = start_lab().await;
+    lab.mock.with(|state| {
+        state.clients.insert("pre-client".to_owned(), None);
+    });
+    lab.add_server("remote", json!({"auto": true, "clientId": "pre-client"}));
+    invoke_ipc(&lab.webview, "start_mcp_oauth", json!({"server": "remote"})).unwrap();
+    lab.follow_current_authorization().await;
+    wait_for_overview(&lab, "signed in", |overview| {
+        let row = &overview["mcp_servers"][0];
+        row["auth"] == "authorized" && row["connected"] == true
+    })
+    .await;
+    let store = OAuthTokenStore::new(lab.token_file());
+
+    for action in ["sign_out_mcp", "delete_mcp_server"] {
+        let (arrived, waiting) = tokio::sync::oneshot::channel();
+        let (resume, held) = tokio::sync::oneshot::channel();
+        lab.mock
+            .with(|state| state.revocation_gate = Some((arrived, held)));
+        let old = store.read_server("remote").unwrap().unwrap();
+        let mut newer = old.clone();
+        newer.tokens.access_token = format!("replacement-{action}");
+        newer.tokens.refresh_token = Some(format!("new-refresh-{action}"));
+        let writer = store.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+            writer.write_server("remote", &newer).unwrap();
+            writer.write_server("other", &newer).unwrap();
+            let before = std::fs::read(writer.path()).unwrap();
+            resume.send(()).unwrap();
+            before
+        });
+        if action == "sign_out_mcp" {
+            let failed = invoke_ipc(&lab.webview, action, json!({"server": "remote"})).unwrap_err();
+            let error = failed.as_str().unwrap();
+            assert!(error.contains("sign-in changed"), "{error}");
+            assert!(!error.contains(&old.tokens.access_token));
+            assert!(!error.contains(old.tokens.refresh_token.as_deref().unwrap()));
+            assert!(!error.contains("replacement-") && !error.contains("new-refresh-"));
+            assert_eq!(lab.auth_row(&lab.overview(), "remote")["connected"], true);
+        } else {
+            let overview = invoke_ipc(&lab.webview, action, json!({"name": "remote"})).unwrap();
+            assert!(overview["mcp_servers"].as_array().unwrap().is_empty());
+        }
+        assert_eq!(std::fs::read(store.path()).unwrap(), task.await.unwrap());
+        assert_eq!(
+            lab.mock
+                .with(|state| state.last_revocation_form.get("token").cloned()),
+            old.tokens.refresh_token
+        );
+    }
+    lab.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_oauth_pending_browser_sign_in_preserves_a_later_external_account() {
+    let _env = ENV_LOCK.lock().await;
+    let mut lab = start_lab().await;
+    lab.mock.with(|state| {
+        state.clients.insert("pre-client".to_owned(), None);
+    });
+    lab.add_server("remote", json!({"auto": true, "clientId": "pre-client"}));
+    invoke_ipc(&lab.webview, "start_mcp_oauth", json!({"server": "remote"})).unwrap();
+    lab.follow_current_authorization().await;
+    wait_for_overview(&lab, "signed in", |overview| {
+        overview["mcp_servers"][0]["connected"] == true
+    })
+    .await;
+    let store = OAuthTokenStore::new(lab.token_file());
+    let mut newer = store.read_server("remote").unwrap().unwrap();
+    invoke_ipc(&lab.webview, "start_mcp_oauth", json!({"server": "remote"})).unwrap();
+    newer.tokens.access_token = "other-client-token".into();
+    store.write_server("remote", &newer).unwrap();
+    let before = std::fs::read(store.path()).unwrap();
+    lab.follow_current_authorization().await;
+    let error = lab
+        .auth_sink
+        .wait_for(
+            "stale browser sign-in",
+            |event| event.server == "remote" && event.auth == McpAuthState::Error,
+            WAIT,
+        )
+        .await;
+    let message = error.auth_message.unwrap();
+    assert!(message.contains("sign-in changed"), "{message}");
+    assert!(!message.contains(&newer.tokens.access_token));
+    assert_eq!(std::fs::read(store.path()).unwrap(), before);
+    lab.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_oauth_server_cleanup_rejects_unreadable_accounts_before_committing() {
+    let _env = ENV_LOCK.lock().await;
+    let lab = start_lab().await;
+    lab.add_server("remote", json!({"auto": true}));
+    let path = lab.token_file();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let malformed = b"{malformed-private-token";
+    std::fs::write(&path, malformed).unwrap();
+    let failed =
+        invoke_ipc(&lab.webview, "delete_mcp_server", json!({"name": "remote"})).unwrap_err();
+    assert!(!failed.to_string().contains("private-token"));
+    assert_eq!(std::fs::read(path).unwrap(), malformed);
+    assert_eq!(lab.auth_row(&lab.overview(), "remote")["name"], "remote");
+    lab.mock
+        .with(|state| assert_eq!(state.revocation_requests, 0));
     lab.runtime.shutdown().await;
 }
 

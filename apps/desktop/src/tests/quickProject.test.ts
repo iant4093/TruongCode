@@ -29,6 +29,17 @@ it('removes only the active project word and restores a UTF-16 caret before the 
   expect(projectToken('project:', 8)?.needle).toBe('');
 });
 
+it('extends only a complete pasted project path at the end of the input', () => {
+  const text = 'project:D:/My App';
+  const known = (path: string) => path === 'D:/My App';
+  expect(projectToken(text, text.length, known)?.needle).toBe('D:/My App');
+  expect(projectToken(text, 10, known)?.needle).toBe('D:/My');
+  expect(projectToken(text, text.length, () => false)).toBeNull();
+  expect(projectToken(text + ' bug', text.length + 4, known)).toBeNull();
+  expect(projectToken('project:D:/My ', 14, () => true)).toBeNull();
+  expect(projectToken('project:river bug', 17, known)).toBeNull();
+});
+
 it('matches Unicode display names and Windows path spelling without using either as a location', () => {
   const choices = projectChoices(owner, projects);
   const options = (text: string) => projectOptions(choices, text).entries;

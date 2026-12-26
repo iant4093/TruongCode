@@ -321,8 +321,11 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
         .displayed_directory_copy()
         .map(|menu| directory_copy(frame, menu));
     if let Overlay::DirectoryCopy(menu) = &mut state.overlay {
-        menu.disarm();
-        menu.screen = (directory == Some(true)).then_some(frame.area().as_size());
+        if let Some(extras) = directory.flatten() {
+            menu.painted(frame.area().as_size(), extras);
+        } else {
+            menu.disarm();
+        }
     }
     if directory.is_some() {
         super::theme::colors::finish(frame, state.monochrome());
@@ -3914,7 +3917,12 @@ fn footer_with_hint(
                         .session_id
                         .is_some_and(|session| state.followups.running(session))
                     {
-                        add_key_hint(&mut spans, "Ctrl+Q / F8", "queue", theme);
+                        let queue = if state.keymap.queue_on_f8() {
+                            "Ctrl+Q / F8"
+                        } else {
+                            "Ctrl+Q"
+                        };
+                        add_key_hint(&mut spans, queue, "queue", theme);
                     }
                 }
                 if state.keymap.retain_help("PgUp / PgDn") {
@@ -4549,7 +4557,7 @@ fn visible_window(selected: usize, len: usize, height: usize) -> usize {
 
 /// Approval belongs to this draw only and requires every path cluster,
 /// including trailing blanks at a wrap boundary, to fit on the screen.
-fn directory_copy(frame: &mut Frame, menu: &super::clipboard::DirectoryCopy) -> bool {
+fn directory_copy(frame: &mut Frame, menu: &super::clipboard::DirectoryCopy) -> Option<bool> {
     let area = frame.area();
     let theme = Theme::default();
     frame.render_widget(Clear, area);
@@ -4572,10 +4580,30 @@ fn directory_copy(frame: &mut Frame, menu: &super::clipboard::DirectoryCopy) -> 
             Paragraph::new("Enlarge to copy · Esc cancels").style(theme.muted_style()),
             area,
         );
-        return false;
+        return None;
     }
-    let rect = centered_rect(area, area.width, rows.len() as u16 + 6);
-    let block = modal_block("Copy working directory".into(), theme.accent, &theme);
+    let options: &[&str] = if menu.reviewing_reveal {
+        &[]
+    } else if !menu.reveal_available {
+        &["Ctrl+W Workspaces"]
+    } else if room >= "Ctrl+R Reveal folder   Ctrl+W Workspaces".len() {
+        &["Ctrl+R Reveal folder   Ctrl+W Workspaces"]
+    } else {
+        &["Ctrl+R Reveal folder", "Ctrl+W Workspaces"]
+    };
+    // Keep Copy usable on a short terminal, with no actionable hidden shortcuts.
+    let options = if rows.len() + 6 + options.len() <= usize::from(area.height) {
+        options
+    } else {
+        &[]
+    };
+    let rect = centered_rect(area, area.width, (rows.len() + options.len() + 6) as u16);
+    let title = if menu.reviewing_reveal {
+        "Reveal working directory"
+    } else {
+        "Copy working directory"
+    };
+    let block = modal_block(title.into(), theme.accent, &theme);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let mut content = vec![Line::styled("Absolute path", theme.muted_style())];
@@ -4585,16 +4613,23 @@ fn directory_copy(frame: &mut Frame, menu: &super::clipboard::DirectoryCopy) -> 
     } else {
         Line::default()
     });
-    content.push(Line::styled(
-        "Other apps can read the clipboard",
-        Style::new().fg(theme.warning),
-    ));
-    content.push(Line::styled(
-        "Ctrl+Y Copy path   Esc Cancel",
-        Style::new().fg(theme.accent_soft),
-    ));
+    let (warning, controls) = if menu.reviewing_reveal {
+        (
+            "Show folder in file manager?",
+            "Ctrl+O Reveal folder   Esc Cancel",
+        )
+    } else {
+        (
+            "Other apps can read the clipboard",
+            "Ctrl+Y Copy path   Esc Cancel",
+        )
+    };
+    content.push(Line::styled(warning, Style::new().fg(theme.warning)));
+    let hints = Style::new().fg(theme.accent_soft);
+    content.push(Line::styled(controls, hints));
+    content.extend(options.iter().map(|&line| Line::styled(line, hints)));
     frame.render_widget(Paragraph::new(content), inner);
-    true
+    Some(!options.is_empty())
 }
 
 fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
@@ -5669,7 +5704,7 @@ fn render_stash(
     let title = if deleting {
         "Press Del or Ctrl+D again to remove".to_owned()
     } else if state.has_files() || !state.composer.is_empty() {
-        "Memory · use F9 on your current draft before restoring".to_owned()
+        "Memory · stash your current draft before restoring".to_owned()
     } else {
         format!("Memory · {count} · newest first · cleared on exit")
     };
@@ -5713,7 +5748,11 @@ fn render_stash(
     }
     if count == 0 {
         lines.push(Line::styled(
-            "No drafts in memory. Esc then F9 to stash.",
+            if state.keymap.stash_on_f9() {
+                "No drafts in memory. Esc then F9 to stash."
+            } else {
+                "No drafts in memory. Esc then Ctrl+P · Stash prompt."
+            },
             theme.muted_style(),
         ));
     }

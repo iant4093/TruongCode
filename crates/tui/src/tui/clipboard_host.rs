@@ -6,7 +6,7 @@ use super::{Host, NoticeKind};
 use crate::{
     runtime::aside::Guard,
     tui::{
-        clipboard::{checked, selection::Action, DirectoryCopy, Intent, DIRECT},
+        clipboard::{checked, selection::Action, DirectoryChoice, DirectoryCopy, Intent, DIRECT},
         export::VisibleText,
         find::{
             self,
@@ -14,13 +14,21 @@ use crate::{
         },
         state::{CopyTarget, Overlay, TabAction},
         tabs::{Destination, Link},
-        workspace::DirectoryId,
+        workspace::{DirectoryId, WorkspaceAction, WorkspaceList},
     },
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const UNAVAILABLE: &str = "Folder unavailable or changed. Nothing copied.";
+const NOT_REVEALED: &str = "Folder unavailable or changed. Nothing revealed.";
+
+/// Returned only to the physical reader. Before launching it must check
+/// that no input was queued while directory permissions were being checked.
+pub(super) struct ReviewedFolder {
+    review: Box<DirectoryCopy>,
+    listing: super::directory::Listing,
+}
 
 enum CopySurface {
     Composer,
@@ -580,10 +588,15 @@ impl Host {
     /// Only the final native spelling can reach the clipboard. The location
     /// can change outside this terminal, so obtain fresh guarded metadata
     /// both when opening the review and after the confirming key.
-    async fn clipboard_directory(&self) -> Result<(Zeroizing<String>, DirectoryId), &'static str> {
+    async fn clipboard_directory(
+        &self,
+    ) -> Result<(Zeroizing<String>, DirectoryId, super::directory::Listing), &'static str> {
         if !self.state.overlay.is_none()
             || self.active_clipboard.is_some()
             || self.state.has_files()
+            || self.state.directory_blurred
+            || self.state.selection.active()
+            || self.state.clipboard_barrier
             || !self.live_tabs.is_empty()
             || !self.state.tabs.running.is_empty()
             || !self.directory_owner()
@@ -601,11 +614,11 @@ impl Host {
         {
             return Err(UNAVAILABLE);
         }
-        Ok((Zeroizing::new(path.to_owned()), id))
+        Ok((Zeroizing::new(path.to_owned()), id, listing))
     }
 
     async fn review_directory_copy(&mut self, intent: Box<Intent>) -> Result<(), &'static str> {
-        let (path, identity) = self.clipboard_directory().await?;
+        let (path, identity, _) = self.clipboard_directory().await?;
         if Intent::current(&self.state).as_ref() != Some(&intent)
             || !self.state.composer.copy_origin()
         {
@@ -628,26 +641,124 @@ impl Host {
         {
             return;
         }
-        let Overlay::DirectoryCopy(menu) =
+        let Overlay::DirectoryCopy(mut menu) =
             std::mem::replace(&mut self.state.overlay, Overlay::None)
         else {
             return;
         };
         self.state.reset_interrupt();
         self.state.suppress_repeat = true;
-        if !DirectoryCopy::confirms(key) || !menu.current(&self.state) {
+        let Some(choice) = menu.selected(key) else {
+            return;
+        };
+        if !menu.current(&self.state) {
             return;
         }
         let current = self.clipboard_directory().await;
         if !menu.current(&self.state) {
             return;
         }
-        self.state.composer.copy_intent = None;
-        if !current.is_ok_and(|(path, identity)| identity == menu.identity && path == menu.path) {
+        if !current.is_ok_and(|(path, identity, _)| identity == menu.identity && path == menu.path)
+        {
+            self.state.composer.copy_intent = None;
             self.state.push_notice(NoticeKind::Warning, UNAVAILABLE);
             return;
         }
-        self.send_copy(&menu.path, send).await;
+        if choice == DirectoryChoice::Reveal {
+            menu.disarm();
+            menu.reviewing_reveal = true;
+            self.state.overlay = Overlay::DirectoryCopy(menu);
+            return;
+        }
+        self.state.composer.copy_intent = None;
+        if choice == DirectoryChoice::Copy {
+            self.send_copy(&menu.path, send).await;
+        } else {
+            // The project picker is read-only until a separately reviewed
+            // selection. Ctrl+M there reviews a move to a different workspace.
+            self.workspace_action(
+                self.session_id,
+                WorkspaceAction::Browse {
+                    list: WorkspaceList::Projects,
+                    query: String::new(),
+                    selected: None,
+                },
+            )
+            .await;
+            if matches!(&self.state.overlay, Overlay::Workspaces(menu)
+                if menu.session == self.session_id && menu.list == WorkspaceList::Projects)
+            {
+                self.state.composer.clear();
+            }
+        }
+    }
+
+    /// Ctrl+O in the second, fully painted review is not an Effect. A
+    /// synthetic command or key handler never gets a launcher callback.
+    pub(super) async fn prepare_directory_reveal(
+        &mut self,
+        key: KeyEvent,
+    ) -> Option<ReviewedFolder> {
+        if !self
+            .state
+            .displayed_directory_copy()
+            .is_some_and(|menu| menu.reveal_key(key))
+        {
+            return None;
+        }
+        let Overlay::DirectoryCopy(review) =
+            std::mem::replace(&mut self.state.overlay, Overlay::None)
+        else {
+            return None;
+        };
+        self.state.reset_interrupt();
+        self.state.suppress_repeat = true;
+        if let Ok((path, identity, listing)) = self.clipboard_directory().await {
+            if review.current(&self.state) && path == review.path && identity == review.identity {
+                return Some(ReviewedFolder { review, listing });
+            }
+        }
+        self.state.composer.copy_intent = None;
+        self.state.push_notice(NoticeKind::Warning, NOT_REVEALED);
+        None
+    }
+
+    pub(super) fn finish_directory_reveal(
+        &mut self,
+        folder: ReviewedFolder,
+        size: ratatui::layout::Size,
+        interrupted: bool,
+        launch: impl FnOnce(&str, &std::path::Path, DirectoryId) -> std::io::Result<()>,
+    ) {
+        let ReviewedFolder { review, listing } = folder;
+        if !review.current(&self.state) || !self.state.overlay.is_none() {
+            return;
+        }
+        self.state.composer.copy_intent = None;
+        if interrupted
+            || review.screen != Some(size)
+            || !self.copy_guard().is_ok_and(|guard| {
+                guard.safe(&review.path)
+                    && guard.safe(&opencode_core::normalize_path(std::path::Path::new(
+                        &*review.path,
+                    )))
+            })
+            || !self.directory_policy_current()
+            || !self.directory_owner()
+            || !self.still_here(&listing)
+        {
+            self.state.clipboard_barrier = true;
+            self.state.push_notice(NoticeKind::Warning, NOT_REVEALED);
+            return;
+        }
+        if launch(&review.path, &self.runtime.workspace_root, review.identity).is_ok() {
+            self.state.composer.clear();
+            self.state
+                .push_notice(NoticeKind::Info, "Sent reveal request to file manager.");
+        } else {
+            self.state
+                .push_notice(NoticeKind::Error, "File manager unavailable.");
+        }
     }
 
     async fn send_copy(

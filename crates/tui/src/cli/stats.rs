@@ -27,6 +27,14 @@ pub struct StatsArgs {
     /// Include all retained history for the selected scope.
     #[arg(long)]
     all: bool,
+    /// Start on this UTC date or at this ISO 8601 timestamp, inclusive.
+    /// With --until alone the report starts on 1970-01-01. Offsets convert to UTC.
+    #[arg(long, value_name = "DATE", conflicts_with_all = ["days", "year", "all"])]
+    since: Option<String>,
+    /// Include this whole UTC date or end at an exact instant such as
+    /// 2024-02-29T12:30:00.123-05:00. With --since alone the report ends now.
+    #[arg(long, value_name = "DATE", conflicts_with_all = ["days", "year", "all"])]
+    until: Option<String>,
     /// Filter by a local project directory. Use . for the current workspace.
     #[arg(long, value_name = "DIRECTORY", conflicts_with = "all_projects", value_parser = super::interactive::directory)]
     project: Option<std::path::PathBuf>,
@@ -70,6 +78,36 @@ pub struct StatsArgs {
     /// prompts or replies. Reply days and streaks count replies only.
     #[arg(long)]
     json: bool,
+}
+
+impl StatsArgs {
+    fn custom_window(&self) -> bool {
+        self.since.is_some() || self.until.is_some()
+    }
+
+    fn bounds(&self, now: i64) -> Result<(i64, i64), CliError> {
+        if !self.custom_window() {
+            return Ok(window(self.days, self.year, self.all, now));
+        }
+        let range = runtime::session_date_range(self.since.as_deref(), self.until.as_deref())
+            .map_err(|err| CliError::Message(err.to_string()))?;
+        let first = range.since.unwrap_or(0);
+        let last = range.until.unwrap_or(now);
+        let supported = 0..start_of_year(10_000);
+        if !supported.contains(&first) || !supported.contains(&last) {
+            return Err(CliError::Message(
+                "Choose a UTC date between 1970 and 9999 for usage reports.".into(),
+            ));
+        }
+        if first > last {
+            return Err(CliError::Message(
+                "A future --since requires an explicit --until.".into(),
+            ));
+        }
+        // Search endpoints include the last millisecond. All usage scans
+        // take a half-open interval, including worker and auxiliary costs.
+        Ok((first, last + 1))
+    }
 }
 
 #[derive(Serialize)]
@@ -165,11 +203,11 @@ pub(crate) fn levels(activity: &[(i64, u64)]) -> Vec<(i64, usize)> {
 }
 
 pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
+    let (from, to) = args.bounds(now_millis())?;
     let workspace = runtime::current_workspace_root()?;
     let path = runtime::database_path(&runtime::config_paths(&workspace)?);
     let selected = args.project.as_deref().unwrap_or(&workspace);
     let key = normalize_path(selected);
-    let (from, to) = window(args.days, args.year, args.all, now_millis());
     let scan = StatsScan::default();
     let scope = if args.session.is_some() {
         "session and workers"
@@ -340,8 +378,20 @@ fn calendar(out: &mut impl Write, report: &Report, width: usize) -> io::Result<(
 fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result<()> {
     let stats = &report.stats;
     let limit = usize::from(args.limit);
-    let start = date(report.from_ms);
-    let last = date((report.to_ms_exclusive - 1).max(report.from_ms));
+    let endpoint = |ms: i64| {
+        if args.custom_window() {
+            let timestamp = super::format_utc_millis(ms);
+            format!(
+                "{}.{:03}",
+                timestamp.trim_end_matches('Z'),
+                ms.rem_euclid(1000)
+            )
+        } else {
+            date(ms)
+        }
+    };
+    let start = endpoint(report.from_ms);
+    let last = endpoint((report.to_ms_exclusive - 1).max(report.from_ms));
     writeln!(out, "Usage · {} · {start} to {last} UTC", report.scope)?;
     if !(args.models || args.tools || args.cost || args.full) {
         let width = if io::stdout().is_terminal() {
@@ -469,6 +519,40 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_windows_keep_fractional_instants_and_distinguish_open_from_future_ends() {
+        use crate::cli::{Cli, Command};
+        use clap::Parser;
+        let now = start_of_year(2000) + 756;
+        let bounds = |flags: &[&str]| {
+            let cli = Cli::try_parse_from([&["tc", "stats"][..], flags].concat()).unwrap();
+            let Some(Command::Stats(args)) = cli.command else {
+                panic!("missing stats");
+            };
+            args.bounds(now)
+        };
+        assert!(bounds(&["--since", "1969-12-31"]).is_err());
+        assert!(bounds(&["--since", "2001-01-01"]).is_err());
+        assert_eq!(
+            bounds(&["--until", "9999-12-31"]).unwrap(),
+            (0, start_of_year(10_000))
+        );
+        assert_eq!(
+            bounds(&["--since", "2000-01-01T00:00:00.7Z"]).unwrap(),
+            (start_of_year(2000) + 700, now + 1)
+        );
+        assert_eq!(
+            bounds(&[
+                "--since",
+                "2000-01-01T00:00:00.75Z",
+                "--until",
+                "2000-01-01T00:00:00.759Z"
+            ])
+            .unwrap(),
+            (start_of_year(2000) + 750, start_of_year(2000) + 760)
+        );
+    }
 
     #[test]
     fn calendar_bounds_long_ranges_without_clipping_the_best_streak() {

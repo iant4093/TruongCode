@@ -98,6 +98,13 @@ impl AppState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectoryChoice {
+    Copy,
+    Reveal,
+    Workspaces,
+}
+
 /// A private path preview is never a clipboard payload on its own.
 #[derive(Clone, PartialEq)]
 pub struct DirectoryCopy {
@@ -112,6 +119,10 @@ pub struct DirectoryCopy {
     pub(super) screen: Option<ratatui::layout::Size>,
     pub(super) ticket: Option<Uuid>,
     pub(super) paste_blocked: bool,
+    pub(super) reveal_available: bool,
+    pub(super) reviewing_reveal: bool,
+    extras: bool,
+    choice: Option<DirectoryChoice>,
 }
 
 impl std::fmt::Debug for DirectoryCopy {
@@ -128,6 +139,7 @@ impl DirectoryCopy {
         identity: super::workspace::DirectoryId,
     ) -> Self {
         Self {
+            reveal_available: super::docs::can_reveal(&path),
             path,
             identity,
             intent,
@@ -139,22 +151,41 @@ impl DirectoryCopy {
             screen: None,
             ticket: None,
             paste_blocked: false,
+            reviewing_reveal: false,
+            extras: false,
+            choice: None,
         }
     }
 
     pub(super) fn disarm(&mut self) {
         self.screen = None;
         self.ticket = None;
+        self.extras = false;
+        self.choice = None;
+        self.reviewing_reveal = false;
+    }
+
+    pub(super) fn painted(&mut self, size: ratatui::layout::Size, extras: bool) {
+        let reviewing = self.reviewing_reveal;
+        self.disarm();
+        self.reviewing_reveal = reviewing;
+        self.screen = Some(size);
+        self.extras = extras;
     }
 
     pub(super) fn check_screen(&mut self, size: ratatui::layout::Size) {
-        if self.screen != Some(size) {
+        // Key releases can arrive between choosing Reveal and its first
+        // paint. There is no old screen to invalidate in that interval.
+        if self.ticket.is_some() || self.screen.is_some_and(|screen| screen != size) {
             self.disarm();
         }
     }
 
     pub(super) fn current(&self, state: &AppState) -> bool {
         state.tab_idle()
+            && !state.directory_blurred
+            && !state.selection.active()
+            && !state.clipboard_barrier
             && state.worker_parent.is_none()
             && !state.has_files()
             && state.tabs.running.is_empty()
@@ -173,6 +204,37 @@ impl DirectoryCopy {
         key.kind == KeyEventKind::Press
             && key.modifiers == KeyModifiers::CONTROL
             && matches!(key.code, KeyCode::Char('y' | 'Y'))
+    }
+
+    fn pick(&self, key: KeyEvent) -> Option<DirectoryChoice> {
+        if self.reviewing_reveal
+            || key.kind != KeyEventKind::Press
+            || key.modifiers != KeyModifiers::CONTROL
+        {
+            return None;
+        }
+        match key.code {
+            KeyCode::Char('y' | 'Y') => Some(DirectoryChoice::Copy),
+            KeyCode::Char('r' | 'R') if self.extras && self.reveal_available => {
+                Some(DirectoryChoice::Reveal)
+            }
+            KeyCode::Char('w' | 'W') if self.extras => Some(DirectoryChoice::Workspaces),
+            _ => None,
+        }
+    }
+
+    pub(super) fn selected(&self, key: KeyEvent) -> Option<DirectoryChoice> {
+        self.choice.filter(|&choice| self.pick(key) == Some(choice))
+    }
+
+    pub(super) fn reveal_key(&self, key: KeyEvent) -> bool {
+        self.reviewing_reveal
+            && self.reveal_available
+            && self.screen.is_some()
+            && self.ticket.is_none()
+            && key.kind == KeyEventKind::Press
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('o' | 'O'))
     }
 }
 
@@ -202,10 +264,11 @@ impl AppState {
         };
         if menu.ticket.is_some() {
             menu.disarm();
-        } else if menu.screen.is_some() && DirectoryCopy::confirms(key) {
+        } else if let Some(choice) = menu.screen.and_then(|_| menu.pick(key)) {
             let ticket = Uuid::new_v4();
             menu.screen = None;
             menu.ticket = Some(ticket);
+            menu.choice = Some(choice);
             self.suppress_repeat = true;
             return vec![super::state::Effect::CopyDirectory(ticket)];
         }
@@ -394,7 +457,7 @@ async fn local_pasteboard(text: &str) -> io::Result<()> {
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
-fn reviewed_terminal(terminal: bool, term: Option<&std::ffi::OsStr>) -> bool {
+pub(super) fn reviewed_terminal(terminal: bool, term: Option<&std::ffi::OsStr>) -> bool {
     terminal && term.is_none_or(|name| !name.is_empty() && !name.eq_ignore_ascii_case("dumb"))
 }
 
@@ -411,7 +474,6 @@ pub(super) async fn send_reviewed(text: &str) -> io::Result<&'static str> {
     send(text).await
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 pub(super) fn local_session(present: impl Fn(&str) -> bool) -> bool {
     !["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
         .into_iter()

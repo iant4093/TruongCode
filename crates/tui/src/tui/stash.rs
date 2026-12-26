@@ -304,7 +304,7 @@ impl AppState {
         if !self.has_files() && self.composer.chars().iter().all(|c| c.is_whitespace()) {
             return Err((
                 NoticeKind::Info,
-                "Type a draft or stage a file before pressing F9.",
+                "Type a draft or stage a file before stashing.",
             ));
         }
         let text_bytes: usize = self.composer.chars().iter().map(|ch| ch.len_utf8()).sum();
@@ -330,7 +330,7 @@ impl AppState {
         if self.stash_len() >= MAX_DRAFTS || bytes > MAX_STASH_BYTES.saturating_sub(used) {
             return Err((
                 NoticeKind::Warning,
-                "Stash full (50 drafts or 32 MiB). Use F10 to remove a draft.",
+                "Stash full (50 drafts or 32 MiB). Browse drafts to remove one.",
             ));
         }
         Ok(bytes)
@@ -385,7 +385,7 @@ impl AppState {
             return Some("Return to your draft with ↓ before restoring.");
         }
         if !self.composer.is_empty() || self.has_files() {
-            return Some("Stash your current draft and files with F9 before restoring.");
+            return Some("Stash your current draft and files before restoring.");
         }
         None
     }
@@ -402,7 +402,14 @@ impl AppState {
             return;
         }
         let Some(draft) = self.stash.entries.remove(index) else {
-            self.push_notice(NoticeKind::Info, "Stash empty. Press F9 to save a draft.");
+            self.push_notice(
+                NoticeKind::Info,
+                if self.keymap.stash_on_f9() {
+                    "Stash empty. Press F9 to save a draft."
+                } else {
+                    "Stash empty. Use Ctrl+P and choose Stash prompt."
+                },
+            );
             return;
         };
         self.close_overlay();

@@ -66,7 +66,7 @@ impl Setting {
                 "alert sound notifications unfocused focus always input permission done completion"
             }
             Self::FileContext => "editor selection source references",
-            Self::PasteSummary => "clipboard multiline folded text",
+            Self::PasteSummary => "large pastes clipboard multiline folded text",
             Self::MiniReplay => "mini replay startup history recent count limit hide messages",
             Self::MiniReplies => "mini replies startup quiet normal tools show steps final answers",
             Self::MiniFooter => {
@@ -297,12 +297,28 @@ impl AppState {
         let reset = ctrl && matches!(key.code, KeyCode::Char('r' | 'R'));
         let shortcuts = press && ctrl && matches!(key.code, KeyCode::Char('k' | 'K'));
         if let Overlay::Transcript { selected } = self.overlay {
-            let find = plain && key.code == KeyCode::Char('/')
+            // The unfiltered list still owns Space (change) and R (reset).
+            // Once searching, every plain character belongs to the filter.
+            let initial = match key.code {
+                KeyCode::Char(c)
+                    if (plain || key.modifiers == KeyModifiers::SHIFT)
+                        && c.is_alphanumeric()
+                        && !matches!(c, 'r' | 'R') =>
+                {
+                    Some(c)
+                }
+                _ => None,
+            };
+            let find = initial.is_some()
+                || plain && key.code == KeyCode::Char('/')
                 || ctrl && matches!(key.code, KeyCode::Char('f' | 'F'));
             if !press || !(find || reset || shortcuts) {
                 return false;
             }
             let mut menu = Menu::new(selected, find);
+            if let Some(c) = initial {
+                menu.edit(Some(c.encode_utf8(&mut [0; 4])));
+            }
             if shortcuts {
                 menu.shortcuts = Some(Box::new(Editor::new(
                     &self.keymap,

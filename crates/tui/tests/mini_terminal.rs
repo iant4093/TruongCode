@@ -8,6 +8,8 @@ mod mcp_auth;
 mod mcp_form;
 #[path = "mini_terminal/program_status.rs"]
 mod program_status;
+#[path = "mini_terminal/settings_keys.rs"]
+mod settings_keys;
 #[path = "support/silent_video.rs"]
 mod silent_video;
 mod support;
@@ -2399,6 +2401,90 @@ fn diff_text_find_is_private_and_restores_the_first_file_in_both_terminal_layout
             fs::read_to_string(second).unwrap(),
             "ÉCHO_PRIVATE AT_SECOND_HIT\n"
         );
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn directory_copy_offers_workspace_browsing_and_separate_private_reveal_review() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let flags: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let mut cmd =
+            Pty::fixture_command(dir, "http://127.0.0.1:1", flags, None, None, None, None);
+        for name in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
+            cmd.env_remove(name);
+        }
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        let folder = "PRIVATE_REVEAL_TEST";
+        fs::create_dir(paths.workspace_root.join(folder)).unwrap();
+        assert!(db
+            .set_manual_directory(row.id, &row.workspace_path, folder)
+            .unwrap());
+        term.resize(23, 208);
+        if mini {
+            // Native Mini redraws only its footer. It must not append a
+            // second copy of the reply to shell scrollback on resize.
+            term.wait("Scrollback on");
+            assert_eq!(Pty::primary(&term.bytes).matches("RECENT_REPLY").count(), 1);
+        } else {
+            term.wait_for_draft_frame("RECENT_REPLY");
+        }
+        term.send(b"/copy dir\r");
+        term.wait(folder);
+        term.wait("Ctrl+R Reveal folder");
+        term.wait("Ctrl+W Workspaces");
+        term.wait("\x1b[?25l");
+        term.send(b"\x17");
+        term.wait("Recent projects");
+        term.send(b"\x1b");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.send(b"/copy dir\r");
+        term.wait("Ctrl+R Reveal folder");
+        term.wait("\x1b[?25l");
+        term.send(b"\x12");
+        term.wait("manager?");
+        term.wait("\x1b[?25l");
+        // The final Ctrl+O is exercised only with an injected sink.
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        term.resize(22, 209);
+        term.wait_for_draft_frame("/copy dir");
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        term.shutdown();
+        let trace = String::from_utf8_lossy(&term.bytes);
+        assert!(!trace.contains("\x1b]52;") && !trace.contains("Sent reveal request"));
+        let public = Pty::primary(&term.bytes);
+        if mini {
+            assert_eq!(public.matches("RECENT_REPLY").count(), 1);
+        }
+        for marker in [
+            folder,
+            "/copy dir",
+            "Reveal folder",
+            "Recent projects",
+            "manager?",
+        ] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
     }
 }
 

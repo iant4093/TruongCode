@@ -197,12 +197,14 @@ impl Row {
             Action::Native(Builtin::Clear) => "session.new",
             Action::Native(Builtin::Tabs) => "session.tab.list",
             Action::Native(Builtin::View) => "settings.open",
+            Action::Native(Builtin::Reload) => "location.reload",
             Action::Native(Builtin::Parent) => "session.parent",
             Action::Native(Builtin::Child) => "session.child.open",
             Action::Native(Builtin::Fork) => "session.fork",
             Action::History(false) => "session.tab.history.back",
             Action::History(true) => "session.tab.history.forward",
             Action::Stash => "prompt.stash.list",
+            Action::StashPrompt if !state.keymap.stash_on_f9() => return "".into(),
             Action::Unread => "session.tab.next_unread",
             Action::Reopen => "session.tab.reopen",
             Action::Debug("panel") => "app.debug",
@@ -391,14 +393,14 @@ impl Row {
                 if state.session_id.is_some_and(|id| state.tab_has_draft(id))
                     || state.composer.has_recall_draft() =>
             {
-                return Some("Keep the current draft with F9 before undoing a turn.");
+                return Some("Stash the current draft before undoing a turn.");
             }
             Action::RedoTurn(id) if id.is_none() || id != state.turn_redo => {
                 return Some("No undone turn available in this chat.");
             }
             Action::StashPrompt => return state.stash_size().err().map(|(_, reason)| reason),
             Action::RestorePrompt if state.stash_len() == 0 => {
-                return Some("No stashed drafts. F10 also opens saved copies.");
+                return Some("No stashed drafts. Browse drafts for saved copies.");
             }
             Action::RestorePrompt => return state.restore_blocked(),
             Action::Native(Jobs) if !state.jobs_available() => {
@@ -434,7 +436,7 @@ impl Row {
                         Action::Native(Attach | Context | Reference | PasteImage | Detach)
                     ))
         {
-            return Some("Draft kept. Finish editing or use F9 to stash first.");
+            return Some("Draft kept. Finish editing or stash it first.");
         }
         None
     }

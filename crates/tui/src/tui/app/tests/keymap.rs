@@ -185,3 +185,66 @@ async fn settings_keys_records_chords_and_resets_one_command_without_losing_othe
         serde_json::json!({"input.buffer.home":"<leader>y"})
     );
 }
+
+#[tokio::test]
+async fn system_toggle_profile_persists_the_five_settings_and_keeps_search_in_the_dialog() {
+    use crate::tui::display::{Setting, TranscriptDisplay};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let dir = &fixture.paths.data_dir;
+    std::fs::create_dir_all(dir).unwrap();
+    let keys = r#"{"keybinds":{"app.toggle.animations":"f5","app.toggle.diffwrap":"f6","app.toggle.file_context":"f7","app.toggle.paste_summary":"f8","terminal.title.toggle":"f9","opencode.settings":"f10"}}"#;
+    std::fs::write(dir.join("tui-keys.json"), keys).unwrap();
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("keep my prompt");
+    let expected = [
+        (5, Setting::Animations, "animations"),
+        (6, Setting::Diffs, "diff wrap"),
+        (7, Setting::FileContext, "editor context"),
+        (8, Setting::PasteSummary, "large pastes"),
+        (9, Setting::Title, "window title"),
+    ];
+    let before = host.state.view;
+    for (n, item, _) in expected {
+        plain(&mut host, KeyCode::F(n)).await;
+        let changed = host.state.view;
+        assert_ne!(changed.value(item), before.value(item), "{item:?}");
+        assert_eq!(changed, TranscriptDisplay::load(dir));
+        host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::F(n),
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        )))
+        .await;
+        assert_eq!(changed, host.state.view);
+        assert_eq!(host.state.composer.text(), "keep my prompt");
+        assert!(host.active_job.is_none());
+    }
+    let toggled = host.state.view;
+    assert_eq!(toggled.hide_thinking, before.hide_thinking);
+    assert_eq!(toggled.hide_tool_details, before.hide_tool_details);
+    plain(&mut host, KeyCode::F(10)).await;
+    assert!(matches!(host.state.overlay, Overlay::Transcript { .. }));
+    for (_, item, query) in expected {
+        filter(&mut host, query).await;
+        let text = draw(&mut host);
+        assert!(
+            matches!(&host.state.overlay,Overlay::Settings(menu) if menu.choice()==Some(item)),
+            "{query}: {text}"
+        );
+        assert!(text.contains(item.label()), "{query}: {text}");
+        for _ in query.chars() {
+            plain(&mut host, KeyCode::Backspace).await;
+        }
+    }
+    filter(&mut host, "review").await;
+    assert_eq!(host.state.view, toggled);
+    plain(&mut host, KeyCode::Esc).await;
+    plain(&mut host, KeyCode::Esc).await;
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.state.composer.text(), "keep my prompt");
+    assert_eq!(TranscriptDisplay::load(dir), toggled);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tui-keys.json")).unwrap(),
+        keys
+    );
+}

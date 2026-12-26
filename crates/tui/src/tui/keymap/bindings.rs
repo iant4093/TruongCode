@@ -87,8 +87,11 @@ impl Stroke {
             }
             _ => {
                 let n = key.strip_prefix('f')?.parse::<u8>().ok()?;
-                // Always leave help, queue and Mini's private screen accessible.
-                if !matches!(n, 2..=7 | 10 | 11) || format!("f{n}") != key {
+                // Keep Help, Mini's private screen and Shift+F9 (restore).
+                if !(2..=11).contains(&n)
+                    || matches!(n, 8 | 9) && !mods.is_empty()
+                    || format!("f{n}") != key
+                {
                     return None;
                 }
                 KeyCode::F(n)
@@ -157,6 +160,21 @@ impl Stroke {
     // Permit plain editing keys only within the editor. They must never
     // switch chats, move focus out of the prompt or become a prefix.
     pub(super) fn accepted_by(self, action: Action) -> bool {
+        // F8 queues text and F9 stashes it by default. Only an explicit
+        // view preference may displace either. Ctrl+Q and the prompt
+        // palette remain available for queueing and stashing.
+        if matches!(self.code, KeyCode::F(8 | 9)) {
+            return self.mods.is_empty()
+                && !self.leader
+                && matches!(
+                    action,
+                    Action::Animations
+                        | Action::Diffs
+                        | Action::FileContext
+                        | Action::PasteSummary
+                        | Action::TerminalTitle
+                );
+        }
         if action.review() {
             if self.leader {
                 return false;

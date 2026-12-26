@@ -198,6 +198,110 @@ fn stats_utc_year_boundaries_and_text_detail_limits_are_deterministic() {
 }
 
 #[test]
+fn stats_explicit_ranges_match_the_existing_schema_and_include_both_instants() {
+    let lab = Lab::new();
+    lab.seed();
+    let year = lab.json(&["--year", "2000"]);
+    let custom = lab.json(&[
+        "--project",
+        ".",
+        "--since",
+        "2000-01-01",
+        "--until",
+        "2000-12-31",
+    ]);
+    assert_eq!(custom, year);
+    let exact = [
+        "--since",
+        "1999-12-31T16:00-08:00",
+        "--until",
+        "2000-01-01T05:30:00.000+05:30",
+    ];
+    let report = lab.json(&exact);
+    assert_eq!(report["from_ms"], 946_684_800_000_i64);
+    assert_eq!(report["to_ms_exclusive"], 946_684_800_001_i64);
+    assert_eq!(report["usage"]["steps"], 1);
+    assert_eq!(report["models"][0]["model_id"], "historic");
+    assert_eq!(
+        report["activity"],
+        json!([{"date":"2000-01-01","replies":1}])
+    );
+    let until = lab.json(&["--until", "1999-12-31"]);
+    assert_eq!(until["from_ms"], 0);
+    assert_eq!(until["to_ms_exclusive"], report["from_ms"]);
+    assert_eq!(until["usage"]["steps"], 1);
+    assert_eq!(until["models"][0]["model_id"], "before");
+    let now = now_millis();
+    let since = lab.json(&["--since", "2000-01-01T00:00:00.001Z", "--all-projects"]);
+    assert_eq!(since["from_ms"], report["to_ms_exclusive"]);
+    assert!((now + 1..=now_millis() + 1).contains(&since["to_ms_exclusive"].as_i64().unwrap()));
+    assert_eq!(since["usage"]["steps"], 5);
+    assert_eq!(since["scope"], "all projects");
+}
+
+#[test]
+fn stats_leap_days_and_dst_offsets_report_precise_utc_windows_without_creating_history() {
+    let lab = Lab::new();
+    let leap = ["--since", "2000-02-29", "--until", "2000-02-29"];
+    let report = lab.json(&leap);
+    assert_eq!(report["from_ms"], 951_782_400_000_i64);
+    assert_eq!(report["to_ms_exclusive"], 951_868_800_000_i64);
+    let text = String::from_utf8(lab.run(&leap).stdout).unwrap();
+    assert!(
+        text.contains("2000-02-29 00:00:00.000 to 2000-02-29 23:59:59.999 UTC"),
+        "{text}"
+    );
+    let spring = [
+        "--since",
+        "2024-03-10T00:00-08:00",
+        "--until",
+        "2024-03-10T23:59:59.999-07:00",
+    ];
+    let report = lab.json(&spring);
+    assert_eq!(report["from_ms"], 1_710_057_600_000_i64);
+    assert_eq!(report["to_ms_exclusive"], 1_710_140_400_000_i64);
+    let text = String::from_utf8(lab.run(&spring).stdout).unwrap();
+    assert!(
+        text.contains("2024-03-10 08:00:00.000 to 2024-03-11 06:59:59.999 UTC"),
+        "{text}"
+    );
+    assert!(!database_path(&lab.paths).exists());
+}
+
+#[test]
+fn stats_custom_ranges_reject_invalid_bounds_and_other_time_selectors_before_storage() {
+    let lab = Lab::new();
+    for flag in ["--since", "--until"] {
+        for selector in [&["--days", "2"][..], &["--year", "2000"], &["--all"]] {
+            let args = [&[flag, "2000-02-29"][..], selector].concat();
+            let result = lab.run(&args);
+            assert_eq!(result.status.code(), Some(2), "{args:?}");
+            assert!(result.stdout.is_empty());
+        }
+    }
+    for args in [
+        &["--since", "1900-02-29"][..],
+        &["--until", "2024-02-30"],
+        &["--since", "2024-01-01T00:00:00.0001Z"],
+        &["--until", "2024-01-01T00:00+24:00"],
+        &["--since", "1970-01-01T00:00+01:00"],
+        &["--until", "9999-12-31T23:00-02:00"],
+        &[
+            "--since",
+            "2000-01-01T00:00:00.001Z",
+            "--until",
+            "1999-12-31T23:00-01:00",
+        ],
+    ] {
+        let result = lab.run(args);
+        assert!(!result.status.success(), "{args:?}");
+        assert!(result.stdout.is_empty());
+        assert!(!result.stderr.is_empty());
+    }
+    assert!(!database_path(&lab.paths).exists());
+}
+
+#[test]
 fn stats_session_tracks_only_original_work_in_the_selected_primary_and_its_workers() {
     use opencode_core::agent::{AuxiliaryKind, AuxiliaryUsage, MessageStore};
     use uuid::Uuid;
@@ -396,6 +500,10 @@ fn stats_completed_outcomes_stay_with_the_call_year_even_for_delayed_batches() {
     .unwrap();
     let report = lab.json(&["--year", "2000"]);
     let counts = json!({"succeeded":1,"failed":1,"unfinished":1});
+    let instant = "2000-12-31T23:59:59.999Z";
+    let exact = lab.json(&["--since", instant, "--until", instant]);
+    assert_eq!(exact["tool_outcomes"]["totals"], counts);
+    assert_eq!(lab.json(&["--since", "2001-01-01"])["tool_calls"], 0);
     assert_eq!(report["tool_calls"], 3);
     assert_eq!(report["tools"], json!([{"name":"read","calls":3}]));
     assert_eq!(report["tool_outcomes"]["totals"], counts);
@@ -683,6 +791,22 @@ fn stats_targets_compare_exact_totals_across_dates_scopes_and_worker_receipts() 
         "1",
     ];
     let mut data = lab.json(&args);
+    let instant = "2000-01-01T00:00:00Z";
+    let scoped = lab.json(&[
+        "--session",
+        &id,
+        "--since",
+        instant,
+        "--until",
+        instant,
+        "--cost-target",
+        ".8",
+        "--token-target",
+        "20",
+    ]);
+    assert_eq!(scoped["usage"], data["usage"]);
+    assert_eq!(scoped["targets"], data["targets"]);
+    assert_eq!(scoped["usage"]["compactions"], 1);
     let targets = data.as_object_mut().unwrap().remove("targets").unwrap();
     assert_eq!(
         data,

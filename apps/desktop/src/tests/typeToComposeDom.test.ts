@@ -6,6 +6,7 @@ import { App } from '../App';
 import type { AgentEvent } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
 import { draftStorageKey, loadDrafts } from '../lib/drafts';
+import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { session, snapshot, userMessage, SESSION_ID, SESSION_ID_2 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
@@ -310,4 +311,116 @@ it.each(['switch', 'permission'])('discards an attachment read overtaken by a %s
   await finish();
   expect(get('.composer-attachment')).toBeNull();
   expect(input().value).toBe('');
+});
+
+const windowEvent = (name: 'blur' | 'focus') => act(async () => {
+  window.dispatchEvent(new Event(name));
+});
+
+async function unfocusedPrompt() {
+  await mount(true);
+  await act(async () => {
+    input().focus();
+    setFieldValue(input(), 'Draft edit please', 6);
+    input().setSelectionRange(6, 10, 'backward');
+    blur();
+  });
+  expect(document.activeElement).toBe(document.body);
+}
+
+it.each(['caret', 'selection'])('restores the same untouched %s once per paired window return without editing', async mode => {
+  await unfocusedPrompt();
+  const field = input();
+  if (mode === 'caret') field.setSelectionRange(6, 6);
+  const state = () => [field.value, field.selectionStart, field.selectionEnd, field.selectionDirection];
+  const before = state();
+  const onInput = vi.fn();
+  field.addEventListener('input', onInput);
+  const saved = loadDrafts();
+  await windowEvent('focus');
+  expect(document.activeElement).toBe(document.body);
+  await windowEvent('blur');
+  await windowEvent('focus');
+  expect(document.activeElement).toBe(field);
+  expect(state()).toEqual(before);
+  expect(onInput).not.toHaveBeenCalled();
+  expect(loadDrafts()).toEqual(saved);
+  expect(bridge.invoke.mock.calls.some(([name]) => ['read_clipboard', 'search_workspace_files'].includes(name))).toBe(false);
+  await focusBody();
+  await windowEvent('focus');
+  expect(document.activeElement).toBe(document.body);
+});
+
+it.each(['switch', 'editor change', 'selection change', 'other focus', 'reader', 'IME', 'permission', 'dock', 'menu', 'reading', 'no focus'])(
+  'leaves the composer alone after window blur followed by %s', async change => {
+    if (change === 'reader') localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ screenReader: 'on' }));
+    await unfocusedPrompt();
+    if (change === 'IME') document.body.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    await windowEvent('blur');
+    if (change === 'switch') {
+      await act(async () => get('.session-row[data-session-id="' + SESSION_ID_2 + '"]').click());
+      expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: SESSION_ID_2 });
+      await focusBody();
+    }
+    if (change === 'editor change') {
+      await act(async () => { setFieldValue(input(), 'Edited', 6); });
+      await act(async () => {
+        setFieldValue(input(), 'Draft edit please', 6);
+        input().setSelectionRange(6, 10, 'backward');
+        blur();
+      });
+    }
+    if (change === 'selection change') input().setSelectionRange(2, 3);
+    if (change === 'other focus') {
+      await act(async () => { get('.workbench-scroll').focus(); });
+      await focusBody();
+    }
+    if (change === 'permission') await act(async () => permission());
+    if (change === 'dock') {
+      expect(await key('j', { ctrlKey: true })).toBe(true);
+      await focusBody();
+    }
+    if (change === 'menu') {
+      const menu = container.appendChild(document.createElement('div'));
+      menu.setAttribute('role', 'menu');
+    }
+    if (change === 'reading') document.getSelection()!.selectAllChildren(get('.turn-bubble-text'));
+    if (change === 'no focus') vi.mocked(document.hasFocus).mockReturnValue(false);
+    const before = document.activeElement;
+    await windowEvent('focus');
+    expect(document.activeElement).not.toBe(input());
+    expect(document.activeElement).toBe(before);
+    if (change === 'reading') expect(document.getSelection()?.toString()).toContain('Read me');
+    if (change !== 'switch') expect(input().value).toBe('Draft edit please');
+  },
+);
+
+it('consumes hidden and interrupted returns without reusing a stale focus request later', async () => {
+  await unfocusedPrompt();
+  await windowEvent('blur');
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  await windowEvent('focus');
+  expect(document.activeElement).toBe(document.body);
+  hidden.mockRestore();
+  await windowEvent('focus');
+  expect(document.activeElement).toBe(document.body);
+  await windowEvent('blur');
+  document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+  await windowEvent('focus');
+  expect(document.activeElement).toBe(document.body);
+  await windowEvent('blur');
+  await windowEvent('focus');
+  expect(document.activeElement).toBe(input());
+});
+
+it('honors a focus listener opening a permission prompt on window return', async () => {
+  await unfocusedPrompt();
+  const selection = input().selectionStart;
+  input().addEventListener('focus', permission, { once: true });
+  await windowEvent('blur');
+  await windowEvent('focus');
+  expect(get('[role=alertdialog] .permission-target')?.textContent).toBe('workspace.txt');
+  expect(document.activeElement).not.toBe(input());
+  expect(input().value).toBe('Draft edit please');
+  expect(input().selectionStart).toBe(selection);
 });

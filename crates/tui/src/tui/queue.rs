@@ -272,7 +272,11 @@ impl AppState {
                 if self.queued().is_none() {
                     self.push_notice(
                         NoticeKind::Info,
-                        "No waiting prompts. Queue text with Ctrl+Q or F8 during a turn.",
+                        if self.keymap.queue_on_f8() {
+                            "No waiting prompts. Queue text with Ctrl+Q or F8 during a turn."
+                        } else {
+                            "No waiting prompts. Queue text with Ctrl+Q during a turn."
+                        },
                     );
                     return;
                 }

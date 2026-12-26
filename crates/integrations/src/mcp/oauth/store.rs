@@ -102,6 +102,16 @@ impl OAuthTokenStore {
         self.remove_matching(server, None)
     }
 
+    /// After a prompt or a best-effort revocation, remove only the entry
+    /// reviewed before that operation, under the shared writer lease.
+    pub fn remove_server_if_current(
+        &self,
+        server: &str,
+        reviewed: &StoredServerAuth,
+    ) -> Result<(), OAuthError> {
+        self.remove_matching(server, Some(reviewed)).map(|_| ())
+    }
+
     pub(super) fn remove_matching(
         &self,
         server: &str,

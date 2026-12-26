@@ -1574,6 +1574,18 @@ impl Host {
                             if let Overlay::DirectoryCopy(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
                             }
+                            if let Event::Key(key) = &event {
+                                if self.state.displayed_directory_copy().is_some_and(|menu| menu.reveal_key(*key)) {
+                                    if let Some(review) = self.prepare_directory_reveal(*key).await {
+                                        let interrupted = input.reveal_interrupted().await? || signals.received().is_some();
+                                        self.finish_directory_reveal(
+                                            review, terminal.size()?, interrupted, super::docs::reveal,
+                                        );
+                                    }
+                                    dirty = true;
+                                    continue;
+                                }
+                            }
                             if let Overlay::Jobs(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
                             }
@@ -2275,6 +2287,11 @@ impl Host {
     }
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
+        match event {
+            Event::FocusLost => self.state.directory_blurred = true,
+            Event::FocusGained => self.state.directory_blurred = false,
+            _ => {}
+        }
         let retired = if matches!(
             event,
             Event::FocusLost | Event::FocusGained | Event::Resize(..)

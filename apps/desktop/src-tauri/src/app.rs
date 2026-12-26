@@ -76,7 +76,7 @@ use opencode_integrations::env_secrets::{
 use opencode_integrations::mcp::{
     revoke_stored_tokens, McpAuthState, McpAuthStatus, McpCatalogChangeKind, McpManager,
     McpOAuthFlow, McpPromptInfo, McpPromptRole, McpServerConfig, McpServerOutcome, McpTransport,
-    OAuthBrowserOpener, OAuthTokenStore, RevocationOutcome, REVOCATION_TIMEOUT,
+    OAuthBrowserOpener, OAuthTokenStore, StoredServerAuth, REVOCATION_TIMEOUT,
 };
 use opencode_storage::history::HistoryError;
 use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
@@ -7310,14 +7310,20 @@ impl AppRuntime {
         // server keeps them, and an ordinary edit preserves them.
         let forget_tokens = input.oauth.as_ref().is_some_and(|oauth| oauth.disabled)
             || input.transport.trim().eq_ignore_ascii_case("stdio");
+        let cleanup = if forget_tokens {
+            let state = self.inner.lock().await;
+            Some(McpSignOut::capture(&state, &name)?)
+        } else {
+            None
+        };
         let overview = self
             .mutate_mcp_config(|table| {
                 apply_mcp_server(table, &input)?;
                 Ok(true)
             })
             .await?;
-        if forget_tokens {
-            self.forget_mcp_auth(&name).await;
+        if let Some(review) = cleanup {
+            self.forget_mcp_auth(review).await;
             return self.settings_overview().await;
         }
         Ok(overview)
@@ -7332,13 +7338,17 @@ impl AppRuntime {
     /// re-enabling it reconnects without another sign-in.
     pub async fn delete_mcp_server(&self, name: &str) -> Result<SettingsOverview, String> {
         let name = name.trim().to_owned();
+        let cleanup = {
+            let state = self.inner.lock().await;
+            McpSignOut::capture(&state, &name)?
+        };
         let overview = self
             .mutate_mcp_config(|table| {
                 remove_mcp_server(table, &name)?;
                 Ok(true)
             })
             .await?;
-        self.forget_mcp_auth(&name).await;
+        self.forget_mcp_auth(cleanup).await;
         Ok(overview)
     }
 
@@ -7346,37 +7356,21 @@ impl AppRuntime {
     // MCP OAuth sign-in / sign-out / status (T67)
     // -----------------------------------------------------------------------
 
-    /// T67: clear every desktop-side sign-in artifact for `server`: bump the
-    /// generation (so an in-flight browser flow cannot write tokens afterwards),
-    /// drop pending/error/authorized overrides and delete the stored tokens.
-    ///
-    /// T87: before the local entry is deleted, attempt a best-effort RFC 7009
-    /// revocation at the stored `revocation_endpoint` (when the authorization
-    /// server advertised one). Sign-out never depends on revocation: a missing
-    /// endpoint, network failure, timeout or non-2xx answer is debug-logged and
-    /// the local `0600` entry is always removed.
-    async fn forget_mcp_auth(&self, server: &str) {
+    /// The server change already committed. Never undo it or clear a newer
+    /// sign-in if the subsequent best-effort credential cleanup fails.
+    async fn forget_mcp_auth(&self, review: McpSignOut) {
         {
             let mut state = self.inner.lock().await;
-            let next = state
-                .mcp_auth_generations
-                .get(server)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(1);
-            state.mcp_auth_generations.insert(server.to_owned(), next);
-            state.mcp_auth_overrides.remove(server);
-        }
-        if let Some(store) = OAuthTokenStore::default_store() {
-            let (_, removed) = revoke_then_remove_tokens(&store, server).await;
-            if let Err(error) = removed {
-                tracing::warn!(
-                    target: "truongcode::mcp_auth",
-                    server = %server,
-                    error = %error.message(),
-                    "could not remove stored OAuth tokens"
-                );
+            if !review.invalidate(&mut state) {
+                return;
             }
+        }
+        if let Err(error) = review.revoke().await {
+            tracing::warn!(
+                target: "truongcode::mcp_auth",
+                error = %error,
+                "could not remove stored OAuth tokens after updating MCP servers"
+            );
         }
     }
 
@@ -7473,7 +7467,7 @@ impl AppRuntime {
         let pending = McpAuthStatus::pending(format!(
             "Waiting for browser sign-in for MCP server `{name}`…"
         ));
-        let generation = {
+        let (generation, previous) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -7489,6 +7483,9 @@ impl AppRuntime {
                     return Ok(auth_status_dto(existing.clone()));
                 }
             }
+            let previous = store
+                .read_server(&name)
+                .map_err(|error| error.message().to_owned())?;
             let next = state
                 .mcp_auth_generations
                 .get(&name)
@@ -7499,7 +7496,7 @@ impl AppRuntime {
             state
                 .mcp_auth_overrides
                 .insert(name.clone(), pending.clone());
-            next
+            (next, previous)
         };
         self.emit_mcp_auth(&name, &pending);
         let server_url = config.url.clone().unwrap_or_default();
@@ -7516,7 +7513,7 @@ impl AppRuntime {
         let runtime = Arc::clone(self);
         tokio::spawn(async move {
             runtime
-                .complete_mcp_oauth(name, generation, flow, store)
+                .complete_mcp_oauth(name, generation, flow, store, previous)
                 .await;
         });
         Ok(auth_status_dto(pending))
@@ -7532,6 +7529,7 @@ impl AppRuntime {
         generation: u64,
         flow: McpOAuthFlow,
         store: OAuthTokenStore,
+        previous: Option<StoredServerAuth>,
     ) {
         let outcome = flow.run().await;
         let terminal = match outcome {
@@ -7542,7 +7540,7 @@ impl AppRuntime {
                     if current != generation || state.retired {
                         None
                     } else {
-                        match store.write_server(&name, &auth) {
+                        match store.write_server_if_current(&name, previous.as_ref(), &auth) {
                             Ok(()) => {
                                 state
                                     .mcp_auth_overrides
@@ -7698,7 +7696,7 @@ impl AppRuntime {
     /// write tokens), deletes the server's entry from the `0600` token file
     /// (access token, refresh token, DCR client registration and discovery),
     /// first attempting a best-effort RFC 7009 revocation at the stored
-    /// revocation endpoint (T87; local deletion always happens even when
+    /// revocation endpoint (T87; the same entry is removed even when
     /// revocation is unavailable or fails),
     /// clears pending/error overrides, rebuilds the runtime so its tools
     /// disappear and the row flips to `needs_auth` (or `none` when the server
@@ -7715,7 +7713,7 @@ impl AppRuntime {
                 "MCP server `{name}` is a stdio server and has no OAuth sign-in."
             ));
         }
-        {
+        let review = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -7726,25 +7724,11 @@ impl AppRuntime {
                         .to_owned(),
                 );
             }
-            let next = state
-                .mcp_auth_generations
-                .get(&name)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(1);
-            state.mcp_auth_generations.insert(name.clone(), next);
-            state.mcp_auth_overrides.remove(&name);
-        }
-        let store = OAuthTokenStore::default_store().ok_or_else(|| {
-            "Could not locate the TruongCode data directory for the OAuth token store.".to_owned()
-        })?;
-        let (_, removed) = revoke_then_remove_tokens(&store, &name).await;
-        removed.map_err(|error| {
-            format!(
-                "Could not remove the OAuth tokens for MCP server `{name}`: {}",
-                error.message()
-            )
-        })?;
+            let review = McpSignOut::capture(&state, &name)?;
+            review.invalidate(&mut state);
+            review
+        };
+        review.revoke().await?;
         self.reconnect_mcp_runtime(&format!("signing out of `{name}`"))
             .await?;
         self.settings_overview().await
@@ -11652,44 +11636,97 @@ fn catalog_event_kind(kind: McpCatalogChangeKind) -> McpCatalogEventKind {
     }
 }
 
-/// T87: best-effort RFC 7009 revocation followed by unconditional local deletion.
-///
-/// Reads the stored entry (tokens + discovered revocation endpoint + client), sends one bounded
-/// revocation request when an endpoint is stored, then always removes the local entry. The
-/// returned outcome is secret-free; a failed/absent revocation never blocks or fails sign-out.
-async fn revoke_then_remove_tokens(
-    store: &OAuthTokenStore,
-    server: &str,
-) -> (
-    RevocationOutcome,
-    Result<bool, opencode_integrations::mcp::OAuthError>,
-) {
-    let stored = match store.read_server(server) {
-        Ok(stored) => stored,
-        Err(error) => {
-            tracing::warn!(
-                target: "truongcode::mcp_auth",
-                server = %server,
-                error = %error.message(),
-                "could not read the stored OAuth entry before revocation; deleting local tokens"
-            );
-            None
-        }
-    };
-    let outcome = match &stored {
-        Some(auth) => revoke_stored_tokens(server, auth, REVOCATION_TIMEOUT).await,
-        None => RevocationOutcome::local_only(),
-    };
-    if outcome.attempted && !outcome.revoked {
-        tracing::debug!(
-            target: "truongcode::mcp_auth",
-            server = %server,
-            detail = outcome.message.as_deref().unwrap_or("revocation was not accepted"),
-            "MCP OAuth token revocation did not succeed; deleting local tokens anyway"
-        );
+/// A server edit may rebuild the runtime before it can safely drop an old
+/// account. Keep the identity observed before committing that edit, including
+/// absence, independent of any newer browser flow or external writer.
+struct McpSignOut {
+    server: String,
+    generation: u64,
+    store: OAuthTokenStore,
+    reviewed: Option<StoredServerAuth>,
+}
+
+impl McpSignOut {
+    fn store() -> Result<OAuthTokenStore, String> {
+        OAuthTokenStore::default_store().ok_or_else(|| {
+            "Could not locate the TruongCode data directory for the OAuth token store.".to_owned()
+        })
     }
-    let removed = store.remove_server(server);
-    (outcome, removed)
+
+    fn capture(state: &Inner, server: &str) -> Result<Self, String> {
+        let store = Self::store()?;
+        let reviewed = store
+            .read_server(server)
+            .map_err(|error| error.message().to_owned())?;
+        Ok(Self::new(state, server, store, reviewed))
+    }
+
+    fn capture_many(state: &Inner, servers: &[String]) -> Result<Vec<Self>, String> {
+        if servers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let store = Self::store()?;
+        let mut reviewed = store
+            .read_servers(servers.iter().map(String::as_str))
+            .map_err(|error| error.message().to_owned())?;
+        Ok(servers
+            .iter()
+            .map(|server| Self::new(state, server, store.clone(), reviewed.remove(server)))
+            .collect())
+    }
+
+    fn new(
+        state: &Inner,
+        server: &str,
+        store: OAuthTokenStore,
+        reviewed: Option<StoredServerAuth>,
+    ) -> Self {
+        Self {
+            server: server.to_owned(),
+            generation: state.mcp_auth_generations.get(server).copied().unwrap_or(0),
+            store,
+            reviewed,
+        }
+    }
+
+    fn invalidate(&self, state: &mut Inner) -> bool {
+        let current = state
+            .mcp_auth_generations
+            .entry(self.server.clone())
+            .or_default();
+        if *current != self.generation {
+            return false;
+        }
+        *current = current.saturating_add(1);
+        state.mcp_auth_overrides.remove(&self.server);
+        true
+    }
+
+    async fn revoke(self) -> Result<(), String> {
+        let Some(reviewed) = self.reviewed else {
+            return Ok(());
+        };
+        // A rebuild may have taken some time. Avoid even contacting the
+        // endpoint when another client has already replaced this account.
+        let current = self
+            .store
+            .read_server(&self.server)
+            .map_err(|error| error.message().to_owned())?;
+        if current.as_ref() != Some(&reviewed) {
+            return Err(
+                "The MCP sign-in changed. Review the current account before signing out."
+                    .to_owned(),
+            );
+        }
+        let outcome = revoke_stored_tokens(&self.server, &reviewed, REVOCATION_TIMEOUT).await;
+        if outcome.attempted && !outcome.revoked {
+            tracing::debug!(target: "truongcode::mcp_auth", "MCP token revocation failed, attempting local sign-out");
+        }
+        // Compare once more under the writer lease, acquired after transport.
+        self.store
+            .remove_server_if_current(&self.server, &reviewed)
+            .map_err(|error| error.message().to_owned())
+    }
 }
 
 /// Non-fatal MCP startup outcomes surfaced to the UI as warnings.

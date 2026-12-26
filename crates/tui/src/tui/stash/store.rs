@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 pub(super) const INVALID: &str =
     "Cannot verify private saved drafts for this project. Storage was left unchanged.";
-pub(super) const STALE: &str = "Saved draft changed or disappeared. Open F10 and Tab to refresh.";
+pub(super) const STALE: &str =
+    "Saved draft changed or disappeared. Reopen the draft browser and press Tab to refresh.";
 const FULL: &str = "Saved drafts full (50 entries or 1 MiB). Remove a saved draft first.";
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_ENTRIES: usize = 50;

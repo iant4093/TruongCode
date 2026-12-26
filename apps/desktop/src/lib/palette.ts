@@ -18,6 +18,7 @@ import { matchSessionTitles, parseSessionReference, referenceFirst, referenceMat
 import { parseSessionMention } from './sessionMentions';
 import { orderPinnedFirst } from './sessionState';
 import type { SidebarProject } from './sidebarProjects';
+import { projectPathNeedle, projectRoot } from './projectQuery';
 import type { ShortcutHints } from './view';
 import type { ModelPresetChoice, PresetCommand } from './modelPresets';
 import { paletteSettings, type SettingHit } from './settingsSearch';
@@ -988,10 +989,14 @@ export function paletteResults(
   const needle = query.trim().toLowerCase();
   const projects: PaletteResults['projects'] = [];
   if (mode === 'quick' || mode === 'projects') {
-    const normalized = needle.replace(/\\/g, '/');
+    const exact = projectRoot(query, scope.projects ?? []);
     for (const project of scope.projects ?? []) {
-      if (needle && !project.name.toLowerCase().includes(needle) && !project.path.toLowerCase().includes(normalized)) continue;
-      projects.push({ kind: 'project', project, disabledReason: scope.projectBlocked });
+      if (project.path === exact) {
+        projects.unshift({ kind: 'project', project, disabledReason: scope.projectBlocked });
+      } else if (!needle || project.name.toLowerCase().includes(needle) ||
+          project.path.toLowerCase().includes(projectPathNeedle(project.path, needle))) {
+        projects.push({ kind: 'project', project, disabledReason: scope.projectBlocked });
+      }
       if (!needle && mode === 'quick' && projects.length === PALETTE_PROJECT_LIMIT) break;
     }
   }

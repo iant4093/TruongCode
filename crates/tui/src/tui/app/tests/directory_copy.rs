@@ -25,6 +25,266 @@ fn confirm() -> KeyEvent {
     KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)
 }
 
+fn ctrl(letter: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL)
+}
+
+#[tokio::test]
+async fn directory_actions_require_visible_controls_and_never_reuse_a_copy_ticket() {
+    let provider = MockAnthropic::start().await;
+    let (_f, mut host) = fixture(&provider).await;
+    open(&mut host).await;
+    assert!(press(&mut host, ctrl('w')).is_none());
+    assert!(press(&mut host, ctrl('r')).is_none());
+    let narrow = draw(&mut host, 64, 3);
+    assert!(!narrow.contains("Workspaces") && !narrow.contains("Reveal"));
+    assert!(press(&mut host, ctrl('w')).is_none());
+    let short = draw(&mut host, 236, 7);
+    assert!(short.contains(NAME) && short.contains("Ctrl+Y Copy path"));
+    assert!(!short.contains("Workspaces") && !short.contains("Reveal"));
+    assert!(press(&mut host, ctrl('w')).is_none());
+    assert!(press(&mut host, ctrl('r')).is_none());
+    let frame = draw(&mut host, 121, 22);
+    for label in ["Ctrl+W Workspaces", "Ctrl+Y Copy path"] {
+        assert!(frame.contains(label), "{frame}");
+    }
+    let id = press(&mut host, ctrl('w')).unwrap();
+    assert_eq!(commit(&mut host, confirm(), id).await, None);
+    assert_eq!(commit(&mut host, ctrl('w'), id).await, None);
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.state.composer.text(), CMD);
+    host.state.composer.clear();
+    open(&mut host).await;
+    draw(&mut host, 121, 22);
+    let id = press(&mut host, confirm()).unwrap();
+    assert_eq!(commit(&mut host, ctrl('w'), id).await, None);
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.state.composer.text(), CMD);
+    private(&host);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn directory_workspaces_opens_the_picker_only_after_review_and_a_fresh_owner_check() {
+    let provider = MockAnthropic::start().await;
+    for stale in [true, false] {
+        let (_f, mut host) = fixture(&provider).await;
+        let original = host.session_id;
+        open(&mut host).await;
+        draw(&mut host, 140, 22);
+        let id = press(&mut host, ctrl('w')).unwrap();
+        if stale {
+            destination(&host, ".");
+        }
+        assert_eq!(commit(&mut host, ctrl('w'), id).await, None);
+        if stale {
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.state.composer.text(), CMD);
+        } else {
+            assert!(matches!(&host.state.overlay, Overlay::Workspaces(menu)
+                if menu.session == original && menu.list == crate::tui::workspace::WorkspaceList::Projects));
+            assert!(host.state.composer.is_empty());
+            assert!(draw(&mut host, 140, 22).contains("Recent projects"));
+        }
+        assert_eq!(host.session_id, original);
+        private(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+async fn reveal_review(host: &mut Host) {
+    open(host).await;
+    let Overlay::DirectoryCopy(menu) = &mut host.state.overlay else {
+        unreachable!()
+    };
+    // Exercise the injected file manager even on a remote test terminal.
+    menu.reveal_available = true;
+    let frame = draw(host, 236, 24);
+    assert!(frame.contains("Ctrl+R Reveal folder") && frame.contains("Ctrl+W Workspaces"));
+    assert!(host.prepare_directory_reveal(ctrl('o')).await.is_none());
+    let id = press(host, ctrl('r')).unwrap();
+    assert_eq!(commit(host, ctrl('r'), id).await, None);
+    assert!(host.awaiting_confirmation_frame());
+    let Overlay::DirectoryCopy(menu) = &mut host.state.overlay else {
+        unreachable!()
+    };
+    menu.check_screen(ratatui::layout::Size::new(236, 24));
+    let mut release = ctrl('r');
+    release.kind = KeyEventKind::Release;
+    host.handle_terminal_event(Event::Key(release)).await;
+    assert!(host.prepare_directory_reveal(ctrl('o')).await.is_none());
+    let frame = draw(host, 236, 24);
+    for label in [
+        "Reveal working directory",
+        "Show folder in file manager?",
+        "Ctrl+O Reveal folder",
+        NAME,
+    ] {
+        assert!(frame.contains(label), "{label}: {frame}");
+    }
+    assert!(!frame.contains("Ctrl+Y") && !frame.contains("Workspaces"));
+    assert_eq!(host.state.composer.text(), CMD);
+}
+
+#[tokio::test]
+async fn reveal_requires_a_distinct_key_and_full_second_review_then_consumes_it_once() {
+    let provider = MockAnthropic::start().await;
+    for succeed in [false, true] {
+        let (_f, mut host) = fixture(&provider).await;
+        reveal_review(&mut host).await;
+        for key in [enter(), ctrl('r'), ctrl('w'), confirm()] {
+            assert!(press(&mut host, key).is_none());
+            assert!(host.prepare_directory_reveal(key).await.is_none());
+        }
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            let mut key = ctrl('o');
+            key.kind = kind;
+            assert!(host.prepare_directory_reveal(key).await.is_none());
+        }
+        // No ordinary key event, even the right one, emits a launch effect.
+        assert!(press(&mut host, ctrl('o')).is_none());
+        let folder = host.prepare_directory_reveal(ctrl('o')).await.unwrap();
+        assert!(host.prepare_directory_reveal(ctrl('o')).await.is_none());
+        let root = host.runtime.workspace_root.clone();
+        let mut called = false;
+        host.finish_directory_reveal(
+            folder,
+            ratatui::layout::Size::new(236, 24),
+            false,
+            |path, workspace, id| {
+                assert_eq!(workspace, root);
+                assert_eq!(Path::new(path), root.join(NAME));
+                assert_eq!(id, workspace_host::directory_id(Path::new(path)).unwrap());
+                called = true;
+                if succeed {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other(path.to_owned()))
+                }
+            },
+        );
+        assert!(called);
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), if succeed { "" } else { CMD });
+        assert!(draw(&mut host, 140, 22).contains(if succeed {
+            "Sent reveal request"
+        } else {
+            "File manager unavailable."
+        }));
+        private(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn reveal_rejects_stale_metadata_before_and_after_waiting_for_the_input_queue() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "denied", "ignored", "secret", "renamed", "archived", "focus", "paste", "esc", "small",
+        "busy", "worker", "moved",
+    ] {
+        let (f, mut host) = fixture(&provider).await;
+        reveal_review(&mut host).await;
+        match case {
+            "denied" => f.write_global_config("[permissions]\nread='deny'\n"),
+            "ignored" => f.write_workspace_file(".ignore", &format!("{NAME}/\n")),
+            "secret" => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "EXTRA_KEY",
+                        NAME,
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            "renamed" => {
+                fs::rename(f.workspace.join(NAME), f.workspace.join("old")).unwrap();
+                fs::create_dir(f.workspace.join(NAME)).unwrap();
+            }
+            "archived" => host
+                .runtime
+                .repository
+                .set_session_archived(host.session_id, true)
+                .unwrap(),
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("\u{f}\r".into()))
+                    .await;
+            }
+            "esc" => host_key_plain(&mut host, KeyCode::Esc).await,
+            "small" => {
+                let text = draw(&mut host, 31, 9);
+                assert!(!text.contains(NAME) && !text.contains("Reveal"));
+            }
+            "busy" => host.state.busy = true,
+            "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+            _ => destination(&host, "."),
+        }
+        assert!(
+            host.prepare_directory_reveal(ctrl('o')).await.is_none(),
+            "{case}"
+        );
+        assert_eq!(host.state.composer.text(), CMD);
+        private(&host);
+    }
+    for case in [
+        "buffered",
+        "resized",
+        "owner",
+        "changed",
+        "permission",
+        "moved",
+        "focus",
+        "policy",
+        "identity",
+    ] {
+        let (f, mut host) = fixture(&provider).await;
+        reveal_review(&mut host).await;
+        let folder = host.prepare_directory_reveal(ctrl('o')).await.unwrap();
+        let mut size = ratatui::layout::Size::new(236, 24);
+        match case {
+            "resized" => size.width -= 1,
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "changed" => host.state.composer.set_text("newer draft"),
+            "permission" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: host.session_id,
+                action: PermissionAction::Read,
+                target: "waiting".into(),
+                description: None,
+            }),
+            "moved" => destination(&host, "."),
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "policy" => f.write_global_config("[permissions]\nread='deny'\n"),
+            "identity" => {
+                fs::rename(f.workspace.join(NAME), f.workspace.join("old")).unwrap();
+                fs::create_dir(f.workspace.join(NAME)).unwrap();
+            }
+            _ => {}
+        }
+        host.finish_directory_reveal(folder, size, case == "buffered", |_, _, _| panic!("{case}"));
+        assert_eq!(
+            host.state.composer.text(),
+            if case == "changed" {
+                "newer draft"
+            } else {
+                CMD
+            }
+        );
+        private(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 fn press(host: &mut Host, key: KeyEvent) -> Option<Uuid> {
     match host.state.handle_key(key, Instant::now()).as_slice() {
         [Effect::CopyDirectory(id)] => Some(*id),

@@ -23,6 +23,14 @@ mod platform {
         pub(crate) async fn next(&mut self) -> Option<io::Result<Event>> {
             self.0.next().await
         }
+
+        pub(super) fn reveal_release(&mut self) -> Option<super::Released> {
+            use futures::FutureExt;
+            match Pin::new(&mut self.0).peek().now_or_never() {
+                Some(Some(Ok(event))) => super::reveal_release(event),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -128,6 +136,10 @@ mod platform {
                 }
             }
         }
+
+        pub(super) fn reveal_release(&self) -> Option<super::Released> {
+            self.ready.as_ref().and_then(super::reveal_release)
+        }
     }
 
     impl Drop for Input {
@@ -138,6 +150,167 @@ mod platform {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode};
+
+        fn release(code: KeyCode) -> Event {
+            Event::Key(KeyEvent::new_with_kind(
+                code,
+                KeyModifiers::CONTROL,
+                KeyEventKind::Release,
+            ))
+        }
+
+        #[tokio::test]
+        async fn directory_reveal_never_consumes_a_second_identical_release_or_foreign_event() {
+            for event in [
+                Event::FocusLost,
+                Event::Paste("x".into()),
+                Event::Resize(31, 16),
+                release(KeyCode::Esc),
+                release(KeyCode::Char('o')),
+                Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            ] {
+                let (tx, rx) = mpsc::channel::<Request>();
+                let next = event.clone();
+                let reader = thread::spawn(move || {
+                    let (_, send) = rx.recv().unwrap();
+                    send.send(Ok(Some(next))).unwrap();
+                });
+                let mut input = Input {
+                    requests: Some(tx),
+                    reader: Some(reader),
+                    pending: None,
+                    ready: Some(release(KeyCode::Char('o'))),
+                };
+                assert!(input.reveal_interrupted().await.unwrap());
+                assert_eq!(input.ready.as_ref(), Some(&event));
+            }
+        }
+
+        #[tokio::test]
+        async fn directory_reveal_preserves_every_interrupt_after_the_chord_ends() {
+            for next in [
+                None,
+                Some(Event::FocusLost),
+                Some(Event::Resize(10, 5)),
+                Some(Event::Paste("x".into())),
+                Some(release(KeyCode::Esc)),
+                Some(Event::Key(KeyEvent::new(
+                    KeyCode::Char('o'),
+                    KeyModifiers::CONTROL,
+                ))),
+                Some(Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char('o'),
+                    KeyModifiers::CONTROL,
+                    KeyEventKind::Repeat,
+                ))),
+                Some(release(KeyCode::Char('o'))),
+            ] {
+                let (tx, rx) = mpsc::channel::<Request>();
+                let pending = next.clone();
+                let reader = thread::spawn(move || {
+                    for event in [
+                        Some(release(KeyCode::Modifier(ModifierKeyCode::LeftControl))),
+                        pending,
+                    ] {
+                        let (_, send) = rx.recv().unwrap();
+                        send.send(Ok(event)).unwrap();
+                    }
+                });
+                let mut input = Input {
+                    requests: Some(tx),
+                    reader: Some(reader),
+                    pending: None,
+                    ready: Some(release(KeyCode::Char('o'))),
+                };
+                assert_eq!(input.reveal_interrupted().await.unwrap(), next.is_some());
+                assert_eq!(input.ready, next);
+            }
+        }
+    }
 }
 
 pub(in crate::tui) use platform::Input;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Released {
+    Control,
+    Letter,
+}
+
+fn reveal_release(event: &crossterm::event::Event) -> Option<Released> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, ModifierKeyCode};
+    let Event::Key(key) = event else {
+        return None;
+    };
+    if key.kind != KeyEventKind::Release
+        || !(key.modifiers.is_empty() || key.modifiers == KeyModifiers::CONTROL)
+    {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('o' | 'O') => Some(Released::Letter),
+        KeyCode::Modifier(ModifierKeyCode::LeftControl | ModifierKeyCode::RightControl) => {
+            Some(Released::Control)
+        }
+        _ => None,
+    }
+}
+
+impl Input {
+    /// Native keyboards can release Ctrl and O while the folder check runs.
+    /// Leave any other event queued for its ordinary handler, including
+    /// loss of focus, resize, paste, repeats and a second key press.
+    pub(in crate::tui) async fn reveal_interrupted(&mut self) -> std::io::Result<bool> {
+        let mut first = None;
+        for _ in 0..2 {
+            if !self.buffered().await? {
+                return Ok(false);
+            }
+            let Some(key) = self.reveal_release() else {
+                return Ok(true);
+            };
+            if first.replace(key) == Some(key) {
+                return Ok(true);
+            }
+            if !matches!(self.next().await, Some(Ok(_))) {
+                return Ok(true);
+            }
+        }
+        self.buffered().await
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn directory_reveal_skips_only_the_two_modifier_compatible_key_ups() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode};
+    let up = |code, modifiers| {
+        Event::Key(KeyEvent::new_with_kind(
+            code,
+            modifiers,
+            KeyEventKind::Release,
+        ))
+    };
+    assert!(
+        reveal_release(&up(KeyCode::Char('o'), KeyModifiers::CONTROL)) == Some(Released::Letter)
+    );
+    assert!(
+        reveal_release(&up(
+            KeyCode::Modifier(ModifierKeyCode::RightControl),
+            KeyModifiers::NONE
+        )) == Some(Released::Control)
+    );
+    assert!(reveal_release(&up(KeyCode::Char('o'), KeyModifiers::ALT)).is_none());
+    assert!(reveal_release(&up(KeyCode::Char('x'), KeyModifiers::CONTROL)).is_none());
+    assert!(reveal_release(&Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Repeat
+    )))
+    .is_none());
+}

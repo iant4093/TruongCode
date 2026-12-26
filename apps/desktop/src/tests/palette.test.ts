@@ -969,3 +969,34 @@ it('distinguishes reviewed turn commands from file snapshots and exposes the exa
     expect(list.find(row => row.id === 'redo-turn')?.disabled).toBe(true);
   }
 });
+
+describe('Project path spelling and ranking', () => {
+  const matching = (text: string, paths: string[]) => {
+    const projects = paths.map((path, index) => ({
+      path, name: 'Folder', isCurrent: index === 0, sessionCount: 1, updatedAt: NOW,
+    }));
+    return paletteResults([], [], text, [], [], { mode: 'quick', projects }).projects.map(({ project }) => project.path);
+  };
+
+  it('prefers the precise host root and keeps every distinct partial path in its prior order', () => {
+    for (const path of ['/my work/Case', 'D:/my work/Case', '//server/share/Code']) {
+      const child = path + '/nested';
+      expect(matching(path, [child, path + '-old', path])).toEqual([path, child, path + '-old']);
+      expect(matching(path + '/', [child, path])).toEqual([path, child]);
+      if (!path.startsWith('/my')) {
+        const mixed = path.replaceAll('/', '\\').toUpperCase();
+        expect(matching(mixed, [path + '-old', path])).toEqual([path, path + '-old']);
+        expect(matching(path, [path.toUpperCase(), path])).toEqual([path, path.toUpperCase()]);
+      }
+    }
+  });
+
+  it('does not reinterpret Unix backslashes or collapse relative, drive-relative or dot segments', () => {
+    const paths = ['/work/app', 'D:/work/app'];
+    for (const query of ['/work\\app', '\\work\\app', 'D:work\\app', 'D:/src/../work/app', '/work//app']) {
+      expect(matching(query, paths)).toEqual([]);
+    }
+    expect(matching('work\\app', paths)).toEqual(['D:/work/app']);
+    expect(matching('app', paths)).toEqual(paths);
+  });
+});

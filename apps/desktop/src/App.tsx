@@ -13787,9 +13787,10 @@ export function App() {
   const coveredWorkbench = useCoveredWorkbench(state.workspaceDock, !!reviewCommentRequest ||
     !!state.reviewChange || !!state.reviewFile || !!state.planJump || !!state.diffJump);
   const editorFocusSignal = state.browseEntry?.signal === state.focusSignal ? 0 : state.focusSignal;
-  const composeInput = useTypeToCompose(state, () => {
+  const composeInput = useTypeToCompose(state, (reason) => {
     const cur = ref.current;
     if (readingKeys || cur.preferences.screenReader === 'on') return null;
+    if (reason === 'return' && (cur.workspaceDock.open || !primaryComposerAvailable(cur))) return null;
     if (!windowFocusedRef.current || !workbenchInputAvailable(cur) || cur.shellMode ||
         cur.terminalOpen || dockTabOpen(cur.workspaceDock, 'browser') || dockCoversWorkbench(cur.workspaceDock) ||
         workerParentId(cur.board) !== null || sendInFlightRef.current || mcpPromptBusyRef.current) return null;
@@ -22376,11 +22377,14 @@ export function App() {
     const refreshMcpForm = () => {
       if (ref.current.displayedQuestion?.mcp) update((s) => ({ ...s }));
     };
-    const onFocus = () => {
+    const onFocus = (event: FocusEvent) => {
       const hidden = streamDocumentHidden();
       deltaCoalescerRef.current?.setHidden(hidden);
+      if (!hidden) windowFocusedRef.current = true;
+      // Restore only a paired, unclaimed editor before a workspace refresh
+      // samples whether the prompt already owns focus.
+      if (event.target === event.currentTarget) composeInput.restoreFocus(!hidden);
       if (hidden) return;
-      windowFocusedRef.current = true;
       refreshMcpForm();
       actionsRef.current.handleWindowFocus();
     };

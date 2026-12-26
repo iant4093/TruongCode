@@ -511,7 +511,7 @@ impl AppState {
         } else if !self.relative_available() {
             self.push_notice(
                 NoticeKind::Warning,
-                "Keep this draft here. Stash it with F9 or finish it before switching chats.",
+                "Keep this draft here. Stash it or finish it before switching chats.",
             );
         } else if self.worker_parent.is_none() && relative == RelativeSession::Parent {
             self.push_notice(NoticeKind::Info, "This chat has no parent.");

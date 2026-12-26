@@ -2387,6 +2387,8 @@ pub struct AppState {
     pub(super) paging_chats: bool,
     // A queued submit must not race an asynchronous paste or its rejection.
     pub(super) clipboard_barrier: bool,
+    // A lost focus report invalidates directory review until focus returns.
+    pub(super) directory_blurred: bool,
     rewind_through: usize,
     /// Whether the transcript sticks to the latest line.
     pub follow_latest: bool,
@@ -2689,6 +2691,7 @@ impl AppState {
             picker_barrier: false,
             paging_chats: false,
             clipboard_barrier: false,
+            directory_blurred: false,
             rewind_through: 0,
             follow_latest: true,
             find_focus: None,
