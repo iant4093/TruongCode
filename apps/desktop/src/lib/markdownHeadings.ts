@@ -31,18 +31,27 @@ export function scrollToMarkdownHeading(root: HTMLElement, fragment: string): bo
     counts.set(base, count + 1);
     used.add(slug);
     if (slug !== target) continue;
-    const bounds = viewport.getBoundingClientRect();
-    // offsetHeight is rounded. Its error is magnified by a long jump in
-    // a short, zoomed reader, especially with Find open.
-    const zoom = viewport.currentCSSZoom || (viewport.offsetWidth && bounds.width / viewport.offsetWidth) || 1;
-    const offset = (heading.getBoundingClientRect().top - bounds.top) / zoom;
-    viewport.scrollTop = Math.max(0, viewport.scrollTop + offset - 24);
-    viewport.scrollLeft = 0;
-    heading.tabIndex = -1;
-    heading.focus({ preventScroll: true });
-    return true;
+    return focusReaderHeading(root, heading);
   }
   return false;
+}
+
+/** A contents list already knows the exact heading, even if its name is
+ * repeated or has no usable slug. Only move this document's scroller. */
+export function focusReaderHeading(root: HTMLElement, heading: HTMLElement) {
+  const viewport = root.parentElement;
+  if (!root.isConnected || !viewport?.classList.contains('file-preview-scroll') || !root.contains(heading) ||
+      !heading.matches('h1,h2,h3,h4,h5,h6') || heading.closest('pre,code,[data-md-mermaid],[hidden],[inert]')) return false;
+  const bounds = viewport.getBoundingClientRect();
+  // offsetHeight is rounded. Its error is magnified by a long jump in
+  // a short, zoomed reader, especially with Find open.
+  const zoom = viewport.currentCSSZoom || (viewport.offsetWidth && bounds.width / viewport.offsetWidth) || 1;
+  const offset = (heading.getBoundingClientRect().top - bounds.top) / zoom;
+  viewport.scrollTop = Math.max(0, viewport.scrollTop + offset - 24);
+  viewport.scrollLeft = 0;
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+  return true;
 }
 
 /** A late syntax highlight replaces a sanitized Markdown segment as a unit.

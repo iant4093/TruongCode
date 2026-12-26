@@ -114,10 +114,17 @@ impl Scope {
     }
 
     pub(super) fn capture(&self, marks: Vec<Mark>, visible: &Visible) -> Option<StreamChunk> {
-        if marks
-            .iter()
-            .all(|mark| matches!(mark, Mark::Text(_) | Mark::Function { signature: None }))
-        {
+        if marks.iter().all(|mark| {
+            matches!(
+                mark,
+                Mark::Text(_)
+                    | Mark::Function { signature: None }
+                    | Mark::Thought {
+                        bytes: 0,
+                        signature: None
+                    }
+            )
+        }) {
             return None;
         }
         let tag = self.tag(&marks, visible)?.to_hex().to_string();

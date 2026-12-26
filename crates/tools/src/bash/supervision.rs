@@ -4,8 +4,8 @@
 //! the original deadline, cancellation path and output buffer intact.
 
 use super::{
-    append_output, output_was_truncated, timeout_message, tool_output, ReaderTask, TreeGuard,
-    DEFAULT_TIMEOUT_MS, REAP_GRACE,
+    capture::Output, timeout_message, tool_output, ReaderTask, TreeGuard, DEFAULT_TIMEOUT_MS,
+    REAP_GRACE,
 };
 use crate::background::{handed_off, open_log, render_spawn, ShellLog};
 use crate::handoff::{request, ForegroundShells};
@@ -36,7 +36,7 @@ impl Foreground<'_> {
     }
 
     /// An unregistered entry retains the actual start time and a bounded
-    /// tail, even if the foreground prefix has already hit its cap. It
+    /// tail, even if the foreground capture has already hit its cap. It
     /// consumes no registry slot and creates no log or notice.
     pub fn capture(&self, pid: Option<u32>) -> Arc<Mutex<Capture>> {
         let entry = pid.filter(|_| self.handoffs.is_some()).map(|pid| {
@@ -53,7 +53,7 @@ impl Foreground<'_> {
             entry
         });
         Arc::new(Mutex::new(Capture {
-            prefix: Some(Vec::new()),
+            output: Some(Output::default()),
             entry,
             log: None,
         }))
@@ -83,13 +83,13 @@ impl Foreground<'_> {
                 status = process.wait(false) => {
                     drop(ticket);
                     let raw = reader.collect().await;
-                    return Ok(tool_output(&raw, status?.exit_code(), self.redactor));
+                    return Ok(tool_output(raw, status?.exit_code(), self.redactor));
                 }
                 _ = &mut timeout => {
                     drop(ticket);
                     process.stop().await;
                     let raw = reader.collect().await;
-                    return Err(ToolError::Timeout(timeout_message(self.timeout(), &raw, self.redactor)));
+                    return Err(ToolError::Timeout(timeout_message(self.timeout(), raw, self.redactor)));
                 }
                 reply = request(&mut ticket) => {
                     if reply.is_closed() || self.ctx.cancel.is_cancelled() || exited.is_cancelled()
@@ -119,18 +119,18 @@ impl Foreground<'_> {
 }
 
 /// The reader is the only producer. It uses this same lock while switching
-/// from a foreground prefix to a background log, so output cannot be lost,
+/// from a foreground capture to a background log, so output cannot be lost,
 /// reordered or fed to the streaming redactor twice.
 pub(super) struct Capture {
-    prefix: Option<Vec<u8>>,
+    output: Option<Output>,
     entry: Option<Arc<ShellEntry>>,
     log: Option<Arc<ShellLog>>,
 }
 
 impl Capture {
     pub fn append(&mut self, bytes: &[u8]) {
-        if let Some(prefix) = &mut self.prefix {
-            append_output(prefix, bytes);
+        if let Some(output) = &mut self.output {
+            output.append(bytes);
         }
         if let Some(entry) = &self.entry {
             entry.append_output(bytes);
@@ -145,7 +145,7 @@ impl Capture {
         BackgroundShells::global().register(entry.clone()).ok()?;
         // Never advertise a full log if a verbose command has already
         // discarded bytes. Its newest tail continues uninterrupted.
-        if let Some(prefix) = self.prefix.take().filter(|raw| !output_was_truncated(raw)) {
+        if let Some(prefix) = self.output.take().and_then(Output::into_complete) {
             self.log = open_log(root, entry, redactor);
             if let Some(log) = &self.log {
                 log.append(&prefix);
@@ -154,11 +154,11 @@ impl Capture {
         Some(entry.clone())
     }
 
-    pub fn finish(&mut self) -> Vec<u8> {
+    pub fn finish(&mut self) -> Output {
         if let (Some(log), Some(entry)) = (self.log.take(), self.entry.take()) {
             log.finish(&entry);
         }
-        self.prefix.take().unwrap_or_default()
+        self.output.take().unwrap_or_default()
     }
 }
 

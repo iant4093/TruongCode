@@ -186,6 +186,7 @@ import { ImageZoomViewer } from './ImageZoomViewer';
 import { AudioPlayer } from './AudioPlayer';
 import { VideoPlayer } from './VideoPlayer';
 import { MarkdownFilePreview } from './MarkdownFilePreview';
+import { useReaderOutline } from './ReaderOutline';
 import { HtmlReader } from './HtmlReader';
 import { readHtml } from '../lib/htmlReader';
 import { scrollToMarkdownHeading } from '../lib/markdownHeadings';
@@ -1038,10 +1039,21 @@ export function FileViewer({
     },
   });
 
+  const readerOutline = useReaderOutline({
+    file: ready && mode === 'preview' && !!file.content && !file.truncated &&
+      (previewKind === 'markdown' || !!article?.blocks.length) ? file : null,
+    current: reader ? currentReader : currentMarkdown,
+    watch: watchEvent?.seq,
+    scope: JSON.stringify([expectedWorkspace, tabs?.tabs.workspace, tabs?.tabs.root, outlineSession]),
+    finding: find.open,
+    blocked: viewerInert || !previewReady || (!!tabs && !sourceReady) || headingTarget ||
+      !!request || !!definition.panel || !!outline.panel,
+  });
+
   useFileViewerKeys({
     tabs, suspended: viewerInert, onClose, panel: panelRef, expandedVideo,
     handleFind: event => {
-      if (definition.handleKey(event) || outline.escape(event)) return true;
+      if (definition.handleKey(event) || outline.escape(event) || readerOutline.escape(event)) return true;
       if (event.key === 'Escape' && event.target instanceof HTMLElement &&
           event.target.hasAttribute('data-table-cell-copy') && event.target === document.activeElement &&
           currentTable()?.contains(event.target)) {
@@ -1841,6 +1853,7 @@ export function FileViewer({
         ref={panelRef}
         className={tabs ? 'file-viewer-panel has-tabs' : 'file-viewer-panel'}
         data-viewing-table={mode === 'preview' && tableView ? '' : undefined}
+        data-reader-wide={readerOutline.wide || undefined}
         role="dialog"
         aria-modal="true"
         aria-labelledby="file-viewer-title"
@@ -1870,6 +1883,7 @@ export function FileViewer({
           </div>
           <div className="file-viewer-actions">
             <FileFindButton find={find} />
+            {readerOutline.buttons}
             {outline.button}
             {definition.button}
             {snapshot && onKeepSource && (
@@ -2058,6 +2072,7 @@ export function FileViewer({
           role={tabs ? 'tabpanel' : undefined} aria-label={tabs ? displayPath : undefined}>
           {outline.panel}
           {definition.panel}
+          {readerOutline.panel}
           {loading ? (
             <div className="file-viewer-message" role="status">
               <Loader2 size={18} className="spin" aria-hidden="true" />

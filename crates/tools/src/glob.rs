@@ -56,7 +56,7 @@ impl Tool for GlobTool {
                     "hidden": {"type":"boolean","description":"Include hidden paths while respecting ignore rules. Defaults to false."},
                     "pattern": {
                         "type": "string",
-                        "description": "Glob pattern matched against paths relative to the search path (for example \"**/*.rs\")."
+                        "description": "A file name or pattern like \"*.rs\" matches at any depth. Use \"./*.rs\" for the search directory only, or \"src/**/*.rs\" for paths below it."
                     },
                     "path": {
                         "type": "string",
@@ -80,10 +80,14 @@ impl Tool for GlobTool {
         let args: GlobArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
 
-        // Match with `literal_separator(true)` so `*` stays inside one path
-        // component while `**` crosses directories (ordinary glob semantics).
-        // A leading `./` is a no-op for paths relative to the search root.
-        let normalized_pattern = args.pattern.strip_prefix("./").unwrap_or(&args.pattern);
+        // Like grep's include filter, test bare patterns against each file
+        // name. Decide before stripping an explicit search-root anchor.
+        let basename_only = !args.pattern.contains(['/', '\\']);
+        let normalized_pattern = args
+            .pattern
+            .strip_prefix('.')
+            .and_then(|rest| rest.strip_prefix(std::path::is_separator))
+            .unwrap_or(&args.pattern);
         let matcher = GlobBuilder::new(normalized_pattern)
             .literal_separator(true)
             .build()
@@ -127,8 +131,12 @@ impl Tool for GlobTool {
                 {
                     continue;
                 }
-                let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path());
-                if !matcher.is_match(relative) {
+                let candidate = if basename_only {
+                    std::path::Path::new(entry.file_name())
+                } else {
+                    entry.path().strip_prefix(&root).unwrap_or(entry.path())
+                };
+                if !matcher.is_match(candidate) {
                     continue;
                 }
                 let modified = entry

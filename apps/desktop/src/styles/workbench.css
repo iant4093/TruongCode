@@ -17001,6 +17001,7 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 }
 
 .file-wrap-toggle[aria-pressed='true'],
+.reader-width[aria-pressed='true'],
 .file-find-toggle[aria-expanded='true'] {
   background: var(--surface-input);
   color: var(--text-primary);
@@ -17748,6 +17749,13 @@ button.file-viewer-ln[aria-pressed="true"] {
   -webkit-user-select: text;
   user-select: text;
 }
+
+.file-viewer-panel[data-reader-wide],
+.file-viewer-panel[data-reader-wide] .file-preview-markdown { max-width: none; }
+.file-viewer-panel[data-reader-wide] .file-preview-scroll { padding-inline: 12px; }
+.reader-outline [role='option'] { flex-wrap: nowrap; }
+.reader-outline [role='option'] small { color: var(--text-secondary); }
+.reader-outline [role='option'] bdi { min-width: 0; }
 
 /* Display the resolved path before loading. UI labels stay outside copied
    text, heading slugs and the file's Find/quote ranges. */

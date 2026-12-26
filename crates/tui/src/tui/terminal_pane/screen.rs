@@ -1,6 +1,9 @@
 //! Parse child terminal traffic into a bounded grid. Neither unprocessed
 //! bytes nor terminal requests (title, clipboard, device replies, bells)
 //! are forwarded to the outer terminal. The built-in () callbacks are inert.
+#[path = "grapheme.rs"]
+mod grapheme;
+
 use crate::tui::{palette::unsafe_character, theme::Theme};
 use ratatui::{
     layout::Rect,
@@ -34,17 +37,19 @@ impl Size {
 
 pub(super) struct Screen {
     parser: vt100::Parser,
+    stream: grapheme::Stream,
 }
 
 impl Screen {
     pub(super) fn new(size: Size) -> Self {
         Self {
             parser: vt100::Parser::new(size.rows, size.cols, SCROLLBACK),
+            stream: grapheme::Stream::new(),
         }
     }
 
     pub(super) fn process(&mut self, data: &[u8]) {
-        self.parser.process(data);
+        self.stream.process(&mut self.parser, data);
     }
 
     pub(super) fn resize(&mut self, size: Size) {
@@ -84,7 +89,8 @@ impl Screen {
         focused: bool,
         monochrome: bool,
     ) {
-        let screen = self.parser.screen();
+        let preview = self.stream.preview(&self.parser);
+        let screen = preview.as_ref().unwrap_or(&self.parser).screen();
         let (rows, cols) = screen.size();
         let width = area.width.min(cols.get());
         let height = area.height.min(rows.get());
@@ -109,7 +115,7 @@ impl Screen {
                     .set_style(style(source, theme, monochrome));
             }
         }
-        if focused && self.offset() == 0 && !screen.hide_cursor() {
+        if focused && screen.scrollback() == 0 && !screen.hide_cursor() {
             let (row, col) = screen.cursor_position();
             let col = col.min(cols.get() - 1);
             if col < width && row < height {
@@ -133,14 +139,16 @@ fn contents(source: &vt100::Cell, room: u16) -> Cow<'_, str> {
     }
     // The parser can group zero-width direction controls with a printable
     // character. Remove just the controls, preserving the base and accents.
-    let clean = if text.chars().any(unsafe_character) {
+    let glyph = grapheme::display(text);
+    let clean = if glyph.chars().any(unsafe_character) {
         Cow::Owned(
-            text.chars()
+            glyph
+                .chars()
                 .filter(|&c| !unsafe_character(c))
                 .collect::<String>(),
         )
     } else {
-        Cow::Borrowed(text)
+        glyph
     };
     if clean.is_empty() {
         return Cow::Borrowed(" ");

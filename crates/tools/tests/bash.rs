@@ -1045,6 +1045,53 @@ mod unix_shell {
     }
 
     #[tokio::test]
+    async fn final_diagnostic_survives_both_capture_and_model_limits(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for compiler in [
+            "yes 'Compiling generated project ...' | head -c 2300000; printf '\\n'",
+            "yes 'Compiling generated project ...' | tr -d '\\n' | head -c 2300000",
+        ] {
+            let temp = TempDir::new()?;
+            let (ctx, approvals) = allow_context(&temp);
+            let command = format!(
+                r#"printf 'Starting build\n'; {compiler}; printf 'ERROR FINAL: main.rs:17: missing semicolon\n' >&2; exit 2"#
+            );
+            let output = BashTool::new()
+                .execute(json!({"command": command, "timeout_ms": 30000}), &ctx)
+                .await?;
+            assert_eq!(approvals.recorded().len(), 1);
+            assert!(output.truncated);
+            assert_eq!(output.metadata["exit_code"], json!(2));
+            let preview = opencode_core::agent::truncate::truncate_tool_output_to(
+                &output.content,
+                "build",
+                temp.path(),
+            )?;
+            let spill = std::fs::read_to_string(preview.full_output_path.unwrap())?;
+            for (label, text) in [
+                ("bash", &output.content),
+                ("preview", &preview.content),
+                ("spill", &spill),
+            ] {
+                assert!(text.contains("Starting build"), "{label} lost the start");
+                assert!(
+                    text.contains("ERROR FINAL: main.rs:17: missing semicolon"),
+                    "{label} lost the diagnosis"
+                );
+                assert!(text.contains("Exit code: 2"), "{label} lost the exit");
+                assert!(
+                    text.contains("bash output truncated at 2 MiB"),
+                    "{label} lost the capture warning"
+                );
+            }
+            assert!(spill.len() > 1024 * 1024);
+            assert!(spill.contains("middle omitted"));
+            assert_eq!(spill, output.content);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn huge_output_is_capped_with_a_truncation_marker(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let temp = TempDir::new()?;

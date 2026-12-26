@@ -12,7 +12,7 @@
 //! [`MAX_BASH_OUTPUT_BYTES`] with a truncation marker so a verbose command
 //! cannot exhaust memory; the agent layer then applies its own LLM-bound cap.
 //! Before returning, CR/CRLF line endings are normalized to LF, ANSI escape
-//! sequences are stripped with `strip-ansi-escapes`, and exactly one
+//! sequences are stripped with a bounded VTE parser, and exactly one
 //! `Exit code: <n>` line is appended.
 //!
 //! An explicit `yield_ms` opts into the noninteractive pipe supervisor.
@@ -34,6 +34,7 @@
 //! completion notice; see [`crate::background`] and
 //! [`opencode_core::secret_redaction`].
 
+mod capture;
 #[path = "shell.rs"]
 mod shell;
 mod supervision;
@@ -182,13 +183,9 @@ const PTY_COLS: u16 = 120;
 
 /// Maximum bytes of raw PTY output retained for one command (2 MiB).
 ///
-/// The buffer is capped inside `append_output`; once the limit is reached a
-/// marker is appended and further output is discarded. This bounds memory even
-/// for a command that would otherwise produce unbounded output.
+/// Once this fills, preserve the beginning and roll the end forward. The
+/// resulting partial capture is labelled before the agent applies its limit.
 pub const MAX_BASH_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
-
-/// Marker appended to raw output when [`MAX_BASH_OUTPUT_BYTES`] is reached.
-const BASH_TRUNCATION_MARKER: &str = "\n... [bash output truncated at 2 MiB] ...\n";
 
 /// Shell command tool backed by an in-process PTY.
 ///
@@ -847,8 +844,8 @@ pub(crate) fn is_provider_api_key(name: &str) -> bool {
 }
 
 /// Format the tool output: decoded command output plus one exit-code line.
-fn tool_output(raw: &[u8], exit_code: u32, redactor: &Redactor) -> ToolOutput {
-    let mut content = redactor.redact(&decode_output(raw));
+fn tool_output(raw: capture::Output, exit_code: u32, redactor: &Redactor) -> ToolOutput {
+    let (mut content, truncated) = raw.render(redactor);
     if !content.is_empty() && !content.ends_with('\n') {
         content.push('\n');
     }
@@ -857,7 +854,7 @@ fn tool_output(raw: &[u8], exit_code: u32, redactor: &Redactor) -> ToolOutput {
         content,
         diff: None,
         metadata: json!({ "exit_code": exit_code }),
-        truncated: output_was_truncated(raw),
+        truncated,
         documents: Vec::new(),
         recordings: Vec::new(),
         images: Vec::new(),
@@ -866,8 +863,8 @@ fn tool_output(raw: &[u8], exit_code: u32, redactor: &Redactor) -> ToolOutput {
 
 /// Build the timeout error message, including any partial output collected
 /// before the process tree was killed.
-fn timeout_message(timeout_ms: u64, raw: &[u8], redactor: &Redactor) -> String {
-    let partial = redactor.redact(&decode_output(raw));
+fn timeout_message(timeout_ms: u64, raw: capture::Output, redactor: &Redactor) -> String {
+    let (partial, _) = raw.render(redactor);
     let trimmed = partial.trim_end();
     let mut message = format!("command timed out after {timeout_ms} ms");
     if !trimmed.is_empty() {
@@ -880,28 +877,36 @@ fn timeout_message(timeout_ms: u64, raw: &[u8], redactor: &Redactor) -> String {
 /// Convert raw PTY bytes into LLM-friendly text.
 ///
 /// The bytes are decoded lossily as UTF-8, CR/CRLF line endings are normalized
-/// to LF, and ANSI escape sequences are removed with `strip-ansi-escapes`.
+/// to LF, and ANSI escape sequences are removed with a bounded VTE parser.
 pub(crate) fn decode_output(bytes: &[u8]) -> String {
     let decoded = String::from_utf8_lossy(bytes);
     let normalized = normalize_newlines(&decoded);
     strip_ansi(&normalized)
 }
 
-/// Remove ANSI escape sequences while keeping horizontal tabs.
-///
-/// `strip-ansi-escapes` feeds text through a VTE parser that treats every C0
-/// control except LF as a terminal command and drops it, tabs included. ANSI
-/// escape sequences never contain a horizontal tab, so each tab-delimited
-/// segment is stripped separately and the tabs are re-joined afterwards.
+/// Preserve tabs in visible text. A tab can also occur inside a terminal
+/// title, hyperlink or other control string. Restarting the parser at each
+/// tab would expose the remaining payload of that string to the model.
 fn strip_ansi(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    for (index, segment) in input.split('\t').enumerate() {
-        if index > 0 {
-            output.push('\t');
+    struct Visible(String);
+
+    impl vte::Perform for Visible {
+        fn print(&mut self, ch: char) {
+            if !ch.is_control() {
+                self.0.push(ch);
+            }
         }
-        output.push_str(&strip_ansi_escapes::strip_str(segment));
+
+        fn execute(&mut self, byte: u8) {
+            if matches!(byte, b'\t' | b'\n') {
+                self.0.push(char::from(byte));
+            }
+        }
     }
-    output
+
+    let mut visible = Visible(String::with_capacity(input.len()));
+    vte::Parser::new().advance(&mut visible, input.as_bytes());
+    visible.0
 }
 
 /// Normalize CRLF and lone CR line endings to LF.
@@ -943,7 +948,7 @@ async fn drain_reader(done: &mut tokio::sync::oneshot::Receiver<()>, stop: &Atom
 }
 
 impl ReaderTask {
-    async fn collect(mut self) -> Vec<u8> {
+    async fn collect(mut self) -> capture::Output {
         #[cfg(windows)]
         drop(self.master.take());
         drain_reader(&mut self.done, &self.stop).await;
@@ -1002,30 +1007,6 @@ fn spawn_reader(
         let _ = done_tx.send(());
     })?;
     Ok(done_rx)
-}
-
-/// Append bytes to the capped foreground prefix.
-fn append_output(guard: &mut Vec<u8>, bytes: &[u8]) {
-    let marker = BASH_TRUNCATION_MARKER.as_bytes();
-    let content_limit = MAX_BASH_OUTPUT_BYTES.saturating_sub(marker.len());
-    if guard.len() >= content_limit {
-        if guard.len() < MAX_BASH_OUTPUT_BYTES {
-            guard.extend_from_slice(marker);
-        }
-        return;
-    }
-    let remaining = content_limit - guard.len();
-    if bytes.len() <= remaining {
-        guard.extend_from_slice(bytes);
-    } else {
-        guard.extend_from_slice(&bytes[..remaining]);
-        guard.extend_from_slice(marker);
-    }
-}
-
-/// Whether the raw collected PTY output hit [`MAX_BASH_OUTPUT_BYTES`].
-fn output_was_truncated(raw: &[u8]) -> bool {
-    raw.len() >= MAX_BASH_OUTPUT_BYTES && raw.ends_with(BASH_TRUNCATION_MARKER.as_bytes())
 }
 
 /// Blocking `Read` fallback used when the master descriptor is unavailable

@@ -1,5 +1,5 @@
 //! Gemini emits ordered steps. Text can stream immediately. Keep functions
-//! private until every step has stopped and the interaction itself succeeds.
+//! private until every call has stopped and the interaction itself succeeds.
 
 use super::replay::{Mark, Visible};
 use super::{
@@ -11,6 +11,58 @@ mod step;
 use step::Step;
 
 type Queue = VecDeque<Result<StreamChunk, ProviderError>>;
+
+// Interactions may include credentials, request fragments or media in error
+// details. Classify only known codes and never display provider-supplied text.
+fn rejected(event: &Value) -> ProviderError {
+    let interaction = &event["interaction"];
+    let code = [&event["error"], &interaction["error"]]
+        .into_iter()
+        .chain(
+            [&event["errors"], &interaction["errors"]]
+                .into_iter()
+                .filter_map(Value::as_array)
+                .flatten(),
+        )
+        .find_map(|error| {
+            ["code", "error_type"]
+                .into_iter()
+                .find_map(|key| error[key].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        })
+        .filter(|s| s.len() <= 64)
+        .map(|s| s.to_ascii_uppercase().replace('-', "_"));
+    let message = match code.as_deref() {
+        Some("MISSING_THOUGHT_SIGNATURE") => {
+            "Google requires a thought signature for this tool history."
+        }
+        Some(
+            "CONTENT_BLOCKED"
+            | "SAFETY"
+            | "RECITATION"
+            | "BLOCKLIST"
+            | "PROHIBITED_CONTENT"
+            | "SPII"
+            | "MODEL_ARMOR"
+            | "IMAGE_SAFETY"
+            | "IMAGE_RECITATION"
+            | "IMAGE_PROHIBITED_CONTENT"
+            | "LANGUAGE",
+        ) => "Google blocked this response under its content policy.",
+        Some("TOO_MANY_TOOL_CALLS") => "Google rejected an excessive number of tool calls.",
+        Some("MALFORMED_FUNCTION_CALL" | "MALFORMED_TOOL_CALL" | "UNEXPECTED_TOOL_CALL") => {
+            "Google reported an invalid tool call."
+        }
+        _ if event["event_type"] == "interaction.cancelled"
+            || interaction["status"] == "cancelled" =>
+        {
+            "Google cancelled this interaction."
+        }
+        _ => return malformed(),
+    };
+    ProviderError::Stream {
+        message: format!("{message} No tool calls were accepted."),
+    }
+}
 
 #[derive(Default)]
 struct Usage {
@@ -139,20 +191,42 @@ impl Decoder {
         let interaction = &event["interaction"];
         // Keep valid usage on a failing request, but never charge a frame
         // that explicitly belongs to another interaction.
-        self.identity(&interaction["id"])?;
+        // Stateless creation may carry an empty owner placeholder. Once an
+        // ID exists it may never be changed or replaced with a placeholder.
+        if self.id.is_some()
+            || event["event_type"] != "interaction.created"
+            || interaction["id"] != ""
+        {
+            self.identity(&interaction["id"])?;
+        }
         self.identity(&event["interaction_id"])?;
         self.usage.observe(&event, out);
         let kind = event["event_type"]
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(malformed)?;
-        if (!matches!(name, "" | "message") && name != kind)
-            || !event["error"].is_null()
+        if !matches!(name, "" | "message") && name != kind {
+            return Err(malformed());
+        }
+        if matches!(
+            kind,
+            "error" | "interaction.failed" | "interaction.cancelled"
+        ) || !event["error"].is_null()
             || !interaction["error"].is_null()
             || [&event["errors"], &interaction["errors"]]
                 .iter()
                 .any(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
         {
+            return Err(rejected(&event));
+        }
+        // The stateless client never follows a transport cursor. It still
+        // validates the envelope before allowing any pending calls through.
+        let cursor = match kind {
+            "interaction.status_update" => &event["continuation_token"],
+            "interaction.completed" => &interaction["continuation_token"],
+            _ => &Value::Null,
+        };
+        if !cursor.is_null() && !cursor.is_string() {
             return Err(malformed());
         }
         match kind {
@@ -181,9 +255,7 @@ impl Decoder {
                     // not publish any of them before the whole step checks out.
                     let mut initial = Queue::new();
                     let step = Step::start(index, &event["step"], &mut initial)?;
-                    // Function arguments may interleave. Concurrent text blocks
-                    // would make the stored chat disagree with the replay order.
-                    if !step.is_call() && self.steps.iter().any(|s| !s.stopped && !s.is_call()) {
+                    if !self.steps.iter().all(|prior| step.can_follow(prior)) {
                         return Err(malformed());
                     }
                     self.steps.push(step);
@@ -203,10 +275,18 @@ impl Decoder {
                 }
             }
             "interaction.completed" => {
-                self.complete(interaction["status"].as_str().ok_or_else(malformed)?, out)?;
+                let status = interaction["status"].as_str().ok_or_else(malformed)?;
+                if matches!(status, "failed" | "cancelled") {
+                    return Err(rejected(&event));
+                }
+                if status == "requires_continuation"
+                    && cursor.as_str().is_none_or(|s| s.trim().is_empty())
+                {
+                    return Err(malformed());
+                }
+                self.complete(status, out)?;
                 return Ok(true);
             }
-            "error" | "interaction.failed" | "interaction.cancelled" => return Err(malformed()),
             // Ignore new metadata types. Unknown step modalities are rejected.
             _ => {}
         }

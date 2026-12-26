@@ -1248,6 +1248,201 @@ async fn checkpoint_usage_survives_a_dropped_delta_stream_without_replaying_or_d
 }
 
 #[tokio::test]
+async fn completion_finishes_open_thought_then_text_and_retains_native_replay() {
+    let mut req = request();
+    let body = wire([
+        json!({"event_type":"interaction.created","interaction":{"id":"","status":"in_progress"}}),
+        json!({"event_type":"step.start","index":0,"step":{"type":"thought","signature":"opaque-thought","summary":[{"type":"text","text":"Read"}]}}),
+        json!({"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":""}}),
+        json!({"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":" it"}}}),
+        json!({"event_type":"step.start","index":1,"step":{"type":"model_output","content":[{"type":"text","text":"Hello"}]}}),
+        json!({"event_type":"step.delta","index":1,"delta":{"type":"text","text":" 図"}}),
+        json!({"event_type":"interaction.completed","interaction":{"id":"wire-only-123","status":"completed","usage":{"total_input_tokens":10,"total_output_tokens":7,"total_thought_tokens":2}}}),
+    ]);
+    let chunks = decode(&req, body.trim_end())
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let [StreamChunk::ReasoningDelta(a), StreamChunk::ReasoningDelta(b), StreamChunk::TextDelta(c), StreamChunk::TextDelta(d), StreamChunk::Usage(usage), StreamChunk::ProviderReplay(record), StreamChunk::Done { stop_reason }] =
+        chunks.as_slice()
+    else {
+        panic!("expected one complete thought and answer")
+    };
+    assert_eq!(format!("{a}{b}"), "Read it");
+    assert_eq!(format!("{c}{d}"), "Hello 図");
+    assert_eq!((usage.input_tokens, usage.output_tokens), (10, 9));
+    assert_eq!(stop_reason, "stop");
+    let owner = req.messages[0].session_id;
+    req.messages.push(Message::new(
+        owner,
+        Role::Assistant,
+        vec![
+            MessagePart::reasoning("Read it", None),
+            MessagePart::text("Hello 図"),
+            MessagePart::ProviderReplay(record.clone()),
+        ],
+        1,
+    ));
+    req.messages
+        .push(Message::text(owner, Role::User, "next", 2));
+    let next = prepare(&req);
+    assert_eq!(
+        next["input"][1],
+        json!({"type":"thought","signature":"opaque-thought","summary":[{"type":"text","text":"Read it"}]})
+    );
+    assert_eq!(
+        next["input"][2],
+        json!({"type":"model_output","content":[{"type":"text","text":"Hello 図"}]})
+    );
+    assert!(!next.to_string().contains("wire-only-123"));
+    assert_eq!(next["store"], false);
+}
+
+#[tokio::test]
+async fn empty_signatures_and_empty_argument_deltas_do_not_drop_a_complete_call() {
+    let req = request();
+    let body = wire([
+        json!({"event_type":"step.start","index":0,"step":{"type":"thought","signature":""}}),
+        json!({"event_type":"step.stop","index":0}),
+        json!({"event_type":"step.start","index":1,"step":{"type":"function_call","id":"a","name":"read","arguments":{"path":"file.rs"},"signature":""}}),
+        json!({"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":""}}),
+        json!({"event_type":"step.delta","index":1,"delta":{"type":"thought_signature","signature":""}}),
+        json!({"event_type":"step.stop","index":1}),
+        json!({"event_type":"interaction.completed","interaction":{"status":"requires_action"}}),
+    ]);
+    let events = decode(&req, &body).await;
+    assert_eq!(
+        events,
+        vec![
+            Ok(StreamChunk::ToolCallStart {
+                call_id: "a".into(),
+                name: "read".into()
+            }),
+            Ok(StreamChunk::ToolCallArgsDelta {
+                call_id: "a".into(),
+                delta: r#"{"path":"file.rs"}"#.into()
+            }),
+            Ok(StreamChunk::Done {
+                stop_reason: "tool_calls".into()
+            }),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn visible_step_completion_never_finishes_a_malformed_or_unstopped_function() {
+    let req = request();
+    let start = |id: &str, name: &str| json!({"event_type":"step.start","index":2,"step":{"type":"function_call","id":id,"name":name,"arguments":{"path":"private-marker"}}});
+    let stop = json!({"event_type":"step.stop","index":2});
+    let valid = start("valid", "read");
+    for mut bad in [
+        vec![start("", "read"), stop.clone()],
+        vec![start("id", ""), stop.clone()],
+        vec![start("id", " "), stop.clone()],
+        vec![valid.clone()],
+        vec![
+            valid.clone(),
+            json!({"event_type":"step.delta","index":2,"delta":{"type":"arguments_delta","arguments":"{}"}}),
+            stop.clone(),
+        ],
+        vec![
+            valid.clone(),
+            json!({"event_type":"step.delta","index":2,"delta":{"type":"thought_signature","signature":" "}}),
+            stop.clone(),
+        ],
+        vec![valid, stop, json!({"event_type":"interaction.cancelled"})],
+    ] {
+        let mut parts = vec![
+            json!({"event_type":"step.start","index":0,"step":{"type":"function_call","id":"earlier","name":"read"}}),
+            json!({"event_type":"step.stop","index":0}),
+            json!({"event_type":"step.start","index":1,"step":{"type":"model_output","content":[{"type":"text","text":"visible"}]}}),
+        ];
+        parts.append(&mut bad);
+        parts.push(
+            json!({"event_type":"interaction.completed","interaction":{"status":"completed"}}),
+        );
+        assert_failed(&decode(&req, &wire(parts)).await);
+    }
+}
+
+#[tokio::test]
+async fn malformed_continuation_or_owner_cannot_release_an_earlier_tool() {
+    let req = request();
+    let mut parts = frames();
+    let success = parts.pop().unwrap();
+    let prefix = parts.concat();
+    for event in [
+        json!({"event_type":"interaction.status_update","status":"in_progress","continuation_token":123}),
+        json!({"event_type":"interaction.completed","interaction":{"status":"requires_action","continuation_token":{"secret":"private-marker"}}}),
+        json!({"event_type":"interaction.completed","interaction":{"status":"requires_action","id":""}}),
+        json!({"event_type":"interaction.status_update","status":"in_progress","interaction_id":""}),
+    ] {
+        let body = format!("{prefix}{}{success}", wire([event]));
+        assert_failed(&decode(&req, &body).await);
+    }
+    for token in [Value::Null, json!("")] {
+        let event = json!({"event_type":"interaction.status_update","status":"in_progress","continuation_token":token});
+        let body = format!("{prefix}{}{success}", wire([event]));
+        let events = decode(&req, &body).await;
+        assert!(
+            matches!(events.last(), Some(Ok(StreamChunk::Done { stop_reason })) if stop_reason == "tool_calls")
+        );
+    }
+}
+
+#[tokio::test]
+async fn private_failures_report_known_causes_without_replaying_tools_or_secrets() {
+    let req = request();
+    let mut base = frames();
+    let success = base.pop().unwrap();
+    for (mut error, label) in [
+        (
+            json!({"event_type":"error","error":{"code":null,"error_type":"MISSING_THOUGHT_SIGNATURE","message":"private-marker"}}),
+            "thought signature",
+        ),
+        (
+            json!({"event_type":"error","error":{"code":400,"error_type":"MISSING_THOUGHT_SIGNATURE","message":"private-marker"}}),
+            "thought signature",
+        ),
+        (
+            json!({"event_type":"interaction.completed","interaction":{"status":"failed","errors":[{"code":"","message":"private-marker"},{"code":"CONTENT_BLOCKED"}]}}),
+            "blocked",
+        ),
+        (
+            json!({"event_type":"interaction.completed","interaction":{"status":"cancelled"}}),
+            "cancelled",
+        ),
+        (
+            json!({"event_type":"interaction.cancelled","message":"private-marker"}),
+            "cancelled",
+        ),
+        (
+            json!({"event_type":"error","error":{"code":"private-marker","message":"private-marker"}}),
+            "Malformed",
+        ),
+        (
+            json!({"event_type":"interaction.completed","interaction":{"status":"requires_continuation","continuation_token":""}}),
+            "Malformed",
+        ),
+    ] {
+        error["usage"] = json!({"total_output_tokens":102});
+        let events = decode(
+            &req,
+            &format!("{}{}{success}", base.concat(), wire([error])),
+        )
+        .await;
+        assert_failed(&events);
+        assert!(matches!(&events[events.len() - 2],
+            Ok(StreamChunk::Usage(tokens)) if tokens.output_tokens >= 102));
+        let error = events.last().unwrap().as_ref().unwrap_err();
+        assert!(error.to_string().contains(label), "expected {label}");
+        assert!(!error.is_retryable());
+    }
+    assert!(!prepare(&req).to_string().contains("continuation_token"));
+}
+
+#[tokio::test]
 async fn terminal_status_updates_wait_for_the_final_bill_and_never_commit_pending_calls() {
     let req = request();
     for status in ["incomplete", "requires_continuation", "cancelled", "failed"] {

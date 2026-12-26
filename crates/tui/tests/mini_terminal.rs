@@ -13052,6 +13052,16 @@ fn reviewed_terminal_keeps_commands_local_across_tabs_and_both_private_layouts()
         screen.wait(&mut term, &["Terminal 2", "Running"]);
         term.send(b"printf 'OTHER_%s\\n' 'PANE'\r");
         screen.wait(&mut term, &["OTHER_PANE"]);
+        // Only the child output contains this grapheme. Its terminal
+        // representation must never be visible in the outer byte stream.
+        term.send(
+            b"printf '\\360\\237\\221\\251\\342\\200\\215\\360\\237\\222\\273\\nGLYPH_%s\\n' OK\r",
+        );
+        screen.wait(&mut term, &["GLYPH_OK"]);
+        let bytes = String::from_utf8_lossy(&term.bytes);
+        assert!(bytes.contains("👩‍💻"));
+        assert!(!bytes.contains('\u{3e469}'));
+        assert!(!bytes.contains("👩\u{36f}"));
         term.send(b"\x1bOQ");
         screen.wait(&mut term, &["Local terminals", "x Close"]);
         term.send(b"x");
@@ -13096,6 +13106,8 @@ fn reviewed_terminal_keeps_commands_local_across_tabs_and_both_private_layouts()
             "private_chat_draft",
             "LOCAL_PANE",
             "OTHER_PANE",
+            "GLYPH_OK",
+            "👩‍💻",
             "Working directory",
             "CLOSE  ↵",
             "/bin/sh",

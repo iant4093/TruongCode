@@ -101,6 +101,9 @@ struct MockStateInner {
     expire_session_once: bool,
     sessions: HashSet<String>,
     // counters / last requests
+    metadata_issuer: Option<String>,
+    require_callback_issuer: bool,
+    callback_issuer: Option<String>,
     registration_requests: u64,
     authorize_requests: u64,
     token_requests: u64,
@@ -154,6 +157,9 @@ impl MockStateInner {
             ],
             expire_session_once: false,
             sessions: HashSet::new(),
+            metadata_issuer: None,
+            require_callback_issuer: false,
+            callback_issuer: None,
             registration_requests: 0,
             authorize_requests: 0,
             token_requests: 0,
@@ -194,7 +200,7 @@ impl MockStateInner {
             .clone()
             .unwrap_or_else(|| format!("{}/token", self.base));
         let mut metadata = json!({
-            "issuer": self.base,
+            "issuer": self.metadata_issuer.as_ref().unwrap_or(&self.base),
             "authorization_endpoint": format!("{}/authorize", self.base),
             "token_endpoint": token_endpoint,
             "response_types_supported": ["code"],
@@ -203,6 +209,9 @@ impl MockStateInner {
             "token_endpoint_auth_methods_supported": self.token_auth_methods.clone(),
             "scopes_supported": ["mcp:tools"],
         });
+        if self.require_callback_issuer {
+            metadata["authorization_response_iss_parameter_supported"] = json!(true);
+        }
         if self.dcr_enabled {
             metadata["registration_endpoint"] = Value::String(format!("{}/register", self.base));
         }
@@ -627,10 +636,15 @@ fn authorize_route(
     let method_ok = query.get("code_challenge_method").map(String::as_str) == Some("S256");
     let response_type_ok = query.get("response_type").map(String::as_str) == Some("code");
     let client_ok = guard.clients.contains_key(&client_id);
+    let issuer = guard
+        .callback_issuer
+        .as_deref()
+        .map(|value| format!("&iss={}", percent_encode(value)))
+        .unwrap_or_default();
     if guard.deny_authorize {
         return MockReply::Redirect {
             location: format!(
-                "{redirect_uri}?error=access_denied&error_description=user%20denied%20the%20request&state={state_value}"
+                "{redirect_uri}?error=access_denied&error_description=user%20denied%20the%20request&state={state_value}{issuer}"
             ),
         };
     }
@@ -661,7 +675,7 @@ fn authorize_route(
         },
     );
     MockReply::Redirect {
-        location: format!("{redirect_uri}?code={code}&state={state_value}"),
+        location: format!("{redirect_uri}?code={code}&state={state_value}{issuer}"),
     }
 }
 
@@ -2368,7 +2382,7 @@ fn registration_errors_disclose_only_recognized_codes() {
 fn callback_validates_opaque_state_and_rejects_ambiguous_results() {
     let parse = |query: &str| {
         let url = Url::parse(&format!("http://127.0.0.1/callback?{query}")).expect("test url");
-        callback_code(&url, "a+b")
+        callback_code(&url, "a+b", CallbackIssuer::default())
     };
     assert_eq!(
         parse("x=1&state=a%2Bb&code=c%2Bde%26v%3D&x=2").expect("valid code"),
@@ -2415,7 +2429,13 @@ async fn raw_callback(request: String) -> (Result<Outcome, OAuthError>, String) 
     let addr = listener.local_addr().expect("socket");
     let serve = async {
         let (stream, _) = listener.accept().await.expect("accept");
-        handle_callback_connection(stream, DEFAULT_CALLBACK_PATH, "test-state").await
+        handle_callback_connection(
+            stream,
+            DEFAULT_CALLBACK_PATH,
+            "test-state",
+            CallbackIssuer::default(),
+        )
+        .await
     };
     let browser = async {
         let mut socket = TcpStream::connect(addr).await.expect("connect");
@@ -3735,4 +3755,189 @@ fn token_diagnostics_ignore_untrusted_text_and_prioritize_standard_errors() {
     let body = json!({"error":"temporarily_unavailable","code":"invalid_grant","error_description":"sensitive-echo"});
     assert_eq!(token_error_summary(&body), "temporarily_unavailable");
     assert!(!token_error_summary(&json!({"error":"sensitive-echo"})).contains("sensitive-echo"));
+}
+
+#[tokio::test]
+async fn issuer_guard_binds_success_and_denial_before_any_exchange() {
+    let server = MockServer::start().await;
+    let (_dir, store) = temp_store();
+    for (required, issuer, denied, allowed) in [
+        (false, Some(server.base.clone()), false, true),
+        (true, Some(server.base.clone()), false, true),
+        (true, None, false, false),
+        (false, Some(String::new()), false, false),
+        (false, Some(format!("{}/", server.base)), false, false),
+        (true, Some(server.base.to_uppercase()), false, false),
+        (
+            false,
+            Some("https://private-issuer.invalid".to_owned()),
+            true,
+            false,
+        ),
+    ] {
+        let before = server.with(|s| {
+            s.require_callback_issuer = required;
+            s.callback_issuer = issuer;
+            s.deny_authorize = denied;
+            s.exchange_requests
+        });
+        let result = run_flow(&server, &store, None).await;
+        if allowed {
+            assert!(result.is_ok());
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), OAuthErrorKind::Authorization);
+            assert!(err.message().contains("issuer"));
+            assert!(!err.message().contains("private-issuer"));
+            assert!(!err.message().contains("access_denied"));
+        }
+        assert_eq!(
+            server.with(|s| s.exchange_requests),
+            before + u64::from(allowed)
+        );
+        assert!(store.read_server("remote").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn issuer_guard_requires_metadata_to_match_the_advertised_authority() {
+    let server = MockServer::start().await;
+    let http = oauth_http_client(Duration::from_secs(5)).unwrap();
+    for issuer in [
+        format!("{}/", server.base),
+        format!("{}?tenant=a", server.base),
+        "https://private-issuer.invalid".into(),
+    ] {
+        server.with(|s| s.metadata_issuer = Some(issuer));
+        let error = discover(&server.mcp_url(), None, &http, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), OAuthErrorKind::Discovery);
+        assert!(!error.message().contains("private-issuer"));
+    }
+    assert_eq!(
+        server.with(|s| s.registration_requests + s.token_requests),
+        0
+    );
+}
+
+#[tokio::test]
+async fn issuer_guard_early_client_rejection_keeps_usable_access_and_retires_dynamic_client() {
+    for reason in ["invalid_client", "unauthorized_client"] {
+        let server = MockServer::start().await;
+        let (_dir, store) = temp_store();
+        let mut issued = run_flow(&server, &store, None).await.unwrap();
+        let original_id = issued.client.as_ref().unwrap().client_id.clone();
+        issued.tokens.expires_at = Some(now_millis() + REFRESH_LEEWAY_MS - 1);
+        store.write_server("remote", &issued).unwrap();
+        server.with(|s| {
+            s.refresh_failures
+                .push_back(json!({"error":reason,"error_description":"private"}))
+        });
+        for _ in 0..2 {
+            let fresh = for_refresh(&server, &store);
+            assert_eq!(
+                fresh.access_token().await.unwrap().as_ref(),
+                Some(&issued.tokens.access_token)
+            );
+        }
+        let remaining = store.read_server("remote").unwrap().unwrap();
+        assert!(remaining.client.is_none());
+        assert!(remaining.tokens.refresh_token.is_none());
+        assert_eq!(remaining.tokens.expires_at, issued.tokens.expires_at);
+        assert_eq!(
+            server.with(|s| (s.refresh_requests, s.registration_requests)),
+            (1, 1)
+        );
+        let next = run_flow(&server, &store, None).await.unwrap();
+        assert_ne!(next.client.unwrap().client_id, original_id);
+        assert_eq!(server.with(|s| s.registration_requests), 2);
+        // The interactive flow has not been committed by its owner.
+        assert_eq!(store.read_server("remote").unwrap(), Some(remaining));
+    }
+}
+
+#[test]
+fn issuer_guard_form_decodes_once_and_never_normalizes_a_callback_identifier() {
+    let parse = |suffix: &str| {
+        let url = Url::parse(&format!(
+            "http://127.0.0.1/callback?state=ok&code=c{suffix}"
+        ))
+        .unwrap();
+        callback_code(
+            &url,
+            "ok",
+            CallbackIssuer {
+                expected: Some("https://a.example:443/a%2Fb"),
+                required: true,
+            },
+        )
+    };
+    assert_eq!(
+        parse("&iss=https%3A%2F%2Fa.example%3A443%2Fa%252Fb").unwrap(),
+        "c"
+    );
+    for suffix in [
+        "&iss=https://a.example:443/a%2Fb",
+        "&iss=https://a.example/a%252Fb",
+        "&iss=https://a.example:443/a%252fb",
+        "&iss=https://a.example:443/a%252Fb&iss=https://a.example:443/a%252Fb",
+        "&iss=other&iss=https://a.example:443/a%252Fb",
+    ] {
+        assert_eq!(
+            parse(suffix).unwrap_err().kind(),
+            OAuthErrorKind::Authorization
+        );
+    }
+}
+
+#[tokio::test]
+async fn issuer_guard_registration_reuse_is_bound_to_issuer_endpoints_resource_and_redirect() {
+    let server = MockServer::start().await;
+    server.with(|s| s.dcr_requires_secret = true);
+    let (_dir, store) = temp_store();
+    let auth = run_flow(&server, &store, None).await.unwrap();
+    let http = oauth_http_client(Duration::from_secs(5)).unwrap();
+    let discovery = discover(&server.mcp_url(), None, &http, None, None)
+        .await
+        .unwrap();
+    let client = auth.client.as_ref().unwrap();
+    let redirect = &client.redirect_uris[0];
+    assert!(client.client_secret.is_some());
+    assert_eq!(auth.registered_client(&discovery, redirect), Some(client));
+    assert!(auth
+        .registered_client(&discovery, &format!("{redirect}/"))
+        .is_none());
+    for selector in 0..5 {
+        let mut other = discovery.clone();
+        match selector {
+            0 => other.issuer = None,
+            1 => other.issuer.as_mut().unwrap().push('/'),
+            2 => other.token_endpoint.push('/'),
+            3 => other.authorization_endpoint.push('/'),
+            _ => other.resource.push('/'),
+        }
+        assert!(auth.registered_client(&other, redirect).is_none());
+    }
+}
+
+#[tokio::test]
+async fn issuer_guard_rejected_client_cannot_replace_a_concurrent_login() {
+    let server = MockServer::start().await;
+    let (_dir, store) = temp_store();
+    let mut old = run_flow(&server, &store, None).await.unwrap();
+    old.tokens.expires_at = Some(now_millis() + REFRESH_LEEWAY_MS - 1);
+    store.write_server("remote", &old).unwrap();
+    let next = run_flow(&server, &store, None).await.unwrap();
+    store.write_server("remote", &next).unwrap();
+    server.with(|s| {
+        s.refresh_failures
+            .push_back(json!({"error":"invalid_client"}))
+    });
+    let error = for_refresh(&server, &store)
+        .refresh_locked(&mut old, None, false)
+        .await
+        .unwrap_err();
+    assert!(error.message().contains("sign-in changed"));
+    assert_eq!(store.read_server("remote").unwrap(), Some(next));
 }

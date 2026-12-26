@@ -136,6 +136,9 @@ pub enum OAuthErrorKind {
 #[error("{message}")]
 pub struct OAuthError {
     kind: OAuthErrorKind,
+    // Set only on a typed rejection from the token endpoint. Callback
+    // messages and raw response text cannot invalidate a registration.
+    client_rejected: bool,
     message: String,
 }
 
@@ -143,6 +146,7 @@ impl OAuthError {
     fn new(kind: OAuthErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
+            client_rejected: false,
             message: message.into(),
         }
     }
@@ -385,6 +389,19 @@ pub struct StoredServerAuth {
 impl StoredServerAuth {
     fn matches_url(&self, server_url: &str) -> bool {
         self.server_url == server_url
+    }
+
+    fn registered_client(&self, target: &Discovery, redirect: &str) -> Option<&StoredOAuthClient> {
+        // A resource URL can be delegated to a new authorization server.
+        // An old client secret may never travel to that server.
+        let saved = self.discovery.as_ref()?;
+        let client = self.client.as_ref()?;
+        (saved.issuer.as_ref()? == target.issuer.as_ref()?
+            && saved.token_endpoint == target.token_endpoint
+            && saved.authorization_endpoint == target.authorization_endpoint
+            && self.resource.as_deref() == Some(target.resource.as_str())
+            && client.redirect_uris.iter().any(|uri| uri == redirect))
+        .then_some(client)
     }
 }
 
@@ -998,6 +1015,7 @@ pub(crate) struct Discovery {
     pub registration_endpoint: Option<String>,
     pub revocation_endpoint: Option<String>,
     pub issuer: Option<String>,
+    response_issuer_required: bool,
     pub resource: String,
     pub scopes_supported: Vec<String>,
     pub token_endpoint_auth_methods_supported: Vec<String>,
@@ -1236,6 +1254,8 @@ struct RawAsMetadata {
     #[serde(default)]
     issuer: Option<String>,
     #[serde(default)]
+    authorization_response_iss_parameter_supported: bool,
+    #[serde(default)]
     authorization_endpoint: Option<String>,
     #[serde(default)]
     token_endpoint: Option<String>,
@@ -1318,12 +1338,11 @@ pub(crate) async fn discover(
         }
     }
 
-    let (issuer, resource) = if let Some((source, document)) = resource_document {
+    let (issuer, issuer_id, resource) = if let Some((source, document)) = resource_document {
         let authorization_servers = document.authorization_servers.unwrap_or_default();
         let Some(first) = authorization_servers
             .iter()
-            .map(|value| value.trim())
-            .find(|value| !value.is_empty())
+            .find(|value| !value.trim().is_empty())
         else {
             return Err(OAuthError::new(
                 OAuthErrorKind::Discovery,
@@ -1333,7 +1352,7 @@ pub(crate) async fn discover(
                 ),
             ));
         };
-        let issuer = validate_endpoint_url(first, "authorization server")?;
+        let issuer = validate_issuer(first)?;
         let resource = match document
             .resource
             .as_deref()
@@ -1358,7 +1377,7 @@ pub(crate) async fn discover(
             }
             None => fallback_resource.clone(),
         };
-        (issuer, resource)
+        (issuer, first.clone(), resource)
     } else {
         if let Some(error) = &last_error {
             tracing::debug!(
@@ -1372,10 +1391,27 @@ pub(crate) async fn discover(
                 "could not derive an authorization server origin from the MCP server URL",
             )
         })?;
-        (issuer, fallback_resource)
+        (
+            issuer,
+            server.origin().ascii_serialization(),
+            fallback_resource,
+        )
     };
 
-    let (_, metadata) = fetch_as_metadata_for_issuer(http, &issuer).await?;
+    let (_, mut metadata) = fetch_as_metadata_for_issuer(http, &issuer).await?;
+    // Keep the identifier as advertised, not the normalized URL used for
+    // fetching metadata (which e.g. inserts a trailing slash on origins).
+    if metadata
+        .issuer
+        .as_ref()
+        .is_some_and(|value| value != &issuer_id)
+    {
+        return Err(OAuthError::new(
+            OAuthErrorKind::Discovery,
+            "The OAuth metadata issuer does not match the selected authorization server.",
+        ));
+    }
+    metadata.issuer = Some(issuer_id);
     finish_discovery(metadata, Some(resource), server)
 }
 
@@ -1475,6 +1511,17 @@ async fn fetch_as_metadata(
     Ok((url.clone(), document))
 }
 
+fn validate_issuer(issuer: &str) -> Result<Url, OAuthError> {
+    let url = validate_endpoint_url(issuer, "authorization server issuer")?;
+    if issuer.contains(char::is_whitespace) || url.query().is_some() {
+        return Err(OAuthError::new(
+            OAuthErrorKind::Discovery,
+            "The OAuth issuer identifier is invalid.",
+        ));
+    }
+    Ok(url)
+}
+
 fn finish_discovery(
     raw: RawAsMetadata,
     resource: Option<String>,
@@ -1514,19 +1561,22 @@ fn finish_discovery(
         ),
         None => None,
     };
-    let issuer = raw
-        .issuer
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
+    if let Some(issuer) = &raw.issuer {
+        validate_issuer(issuer)?;
+    } else if raw.authorization_response_iss_parameter_supported {
+        return Err(OAuthError::new(
+            OAuthErrorKind::Discovery,
+            "The OAuth server requires callback issuer verification but supplied no issuer.",
+        ));
+    }
     let resource = resource.unwrap_or_else(|| canonical_resource(&server));
     Ok(Discovery {
         authorization_endpoint: authorization_endpoint.as_str().to_owned(),
         token_endpoint: token_endpoint.as_str().to_owned(),
         registration_endpoint,
         revocation_endpoint,
-        issuer,
+        issuer: raw.issuer,
+        response_issuer_required: raw.authorization_response_iss_parameter_supported,
         resource,
         scopes_supported: raw.scopes_supported.unwrap_or_default(),
         token_endpoint_auth_methods_supported: raw
@@ -1852,6 +1902,7 @@ impl LoopbackListener {
     async fn wait_for_code(
         self,
         expected_state: &str,
+        issuer: CallbackIssuer<'_>,
         timeout: Duration,
     ) -> Result<String, OAuthError> {
         let future = async {
@@ -1864,7 +1915,7 @@ impl LoopbackListener {
                 })?;
                 match tokio::time::timeout(
                     Duration::from_secs(10),
-                    handle_callback_connection(stream, &self.path, expected_state),
+                    handle_callback_connection(stream, &self.path, expected_state, issuer),
                 )
                 .await
                 {
@@ -1942,12 +1993,25 @@ fn denial_message(code: &str) -> &'static str {
     }
 }
 
-fn callback_code(response: &Url, expected_state: &str) -> Result<String, OAuthError> {
+/// RFC 9207 checks apply to failures too. Work on the decoded form value
+/// itself, without normalizing path, case, escaping or port as a URL.
+#[derive(Clone, Copy, Default)]
+struct CallbackIssuer<'a> {
+    expected: Option<&'a str>,
+    required: bool,
+}
+
+fn callback_code(
+    response: &Url,
+    expected_state: &str,
+    issuer: CallbackIssuer<'_>,
+) -> Result<String, OAuthError> {
     // RFC 6749 sections 3.1 and 4.1.2. The state binds both successful and
     // failed responses to this sign-in. Never let the last parameter win.
     let (mut code, mut state, mut error, mut description, mut uri) = (None, None, None, None, None);
     let mut duplicate = false;
     let mut ambiguous_state = false;
+    let mut received_issuer = None;
     for (key, value) in response.query_pairs() {
         let field = match key.as_ref() {
             "code" => &mut code,
@@ -1955,6 +2019,7 @@ fn callback_code(response: &Url, expected_state: &str) -> Result<String, OAuthEr
                 ambiguous_state |= state.is_some();
                 &mut state
             }
+            "iss" => &mut received_issuer,
             "error" => &mut error,
             "error_description" => &mut description,
             "error_uri" => &mut uri,
@@ -1966,6 +2031,16 @@ fn callback_code(response: &Url, expected_state: &str) -> Result<String, OAuthEr
         return Err(OAuthError::new(
             OAuthErrorKind::StateMismatch,
             "The OAuth callback state did not match this sign-in. Start sign-in again.",
+        ));
+    }
+    let issuer_matches = match received_issuer.as_deref() {
+        Some(value) => !value.is_empty() && Some(value) == issuer.expected,
+        None => !issuer.required,
+    };
+    if !issuer_matches {
+        return Err(OAuthError::new(
+            OAuthErrorKind::Authorization,
+            "The OAuth callback issuer did not match this sign-in. Start sign-in again.",
         ));
     }
     if duplicate
@@ -2002,6 +2077,7 @@ async fn handle_callback_connection(
     mut stream: TcpStream,
     expected_path: &str,
     expected_state: &str,
+    issuer: CallbackIssuer<'_>,
 ) -> Result<Outcome, OAuthError> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 2048];
@@ -2072,7 +2148,7 @@ async fn handle_callback_connection(
         .await;
         return Ok(Outcome::Ignored);
     }
-    let code = match callback_code(&parsed, expected_state) {
+    let code = match callback_code(&parsed, expected_state, issuer) {
         Ok(code) => code,
         Err(error) => {
             let status = match error.kind() {
@@ -2315,14 +2391,17 @@ async fn post_token_request(
                 (_, true) => format!("the OAuth token exchange was rejected: {summary}"),
                 (_, false) => format!("the OAuth token exchange failed: {summary}"),
             };
-            return Err(OAuthError::new(
+            let mut error = OAuthError::new(
                 if rejected {
                     OAuthErrorKind::Rejected
                 } else {
                     OAuthErrorKind::Token
                 },
                 message,
-            ));
+            );
+            error.client_rejected =
+                rejected && matches!(code, Some("invalid_client" | "unauthorized_client"));
+            return Err(error);
         }
         let parsed: TokenResponse = serde_json::from_slice(&bytes).map_err(|_| {
             OAuthError::new(
@@ -2820,6 +2899,8 @@ impl HttpOAuth {
                     registration_endpoint: stored.registration_endpoint.clone(),
                     revocation_endpoint: stored.revocation_endpoint.clone(),
                     issuer: stored.issuer.clone(),
+                    // Refresh has no browser response to validate.
+                    response_issuer_required: false,
                     resource: stored.resource.clone().unwrap_or(fallback_resource),
                     scopes_supported: Vec::new(),
                     token_endpoint_auth_methods_supported: Vec::new(),
@@ -2908,7 +2989,21 @@ impl HttpOAuth {
                             .expires_at
                             .filter(|expiry| *expiry > now_millis())
                         {
-                            if self.store.read_server(&self.server)?.as_ref() != Some(auth) {
+                            if error.client_rejected
+                                && auth.client.as_ref() == Some(&client)
+                                && !client.redirect_uris.is_empty()
+                            {
+                                // Keep the still-valid access token, but never
+                                // reuse a rejected DCR id or its refresh grant
+                                // on reconnect. A new interactive login owns
+                                // registration. Do not overwrite a newer login.
+                                let mut remaining = auth.clone();
+                                remaining.client = None;
+                                remaining.tokens.refresh_token = None;
+                                self.store
+                                    .write_matching(&self.server, Some(auth), &remaining)?;
+                                *auth = remaining;
+                            } else if self.store.read_server(&self.server)?.as_ref() != Some(auth) {
                                 return Err(changed_sign_in());
                             }
                             self.refused_early_expiry
@@ -3082,8 +3177,8 @@ impl McpOAuthFlow {
             None => {
                 let reusable = stored
                     .as_ref()
-                    .and_then(|auth| auth.client.clone())
-                    .filter(|client| client.redirect_uris.iter().any(|uri| uri == &redirect_uri));
+                    .and_then(|auth| auth.registered_client(&discovery, &redirect_uri))
+                    .cloned();
                 match reusable {
                     Some(client) => client,
                     None => {
@@ -3133,7 +3228,11 @@ impl McpOAuthFlow {
                 },
             )
         })?;
-        let code = listener.wait_for_code(&state, self.timeout).await?;
+        let issuer = CallbackIssuer {
+            expected: discovery.issuer.as_deref(),
+            required: discovery.response_issuer_required,
+        };
+        let code = listener.wait_for_code(&state, issuer, self.timeout).await?;
         let tokens = exchange_code(
             &discovery,
             &client,

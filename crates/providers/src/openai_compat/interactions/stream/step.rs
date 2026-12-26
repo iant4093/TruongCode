@@ -70,11 +70,24 @@ impl Step {
         Ok(step)
     }
 
-    pub fn is_call(&self) -> bool {
-        matches!(self.kind, Kind::Function { .. })
+    pub fn can_follow(&self, prior: &Step) -> bool {
+        // Thought and model output are distinct streams in Visible. They
+        // may share a terminal boundary in that order. Interleaving two
+        // blocks of one kind could reorder their text during local replay.
+        prior.stopped
+            || matches!(
+                (&prior.kind, &self.kind),
+                (Kind::Function { .. }, _)
+                    | (_, Kind::Function { .. })
+                    | (Kind::Thought, Kind::Text)
+            )
     }
 
     fn sign(&mut self, signature: &str) -> Result<(), ProviderError> {
+        if signature.is_empty() && !matches!(self.kind, Kind::Text) {
+            // An optional placeholder cannot erase a prior signature.
+            return Ok(());
+        }
         if signature.trim().is_empty()
             || signature.trim() == "skip_thought_signature_validator"
             || signature.chars().any(char::is_control)
@@ -112,8 +125,12 @@ impl Step {
             ("text_annotation_delta", Kind::Text) => Ok(()),
             ("thought_summary", Kind::Thought) => self.content(&delta["content"], out),
             ("thought_signature", _) => self.sign(field(delta, "signature")?),
-            ("arguments_delta", Kind::Function { initial: None, .. }) => {
-                self.value.push_str(field(delta, "arguments")?);
+            ("arguments_delta", Kind::Function { initial, .. }) => {
+                let fragment = field(delta, "arguments")?;
+                if initial.is_some() && !fragment.is_empty() {
+                    return Err(malformed());
+                }
+                self.value.push_str(fragment);
                 Ok(())
             }
             _ => Err(malformed()),
@@ -121,7 +138,9 @@ impl Step {
     }
 
     pub fn finish(self, visible: &mut Visible) -> Result<Mark, ProviderError> {
-        if !self.stopped {
+        // A successful interaction terminates open output and reasoning
+        // blocks. An executable call still needs its own explicit stop.
+        if !self.stopped && matches!(self.kind, Kind::Function { .. }) {
             return Err(malformed());
         }
         Ok(match self.kind {

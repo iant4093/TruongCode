@@ -410,6 +410,109 @@ async fn glob_respects_gitignore_and_sorts_by_mtime_desc() {
 }
 
 #[tokio::test]
+async fn bare_globs_search_nested_names_but_explicit_paths_stay_rooted() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    for name in [
+        "main.rs",
+        "pkg/main.rs",
+        "pkg/src/main.rs",
+        "pkg/src/sub/lib.rs",
+        "pkg/sub/src/main.rs",
+        "pkg/src/sub/other.ts",
+    ] {
+        set_mtime(&write_file(root, name, ""), 1_700_000_001);
+    }
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions.clone());
+    let all = "pkg/main.rs\npkg/src/main.rs\npkg/src/sub/lib.rs\npkg/sub/src/main.rs";
+    let cases = [
+        ("*.rs", all),
+        ("**/*.rs", all),
+        (
+            "main.rs",
+            "pkg/main.rs\npkg/src/main.rs\npkg/sub/src/main.rs",
+        ),
+        ("lib.?s", "pkg/src/sub/lib.rs"),
+        ("./*.rs", "pkg/main.rs"),
+        ("src/*.rs", "pkg/src/main.rs"),
+        ("./src/**/*.rs", "pkg/src/main.rs\npkg/src/sub/lib.rs"),
+        #[cfg(windows)]
+        (r".\*.rs", "pkg/main.rs"),
+        #[cfg(windows)]
+        (r"src\*.rs", "pkg/src/main.rs"),
+    ];
+    for (pattern, expected) in cases {
+        let output = GlobTool::for_agent()
+            .execute(json!({"pattern":pattern,"path":"pkg"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(output.content, expected, "pattern {pattern}");
+        assert!(!output.truncated);
+    }
+    assert_eq!(
+        permissions.requests(),
+        vec![(PermissionAction::Glob, target(&root.join("pkg"))); cases.len()]
+    );
+}
+
+#[tokio::test]
+async fn bare_globs_page_only_visible_matches_after_read_and_glob_denials() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, ".gitignore", "ignored/\n.hidden/ignored.rs\n");
+    for name in [
+        ".git/metadata.rs",
+        ".hidden/ignored.rs",
+        ".hidden/open.rs",
+        "a/open.rs",
+        "b/open.rs",
+        "blocked/private.rs",
+        "ignored/other.rs",
+        "nested/denied.rs",
+    ] {
+        set_mtime(&write_file(root, name, ""), 1_700_000_001);
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("blocked/private.rs", root.join("link.rs")).unwrap();
+    let mut ctx = context(root, Permissions::allowing());
+    ctx.permission_requester = Arc::new(
+        PermissionEngine::new(
+            ctx.events.clone(),
+            vec![
+                path_rule(
+                    PermissionAction::Read,
+                    &root.join("blocked"),
+                    PermissionEffect::Deny,
+                ),
+                path_rule(
+                    PermissionAction::Glob,
+                    &root.join("nested/denied.rs"),
+                    PermissionEffect::Deny,
+                ),
+            ],
+            PermissionMode::AutoApprove,
+        )
+        .unwrap(),
+    );
+    let mut args = json!({"pattern":"*.rs","limit":1});
+    let first = GlobTool.execute(args.clone(), &ctx).await.unwrap();
+    assert_eq!(first.content.lines().next(), Some("a/open.rs"));
+    assert_eq!(first.metadata["next_offset"], 2);
+    assert!(first.truncated);
+    args["offset"] = first.metadata["next_offset"].clone();
+    let last = GlobTool.execute(args, &ctx).await.unwrap();
+    assert_eq!(last.content, "b/open.rs");
+    assert!(!last.truncated);
+    let hidden = GlobTool
+        .execute(json!({"pattern":"*.rs","hidden":true}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(hidden.content, ".hidden/open.rs\na/open.rs\nb/open.rs");
+    assert_eq!(hidden.metadata["count"], 3);
+}
+
+#[tokio::test]
 async fn glob_caps_results_at_200_with_truncation_notice() {
     let temp = TempDir::new().unwrap();
     let root = temp.path();
