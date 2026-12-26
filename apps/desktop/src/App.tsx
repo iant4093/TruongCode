@@ -436,6 +436,7 @@ import { TurnUndoBar } from './components/TurnUndoBar';
 import { TodoIndicator } from './components/TodoIndicator';
 import { FilesPanel, FileViewer, Inspector, ReviewPanel, SettingsView, SetupView, SourceSnapshot, TerminalPanel } from './components/DeferredPanels';
 import type { InspectorFindHandle } from './components/InspectorFind';
+import type { SnapshotFindHandle } from './components/SourceSnapshot';
 import type { InspectRecorded, InspectorDiffJump } from './lib/inspectorDiff';
 import { PinFolderDialog, type PinControls, type PinDialog } from './components/PinFolders';
 import { movePin, type PinDestination, type PinGesture, type PinTarget } from './lib/pinOrder';
@@ -3834,6 +3835,7 @@ export function App() {
   // T17 find / Quick Open / file viewer focus + request bookkeeping.
   const findInputRef = useRef<HTMLInputElement>(null);
   const inspectorFind = useRef<InspectorFindHandle | null>(null);
+  const snapshotFind = useRef<SnapshotFindHandle | null>(null);
   const focusReturnTicket = useRef(0);
   useLayoutEffect(() => () => { focusReturnTicket.current += 1; }, []);
   const findReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -18528,6 +18530,25 @@ export function App() {
       return;
     }
 
+    // The source owns its own Find. The active Files tab and multi-key
+    // shortcuts arrive here, outside the snapshot's local key handler.
+    if (cur.sourceSnapshot && event.target instanceof HTMLElement &&
+        event.target.closest('[data-source-snapshot], [data-dock-tab-button="files"]')) {
+      const search = snapshotFind.current;
+      const local = search?.snapshot === cur.sourceSnapshot ? search : null;
+      if (action === 'findInSession') {
+        event.preventDefault();
+        if (!event.repeat && document.activeElement === event.target) local?.focus();
+        return;
+      }
+      if (local?.open && (matchesFixedFindNext(event, IS_MAC_PLATFORM) ||
+          matchesFixedFindPrevious(event, IS_MAC_PLATFORM))) {
+        event.preventDefault();
+        if (document.activeElement === event.target) local.step(event.shiftKey ? -1 : 1);
+        return;
+      }
+    }
+
     // A docked tool has its own visible text, including lines omitted from
     // transcript previews. Never open a hidden session search behind it.
     if (inspectorVisible(cur.workspaceDock) && event.target instanceof HTMLElement &&
@@ -19986,13 +20007,16 @@ export function App() {
     closeFileViewer(false, snapshot);
   }
 
-  function showSnapshotTarget(line?: number) {
+  function activeSnapshot() {
     const cur = ref.current;
-    const snapshot = cur.sourceSnapshot;
-    if (!snapshot || snapshot !== state.sourceSnapshot || !snapshotAllowed(cur) || !sameFileOwner(cur, state) ||
-        !dockTabOpen(cur.workspaceDock, 'files') || !workbenchInputAvailable(cur.findOpen ? { ...cur, findOpen: false } : cur) ||
-        streamDocumentHidden() ||
-        dockCoversWorkbench(cur.workspaceDock) || getContextMenuRequest()) return;
+    return !!cur.sourceSnapshot && cur.sourceSnapshot === state.sourceSnapshot && snapshotAllowed(cur) &&
+      cur.preferences.keymapOverrides === state.preferences.keymapOverrides && sameFileOwner(cur, state) &&
+      dockTabOpen(cur.workspaceDock, 'files') && workbenchInputAvailable(cur.findOpen ? { ...cur, findOpen: false } : cur) &&
+      !streamDocumentHidden() && !dockCoversWorkbench(cur.workspaceDock) && !getContextMenuRequest();
+  }
+  function showSnapshotTarget(line?: number) {
+    const snapshot = state.sourceSnapshot;
+    if (!snapshot || !activeSnapshot()) return;
     if (line !== undefined) {
       fileViewerReturnFocusRef.current = filesButtonRef.current;
       void loadFileViewer(snapshot.file.path, line);
@@ -23515,6 +23539,7 @@ export function App() {
         onClose={() => closeDock(true)}
       >
         {state.sourceSnapshot ? <SourceSnapshot snapshot={state.sourceSnapshot}
+          keymap={currentKeymap} findRef={snapshotFind} active={activeSnapshot}
           showTree={() => showSnapshotTarget()} reopen={showSnapshotTarget} /> : <FilesPanel
           key={dockScope && 'files-' + dockScope}
           open={filesDockActive}

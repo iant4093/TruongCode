@@ -12,6 +12,21 @@ export interface FileSnapshot {
 // rendering alongside an active conversation, even for a file of just LFs.
 const MAX_LINES = 8192;
 
+export function snapshotLineCount(content: string): number {
+  let lines = 1;
+  for (let i = 0; i + 1 < content.length; i++) {
+    if (content.charCodeAt(i) === 10 && ++lines > MAX_LINES) break;
+  }
+  return lines;
+}
+
+/** A single complete, one-based line in this particular displayed file. */
+export function requestedSnapshotLine(value: string, count: number) {
+  if (!/^[1-9][0-9]{0,3}$/.test(value) || count > MAX_LINES || !Number.isSafeInteger(count)) return null;
+  const line = Number(value);
+  return line <= count ? line : null;
+}
+
 /** Only normal, complete, owner-checked local previews. Neither native ticket
  * nor any other extra data on the original IPC response travels to the dock. */
 export function snapshotFile(file: WorkspaceFileContent, kind: FilePreviewKind): WorkspaceFileContent | null {
@@ -19,11 +34,7 @@ export function snapshotFile(file: WorkspaceFileContent, kind: FilePreviewKind):
       previewKindByExtension({ name: file.name, binary: false, extension: null }) !== kind ||
       !Number.isSafeInteger(file.mtime_ms) || file.mtime_ms <= 0) return null;
   const content = completeFileText(file, kind);
-  if (!content) return null;
-  let lines = 1;
-  for (let i = 0; i + 1 < content.length; i++) {
-    if (content.charCodeAt(i) === 10 && ++lines > MAX_LINES) return null;
-  }
+  if (!content || snapshotLineCount(content) > MAX_LINES) return null;
   const { name, dir, path, size, mtime_ms } = file;
   return Object.freeze({
     name, dir, path, size, mtime_ms, content, truncated: false, binary: false,

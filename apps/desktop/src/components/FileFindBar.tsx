@@ -10,22 +10,26 @@ import { indexTable, tablePosition, type TableFindScope } from '../lib/tableFind
 import { stepFindIndex } from '../lib/find';
 import {
   ariaKeyshortcuts, detectMacPlatform, effectiveKeymap, fixedShortcutLabel, formatChord,
-  matchesFixedFindNext, matchesFixedFindPrevious, resolveKeymapAction,
+  matchesFixedFindNext, matchesFixedFindPrevious, resolveKeymapAction, type EffectiveKeymap,
 } from '../lib/keymap';
 import type { FileTabControls } from './FileTabsBar';
 import { FindPositionInput } from './FindPositionInput';
 
 type Preview = () => HTMLElement | null;
+type DockedSource = { keymap: EffectiveKeymap; text: Preview; current: () => boolean };
 
 /** One document view owns its query. Source searches original lines.
  * Preview searches rendered Markdown, HTML Reader, diagram labels, Office text or all filtered table pages. */
 export function useFileFind(
-  file: WorkspaceFileContent | null, tabs?: FileTabControls, preview?: Preview, office?: OfficeIndex | null,
+  file: WorkspaceFileContent | null, controls?: FileTabControls | DockedSource, preview?: Preview, office?: OfficeIndex | null,
   table?: TableFindScope | null, diagram?: MermaidSurface | null,
   canJump?: () => boolean,
 ) {
-  const isMac = tabs?.isMac ?? detectMacPlatform();
-  const bindings = useMemo(() => effectiveKeymap(tabs?.overrides ?? {}, isMac), [tabs?.overrides, isMac]);
+  const dock = controls && 'text' in controls ? controls : undefined;
+  const tabs = controls && 'tabs' in controls ? controls : undefined;
+  const isMac = dock?.keymap.isMac ?? tabs?.isMac ?? detectMacPlatform();
+  const bindings = useMemo(() => dock?.keymap ?? effectiveKeymap(tabs?.overrides ?? {}, isMac),
+    [dock?.keymap, tabs?.overrides, isMac]);
   const shortcut = bindings.bindings.findInSession;
   const trigger = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -33,19 +37,20 @@ export function useFileFind(
   const rendered = !!preview;
   // Moving a neighboring tab must not dismiss Find in the same preview.
   const { workspace, root, active } = tabs?.tabs ?? {};
-  const owner = useMemo(() => rendered && file ? { file, workspace, root, active, diagram } : null,
-    [rendered, file, workspace, root, active, diagram]);
+  const docked = !!dock;
+  const owner = useMemo(() => (rendered || docked) && file ? { file, workspace, root, active, diagram } : null,
+    [rendered, docked, file, workspace, root, active, diagram]);
   const [search, setSearch] = useState<{ path: string; query: string; owner: typeof owner } | null>(null);
   const open = !!file && search?.path === file.path && search.owner === owner;
   const query = open ? search.query : '';
   const priorSelection = useRef<{ root: HTMLElement; anchor: Node; start: number; focus: Node; end: number } | null>(null);
   const latest = useRef(preview);
-  latest.current = preview;
+  latest.current = preview ?? dock?.text;
   const [snapshot, setSnapshot] = useState<{ owner: typeof owner; index: MarkdownIndex } | null>(null);
   const checkIndex = useRef<((candidate: MarkdownIndex) => boolean) | null>(null);
   const tableSource = query ? table : null;
   const tableIndex = useMemo(() => tableSource ? indexTable(tableSource) : null, [tableSource]);
-  const indexing = owner && !office && !table && query ? owner : null;
+  const indexing = rendered && owner && !office && !table && query ? owner : null;
   useLayoutEffect(() => {
     if (indexing?.diagram) {
       const surface = indexing.diagram;
@@ -131,10 +136,21 @@ export function useFileFind(
       setCursor(null);
       return;
     }
+    if (dock && !dock.current()) return;
     focusInput();
     const region = priorSelection.current?.root;
     if (!region) return;
     const abandon = () => { priorSelection.current = null; };
+    // The dock lives beside the composer and other searches. Leaving it
+    // must relinquish its range, even if the user later returns to Find.
+    const leave = (event: Event) => {
+      if (!(event.target instanceof Element) || (!trigger.current?.contains(event.target) &&
+          event.target.closest('.file-find-bar') !== input.current?.closest('.file-find-bar'))) abandon();
+    };
+    if (docked) {
+      document.addEventListener('focusin', leave, true);
+      document.addEventListener('pointerdown', leave, true);
+    }
     region.addEventListener('pointerdown', abandon);
     region.addEventListener('focusin', abandon);
     // HTML Reader is static. If the actual article changes while focus is
@@ -144,26 +160,31 @@ export function useFileFind(
     if (article) changes?.observe(article, { childList: true, subtree: true, characterData: true });
     return () => {
       changes?.disconnect();
+      document.removeEventListener('focusin', leave, true);
+      document.removeEventListener('pointerdown', leave, true);
       region.removeEventListener('pointerdown', abandon);
       region.removeEventListener('focusin', abandon);
     };
   }, [open]);
 
   function focus() {
-    if (!file || (preview && !preview())) return;
+    if (!file || (preview && !preview()) || (dock && !dock.current())) return;
     if (open) {
       focusInput(true);
       return;
     }
     const active = document.activeElement;
-    restore.current = active instanceof HTMLElement && trigger.current?.closest('.file-viewer-panel')?.contains(active)
+    const host = trigger.current?.closest(docked ? '[data-source-snapshot]' : '.file-viewer-panel');
+    restore.current = active instanceof HTMLElement && (host?.contains(active) ||
+      (docked && host?.closest('[data-workspace-dock]')?.querySelector('#dock-tab-files') === active))
       ? active : trigger.current;
     setSearch({ path: file.path, query: '', owner });
   }
   function keepSelection() {
-    return !!table || !!diagram || priorSelection.current?.root.hasAttribute('data-html-reader');
+    return docked || !!table || !!diagram || priorSelection.current?.root.hasAttribute('data-html-reader');
   }
   function close() {
+    if (dock && !dock.current()) return;
     const saved = priorSelection.current;
     const selection = saved?.root.ownerDocument.getSelection();
     // Returning focus itself can collapse a still-intact document selection.
@@ -190,7 +211,7 @@ export function useFileFind(
     }
   }
   function step(delta: -1 | 1) {
-    if (!hits?.count || (preview && !preview())) return;
+    if (!hits?.count || (preview && !preview()) || (dock && !dock.current())) return;
     if (document.activeElement?.closest('.file-find-bar .find-jump-control')) input.current?.focus({ preventScroll: true });
     setCursor((prev) => ({
       hits,
@@ -198,7 +219,7 @@ export function useFileFind(
     }));
   }
   function jump(target: number) {
-    if (!hits?.at(target) || (canJump && !canJump()) || (preview && !preview()) ||
+    if (!hits?.at(target) || (canJump && !canJump()) || (preview && !preview()) || (dock && !dock.current()) ||
         (index && checkIndex.current && !checkIndex.current(index))) return false;
     setCursor({ hits, current: target });
     return true;
@@ -206,7 +227,7 @@ export function useFileFind(
   // Called by the viewer's existing capture handler after IME, overlays and
   // editable tab shortcuts. A second Escape may close the viewer normally.
   function handleKey(event: KeyboardEvent) {
-    if (!file) return false;
+    if (!file || (dock && !dock.current())) return false;
     const start = resolveKeymapAction(event, bindings) === 'findInSession';
     if ((!start && !open) || (preview && !preview())) return false;
     if (start) focus();
@@ -223,14 +244,15 @@ export function useFileFind(
     return true;
   }
   return {
-    available: !!file, rendered, trigger, open, input, isMac, query, current, position, handleKey, close, step,
+    available: !!file, rendered, docked, trigger, open, input, isMac, query, current, position, handleKey, close, step,
+    label: docked ? 'Find in source snapshot' : 'Find in file',
     total: hits?.count ?? 0, markdown, officeMatch, tableMatch, keepSelection, dismiss, jump, jumpOwner,
     partial: !!index?.partial || !!office?.preview.truncated || !!table?.partial,
     shortcut: shortcut[0] ? formatChord(shortcut[0], isMac) : '',
     ariaShortcut: ariaKeyshortcuts(shortcut, isMac),
-    toggle: open ? close : focus,
+    focus, toggle: open ? close : focus,
     change(query: string) {
-      if (preview && !preview()) return;
+      if ((preview && !preview()) || (dock && !dock.current())) return;
       setSearch((previous) => previous && { ...previous, query });
       setCursor(null);
     },
@@ -243,9 +265,9 @@ export function FileFindButton({ find }: { find: FileFind }) {
   if (!find.available) return null;
   return (
     <button type="button" ref={find.trigger} className="icon-button file-find-toggle"
-      aria-label="Find in file" aria-expanded={find.open} aria-keyshortcuts={find.ariaShortcut}
-      title={'Find in file' + (find.shortcut ? ' (' + find.shortcut + ')' : '')}
-      onMouseDown={(event) => { if (find.rendered) event.preventDefault(); }}
+      aria-label={find.label} aria-expanded={find.open} aria-keyshortcuts={find.ariaShortcut}
+      title={find.label + (find.shortcut ? ' (' + find.shortcut + ')' : '')}
+      onMouseDown={(event) => { if (find.rendered || find.docked) event.preventDefault(); }}
       onClick={find.toggle}>
       <Search size={14} aria-hidden="true" />
     </button>
@@ -257,9 +279,9 @@ export function FileFindBar({ find }: { find: FileFind }) {
   const { input, query, current, total, isMac } = find;
   const location = find.officeMatch?.label ?? find.tableMatch?.label;
   return (
-    <div className="find-bar file-find-bar" role="search" aria-label="Find in file">
+    <div className="find-bar file-find-bar" role="search" aria-label={find.label}>
       <Search size={14} className="find-bar-icon" aria-hidden="true" />
-      <input type="text" ref={input} className="find-input" aria-label="Find in file" placeholder="Find in file"
+      <input type="text" ref={input} className="find-input" aria-label={find.label} placeholder={find.label}
         spellCheck={false} autoComplete="off" autoCapitalize="none" autoCorrect="off"
         value={query} onChange={(event) => find.change(event.target.value)}
         onKeyDown={(event) => {

@@ -5,7 +5,8 @@ use super::{
     Rect, Span, Style, Text, Theme,
 };
 use crate::tui::{
-    media::{ImageView, MediaViewer, Preview, Source},
+    media::{ImageView, Item, MediaViewer, Panel, PanelFrame, Preview, Source},
+    state::AppState,
     thumbnail::Thumbnail,
 };
 
@@ -39,17 +40,89 @@ fn size_label(bytes: Option<usize>) -> String {
     }
 }
 
+fn source_label(item: &Item) -> String {
+    match item.source {
+        Source::Staged(index) => format!("Staged #{}", index + 1),
+        Source::User(_) => "Your prompt".to_owned(),
+        Source::Tool(_, _) => "Tool result".to_owned(),
+    }
+}
+
+fn panel_rows(
+    menu: &MediaViewer,
+    item: &Item,
+    panel: Panel,
+    mouse: bool,
+) -> Vec<(&'static str, String)> {
+    if panel == Panel::Details {
+        let mut rows = vec![
+            ("Name", item.name.clone()),
+            ("Source", source_label(item)),
+            ("Type", item.mime.to_owned()),
+            (
+                "Size",
+                item.bytes
+                    .map_or_else(|| "Unknown".to_owned(), |n| format!("{n} bytes")),
+            ),
+        ];
+        match &menu.preview {
+            Preview::Ready(image) => {
+                let (width, height) = image.original;
+                rows.push(("Original", format!("{width}×{height} px")));
+                let (width, height) = image.pixels.dimensions();
+                rows.push(("Preview", format!("{width}×{height} px")));
+                rows.push(("View", menu.view.label()));
+            }
+            Preview::Pending => rows.push(("Preview", "Preparing image…".to_owned())),
+            Preview::Metadata => rows.push(("Preview", "File details only".to_owned())),
+        }
+        return rows;
+    }
+    let mut rows = vec![
+        ("←  [  PgUp", "Previous item".to_owned()),
+        ("→  ]  PgDn", "Next item".to_owned()),
+        ("Home / End", "First or last item".to_owned()),
+    ];
+    if matches!(menu.preview, Preview::Ready(_)) {
+        rows.extend([
+            ("+  =  -", "Zoom in or out".to_owned()),
+            ("F", "Fit or fill the window".to_owned()),
+            ("R", "Reset zoom and pan".to_owned()),
+            ("Shift+arrows", "Pan a zoomed image".to_owned()),
+        ]);
+        if mouse {
+            rows.push(("Wheel", "Zoom at the pointer".to_owned()));
+            rows.push(("Drag", "Pan a zoomed image".to_owned()));
+        }
+    }
+    if matches!(item.source, Source::Staged(_)) {
+        rows.push(("Del / Ctrl+D", "Review removal".to_owned()));
+    }
+    rows.extend([
+        ("I", "Attachment details".to_owned()),
+        ("?", "Viewer controls".to_owned()),
+        ("Esc / Enter", "Back or close viewer".to_owned()),
+    ]);
+    rows
+}
+
 pub(super) fn render_browser(
     frame: &mut Frame,
     area: Rect,
     menu: &MediaViewer,
     theme: &Theme,
-    mouse: bool,
-) {
-    let Some(item) = menu.item() else { return };
+    state: &AppState,
+) -> Option<PanelFrame> {
+    let item = menu.item()?;
+    let mouse = state.view.mouse_capture;
     let rect = browser_area(area);
+    let name = match menu.panel {
+        Some(Panel::Details) => "Attachment details",
+        Some(Panel::Keys) => "Viewer controls",
+        None => "Attachments",
+    };
     let block = modal_block(
-        format!("Attachments · {} of {}", menu.selected + 1, menu.rows.len()),
+        format!("{name} · {} of {}", menu.selected + 1, menu.rows.len()),
         theme.accent,
         theme,
     );
@@ -58,14 +131,46 @@ pub(super) fn render_browser(
     frame.render_widget(block, rect);
     if !fits(area) {
         frame.render_widget(Paragraph::new("Enlarge to review attachments"), inner);
-        return;
+        return None;
     }
     let width = usize::from(inner.width);
-    let source = match item.source {
-        Source::Staged(index) => format!("Staged #{}", index + 1),
-        Source::User(_) => "Your prompt".to_owned(),
-        Source::Tool(_, _) => "Tool result".to_owned(),
+    let mut page = PanelFrame {
+        screen: area.as_size(),
+        dialog: rect,
+        page: usize::from(inner.height - 1),
+        last: 0,
     };
+    if let Some(panel) = menu.panel {
+        if !state.media_visible() {
+            frame.render_widget(Paragraph::new("Return to the attachment viewer"), inner);
+            return None;
+        }
+        let rows = panel_rows(menu, item, panel, mouse);
+        let count = rows.len();
+        page.last = count.saturating_sub(page.page);
+        let top = menu.panel_top.min(page.last);
+        let mut lines: Vec<_> = rows
+            .into_iter()
+            .skip(top)
+            .take(page.page)
+            .map(|(key, text)| {
+                Line::from(vec![
+                    Span::styled(format!("{key:<14}"), Style::new().fg(theme.accent_soft)),
+                    Span::raw(truncate_display(&text, width.saturating_sub(14))),
+                ])
+            })
+            .collect();
+        lines.resize(page.page, Line::default());
+        let hint = if page.last == 0 {
+            "Esc back · I details · ? controls".to_owned()
+        } else {
+            format!("↑↓ {}–{} of {count} · Esc back", top + 1, top + page.page)
+        };
+        lines.push(Line::styled(hint, theme.muted_style()));
+        frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+        return Some(page);
+    }
+    let source = source_label(item);
     let title = format!("{source} · {}", item.name);
     let subtitle = match &menu.preview {
         Preview::Ready(image) => format!(
@@ -145,6 +250,7 @@ pub(super) fn render_browser(
         Paragraph::new(truncate_display(&hint, width)).style(Style::new().fg(color)),
         Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
     );
+    Some(page)
 }
 
 pub(super) fn render_thumbnail(

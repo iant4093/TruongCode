@@ -188,6 +188,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("/reference", "List aliases or preview NAME/file#7-12 or NAME/dir/"),
     ("/lineage", "Open a fork’s source or a direct copy"),
     ("Ctrl+X L or /problems", "Filter live diagnostics · Tab by severity"),
+    ("Ctrl+X ;", "Toggle terminal · /terminal new · F2 list · F3 dock or focus · F12 hide"),
     ("Ctrl+X . or Ctrl+F2", "Next favorite model"),
     ("Ctrl+X , or Ctrl+Shift+F2", "Previous favorite model"),
     ("F3 or /view", "Display and input settings · /settings [filter]"),
@@ -1022,6 +1023,12 @@ impl AppState {
                 }
                 return self.request_update(true);
             }
+            if super::terminal_commands::command(&self.composer.text()) {
+                if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+                    return Vec::new();
+                }
+                return self.request_terminal(super::terminal_commands::Request::Typed);
+            }
             if super::app::approvals::command(&self.composer.text()) {
                 if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
                     return Vec::new();
@@ -1046,6 +1053,7 @@ impl AppState {
             if matches!(key.code, KeyCode::Enter | KeyCode::Tab)
                 && (self.init_selected()
                     || self.command_selected(super::completions::BuiltinCommand::Update)
+                    || self.command_selected(super::completions::BuiltinCommand::Terminal)
                     || self.command_selected(super::completions::BuiltinCommand::Approvals)
                     || self.command_selected(super::completions::BuiltinCommand::Review))
                 && (key.kind != KeyEventKind::Press || !key.modifiers.is_empty())
@@ -1403,6 +1411,9 @@ impl AppState {
         match key.code {
             KeyCode::Char('f' | 'F') => return self.review_fast(false),
             KeyCode::Char('i' | 'I') => return self.request_media(false),
+            KeyCode::Char(';') if key.modifiers.is_empty() => {
+                return self.shortcut_picker(super::completions::BuiltinCommand::Terminal);
+            }
             KeyCode::Char('o' | 'O') => return self.request_tool_output(),
             KeyCode::Char('k' | 'K') if key.kind == KeyEventKind::Press => {
                 self.suppress_repeat = true;
@@ -1508,6 +1519,7 @@ impl AppState {
     // and file markers only after the host has accepted the paid request.
     pub(super) fn take_direct_prompt(&mut self) -> Option<Submission> {
         if self.native_prompt_command(&self.composer.text()).is_some()
+            || super::terminal_commands::command(&self.composer.text())
             || super::clipboard::command(&self.composer.text())
             || super::goal::command(&self.composer.text())
             || super::excerpt::command(&self.composer.text())

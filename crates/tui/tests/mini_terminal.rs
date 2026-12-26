@@ -862,6 +862,35 @@ fn terminal_image_view_keeps_zoom_pan_and_navigation_out_of_native_scrollback() 
         term.wait("Attachments · 1 of 2");
         term.wait("Zoom 125%");
         term.wait("\x1b[?25l");
+        term.send(b"i");
+        term.wait("\x1b[?25l");
+        term.resize(34, 124);
+        term.wait("Attachment details · 1 of 2");
+        term.wait("private-grid.png");
+        term.wait("Original");
+        term.wait("90×40 px");
+        term.wait("Preview");
+        term.wait("90×40 px");
+        term.wait("\x1b[?25l");
+        term.send(b"?");
+        term.wait("\x1b[?25l");
+        term.resize(12, 46);
+        term.wait("Viewer controls · 1 of 2");
+        term.wait("Previous item");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[F");
+        term.wait("\x1b[?25l");
+        // Read the complete last page, not a diff split across ANSI cells.
+        term.resize(12, 48);
+        term.wait("Viewer controls · 1 of 2");
+        term.wait("Back or close viewer");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25l");
+        term.resize(36, 126);
+        term.wait("Attachments · 1 of 2");
+        term.wait("Zoom 125%");
+        term.wait("\x1b[?25l");
         term.send(b"\x1b[<0;63;17M\x1b[<32;67;20M\x1b[<0;67;20m");
         term.wait("\x1b[?25l");
         term.send(b"\x1b[<65;63;17M");
@@ -885,6 +914,9 @@ fn terminal_image_view_keeps_zoom_pan_and_navigation_out_of_native_scrollback() 
             "8×6",
             "Zoom 150%",
             "Zoom 125%",
+            "Attachment details",
+            "Viewer controls",
+            "Back or close viewer",
             "wheel zoom",
             "drag pan",
             "Shift+arrows",
@@ -12884,4 +12916,172 @@ async fn existing_continue_still_sends_startup_text_once_with_real_history() {
     assert!(body.contains("private_question"));
     server.shutdown().await;
     titles.shutdown().await;
+}
+
+/// Inspect the rendered surface, including incremental updates that may
+/// split a label across many cursor movements. Keep the full PTY capture
+/// for the independent primary-screen leak check below.
+struct WorkbenchScreen {
+    parser: vt100::Parser,
+    parsed: usize,
+}
+
+impl WorkbenchScreen {
+    fn new() -> Self {
+        Self {
+            parser: vt100::Parser::new(30.try_into().unwrap(), 120.try_into().unwrap(), 0),
+            parsed: 0,
+        }
+    }
+
+    #[track_caller]
+    fn wait(&mut self, term: &mut Pty, targets: &[&str]) {
+        self.check(term, targets, &[]);
+    }
+
+    #[track_caller]
+    fn check(&mut self, term: &mut Pty, targets: &[&str], absent: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            self.parser.process(&term.bytes[self.parsed..]);
+            self.parsed = term.bytes.len();
+            let screen = self.parser.screen().contents();
+            if targets.iter().all(|target| screen.contains(*target))
+                && absent.iter().all(|target| !screen.contains(*target))
+            {
+                term.mark = self.parsed;
+                return;
+            }
+            assert!(
+                Instant::now() < deadline && term.child.try_wait().unwrap().is_none(),
+                "Expected {targets:?} in private PTY screen:\n{screen}"
+            );
+            term.pump();
+        }
+    }
+
+    fn confirm(&mut self, term: &mut Pty, word: &str) {
+        self.wait(term, &[&format!("Type {word} then Enter")]);
+        term.send(word.as_bytes());
+        self.wait(term, &[&format!("› {word}  ↵")]);
+        term.send(b"\r");
+    }
+}
+
+#[test]
+fn reviewed_terminal_keeps_commands_local_across_tabs_and_both_private_layouts() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let args: &[&str] = if mini {
+            &[
+                "mini",
+                "--scrollback",
+                "--quiet",
+                "--no-replay",
+                "--color=always",
+            ]
+        } else {
+            &["tui", "--color=always"]
+        };
+        let mut cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            None,
+        );
+        cmd.env("SHELL", "/bin/sh")
+            .env("SYNTHETIC_PTY_API_KEY", "private-provider-value");
+        let mut term = Pty::attach(cmd, false);
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"/terminal sh\rOPEN\r");
+        screen.wait(
+            &mut term,
+            &[
+                "Open local terminal",
+                "Working directory",
+                "Type OPEN then Enter",
+                "/bin/sh",
+            ],
+        );
+        term.send(b"\x1b[200~OPEN\x1b[201~\r");
+        screen.confirm(&mut term, "OPEN");
+        screen.wait(&mut term, &["Terminal 1", "Running", "F2 List"]);
+        term.send(b"\x1b[200~echo bad > never-run\n\x1b[201~");
+        screen.wait(&mut term, &["Paste a single line"]);
+        term.send(b"printf 'LOCAL_%s_%s\\n' 'PANE' \"$\x7bSYNTHETIC_PTY_API_KEY-scrubbed\x7d\"\r");
+        screen.wait(&mut term, &["LOCAL_PANE_scrubbed"]);
+        assert!(!root.path().join("project/never-run").exists());
+        term.send(b"\x1bOR");
+        screen.wait(&mut term, &["Click to focus"]);
+        term.send(b"private_chat_draft");
+        screen.wait(&mut term, &["private_chat_draft", "LOCAL_PANE_scrubbed"]);
+        term.send(b"\x1bOR");
+        screen.wait(&mut term, &["Terminal 1", "F2 List", "private_chat_draft"]);
+        term.send(b"\x1bOQ");
+        screen.wait(&mut term, &["Local terminals", "n New"]);
+        term.send(b"n");
+        screen.confirm(&mut term, "OPEN");
+        screen.wait(&mut term, &["Terminal 2", "Running"]);
+        term.send(b"printf 'OTHER_%s\\n' 'PANE'\r");
+        screen.wait(&mut term, &["OTHER_PANE"]);
+        term.send(b"\x1bOQ");
+        screen.wait(&mut term, &["Local terminals", "x Close"]);
+        term.send(b"x");
+        screen.confirm(&mut term, "CLOSE");
+        screen.wait(&mut term, &["Local terminals", "n New"]);
+        term.send(b"1");
+        screen.wait(
+            &mut term,
+            &["Terminal 1", "LOCAL_PANE_scrubbed", "private_chat_draft"],
+        );
+        term.send(b"\x1bOR");
+        screen.wait(&mut term, &["F3 Terminal", "private_chat_draft"]);
+        term.send(b"\x18;");
+        screen.check(
+            &mut term,
+            &["private_chat_draft"],
+            &["Terminal 1", "F3 Terminal", "LOCAL_PANE_scrubbed"],
+        );
+        term.send(b"\x18;");
+        screen.wait(
+            &mut term,
+            &[
+                "Terminal 1",
+                "F2 List",
+                "LOCAL_PANE_scrubbed",
+                "private_chat_draft",
+            ],
+        );
+        term.send(F12);
+        screen.check(
+            &mut term,
+            &["private_chat_draft"],
+            &["Terminal 1", "LOCAL_PANE_scrubbed"],
+        );
+        // Force a full-width redraw before the final quit. The remaining
+        // shell is still live and must be reaped on workbench shutdown.
+        term.resize(32, 126);
+        term.wait_for_draft_frame("private_chat_draft");
+        term.shutdown();
+        let primary = Pty::primary(&term.bytes);
+        for hidden in [
+            "private_chat_draft",
+            "LOCAL_PANE",
+            "OTHER_PANE",
+            "Working directory",
+            "CLOSE  ↵",
+            "/bin/sh",
+        ] {
+            assert!(!primary.contains(hidden), "mini={mini}, leaked {hidden}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("private-provider-value"));
+    }
 }

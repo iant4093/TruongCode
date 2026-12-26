@@ -292,6 +292,11 @@ pub enum Effect {
     AppendQueued(Uuid),
     /// Authorize one current background-shell review or stop request.
     Jobs(Uuid),
+    /// Review a local terminal action. Never carries a shell command.
+    OpenTerminal {
+        session: Uuid,
+        action: Option<String>,
+    },
     /// Act on a single pending worker picker request.
     Workers(Uuid),
     /// Open only the change review requested by this terminal.
@@ -2258,6 +2263,8 @@ pub struct AppState {
     pub(super) mini_inspect: bool,
     /// A completed local ! command is being reviewed on Mini's private screen.
     pub(super) mini_shell_review: bool,
+    /// User PTYs live only on the private interactive surface.
+    pub(super) terminals: super::terminal_pane::Panel,
     /// Only a regular, unmodified primary Build turn may inspect live shells.
     pub(super) shell_turn: Option<u64>,
     /// Exact primary turn minted by the host. Never set by the reducer.
@@ -2604,6 +2611,7 @@ impl AppState {
             mini_quiet: false,
             mini_inspect: false,
             mini_shell_review: false,
+            terminals: Default::default(),
             shell_turn: None,
             live_tab_job: None,
             aside_turn: None,
@@ -2771,7 +2779,11 @@ impl AppState {
             .map(|row| row.name.to_ascii_lowercase())
             .collect();
         commands.retain(|row| {
-            !matches!(row.kind, SlashCommandKind::Builtin(command)
+            (row.is_builtin()
+                || !row
+                    .name
+                    .eq_ignore_ascii_case(BuiltinCommand::Terminal.name()))
+                && !matches!(row.kind, SlashCommandKind::Builtin(command)
             if command.yields_to_custom() && custom.contains(command.name()))
         });
         self.commands = commands;
@@ -2852,6 +2864,9 @@ impl AppState {
     }
 
     pub(super) fn direct_prompt_warning(&self, text: &str) -> Option<&'static str> {
+        if super::terminal_commands::command(text) {
+            return Some(super::terminal_commands::DIRECT);
+        }
         if ["/undo turn", "/redo turn"]
             .iter()
             .any(|command| text.trim().eq_ignore_ascii_case(command))
@@ -3037,6 +3052,7 @@ impl AppState {
             self.composer = Default::default();
             self.pending_files = Default::default();
         }
+        self.terminals.retire();
         self.user_shell = UserShell::Off;
         self.mini_shell_review = false;
         self.mini_inspect = false;
@@ -4992,6 +5008,10 @@ impl AppState {
     ///   the host to execute with this turn's overrides.
     pub fn submit_custom_command_draft(&mut self) -> CustomCommandSubmit {
         let draft = self.composer.text();
+        if super::terminal_commands::command(&draft) {
+            self.push_notice(NoticeKind::Warning, super::terminal_commands::DIRECT);
+            return CustomCommandSubmit::Rejected;
+        }
         let Some(parsed) = parse_command_draft(&draft) else {
             return CustomCommandSubmit::NotCommand;
         };
@@ -6047,6 +6067,7 @@ impl AppState {
                         | BuiltinCommand::Tabs
                         | BuiltinCommand::Queue
                         | BuiltinCommand::Jobs
+                        | BuiltinCommand::Terminal
                         | BuiltinCommand::Workers
                         | BuiltinCommand::Diff
                         | BuiltinCommand::Handoffs
@@ -6120,6 +6141,10 @@ impl AppState {
                     }
                     BuiltinCommand::Media => self.request_media(true),
                     BuiltinCommand::Jobs => self.request_jobs(true),
+                    BuiltinCommand::Terminal => {
+                        self.prepare_direct_choice("/terminal", super::terminal_commands::DIRECT);
+                        Vec::new()
+                    }
                     BuiltinCommand::Workers => self.request_workers(true),
                     BuiltinCommand::Diff => self.request_diff(true),
                     BuiltinCommand::Handoffs => self.request_handoffs(true),
@@ -6258,6 +6283,10 @@ impl AppState {
                     return Vec::new();
                 }
                 if let Some(template) = command.template {
+                    if super::terminal_commands::command(&template) {
+                        self.push_notice(NoticeKind::Warning, super::terminal_commands::DIRECT);
+                        return Vec::new();
+                    }
                     self.composer.set_text(&template);
                     self.refresh_completion_overlay();
                 }

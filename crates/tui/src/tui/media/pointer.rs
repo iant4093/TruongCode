@@ -78,29 +78,32 @@ impl Pointer {
 }
 
 impl AppState {
+    pub(in crate::tui) fn media_visible(&self) -> bool {
+        let Overlay::Media(menu) = &self.overlay else {
+            return false;
+        };
+        self.tab_idle()
+            && !self.selection.active()
+            && self.session_id == Some(menu.session)
+            && self.pending_files.batch_id() == menu.staged_batch
+            && !menu.pointer.blurred
+            && menu.item().is_some_and(|item| {
+                !matches!(item.source, Source::Tool(..)) || !self.view.hide_tool_details
+            })
+    }
+
     fn media_pointer_owner(&self) -> Option<Owner> {
         let Overlay::Media(menu) = &self.overlay else {
             return None;
         };
-        if !self.view.mouse_capture
-            || !self.tab_idle()
-            || self.selection.active()
-            || self.session_id != Some(menu.session)
-            || self.pending_files.batch_id() != menu.staged_batch
-            || menu.removing()
-            || menu.pointer.blurred
-        {
-            return None;
-        }
-        let source = menu.item()?.source;
-        if matches!(source, Source::Tool(..)) && self.view.hide_tool_details {
+        if !self.view.mouse_capture || !self.media_visible() || menu.removing() {
             return None;
         }
         Some(Owner {
             session: menu.session,
             parent: self.worker_parent,
             selection: menu.selection,
-            source,
+            source: menu.item()?.source,
             pixels: match &menu.preview {
                 Preview::Ready(image) => Some(Pixels(Arc::downgrade(image))),
                 _ => None,
@@ -120,7 +123,7 @@ impl AppState {
             return;
         };
         let pointer = &mut menu.pointer;
-        let Some(owner) = owner.filter(|_| !stage.is_empty()) else {
+        let Some(owner) = owner.filter(|_| !stage.is_empty() && menu.panel.is_none()) else {
             pointer.clear();
             return;
         };
@@ -159,6 +162,24 @@ impl AppState {
         let Overlay::Media(menu) = &mut self.overlay else {
             return Some(false);
         };
+        if menu.panel.is_some() {
+            if blocked
+                || current.is_none()
+                || !mouse.modifiers.is_empty()
+                || !menu.frame.is_some_and(|frame| {
+                    frame
+                        .dialog
+                        .contains(Position::new(mouse.column, mouse.row))
+                })
+            {
+                return Some(false);
+            }
+            return Some(match mouse.kind {
+                ScrollUp => menu.scroll_panel(super::KeyCode::Up),
+                ScrollDown => menu.scroll_panel(super::KeyCode::Down),
+                _ => false,
+            });
+        }
         if menu.removing() && matches!(mouse.kind, Down(_) | ScrollUp | ScrollDown) {
             menu.cancel_remove();
             menu.pointer.clear();

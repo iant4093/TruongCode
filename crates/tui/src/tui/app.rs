@@ -127,6 +127,7 @@ pub(in crate::tui) mod session_settings;
 mod stash_host;
 #[path = "tab_host.rs"]
 mod tab_host;
+mod terminals;
 pub(in crate::tui) mod update;
 #[path = "user_shell.rs"]
 mod user_shell;
@@ -1101,6 +1102,9 @@ impl Host {
             }
             Err(error) => Err(TuiError::Io(error)),
         };
+        if !self.state.terminals.shutdown().await {
+            tracing::warn!("Terminal shutdown did not complete cleanly");
+        }
         if result.is_ok() {
             self.checkpoint_open_tabs();
         }
@@ -1136,6 +1140,9 @@ impl Host {
     /// The normal key handlers still own that input, including immediate
     /// cancellation. The next stage (or page) must earn its own fresh key.
     fn awaiting_confirmation_frame(&self) -> bool {
+        if self.state.terminals.waiting() {
+            return true;
+        }
         // Only lists can paint a pointer target. Rename and delete replace
         // the list with their own editor or exact deletion confirmation.
         let pointer_list = match &self.state.overlay {
@@ -1277,6 +1284,8 @@ impl Host {
         let mut input = Input::new()?;
         let mut tool_screen = None;
         let mut preferences = super::display::live::Watch::new();
+        let mut terminals = tokio::time::interval(Duration::from_millis(33));
+        terminals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut live = tokio::time::interval(TICK_INTERVAL);
         live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticker = tokio::time::interval(TICK_INTERVAL);
@@ -1311,6 +1320,7 @@ impl Host {
             self.retire_update();
             self.sync_workers();
             self.sync_jobs();
+            dirty |= self.sync_terminals();
             if self.state.leader_at.is_some() && !self.state.leader_available() {
                 self.state.interrupt_leader();
                 dirty = true;
@@ -1420,6 +1430,7 @@ impl Host {
                         .painted(completed.area.as_size(), &self.state);
                     self.request_session_image();
                 }
+                self.state.terminals.painted_chat();
                 let mode = if native
                     || self.quitting
                     || self.options.mini_scrollback
@@ -1488,8 +1499,19 @@ impl Host {
                         break;
                     }
                     match maybe_input {
-                        Some(Ok(event)) => {
+                        Some(Ok(mut event)) => {
                             bell.input(&event);
+                            // PTY input is admitted only here, from the real
+                            // foreground reader. CLI prompts and synthetic
+                            // chat actions never pass through this route.
+                            if self.state.terminals.private()
+                                && self.terminal_input(&event, terminal.size()?, mouse_capture) {
+                                if let Event::Paste(text) = &mut event {
+                                    zeroize::Zeroize::zeroize(text);
+                                }
+                                dirty = true;
+                                continue;
+                            }
                             if self.state.overlay.is_completion()
                                 && matches!(event, Event::Mouse(_) | Event::Key(crossterm::event::KeyEvent{code:crossterm::event::KeyCode::Enter|crossterm::event::KeyCode::Tab,..}))
                                 && self.completion_pointer.screen_changed(terminal.size()?)
@@ -1585,18 +1607,24 @@ impl Host {
                                     menu.invalidate();
                                 }
                             }
-                            if let Event::Mouse(mouse) = &event {
+                            if matches!(event, Event::Key(_))
+                                || matches!(&event, Event::Mouse(m) if m.kind != crossterm::event::MouseEventKind::Moved)
+                            {
                                 if let Overlay::Media(menu) = &mut self.state.overlay {
-                                    if !mouse_capture {
-                                        menu.pointer.clear();
-                                    } else if mouse.kind != crossterm::event::MouseEventKind::Moved
-                                        && !menu.pointer.check_screen(terminal.size()?)
+                                    let size = terminal.size()?;
+                                    if menu.frame.is_some_and(|frame| frame.screen != size)
+                                        || !menu.pointer.check_screen(size)
                                     {
-                                        menu.view.painted = None;
+                                        menu.invalidate_frame();
                                         dirty = true;
                                         continue;
                                     }
+                                    if !mouse_capture {
+                                        menu.pointer.clear();
+                                    }
                                 }
+                            }
+                            if let Event::Mouse(mouse) = &event {
                                 // The backend may have changed size before the
                                 // corresponding resize event reached this stream.
                                 use crossterm::event::MouseEventKind::{Down, Drag, Up, ScrollUp, ScrollDown, ScrollLeft, ScrollRight};
@@ -1666,6 +1694,7 @@ impl Host {
                                 self.state.picker_barrier = true;
                             }
                             if let Some(action) = self.terminal_action.take() {
+                                self.state.terminals.hide();
                                 // Keep Crossterm's poller away from the editor and
                                 // the parent shell while they own the input stream.
                                 drop(input);
@@ -1740,6 +1769,9 @@ impl Host {
                 }
                 incoming = Client::next(&mut client) => {
                     dirty = self.receive_editor_selection(incoming);
+                }
+                _ = terminals.tick(), if self.state.terminals.visible() => {
+                    dirty |= self.state.terminals.poll();
                 }
                 // Input, ownership changes and prompts always win a tie
                 // with the active job view. No task outlives this dialog.
@@ -2364,8 +2396,7 @@ impl Host {
                 panel.reset("");
             }
             if let Overlay::Media(menu) = &mut self.state.overlay {
-                menu.cancel_remove();
-                menu.view.painted = None;
+                menu.invalidate_frame();
             }
             self.state.invalidate_local_scope();
             if let Overlay::Update(menu) = &mut self.state.overlay {
@@ -3279,6 +3310,7 @@ impl Host {
                     | Effect::McpHelp(_)
                     | Effect::Workspace { .. }
                     | Effect::RunShell { .. }
+                    | Effect::OpenTerminal { .. }
                     | Effect::ChangeDirectory { .. }
                     | Effect::OpenSkills(_)
                     | Effect::InsertSkill { .. }
@@ -3398,6 +3430,9 @@ impl Host {
             Effect::SendMarkedPrompt(prompt) => self.start_submission(prompt, TurnSource::Prompt),
             Effect::SendRecordings(request) => self.send_recordings(&request),
             Effect::RunShell { session } => self.start_user_shell(session),
+            Effect::OpenTerminal { session, action } => {
+                self.open_terminal(session, action.as_deref())
+            }
             Effect::ChangeDirectory { session, path } => self.start_directory_change(session, path),
             Effect::OpenSkills(query) => self.open_skills(&query).await,
             Effect::InsertSkill { ticket, index } => self.insert_checked_skill(ticket, index).await,
@@ -6596,6 +6631,8 @@ mod tests {
     mod tab_pointer;
     mod tabs;
     mod tabs_persistence;
+    mod terminal_commands;
+    mod terminals;
     mod timeline_rewind;
     mod todos;
     mod tool_output;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { WorkspaceFileContent } from '../contract';
-import { snapshotFile } from '../lib/fileSnapshot';
+import { requestedSnapshotLine, snapshotFile, snapshotLineCount } from '../lib/fileSnapshot';
 
 const ticket = '98765432-1111-4111-8111-111111111111';
 const content = 'fn main() { println!("café 🐈"); }\r\n';
@@ -11,6 +11,17 @@ const file = (text = content): WorkspaceFileContent => ({
 });
 
 describe('a source snapshot is display-only', () => {
+  it('accepts only a complete decimal line in the visible source without phantom final rows', () => {
+    expect(snapshotLineCount('one\r\ntwo\nthree\n')).toBe(3);
+    expect(snapshotLineCount('\n\n')).toBe(2);
+    expect(snapshotLineCount('one')).toBe(1);
+    expect(requestedSnapshotLine('3', 3)).toBe(3);
+    expect(requestedSnapshotLine('8192', 8192)).toBe(8192);
+    expect(requestedSnapshotLine('1', 8193)).toBeNull();
+    for (const text of ['0', '', '4', ' 1', '1\n', '+1', '02', '1e0', '1x', '2:1', '1.0', '1\r2', '９']) {
+      expect(requestedSnapshotLine(text, 3), text).toBeNull();
+    }
+  });
   it('retains exact Unicode source and labels, dropping native IDs and extra fields', () => {
     const initial = { ...file(), extra: 'private' };
     const copy = snapshotFile(initial, 'none');

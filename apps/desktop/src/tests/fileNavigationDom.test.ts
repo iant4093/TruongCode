@@ -167,6 +167,149 @@ async function changeSource(path: string, workspace = '/work/demo') {
   } }));
 }
 
+async function withSourceSearch(assertions: () => Promise<void>) {
+  const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect');
+  Object.defineProperty(Range.prototype, 'getBoundingClientRect', {
+    configurable: true, value: () => new DOMRect(0, 0, 10, 10),
+  });
+  try { await assertions(); } finally {
+    if (original) Object.defineProperty(Range.prototype, 'getBoundingClientRect', original);
+    else Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect');
+  }
+}
+
+const snapshotField = () => container.querySelector<HTMLInputElement>('.source-snapshot .find-input')!;
+const snapshotStatus = () => container.querySelector('.source-snapshot .find-status')?.textContent;
+async function localKey(target: HTMLElement, key: string, init: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+  await act(async () => { target.dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+async function localInput(field: HTMLInputElement, text: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, text);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+it('owns snapshot Find only inside the visible source or its active Files tab', async () => withSourceSearch(async () => {
+  await displaySnapshot();
+  const code = container.querySelector<HTMLElement>('.source-snapshot .file-viewer-code')!;
+  const tab = container.querySelector<HTMLElement>('#dock-tab-files')!;
+  const field = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  const scroll = code.closest<HTMLElement>('.file-viewer-code-wrap')!;
+  Object.defineProperty(scroll, 'clientHeight', { configurable: true, value: 124 });
+  expect(await localKey(code, 'PageDown')).toBe(true);
+  expect(scroll.scrollTop).toBe(100);
+  await localKey(code, 'PageUp', { shiftKey: true });
+  expect(scroll.scrollTop).toBe(100);
+  expect(await localKey(code, 'PageUp')).toBe(true);
+  expect(scroll.scrollTop).toBe(0);
+  expect(await localKey(code, 'f', { ctrlKey: true, code: 'KeyF' })).toBe(true);
+  const search = snapshotField();
+  expect(search.getAttribute('aria-label')).toBe('Find in source snapshot');
+  expect(document.activeElement).toBe(search);
+  await localInput(search, 't');
+  expect(snapshotStatus()).toBe('1 of 2');
+  expect(container.querySelector('.source-snapshot [data-file-match="0"].is-current')).toBeTruthy();
+  expect(await localKey(search, 'Enter')).toBe(true);
+  expect(snapshotStatus()).toBe('2 of 2');
+  await localKey(search, 'Enter', { shiftKey: true });
+  expect(snapshotStatus()).toBe('1 of 2');
+  tab.focus();
+  expect(await localKey(tab, 'g', { ctrlKey: true, code: 'KeyG' })).toBe(true);
+  expect(snapshotStatus()).toBe('2 of 2');
+  field.focus();
+  await localKey(field, 'f', { ctrlKey: true, code: 'KeyF' });
+  const session = container.querySelector<HTMLInputElement>('.session-find-bar .find-input')!;
+  expect(session).toBeTruthy();
+  await localInput(session, 'Find it');
+  expect(snapshotField().value).toBe('t');
+  search.focus();
+  await localKey(search, 'g', { ctrlKey: true, shiftKey: true, code: 'KeyG' });
+  expect(snapshotStatus()).toBe('1 of 2');
+  expect(session.value).toBe('Find it');
+  await localKey(search, 'Escape', { isComposing: true });
+  expect(snapshotField()).toBe(search);
+  await localKey(search, 'Escape');
+  expect(snapshotField()).toBeNull();
+  expect(document.activeElement).toBe(code);
+  expect(session.value).toBe('Find it');
+  tab.focus();
+  await localKey(tab, 'f', { ctrlKey: true, code: 'KeyF' });
+  expect(document.activeElement).toBe(snapshotField());
+  await localKey(snapshotField(), 'Escape');
+  expect(document.activeElement).toBe(tab);
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'send_prompt' || name === 'stop_turn')).toBe(false);
+}));
+
+it('checks the current line, rejects invalid paste and IME, and keeps snapshot navigation read-only', async () =>
+  withSourceSearch(async () => {
+    await displaySnapshot();
+    const button = '.source-snapshot [aria-label="Go to line"]';
+    await activate(button);
+    const field = container.querySelector<HTMLInputElement>('.source-line-jump input')!;
+    expect(document.activeElement).toBe(field);
+    await localInput(field, '4');
+    expect(field.getAttribute('aria-invalid')).toBe('true');
+    await localKey(field, 'Enter');
+    expect(field.isConnected).toBe(true);
+    const paste = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, 'clipboardData', { value: { getData: () => '1\n2' } });
+    await act(async () => { field.dispatchEvent(paste); });
+    expect(paste.defaultPrevented).toBe(true);
+    expect(field.value).toBe('');
+    await localInput(field, '3');
+    for (const key of [{ ctrlKey: true }, { repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+      await localKey(field, 'Enter', key);
+      expect(field.isConnected).toBe(true);
+    }
+    await localKey(field, 'Enter');
+    expect(field.isConnected).toBe(false);
+    const row = container.querySelector('.source-snapshot [data-line="3"]')!;
+    expect(row.hasAttribute('data-jump')).toBe(true);
+    expect(row).toBe(document.activeElement);
+    await activate(button);
+    const again = container.querySelector<HTMLInputElement>('.source-line-jump input')!;
+    await localKey(again, 'Escape');
+    expect(document.activeElement).toBe(container.querySelector(button));
+    expect(again.isConnected).toBe(false);
+    expect(row.hasAttribute('data-jump')).toBe(true);
+    expect(bridge.read).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.composer-quote')).toBeNull();
+  }));
+
+it('discards snapshot search and any previous selection after focus leaves or the source expires', async () =>
+  withSourceSearch(async () => {
+    await displaySnapshot();
+    const code = container.querySelector<HTMLElement>('.source-snapshot .file-viewer-code')!;
+    const cell = code.querySelector('[data-line="2"] .file-viewer-text')!;
+    const selection = document.getSelection()!;
+    selection.selectAllChildren(cell);
+    expect(selection.toString()).toBe('two');
+    await localKey(code, 'f', { ctrlKey: true, code: 'KeyF' });
+    await localInput(snapshotField(), 'two');
+    const field = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    field.focus();
+    selection.removeAllRanges();
+    snapshotField().focus();
+    await localKey(snapshotField(), 'Escape');
+    expect(selection.toString()).toBe('');
+    await activate('.source-snapshot .file-find-toggle');
+    const stale = snapshotField();
+    await localInput(stale, 'private needle');
+    await changeSource(snapPath);
+    expect(stale.isConnected).toBe(false);
+    await activate(link);
+    await activate('.file-keep-source');
+    expect(snapshotField()).toBeNull();
+    await activate('.source-snapshot .file-find-toggle');
+    expect(snapshotField().value).toBe('');
+    expect(JSON.stringify(localStorage)).not.toContain('private needle');
+    expect(bridge.read).toHaveBeenCalledTimes(2);
+  }));
+
 it('keeps a read-only source snapshot beside the draft and only reads the current file again on request', async () => {
   writeWorkspaceDockTab('review');
   await displaySnapshot(false);

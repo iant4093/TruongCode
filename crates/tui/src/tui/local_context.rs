@@ -317,6 +317,7 @@ impl AppState {
             "/paste-image",
             "/approvals",
             "/update",
+            "/terminal",
             "/undo turn",
             "/redo turn",
         ]
@@ -327,6 +328,7 @@ impl AppState {
         });
         if !(prefix
             || command(&text)
+            || crate::tui::terminal_commands::command(&text)
             || self.native_prompt_command(&text).is_some()
             || text.split_whitespace().next() == Some("/attach"))
             || text != "/" && !prior.is_some_and(|prev| prev.continues(self))

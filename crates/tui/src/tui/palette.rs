@@ -14,6 +14,7 @@ use super::{
     input::TranscriptMotion,
     queue::QueueAction,
     state::{AppState, Effect, Overlay, RelativeSession, TabAction},
+    terminal_commands::{Control, Request as TerminalRequest},
     workspace::WorkspaceList,
 };
 
@@ -24,6 +25,7 @@ pub(super) const INVALID: &str = "Use one line of up to 128 characters.";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Native(Builtin),
+    Terminal(Control),
     GitDiff(ReviewSource),
     Custom(usize),
     Setting(usize),
@@ -107,6 +109,7 @@ impl Row {
             Detach => ("Remove an attachment", "Prompt", ""),
             Media => ("Browse attachments", "Prompt", "Ctrl+X I"),
             Jobs => ("Inspect background shell jobs", "Session", ""),
+            Terminal => ("Toggle interactive terminal", "Workspace", "Ctrl+X ;"),
             Workers => ("Browse worker activity", "Session", ""),
             Diff => ("Review live file changes and saved edits", "Session", ""),
             Todos => ("Review session tasks", "Session", ""),
@@ -185,6 +188,8 @@ impl Row {
             Action::Native(Builtin::Connect) => "provider.connect",
             Action::Native(Builtin::Diagnostics) => "diagnostics.list",
             Action::Native(Builtin::Jobs) => "jobs.list",
+            Action::Native(Builtin::Terminal) => "terminal.toggle",
+            Action::Terminal(control) => control.id(),
             Action::Native(Builtin::Todos) => "todos.list",
             Action::Native(Builtin::Highlights) => "highlights.list",
             Action::Native(Builtin::Lineage) => "session.lineage",
@@ -225,6 +230,11 @@ impl Row {
             };
         }
         if !self.command.is_empty() && self.command.eq_ignore_ascii_case(canonical) {
+            return Some(10_000);
+        }
+        if matches!(self.action, Action::Native(Terminal) if query == "terminal.toggle")
+            || matches!(self.action, Action::Terminal(control) if query == control.id())
+        {
             return Some(10_000);
         }
         let query = if matches!(self.action, Action::Setting(_)) {
@@ -288,6 +298,11 @@ impl Row {
         }
         if self.action == Action::Native(Update) && !state.allow_approvals() {
             return Some(super::app::update::IDLE);
+        }
+        if matches!(self.action, Action::Native(Terminal) | Action::Terminal(_))
+            && !state.terminal_available()
+        {
+            return Some(super::terminal_commands::IDLE);
         }
         if self.action == Action::Native(Approvals) && !state.allow_approvals() {
             return Some(super::app::approvals::IDLE);
@@ -397,6 +412,9 @@ impl Row {
                 return Some("Commands changed. Reopen the palette.");
             }
             Action::Native(Todos | Highlights) if self.command.is_empty() => {}
+            Action::Terminal(_) if !state.terminal_command_present() => {
+                return Some("Commands changed. Reopen the palette.");
+            }
             Action::Native(expected)
                 if !state
                     .commands
@@ -455,6 +473,12 @@ impl Row {
             Action::Native(Builtin::Jobs) => {
                 "Review this chat's background shells without sending the draft."
             }
+            Action::Native(Builtin::Terminal) => {
+                "Keep your draft. F2 lists shells, F3 docks or focuses and F12 hides."
+            }
+            Action::Terminal(Control::List) => "Choose a terminal in this chat and keep your draft.",
+            Action::Terminal(Control::Hide) => "Hide the pane and leave the shell running.",
+            Action::Terminal(Control::New) => "Review the shell and folder before opening a new terminal.",
             Action::Native(Builtin::Export) => {
                 "Choose a format and review the full path before saving."
             }
@@ -564,6 +588,18 @@ impl AppState {
         };
         for (index, entry) in self.commands.iter().enumerate() {
             match entry.kind {
+                SlashCommandKind::Builtin(Builtin::Terminal) => {
+                    add(Row::native(Builtin::Terminal));
+                    for (control, title) in [
+                        (Control::List, "Select terminal"),
+                        (Control::Hide, "Hide terminal"),
+                        (Control::New, "New terminal"),
+                    ] {
+                        let mut row = Row::new(Action::Terminal(control), title, "Workspace", "");
+                        row.command = format!("terminal {}", control.verb());
+                        add(row);
+                    }
+                }
                 SlashCommandKind::Builtin(Builtin::Diff) => {
                     add(Row::native(Builtin::Diff));
                     for (source, title, command) in [
@@ -929,6 +965,7 @@ impl AppState {
             Variants => return vec![Effect::OpenVariants],
             Media => return self.request_media(false),
             Jobs => return self.request_jobs(false),
+            Terminal => return self.request_terminal(TerminalRequest::Toggle),
             Workers => return self.request_workers(false),
             Diff => return self.request_diff(false),
             Export => return self.request_export(false),
@@ -1054,6 +1091,9 @@ impl AppState {
         match row.action {
             Action::GitDiff(source) => return self.request_diff_source(false, source),
             Action::Native(native) => return self.run_native(native),
+            Action::Terminal(control) => {
+                return self.request_terminal(TerminalRequest::Control(control))
+            }
             Action::Debug(target) => return self.open_debug(target, false),
             Action::Setting(selected) => self.overlay = Overlay::Transcript { selected },
             Action::Locate(id) if literal.is_some() => {

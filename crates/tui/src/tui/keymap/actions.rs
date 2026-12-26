@@ -5,6 +5,7 @@ use crate::tui::{
     input::TranscriptMotion,
     state::RelativeSession,
     state::{AppState, Effect, NoticeKind, TabAction},
+    terminal_commands::{Control, Request as TerminalRequest},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
@@ -176,6 +177,13 @@ impl AppState {
             Connect => return self.shortcut_picker(B::Connect),
             Diagnostics => return self.shortcut_picker(B::Diagnostics),
             Jobs => return self.shortcut_picker(B::Jobs),
+            Terminal => return self.shortcut_picker(B::Terminal),
+            SelectTerminal => {
+                return self.request_terminal(TerminalRequest::Control(Control::List))
+            }
+            HideTerminal => return self.request_terminal(TerminalRequest::Control(Control::Hide)),
+            NewTerminal => return self.request_terminal(TerminalRequest::Control(Control::New)),
+            FocusTerminal => return self.request_terminal(TerminalRequest::Focus),
             Todos => return self.shortcut_picker(B::Todos),
             Highlights => return self.shortcut_picker(B::Highlights),
             Lineage => return self.shortcut_picker(B::Lineage),

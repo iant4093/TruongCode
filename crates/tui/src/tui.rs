@@ -70,6 +70,7 @@ mod saved_search;
 pub mod sessions;
 pub mod state;
 pub mod terminal;
+mod terminal_pane;
 pub mod theme;
 pub mod workspace;
 
@@ -118,6 +119,7 @@ mod queue;
 mod sidebar;
 mod stats;
 mod tabs;
+mod terminal_commands;
 mod thumbnail;
 mod todos;
 mod tool_output;

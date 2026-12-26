@@ -12,6 +12,7 @@ use opencode_core::{
     image::{MAX_ENCODED_TOOL_IMAGE_LEN, MAX_TOOL_RESULT_IMAGES},
 };
 use opencode_storage::session_media::VisibleImage;
+use ratatui::layout::{Rect, Size};
 use uuid::Uuid;
 
 use super::{
@@ -266,6 +267,35 @@ struct Removal {
     original: Arc<UserAttachment>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Panel {
+    Details,
+    Keys,
+}
+
+impl Panel {
+    fn shortcut(key: KeyEvent) -> Option<Self> {
+        if key.kind != KeyEventKind::Press || !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+            return None;
+        }
+        match key.code {
+            KeyCode::Char('i' | 'I') => Some(Self::Details),
+            KeyCode::Char('?') => Some(Self::Keys),
+            KeyCode::Char('/') if key.modifiers == KeyModifiers::SHIFT => Some(Self::Keys),
+            _ => None,
+        }
+    }
+}
+
+/// Only the last visible page can scroll. No labels, pixels or payloads.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct PanelFrame {
+    pub(super) screen: Size,
+    pub(super) dialog: Rect,
+    pub(super) page: usize,
+    pub(super) last: usize,
+}
+
 /// Modal metadata is safe to clone. Never expose the current pixels or
 /// staged file snapshot via the normal diagnostics for TUI state.
 #[derive(Clone, PartialEq)]
@@ -278,6 +308,9 @@ pub struct MediaViewer {
     pub(super) preview: Preview,
     pub(super) view: ImageView,
     pub(super) pointer: pointer::Pointer,
+    pub(super) panel: Option<Panel>,
+    pub(super) panel_top: usize,
+    pub(super) frame: Option<PanelFrame>,
     removing: Option<Removal>,
     pub(super) confirmation_visible: bool,
 }
@@ -291,6 +324,37 @@ impl fmt::Debug for MediaViewer {
 }
 
 impl MediaViewer {
+    pub(super) fn invalidate_frame(&mut self) {
+        self.frame = None;
+        self.view.painted = None;
+        self.pointer.clear();
+        self.cancel_remove();
+    }
+
+    fn show_panel(&mut self, panel: Option<Panel>) {
+        self.invalidate_frame();
+        self.panel = panel;
+        self.panel_top = 0;
+    }
+
+    fn scroll_panel(&mut self, key: KeyCode) -> bool {
+        let Some(frame) = self.frame else {
+            return false;
+        };
+        let before = self.panel_top;
+        self.panel_top = match key {
+            KeyCode::Home => 0,
+            KeyCode::End => frame.last,
+            KeyCode::Up => before.saturating_sub(1),
+            KeyCode::Down => before.saturating_add(1),
+            KeyCode::PageUp => before.saturating_sub(frame.page),
+            KeyCode::PageDown => before.saturating_add(frame.page),
+            _ => return false,
+        }
+        .min(frame.last);
+        self.panel_top != before
+    }
+
     pub(super) fn item(&self) -> Option<&Item> {
         self.rows.get(self.selected)
     }
@@ -300,6 +364,9 @@ impl MediaViewer {
     }
 
     pub(super) fn select(&mut self, index: usize) {
+        if self.panel.is_some() {
+            return;
+        }
         self.cancel_remove();
         if self.selected == index || index >= self.rows.len() {
             return;
@@ -308,6 +375,7 @@ impl MediaViewer {
         self.selection = Uuid::new_v4();
         self.preview = Preview::Pending;
         self.view = ImageView::default();
+        self.frame = None;
         self.pointer.clear();
     }
 
@@ -454,6 +522,9 @@ impl AppState {
             preview,
             view: ImageView::default(),
             pointer: pointer::Pointer::default(),
+            panel: None,
+            panel_top: 0,
+            frame: None,
             removing: None,
             confirmation_visible: false,
         });
@@ -570,11 +641,13 @@ impl AppState {
             menu.selection = Uuid::new_v4();
             menu.preview = Preview::Pending;
             menu.view = ImageView::default();
+            menu.frame = None;
             menu.pointer.clear();
         }
     }
 
     pub(super) fn handle_media_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let available = self.media_visible();
         let Overlay::Media(menu) = &mut self.overlay else {
             return Vec::new();
         };
@@ -582,7 +655,24 @@ impl AppState {
         let plain = key.modifiers.is_empty();
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
         let press = key.kind == KeyEventKind::Press;
-        if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+        let cancel = ctrl && matches!(key.code, KeyCode::Char('c' | 'C'));
+        if let Some(panel) = Panel::shortcut(key).filter(|_| !menu.removing()) {
+            if available && menu.frame.is_some() {
+                menu.show_panel((menu.panel != Some(panel)).then_some(panel));
+                self.suppress_repeat = true;
+            }
+        } else if menu.panel.is_some() {
+            if press
+                && (cancel
+                    || (plain
+                        && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'))))
+            {
+                menu.show_panel(None);
+                self.suppress_repeat = true;
+            } else if plain && available {
+                menu.scroll_panel(key.code);
+            }
+        } else if cancel {
             self.close_media();
         } else if (plain && key.code == KeyCode::Delete)
             || (ctrl && matches!(key.code, KeyCode::Char('d' | 'D')))

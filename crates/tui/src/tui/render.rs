@@ -136,6 +136,12 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    if state.terminals.exclusive(frame.area()) {
+        state.terminals.paint(frame, state.monochrome());
+        super::theme::colors::finish(frame, state.monochrome());
+        state.debug.painted(start.elapsed());
+        return;
+    }
     if matches!(state.overlay, Overlay::Navigation { .. }) {
         if let Some(page) = &mut state.navigation_page {
             page.reset();
@@ -399,6 +405,9 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
         }
     } else {
         draw_chat(frame, state, prior_question, prior_latest);
+        if state.terminals.visible() {
+            state.terminals.paint(frame, state.monochrome());
+        }
         if let Some(picker) = &mut state.tabs.picker {
             picker.keep_press(prior_picker);
             if picker.workspace_press.is_some() {
@@ -424,7 +433,7 @@ fn draw_chat(
 ) {
     state.prepare_permission_frame();
     // A very small viewport falls back to a borderless prompt at full width.
-    let area = frame.area();
+    let area = state.terminals.chat_area(frame.area());
     state.check_lookup_screen(area.as_size());
     let borderless = area.width < 4
         || (!compact_prompt(state) && area.height < 4 + u16::from(show_footer(state)));
@@ -669,8 +678,10 @@ fn draw_chat(
             && state.pending_question.is_none()
             && state.pending_secret.is_none();
         menu.confirmation_visible = menu.removing() && visible;
-        menu.view.painted = (visible && matches!(menu.preview, super::media::Preview::Ready(_)))
-            .then(|| media::preview_area(frame.area()).as_size());
+        menu.view.painted = (visible
+            && menu.panel.is_none()
+            && matches!(menu.preview, super::media::Preview::Ready(_)))
+        .then(|| media::preview_area(frame.area()).as_size());
     }
     let steer = state.queue_source();
     let append = state.queue_merge_frame(frame.area().as_size());
@@ -709,7 +720,11 @@ fn draw_chat(
     }
     state.question_page = prior_question;
     let (viewport, modals) = draw_frame(frame, state, true);
-    if matches!(state.overlay, Overlay::Media(_)) {
+    if let Overlay::Media(menu) = &mut state.overlay {
+        menu.frame = modals.media;
+        if let Some(frame) = menu.frame {
+            menu.panel_top = menu.panel_top.min(frame.last);
+        }
         let area = frame.area();
         let stage = media::preview_area(area);
         state.paint_media_pointer(area.as_size(), media::browser_area(area), stage, || {
@@ -870,6 +885,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    media: Option<super::media::PanelFrame>,
     question: Option<QuestionPage>,
     question_pointer: QuestionPointer,
     steer_visible: bool,
@@ -898,7 +914,11 @@ fn draw_frame(
     interactive: bool,
 ) -> (Option<Viewport>, ModalLayout) {
     let theme = Theme::default();
-    let area = frame.area();
+    let area = if interactive {
+        state.terminals.chat_area(frame.area())
+    } else {
+        frame.area()
+    };
     if area.width == 0 || area.height == 0 {
         return (None, ModalLayout::default());
     }
@@ -913,6 +933,7 @@ fn draw_frame(
         return (
             None,
             ModalLayout {
+                media: None,
                 question: None,
                 question_pointer: Default::default(),
                 steer_visible: false,
@@ -2631,6 +2652,7 @@ fn render_composer(
     }
     let compact = compact_prompt(state);
     let focused = (!state.busy || !state.composer.is_empty())
+        && !state.terminals.focused()
         && state.overlay.is_none()
         && state.pending_permission.is_none()
         && state.pending_question.is_none()
@@ -3451,11 +3473,17 @@ fn footer_with_hint(
             }
         }
         Overlay::Media(menu) => {
-            if menu.removing() {
+            if menu.panel.is_some() {
+                add_key_hint(&mut spans, "Esc", "back", theme);
+                add_key_hint(&mut spans, "I", "details", theme);
+                add_key_hint(&mut spans, "?", "controls", theme);
+            } else if menu.removing() {
                 add_key_hint(&mut spans, "Del", "confirm removal", theme);
                 add_key_hint(&mut spans, "Esc", "keep", theme);
             } else {
                 add_key_hint(&mut spans, "← →", "previous / next", theme);
+                add_key_hint(&mut spans, "I", "details", theme);
+                add_key_hint(&mut spans, "?", "controls", theme);
                 if menu
                     .item()
                     .is_some_and(|item| matches!(item.source, super::media::Source::Staged(_)))
@@ -4472,6 +4500,7 @@ fn render_modal_overlays(
     let mut navigation = None;
     let mut agent_page = None;
     let mut painted_skill = None;
+    let mut media = None;
     let mut tab_picker = None;
     let mut local_session = None;
     let mut saved_ready = false;
@@ -4515,7 +4544,7 @@ fn render_modal_overlays(
         Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => {
-            media::render_browser(frame, area, menu, theme, state.view.mouse_capture)
+            media = media::render_browser(frame, area, menu, theme, state);
         }
         Overlay::Jobs(menu) => jobs::draw(frame, area, menu, theme),
         Overlay::Workers(menu) => workers::draw(frame, area, menu, theme),
@@ -4612,6 +4641,7 @@ fn render_modal_overlays(
     let mut question_pointer = QuestionPointer::default();
     let question = render_question_modal(frame, area, state, theme, &mut question_pointer);
     ModalLayout {
+        media,
         question,
         question_pointer,
         steer_visible: false,

@@ -44,6 +44,94 @@ async fn finish_preview(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn details_and_controls_show_only_admitted_metadata_and_keep_the_selected_preview() {
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.mouse_capture = true;
+    let path = fixture.workspace.join("grid.png");
+    let bytes = png(384, 256);
+    std::fs::write(&path, &bytes).unwrap();
+    host.state.pending_files.append(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    fixture.write_workspace_file("keep.pdf", "%PDF-1.7\nHIDDEN_PAYLOAD\n%%EOF");
+    host.state
+        .pending_files
+        .append(&fixture.workspace.join("keep.pdf"))
+        .unwrap();
+    host.state.composer.set_text("unsent draft");
+    workspace_shortcut(&mut host, 'i').await;
+    finish_preview(&mut host).await;
+    display(&mut host, 100, 26);
+    host_key_plain(&mut host, KeyCode::Char('+')).await;
+    let zoomed = display(&mut host, 100, 26);
+    let Overlay::Media(menu) = &host.state.overlay else {
+        panic!()
+    };
+    let Preview::Ready(original) = &menu.preview else {
+        panic!()
+    };
+    let (original, selection) = (original.clone(), menu.selection);
+    host_key_plain(&mut host, KeyCode::Char('i')).await;
+    let details = display(&mut host, 100, 26);
+    for text in [
+        "Attachment details",
+        "grid.png",
+        "image/png",
+        "384×256",
+        "96×64",
+        "Zoom 150%",
+    ] {
+        assert!(details.contains(text), "missing {text}");
+    }
+    assert!(details.contains(&format!("{} bytes", bytes.len())));
+    assert!(!details.contains('▀') && !details.contains("iVBOR") && !details.contains("keep.pdf"));
+    assert!(!details.contains(fixture.workspace.to_string_lossy().as_ref()));
+    for key in [
+        KeyCode::Right,
+        KeyCode::Left,
+        KeyCode::Char(']'),
+        KeyCode::Delete,
+        KeyCode::Char('-'),
+    ] {
+        host_key_plain(&mut host, key).await;
+        assert_eq!(display(&mut host, 100, 26), details);
+    }
+    host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert_eq!(display(&mut host, 100, 26), details);
+    host_key(&mut host, KeyCode::Char('/'), KeyModifiers::SHIFT).await;
+    let controls = display(&mut host, 44, 10);
+    assert!(controls.contains("Viewer controls") && controls.contains("Previous"));
+    host_key_plain(&mut host, KeyCode::End).await;
+    let end = display(&mut host, 44, 10);
+    assert!(end.contains("Viewer controls") && !end.contains("Previous"));
+    host_key_plain(&mut host, KeyCode::Home).await;
+    assert_eq!(display(&mut host, 44, 10), controls);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(display(&mut host, 100, 26), zoomed);
+    let Overlay::Media(menu) = &host.state.overlay else {
+        panic!()
+    };
+    assert_eq!(menu.selection, selection);
+    assert!(matches!(&menu.preview, Preview::Ready(now) if Arc::ptr_eq(now, &original)));
+    assert!(host.active_preview.is_none());
+    host_key_plain(&mut host, KeyCode::Right).await;
+    display(&mut host, 100, 26);
+    host_key_plain(&mut host, KeyCode::Char('i')).await;
+    let pdf = display(&mut host, 100, 26);
+    assert!(pdf.contains("Attachment details") && pdf.contains("application/pdf"));
+    assert!(!pdf.contains("96×64") && !pdf.contains("HIDDEN_PAYLOAD"));
+    host_key_plain(&mut host, KeyCode::Char('i')).await;
+    assert!(display(&mut host, 100, 26).contains("PDF document"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.text(), "unsent draft");
+    assert_eq!(host.state.pending_files.iter().len(), 2);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
 async fn image_view_controls_reuse_approved_pixels_and_clear_when_changing_items() {
     let _media = MEDIA_TEST.lock().await;
     let endpoint = MockAnthropic::start().await;
@@ -1223,6 +1311,87 @@ mod thumbnail_click {
             host.handle_background(event).await;
         }
         frame(host)
+    }
+
+    #[tokio::test]
+    async fn gallery_panel_keeps_scroll_and_confirmation_local_across_resize_and_focus() {
+        let _permit = MEDIA_TEST.lock().await;
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = true;
+        let path = fixture.workspace.join("metadata.png");
+        std::fs::write(&path, png(26, 12)).unwrap();
+        for _ in 0..2 {
+            host.state.pending_files.append(&path).unwrap();
+        }
+        workspace_shortcut(&mut host, 'i').await;
+        finish_preview(&mut host).await;
+        host_key_plain(&mut host, KeyCode::Delete).await;
+        assert!(display(&mut host, 90, 32).contains("Del again to detach"));
+        let old = press_key(&mut host.state, KeyCode::Delete).pop().unwrap();
+        host_key_plain(&mut host, KeyCode::Char('?')).await;
+        host.execute_effect(old).await;
+        let screen = display(&mut host, 90, 32);
+        assert!(!screen.contains("Viewer controls") && !screen.contains("Del again"));
+        let Overlay::Media(menu) = &host.state.overlay else {
+            panic!()
+        };
+        let selection = menu.selection;
+        host.handle_terminal_event(mouse(Down(Left), (40, 15)))
+            .await;
+        host_key_plain(&mut host, KeyCode::Char('?')).await;
+        let start = display(&mut host, 44, 10);
+        assert!(start.contains("Previous item"));
+        let wheel = mouse(MouseEventKind::ScrollDown, (20, 6));
+        assert!(host.handle_terminal_event(wheel.clone()).await);
+        let next = display(&mut host, 44, 10);
+        assert!(!next.contains("Previous item") && next.contains("Next item"));
+        host.handle_terminal_event(Event::Resize(45, 11)).await;
+        assert!(!host.handle_terminal_event(wheel.clone()).await);
+        assert_eq!(display(&mut host, 44, 10), next);
+        assert!(!host.handle_terminal_event(mouse(Drag(Left), (21, 6))).await);
+        assert!(
+            !host
+                .handle_terminal_event(mouse(MouseEventKind::ScrollDown, (0, 0)))
+                .await
+        );
+        host_key_plain(&mut host, KeyCode::PageDown).await;
+        assert!(!display(&mut host, 44, 10).contains("Next item"));
+        host_key_plain(&mut host, KeyCode::PageUp).await;
+        assert_eq!(display(&mut host, 44, 10), next);
+        host_key_plain(&mut host, KeyCode::Char('I')).await;
+        assert!(display(&mut host, 90, 32).contains("Attachment details"));
+        host.handle_terminal_event(Event::FocusLost).await;
+        let blur = display(&mut host, 90, 32);
+        assert!(!blur.contains("26×12") && !blur.contains("image/png"));
+        assert!(!host.handle_terminal_event(wheel).await);
+        host.handle_terminal_event(Event::FocusGained).await;
+        let small = display(&mut host, 43, 9);
+        assert!(!small.contains("26×12") && !small.contains("image/png"));
+        assert!(display(&mut host, 90, 32).contains("26×12"));
+        let repeat =
+            KeyEvent::new_with_kind(KeyCode::Char('i'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert!(host.state.handle_key(repeat, Instant::now()).is_empty());
+        assert!(display(&mut host, 90, 32).contains("Attachment details"));
+        let Overlay::Media(menu) = &host.state.overlay else {
+            panic!()
+        };
+        assert_eq!(menu.selection, selection);
+        assert!(!menu.removing());
+        assert!(host.active_preview.is_none());
+        let approval = PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id: host.session_id,
+            action: PermissionAction::Read,
+            target: "example".into(),
+            description: None,
+        };
+        host.state.present_permission(approval);
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.pending_files.iter().len(), 2);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
     }
 
     #[tokio::test]

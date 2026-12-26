@@ -246,6 +246,8 @@ pub enum BuiltinCommand {
     Secret,
     /// Review the active chat's background shell jobs.
     Jobs,
+    /// Open the active chat's interactive terminal.
+    Terminal,
     /// Browse workers in this chat without exposing their transcripts.
     Workers,
     /// Inspect verified file changes from this terminal's current chat.
@@ -276,7 +278,7 @@ pub enum BuiltinCommand {
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 57] = [
+    pub const ALL: [BuiltinCommand; 58] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -334,6 +336,7 @@ impl BuiltinCommand {
         BuiltinCommand::Approvals,
         BuiltinCommand::Update,
         BuiltinCommand::Highlights,
+        BuiltinCommand::Terminal,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -419,6 +422,7 @@ impl BuiltinCommand {
             BuiltinCommand::Queue => "queue",
             BuiltinCommand::Media => "media",
             BuiltinCommand::Jobs => "jobs",
+            BuiltinCommand::Terminal => "terminal",
             BuiltinCommand::Workers => "workers",
             BuiltinCommand::Diff => "diff",
             BuiltinCommand::Todos => "todos",
@@ -483,6 +487,7 @@ impl BuiltinCommand {
             BuiltinCommand::Queue => "Pause and edit waiting prompts · Ctrl+X Q",
             BuiltinCommand::Media => "Browse attachments · Ctrl+X I",
             BuiltinCommand::Jobs => "Inspect or stop this chat's background shells",
+            BuiltinCommand::Terminal => "New terminal · list, hide, close, 1-4 or shell name",
             BuiltinCommand::Workers => "Browse this chat's active and inactive workers",
             BuiltinCommand::Diff => "Chat edits · /diff worktree or /diff branch for Git",
             BuiltinCommand::Todos => "Review tasks and progress in this chat",
@@ -657,6 +662,7 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
                         | BuiltinCommand::Handoffs
                         | BuiltinCommand::Approvals
                         | BuiltinCommand::Update
+                        | BuiltinCommand::Terminal
                         | BuiltinCommand::Aside
                         | BuiltinCommand::Goal
                         | BuiltinCommand::Context
@@ -717,6 +723,7 @@ pub fn collect_tui_commands(commands: &BTreeMap<String, CommandDefinition>) -> V
                                     | BuiltinCommand::Handoffs
                                     | BuiltinCommand::Approvals
                                     | BuiltinCommand::Update
+                                    | BuiltinCommand::Terminal
                                     | BuiltinCommand::Aside
                                     | BuiltinCommand::Goal
                                     | BuiltinCommand::Context
@@ -1823,7 +1830,8 @@ mod tests {
                 "init",
                 "approvals",
                 "update",
-                "highlights"
+                "highlights",
+                "terminal"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1847,7 +1855,16 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 56);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 57);
+        assert_eq!(
+            filter_slash_commands(&palette, "terminal").first(),
+            Some(&56)
+        );
+        assert_eq!(
+            palette[56].kind,
+            SlashCommandKind::Builtin(BuiltinCommand::Terminal)
+        );
+        assert!(builtin_commands().iter().all(|cmd| cmd.name != "terminal"));
         assert_eq!(
             filter_slash_commands(&palette, "highlights").first(),
             Some(&55)
