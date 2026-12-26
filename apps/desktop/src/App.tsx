@@ -132,6 +132,7 @@ import {
   openSessionAnywhere,
   moveSession,
   openWorkspace,
+  workspaceFileLocations,
   pendingQuestions,
   pendingSecretRequests,
   pickSessionExportPath,
@@ -23507,6 +23508,7 @@ export function App() {
               initialEndLine={state.fileViewerEndLine}
               initialHeading={state.fileViewerHeading?.file ? state.fileViewerHeading.heading : undefined}
               currentFile={currentFileLink}
+              findLocations={workspaceFileLocations}
               onOpenDefinition={({ file, line, column }) => {
                 if (!currentFileLink() || editingSourceComment()) return;
                 void loadFileViewer(file.path, line, undefined, { preview: file, column });

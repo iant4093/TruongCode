@@ -65,7 +65,7 @@ struct Selection {
 pub(super) struct Review {
     selection: Arc<Selection>,
     ticket: Uuid,
-    issued: Instant,
+    expires: Instant,
     file: Arc<Identity>,
     digest: blake3::Hash,
 }
@@ -79,7 +79,7 @@ struct Identity {
 
 impl Review {
     pub(super) fn current(&self, state: &Inner) -> bool {
-        self.issued.elapsed() < TTL && self.selection.current(state)
+        Instant::now() < self.expires && self.selection.current(state)
     }
 }
 
@@ -371,7 +371,7 @@ impl AppRuntime {
         state.mention_context = Some(Review {
             ticket: preview.ticket,
             selection,
-            issued: Instant::now(),
+            expires: Instant::now().checked_add(TTL).ok_or(STALE)?,
             file: identity,
             digest,
         });
@@ -399,7 +399,7 @@ impl AppRuntime {
             review
         };
         let (digest, file) = review.selection.read(self, review.file.clone()).await?;
-        if digest != review.digest || review.issued.elapsed() >= TTL {
+        if digest != review.digest || Instant::now() >= review.expires {
             return Err(STALE.into());
         }
         Ok(file)

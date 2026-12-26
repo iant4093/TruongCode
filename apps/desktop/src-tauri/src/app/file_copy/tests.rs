@@ -196,11 +196,15 @@ async fn copy_expires_on_window_reload_chat_change_age_and_eviction() {
     let second = ticket().await;
     f.host.new_session().await.unwrap();
     assert!(f.lookup(second).await.is_err());
+    let before_issue = Instant::now();
     let third = ticket().await;
     {
         let mut state = f.host.inner.lock().await;
         let latest = Arc::get_mut(state.copies.0.back_mut().unwrap()).unwrap();
-        latest.issued -= LIFETIME;
+        // A fresh Windows VM can have less uptime than the lifetime.
+        assert!(latest.expires >= before_issue + LIFETIME);
+        assert!(latest.expires <= Instant::now() + LIFETIME);
+        latest.expires = Instant::now();
     }
     assert!(f.lookup(third).await.is_err());
     let first = ticket().await;
@@ -379,22 +383,39 @@ async fn save_refuses_unsafe_native_names_and_linked_parents() {
         .await
         .copy_ticket
         .unwrap();
+    // Windows canonical paths use a verbatim prefix. Joining ".." to
+    // such a path would strip out the traversal before the picker even
+    // returned it. Assemble the original spelling with OsString instead.
+    let raw = |segment: &str| {
+        let mut path = dir.as_os_str().to_os_string();
+        for component in ["child", segment, "file.txt"] {
+            path.push(std::path::MAIN_SEPARATOR_STR);
+            path.push(component);
+        }
+        let path = PathBuf::from(path);
+        assert!(path
+            .to_str()
+            .unwrap()
+            .split(std::path::MAIN_SEPARATOR)
+            .any(|s| s == segment));
+        assert!(crate::attachments::recording::check_spelling(&path).is_err());
+        path
+    };
+    fs::create_dir(dir.join("child")).unwrap();
     for choice in [
         PathBuf::from("relative.txt"),
         dir.join("copy.exe"),
         dir.join(".hidden.txt"),
         dir.join("secret.txt"),
-        dir.join("child").join("..").join("file.txt"),
+        raw(".."),
+        raw("."),
         dir.join("missing/new.txt"),
     ] {
-        assert_eq!(
-            f.host
-                .save_copy(ticket, move |_, _| Ok(Some(choice)))
-                .await
-                .unwrap_err(),
-            INVALID
-        );
+        let picked = choice.clone();
+        let result = f.host.save_copy(ticket, move |_, _| Ok(Some(picked))).await;
+        assert_eq!(result, Err(INVALID.to_owned()), "picker choice {choice:?}");
     }
+    fs::remove_dir(dir.join("child")).unwrap();
     #[cfg(unix)]
     {
         let out = dir.join("alias");

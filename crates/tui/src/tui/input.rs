@@ -203,8 +203,8 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Super+Alt+[ / ]", "Previous or next prompt in enhanced terminals"),
     ("Alt+PgUp / PgDn", "Previous or next message"),
     ("Ctrl+Home / End", "First message or follow latest"),
-    ("?", "Open this help (empty composer)"),
-    ("F1", "Open offline help · /help or /docs"),
+    ("Home / End", "First / latest in workers with an empty draft"),
+    ("?", "Offline help on empty draft · also F1, /help or /docs"),
     ("/mcps", "Tab prompts · Ctrl+D diagnose · /server:prompt [arguments]"),
     ("/todos", "Review the working plan and task progress"),
     ("/review [worktree|branch]", "Inspect Git changes · m mark one file · A draft a review"),
@@ -1096,6 +1096,10 @@ impl AppState {
         }
 
         // 10. Editing, history, tool-card selection and scrolling.
+        let worker_navigation = self.worker_parent.is_some()
+            && self.composer.is_empty()
+            && self.overlay.is_none()
+            && key.modifiers.is_empty();
         match key.code {
             KeyCode::Char(ch) if !alt => {
                 if self.composer.is_empty() {
@@ -1138,6 +1142,8 @@ impl AppState {
                 self.composer.move_right();
                 self.refresh_completion_overlay();
             }
+            KeyCode::Home if worker_navigation => TranscriptMotion::First.apply(self),
+            KeyCode::End if worker_navigation => TranscriptMotion::Latest.apply(self),
             KeyCode::Home => {
                 self.composer.home();
                 self.refresh_completion_overlay();
@@ -3295,6 +3301,32 @@ mod tests {
         state.handle_key(press(KeyCode::Home), now);
         assert_eq!(state.help_scroll.offset, 0);
         assert_eq!(state.scroll_back, 0);
+    }
+
+    #[test]
+    fn worker_home_and_end_leave_parent_input_and_modified_keys_alone() {
+        let mut state = state();
+        let now = Instant::now();
+        state
+            .transcript
+            .push(crate::tui::state::TranscriptEntry::User {
+                text: "earlier".into(),
+            });
+        state.handle_key(press(KeyCode::Home), now);
+        assert!(state.follow_latest);
+        state.worker_parent = Some(Uuid::new_v4());
+        state.handle_key(press_mod(KeyCode::Home, KeyModifiers::SHIFT), now);
+        assert!(state.follow_latest);
+        let mut release = press(KeyCode::Home);
+        release.kind = KeyEventKind::Release;
+        state.handle_key(release, now);
+        assert!(state.follow_latest);
+        state.handle_key(press(KeyCode::Home), now);
+        assert_eq!(state.pending_jump, Some(0));
+        state.handle_key(press_mod(KeyCode::End, KeyModifiers::SHIFT), now);
+        assert!(!state.follow_latest);
+        state.handle_key(press(KeyCode::End), now);
+        assert!(state.follow_latest);
     }
 
     #[test]

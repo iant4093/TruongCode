@@ -213,8 +213,12 @@ it.each(['allow', 'deny', 'unrelated'])(
   },
 );
 
-it.each(['approved', 'denied', 'unrelated'])(
-  'reviews definitions with separate source and target Read prompts and opens by id (%s)', async mode => {
+it.each((['definition', 'implementation', 'references'] as const).flatMap(kind =>
+  ['approved', 'denied', 'unrelated'].map(mode => ({ kind, mode })),
+))(
+  'reviews $kind with separate source and target Read prompts and opens by id ($mode)', async ({ kind, mode }) => {
+    const command = kind === 'definition' ? 'workspace_file_definitions' : 'workspace_file_locations';
+    const singular = kind === 'references' ? 'reference' : kind;
     const ticket = '33333333-3333-4333-8333-333333333333';
     const id = '55555555-5555-4555-8555-555555555555';
     const path = 'src/lines.rs';
@@ -223,7 +227,7 @@ it.each(['approved', 'denied', 'unrelated'])(
     let finish!: () => void;
     let acknowledge!: () => void;
     bridge.invoke.mockImplementation((name, args) => {
-      if (name === 'workspace_file_definitions') return new Promise(resolve => {
+      if (name === command) return new Promise(resolve => {
         finish = () => resolve({ locations: mode === 'denied' ? [] : [location], truncated: mode === 'denied' });
       });
       if (name === 'open_workspace_definition') return Promise.resolve({
@@ -243,20 +247,25 @@ it.each(['approved', 'denied', 'unrelated'])(
     await mount('[Source](src/lines.rs#L2)');
     await activate(link);
     await activate('.file-definition-toggle');
+    if (kind !== 'definition') await activate('[data-lookup-kind="' + kind + '"]');
     expect(calls('workspace_file_definitions')).toHaveLength(0);
+    expect(calls('workspace_file_locations')).toHaveLength(0);
     expect(container.querySelector<HTMLInputElement>('.file-definition input')?.value).toBe('2:1');
     await activate('.file-definition .button-primary');
-    const [lookup] = calls('workspace_file_definitions');
+    const [lookup] = calls(command);
+    expect(calls('workspace_file_definitions')).toHaveLength(kind === 'definition' ? 1 : 0);
+    expect(calls('workspace_file_locations')).toHaveLength(kind === 'definition' ? 0 : 1);
     expect(lookup).toEqual({
-      path, expectedWorkspace: '/work/demo', ticket, line: 2, column: 1,
+      path, expectedWorkspace: '/work/demo', ticket,
+      ...(kind === 'definition' ? { line: 2, column: 1 } : { query: { kind, line: 2, column: 1 } }),
       request: { consumer: expect.any(String), sequence: 1 },
     });
     for (const target of [false, true]) {
       const request = {
         id: target ? 'definition-destination' : 'definition-source', action: 'read', session_id: SESSION_ID,
         target: '/work/demo/' + (target ? location.path : path),
-        description: !target ? 'Send the displayed source to its configured local language server to find definitions.' :
-          mode === 'unrelated' ? 'Read another file.' : 'Read a local definition returned by the configured language server.',
+        description: !target ? 'Send the displayed source to its configured local language server to find ' + singular + 's.' :
+          mode === 'unrelated' ? 'Read another file.' : 'Read a local ' + singular + ' returned by the configured language server.',
       } as const;
       await act(async () => bridge.agent?.({ payload: { type: 'permission_requested', request } }));
       expect(container.querySelector('.file-viewer-layer[inert]')).not.toBeNull();

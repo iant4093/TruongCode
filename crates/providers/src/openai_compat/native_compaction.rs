@@ -226,7 +226,12 @@ impl OpenAiCompatProvider {
                         MessagePart::Image { .. }
                         | MessagePart::Document { .. }
                         | MessagePart::Recording { .. } => true,
-                        MessagePart::ToolResult { images, .. } => !images.is_empty(),
+                        MessagePart::ToolResult {
+                            images,
+                            documents,
+                            recordings,
+                            ..
+                        } => !images.is_empty() || !documents.is_empty() || !recordings.is_empty(),
                         _ => false,
                     })
             })

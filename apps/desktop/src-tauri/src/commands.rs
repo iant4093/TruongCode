@@ -2273,6 +2273,24 @@ pub(crate) async fn workspace_file_definitions<R: tauri::Runtime>(
 }
 
 #[tauri::command]
+pub(crate) async fn workspace_file_locations<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    ticket: uuid::Uuid,
+    path: String,
+    expected_workspace: String,
+    query: crate::app::file_outline::LocationQuery,
+    request: crate::session_search::SearchRequest,
+) -> Result<crate::app::file_outline::DefinitionLocations, String> {
+    if webview.label() != "main" {
+        return Err("Open the file in the main window.".into());
+    }
+    state
+        .viewer_locations(ticket, &path, &expected_workspace, query, request)
+        .await
+}
+
+#[tauri::command]
 pub(crate) async fn open_workspace_definition<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     state: State<'_, Arc<AppRuntime>>,

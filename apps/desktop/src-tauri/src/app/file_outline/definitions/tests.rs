@@ -49,13 +49,20 @@ fn returned_names_must_also_be_valid_in_the_source_viewer() {
 #[test]
 fn only_published_unexpired_batches_can_open_files() {
     let mut batch = Batch {
+        operation: &DEFINITION,
         lifetime: watch::channel(()).0,
         ready: None,
         entries: HashMap::new(),
     };
     assert!(!batch.current());
-    batch.ready = Some(Instant::now());
+    // A newly booted Windows runner may have less uptime than MAX_AGE.
+    // Advance the observation time from publication instead of backdating it.
+    let ready = Instant::now();
+    let tick = Duration::from_millis(1);
+    batch.ready = Some(ready);
     assert!(batch.current());
-    batch.ready = Some(Instant::now() - MAX_AGE);
-    assert!(!batch.current());
+    assert!(batch.current_at(ready));
+    assert!(batch.current_at(ready + (MAX_AGE - tick)));
+    assert!(!batch.current_at(ready + MAX_AGE));
+    assert!(!batch.current_at(ready + MAX_AGE + tick));
 }

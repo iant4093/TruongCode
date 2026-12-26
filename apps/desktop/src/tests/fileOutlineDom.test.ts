@@ -6,6 +6,7 @@ import { selectedPoint } from '../lib/fileDefinition';
 import { FileViewer } from '../components/FileViewer';
 import {
   cancelWorkspaceFileSymbols, openWorkspaceDefinition, workspaceFileDefinitions, workspaceFileSymbols, workspaceFileStat, type FileSymbols, type WorkspaceFileContent,
+  type workspaceFileLocations,
 } from '../contract';
 
 vi.mock('../contract', async original => ({
@@ -201,8 +202,10 @@ describe('Go to definition', () => {
   const input = () => get('.file-definition input') as HTMLInputElement;
   const enter = vi.fn();
   const find = vi.mocked(workspaceFileDefinitions);
+  const locate = vi.fn<typeof workspaceFileLocations>();
   const open = vi.mocked(openWorkspaceDefinition);
   const props = { onOpenDefinition: enter };
+  const all = { ...props, findLocations: locate };
   const same = { id: 'aabbccdd-4455-4678-9393-777777777771', path, line: 2, column: 4 };
   const other = { ...same, id: 'aabbccdd-4455-4678-9393-777777777772', path: 'src/other.rs' };
   const result = { locations: [same, other], truncated: true };
@@ -220,6 +223,7 @@ describe('Go to definition', () => {
   };
   beforeEach(() => {
     find.mockReset().mockResolvedValue(result);
+    locate.mockReset().mockResolvedValue(result);
     open.mockReset().mockResolvedValue(opened);
     enter.mockReset();
   });
@@ -323,6 +327,128 @@ describe('Go to definition', () => {
     get(show)!.focus();
     await click(show);
     expect(input().value).toBe('3:1');
+    expect(enter).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['implementation', 'Implementations', { ctrlKey: true }],
+    ['references', 'References', { shiftKey: true }],
+  ] as const)('opens %s from Source without automatically searching or opening a result', async (kind, name, modifiers) => {
+    await draw(all);
+    expect(get(show)?.getAttribute('aria-keyshortcuts')).toBe('F12 Control+F12 Shift+F12');
+    get(show)!.focus();
+    expect(await key('F12', modifiers)).toBe(false);
+    const line = '[data-line="1"] button';
+    await click(line);
+    get(line)!.focus();
+    for (const other of [{ isComposing: true }, { metaKey: true }, { altKey: true }, { ctrlKey: true, shiftKey: true }]) {
+      expect(await key('F12', { ...modifiers, ...other })).toBe(false);
+    }
+    expect(await key('F12', { ...modifiers, repeat: true })).toBe(true);
+    expect(get('.file-definition')).toBeNull();
+    expect(await key('F12', modifiers)).toBe(true);
+    expect(document.activeElement).toBe(input());
+    expect(input().value).toBe('1:1');
+    expect(get('[data-lookup-kind][aria-pressed=true]')?.dataset.lookupKind).toBe(kind);
+    expect(get(action)?.textContent).toBe('Find ' + name.toLowerCase());
+    await type('2:3');
+    expect((get(action) as HTMLButtonElement).disabled).toBe(true);
+    await click(action);
+    await type('2:4');
+    expect(await key('F12', modifiers)).toBe(false);
+    const modified = (selector: string) => act(async () => {
+      for (const fields of [modifiers, { button: 1 }, { detail: 2 }]) {
+        get(selector)!.dispatchEvent(new MouseEvent('click', { bubbles: true, ...fields }));
+      }
+    });
+    const focused = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    try {
+      await click(action);
+    } finally {
+      focused.mockRestore();
+    }
+    await modified(action);
+    expect(locate).not.toHaveBeenCalled();
+    await click(action);
+    expect(locate).toHaveBeenCalledExactlyOnceWith(file.outline_ticket, path, workspace,
+      { kind, line: 2, column: 4 }, { consumer: expect.any(String), sequence: 1 });
+    expect(find).not.toHaveBeenCalled();
+    expect(get('.file-definition [role=listbox]')?.getAttribute('aria-label')).toBe(name);
+    expect(get('.file-definition [role=status]')?.textContent).toContain('2 ' + name.toLowerCase());
+    expect(document.activeElement).toBe(get(selected));
+    expect(await key('End')).toBe(true);
+    expect(await key('Enter', modifiers)).toBe(true);
+    await modified(selected);
+    expect(open).not.toHaveBeenCalled();
+    await click(selected);
+    expect(open).toHaveBeenCalledExactlyOnceWith(file.outline_ticket, path, workspace, other.id,
+      { consumer: expect.any(String), sequence: 2 });
+    expect(enter).toHaveBeenCalledExactlyOnceWith(opened);
+    expect(unexpected).not.toHaveBeenCalled();
+  });
+
+  it('changes the lookup type with the keyboard, preserving the point but never a pending lookup or old result', async () => {
+    let finish!: (value: typeof result) => void;
+    locate.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await draw(all);
+    await click(show);
+    await type('2:4');
+    const mode = () => get('[data-lookup-kind][tabindex="0"]');
+    const change = async (stroke: string, kind: string) => {
+      expect(await key(stroke)).toBe(true);
+      expect(document.activeElement).toBe(mode());
+      expect(mode()?.dataset.lookupKind).toBe(kind);
+      expect(input().value).toBe('2:4');
+      expect(get(option)).toBeNull();
+    };
+    mode()!.focus();
+    await change('ArrowLeft', 'references');
+    await change('Home', 'definition');
+    await change('ArrowRight', 'implementation');
+    expect(locate).not.toHaveBeenCalled();
+    await click(action);
+    const request = locate.mock.calls[0]![4];
+    await click('[data-lookup-kind="references"]');
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(request);
+    await click(action);
+    expect(locate.mock.calls[1]![4]).toEqual({ ...request, sequence: 2 });
+    await act(async () => finish({ locations: [], truncated: false }));
+    expect(get(selected)?.textContent).toContain(path);
+    mode()!.focus();
+    await change('ArrowRight', 'definition');
+    await change('End', 'references');
+    expect(await key('Escape')).toBe(true);
+    expect(document.activeElement).toBe(get(show));
+    expect(locate).toHaveBeenCalledTimes(2);
+    expect(find).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it.each(['visibility', 'session', 'host', 'workspace'])('discards delayed references after a %s change', async reason => {
+    let finish!: (value: typeof result) => void;
+    locate.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await draw(all);
+    await click(show);
+    await type('2:4');
+    await click('[data-lookup-kind="references"]');
+    await click(action);
+    const request = locate.mock.calls[0]![4];
+    if (reason === 'session') await draw({ ...all, outlineSession: 'other' });
+    if (reason === 'host') await draw(props);
+    if (reason === 'workspace') await draw({ ...all, expectedWorkspace: 'C:/Else' });
+    if (reason === 'visibility') {
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+      try {
+        await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+        await click(show);
+      } finally {
+        hidden.mockRestore();
+      }
+    }
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(request);
+    await act(async () => finish(result));
+    expect(get('.file-definition')).toBeNull();
+    expect(open).not.toHaveBeenCalled();
     expect(enter).not.toHaveBeenCalled();
   });
 

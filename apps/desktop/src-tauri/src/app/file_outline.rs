@@ -21,7 +21,7 @@ use std::{
 use tokio::sync::watch;
 
 mod definitions;
-pub(crate) use definitions::{DefinitionLocations, OpenedDefinition};
+pub(crate) use definitions::{DefinitionLocations, LocationQuery, OpenedDefinition};
 
 const MAX_PREVIEWS: usize = 32;
 const CHANGED: &str = "The source or chat changed. Refresh the file to see its symbols.";

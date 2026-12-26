@@ -4140,6 +4140,8 @@ fn terminal_help_keeps_local_slash_actions_discoverable_with_safety_controls_fir
             "Secret prompt",
             "/detach",
             "Home End",
+            "First / latest in workers with an empty draft",
+            "also F1, /help or /docs",
         ],
         "first help page",
     );

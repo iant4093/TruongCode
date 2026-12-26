@@ -2408,6 +2408,7 @@ async fn navigation_refuses_a_replaced_canonical_path_before_server_start() {
 
 #[tokio::test]
 async fn only_the_approved_preview_may_be_sent_even_during_initialization() {
+    use opencode_integrations::lsp::NavigationAction;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().canonicalize().unwrap().join("preview.rs");
     let original = "pub fn foo() {}\r\n";
@@ -2441,6 +2442,43 @@ async fn only_the_approved_preview_may_be_sent_even_during_initialization() {
     ));
     config.navigation_enabled = true;
     let manager = server.manager(config);
+    for action in [
+        NavigationAction::DocumentSymbol,
+        NavigationAction::WorkspaceSymbol,
+        NavigationAction::Hover,
+        NavigationAction::PrepareCallHierarchy,
+        NavigationAction::IncomingCalls,
+        NavigationAction::OutgoingCalls,
+    ] {
+        assert!(matches!(
+            manager
+                .preview_locations(&file, original, action, 1, 8)
+                .await,
+            Err(NavigationError::Unsupported)
+        ));
+    }
+    for action in [
+        NavigationAction::GoToDefinition,
+        NavigationAction::GoToImplementation,
+        NavigationAction::FindReferences,
+    ] {
+        assert!(matches!(
+            off.preview_locations(&file, original, action, 1, 8).await,
+            Err(NavigationError::Unsupported)
+        ));
+        assert!(matches!(
+            manager
+                .preview_locations(&file, changed, action, 1, 8)
+                .await,
+            Err(NavigationError::Changed)
+        ));
+        assert!(matches!(
+            manager
+                .preview_locations(&file, original, action, 1, 0)
+                .await,
+            Err(NavigationError::Position)
+        ));
+    }
     assert!(matches!(
         manager.preview_definition(&file, changed, 1, 8).await,
         Err(NavigationError::Changed)
@@ -2477,6 +2515,51 @@ async fn only_the_approved_preview_may_be_sent_even_during_initialization() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn preview_locations_never_send_a_revision_replaced_during_server_start() {
+    use opencode_integrations::lsp::NavigationAction;
+    for action in [
+        NavigationAction::GoToDefinition,
+        NavigationAction::GoToImplementation,
+        NavigationAction::FindReferences,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().canonicalize().unwrap().join("preview.rs");
+        let original = "pub fn foo() {}\r\n";
+        std::fs::write(&file, original).unwrap();
+        let edited = file.clone();
+        let server = fake_server(move |mut io| async move {
+            let req = io.expect_recv("initialize").await;
+            assert_eq!(req["method"], "initialize");
+            std::fs::write(&edited, "pub fn bar() {}\r\n").unwrap();
+            let capabilities = json!({
+                "textDocumentSync":1, "definitionProvider":true,
+                "implementationProvider":true, "referencesProvider":true
+            });
+            io.send(
+                &json!({"jsonrpc":"2.0","id":req["id"],"result":{"capabilities":capabilities}}),
+            )
+            .await;
+            assert_eq!(io.expect_recv("initialized").await["method"], "initialized");
+            serve_until_shutdown(&mut io).await;
+        });
+        let mut config = base_config(dir.path());
+        config.navigation_enabled = true;
+        let manager = server.manager(config);
+        assert!(matches!(
+            manager
+                .preview_locations(&file, original, action, 1, 8)
+                .await,
+            Err(NavigationError::Changed)
+        ));
+        manager.shutdown().await;
+        assert!(server
+            .methods()
+            .iter()
+            .all(|name| !name.starts_with("textDocument/")));
+    }
 }
 
 async fn call_seed(

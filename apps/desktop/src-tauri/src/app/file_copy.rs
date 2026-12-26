@@ -47,7 +47,7 @@ impl Fingerprint {
 
 pub(super) struct Proof {
     id: Uuid,
-    issued: Instant,
+    expires: Instant,
     owner: Owner,
     root: Arc<TreeOwner>,
     path: String,
@@ -94,7 +94,7 @@ impl Proof {
         }
         Some(Self {
             id: Uuid::new_v4(),
-            issued: Instant::now(),
+            expires: Instant::now().checked_add(LIFETIME)?,
             owner: owner.clone(),
             root: Arc::clone(tree),
             path: file.path.clone(),
@@ -106,7 +106,7 @@ impl Proof {
     }
 
     pub(super) fn current(&self, app: &AppRuntime, state: &Inner) -> bool {
-        self.issued.elapsed() < LIFETIME
+        Instant::now() < self.expires
             && self.owner.document == app.review_window.load(Ordering::Acquire)
             && self.owner.matches(state)
     }

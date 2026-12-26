@@ -34,6 +34,74 @@ async fn palette(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn worker_home_and_end_jump_between_visible_bounds_without_stealing_draft_or_leader_keys() {
+    let provider = MockAnthropic::start().await;
+    for mini in [None, Some(2)] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut options = fixture.options();
+        options.mini_replay = mini;
+        let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+        let mut host = Host::new(runtime, options).unwrap();
+        let root = host.session_id;
+        let child = saved_session(&host, "review", Some(root));
+        for index in 0..30 {
+            host.runtime
+                .repository
+                .append_message(&Message::text(
+                    child.id,
+                    Role::User,
+                    format!("worker message {index:02}"),
+                    1000 + index,
+                ))
+                .unwrap();
+        }
+        ctrl(&mut host, 'x').await;
+        key(&mut host, KeyCode::Down).await;
+        assert_eq!(host.session_id, child.id);
+        let latest = screen(&mut host);
+        assert!(
+            latest.contains("worker message 29") && !latest.contains("worker message 00"),
+            "{latest}"
+        );
+
+        ctrl(&mut host, 'x').await;
+        key(&mut host, KeyCode::Home).await;
+        assert!(screen(&mut host).contains("worker message 29"));
+        key(&mut host, KeyCode::Home).await;
+        let first = screen(&mut host);
+        assert!(
+            first.contains("worker message 00") && !first.contains("worker message 29"),
+            "{first}"
+        );
+        assert!(!host.state.follow_latest);
+
+        key(&mut host, KeyCode::F(1)).await;
+        key(&mut host, KeyCode::End).await;
+        assert!(host.state.overlay.is_modal());
+        key(&mut host, KeyCode::Esc).await;
+        assert!(screen(&mut host).contains("worker message 00"));
+        type_into(&mut host.state, "draft");
+        key(&mut host, KeyCode::Home).await;
+        assert_eq!(host.state.composer.cursor(), 0);
+        key(&mut host, KeyCode::End).await;
+        assert_eq!(host.state.composer.cursor(), 5);
+        assert_eq!(host.state.composer.text(), "draft");
+        assert!(screen(&mut host).contains("worker message 00"));
+        host.state.composer.set_text("");
+        key(&mut host, KeyCode::End).await;
+        let last = screen(&mut host);
+        assert!(
+            last.contains("worker message 29") && !last.contains("worker message 00"),
+            "{last}"
+        );
+        assert!(host.state.follow_latest);
+        assert_eq!(host.session_id, child.id);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn workers_open_exact_nested_history_only_on_enter_and_keep_family_navigation() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

@@ -283,15 +283,15 @@ async fn ticket_replacement_expiry_reload_and_chat_round_trip_fail_closed() {
     assert_eq!(f.refused(old).await, STALE);
     f.host.discard_workspace_context(old).await;
     f.host.attach_workspace_context(next).await.unwrap();
+    let before_issue = Instant::now();
     let expiring = f.preview(None).await.ticket;
-    f.host
-        .inner
-        .lock()
-        .await
-        .mention_context
-        .as_mut()
-        .unwrap()
-        .issued -= TTL;
+    {
+        let mut state = f.host.inner.lock().await;
+        let review = state.mention_context.as_mut().unwrap();
+        assert!(review.expires >= before_issue + TTL);
+        assert!(review.expires <= Instant::now() + TTL);
+        review.expires = Instant::now();
+    }
     assert_eq!(f.refused(expiring).await, STALE);
     let draft = f.preview(None).await.ticket;
     f.open().await;

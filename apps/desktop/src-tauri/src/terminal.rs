@@ -74,6 +74,8 @@ use crate::app::AppRuntime;
 #[cfg(unix)]
 mod descendants;
 mod links;
+#[cfg(unix)]
+mod unix_io;
 pub use links::TerminalFileLink;
 
 /// Tauri event carrying raw PTY output bytes (base64-encoded).
@@ -562,11 +564,12 @@ impl TerminalManager {
         #[cfg(windows)]
         let job = opencode_tools::bash::ProcessTree::from_child(child.as_ref());
 
-        let writer = match master.take_writer() {
-            Ok(writer) => writer,
+        let stop = Arc::new(AtomicBool::new(false));
+        let (reader, writer) = match open_streams(master.as_ref(), &stop) {
+            Ok(streams) => streams,
             Err(error) => {
                 let _ = abort_spawned_child(&mut child, process_group, master);
-                return Err(format!("failed to open the terminal input stream: {error}"));
+                return Err(format!("failed to open the terminal streams: {error}"));
             }
         };
         // portable-pty uses PSEUDOCONSOLE_INHERIT_CURSOR. The webview may
@@ -575,23 +578,13 @@ impl TerminalManager {
         let writer = {
             let mut writer = writer;
             if let Err(error) = writer.write_all(b"\x1b[1;1R").and_then(|()| writer.flush()) {
-                let _ = abort_spawned_child(&mut child, process_group, (writer, master));
+                let _ = abort_spawned_child(&mut child, process_group, (reader, writer, master));
                 return Err(format!("failed to initialize the terminal cursor: {error}"));
             }
             writer
         };
         let master = Arc::new(Mutex::new(master));
-        let reader = match make_reader(&master) {
-            Ok(reader) => reader,
-            Err(error) => {
-                let _ = abort_spawned_child(&mut child, process_group, (writer, master));
-                return Err(format!(
-                    "failed to open the terminal output stream: {error}"
-                ));
-            }
-        };
         let killer = child.clone_killer();
-        let stop = Arc::new(AtomicBool::new(false));
         let info = TerminalInfo {
             id: id.clone(),
             title,
@@ -1415,14 +1408,9 @@ mod identity_tests {
 
 /// How the reader thread obtains bytes.
 enum Reader {
-    /// Unix: poll the PTY master descriptor with a stop-aware timeout while
-    /// holding an `Arc` to the master so the descriptor stays valid.
+    /// Owned descriptor, independent of the registry and resize handles.
     #[cfg(unix)]
-    Fd {
-        fd: libc::c_int,
-        /// RAII-only: keeps the master descriptor alive while the reader polls it.
-        _keepalive: Arc<Mutex<Box<dyn MasterPty + Send>>>,
-    },
+    Fd(std::fs::File),
     /// Blocking `Read` fallback (Windows ConPTY and Unix without a raw fd).
     Blocking(Box<dyn Read + Send>),
 }
@@ -1433,81 +1421,30 @@ enum ReaderChunk {
     Stop,
 }
 
-fn make_reader(master: &Arc<Mutex<Box<dyn MasterPty + Send>>>) -> Result<Reader, String> {
-    let lock_master = || match master.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+fn open_streams(
+    master: &dyn MasterPty,
+    stop: &Arc<AtomicBool>,
+) -> Result<(Reader, Box<dyn Write + Send>), String> {
     #[cfg(unix)]
-    {
-        let raw_fd = lock_master().as_raw_fd();
-        if let Some(fd) = raw_fd {
-            // The reader thread keeps the master alive (via `keepalive`) for
-            // as long as it polls the raw descriptor, so the descriptor can
-            // never be recycled by another open while a poll is in flight.
-            return Ok(Reader::Fd {
-                fd,
-                _keepalive: Arc::clone(master),
-            });
-        }
+    if let Some(fd) = master.as_raw_fd() {
+        // SAFETY: the borrowed master owns this descriptor for the entire
+        // synchronous call. Both streams returned by open own duplicates.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        let (reader, writer) = unix_io::open(fd, Arc::clone(stop)).map_err(|e| e.to_string())?;
+        return Ok((Reader::Fd(reader), Box::new(writer)));
     }
-    let reader = lock_master()
-        .try_clone_reader()
-        .map_err(|error| error.to_string())?;
-    Ok(Reader::Blocking(reader))
+    #[cfg(not(unix))]
+    let _ = stop;
+    let writer = master.take_writer().map_err(|e| e.to_string())?;
+    let reader = master.try_clone_reader().map_err(|e| e.to_string())?;
+    Ok((Reader::Blocking(reader), writer))
 }
 
 impl Reader {
     fn read(&mut self, buffer: &mut [u8], stop: &AtomicBool) -> ReaderChunk {
         match self {
             #[cfg(unix)]
-            Reader::Fd { fd, .. } => {
-                let mut descriptor = libc::pollfd {
-                    fd: *fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                loop {
-                    if stop.load(Ordering::Relaxed) {
-                        return ReaderChunk::Stop;
-                    }
-                    // SAFETY: `descriptor` is a valid pollfd for this call.
-                    let ready = unsafe { libc::poll(&mut descriptor, 1, READER_POLL_MS) };
-                    if ready < 0 {
-                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                        {
-                            continue;
-                        }
-                        return ReaderChunk::Eof;
-                    }
-                    if ready == 0 {
-                        continue;
-                    }
-                    let events = descriptor.revents;
-                    if events & libc::POLLNVAL != 0 {
-                        return ReaderChunk::Eof;
-                    }
-                    if events & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
-                        continue;
-                    }
-                    // SAFETY: `buffer` is valid for `buffer.len()` writes and
-                    // `fd` is the live PTY master kept alive by `keepalive`.
-                    let count =
-                        unsafe { libc::read(*fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-                    if count > 0 {
-                        return ReaderChunk::Data(count as usize);
-                    }
-                    if count == 0 {
-                        return ReaderChunk::Eof;
-                    }
-                    let error = std::io::Error::last_os_error();
-                    if error.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    // EIO on a PTY master means the slave side has been closed.
-                    return ReaderChunk::Eof;
-                }
-            }
+            Reader::Fd(file) => unix_io::read(file, buffer, stop),
             Reader::Blocking(reader) => loop {
                 if stop.load(Ordering::Relaxed) {
                     return ReaderChunk::Stop;
@@ -1674,7 +1611,7 @@ mod reader_startup_tests {
 fn run_reader(
     shared: Arc<Shared>,
     id: String,
-    reader: Reader,
+    mut reader: Reader,
     mut child: Box<dyn Child + Send + Sync>,
     stop: Arc<AtomicBool>,
     process: ShellProcess,
@@ -1682,13 +1619,15 @@ fn run_reader(
 ) {
     #[cfg(unix)]
     let status = {
-        drain_output(&shared, &id, reader, &stop);
-        // A deferred launch can time out without an explicit close. Release
-        // its unread master before waiting for the shell to finish exiting.
+        drain_output(&shared, &id, &mut reader, &stop);
+        // Drop pending registration on attach timeout, but keep the reader
+        // alive until the shell exits. A PTY can still have output in flight
+        // during hangup even if the first prompt has never been displayed.
         if stop.load(Ordering::SeqCst) {
             drop(shared.take_session(&id));
         }
-        let status = wait_for_child(&mut child, &stop, &process);
+        let status = wait_for_child(&mut child, &stop, &process, &mut reader);
+        drop(reader);
         let cleanup = process
             .state
             .lock()
@@ -1708,7 +1647,7 @@ fn run_reader(
     let status = thread::scope(|scope| {
         let output = thread::Builder::new()
             .name("tc-conpty-output".into())
-            .spawn_scoped(scope, || drain_output(&shared, &id, reader, &stop));
+            .spawn_scoped(scope, || drain_output(&shared, &id, &mut reader, &stop));
         let status = if output.is_err() {
             abort_spawned_child(&mut child, process.group, ())
         } else {
@@ -1741,7 +1680,7 @@ fn run_reader(
     shared.reader_finished();
 }
 
-fn drain_output(shared: &Shared, id: &str, mut reader: Reader, stop: &AtomicBool) {
+fn drain_output(shared: &Shared, id: &str, reader: &mut Reader, stop: &AtomicBool) {
     let mut buffer = [0_u8; READ_CHUNK_BYTES];
     // Closing the pseudoconsole can itself block until its output drains.
     #[cfg(windows)]
@@ -1767,6 +1706,7 @@ fn wait_for_child(
     child: &mut PtyChild,
     stop: &AtomicBool,
     process: &ShellProcess,
+    reader: &mut Reader,
 ) -> Option<portable_pty::ExitStatus> {
     let grace = if stop.load(Ordering::Relaxed) {
         HANGUP_GRACE
@@ -1799,6 +1739,12 @@ fn wait_for_child(
             deadline = Instant::now() + KILL_REAP_GRACE;
         }
         drop(exit);
+        // Don't let a shell waiting to flush its final bytes race a last
+        // close of the PTY. Only read a bounded amount between deadline
+        // checks, without publishing output or holding the process lock.
+        if let Reader::Fd(file) = reader {
+            unix_io::discard_pending(file);
+        }
         thread::sleep(Duration::from_millis(10));
     }
 }

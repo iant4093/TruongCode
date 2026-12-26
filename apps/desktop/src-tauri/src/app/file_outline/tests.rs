@@ -326,10 +326,13 @@ impl LspTransport for MemoryServer {
                 events.lock().unwrap().push(msg.clone());
                 let answer = match msg["method"].as_str().unwrap() {
                     "initialize" => {
-                        json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true,"definitionProvider":true}})
+                        json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true,
+                            "definitionProvider":true,"implementationProvider":true,"referencesProvider":true}})
                     }
                     "initialized" | "textDocument/didOpen" | "textDocument/didClose" => continue,
-                    "textDocument/definition" => {
+                    "textDocument/definition"
+                    | "textDocument/implementation"
+                    | "textDocument/references" => {
                         let (base, _) = msg["params"]["textDocument"]["uri"]
                             .as_str()
                             .unwrap()
@@ -767,5 +770,291 @@ async fn definitions_revalidate_both_files_around_idle_approval_and_a_replaced_l
     std::fs::write(f.fixture.workspace_root().join("src/main.rs"), OTHER).unwrap();
     f.approve("target", PermissionDecision::Allow).await;
     assert_eq!(new.await.unwrap().unwrap_err(), CHANGED);
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locations_ipc_validates_the_operation_and_replaces_previous_selections() {
+    let f = Fixture::start(true, "allow").await;
+    let server = f
+        .define(vec![
+            ("target.rs", 1, 2, 5),
+            ("main.rs", 0, 3, 8),
+            ("target.rs", 1, 2, 5),
+            ("target.rs", 1, 1, 4),
+            ("file:///outside.rs", 0, 0, 1),
+        ])
+        .await;
+    let ticket = f.open().await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(f.host.clone());
+    let window = |name: &str| {
+        WebviewWindowBuilder::new(&app, name, Default::default())
+            .build()
+            .unwrap()
+    };
+    let main = window("main");
+    let other = window("settings");
+    let find = "workspace_file_locations";
+    let open = "open_workspace_definition";
+    let args = || {
+        json!({"ticket":ticket, "path":"src/main.rs","expectedWorkspace":f.key,
+        "request":{"consumer":Uuid::new_v4(),"sequence":1}})
+    };
+    let search = |query: serde_json::Value| {
+        let mut payload = args();
+        payload["query"] = query;
+        payload
+    };
+    let lookup = |kind: &str| search(json!({"kind":kind,"line":1,"column":4}));
+    let follow = |id: &serde_json::Value| {
+        let mut payload = args();
+        payload["id"] = id.clone();
+        payload
+    };
+    let unexpected = invoke_ipc(&main, find, lookup("private-operation")).unwrap_err();
+    assert!(!unexpected.to_string().contains("private-operation"));
+    assert!(unexpected
+        .as_str()
+        .unwrap()
+        .contains("one-based line and column"));
+    for invalid in [
+        json!(null),
+        json!(["references", 1, 4]),
+        json!({"kind":"definition","line":1,"column":4}),
+        json!({"kind":"hover","line":1,"column":4}),
+        json!({"kind":"references","line":1,"column":4,"path":"src/target.rs"}),
+        json!({"kind":"references","line":1,"column":4,"includeDeclaration":false}),
+        json!({"kind":{"references":null},"line":1,"column":4}),
+        json!({"kind":"implementation","line":1}),
+        json!({"kind":"implementation","line":0,"column":4}),
+        json!({"kind":"implementation","line":1,"column":0}),
+        json!({"kind":"implementation","line":"1","column":4}),
+        json!({"kind":"references","line":1,"column":4.5}),
+        json!({"kind":"references","line":1,"column":4294967296_u64}),
+        json!({"kind":"references","line":1,"column":SOURCE.trim_end().len()+1}),
+    ] {
+        assert!(
+            invoke_ipc(&main, find, search(invalid.clone())).is_err(),
+            "{invalid}"
+        );
+    }
+    assert_eq!(
+        invoke_ipc(&other, find, lookup("references")).unwrap_err(),
+        "This command is unavailable from this window."
+    );
+    for key in ["path", "expectedWorkspace"] {
+        let mut changed = lookup("references");
+        changed[key] = json!("elsewhere");
+        assert_eq!(invoke_ipc(&main, find, changed).unwrap_err(), CHANGED);
+    }
+    let cancelled = lookup("implementation");
+    invoke_ipc(
+        &main,
+        "cancel_workspace_file_symbols",
+        json!({"request":cancelled["request"]}),
+    )
+    .unwrap();
+    assert!(invoke_ipc(&main, find, cancelled).is_err());
+    assert_eq!(server.launches.load(Ordering::SeqCst), 0);
+
+    let mut previous = None;
+    for kind in ["implementation", "references"] {
+        let result = invoke_ipc(&main, find, lookup(kind)).unwrap();
+        let target = &result["locations"][0]["id"];
+        let local = &result["locations"][1]["id"];
+        assert!(target.is_string() && local.is_string());
+        assert_ne!(target, local);
+        assert_eq!(
+            result,
+            json!({"locations":[
+            {"id":target,"path":"src/target.rs","line":2,"column":3},
+            {"id":local,"path":"src/main.rs","line":1,"column":4}
+        ],"truncated":true})
+        );
+        if let Some(id) = previous.replace(local.clone()) {
+            assert!(invoke_ipc(&main, open, follow(&id)).is_err());
+        }
+        assert!(invoke_ipc(&other, open, follow(target)).is_err());
+        let opened = invoke_ipc(&main, open, follow(target)).unwrap();
+        assert_eq!(opened["file"]["path"], "src/target.rs");
+        assert_eq!(opened["file"]["content"], DEFINITION);
+        assert_eq!(opened["line"], 2);
+        assert_eq!(opened["column"], 3);
+        assert_eq!(
+            invoke_ipc(&main, open, follow(target)).unwrap_err(),
+            "The location changed or expired. Run the lookup again."
+        );
+    }
+    {
+        let sent = server.requests.lock().unwrap();
+        let calls: Vec<_> = sent
+            .iter()
+            .filter(|row| row["params"]["position"].is_object())
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["method"], "textDocument/implementation");
+        assert!(calls[0]["params"].get("context").is_none());
+        assert_eq!(calls[1]["method"], "textDocument/references");
+        assert_eq!(
+            calls[1]["params"]["context"],
+            json!({"includeDeclaration":true})
+        );
+        for call in calls {
+            assert_eq!(call["params"]["position"], json!({"line":0,"character":3}));
+        }
+        assert_eq!(
+            sent.iter()
+                .filter(|row| row["method"] == "textDocument/didOpen")
+                .count(),
+            1
+        );
+        assert!(!sent.iter().any(|row| row.to_string().contains("target.rs")));
+    }
+    let mut old = args();
+    old["line"] = json!(1);
+    old["column"] = json!(4);
+    invoke_ipc(&main, "workspace_file_definitions", old).unwrap();
+    assert!(invoke_ipc(&main, open, follow(&previous.unwrap())).is_err());
+    f.stop().await;
+}
+
+impl Fixture {
+    fn locations(
+        &self,
+        ticket: Uuid,
+        kind: &str,
+        request: SearchRequest,
+    ) -> tokio::task::JoinHandle<Result<DefinitionLocations, String>> {
+        let host = self.host.clone();
+        let key = self.key.clone();
+        let query = serde_json::from_value(json!({"kind":kind,"line":1,"column":4})).unwrap();
+        tokio::spawn(async move {
+            host.viewer_locations(ticket, "src/main.rs", &key, query, request)
+                .await
+        })
+    }
+
+    async fn decide_location(&self, file: &str, description: &str, decision: PermissionDecision) {
+        let request = self.pending().await;
+        assert_eq!(request.action, PermissionAction::Read);
+        assert_eq!(request.target, format!("{}/src/{file}.rs", self.key));
+        assert_eq!(request.description.as_deref(), Some(description));
+        assert!(self
+            .host
+            .reply_permission(&request.id.to_string(), decision)
+            .await
+            .unwrap());
+        self.resolved(request.id).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locations_require_distinct_source_and_target_consent_and_cancel_stale_lookups() {
+    let f = Fixture::start(true, "ask").await;
+    let server = f.define(vec![("target.rs", 1, 2, 5)]).await;
+    let ticket = f.open().await;
+    let implementation = "Send the displayed source to its configured local language server to find implementations.";
+    let references =
+        "Send the displayed source to its configured local language server to find references.";
+    for (kind, source, target, denied) in [
+        (
+            "implementation",
+            implementation,
+            "Read a local implementation returned by the configured language server.",
+            "Reading the source for an implementation lookup was not approved.",
+        ),
+        (
+            "references",
+            references,
+            "Read a local reference returned by the configured language server.",
+            "Reading the source for a reference lookup was not approved.",
+        ),
+    ] {
+        let before = server.requests.lock().unwrap().len();
+        let rejected = f.locations(ticket, kind, sequence());
+        f.decide_location("main", source, PermissionDecision::Deny)
+            .await;
+        assert_eq!(rejected.await.unwrap().unwrap_err(), denied);
+        assert_eq!(server.requests.lock().unwrap().len(), before);
+        let hidden = f.locations(ticket, kind, sequence());
+        f.decide_location("main", source, PermissionDecision::Allow)
+            .await;
+        f.decide_location("target", target, PermissionDecision::Deny)
+            .await;
+        assert_eq!(
+            serde_json::to_value(hidden.await.unwrap().unwrap()).unwrap(),
+            json!({"locations":[],"truncated":true})
+        );
+    }
+
+    let first = f.locations(ticket, "implementation", sequence());
+    f.decide_location("main", implementation, PermissionDecision::Allow)
+        .await;
+    let retired = f.pending().await;
+    assert!(retired.target.ends_with("/src/target.rs"));
+    let request = sequence();
+    let replacement = f.locations(ticket, "references", request);
+    assert!(first.await.unwrap().is_err());
+    assert!(!f
+        .host
+        .reply_permission(&retired.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+    f.resolved(retired.id).await;
+    f.decide_location("main", references, PermissionDecision::Allow)
+        .await;
+    let pending = f.pending().await;
+    assert!(pending.target.ends_with("/src/target.rs"));
+    f.host.outline_requests.cancel("main", request).unwrap();
+    assert!(replacement.await.unwrap().is_err());
+    assert!(!f
+        .host
+        .reply_permission(&pending.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+    f.resolved(pending.id).await;
+    assert!(f.host.pending_permissions().await.is_empty());
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn references_recheck_both_revisions_and_issue_tickets_only_for_supported_targets() {
+    let f = Fixture::start(true, "allow").await;
+    let src = f.fixture.workspace_root().join("src");
+    std::fs::write(src.join("notes.unknown"), OTHER).unwrap();
+    f.define(vec![
+        ("target.rs", 1, 2, 5),
+        ("main.rs", 0, 3, 8),
+        ("notes.unknown", 0, 0, 2),
+    ])
+    .await;
+    let ticket = f.open().await;
+    let result = serde_json::to_value(
+        f.locations(ticket, "references", sequence())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["locations"].as_array().unwrap().len(), 3);
+    let open = |index: usize| {
+        let id = serde_json::from_value(result["locations"][index]["id"].clone()).unwrap();
+        f.host
+            .viewer_open_definition(ticket, "src/main.rs", &f.key, id, sequence())
+    };
+    let unconfigured = serde_json::to_value(open(2).await.unwrap()).unwrap();
+    assert_eq!(unconfigured["file"]["content"], OTHER);
+    assert_eq!(unconfigured["file"]["path"], "src/notes.unknown");
+    assert!(unconfigured["file"].get("outline_ticket").is_none());
+    std::fs::write(src.join("target.rs"), OTHER).unwrap();
+    assert_eq!(
+        open(0).await.unwrap_err(),
+        "The location changed or expired. Run the lookup again."
+    );
+    std::fs::write(src.join("main.rs"), OTHER).unwrap();
+    assert_eq!(open(1).await.unwrap_err(), CHANGED);
     f.stop().await;
 }

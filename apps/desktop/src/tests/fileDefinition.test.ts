@@ -58,6 +58,34 @@ it('keeps only its exact normalized source or an eligible in-project destination
   }
 });
 
+it.each([
+  ['implementation', 'implementations', 'implementation', 'an implementation'],
+  ['references', 'references', 'reference', 'a reference'],
+] as const)('matches source and destination prompts only for the active %s lookup', (kind, plural, singular, article) => {
+  const request: PermissionRequest = {
+    id: row(1).id, session_id: 'one', action: 'read', target: 'C:/Work/' + path,
+    description: 'Send the displayed source to its configured local language server to find ' + plural + '.',
+  };
+  const target = {
+    ...request, target: 'C:/Work/src/other.rs',
+    description: 'Read a local ' + singular + ' returned by the configured language server.',
+  };
+  for (const allowed of [request, target]) {
+    expect(definitionApproval(allowed, 'one', workspace, path, kind)).toBe(true);
+    expect(definitionApproval(allowed, 'one', workspace, path)).toBe(false);
+    const other = kind === 'implementation' ? 'references' : 'implementation';
+    expect(definitionApproval(allowed, 'one', workspace, path, other)).toBe(false);
+    for (const target of ['C:/Work2/other.rs', 'C:/Work/src/../.env', 'C:/Work/.env', '/other']) {
+      expect(definitionApproval({ ...allowed, target }, 'one', workspace, path, kind)).toBe(false);
+    }
+  }
+  const denied = 'Reading the source for ' + article + ' lookup was not approved.';
+  const expired = 'The location changed or expired. Run the lookup again.';
+  expect(definitionError(expired, kind)).toBe(expired);
+  expect(definitionError(denied, kind)).toBe(denied);
+  expect(definitionError(denied + ' /PRIVATE', kind)).not.toContain('PRIVATE');
+});
+
 it('projects only unique locations, validates same-file offsets and caps the full reply', () => {
   const parse = (locations: DefinitionLocation[]) => definitionRows({ locations, truncated: true }, workspace, path, lines);
   const all = Array.from({ length: 128 }, (_, index) => ({ ...row(index + 1), path: 'src/' + index % 8 + '.rs' }));

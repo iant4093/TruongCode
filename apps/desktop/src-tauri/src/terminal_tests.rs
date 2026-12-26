@@ -1006,6 +1006,66 @@ fn chosen_shell_is_resolved_from_path_with_login_args() {
 
 #[cfg(unix)]
 #[test]
+fn immediate_close_reaps_each_new_shell_even_before_the_first_prompt() {
+    let sink = Arc::new(RecordingSink::default());
+    let manager = test_manager(Arc::clone(&sink));
+    let (_root, workspace) = temp_workspace();
+    for _ in 0..6 {
+        let info = manager.open(&workspace, 80, 24).expect("open");
+        assert!(manager.close(&info.id));
+        assert!(manager.wait_until_idle(Duration::from_secs(5)));
+        let exit = sink.wait_for_exit(&info.id, Duration::ZERO);
+        assert!(exit.code.is_some() || exit.signal.is_some());
+        assert_eq!(
+            sink.exit_events()
+                .iter()
+                .filter(|e| e.id == info.id)
+                .count(),
+            1
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn close_does_not_enter_an_unsubmitted_command_for_a_shell_ignoring_hangup() {
+    let sink = Arc::new(RecordingSink::default());
+    let manager = TerminalManager::new_with_options(
+        sink.clone(),
+        TerminalOptions {
+            shell: Some(ShellLaunch::new(
+                "/bin/sh",
+                &[
+                    "-c",
+                    r#"trap '' HUP; printf 'INPUT_READY\n'; if IFS= read -r data; then printf '%s' "$data" > entered; fi"#,
+                ],
+                "sh",
+            )),
+            ..Default::default()
+        },
+    );
+    let (_root, workspace) = temp_workspace();
+    let info = manager.open(&workspace, 80, 24).expect("open");
+    sink.wait_for_output("INPUT_READY", WAIT);
+    manager
+        .write(&info.id, "unsubmitted")
+        .expect("type without Enter");
+    assert!(wait_until(
+        || sink.output_text().contains("unsubmitted"),
+        WAIT
+    ));
+    assert!(manager.close(&info.id));
+    assert!(manager.wait_until_idle(Duration::from_secs(5)));
+    assert!(!workspace.join("entered").exists());
+    let exit = sink.wait_for_exit(&info.id, Duration::ZERO);
+    assert!(
+        exit.signal.is_some(),
+        "shell should be terminated rather than receiving Enter: {exit:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn real_bash_and_sh_can_be_selected_and_run_interactive_commands() {
     let shells = discover_terminal_shells(&ShellEnvironment::from_process());
     let available = |id: &str| shells.iter().any(|shell| shell.id == id && shell.available);

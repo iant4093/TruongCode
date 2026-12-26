@@ -1,10 +1,14 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKey, type RefObject } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKey, type MouseEvent as ReactClick, type RefObject } from 'react';
 import { LocateFixed, X } from 'lucide-react';
 import {
   cancelWorkspaceFileSymbols, openWorkspaceDefinition, workspaceFileDefinitions,
-  type DefinitionLocation, type FileDefinitions, type FileSearchRequest, type OpenedDefinition, type PermissionRequest,
+  type DefinitionLocation, type FileDefinitions, type FileSearchRequest, type OpenedDefinition,
+  type PermissionRequest, type workspaceFileLocations,
 } from '../contract';
-import { definitionApproval, definitionPath, definitionPoint, definitionRows, selectedPoint, verifiedDefinition } from '../lib/fileDefinition';
+import {
+  definitionApproval, definitionPath, definitionPoint, definitionRows, lookupKinds, lookupNames, selectedPoint,
+  verifiedDefinition, type LookupKind,
+} from '../lib/fileDefinition';
 import { definitionError } from '../lib/fileOutline';
 import { splitFileLines } from '../lib/files';
 import { searchConsumerId } from '../lib/searchConsumer';
@@ -13,6 +17,8 @@ import { intactLookup, type LookupOwner } from './FileOutline';
 
 type Panel = {
   owner: LookupOwner;
+  kind: LookupKind;
+  findLocations?: typeof workspaceFileLocations;
   current: () => boolean;
   lines: string[];
   value: string;
@@ -31,10 +37,15 @@ function guardActivation(event: ReactKey<HTMLButtonElement>) {
   return modified;
 }
 
+function plainClick(event: ReactClick<HTMLButtonElement>) {
+  return !event.defaultPrevented && !event.button && event.detail <= 1 &&
+    !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
+}
+
 /** An explicit lookup, never triggered by selecting text or opening a tab.
  * The host rechecks the user's chosen result before sending any file text. */
 export function useFileDefinition({
-  owner, viewer, current, permission, suspended, onOpen,
+  owner, viewer, current, permission, suspended, onOpen, findLocations,
 }: {
   owner: LookupOwner | null;
   viewer: RefObject<HTMLDivElement | null>;
@@ -42,6 +53,7 @@ export function useFileDefinition({
   permission?: PermissionRequest | null;
   suspended: boolean;
   onOpen: (opened: OpenedDefinition) => void;
+  findLocations?: typeof workspaceFileLocations;
 }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
@@ -55,14 +67,15 @@ export function useFileDefinition({
   const [completion, setCompletion] = useState<Completion | null>(null);
   const [index, setIndex] = useState(0);
   const eligible = useMemo(() => !!owner && definitionPath(owner.workspace, owner.path), [owner]);
-  const open = eligible && !!owner && panel?.owner === owner && intactLookup(owner);
+  const open = eligible && !!owner && panel?.owner === owner && panel.findLocations === findLocations && intactLookup(owner);
   const active = open && !suspended;
   const point = open && definitionPoint(panel.lines, panel.value);
   const rows = panel?.result?.locations;
+  const names = lookupNames(panel?.kind ?? 'definition');
 
   function available() {
     const button = trigger.current;
-    return eligible && !!owner && !suspended && intactLookup(owner) && current() &&
+    return eligible && !!owner && !suspended && !document.hidden && intactLookup(owner) && current() &&
       !!button?.isConnected && !button.closest('[inert], [hidden]') && !getContextMenuRequest() &&
       !viewer.current?.querySelector('[data-source-editor]');
   }
@@ -84,7 +97,7 @@ export function useFileDefinition({
     // Our own read temporarily makes the viewer inert. Even a result
     // delivered before the permission resolves must wait for the same owner.
     if (open && suspended && panel.busy && pending.current &&
-        definitionApproval(permission, owner.session, owner.workspace, owner.path)) return;
+        definitionApproval(permission, owner.session, owner.workspace, owner.path, panel.kind)) return;
     if (!open || !available() || !panel.current()) return close(false);
     if (!completion || pending.current !== completion.request) return;
     pending.current = null;
@@ -103,8 +116,14 @@ export function useFileDefinition({
     const container = region.current;
     const target = panel.busy ? dismiss.current :
       container?.querySelector<HTMLElement>('[role=option]') ?? input.current;
-    if (document.activeElement === document.body || document.activeElement === trigger.current ||
-        container?.contains(document.activeElement)) target?.focus({ preventScroll: true });
+    if (!document.activeElement?.closest('.file-lookup-kinds') &&
+        (document.activeElement === document.body || document.activeElement === trigger.current ||
+          container?.contains(document.activeElement))) {
+      target?.focus({ preventScroll: true });
+      if (target && container && container.scrollHeight > container.clientHeight) {
+        target.scrollIntoView({ block: 'nearest' });
+      }
+    }
     const outside = (event: Event) => {
       if (!(event.target instanceof Node) || container?.contains(event.target) ||
           trigger.current?.contains(event.target)) return;
@@ -112,34 +131,49 @@ export function useFileDefinition({
       if (viewer.current?.contains(event.target)) close(false);
     };
     const leave = () => close(false);
+    const visibility = () => { if (document.hidden) leave(); };
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('focusin', outside, true);
+    document.addEventListener('visibilitychange', visibility);
     window.addEventListener('blur', leave);
     return () => {
       document.removeEventListener('pointerdown', outside, true);
       document.removeEventListener('focusin', outside, true);
+      document.removeEventListener('visibilitychange', visibility);
       window.removeEventListener('blur', leave);
     };
   }, [active, panel?.busy, panel?.result]);
 
-  function toggle() {
+  function toggle(kind: LookupKind = 'definition') {
     if (open) return close(true);
-    if (!owner || !viewer.current || !available()) return;
+    if (!owner || !viewer.current || !available() || (kind !== 'definition' && !findLocations)) return;
     const lines = splitFileLines(owner.content);
     const value = selectedPoint(viewer.current, lines);
     trigger.current?.focus({ preventScroll: true });
-    setPanel({ owner, current, lines, value });
+    setPanel({ owner, current, lines, value, kind, findLocations });
+  }
+  function choose(kind: LookupKind) {
+    if (!active || !findLocations || !available() || !panel.current()) return;
+    region.current?.querySelector<HTMLElement>('[data-lookup-kind="' + kind + '"]')?.focus({ preventScroll: true });
+    if (kind === panel.kind) return;
+    // Result IDs are granted for one lookup. A mode change keeps the
+    // exact source point but cannot inherit the previous search or grant.
+    cancel();
+    setCompletion(null);
+    setIndex(0);
+    setPanel({ ...panel, kind, busy: undefined, result: undefined, error: undefined });
   }
   async function run(row?: DefinitionLocation) {
-    if (!active || !available() || !panel.current() || panel.busy || pending.current ||
-        !point || input.current?.value !== panel.value || (row && !rows?.includes(row))) return;
+    if (!active || !available() || !document.hasFocus() || !panel.current() || panel.busy || pending.current ||
+        !point || input.current?.value !== panel.value || (row && !rows?.includes(row)) ||
+        (panel.kind !== 'definition' && !findLocations)) return;
     const action = row ? 'open' : 'find';
     let request: FileSearchRequest;
     try {
       consumers.current[action] ||= searchConsumerId();
       request = { consumer: consumers.current[action], sequence: ++sequence.current };
     } catch {
-      setPanel({ ...panel, error: definitionError(null), result: undefined });
+      setPanel({ ...panel, error: definitionError(null, panel.kind), result: undefined });
       return;
     }
     pending.current = request;
@@ -153,14 +187,16 @@ export function useFileDefinition({
         if (!opened) throw new Error();
         setCompletion({ request, opened });
       } else {
-        const reply = await workspaceFileDefinitions(ticket, path, workspace, point.line, point.column, request);
+        const reply = panel.kind === 'definition'
+          ? await workspaceFileDefinitions(ticket, path, workspace, point.line, point.column, request)
+          : await findLocations?.(ticket, path, workspace, { kind: panel.kind, ...point }, request);
         if (pending.current !== request) return;
-        const result = definitionRows(reply, workspace, path, panel.lines);
+        const result = reply && definitionRows(reply, workspace, path, panel.lines);
         if (!result) throw new Error();
         setCompletion({ request, result });
       }
     } catch (reason) {
-      if (pending.current === request) setCompletion({ request, error: definitionError(reason) });
+      if (pending.current === request) setCompletion({ request, error: definitionError(reason, panel.kind) });
     }
   }
 
@@ -172,7 +208,8 @@ export function useFileDefinition({
         if (!event.repeat) close(true);
         return true;
       }
-      if (event.key !== 'F12' || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
+      if (event.key !== 'F12' || event.metaKey || event.altKey || (event.ctrlKey && event.shiftKey) ||
+          (!findLocations && (event.ctrlKey || event.shiftKey)) || event.getModifierState('AltGraph') ||
           event.defaultPrevented || event.isComposing || event.keyCode === 229 || !available()) return false;
       const source = viewer.current?.querySelector('.file-viewer-code');
       const focus = document.activeElement;
@@ -181,21 +218,45 @@ export function useFileDefinition({
           (focus === document.body && source.contains(document.getSelection()?.anchorNode ?? null)))) return false;
       event.preventDefault();
       event.stopPropagation();
-      if (!event.repeat) toggle();
+      if (!event.repeat) toggle(event.ctrlKey ? 'implementation' : event.shiftKey ? 'references' : 'definition');
       return true;
     },
     button: eligible && (
       <button type="button" className="icon-button file-definition-toggle" ref={trigger}
-        aria-label="Go to definition" title="Go to definition (F12)" aria-keyshortcuts="F12" disabled={suspended}
-        aria-expanded={open} aria-controls={open ? id : undefined} onClick={toggle}>
+        aria-label="Go to definition" disabled={suspended}
+        aria-description={findLocations ? 'Also find implementations and references.' : undefined}
+        title={findLocations ? 'Go to definition (F12), implementations (Ctrl+F12) or references (Shift+F12)' : 'Go to definition (F12)'}
+        aria-keyshortcuts={findLocations ? 'F12 Control+F12 Shift+F12' : 'F12'}
+        aria-expanded={open} aria-controls={open ? id : undefined}
+        onMouseDown={event => { if (!event.button) event.preventDefault(); }}
+        onClick={() => toggle()}>
         <LocateFixed size={14} aria-hidden="true" />
       </button>
     ),
     panel: active && (
-      <div className="file-outline file-definition" role="region" ref={region} id={id} aria-label="Go to definition">
+      <div className="file-outline file-definition" role="region" ref={region} id={id}
+        aria-label={findLocations ? 'Find symbol locations' : 'Go to definition'}>
         <div className="file-outline-head">
-          <label htmlFor={id + '-point'}>Line and column</label>
-          <button type="button" className="icon-button" ref={dismiss} aria-label="Close definition lookup" onClick={() => close(true)}>
+          {findLocations && <div className="segmented-control file-lookup-kinds" role="group" aria-label="Lookup type">
+            {lookupKinds.map(({ kind, name, shortcut, keys }, position) => (
+              <button key={kind} className="button" type="button" data-lookup-kind={kind} aria-label={name}
+                title={name + ' (' + shortcut + ')'} aria-keyshortcuts={keys}
+                aria-pressed={panel.kind === kind} tabIndex={panel.kind === kind ? 0 : -1}
+                onClick={() => choose(kind)} onKeyDown={event => {
+                  if (guardActivation(event)) return;
+                  const n = lookupKinds.length;
+                  const next = event.key === 'ArrowRight' ? (position + 1) % n :
+                    event.key === 'ArrowLeft' ? (position + n - 1) % n :
+                      event.key === 'Home' ? 0 : event.key === 'End' ? n - 1 : undefined;
+                  if (next === undefined) return;
+                  event.preventDefault();
+                  choose(lookupKinds[next].kind);
+                }}>{name}<kbd aria-hidden="true">{shortcut}</kbd></button>
+            ))}
+          </div>}
+          <label htmlFor={id + '-point'} className={findLocations ? 'sr-only' : undefined}>Line and column</label>
+          <button type="button" className="icon-button" ref={dismiss}
+            aria-label={findLocations ? 'Close symbol lookup' : 'Close definition lookup'} onClick={() => close(true)}>
             <X size={14} aria-hidden="true" />
           </button>
         </div>
@@ -209,22 +270,24 @@ export function useFileDefinition({
               setPanel({ ...panel, value: event.target.value, result: undefined, error: undefined });
             }} />
           <button type="button" className="button button-primary" disabled={!point || !!panel.busy}
-            onKeyDown={guardActivation} onClick={() => void run()}>
-            Find definitions
+            onKeyDown={guardActivation} onClick={event => { if (plainClick(event)) void run(); }}>
+            Find {names.plural}
           </button>
         </div>
-        <span id={id + '-hint'}>
-          Select a name in the source first or enter line:column (one-based, UTF-16). Finding definitions sends
-          the displayed source to its configured local language server and may ask to read other project files.
+        <span id={id + '-hint'} className={rows?.length ? 'sr-only' : undefined}>
+          Select a name in Source or enter a one-based line and UTF-16 column. Finding {names.plural} sends
+          this source to its configured local language server and may ask to read other project files.
         </span>
         {!!panel.value && !point && <span role="status">Choose a character in this file, for example 12:5.</span>}
-        {panel.busy && <span role="status">{panel.busy === 'find' ? 'Finding definitions…' : 'Opening definition…'}</span>}
+        {panel.busy && <span role="status">{panel.busy === 'find'
+          ? 'Finding ' + names.plural + '…' : 'Opening ' + names.singular + '…'}</span>}
         {panel.error && <span role="alert">{panel.error}</span>}
         {panel.result && <span role="status">
-          {rows?.length ? rows.length + (rows.length === 1 ? ' definition' : ' definitions') : 'No definitions available.'}
+          {rows?.length ? rows.length + ' ' + (rows.length === 1 ? names.singular : names.plural) + '.'
+            : 'No ' + names.plural + ' available.'}
           {panel.result.truncated && ' Some results were omitted.'}
         </span>}
-        {!!rows?.length && <div role="listbox" aria-label="Definitions">
+        {!!rows?.length && <div role="listbox" aria-label={names.title}>
           {rows.map((row, i) => (
             <button role="option" key={row.id} type="button" tabIndex={index === i ? 0 : -1} aria-selected={index === i}
               onFocus={() => setIndex(i)} onKeyDown={event => {
@@ -235,7 +298,7 @@ export function useFileDefinition({
                 if (next === undefined) return;
                 event.preventDefault();
                 event.currentTarget.parentElement?.querySelectorAll<HTMLElement>('[role=option]')[next]?.focus();
-              }} onClick={() => void run(row)}>
+              }} onClick={event => { if (plainClick(event)) void run(row); }}>
               <bdi>{row.path}</bdi> <span>Line {row.line}, column {row.column}</span>
             </button>
           ))}

@@ -4718,6 +4718,19 @@ export function workspaceFileDefinitions(
   return invoke<FileDefinitions>('workspace_file_definitions', { ticket, path, expectedWorkspace, line, column, request });
 }
 
+/** A one-based source line and UTF-16 column in the exact displayed file. */
+export interface FileLocationQuery {
+  kind: 'implementation' | 'references';
+  line: number;
+  column: number;
+}
+
+export function workspaceFileLocations(
+  ticket: string, path: string, expectedWorkspace: string, query: FileLocationQuery, request: FileSearchRequest,
+): Promise<FileDefinitions> {
+  return invoke<FileDefinitions>('workspace_file_locations', { ticket, path, expectedWorkspace, query, request });
+}
+
 /** The path is always the original source. The host resolves the destination
  * from a single-use result ID and revalidates both documents. */
 export function openWorkspaceDefinition(

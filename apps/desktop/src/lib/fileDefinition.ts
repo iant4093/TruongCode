@@ -1,5 +1,5 @@
 import type {
-  DefinitionLocation, FileDefinitions, OpenedDefinition, PermissionRequest, WorkspaceFileContent,
+  DefinitionLocation, FileDefinitions, FileLocationQuery, OpenedDefinition, PermissionRequest, WorkspaceFileContent,
 } from '../contract';
 import { validOutlineTicket } from './fileOutline';
 import { completeFileText, matchesFileLabel } from './filePathCopy';
@@ -8,6 +8,19 @@ import { splitFileLines } from './files';
 import { visibleWorkspacePath } from './visiblePath';
 
 type Position = { line: number; column: number };
+
+export type LookupKind = 'definition' | FileLocationQuery['kind'];
+export const lookupKinds = [
+  { kind: 'definition', name: 'Definitions', shortcut: 'F12', keys: 'F12' },
+  { kind: 'implementation', name: 'Implementations', shortcut: 'Ctrl+F12', keys: 'Control+F12' },
+  { kind: 'references', name: 'References', shortcut: 'Shift+F12', keys: 'Shift+F12' },
+] as const;
+
+export function lookupNames(kind: LookupKind) {
+  const singular = kind === 'references' ? 'reference' : kind;
+  const plural = singular + 's';
+  return { singular, plural, title: plural[0].toUpperCase() + plural.slice(1) };
+}
 
 function bounded(point: Position) {
   return Number.isSafeInteger(point.line) && point.line > 0 && point.line <= 512 * 1024 &&
@@ -67,13 +80,15 @@ export function definitionPath(workspace: string, path: string): boolean {
 
 export function definitionApproval(
   permission: PermissionRequest | null | undefined, session: string, workspace: string, path: string,
+  kind: LookupKind = 'definition',
 ): boolean {
   if (permission?.session_id !== session || permission.action !== 'read' || typeof permission.target !== 'string') return false;
   const prefix = workspace.replaceAll('\\', '/').replace(/\/$/, '') + '/';
-  if (permission.description === 'Send the displayed source to its configured local language server to find definitions.') {
+  const { singular, plural } = lookupNames(kind);
+  if (permission.description === 'Send the displayed source to its configured local language server to find ' + plural + '.') {
     return permission.target === prefix + path;
   }
-  return permission.description === 'Read a local definition returned by the configured language server.' &&
+  return permission.description === 'Read a local ' + singular + ' returned by the configured language server.' &&
     permission.target.startsWith(prefix) && definitionPath(workspace, permission.target.slice(prefix.length));
 }
 

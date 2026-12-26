@@ -1,4 +1,5 @@
 import type { FileSymbol, FileSymbols, PermissionRequest, WorkspaceFileContent } from '../contract';
+import type { LookupKind } from './fileDefinition';
 import { splitFileLines } from './files';
 
 const kinds = new Set([
@@ -25,17 +26,21 @@ export function outlineError(reason: unknown): string {
 
 const definitionErrors = new Set([
   'Reading the source for a definition lookup was not approved.',
+  'Reading the source for an implementation lookup was not approved.',
+  'Reading the source for a reference lookup was not approved.',
+  'The location changed or expired. Run the lookup again.',
   'The definition changed or expired. Find definitions again.',
   'Use a valid one-based line and UTF-16 character in this file.',
   'Too many searches are running. Try again.',
   'The search changed. Try again.',
 ]);
 
-export function definitionError(reason: unknown): string {
-  if (reason === changed) return 'The source or chat changed. Refresh the file before finding definitions.';
+export function definitionError(reason: unknown, kind: LookupKind = 'definition'): string {
+  const operation = kind === 'references' ? 'reference' : kind;
+  if (reason === changed) return 'The source or chat changed. Refresh the file before finding ' + operation + 's.';
   if (reason === 'Use a readable UTF-8 workspace file of at most 2 MiB.') return 'The source is unavailable.';
   return typeof reason === 'string' && (definitionErrors.has(reason) || failures.has(reason))
-    ? reason : 'Definition lookup failed. Check the file and try again.';
+    ? reason : operation[0].toUpperCase() + operation.slice(1) + ' lookup failed. Check the file and try again.';
 }
 
 export function validOutlineTicket(value: unknown): value is string {

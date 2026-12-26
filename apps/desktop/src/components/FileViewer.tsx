@@ -97,7 +97,9 @@ import {
   WrapText,
   X,
 } from 'lucide-react';
-import type { OpenedDefinition, OpenInEditor, PermissionRequest, WorkspaceFileContent, WorkspaceMedia } from '../contract';
+import type {
+  OpenedDefinition, OpenInEditor, PermissionRequest, WorkspaceFileContent, WorkspaceMedia, workspaceFileLocations,
+} from '../contract';
 import { readWorkspaceMedia, workspaceFileStat } from '../contract';
 import { copyFilePath, filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
 import { saveCopyAction } from '../lib/fileCopy';
@@ -241,6 +243,7 @@ export function FileViewer({
   currentFile,
   outlineSession,
   outlinePermission,
+  findLocations,
   onOpenDefinition,
   onOpenPreviewLink,
   onHeadingHandled,
@@ -275,6 +278,7 @@ export function FileViewer({
   currentFile?: () => boolean;
   outlineSession?: string;
   outlinePermission?: PermissionRequest | null;
+  findLocations?: typeof workspaceFileLocations;
   onOpenDefinition?: (opened: OpenedDefinition) => void;
   onOpenPreviewLink?: (url: string, current: () => boolean) => Promise<boolean>;
   onHeadingHandled?: () => void;
@@ -997,7 +1001,7 @@ export function FileViewer({
 
   const definition = useFileDefinition({
     owner: onOpenDefinition && mode === 'source' && !lookupBusy ? outline.owner : null,
-    viewer: panelRef, permission: outlinePermission, current: lookupCurrent, suspended,
+    viewer: panelRef, permission: outlinePermission, current: lookupCurrent, suspended, findLocations,
     onOpen: opened => {
       if (!lookupCurrent() || !file || panelRef.current?.querySelector('[data-source-editor]')) return;
       if (opened.file.path === path) {

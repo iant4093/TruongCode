@@ -16747,6 +16747,41 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 
 .file-outline-head .find-input { flex: 1; min-width: 0; }
 
+.file-lookup-kinds {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 1fr 1.35fr 1fr;
+}
+
+.file-lookup-kinds .button {
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 3px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.file-lookup-kinds kbd {
+  color: inherit;
+  font: 10px var(--font-mono);
+  opacity: .85;
+}
+
+.file-lookup-kinds .button:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 1px;
+}
+
+@container file-viewer (max-width: 370px) {
+  .file-lookup-kinds .button { font-size: 11px; padding-inline: 1px; }
+  .file-definition .file-outline-head { gap: 3px; }
+}
+
+.file-definition > * { flex-shrink: 0; }
+.file-definition.file-outline > [role='listbox'] { flex-shrink: 1; min-height: 84px; }
+
 .file-definition-input {
   display: flex;
   align-items: center;

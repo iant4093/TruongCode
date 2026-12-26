@@ -586,14 +586,39 @@ impl LspManager {
         line: u32,
         column: u32,
     ) -> Result<PendingLocations, NavigationError> {
-        if !self.config.navigation_enabled {
+        self.preview_locations(
+            path,
+            expected,
+            NavigationAction::GoToDefinition,
+            line,
+            column,
+        )
+        .await
+    }
+
+    /// Look up definitions, implementations or references for an approved
+    /// preview. Recheck the exact revision before synchronizing the document,
+    /// even if the server starts while the file changes. Destinations still
+    /// require separate authorization via [`PendingLocations::approved`].
+    pub async fn preview_locations(
+        &self,
+        path: &Path,
+        expected: &str,
+        action: NavigationAction,
+        line: u32,
+        column: u32,
+    ) -> Result<PendingLocations, NavigationError> {
+        if !self.config.navigation_enabled
+            || !matches!(
+                action,
+                NavigationAction::GoToDefinition
+                    | NavigationAction::GoToImplementation
+                    | NavigationAction::FindReferences
+            )
+        {
             return Err(NavigationError::Unsupported);
         }
-        let query = NavigationQuery::new(
-            NavigationAction::GoToDefinition,
-            line.try_into().ok(),
-            column.try_into().ok(),
-        )?;
+        let query = NavigationQuery::new(action, line.try_into().ok(), column.try_into().ok())?;
         query.params("", expected)?;
         match self.lookup(path, Some(expected), query).await? {
             NavigationReply::Locations(rows) => Ok(rows),

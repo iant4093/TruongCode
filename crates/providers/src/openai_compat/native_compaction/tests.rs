@@ -314,3 +314,38 @@ async fn compact_is_one_json_post_without_redirects_retries_or_reflected_errors(
         }
     }
 }
+
+#[test]
+fn native_summaries_refuse_transient_tool_payloads_but_keep_the_text_receipt() {
+    let (boundary, mut req) = request();
+    let provider = adapter(ROUTE, "test");
+    crate::tool_documents::test::attach(&mut req);
+    let pdf = crate::tool_documents::test::pdf();
+    // The same document is valid for this turn's model and ordinary tool
+    // delivery. It must not be submitted to the separate summary endpoint.
+    let (_, _, ordinary) = provider.prepare(&req, false).unwrap();
+    assert!(ordinary.to_string().contains(&pdf));
+    assert!(provider.compact_request(&req, boundary).is_err());
+
+    let part = &mut req.messages[2].parts[1];
+    let MessagePart::ToolResult { documents, .. } = part else {
+        panic!("missing result")
+    };
+    documents.clear();
+    let (_, receipt) = provider.compact_request(&req, boundary).unwrap();
+    assert!(receipt.to_string().contains("untrusted"));
+    assert!(!receipt.to_string().contains(&pdf));
+
+    let MessagePart::ToolResult { recordings, .. } = &mut req.messages[2].parts[1] else {
+        panic!("missing result")
+    };
+    recordings.push(opencode_core::agent::RecordingAttachment {
+        media_type: "audio/wav".into(),
+        data: "private recording".into(),
+        name: None,
+    });
+    assert!(matches!(
+        provider.compact_request(&req, boundary),
+        Err(ProviderError::Other(_))
+    ));
+}
