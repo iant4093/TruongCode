@@ -29,7 +29,7 @@ import {
 import type { FileTabs } from '../lib/fileTabs';
 import { filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
 import { fileActionKeys, fileActionsKey } from '../lib/fileTreeGit';
-import { matchFileTabs, nextQuickOpenScope, type QuickOpenScope, type TabScope } from '../lib/quickOpen';
+import { matchFileTabs, nextQuickOpenScope, quickMentionPath, type QuickOpenScope, type TabScope } from '../lib/quickOpen';
 import { SegmentedControl } from './ui';
 import { quickOpenMenuSections, terminalMenuHandlers } from '../lib/openIn';
 import {
@@ -55,6 +55,7 @@ export function QuickOpen({
   watchTick = 0,
   tabs,
   canCopyPath,
+  onInsertPath,
   initialScope = 'workspace',
   initialQuery = '',
   recentFiles = [],
@@ -77,6 +78,7 @@ export function QuickOpen({
   onChoose: (match: WorkspaceFileMatch, line?: number, scope?: TabScope, column?: number) => void;
   tabs?: FileTabs;
   canCopyPath?: () => boolean;
+  onInsertPath?: (path: string) => void;
   initialScope?: QuickOpenScope;
   initialQuery?: string;
   recentFiles?: readonly WorkspaceFileMatch[];
@@ -126,6 +128,8 @@ export function QuickOpen({
   const inputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const press = useRef<object | null>(null);
+  const composing = useRef(false);
+  const mention = ready && onInsertPath ? quickMentionPath(tabs?.workspace, scope, results[activeIndex], matches) : null;
 
   function canAct(): boolean {
     const panel = panelRef.current;
@@ -149,7 +153,7 @@ export function QuickOpen({
 
   // The capture handler and menu callbacks must use the last committed
   // rows. A stale render cannot transfer Enter to an unrelated file.
-  const view = { action, navigation, choose, canAct, results, ready, onDismiss,
+  const view = { action, navigation, choose, canAct, results, ready, onDismiss, mention, onInsertPath,
     scope: tabs ? scope : null, reopenPath, onReopen, matchesReopen };
   const latest = useRef(view);
   useLayoutEffect(() => { latest.current = view; });
@@ -168,7 +172,7 @@ export function QuickOpen({
   // the shell shortcuts never fire behind Quick Open.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+      if (composing.current || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
       // While a T32 row context menu is open it owns Escape/Tab/arrows and
       // restores focus to the search field itself; never dismiss Quick Open
       // out from under the menu.
@@ -202,7 +206,17 @@ export function QuickOpen({
         elements[target]?.focus();
         return;
       }
-      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.shiftKey) {
+        const field = inputRef.current;
+        if (event.key !== 'Enter' || !field || document.activeElement !== field || event.target !== field) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.repeat || !live.mention || field.disabled || field.readOnly || field.closest('[hidden],[inert]') ||
+            !live.canAct() || !live.navigation.target()) return;
+        live.onInsertPath?.(live.mention);
+        return;
+      }
       if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp'].includes(event.key)) {
         event.preventDefault();
         event.stopPropagation();
@@ -325,15 +339,17 @@ export function QuickOpen({
             aria-expanded="true"
             aria-autocomplete="list"
             aria-activedescendant={activeDescendant}
-            {...fileActionKeys(false, false, !!activeDescendant)}
+            {...fileActionKeys(!!mention, false, !!activeDescendant)}
             placeholder={local ? 'Search ' + label.toLowerCase() + ' or jump to a line…'
               : 'Search files or jump to a line (path:24:5 or path#L24)…'}
             value={query}
             spellCheck={false}
             autoComplete="off"
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; }}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
-              if (!fileActionsKey(event) || event.defaultPrevented ||
+              if (composing.current || !fileActionsKey(event) || event.defaultPrevented ||
                   event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
               event.preventDefault();
               event.stopPropagation();
@@ -481,7 +497,8 @@ export function QuickOpen({
         </div>
         <div className="palette-footer quick-open-footer">
           <span className="quick-open-footer-hint">
-            Read-only viewer · files outside the workspace are never exposed
+            {mention ? 'Shift+Enter adds the path to your prompt' :
+              'Read-only viewer · files outside the workspace are never exposed'}
           </span>
           <span className="palette-footer-brand">TruongCode</span>
         </div>

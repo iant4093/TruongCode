@@ -30,12 +30,21 @@ describe('returning to a freshly listed file tree', () => {
   const path = 'src/components/ui/Icon.tsx';
 
   it('requires a fresh exact child path for a folder and rejects file collisions and repeated answers', () => {
-    const folder = { path: 'src/components', expanded: [], offset: null, folderTick: 1 };
+    const folder = { path: 'src/components', expanded: [], offset: null, jump: { kind: 'directory' as const, tick: 1 } };
     expect(restoreTreeFolders(folder, PATHS)).toEqual(new Set(['src', 'src/components']));
     for (const invalid of [[], ['src/components2/new'], ['src/Components/x'], [path, path],
       [path, 'src/components'], [path, 'src']]) expect(restoreTreeFolders(folder, invalid)).toBeNull();
     const deep = 'x/'.repeat(128) + 'last';
     expect(restoreTreeFolders({ ...folder, path: deep }, [deep + '/file'])).toBeNull();
+  });
+
+  it('requires a single exact file and unambiguous branches for an explicit jump', () => {
+    const source = { path, expanded: [], offset: null, jump: { kind: 'file' as const, tick: 1 } };
+    expect(restoreTreeFolders(source, PATHS)).toEqual(new Set(['src', 'src/components', 'src/components/ui']));
+    for (const invalid of [[], ['Icon.tsx'], [path.toLowerCase()], [path, path], [path, 'src'],
+      [path, 'x', 'x'], [path + '/file'], [path, path + '/file']]) {
+      expect(restoreTreeFolders(source, invalid)).toBeNull();
+    }
   });
 
   it('reveals the target parents and restores only verified, still-listed expanded branches', () => {

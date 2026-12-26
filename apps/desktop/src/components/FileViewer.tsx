@@ -87,6 +87,7 @@ import {
   Film,
   FileText,
   FolderOpen,
+  FolderTree,
   Loader2,
   Music2,
   PanelRightOpen,
@@ -101,6 +102,7 @@ import type {
 } from '../contract';
 import { readWorkspaceMedia, workspaceFileStat } from '../contract';
 import { copyFilePath, filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
+import { visibleWorkspacePath } from '../lib/visiblePath';
 import { saveCopyAction } from '../lib/fileCopy';
 import { describeError } from '../lib/format';
 import {
@@ -257,7 +259,7 @@ export function FileViewer({
   findLocations,
   onOpenDefinition,
   onOpenPreviewLink,
-  onOpenPreviewFolder,
+  onShowInFiles,
   onHeadingHandled,
   position,
   onRemember,
@@ -294,7 +296,7 @@ export function FileViewer({
   findLocations?: typeof workspaceFileLocations;
   onOpenDefinition?: (opened: OpenedDefinition) => void;
   onOpenPreviewLink?: (url: string, current: () => boolean) => Promise<boolean>;
-  onOpenPreviewFolder?: (path: string, current: () => boolean) => void;
+  onShowInFiles?: (path: string, kind: 'file' | 'directory', current: () => boolean) => void;
   onHeadingHandled?: () => void;
   position?: FilePosition;
   onRemember?: (position: FilePosition) => void;
@@ -1182,6 +1184,23 @@ export function FileViewer({
         },
       };
     }
+    const sections = toContextSections(specs, icons, handlers);
+    const system = sections.find(section => section.id === 'system');
+    const show = system && onShowInFiles && currentFile && paths && tabs &&
+      visibleWorkspacePath(tabs.tabs.workspace, paths.relative) && current() && available();
+    if (show) {
+      let used = false;
+      system.items.unshift({
+        id: 'show-in-files', label: 'Show in Files', icon: FolderTree,
+        onSelect: () => {
+          if (used || !dispatch() || !current() || !available()) return;
+          used = true;
+          anchor.focus({ preventScroll: true });
+          restore?.();
+          onShowInFiles(paths.relative, 'file', () => document.activeElement === anchor && current() && available());
+        },
+      });
+    }
     showContextMenu({
       x: Math.round(rect.right - 220),
       y: Math.round(rect.bottom + 4),
@@ -1189,11 +1208,11 @@ export function FileViewer({
       menuId: 'file-viewer-open-in-menu',
       testId: 'context-menu-open-in',
       width: 236,
-      estimatedHeight: 220 + (copy[0]?.items.length ?? 0) * 38 +
+      estimatedHeight: 220 + (show ? 38 : 0) + (copy[0]?.items.length ?? 0) * 38 +
         (specs.find((s) => s.id === 'terminals')?.items.length ?? 0) * 36,
       anchor,
       fallbackFocus: closeRef.current,
-      sections: [...toContextSections(specs, icons, handlers), ...copy],
+      sections: [...sections, ...copy],
     });
   }
 
@@ -1223,12 +1242,12 @@ export function FileViewer({
     const href = anchor.getAttribute('href') ?? '';
     const action = previewDestination(href, displayPath);
     if (action.kind === 'folder') {
-      if (!onOpenPreviewFolder || !guardedPreviewPath(anchor) || file?.truncated || event.detail > 1 || event.altKey || event.metaKey ||
+      if (!onShowInFiles || !guardedPreviewPath(anchor) || file?.truncated || event.detail > 1 || event.altKey || event.metaKey ||
           event.ctrlKey || event.shiftKey || !markdownLinkTab(href, displayPath, expectedWorkspace)) return;
       const visible = previewLinkCurrent(root, anchor);
       if (!copyCurrent() || !visible()) return;
       anchor.focus({ preventScroll: true });
-      onOpenPreviewFolder(action.path, () => document.activeElement === anchor &&
+      onShowInFiles(action.path, 'directory', () => document.activeElement === anchor &&
         copyCurrent() && visible() && currentMarkdown() === root);
       return;
     }
@@ -1338,7 +1357,7 @@ export function FileViewer({
           <MarkdownFilePreview
             file={loaded} text={model.content} mermaid={renderMermaid}
             workspace={copyReady ? tabs?.tabs.workspace : undefined}
-            folders={!!onOpenPreviewFolder}
+            folders={!!onShowInFiles}
             context={suspended ? undefined : fileContext}
             revision={JSON.stringify([path, watchEvent?.seq, mediaRefreshKey])}
             blocked={loaded.truncated ? 'Switch to Source to quote complete lines from a partial file.'

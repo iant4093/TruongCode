@@ -8729,6 +8729,215 @@ fn saved_message_search_is_explicit_and_never_prints_other_chats_to_scrollback()
 }
 
 #[test]
+fn terminal_padded_tab_id_picks_the_real_tab_after_a_title_collision() {
+    for mini in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let local = normalize_path(&canonicalize_workspace(&paths.workspace_root).unwrap());
+        let save = |title: &str, body: &str| {
+            let row = db
+                .create_session(&NewSession::new(&local, "fixture").with_title(title))
+                .unwrap();
+            db.append_message(&Message::text(
+                row.id,
+                Role::Assistant,
+                body,
+                row.created_at,
+            ))
+            .unwrap();
+            row.id.to_string()
+        };
+        let target = save("REAL_TAB", "INTENDED_REPLY");
+        let decoy = save(&target, "DECOY_REPLY");
+        let before = db.list_sessions().unwrap();
+        let mut screen = WorkbenchScreen::new();
+        for (id, reply) in [(&decoy, "DECOY_REPLY"), (&target, "INTENDED_REPLY")] {
+            term.send(if mini { b"\x12" } else { b"\x0c" });
+            screen.wait(&mut term, &["sessions · newest first", "REAL_TAB"]);
+            term.send(format!("\x1b[200~{id}\x1b[201~").as_bytes());
+            screen.wait(&mut term, &["1 of 3 match", id]);
+            term.send(b"\r");
+            screen.check(&mut term, &[reply], &["sessions · newest first"]);
+        }
+        term.send(b"\x18t");
+        screen.wait(&mut term, &["Open tabs · 3", "REAL_TAB", &target]);
+        let filter = if mini {
+            target.clone()
+        } else {
+            format!(" {target} ")
+        };
+        if mini {
+            term.send(filter.as_bytes());
+        } else {
+            term.send(format!("\x1b[200~{filter}\x1b[201~").as_bytes());
+        }
+        screen.wait(
+            &mut term,
+            &[&format!("› {filter}▌"), "›  3  [current]  REAL_TAB"],
+        );
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["INTENDED_REPLY"],
+            &["Open tabs ·", "DECOY_REPLY"],
+        );
+        term.shutdown();
+        assert_eq!(db.list_sessions().unwrap(), before);
+    }
+}
+
+#[test]
+fn terminal_padded_session_id_ignores_the_same_title_across_scope_changes() {
+    for mini in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let local = normalize_path(&canonicalize_workspace(&paths.workspace_root).unwrap());
+        let save = |title: &str, body: &str| {
+            let row = db
+                .create_session(&NewSession::new(&local, "fixture").with_title(title))
+                .unwrap();
+            db.append_message(&Message::text(
+                row.id,
+                Role::Assistant,
+                body,
+                row.created_at,
+            ))
+            .unwrap();
+            row.id.to_string()
+        };
+        let target = save("CHECKED_CHAT", "REVIEWED_CHAT_REPLY");
+        let decoy = save(&target, "WRONG_ID_REPLY");
+        let before = db.list_sessions().unwrap();
+        let mut screen = WorkbenchScreen::new();
+        term.send(if mini { b"\x12" } else { b"\x0c" });
+        screen.wait(
+            &mut term,
+            &["sessions · newest first", "CHECKED_CHAT", &decoy[..8]],
+        );
+        term.send(format!("\x1b[200~ {target} \x1b[201~").as_bytes());
+        screen.check(
+            &mut term,
+            &["1 of 3 match", "CHECKED_CHAT", &target],
+            &[&decoy[..8]],
+        );
+        term.send(b"\x01");
+        screen.wait(
+            &mut term,
+            &["Chats across projects · 1", "CHECKED_CHAT", &target],
+        );
+        term.send(b"\x01");
+        screen.check(
+            &mut term,
+            &["1 of 3 match", "CHECKED_CHAT", &target],
+            &[&decoy[..8]],
+        );
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("REVIEWED_CHAT_REPLY"));
+        term.send(b"\r");
+        screen.wait(&mut term, &["REVIEWED_CHAT_REPLY"]);
+        term.shutdown();
+        assert!(!Pty::primary(&term.bytes).contains(&target));
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("WRONG_ID_REPLY"));
+        assert_eq!(db.list_sessions().unwrap(), before);
+    }
+}
+
+#[test]
+fn terminal_session_filter_reset_waits_for_paint_and_retains_scope_and_draft() {
+    for mini in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let local = canonicalize_workspace(&paths.workspace_root).unwrap();
+        let row = db
+            .create_session(
+                &NewSession::new(normalize_path(&local), "fixture").with_title("RESET_CHAT"),
+            )
+            .unwrap();
+        db.append_message(&Message::text(
+            row.id,
+            Role::Assistant,
+            "UNOPENED_REPLY",
+            row.created_at,
+        ))
+        .unwrap();
+        let before = db.list_sessions().unwrap();
+        term.send(b"\x1b[200~PARK_THIS_TEXT\x1b[201~");
+        term.wait_for_draft_frame("PARK_THIS_TEXT");
+        let mut screen = WorkbenchScreen::new();
+        term.send(if mini { b"\x12" } else { b"\x0c" });
+        screen.wait(&mut term, &["sessions · newest first", "RESET_CHAT"]);
+        for scoped in [false, true] {
+            term.send(b"\x1b[200~rEset_\x1b[201~");
+            screen.wait(&mut term, &["rEset_", "Ctrl+U", "RESET_CHAT"]);
+            if scoped {
+                term.send(b"\x01");
+                screen.wait(
+                    &mut term,
+                    &["Chats across projects", "rEset_", &row.id.to_string()],
+                );
+                term.send(b"\x01");
+                screen.wait(&mut term, &["sessions ·", "rEset_", &row.id.to_string()]);
+            }
+            term.send(b"\x15\r");
+            screen.check(
+                &mut term,
+                &["sessions · newest first", "RESET_CHAT"],
+                &["rEset_", "UNOPENED_REPLY"],
+            );
+        }
+        term.send(b"\x1b");
+        screen.check(&mut term, &["PARK_THIS_TEXT"], &["RESET_CHAT"]);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "rEset_",
+            "PARK_THIS_TEXT",
+            "RESET_CHAT",
+            &row.id.to_string(),
+        ] {
+            assert!(!public.contains(private), "{public}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("UNOPENED_REPLY"));
+        assert_eq!(db.list_sessions().unwrap(), before);
+    }
+}
+
+#[test]
 fn terminal_session_scope_keeps_the_filter_and_requires_a_fresh_visible_local_choice() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();
@@ -9404,6 +9613,87 @@ TRUONGCODE_TEST_PROMPT="test-peer-pta"
     ] {
         assert!(!public.contains(private));
     }
+}
+
+#[test]
+fn session_pager_keeps_titles_private_and_restores_terminal_on_quit_or_interrupt() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let repo = SqliteRepository::open(database_path(&paths)).unwrap();
+    let workspace = normalize_path(&paths.workspace_root);
+    for index in 0..44 {
+        let title = if index == 43 {
+            "Fix the parser".to_owned()
+        } else if index == 42 {
+            KEY.to_owned()
+        } else {
+            format!("other trial {index}")
+        };
+        let item = repo
+            .create_session(&NewSession::new(&workspace, "test").with_title(title))
+            .unwrap();
+        // The inventory is ordered by session activity, independent of message times.
+        // Distinguish the last chat even when the clock has coarse resolution.
+        for _ in 41..index {
+            repo.update_session_mode(item.id, item.mode).unwrap();
+        }
+        repo.append_message(&Message::new(
+            item.id,
+            Role::User,
+            vec![opencode_core::MessagePart::text("bounded sample")],
+            opencode_core::now_millis() + index,
+        ))
+        .unwrap();
+    }
+    drop(repo);
+    for (args, quit, code) in [
+        (&["session", "list"][..], b"q".as_slice(), 0),
+        (&["sessions", "--full"], b"\x03".as_slice(), 130),
+    ] {
+        let mut term = Pty::attach(
+            export_command(root.path(), &paths.workspace_root, args),
+            false,
+        );
+        term.set_geometry(10, 60);
+        term.wait(ENTER);
+        // Inspect the composed frame. The diff renderer may split labels
+        // across cursor moves when a prior label already contained spaces.
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(10.try_into().unwrap(), 60.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        screen.check(
+            &mut term,
+            &["Fix the parser", "q quit", "(private row)"],
+            &[KEY],
+        );
+        term.send(b"/trial 11\r");
+        screen.wait(&mut term, &["trial 11", "1 / 1 · n N"]);
+        term.send(quit);
+        wait_for_export_exit(&mut term, code);
+        assert!(!String::from_utf8_lossy(&term.bytes).contains(KEY));
+        assert!(!Pty::primary(&term.bytes).contains("parser"));
+    }
+    for args in [
+        &["session", "list", "--no-pager"][..],
+        &["session", "list", "--json"],
+    ] {
+        let mut term = Pty::attach(
+            export_command(root.path(), &paths.workspace_root, args),
+            false,
+        );
+        wait_for_export_exit(&mut term, 0);
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(text.contains("Fix the parser") && !text.contains(ENTER));
+    }
+    let mut pipe = launch_export(
+        root.path(),
+        &paths.workspace_root,
+        &["session", "list", "-n", "1"],
+    );
+    let bytes = finish_export(&mut pipe, 0);
+    assert!(!String::from_utf8_lossy(&pipe.bytes).contains(ENTER));
+    assert!(String::from_utf8_lossy(&bytes).contains("Fix the parser"));
 }
 
 fn launch_export(root: &Path, project: &Path, args: &[&str]) -> Pty {

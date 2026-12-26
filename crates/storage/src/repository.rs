@@ -62,7 +62,7 @@ mod tool_changes;
 mod tool_exchange;
 mod worker_tree;
 mod workers;
-pub use approvals::ApprovalReview;
+pub use approvals::{ApprovalReview, ReadOnlyApprovals};
 pub use chat_window::{ChatWindowHistory, ChatWindowMessage};
 pub use export_shape::SessionShapeMessage;
 pub use goals::SessionGoal;

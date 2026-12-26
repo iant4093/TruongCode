@@ -768,3 +768,22 @@ fn export_picker_requires_a_terminal_and_rejects_explicit_ids_without_creating_s
             .contains("private prompt"));
     }
 }
+
+#[test]
+fn session_pager_never_intercepts_redirected_results() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    seed(&repo, &normalize_path(&lab.paths.workspace_root), None);
+    drop(repo);
+    for command in [&["sessions"][..], &["session", "list"]] {
+        for options in [&[][..], &["--full"], &["--search", "prompt"], &["--json"]] {
+            let args = [command, options].concat();
+            let result = lab.run(&args);
+            let plain = lab.run(&[&args[..], &["--no-pager"]].concat());
+            assert!(result.status.success() && plain.status.success());
+            assert!(!result.stdout.is_empty() && !result.stdout.contains(&0x1b));
+            assert_eq!(result.stdout, plain.stdout);
+            assert_eq!(result.stderr, plain.stderr);
+        }
+    }
+}

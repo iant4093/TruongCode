@@ -1,10 +1,23 @@
 import type { WorkspaceFileMatch } from '../contract';
 import { validTabPath, type FileTabs } from './fileTabs';
 import { fileQueryTarget } from './files';
+import { matchesFileLabel } from './filePathCopy';
+import { mentionablePath } from './fileMention';
+import { visibleWorkspacePath } from './visiblePath';
 
 export const quickOpenScopes = ['workspace', 'open', 'closed'] as const;
 export type QuickOpenScope = typeof quickOpenScopes[number];
 export type TabScope = Exclude<QuickOpenScope, 'workspace'>;
+
+/** A line/column is a viewer instruction, never part of an inserted path.
+ * Tab names alone cannot establish that the path still belongs to Files. */
+export function quickMentionPath(workspace: string | undefined, scope: QuickOpenScope,
+  selected: WorkspaceFileMatch | undefined, listed: readonly WorkspaceFileMatch[]) {
+  if (scope !== 'workspace' || !workspace || !selected || !matchesFileLabel(selected) ||
+      !mentionablePath(selected.path) || !visibleWorkspacePath(workspace, selected.path)) return null;
+  const rows = listed.filter(row => row.path === selected.path);
+  return rows.length === 1 && matchesFileLabel(rows[0]) ? selected.path : null;
+}
 
 export function nextQuickOpenScope(scope: QuickOpenScope, reverse: boolean): QuickOpenScope {
   const n = quickOpenScopes.length;

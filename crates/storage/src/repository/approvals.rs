@@ -8,6 +8,9 @@ use opencode_core::permission::engine::is_paid_classification;
 use rusqlite::{OptionalExtension, TransactionBehavior};
 use std::collections::BTreeMap;
 
+mod readonly;
+pub use readonly::ReadOnlyApprovals;
+
 /// Private snapshot of one project's approvals. Only the aggregate group
 /// counts are intended for display. A reused ID or an unchanged count on
 /// its own does not establish that a review is still current.

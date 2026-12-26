@@ -278,6 +278,47 @@ async fn session_pins_keep_last_good_state_on_lock_failure_and_never_replace_bad
 }
 
 #[tokio::test]
+async fn padded_session_id_ignores_pinned_lookalikes_and_preserves_archive_rules() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let original = host.session_id;
+    let real = saved_session(&host, "Original", None);
+    let title = saved_session(&host, &real.id.to_string(), None);
+    focus(&mut host, &title).await;
+    pin(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(host
+        .runtime
+        .repository
+        .set_session_archived(real.id, true)
+        .is_ok());
+    for query in [real.id.to_string(), format!("\u{2003}{}\u{a0}", real.id)] {
+        host.open_sessions();
+        host.state.handle_paste(&query);
+        assert_eq!(host.state.pin_slots(), [title.id]);
+        assert_eq!(listed(&host), [real.id]);
+        assert!(host.state.session_is_archived(real.id));
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        assert_eq!(listed(&host), [real.id]);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    host.open_sessions();
+    host.state
+        .handle_paste(&format!("  @session:{}  ", real.id));
+    assert!(listed(&host).is_empty());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(host.runtime.repository.delete_session(real.id).unwrap());
+    host.open_sessions();
+    host.state.handle_paste(&format!(" {} ", real.id));
+    assert!(listed(&host).is_empty());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, original);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn session_pins_never_promote_an_id_like_title_after_reorder_refresh_or_delete() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);

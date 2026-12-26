@@ -3061,6 +3061,13 @@ impl AppState {
                 {
                     self.request_session_pin()
                 }
+                KeyCode::Char('u' | 'U')
+                    if key.kind == KeyEventKind::Press
+                        && key.modifiers == KeyModifiers::CONTROL =>
+                {
+                    self.clear_session_filter();
+                    Vec::new()
+                }
                 KeyCode::Char('r' | 'R') => vec![Effect::RefreshSessions],
                 KeyCode::Char('n') if sessions.is_empty() => vec![Effect::NewSession],
                 _ => Vec::new(),

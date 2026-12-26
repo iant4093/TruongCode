@@ -348,6 +348,38 @@ impl OutputTarget {
         )
     }
 
+    /// An explicit answer remains an ordinary new file. In a temporary run
+    /// an absent app database, journal, log or config is not an output slot.
+    pub(super) fn outside_profile(
+        &self,
+        paths: &opencode_integrations::config::ConfigPaths,
+    ) -> Result<(), TransferError> {
+        let bad = || {
+            invalid("Use --output-last-message outside the app data, settings and state folders for a temporary run.")
+        };
+        let state =
+            opencode_storage::snapshots::default_state_root().map(|root| root.join("opencode-rs"));
+        for root in [
+            Some(&paths.data_dir),
+            Some(&paths.global_config_dir),
+            state.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let path = crate::worktrees::checked_user_directory(root).map_err(|_| bad())?;
+            let protected = match std::fs::canonicalize(&path) {
+                Ok(real) => crate::runtime::strip_verbatim_prefix(real),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => path,
+                Err(_) => return Err(bad()),
+            };
+            if self.path.starts_with(&protected) || protected.starts_with(&self.path) {
+                return Err(bad());
+            }
+        }
+        Ok(())
+    }
+
     fn select(
         destination: &Path,
         path_error: &'static str,

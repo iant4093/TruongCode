@@ -4462,6 +4462,29 @@ impl AppState {
 
     /// Remove the last filter character.
     pub fn backspace_session_filter(&mut self) -> bool {
+        self.trim_session_filter(false)
+    }
+
+    pub(super) fn can_clear_session_filter(&self) -> bool {
+        self.prompt_available()
+            && self.saved_search.is_none()
+            && self
+                .local_scope
+                .as_ref()
+                .is_none_or(|scope| Some(scope.session) == self.session_id)
+            && matches!(&self.overlay,
+                Overlay::Sessions { action: SessionAction::Browse, query, .. } if !query.is_empty())
+    }
+
+    pub(super) fn clear_session_filter(&mut self) {
+        if self.can_clear_session_filter() && self.trim_session_filter(true) {
+            // A reset may replace the selected chat with a pin. Buffered
+            // Enter, delete or archive keys must wait for the new row.
+            self.await_picker_frame();
+        }
+    }
+
+    fn trim_session_filter(&mut self, all: bool) -> bool {
         self.invalidate_local_scope();
         let Overlay::Sessions {
             pins,
@@ -4480,7 +4503,11 @@ impl AppState {
         if *action != SessionAction::Browse || query.is_empty() {
             return false;
         }
-        query.pop();
+        if all {
+            query.clear();
+        } else {
+            query.pop();
+        }
         *selected = 0;
         *matches = pins.matches(sessions, archived, query);
         *error = None;

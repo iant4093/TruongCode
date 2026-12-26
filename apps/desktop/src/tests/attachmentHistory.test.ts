@@ -152,6 +152,31 @@ it('bounds retained text and step count, including after undo then a new removal
   }
 });
 
+it('limits native grouping to contiguous path edits on the same draft, tray and undo direction', () => {
+  const h = new AttachmentHistory();
+  const files = [pdf];
+  const prompt = { text: 'Keep this', files };
+  const path = { text: 'Keep @one this', files };
+  const typed = { text: 'Keep @one more this', files };
+  h.record(prompt, path, 'path');
+  h.record(path, typed, 'typing');
+  expect(h.nativePath(typed.text, files, false)).toBe(true);
+  expect(h.nativePath(typed.text, files, true)).toBe(false);
+  expect(h.nativePath(typed.text, [...files], false)).toBe(false);
+  expect(h.nativePath(path.text, files, false)).toBe(false);
+  const first = h.replay(typed.text, files, false, path.text)!;
+  expect(h.nativePath(first.text, first.files, false)).toBe(true);
+  expect(h.nativePath(first.text, first.files, true)).toBe(true);
+  const second = h.replay(first.text, first.files, false, prompt.text)!;
+  expect(h.nativePath(second.text, second.files, false)).toBe(false);
+  expect(h.nativePath(second.text, second.files, true)).toBe(true);
+  h.clear();
+  expect(h.nativePath(second.text, second.files, true)).toBe(false);
+  h.record(prompt, path, 'path');
+  h.record(path, typed, 'native');
+  expect(h.nativePath(typed.text, files, false)).toBe(false);
+});
+
 it('splits native WebKit undo groups only at observed path edits in the same editor', () => {
   const h = new AttachmentHistory();
   const files = [pdf];
@@ -166,6 +191,8 @@ it('splits native WebKit undo groups only at observed path edits in the same edi
   for (const position of [typed, second, first, prompt]) h.observeUndo(position.text);
   const undoTyping = h.replay(typed.text, files, false, '')!;
   expect(undoTyping).toEqual(second);
+  expect(h.nativePath(second.text, undoTyping.files, false)).toBe(false);
+  expect(h.nativePath(second.text, undoTyping.files, true)).toBe(false);
   expect(h.hasSplit(false)).toBe(true);
   const undoTwo = h.replay(second.text, undoTyping.files, false)!;
   expect(undoTwo).toEqual(first);

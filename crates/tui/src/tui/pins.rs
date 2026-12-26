@@ -82,17 +82,6 @@ impl Pins {
         archived: &HashSet<Uuid>,
         query: &str,
     ) -> Vec<usize> {
-        // A full session ID is an exact lookup, including after refresh and
-        // reorder. A chat titled with that ID must never take its place.
-        if query.len() == 36 {
-            if let Ok(id) = Uuid::parse_str(query) {
-                return sessions
-                    .iter()
-                    .position(|row| row.id == id)
-                    .into_iter()
-                    .collect();
-            }
-        }
         if crate::tui::sessions::chat_literal_id(query).is_some_and(|id| archived.contains(&id)) {
             return Vec::new();
         }

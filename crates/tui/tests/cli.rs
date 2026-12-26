@@ -479,6 +479,46 @@ fn expected_tool_names() -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn ephemeral_accepts_both_names_and_rejects_persistent_launches() {
+    for spelling in ["--ephemeral", "--no-session-persistence"] {
+        let run =
+            Cli::try_parse_from(["opencode-rs", "run", spelling, "--stdin", "-o", "file"]).unwrap();
+        let Some(CliCommand::Run(args)) = run.command else {
+            panic!("expected run");
+        };
+        assert!(args.ephemeral);
+        for conflict in [
+            &["--continue"][..],
+            &["--session", "11111111-2222-3333-4444-555555555555"],
+            &["--continue", "--fork"],
+            &["--archived"],
+            &["--title", "title"],
+            &["--worktree=x"],
+        ] {
+            let mut args = vec!["opencode-rs", "run", spelling, "--stdin"];
+            args.extend_from_slice(conflict);
+            assert_eq!(
+                Cli::try_parse_from(args).unwrap_err().kind(),
+                ErrorKind::ArgumentConflict
+            );
+        }
+    }
+    let help = Cli::try_parse_from(["opencode-rs", "run", "--help"])
+        .unwrap_err()
+        .to_string();
+    for word in [
+        "--ephemeral",
+        "--no-session-persistence",
+        "undo",
+        "Workspace edits",
+        "charges",
+        "Temporary files",
+    ] {
+        assert!(help.contains(word), "missing {word} in {help}");
+    }
+}
+
+#[test]
 fn clap_parses_every_subcommand_and_run_flags() {
     let bare = Cli::try_parse_from(["opencode-rs"]).expect("bare invocation parses");
     assert_eq!(bare.command, None, "no subcommand must default to the TUI");
@@ -502,6 +542,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         run.command,
         Some(CliCommand::Run(RunArgs {
+            ephemeral: false,
             prompt: vec!["hello".to_owned()],
             files: Vec::new(),
             worktree: None,
@@ -532,6 +573,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         default_run.command,
         Some(CliCommand::Run(RunArgs {
+            ephemeral: false,
             prompt: vec!["hello".to_owned()],
             files: Vec::new(),
             worktree: None,
@@ -571,6 +613,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         continue_run.command,
         Some(CliCommand::Run(RunArgs {
+            ephemeral: false,
             prompt: vec!["follow up".to_owned()],
             files: Vec::new(),
             worktree: None,
@@ -600,6 +643,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         short_continue.command,
         Some(CliCommand::Run(RunArgs {
+            ephemeral: false,
             prompt: vec!["follow up".to_owned()],
             files: Vec::new(),
             worktree: None,
@@ -639,6 +683,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         session_continue.command,
         Some(CliCommand::Run(RunArgs {
+            ephemeral: false,
             prompt: vec!["follow up".to_owned()],
             files: Vec::new(),
             worktree: None,
@@ -668,6 +713,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         sessions.command,
         Some(CliCommand::Sessions(SessionsArgs {
+            no_pager: false,
             since: None,
             until: None,
             sort: None,
@@ -684,6 +730,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         sessions_json.command,
         Some(CliCommand::Sessions(SessionsArgs {
+            no_pager: false,
             since: None,
             until: None,
             sort: None,
@@ -1953,13 +2000,20 @@ async fn runtime_allow_always_persists_approval_and_reloads() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_c_cancels_turn_and_exits_130() {
-    assert_signal_cancels_turn("-INT", 130).await;
+    assert_signal_cancels_turn("-INT", 130, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sigterm_cancels_turn_and_exits_143() {
-    assert_signal_cancels_turn("-TERM", 143).await;
+    assert_signal_cancels_turn("-TERM", 143, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_signals_stop_tools_and_remove_temporary_files_without_an_answer() {
+    assert_signal_cancels_turn("-INT", 130, true).await;
+    assert_signal_cancels_turn("-TERM", 143, true).await;
 }
 
 #[cfg(windows)]
@@ -2001,7 +2055,8 @@ async fn ctrl_break_cancels_turn_and_exits_130() {
         tokio::time::sleep(Duration::from_secs(30)).await;
         panic!("the shell descendant was never cancelled");
     }
-    assert_signal_cancels_turn("Ctrl+Break", 130).await;
+    assert_signal_cancels_turn("Ctrl+Break", 130, false).await;
+    assert_signal_cancels_turn("Ctrl+Break", 130, true).await;
 }
 
 #[cfg(windows)]
@@ -2027,7 +2082,7 @@ fn send_ctrl_break(group: u32) {
     assert_ne!(sent, 0, "Ctrl+Break: {}", std::io::Error::last_os_error());
 }
 
-async fn assert_signal_cancels_turn(signal: &str, exit_code: i32) {
+async fn assert_signal_cancels_turn(signal: &str, exit_code: i32, ephemeral: bool) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
     let env = TestEnv::new();
@@ -2045,6 +2100,15 @@ async fn assert_signal_cancels_turn(signal: &str, exit_code: i32) {
         "-o",
         "interrupted.txt",
     ]);
+    let scratch = env.root.path().join("scratch");
+    if ephemeral {
+        std::fs::create_dir(&scratch).unwrap();
+        command
+            .arg("--ephemeral")
+            .env("TMPDIR", &scratch)
+            .env("TMP", &scratch)
+            .env("TEMP", &scratch);
+    }
     command
         .env("ANTHROPIC_API_KEY", TEST_API_KEY)
         .env_remove("TRUONGCODE_SHELL")
@@ -2186,6 +2250,11 @@ async fn assert_signal_cancels_turn(signal: &str, exit_code: i32) {
         ),
         "the slow tool call started before cancellation"
     );
+    if ephemeral {
+        assert!(!env.db_path().exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
+        assert_eq!(std::fs::read_dir(scratch).unwrap().count(), 0);
+    }
     server.shutdown().await;
 }
 
@@ -4560,7 +4629,12 @@ async fn run_json_headless_never_registers_the_request_secret_tool() {
 
 #[test]
 fn clap_run_formats_are_explicit_and_exclusive() {
-    for (name, format) in [("default", RunFormat::Default), ("json", RunFormat::Json)] {
+    for (name, format) in [
+        ("default", RunFormat::Default),
+        ("json", RunFormat::Json),
+        ("opencode", RunFormat::OpenCode),
+        ("opencode-json", RunFormat::OpenCode),
+    ] {
         let cli = Cli::try_parse_from([
             "opencode-rs",
             "run",
@@ -4586,6 +4660,12 @@ fn clap_run_formats_are_explicit_and_exclusive() {
             .kind(),
         ErrorKind::InvalidValue
     );
+    assert_eq!(
+        Cli::try_parse_from(["opencode-rs", "auth", "list", "--format", "opencode"])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidValue
+    );
     for operation in ["export", "import"] {
         let mut args = vec!["opencode-rs", "session", operation];
         if operation == "import" {
@@ -4601,11 +4681,8 @@ fn clap_run_formats_are_explicit_and_exclusive() {
     assert!(Cli::try_parse_from(["opencode-rs", "session", "export", "bad-uuid"]).is_err());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn run_format_and_thinking_keep_parent_and_child_output_separate() {
+fn parent_worker_dialogue() -> String {
     use serde_json::json;
-    let env = TestEnv::new();
-    env.write_project_config("ask");
     let response = |blocks: Vec<Value>, stop: &str| {
         let mut frames = Vec::new();
         for (index, block) in blocks.into_iter().enumerate() {
@@ -4619,7 +4696,7 @@ async fn run_format_and_thinking_keep_parent_and_child_output_separate() {
         frames.push("event: message_stop\ndata: {}\n\n".to_owned());
         json!({"status":200,"headers":{},"sse_frames":frames}).to_string()
     };
-    let dialogue = [
+    [
         response(vec![json!({"type":"tool_use","name":"subagent","id":"child","input":{"prompt":"inspect"}})],"tool_use"),
         response(vec![
             json!({"type":"thinking","thinking":"worker-reasoning","signature":"opaque-worker-signature"}),
@@ -4629,7 +4706,84 @@ async fn run_format_and_thinking_keep_parent_and_child_output_separate() {
             json!({"type":"thinking","thinking":"parent-reasoning","signature":"opaque-parent-signature"}),
             json!({"type":"text","text":"parent-answer"}),
         ],"end_turn"),
-    ].join("\n");
+    ].join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_parent_stream_omits_worker_steps_and_gates_reasoning() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let path = env.root.path().join("compat-thinking.jsonl");
+    std::fs::write(&path, format!("{}\n", parent_worker_dialogue()).repeat(2)).unwrap();
+    let server = MockCassetteServer::start(path).await;
+    env.write_models(server.base_url());
+    for thinking in [true, false] {
+        let mut args = vec!["run", "hello", "--yes", "--format", "opencode"];
+        if thinking {
+            args.push("--thinking");
+        }
+        let output = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&output, 0, "OpenCode-compatible parent reasoning");
+        let text = stdout_of(&output);
+        assert!(!text.contains("worker-reasoning") && !text.contains("opaque-"));
+        assert_eq!(text.contains("parent-reasoning"), thinking);
+        assert!(!stderr_of(&output).contains("reasoning"));
+        let events: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let matching = |kind: &str| events.iter().filter(|e| e["type"] == kind).count();
+        assert_eq!(matching("step_start"), 2);
+        assert_eq!(matching("step_finish"), 2);
+        assert_eq!(matching("tool_use"), 1);
+        assert_eq!(matching("text"), 1);
+        assert_eq!(matching("reasoning"), usize::from(thinking));
+        assert_eq!(events[events.len() - 2]["part"]["text"], "parent-answer");
+        assert!(events
+            .iter()
+            .all(|e| e["sessionID"] == events[0]["sessionID"]));
+    }
+    assert_eq!(server.request_count(), 6);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_parent_failure_is_one_terminal_error_without_a_saved_answer() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server =
+        MockCassetteServer::start(repo_root().join("tests/cassettes/anthropic/http_400.jsonl"))
+            .await;
+    env.write_models(server.base_url());
+    let output = env
+        .run_cli(
+            &["run", "hello", "--format=opencode", "-o", "failed.txt"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 1, "OpenCode provider failure");
+    let events: Vec<Value> = stdout_of(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.iter().filter(|e| e["type"] == "error").count(), 1);
+    assert!(!events.iter().any(|e| e["type"] == "step_finish"));
+    let last = events.last().unwrap();
+    assert_eq!(last["error"]["type"], "provider");
+    assert!(last["error"]["message"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(!stdout_of(&output).contains(TEST_API_KEY));
+    assert!(!env.workspace.join("failed.txt").exists());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_format_and_thinking_keep_parent_and_child_output_separate() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let dialogue = parent_worker_dialogue();
     let path = env.root.path().join("thinking.jsonl");
     std::fs::write(&path, format!("{dialogue}\n").repeat(3)).unwrap();
     let server = MockCassetteServer::start(path).await;

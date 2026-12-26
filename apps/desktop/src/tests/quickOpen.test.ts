@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { changeFileTabs, type FileTabs } from '../lib/fileTabs';
-import { matchFileTabs, nextQuickOpenScope } from '../lib/quickOpen';
+import { matchFileTabs, nextQuickOpenScope, quickMentionPath } from '../lib/quickOpen';
 
 const files: FileTabs = {
   workspace: 'C:/demo', root: 'session',
@@ -9,6 +9,20 @@ const files: FileTabs = {
   closed: ['a/b.ts', 'a/c.ts', 'docs/old/App.tsx', 'a/d.ts'],
 };
 const paths = (query: string) => matchFileTabs(files, 'open', query).matches.map((row) => row.path);
+
+it('requires an unambiguous visible workspace match before inserting a path', () => {
+  const row = { name: 'Guide.md', dir: 'src', path: 'src/Guide.md' };
+  expect(quickMentionPath(files.workspace, 'workspace', row, [{ ...row }])).toBe(row.path);
+  for (const rows of [[], [row, row], [{ ...row, dir: 'other' }], [{ ...row, name: 'guide.md' }]]) {
+    expect(quickMentionPath(files.workspace, 'workspace', row, rows)).toBeNull();
+  }
+  for (const name of ['.env', 'a:b', 'secret.key', 'file\u202emd']) {
+    const file = { name, dir: 'src', path: 'src/' + name };
+    expect(quickMentionPath(files.workspace, 'workspace', file, [file])).toBeNull();
+  }
+  expect(quickMentionPath(undefined, 'workspace', row, [row])).toBeNull();
+  expect(quickMentionPath(files.workspace, 'closed', row, [row])).toBeNull();
+});
 
 it('keeps active first, resolves exact names above other matches and filters full paths by all terms', () => {
   expect(paths('')).toEqual([files.active, ...files.paths.filter((path) => path !== files.active)]);

@@ -790,10 +790,15 @@ impl Tabs {
     }
 
     fn filter(&self, query: &str, closed: bool) -> Vec<Uuid> {
-        if let Some(id) = super::sessions::literal_id(query) {
+        // A full ID targets one tab even when another tab uses it as a
+        // title. Only explicit @session references exclude worker tabs.
+        let reference = super::sessions::literal_id(query);
+        if let Some(id) = reference.or_else(|| super::sessions::bare_id(query)) {
             return self
                 .entries(closed)
-                .find(|tab| tab.id == id && !id.is_nil() && tab.parent.is_none())
+                .find(|tab| {
+                    tab.id == id && !id.is_nil() && (reference.is_none() || tab.parent.is_none())
+                })
                 .map(|tab| tab.id)
                 .into_iter()
                 .collect();

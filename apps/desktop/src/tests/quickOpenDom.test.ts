@@ -20,6 +20,7 @@ const tabs: FileTabs = {
 };
 const workspaceRow = { path: 'workspace.ts', name: 'workspace.ts', dir: '' };
 const choose = vi.fn();
+const insert = vi.fn();
 const reopen = vi.fn();
 const dismiss = vi.fn();
 const open = vi.fn();
@@ -28,9 +29,10 @@ const oldScroll = Element.prototype.scrollIntoView;
 let host: HTMLDivElement;
 let root: Root;
 const tick = (time = 0) => act(async () => { await vi.advanceTimersByTimeAsync(time); });
-const render = (initialScope: QuickOpenScope = 'workspace', watchTick = 0, files = tabs) =>
+const render = (initialScope: QuickOpenScope = 'workspace', watchTick = 0, files = tabs, recentFiles: WorkspaceFileMatch[] = []) =>
   act(async () => root.render(createElement(QuickOpen, {
     initialScope, watchTick, tabs: files, onChoose: choose, onReopen: reopen,
+    recentFiles, onInsertPath: insert,
     matchesReopen: (e) => e.ctrlKey && e.shiftKey && e.key === 'T',
     reopenPath: files.closed[0], onDismiss: dismiss, editors: [], revealLabel: 'Reveal',
     onOpenInEditor: open, onReveal: reveal,
@@ -221,6 +223,58 @@ it('rejects detached context actions even when the same path still appears for a
 });
 
 const match = (dir: string) => ({ dir, name: 'main.ts', path: dir + '/main.ts' });
+
+it('offers Shift+Enter on a live workspace path and preserves normal line and column navigation', async () => {
+  const row = match('shared/雪 day');
+  search.mockResolvedValueOnce([match('other'), row]);
+  await render();
+  await type('main.ts:12:2');
+  await tick(120);
+  await key('ArrowDown');
+  expect(selected().dataset.path).toBe(row.path);
+  expect(input().getAttribute('aria-keyshortcuts')).toBe('Shift+Enter Shift+F10');
+  expect(host.querySelector('.quick-open-footer')?.textContent).toContain('Shift+Enter');
+  for (const init of [{ repeat: true }, { ctrlKey: true }, { metaKey: true }, { altKey: true },
+    { keyCode: 229 }, { isComposing: true }]) await key('Enter', { shiftKey: true, ...init });
+  await act(async () => { input().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  await key('Enter', { shiftKey: true });
+  await act(async () => { input().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  expect(insert).not.toHaveBeenCalled();
+  expect(await key('Enter', { shiftKey: true })).toBe(true);
+  expect(insert).toHaveBeenCalledExactlyOnceWith(row.path);
+  expect(choose).not.toHaveBeenCalled();
+  expect(search).toHaveBeenCalledTimes(1);
+  await key('Enter');
+  expect(choose).toHaveBeenCalledExactlyOnceWith(row, 12, undefined, 2);
+});
+
+it('never inserts an unlisted recent name, stale response, hidden row or tab-only suggestion', async () => {
+  const row = match('src');
+  await render('workspace', 0, tabs, [row]);
+  await tick();
+  expect(selected().dataset.path).toBe(row.path);
+  expect(input().getAttribute('aria-keyshortcuts')).toBe('Shift+F10');
+  await key('Enter', { shiftKey: true });
+  await key('ArrowDown');
+  const item = selected();
+  item.hidden = true;
+  await key('Enter', { shiftKey: true });
+  item.hidden = false;
+  item.dataset.path = 'mismatch';
+  await key('Enter', { shiftKey: true });
+  item.dataset.path = workspaceRow.path;
+  await render('workspace', 1);
+  await key('Enter', { shiftKey: true });
+  for (const local of ['open', 'closed']) {
+    await key('Tab', { ctrlKey: true });
+    expect(scope()).toBe(local);
+    expect(input().getAttribute('aria-keyshortcuts')).toBe('Shift+F10');
+    await key('Enter', { shiftKey: true });
+  }
+  expect(insert).not.toHaveBeenCalled();
+  expect(choose).not.toHaveBeenCalled();
+  expect(search).toHaveBeenCalledTimes(1);
+});
 
 it('keeps the selected result through a watcher reorder and a line-only edit, then retires a missing path', async () => {
   const a = match('a');

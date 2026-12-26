@@ -87,6 +87,173 @@ async fn session_pointer_modal_wheels_never_reach_the_transcript() {
 const MANAGER_SIZE: (u16, u16) = (108, 23);
 
 #[tokio::test]
+async fn session_filter_reset_restores_pins_and_waits_for_the_new_local_row() {
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let pinned = saved(
+        &host,
+        &host.runtime.workspace_root,
+        "First pin",
+        "test-model",
+    );
+    let other = saved(
+        &host,
+        &host.runtime.workspace_root,
+        "Scoped entry",
+        "test-model",
+    );
+    host.open_sessions();
+    host.state.handle_paste("First pin");
+    host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+    assert_eq!(host.state.pin_slots(), [pinned.id]);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.state.composer.set_text("unsubmitted draft");
+    host.open_sessions();
+    host.state.handle_paste("Scoped");
+    let before = host.runtime.repository.list_sessions().unwrap();
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        let key = KeyEvent::new_with_kind(KeyCode::Char('u'), KeyModifiers::CONTROL, kind);
+        assert!(host.state.handle_key(key, Instant::now()).is_empty());
+        assert_eq!(local(&host), ("Scoped", Some(other.id)));
+    }
+    host_key(
+        &mut host,
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )
+    .await;
+    assert_eq!(local(&host), ("Scoped", Some(other.id)));
+    let text = frame(&mut host, 116, 28);
+    assert!(
+        text.contains("Ctrl+U") && text.contains("clear filter"),
+        "{text}"
+    );
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    assert_eq!(local(&host), ("", Some(pinned.id)));
+    assert!(host.awaiting_confirmation_frame());
+    frame(&mut host, 18, 6);
+    for code in [
+        KeyCode::Enter,
+        KeyCode::Tab,
+        KeyCode::F(2),
+        KeyCode::F(3),
+        KeyCode::Delete,
+    ] {
+        host_key_plain(&mut host, code).await;
+        assert_eq!(local(&host), ("", Some(pinned.id)));
+    }
+    host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+    assert_eq!(host.state.pin_slots(), [pinned.id]);
+    assert_eq!(host.runtime.repository.list_sessions().unwrap(), before);
+    assert_eq!(host.session_id, source);
+    assert_eq!(host.state.composer.text(), "unsubmitted draft");
+    assert!(host.state.accept_overlay_selection().is_empty());
+    let text = frame(&mut host, 116, 28);
+    assert!(
+        !text.contains("Ctrl+U") && text.contains("First pin"),
+        "{text}"
+    );
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    assert!(!host.state.paging_chats);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, pinned.id);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_filter_reset_preserves_scope_and_revokes_old_literal_tickets() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let row = saved(&host, &host.runtime.workspace_root, "Precise", "test-model");
+    let literal = format!("@session:{}", row.id);
+    for scoped in [false, true] {
+        host.open_sessions();
+        host.state.handle_paste(&literal);
+        if scoped {
+            scope(&mut host).await;
+            assert_eq!(menu(&host).query, literal);
+            scope(&mut host).await;
+        }
+        frame(&mut host, 116, 28);
+        let old = host.state.local_scope.as_ref().unwrap();
+        let ticket = old.ticket;
+        assert_eq!(old.painted, Some(row.id));
+        host.state.session_id = Some(Uuid::new_v4());
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        assert_eq!(local(&host), (literal.as_str(), Some(row.id)));
+        host.state.session_id = Some(source);
+        host_key(&mut host, KeyCode::Char('U'), KeyModifiers::CONTROL).await;
+        assert_eq!(local(&host).0, "");
+        assert!(host.state.paging_chats);
+        assert!(host.state.accept_overlay_selection().is_empty());
+        if scoped {
+            let fresh = host.state.local_scope.as_ref().unwrap();
+            assert_ne!(fresh.ticket, ticket);
+            assert_eq!(fresh.painted, None);
+            frame(&mut host, 25, 12);
+            assert!(host.state.paging_chats);
+        } else {
+            assert!(host.state.local_scope.is_none());
+        }
+        frame(&mut host, 116, 28);
+        host.open_scoped_session(ticket, row.id).await;
+        assert_eq!(host.session_id, source);
+        assert_eq!(local(&host).0, "");
+        if scoped {
+            assert_eq!(
+                host.state.local_scope.as_ref().unwrap().painted,
+                local(&host).1
+            );
+        }
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_filter_reset_does_not_edit_rename_delete_or_saved_message_search() {
+    use crate::tui::sessions::SessionAction;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let row = saved(&host, &host.runtime.workspace_root, "Scope", "test-model");
+    host.open_sessions();
+    host.state.handle_paste("Scope");
+    host_key(&mut host, KeyCode::Char('g'), KeyModifiers::CONTROL).await;
+    assert!(host.state.saved_search.is_some());
+    host.state.handle_paste("message filter");
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    assert!(host.state.saved_search.is_some());
+    assert_eq!(local(&host), ("Scope", Some(row.id)));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host_key_plain(&mut host, KeyCode::F(2)).await;
+    host_type(&mut host, " edit").await;
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    assert!(matches!(&host.state.overlay,
+        Overlay::Sessions { action: SessionAction::Rename { editor, .. }, query, .. }
+        if editor.text() == "Scope edit" && query == "Scope"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host_key_plain(&mut host, KeyCode::Delete).await;
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    assert!(matches!(&host.state.overlay,
+        Overlay::Sessions { action: SessionAction::ConfirmDelete { .. }, query, .. }
+        if query == "Scope"));
+    assert_eq!(
+        host.runtime.repository.get_session(row.id).unwrap(),
+        Some(row)
+    );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn session_pages_follow_filtered_order_and_require_a_new_frame_before_acting() {
     use crossterm::event::{
         MouseButton::Left,
@@ -2156,6 +2323,22 @@ async fn session_exact_older_id_only_shows_the_requested_eligible_primary_and_re
     assert_eq!(host.session_id, original);
     assert_eq!(host.state.composer.text(), "preserve this draft");
     assert_eq!(repo.list_sessions().unwrap(), before);
+    let padded = format!("\u{2003}{} ", older.id);
+    open(&mut host, "").await;
+    host.handle_terminal_event(Event::Paste(padded.clone()))
+        .await;
+    assert_eq!(menu(&host).query, padded);
+    assert_eq!(menu(&host).matches.len(), 1);
+    assert_eq!(
+        menu(&host).selection().unwrap().target.session,
+        Some(older.id)
+    );
+    assert!(host.state.choose_workspace(false).is_empty());
+    frame(&mut host, 110, 25);
+    let ticket = menu(&host).lookup_ticket.unwrap();
+    host_key_plain(&mut host, KeyCode::Backspace).await;
+    assert!(menu(&host).lookup_target(ticket, older.id).is_none());
+    host_key_plain(&mut host, KeyCode::Esc).await;
     host.open_sessions();
     host.state
         .handle_paste(&format!(r#"project:"second project" {marker}"#));
@@ -2275,6 +2458,57 @@ async fn session_exact_older_id_rechecks_access_and_discards_cancelled_or_change
         assert_eq!(host.state.composer.text(), "owner draft");
         assert!(!dir.join("startup-ran").exists());
     }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn padded_session_id_retains_its_query_and_scope_and_cannot_open_a_title() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let target = saved(
+        &host,
+        &second_workspace(&fixture),
+        "Actual target",
+        "test-model",
+    );
+    let mimic = saved(
+        &host,
+        &host.runtime.workspace_root,
+        &target.id.to_string(),
+        "test-model",
+    );
+    let padded = format!("\u{2003}{} ", target.id.to_string().to_uppercase());
+    host.state.composer.set_text("Preserve this input");
+    host.open_sessions();
+    host.state.handle_paste(&padded);
+    assert_eq!(local(&host), (padded.as_str(), None));
+    scope(&mut host).await;
+    assert_eq!(menu(&host).query, padded);
+    assert_eq!(menu(&host).matches.len(), 1);
+    assert_eq!(
+        menu(&host).selection().unwrap().target.session,
+        Some(target.id)
+    );
+    assert!(host.state.choose_workspace(false).is_empty());
+    frame(&mut host, 116, 27);
+    scope(&mut host).await;
+    assert_eq!(local(&host), (padded.as_str(), None));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_ne!(host.session_id, mimic.id);
+    host.runtime
+        .repository
+        .set_session_archived(target.id, true)
+        .unwrap();
+    scope(&mut host).await;
+    assert_eq!(menu(&host).query, padded);
+    assert!(menu(&host).selection().is_none());
+    assert!(frame(&mut host, 116, 27).contains("No matching chats"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, source);
+    assert_eq!(host.state.composer.text(), "Preserve this input");
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }

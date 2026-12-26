@@ -33,8 +33,8 @@ export interface FileTreeRow {
 export interface TreePosition {
   readonly path: string;
   readonly expanded: readonly string[];
-  /** Explicit reply folder jumps belong to one fresh listing only. */
-  readonly folderTick?: number;
+  /** Explicit jumps belong to one fresh listing and one exact row kind. */
+  readonly jump?: { readonly kind: 'file' | 'directory'; readonly tick: number };
   /** Top of the chosen row as a fraction of the visible tree height. */
   readonly offset: number | null;
 }
@@ -60,11 +60,11 @@ export function treePosition(path: string, rows: readonly FileTreeRow[], offset:
  * Parent folders take priority over optional branches on a very deep tree. */
 export function restoreTreeFolders(position: TreePosition, paths: readonly string[]): ReadonlySet<string> | null {
   const { path } = position;
-  const directory = position.folderTick !== undefined;
+  const directory = position.jump?.kind === 'directory';
   const prefix = path + '/';
   if (!path || paths.some(p => p.startsWith(prefix)) !== directory) return null;
-  if (directory ? paths.includes(path) || new Set(paths).size !== paths.length :
-      paths.filter(p => p === path).length !== 1) return null;
+  if (position.jump && new Set(paths).size !== paths.length) return null;
+  if (directory ? paths.includes(path) : paths.filter(p => p === path).length !== 1) return null;
   const target = directory ? prefix : path;
   const folders = new Set<string>();
   let remaining = RETURN_UNITS;

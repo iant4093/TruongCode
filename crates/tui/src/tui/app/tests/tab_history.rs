@@ -15,6 +15,82 @@ async fn palette(host: &mut Host, query: &str) {
     host_key_plain(host, KeyCode::Enter).await;
 }
 
+async fn padded_tab_lookup(closed: bool) {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let decoy = host.session_id;
+    host.new_session();
+    let target = host.session_id;
+    host.rename_session(target, "Intended chat".into());
+    host.tab_action(target, TabAction::Select(decoy)).await;
+    host.rename_session(decoy, target.to_string());
+    host.new_session();
+    let current = host.session_id;
+    host.state.composer.set_text("my draft");
+    if closed {
+        host.tab_action(current, TabAction::Close(target)).await;
+        host.tab_action(current, TabAction::Close(decoy)).await;
+    }
+    let listed = |host: &Host| {
+        let Overlay::Tabs { matches, .. } = &host.state.overlay else {
+            panic!("tab picker unavailable")
+        };
+        matches.clone()
+    };
+    host.state.browse_tabs(String::new(), None, closed);
+    host_type(&mut host, &target.to_string()[..13]).await;
+    assert!(listed(&host).contains(&decoy));
+    assert!(listed(&host).contains(&target));
+    host_type(&mut host, &target.to_string()[13..]).await;
+    assert_eq!(listed(&host), [target]);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.state.browse_tabs(String::new(), None, closed);
+    host.state.handle_paste("chat intend");
+    assert_eq!(listed(&host), [target]);
+    assert!(draw(&mut host, 104, 22).contains("Intended chat"));
+    assert_eq!(host.state.composer.text(), "my draft");
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.state.browse_tabs(String::new(), None, closed);
+    host.state
+        .handle_paste(&format!(" \u{a0}{target} ").to_uppercase());
+    assert_eq!(listed(&host), [target]);
+    assert!(draw(&mut host, 104, 22).contains("Intended chat"));
+    assert_eq!(host.state.composer.text(), "my draft");
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, target);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn padded_tab_id_wins_over_a_title_in_an_earlier_tab() {
+    padded_tab_lookup(false).await;
+}
+
+#[tokio::test]
+async fn padded_tab_id_wins_over_a_title_in_a_more_recently_closed_tab() {
+    padded_tab_lookup(true).await;
+}
+
+#[tokio::test]
+async fn padded_tab_id_absent_from_this_list_never_activates_a_title() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let missing = Uuid::new_v4();
+    host.rename_session(host.session_id, missing.to_string());
+    host.new_session();
+    let current = host.session_id;
+    host.state.browse_tabs(String::new(), None, false);
+    host.state.handle_paste(&format!(" {missing} "));
+    assert!(draw(&mut host, 104, 22).contains("No matching tabs"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, current);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn prompt_history_at_capacity_preserves_turns_from_another_terminal() {
     let endpoint = MockAnthropic::start().await;

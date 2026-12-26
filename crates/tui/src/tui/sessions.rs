@@ -59,6 +59,15 @@ pub(super) fn literal_id(query: &str) -> Option<Uuid> {
         .flatten()
 }
 
+/// Clipboard padding is not part of a hyphenated UUID. Keep the original
+/// filter for display and scope transfers, and partial IDs for text search.
+pub(super) fn bare_id(query: &str) -> Option<Uuid> {
+    let token = query.trim();
+    (token.len() == 36)
+        .then(|| Uuid::parse_str(token).ok())
+        .flatten()
+}
+
 /// A project filter only matches the verified workspace of a listed chat.
 /// Never look a path up on disk or combine it with the untrusted chat title.
 /// The original query stays intact in the two pickers for Ctrl+A and refresh.
@@ -138,11 +147,7 @@ impl<'a> ChatFilter<'a> {
     }
 
     pub(super) fn literal(&self) -> Option<Uuid> {
-        literal_id(&self.text).or_else(|| {
-            (self.project.is_some() && self.text.len() == 36)
-                .then(|| Uuid::parse_str(&self.text).ok())
-                .flatten()
-        })
+        literal_id(&self.text).or_else(|| self.project.as_ref().and_then(|_| bare_id(&self.text)))
     }
 }
 
@@ -384,6 +389,16 @@ impl SessionAction {
 /// * A blank persisted title matches the word `untitled`, matching the
 ///   `(untitled session)` label shown in the overlay.
 pub fn filter_session_indices(sessions: &[SessionRecord], query: &str) -> Vec<usize> {
+    // A bare ID addresses one row in the local manager, including archived
+    // and child rows. @session and project-scoped references below have
+    // stricter eligibility. A title cannot substitute for a missing ID.
+    if let Some(id) = bare_id(query) {
+        return sessions
+            .iter()
+            .position(|row| row.id == id)
+            .into_iter()
+            .collect();
+    }
     let Some(filter) = ChatFilter::parse(query) else {
         return Vec::new();
     };
@@ -653,6 +668,35 @@ mod tests {
         ];
         assert_eq!(filter_session_indices(&sessions, ""), vec![0, 1]);
         assert_eq!(filter_session_indices(&sessions, "   \t "), vec![0, 1]);
+    }
+
+    #[test]
+    fn padded_session_ids_never_rank_a_title_or_model_above_identity() {
+        let id = fixed_id(0xabcd1234);
+        let upper = id.to_string().to_uppercase();
+        let mut rows = vec![
+            record(fixed_id(1), &id.to_string(), AgentMode::Build, "x", 30),
+            record(fixed_id(2), "Decoy", AgentMode::Build, &upper, 20),
+            record(id, "Intended", AgentMode::Plan, "x", 10),
+        ];
+        for query in [
+            id.to_string(),
+            format!(" {upper} "),
+            format!("\u{2003}{upper}\u{00a0}"),
+            format!("  @session:{id}  "),
+            format!("project:workspace  {id}  "),
+        ] {
+            assert_eq!(filter_session_indices(&rows, &query), [2]);
+            assert!(filter_session_indices(&rows[..2], &query).is_empty());
+        }
+        assert_eq!(filter_session_indices(&rows, " abcd1234 ").len(), 3);
+        assert_eq!(
+            filter_session_indices(&rows, &format!("{id} build")),
+            [0, 1]
+        );
+        rows[2].parent_id = Some(fixed_id(3));
+        assert_eq!(filter_session_indices(&rows, &format!(" {id} ")), [2]);
+        assert!(filter_session_indices(&rows, &format!(" @session:{id} ")).is_empty());
     }
 
     #[test]

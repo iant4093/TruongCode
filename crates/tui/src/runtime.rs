@@ -122,6 +122,7 @@ use chat_models::ChatModels;
 mod child_models;
 mod compact_prompt;
 mod decisions;
+mod ephemeral;
 mod history;
 pub mod interactive_terminal;
 pub use interactive_terminal::TerminalAccess;
@@ -292,6 +293,9 @@ pub const EXIT_CANCELLED: i32 = 130;
 /// Typed errors returned by the shared runtime.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    /// A private temporary runtime could not be isolated safely.
+    #[error("Temporary run storage is unavailable. Use a private temporary folder outside this workspace and the app data directories.")]
+    TemporaryStorage,
     /// Configuration, model catalog, instruction or auth loading failed.
     #[error(transparent)]
     Config(#[from] ConfigError),
@@ -324,6 +328,9 @@ pub enum RuntimeError {
 /// Options for [`Runtime::build`].
 #[derive(Debug, Clone)]
 pub struct RuntimeOptions {
+    // Reserved for a single fresh headless run. Never inherit this from
+    // project configuration, interactive hosts or shared runtime settings.
+    pub(crate) ephemeral: bool,
     /// Workspace root the runtime operates in. Canonicalized by the builder.
     pub workspace_root: PathBuf,
     /// Agent mode for new sessions (default [`AgentMode::Build`]).
@@ -368,6 +375,7 @@ impl RuntimeOptions {
     /// [`PermissionMode::NonInteractive`] and environment-derived paths.
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
+            ephemeral: false,
             workspace_root: workspace_root.into(),
             mode: AgentMode::Build,
             model: None,
@@ -544,6 +552,7 @@ pub fn session_date_range(
 /// and create runners with [`Runtime::runner_for`]. Call [`Runtime::shutdown`]
 /// before the process exits so MCP and LSP children are cleaned up.
 pub struct Runtime {
+    temporary: Option<ephemeral::Session>,
     change_root: Option<(u64, u64)>,
     terminal_routes: Arc<interactive_terminal::Routes>,
     /// Canonical workspace root the runtime operates in.
@@ -554,9 +563,10 @@ pub struct Runtime {
     /// Everything loaded from the two config layers, instructions, commands,
     /// skills and the system prompt.
     pub loaded: LoadedConfig,
-    /// SQLite database path (`<data_dir>/opencode.db`).
+    /// SQLite database path (`<data_dir>/opencode.db`) for ordinary hosts.
+    /// Temporary runs reserve a private snapshot path and store chat in memory.
     pub db_path: PathBuf,
-    /// Durable session, message, snapshot and approval repository.
+    /// Session and message repository, in memory for a temporary CLI turn.
     pub repository: SqliteRepository,
     /// Hidden-directory Git snapshot manager sharing [`Runtime::db_path`].
     pub snapshot_manager: GitSnapshotManager,
@@ -694,30 +704,42 @@ impl RuntimeDecisions {
         repository: &SqliteRepository,
         rules: Vec<PermissionRule>,
         mode: PermissionMode,
+        temporary: Option<&ephemeral::Session>,
     ) -> Result<Self, RuntimeError> {
         let events = EventBus::new(EventBus::DEFAULT_CAPACITY);
         let permission_tracker = PermissionTracker::new();
-        let approval_workspace = workspace_key.to_owned();
-        let approval_repository = repository.clone();
-        let approval_hook = Arc::new(move |_request: &PermissionRequest, rule: &PermissionRule| {
-            approval_repository
-                .upsert_approval(&approval_workspace, rule.action, &rule.pattern, rule.effect)
-                .map(|_record| ())
-                .map_err(|error| PermissionError::Other(error.to_string()))
-        });
-        let check_workspace = workspace_key.to_owned();
-        let check_repository = repository.clone();
-        let engine = PermissionEngine::new(events.clone(), rules, mode)?
-            .with_approval_hook(approval_hook)
-            .with_approval_check(Arc::new(move |action, pattern| {
-                check_repository
-                    .approval_effect(&check_workspace, action, pattern)
-                    .map_err(|_| {
-                        PermissionError::Other(
-                            "Could not verify the saved project approval.".into(),
+        let engine = PermissionEngine::new(events.clone(), rules, mode)?;
+        let engine = if let Some(scope) = temporary {
+            engine.with_approval_check(scope.approval_check())
+        } else {
+            let approval_workspace = workspace_key.to_owned();
+            let approval_repository = repository.clone();
+            let approval_hook =
+                Arc::new(move |_request: &PermissionRequest, rule: &PermissionRule| {
+                    approval_repository
+                        .upsert_approval(
+                            &approval_workspace,
+                            rule.action,
+                            &rule.pattern,
+                            rule.effect,
                         )
-                    })
-            }));
+                        .map(|_record| ())
+                        .map_err(|error| PermissionError::Other(error.to_string()))
+                });
+            let check_workspace = workspace_key.to_owned();
+            let check_repository = repository.clone();
+            engine
+                .with_approval_hook(approval_hook)
+                .with_approval_check(Arc::new(move |action, pattern| {
+                    check_repository
+                        .approval_effect(&check_workspace, action, pattern)
+                        .map_err(|_| {
+                            PermissionError::Other(
+                                "Could not verify the saved project approval.".into(),
+                            )
+                        })
+                }))
+        };
         let permission_engine = Arc::new(engine);
         let engine_requester: Arc<dyn PermissionRequester> = permission_engine.clone();
         let permission_requester: Arc<dyn PermissionRequester> =
@@ -742,13 +764,18 @@ impl Runtime {
     /// attaches the new form brokers before constructing the first runner.
     /// Only the terminal owner shuts down these shared services.
     pub(crate) fn for_terminal_tab(&self, mode: AgentMode) -> Result<Self, RuntimeError> {
+        if self.temporary.is_some() {
+            return Err(RuntimeError::TemporaryStorage);
+        }
         let decisions = RuntimeDecisions::new(
             &self.workspace_key,
             &self.repository,
             self.permission_engine.rules(),
             self.permission_engine.mode(),
+            None,
         )?;
         Ok(Self {
+            temporary: None,
             change_root: self.change_root,
             terminal_routes: Arc::default(),
             workspace_root: self.workspace_root.clone(),
@@ -825,6 +852,15 @@ impl Runtime {
         options: RuntimeOptions,
         loaded: LoadedConfig,
     ) -> Result<Self, RuntimeError> {
+        if options.ephemeral
+            && (options.permission_mode == PermissionMode::Interactive
+                || options.repository.is_some()
+                || options.snapshot_manager.is_some()
+                || options.desktop_app_views
+                || options.desktop_mockups)
+        {
+            return Err(RuntimeError::TemporaryStorage);
+        }
         let workspace_root = options.workspace_root;
         let change_root = crate::worktrees::WorkspaceDirectory::open(&workspace_root)
             .ok()
@@ -850,25 +886,45 @@ impl Runtime {
         )?;
 
         // --- persistence, snapshots, events -----------------------------------
-        let db_path = database_path(&loaded.paths);
-        let repository = match options.repository.clone() {
-            Some(repository) => repository,
-            None => SqliteRepository::open(&db_path)?,
-        };
-        let snapshot_manager = match options.snapshot_manager.clone() {
-            Some(snapshot_manager) => snapshot_manager,
-            None => match &options.state_root {
-                Some(state_root) => GitSnapshotManager::new(
-                    workspace_root.clone(),
-                    state_root.clone(),
-                    db_path.clone(),
-                )?,
-                None => GitSnapshotManager::with_default_state_dir(
-                    workspace_root.clone(),
-                    db_path.clone(),
-                )?,
-            },
-        };
+        let (temporary, db_path, repository, snapshot_manager, stored_approvals) =
+            if options.ephemeral {
+                let (scope, rules) = ephemeral::Session::new(
+                    &loaded.paths,
+                    &workspace_root,
+                    &workspace_key,
+                    options.state_root.as_deref(),
+                )?;
+                let manager = scope.manager();
+                (
+                    Some(scope),
+                    manager.db_path().to_owned(),
+                    SqliteRepository::open_in_memory()?,
+                    manager,
+                    rules,
+                )
+            } else {
+                let db_path = database_path(&loaded.paths);
+                let repository = match options.repository.clone() {
+                    Some(repository) => repository,
+                    None => SqliteRepository::open(&db_path)?,
+                };
+                let snapshot_manager = match options.snapshot_manager.clone() {
+                    Some(snapshot_manager) => snapshot_manager,
+                    None => match &options.state_root {
+                        Some(state_root) => GitSnapshotManager::new(
+                            workspace_root.clone(),
+                            state_root.clone(),
+                            db_path.clone(),
+                        )?,
+                        None => GitSnapshotManager::with_default_state_dir(
+                            workspace_root.clone(),
+                            db_path.clone(),
+                        )?,
+                    },
+                };
+                let approvals = repository.list_approvals(&workspace_key)?;
+                (None, db_path, repository, snapshot_manager, approvals)
+            };
         // T90: background shells write full logs under the same explicit (or
         // environment-derived) state root as snapshots. `None` (no XDG/HOME)
         // simply disables full logs; shells still run.
@@ -876,6 +932,7 @@ impl Runtime {
             .state_root
             .clone()
             .or_else(opencode_storage::snapshots::default_state_root)
+            .filter(|_| temporary.is_none())
             .map(|state_root| opencode_core::background_shells::background_log_root(&state_root));
         // T107: env-secret store for this workspace (global + project scope).
         // The provider re-reads the store at every spawn/call so rotations apply
@@ -893,14 +950,19 @@ impl Runtime {
         .with_handoffs(foreground_shells.clone());
         // Order matches the effective policy: config layers, then approved grants.
         let mut rules = loaded.config.permissions.clone();
-        let stored_approvals = repository.list_approvals(&workspace_key)?;
         rules.extend(stored_approvals.iter().map(ApprovalRecord::to_rule));
         let RuntimeDecisions {
             events,
             permission_engine,
             permission_tracker,
             permission_requester,
-        } = RuntimeDecisions::new(&workspace_key, &repository, rules, options.permission_mode)?;
+        } = RuntimeDecisions::new(
+            &workspace_key,
+            &repository,
+            rules,
+            options.permission_mode,
+            temporary.as_ref(),
+        )?;
 
         // --- system prompt: model-optimized prompt + skills + background shells
         // The model addendum is selected from the effective model chosen above
@@ -981,7 +1043,7 @@ impl Runtime {
             ),
             Arc::new(TodoWriteTool::new()),
         ];
-        if loaded.config.local_artifacts {
+        if temporary.is_none() && loaded.config.local_artifacts {
             let store = opencode_tools::artifact::ArtifactStore::new(
                 loaded.paths.data_dir.clone(),
                 workspace_root.clone(),
@@ -1057,8 +1119,14 @@ impl Runtime {
             tools.push(navigation);
         }
 
-        let tool_output_dir = loaded.paths.data_dir.join(TOOL_OUTPUT_DIRNAME);
+        let tool_output_dir = temporary
+            .as_ref()
+            .map(ephemeral::Session::tool_outputs)
+            .unwrap_or_else(|| loaded.paths.data_dir.join(TOOL_OUTPUT_DIRNAME));
+        let change_root = change_root.filter(|_| temporary.is_none());
+        let title_generation = title_generation.filter(|_| temporary.is_none());
         Ok(Self {
+            temporary,
             change_root,
             terminal_routes: Arc::default(),
             workspace_root,
@@ -1769,7 +1837,7 @@ impl Runtime {
                 None => prompt,
             }
         };
-        let snapshots: Arc<dyn SnapshotManager> = Arc::new(self.snapshot_manager.clone());
+        let snapshots = self.runner_snapshots();
         let file_tracker: Arc<dyn FileTracker> =
             Arc::new(self.file_tracker.for_session(session.id));
         let lsp_client: Arc<dyn LspClient> = self.lsp.clone();
@@ -1941,7 +2009,7 @@ impl Runtime {
                 .iter()
                 .any(|tool| tool.name() == SKILL_TOOL_NAME);
         let mention_policy = config.permission_requester.clone();
-        AgentRunner::new_with_children_and_compaction(
+        let runner = AgentRunner::new_with_children_and_compaction(
             config,
             Arc::new(self.repository.clone()),
             models,
@@ -1958,13 +2026,20 @@ impl Runtime {
         .with_primary_mode_hint(root_mode.is_some())
         .with_context_estimates(self.context_estimates && root_mode.is_some())
         .with_primary_effort(reasoning_effort)
-        .with_background_compaction(self.loaded.config.background_compaction)
+        .with_background_compaction(
+            self.temporary.is_none() && self.loaded.config.background_compaction,
+        )
         .with_subagent_depth(depth)
         .with_reserved_final_step()
         .with_task_guard(self.task_guard())
         .with_working_directory(Arc::new(move |id, root, launch| {
             cd::current(&cwd_repository, id, root, launch)
-        }))
+        }));
+        if self.temporary.is_some() {
+            runner.with_one_shot_titles()
+        } else {
+            runner
+        }
     }
 
     /// T65: compose the system prompt for a custom **primary** main-chat turn.
@@ -2354,7 +2429,7 @@ impl Runtime {
         // sidecar and read tracker. Its initial directory is fixed at launch.
         let parent = session.parent_id.unwrap_or(session.id);
         let launch = self.command_subtask_directory(parent, session.mode, mode)?;
-        let snapshots: Arc<dyn SnapshotManager> = Arc::new(self.snapshot_manager.clone());
+        let snapshots = self.runner_snapshots();
         let snapshots: Arc<dyn SnapshotManager> = match session.parent_id {
             // Both hosts use the new child's UUID as the synthetic assistant
             // message ID when persisting the parent subtask call/result pair.
@@ -2511,6 +2586,9 @@ impl Runtime {
     pub async fn shutdown(&self) {
         self.mcp.shutdown().await;
         self.lsp.shutdown().await;
+        if let Some(temporary) = &self.temporary {
+            temporary.finish().await;
+        }
     }
 }
 

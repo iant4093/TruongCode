@@ -5218,3 +5218,408 @@ async fn recording_files_reject_unverified_routes_and_invalid_media_before_a_ses
     assert_eq!(server.request_count(), 0);
     server.shutdown().await;
 }
+
+fn temporary_command(env: &TestEnv, args: &[&str]) -> TokioCommand {
+    let root = env.root.path().join("run-scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut command = env.command_in(&env.workspace, args);
+    command
+        .env("TMPDIR", &root)
+        .env("TMP", &root)
+        .env("TEMP", &root)
+        .env_remove("TRUONGCODE_SHELL")
+        .env("ANTHROPIC_API_KEY", TEST_API_KEY);
+    command
+}
+
+fn no_run_scratch(env: &TestEnv) {
+    let root = env.root.path().join("run-scratch");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_schema_stdin_and_explicit_outputs_use_only_the_current_temporary_answer() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let schema = json!({
+        "type":"object", "properties":{"n":{"type":"integer"}},
+        "required":["n"], "additionalProperties":false,
+    });
+    env.write_workspace_file("shape.json", &schema.to_string());
+    env.write_workspace_file("context.txt", "temporary context");
+    let valid = r#"{"n":7.0}"#;
+    let turns = [
+        text_turn(valid),
+        text_turn(r#"{"n":"invalid-private-result"}"#),
+        json!({"status":400,"sse_frames":["bad request"]}).to_string(),
+    ];
+    let server = MockCassetteServer::start(write_cassette(&env, "ephemeral-schema", &turns)).await;
+    env.write_models(server.base_url());
+    let mut args = vec![
+        "run",
+        "--no-session-persistence",
+        "--file",
+        "context.txt",
+        "--stdin",
+        "--mode",
+        "plan",
+        "--max-steps",
+        "1",
+        "--output-schema",
+        "shape.json",
+        "--model",
+        TEST_MODEL,
+        "-o",
+        "result.json",
+        "--json",
+    ];
+    let out = run_child(
+        temporary_command(&env, &args),
+        "temporary schema",
+        Some("temporary stdin"),
+    )
+    .await;
+    assert_exit(&out, 0, "temporary schema");
+    assert_eq!(env.read_workspace_file("result.json"), valid);
+    let events = parse_events(&stdout_of(&out));
+    let id = first_session_id(&events);
+    assert!(events.iter().any(
+        |event| matches!(event, AgentEvent::StepFinished{session_id,usage,cost_usd,..}
+        if *session_id == id && usage.output_tokens == 7 && *cost_usd > 0.0)
+    ));
+    assert!(stderr_of(&out).contains("No saved chat"));
+    let request = server.recorded_requests()[0].json();
+    assert_eq!(request["output_config"]["format"]["schema"], schema);
+    for input in ["temporary stdin", "temporary context"] {
+        assert!(request["messages"].to_string().contains(input));
+    }
+    args.pop();
+    let rejected = run_child(
+        temporary_command(&env, &args),
+        "existing output",
+        Some("second"),
+    )
+    .await;
+    assert_exit(&rejected, 1, "existing output");
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(env.read_workspace_file("result.json"), valid);
+    *args.last_mut().unwrap() = "invalid.json";
+    for kind in ["invalid response", "provider failure"] {
+        let out = run_child(
+            temporary_command(&env, &args),
+            kind,
+            Some("another request"),
+        )
+        .await;
+        assert_exit(&out, 1, kind);
+        assert!(out.stdout.is_empty());
+        assert!(!stderr_of(&out).contains("invalid-private-result"));
+        assert!(!env.workspace.join("invalid.json").exists());
+        assert!(!env.db_path().exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
+        no_run_scratch(&env);
+    }
+    assert_eq!(server.request_count(), 3);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_worker_edits_and_opencode_events_leave_saved_history_and_logs_unchanged() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    let global = env.config_home.join("opencode-rs/config.toml");
+    let prior = std::fs::read_to_string(&global).unwrap();
+    std::fs::write(
+        &global,
+        format!("title_model = \"{CHEAP_MODEL}\"\nlocal_artifacts = true\n{prior}"),
+    )
+    .unwrap();
+    let db = env.repository();
+    let owner = db
+        .create_session(&NewSession::new(normalize_path(&env.workspace), TEST_MODEL))
+        .unwrap();
+    let saved = Message::text(owner.id, Role::User, "retained prompt", 123);
+    db.append_message(&saved).unwrap();
+    drop(db);
+    let before = std::fs::read(env.db_path()).unwrap();
+    let state = env.state_home.join("opencode-rs");
+    std::fs::create_dir_all(&state).unwrap();
+    for name in ["debug.log", "draft", "undo"] {
+        std::fs::write(state.join(name), name).unwrap();
+    }
+    let mut turns = vec![tool_use_turn(
+        "delegated",
+        "subagent",
+        &json!({"agent":"general","prompt":"change the greeting"}),
+    )];
+    turns.extend(phase1_tool_turn_lines());
+    turns.push(text_turn("temporary parent"));
+    let server = MockCassetteServer::start(write_cassette(&env, "ephemeral-worker", &turns)).await;
+    env.write_models(server.base_url());
+    let args = [
+        "run",
+        "--ephemeral",
+        "--format",
+        "opencode",
+        "--yes",
+        "-o",
+        "answer.txt",
+        "delegate this",
+    ];
+    let out = run_child(temporary_command(&env, &args), "temporary worker", None).await;
+    assert_exit(&out, 0, "temporary worker");
+    assert_eq!(env.read_workspace_file("greeting.txt"), EDITED_GREETING);
+    assert_eq!(env.read_workspace_file("answer.txt"), "temporary parent");
+    let events: Vec<Value> = stdout_of(&out)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let id = events[0]["sessionID"].as_str().unwrap();
+    assert_ne!(Uuid::parse_str(id).unwrap(), owner.id);
+    assert!(events.iter().all(|row| row["sessionID"] == id));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row["type"] == "tool_use")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events.iter().find(|row| row["type"] == "text").unwrap()["part"]["text"],
+        "temporary parent"
+    );
+    assert_eq!(server.request_count(), 6);
+    let first = server.recorded_requests()[0].json();
+    assert!(!sorted_tool_names(&first)
+        .iter()
+        .any(|name| name == "artifact"));
+    assert!(!first["messages"].to_string().contains("retained prompt"));
+    assert_eq!(std::fs::read(env.db_path()).unwrap(), before);
+    assert_eq!(
+        std::fs::read_dir(env.db_path().parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 3);
+    for name in ["debug.log", "draft", "undo"] {
+        assert_eq!(std::fs::read_to_string(state.join(name)).unwrap(), name);
+    }
+    no_run_scratch(&env);
+    let resume = env
+        .run_cli(
+            &["run", "--session", id, "resume"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&resume, 1, "cannot resume a temporary id");
+    assert_eq!(server.request_count(), 6);
+    assert_eq!(env.repository().list_sessions().unwrap().len(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_rechecks_saved_grants_while_the_provider_is_busy_even_with_yes() {
+    use opencode_core::{
+        PermissionAction::Shell,
+        PermissionEffect::{Allow, Deny},
+    };
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let db = env.repository();
+    let key = normalize_path(&env.workspace);
+    db.upsert_approval(&key, Shell, "*", Deny).unwrap();
+    db.upsert_approval(&key, Shell, "echo hello", Allow)
+        .unwrap();
+    let lines = [
+        tool_use_turn("revoked", "bash", &json!({"command":"echo hello"})),
+        text_turn("denied"),
+    ];
+    let (arrived, wait) = tokio::sync::oneshot::channel();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let server = MockCassetteServer::start_with_gate(
+        write_cassette(&env, "ephemeral-grant", &lines),
+        Some((arrived, gate)),
+    )
+    .await;
+    env.write_models(server.base_url());
+    let args = [
+        "run",
+        "--ephemeral",
+        "--yes",
+        "--json",
+        "-o",
+        "receipt",
+        "do it",
+    ];
+    let task = tokio::spawn(run_child(
+        temporary_command(&env, &args),
+        "live revocation",
+        None,
+    ));
+    tokio::time::timeout(Duration::from_secs(15), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db.list_sessions().unwrap().is_empty());
+    assert!(db.delete_approval(&key, Shell, "echo hello").unwrap());
+    release.send(()).unwrap();
+    let out = task.await.unwrap();
+    assert_exit(&out, 2, "revoked permission");
+    assert!(matches!(
+        parse_events(&stdout_of(&out)).last(),
+        Some(AgentEvent::TurnFinished { .. })
+    ));
+    assert_eq!(server.request_count(), 2);
+    assert!(!env.workspace.join("receipt").exists());
+    assert_eq!(db.list_approvals(&key).unwrap().len(), 1);
+    assert!(db.list_sessions().unwrap().is_empty());
+    no_run_scratch(&env);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_conflicts_and_unverifiable_locations_never_reach_the_provider() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let server =
+        MockCassetteServer::start(one_text_cassette(&env, "unused", "not requested")).await;
+    env.write_models(server.base_url());
+    for flag in [
+        "--archived",
+        "--worktree=name",
+        "--title=stored",
+        "--continue",
+        "--session=11111111-2222-3333-4444-555555555555",
+        "--fork",
+    ] {
+        let args = ["run", "--ephemeral", flag, "--stdin", "--file=missing"];
+        let out = run_child(temporary_command(&env, &args), "conflict", None).await;
+        assert_exit(&out, 2, "conflicting options fail during parsing");
+        assert!(out.stdout.is_empty());
+        assert!(!env.db_path().exists());
+    }
+    let mut cmd = temporary_command(&env, &["run", "--ephemeral", "test"]);
+    cmd.env("TMPDIR", &env.workspace)
+        .env("TMP", &env.workspace)
+        .env("TEMP", &env.workspace);
+    let out = run_child(cmd, "overlapping workspace", None).await;
+    assert_exit(&out, 1, "unsafe temp parent");
+    assert!(!env.db_path().exists());
+    std::fs::create_dir_all(env.db_path().parent().unwrap()).unwrap();
+    for path in [
+        env.db_path(),
+        env.db_path().with_file_name("opencode.db-wal"),
+        env.config_home.join("opencode-rs/system_prompt.md"),
+    ] {
+        let args = ["run", "--ephemeral", "test", "-o", path.to_str().unwrap()];
+        let out = run_child(
+            temporary_command(&env, &args),
+            "app storage as output",
+            None,
+        )
+        .await;
+        assert_exit(&out, 1, "profile file");
+        assert!(!path.exists());
+    }
+    std::fs::write(env.db_path(), b"bad database").unwrap();
+    let out = run_child(
+        temporary_command(&env, &["run", "--ephemeral", "test"]),
+        "corrupt database",
+        None,
+    )
+    .await;
+    assert_exit(&out, 1, "cannot verify approvals");
+    assert_eq!(std::fs::read(env.db_path()).unwrap(), b"bad database");
+    assert!(!env.state_home.join("opencode-rs").exists());
+    no_run_scratch(&env);
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_large_output_and_background_shell_end_with_the_invocation() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("bulk.txt", &"payload line\n".repeat(6000));
+    let lines = [
+        tool_use_turn("large", "bash", &json!({"command":"cat bulk.txt"})),
+        tool_use_turn(
+            "bg",
+            "bash",
+            &json!({
+                "command":"test -z \"$ANTHROPIC_API_KEY\" && echo $$ > background.pid && exec sleep 30",
+                "background":true
+            }),
+        ),
+        text_turn("done"),
+    ];
+    let (arrived, wait) = tokio::sync::oneshot::channel();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let server = MockCassetteServer::start_with_gates(
+        write_cassette(&env, "ephemeral-background", &lines),
+        vec![None, None, Some((arrived, gate))],
+    )
+    .await;
+    env.write_models(server.base_url());
+    let mut cmd = temporary_command(&env, &["run", "--ephemeral", "--yes", "--json", "check"]);
+    let task = tokio::spawn(async move { cmd.output().await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(15), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    let path = env.workspace.join("background.pid");
+    let pid = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(id) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("scrubbed shell started");
+    assert!(pid > 1);
+    let live = || {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(live());
+    assert!(server.recorded_requests()[1].body.contains("output://"));
+    assert!(!env.data_home.join("opencode-rs").exists());
+    assert!(!env.state_home.join("opencode-rs").exists());
+    assert_eq!(
+        std::fs::read_dir(env.root.path().join("run-scratch"))
+            .unwrap()
+            .count(),
+        1
+    );
+    release.send(()).unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_exit(&out, 0, "temporary output and background shell");
+    assert!(!live(), "background process survived its temporary run");
+    assert!(matches!(
+        parse_events(&stdout_of(&out)).last(),
+        Some(AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        })
+    ));
+    assert!(!env.data_home.join("opencode-rs").exists());
+    assert!(!env.state_home.join("opencode-rs").exists());
+    no_run_scratch(&env);
+    server.shutdown().await;
+}

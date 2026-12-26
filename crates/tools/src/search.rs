@@ -1,6 +1,7 @@
 //! Shared pagination, cancellation and guarded dispatch for native searches.
 use crate::path_guard::{guard_workspace_path, DenyFilter, GuardedPath};
 mod page;
+use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
 pub(crate) use page::{AgentPage, Ranked};
@@ -9,6 +10,51 @@ use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
 use tokio::sync::Semaphore;
+
+/// A bare file name matches at any depth. A path pattern is relative to
+/// the directory being searched, even if removing leading "./" segments
+/// leaves no separator. This is a matcher, never a path to open.
+pub(crate) struct FilePattern {
+    matcher: GlobMatcher,
+    basename_only: bool,
+}
+
+impl FilePattern {
+    pub(crate) fn new(pattern: &str) -> Result<Self, globset::Error> {
+        let basename_only = !pattern.contains(['/', '\\']);
+        let mut body = pattern;
+        while let Some(tail) = body
+            .strip_prefix('.')
+            .and_then(|s| s.strip_prefix(std::path::is_separator))
+        {
+            body = tail.trim_start_matches(std::path::is_separator);
+        }
+        // A directory marker alone must not turn into a wildcard. Globset
+        // treats ! and # as literal characters, including after a root marker.
+        let matcher = GlobBuilder::new(if body.trim().is_empty() {
+            pattern
+        } else {
+            body
+        })
+        .literal_separator(true)
+        .build()?
+        .compile_matcher();
+        Ok(Self {
+            matcher,
+            basename_only,
+        })
+    }
+
+    pub(crate) fn matches(&self, path: &Path, root: &Path) -> bool {
+        if self.basename_only || path == root {
+            return path
+                .file_name()
+                .is_some_and(|name| self.matcher.is_match(Path::new(name)));
+        }
+        path.strip_prefix(root)
+            .is_ok_and(|relative| self.matcher.is_match(relative))
+    }
+}
 
 // A grep can retain up to 64 MiB of candidate paths plus a 16 MiB line
 // buffer. Share a small FIFO admission limit across scans in all chats,

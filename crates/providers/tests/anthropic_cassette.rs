@@ -2068,3 +2068,62 @@ async fn structured_messages_preserve_effort_and_omit_unspecified_fields() {
         }
     }
 }
+
+#[tokio::test]
+async fn message_stop_finishes_without_waiting_for_http_eof_or_consuming_late_errors() {
+    for hold_open in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(read_recorded_request(&mut socket).await.unwrap().is_some());
+            let mut body = load_cassette("text_stream.jsonl")[0].sse_frames.concat();
+            if hold_open {
+                body.push_str(&sse_frame("error",json!({"type":"error","error":{"type":"overloaded_error","message":"late error"}})));
+            }
+            // In both cases the advertised HTTP body extends beyond the
+            // completed message. Simulate a stalled stream and a truncated one.
+            let response=format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()+1024);
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            if hold_open {
+                let _ = held.await;
+            }
+        });
+        let provider = AnthropicProvider::new(AnthropicConfig {
+            base_url: format!("http://{address}"),
+            api_key: API_KEY.into(),
+        })
+        .with_retry_policy(fast_retry_policy());
+        let req = request(
+            "claude-sonnet-4-5",
+            vec![user_message(1, "Say hello.")],
+            1024,
+        );
+        let chunks = tokio::time::timeout(Duration::from_secs(10), async {
+            collect_ok(provider.stream(req).await.unwrap()).await
+        })
+        .await
+        .expect("reply must terminate at the provider boundary");
+        let _ = release.send(());
+        task.await.unwrap();
+        assert_eq!(
+            chunks,
+            vec![
+                StreamChunk::TextDelta("Hello".into()),
+                StreamChunk::TextDelta(", ".into()),
+                StreamChunk::TextDelta("world!".into()),
+                StreamChunk::Usage(TokenUsage {
+                    input_tokens: 25,
+                    output_tokens: 15,
+                    cache_read_tokens: 5,
+                    cache_write_tokens: 10
+                }),
+                StreamChunk::Done {
+                    stop_reason: "end_turn".into()
+                }
+            ]
+        );
+    }
+}

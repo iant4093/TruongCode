@@ -1805,3 +1805,62 @@ fn structured_outputs_do_not_downgrade_to_json_mode_on_deepseek() {
     ));
     assert_eq!(body, original);
 }
+
+#[tokio::test]
+async fn unsigned_visible_thought_and_function_need_no_native_replay() {
+    let mut req = request();
+    let body = wire([
+        json!({"event_type":"step.start","index":0,"step":{"type":"thought","summary":[{"type":"text","text":"Compare files"}]}}),
+        json!({"event_type":"step.stop","index":0}),
+        json!({"event_type":"step.start","index":1,"step":{"type":"function_call","id":"plain","name":"read","arguments":{"path":"demo"}}}),
+        json!({"event_type":"step.stop","index":1}),
+        json!({"event_type":"interaction.completed","interaction":{"status":"completed"}}),
+    ]);
+    let chunks = decode(&req, &body)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        chunks,
+        vec![
+            StreamChunk::ReasoningDelta("Compare files".into()),
+            StreamChunk::ToolCallStart {
+                call_id: "plain".into(),
+                name: "read".into()
+            },
+            StreamChunk::ToolCallArgsDelta {
+                call_id: "plain".into(),
+                delta: r#"{"path":"demo"}"#.into()
+            },
+            StreamChunk::Done {
+                stop_reason: "tool_calls".into()
+            },
+        ]
+    );
+    let owner = req.messages[0].session_id;
+    req.messages.push(Message::new(
+        owner,
+        Role::Assistant,
+        vec![
+            MessagePart::reasoning("Compare files", None),
+            MessagePart::tool_call("plain", "read", json!({"path":"demo"})),
+        ],
+        1,
+    ));
+    req.messages.push(Message::new(
+        owner,
+        Role::Tool,
+        vec![MessagePart::tool_result(
+            "plain", "read", "done", false, false,
+        )],
+        2,
+    ));
+    let next = prepare(&req);
+    assert_eq!(next["input"][1]["type"], "function_call");
+    assert_eq!(next["input"][1]["id"], "plain");
+    assert_eq!(next["input"][1]["arguments"]["path"], "demo");
+    assert!(next["input"][1].get("signature").is_none());
+    assert_eq!(next["input"][2]["type"], "function_result");
+    assert!(!next.to_string().contains("Compare files"));
+}

@@ -361,7 +361,7 @@ import { chatWindowTarget, closedWindowReceipt, noRecentWindow, sameChatWindowTa
 import { useTypeToCompose } from './lib/typeToCompose';
 import { TurnActivity, useReadingKeys } from './components/TurnActivity';
 import { Composer } from './components/Composer';
-import type { FileMentionTarget, PrepareFileMention } from './lib/fileMention';
+import { fileMentionEdit, type FileMentionTarget, type PrepareFileMention } from './lib/fileMention';
 import { ShellComposer } from './components/ShellComposer';
 import { ForkOrigin } from './components/ForkOrigin';
 import { ForkPicker } from './components/ForkPicker';
@@ -398,6 +398,7 @@ import { canPreviewSource, sourceFromRead, type DockRead, type FileSnapshot } fr
 import type { TreePosition } from './lib/fileTree';
 import type { CommentProject } from './lib/commentFiles';
 import { filePaths } from './lib/filePathCopy';
+import { visibleWorkspacePath } from './lib/visiblePath';
 import { DockReadPanel, type DockFiles } from './components/DockFileTabs';
 import { diagnosticLocation, diagnosticSource, type DiagnosticTarget } from './lib/lspDiagnostic';
 import type { QuickOpenScope, TabScope } from './lib/quickOpen';
@@ -957,7 +958,7 @@ import { composerFallback, pointFromElement } from './lib/fieldEdit';
 import { subscribeToasts } from './lib/toastBus';
 import { watchToastPlacement } from './lib/toastPlacement';
 import { isTauri, openExternalUrl } from './lib/tauri';
-import { listedFolder, replyFolder, type FileNavigation, type FolderNavigation } from './lib/fileNavigation';
+import { listedTreeTarget, replyFolder, type FileNavigation, type TreeNavigation } from './lib/fileNavigation';
 import { imageBudget } from './lib/markdownImage';
 import { replyMediaSlot } from './lib/replyMedia';
 import { ChatImageContext, type ChatImageScope } from './lib/chatImage';
@@ -2526,6 +2527,8 @@ export function App() {
   const contextRead = useRef<symbol | null>(null);
   const workspaceRead = useRef<symbol | null>(null);
   const fileMentionEpoch = useRef(0);
+  const quickMentionField = useRef<(() => HTMLTextAreaElement | null) | null>(null);
+  const quickMention = useRef<ReturnType<typeof captureQuickMention>>(null);
   const directoryIntent = useRef<DirectoryIntent | null>(null);
   const draftRead = useRef<AttachmentRead | null>(null);
   // A blocking prompt can unmount a profile editor. Keep just one in-memory
@@ -3127,6 +3130,11 @@ export function App() {
         previous.paletteOpen !== next.paletteOpen || previous.fileViewerOpen !== next.fileViewerOpen) {
       fileMentionEpoch.current++;
     }
+    if (!next.quickOpenOpen) quickMention.current = null;
+    else if (!previous.quickOpenOpen) quickMention.current = captureQuickMention(next);
+    else if (quickMention.current && (quickMention.current.revision !== next.composerRevision ||
+        quickMention.current.selection !== next.selectionRevision || quickMention.current.epoch !== fileMentionEpoch.current ||
+        !quickMentionAvailable(next))) quickMention.current = null;
     if (next.paletteShells && (!next.paletteOpen || changedOwner ||
         previous.preferences.activeTabId !== next.preferences.activeTabId)) {
       next = { ...next, paletteShells: undefined };
@@ -3887,7 +3895,7 @@ export function App() {
   const browserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const reviewWasBusyRef = useRef(false);
   const fileViewerRequestRef = useRef(0);
-  const pendingViewerFolder = useRef<AbortController | null>(null);
+  const pendingViewerJump = useRef<AbortController | null>(null);
   const changedSources = useRef(new WeakSet<WorkspaceFileContent>());
   const changedRead = useRef<number | null>(null);
   const pendingSource = useRef<{ workspace: string; path: string; changed: boolean } | null>(null);
@@ -7744,7 +7752,10 @@ export function App() {
     if (workspacePathMatches(event.workspace, cur.board.workspacePath)) {
       // Revoke even before the viewer's debounced stat. A fresh read gets a
       // different identity even when a file is replaced under the same name.
-      pendingViewerFolder.current?.abort();
+      pendingViewerJump.current?.abort();
+      // Invalidate the row immediately, including the debounce interval
+      // before Quick Open starts its next metadata request.
+      if (quickMention.current) quickMention.current.staleWatch = cur.quickOpenWatchTick;
       if (cur.fileViewerOpen && matchWorkspaceChange(event, cur.fileViewerPath)) {
         changedRead.current = fileViewerRequestRef.current;
         if (cur.fileViewerFile) changedSources.current.add(cur.fileViewerFile);
@@ -15326,6 +15337,53 @@ export function App() {
       cur.pendingSessionId === null && state.fileTabs === cur.fileTabs && sameFileOwner(state, cur);
   }
 
+  function quickMentionAvailable(s: AppState) {
+    return !s.fileViewerOpen && !s.shellMode && !s.retainedSubmission && !s.forkRequest &&
+      !s.resyncing && !s.workspaceBusy && !s.navigating && !dockCoversWorkbench(s.workspaceDock) &&
+      !s.setupFromComposer && !s.secretReview && !editingQuoteComment(s.quotes) &&
+      primaryComposerAvailable(s.quickOpenOpen ? { ...s, quickOpenOpen: false } : s);
+  }
+
+  // Keep only the original editor identity and offsets while the picker is
+  // open. Replacing a draft or changing tabs retires the selection.
+  function captureQuickMention(s: AppState) {
+    const field = quickMentionField.current?.();
+    if (!field || !quickMentionAvailable(s) || field.value !== s.draft) return null;
+    const { selectionStart, selectionEnd, selectionDirection } = field;
+    return {
+      field, selectionStart, selectionEnd, selectionDirection, epoch: fileMentionEpoch.current,
+      revision: s.composerRevision, owner: s.composerOwner, selection: s.selectionRevision,
+      staleWatch: null as number | null,
+    };
+  }
+
+  function insertQuickPath(path: string) {
+    const origin = quickMention.current;
+    if (!origin || !quickOpenCurrent() || !visibleWorkspacePath(state.board.workspacePath, path)) return;
+    const { field, selectionStart, selectionEnd, selectionDirection } = origin;
+    const current = () => {
+      const s = ref.current;
+      return sameFileOwner(state, s) && s.composerRevision === origin.revision &&
+        s.composerOwner === origin.owner && s.selectionRevision === origin.selection &&
+        fileMentionEpoch.current === origin.epoch && s.quickOpenWatchTick === state.quickOpenWatchTick &&
+        s.quickOpenWatchTick !== origin.staleWatch && quickMentionAvailable(s) &&
+        !sendInFlightRef.current && !mcpPromptBusyRef.current && !getContextMenuRequest() &&
+        windowVisible() && document.hasFocus() && field === quickMentionField.current?.() &&
+        !field.closest('[hidden],[aria-hidden="true"],[inert]:not(.app-window-frame)') &&
+        field.value === s.draft && field.selectionStart === selectionStart &&
+        field.selectionEnd === selectionEnd && field.selectionDirection === selectionDirection;
+    };
+    const at = selectionDirection === 'backward' ? selectionStart : selectionEnd;
+    if (!current() || document.querySelector('[aria-modal="true"]:not(.quick-open-panel),dialog[open]') ||
+        !fileMentionEdit(field.value, at, path, ref.current.pendingAttachments)) return;
+    // Restore normal editability before asking the same insertion target
+    // used by Files to apply one undoable path edit. Never send or attach.
+    flushSync(() => closeQuickOpen(false));
+    if (!current() || ref.current.quickOpenOpen || field.closest('[inert]') ||
+        document.querySelector('[aria-modal="true"],dialog[open]')) return;
+    fileMentionRef.current?.(path)?.insert();
+  }
+
   /** A nested picker returns to the viewer. The viewer retains its original shell anchor. */
   function handleQuickOpenChoose(match: Pick<WorkspaceFileMatch, 'path'>, line?: number, scope?: TabScope, column?: number) {
     if (!quickOpenCurrent()) return;
@@ -15524,19 +15582,19 @@ export function App() {
     }
   }
 
-  function closeFileViewer(restoreFocus = true, snapshot?: FileSnapshot, folder?: TreePosition & { folderTick: number }) {
+  function closeFileViewer(restoreFocus = true, snapshot?: FileSnapshot, position?: TreePosition) {
     if (!ref.current.fileViewerOpen || editingSourceComment()) return;
     watchSchedulerRef.current?.cancelViewer();
     fileViewerRequestRef.current += 1;
     const anchor = fileViewerReturnFocusRef.current;
     fileViewerReturnFocusRef.current = null;
-    if (snapshot || folder) rememberPanel('dock', anchor);
+    if (snapshot || position?.jump) rememberPanel('dock', anchor);
     update((s) => ({
       ...s,
       ...(snapshot ? { sourceSnapshot: snapshot, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files') } : {}),
-      ...(folder ? {
-        sourceSnapshot: undefined, sourceRead: undefined, treePosition: folder,
-        filesWatchTick: folder.folderTick, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files'),
+      ...(position?.jump ? {
+        sourceSnapshot: undefined, sourceRead: undefined, treePosition: position,
+        filesWatchTick: position.jump.tick, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files'),
       } : {}),
       fileViewerOpen: false,
       fileViewerPath: '',
@@ -19368,7 +19426,8 @@ export function App() {
     onClose: () => closeFilesPanel(true),
     onPositionHandled(position: TreePosition, missing?: boolean) {
       if (missing && ref.current.treePosition === position) {
-        pushToast('info', 'That folder is not in the current Files listing.');
+        const item = position.jump?.kind === 'file' ? 'file' : 'folder';
+        pushToast('info', `That ${item} is not in the current Files listing.`);
       }
       update(s => s.treePosition === position ? { ...s, treePosition: undefined } : s);
     },
@@ -20065,12 +20124,12 @@ export function App() {
   const openFiles = useMemo(() => filesForBoard(state.fileTabs, board),
     [state.fileTabs, board.workspacePath, board.activeSessionId, board.activeSession, board.sessions]);
   const recentFiles = useMemo(() => recentFileMatches(openFiles), [openFiles]);
-  const folderNavigation = useMemo<FolderNavigation>(() => ({ incoming: new WeakMap() }), [
+  const treeNavigation = useMemo<TreeNavigation>(() => ({ incoming: new WeakMap() }), [
     board.workspacePath, board.activeSessionId, board.activeSession?.created_at, board.agent,
     state.composerOwner, state.preferences.activeTabId,
   ]);
-  useLayoutEffect(() => () => pendingViewerFolder.current?.abort(),
-    [folderNavigation, state.fileViewerOpen, state.fileViewerFile]);
+  useLayoutEffect(() => () => pendingViewerJump.current?.abort(),
+    [treeNavigation, state.fileViewerOpen, state.fileViewerFile]);
   const filePositionKey = JSON.stringify([openFiles.workspace, openFiles.root, state.fileViewerPath]);
   const sourceOwner = useMemo(() => ({
     workspace: board.workspacePath, session: board.activeSessionId, path: state.fileViewerPath,
@@ -20089,22 +20148,25 @@ export function App() {
       filesForBoard(cur.fileTabs, cur.board) === openFiles && openFiles.active === cur.fileViewerPath;
   }
 
-  async function openPreviewFolder(path: string, visible: () => boolean) {
+  async function showInFiles(path: string, kind: 'file' | 'directory', visible: () => boolean) {
     const origin = ref.current;
     const workspace = origin.board.workspacePath;
     const file = origin.fileViewerFile;
     if (!file || !currentFileLink() || !visible() || !snapshotAllowed(origin) ||
-        origin.fileViewerDiagnosticWorkspace || replyFolder(path + '/', workspace) !== path ||
+        origin.fileViewerDiagnosticWorkspace || (kind === 'file'
+          ? path !== file.path || path !== origin.fileViewerPath || !visibleWorkspacePath(workspace, path)
+          : replyFolder(path + '/', workspace) !== path) ||
         editingSourceComment() || reviewCommentBlocksFiles()) return;
+    const item = kind === 'file' ? 'file' : 'folder';
     if (document.querySelector<HTMLInputElement>('#dock-panel-files .files-filter input')?.value) {
-      pushToast('info', 'Clear the Files filter to show a folder.');
+      pushToast('info', `Clear the Files filter to show a ${item}.`);
       return;
     }
-    const position = { path, expanded: [], offset: null, folderTick: origin.filesWatchTick + 1 };
+    const position = { path, expanded: [], offset: null, jump: { kind, tick: origin.filesWatchTick + 1 } };
     const generation = fileViewerRequestRef.current;
-    pendingViewerFolder.current?.abort();
+    pendingViewerJump.current?.abort();
     const controller = new AbortController();
-    pendingViewerFolder.current = controller;
+    pendingViewerJump.current = controller;
     const cancel = () => controller.abort();
     const options = { signal: controller.signal, capture: true };
     const current = () => !controller.signal.aborted && generation === fileViewerRequestRef.current &&
@@ -20117,22 +20179,22 @@ export function App() {
     controller.signal.addEventListener('abort', stop, { once: true });
     try {
       if (!current()) return;
-      const check = folderNavigation.listed;
+      const check = treeNavigation.listed;
       // Keep the document and its scroll position on screen until Files can
-      // actually show this folder. Never ask the file reader for a directory.
+      // actually show the target. Looking it up never reads file contents.
       const listing = check ? null : await listWorkspaceTree(2000, workspace);
-      if (!current() || folderNavigation.listed !== check) return;
-      if (!(check ? check(position) : listing && listedFolder(position, workspace, listing))) {
-        pushToast('info', 'That folder is not in the current Files listing.');
+      if (!current() || treeNavigation.listed !== check) return;
+      if (!(check ? check(position) : listing && listedTreeTarget(position, workspace, listing))) {
+        pushToast('info', `That ${item} is not in the current Files listing.`);
         return;
       }
-      if (listing) folderNavigation.incoming.set(position, listing);
+      if (listing) treeNavigation.incoming.set(position, listing);
       closeFileViewer(false, undefined, position);
     } catch {
-      if (current()) pushToast('warning', 'Could not check this folder in Files.');
+      if (current()) pushToast('warning', `Could not check this ${item} in Files.`);
     } finally {
       cancel();
-      if (pendingViewerFolder.current === controller) pendingViewerFolder.current = null;
+      if (pendingViewerJump.current === controller) pendingViewerJump.current = null;
     }
   }
 
@@ -20184,9 +20246,9 @@ export function App() {
   useLayoutEffect(() => {
     const snapshot = dockSource(state) ?? state.treePosition;
     if (!snapshot) return;
-    // A folder link works in the compact dock too. Keep the tab focused
+    // A tree jump works in the compact dock too. Keep the tab focused
     // while Files loads, and yield immediately to any newer user action.
-    if (state.treePosition?.folderTick !== undefined && !dockSource(state)) {
+    if (state.treePosition?.jump && !dockSource(state)) {
       const tab = document.getElementById('dock-tab-files');
       const cancel = () => update(s => s.treePosition === snapshot ? { ...s, treePosition: undefined } : s);
       const active = document.activeElement;
@@ -20829,7 +20891,7 @@ export function App() {
           return {
             ...s, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files'),
             sourceSnapshot: undefined, sourceRead: undefined, filesWatchTick: folderTick,
-            treePosition: { path, folderTick, expanded: [], offset: null },
+            treePosition: { path, jump: { kind: 'directory', tick: folderTick }, expanded: [], offset: null },
           };
         });
       } : undefined,
@@ -23497,6 +23559,7 @@ export function App() {
               attachFileRef={attachFileRef}
               attachReferenceRef={attachReferenceRef}
               fileMentionRef={fileMentionRef}
+              quickMentionField={quickMentionField}
               fileMentionOwner={state.composerOwner + '/' + state.preferences.activeTabId}
               editorOwner={state.composerEditor}
               viewport={composerViewport}
@@ -23848,7 +23911,7 @@ export function App() {
         tab={state.workspaceDock.tab}
         expanded={state.workspaceDock.expanded}
         reviewCount={state.reviewChangedFiles}
-        filesHasFocusTarget={!!dockSource(state) || state.treePosition?.folderTick !== undefined}
+        filesHasFocusTarget={!!dockSource(state) || !!state.treePosition?.jump}
         reviewHasFocusTarget={!!state.reviewChange || !!state.reviewFile || !!reviewCommentRequest}
         inspectorHasFocusTarget={!!state.planJump || !!state.diffJump}
         inspectorReady={hasSelectedTool}
@@ -23886,7 +23949,7 @@ export function App() {
           key={dockScope && 'files-' + dockScope}
           dockFiles={dockFiles}
           returnPosition={state.treePosition}
-          folderNavigation={folderNavigation}
+          treeNavigation={treeNavigation}
           open={filesDockActive}
           statusScope={JSON.stringify([board.activeSessionId, board.agent])}
           prepareMention={prepareFileMention}
@@ -24269,7 +24332,7 @@ export function App() {
                 ? board.activeSession.id : undefined}
               outlinePermission={!activeSecretRequest && board.permissions.length === 1 ? permissionRequest : null}
               onOpenPreviewLink={openPreviewLink}
-              onOpenPreviewFolder={snapshotAllowed(state) && !state.fileViewerDiagnosticWorkspace ? openPreviewFolder : undefined}
+              onShowInFiles={snapshotAllowed(state) && !state.fileViewerDiagnosticWorkspace ? showInFiles : undefined}
               onHeadingHandled={() => update((s) => s.fileViewerHeading === state.fileViewerHeading
                 ? { ...s, fileViewerHeading: undefined } : s)}
               position={filePositions.current.get(filePositionKey)}
@@ -24604,6 +24667,7 @@ export function App() {
         <QuickOpen
           tabs={openFiles}
           canCopyPath={() => state.quickOpenWatchTick === ref.current.quickOpenWatchTick && quickOpenCurrent()}
+          onInsertPath={quickMention.current ? insertQuickPath : undefined}
           initialScope={state.quickOpenScope}
           initialQuery={state.quickOpenQuery}
           recentFiles={recentFiles}

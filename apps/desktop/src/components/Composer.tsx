@@ -353,6 +353,7 @@ function ComposerImpl({
   attachFileRef,
   attachReferenceRef,
   fileMentionRef,
+  quickMentionField,
   fileMentionOwner,
   editorOwner,
   viewport,
@@ -473,6 +474,7 @@ function ComposerImpl({
   attachFileRef?: Ref<() => Promise<void>>;
   attachReferenceRef?: Ref<ReferenceCommand>;
   fileMentionRef?: Ref<(path: string) => FileMentionTarget | null>;
+  quickMentionField?: Ref<() => HTMLTextAreaElement | null>;
   fileMentionOwner?: string | null;
   /** The browser's native undo stack belongs to this draft alone. */
   editorOwner?: number;
@@ -725,6 +727,7 @@ function ComposerImpl({
   const beforeInput = useRef<{
     value: string; start: number; end: number; direction?: MediaSelection['direction'];
   } | null>(null);
+  const pathEnter = useRef(false);
   const mediaEdit = useRef<{
     operation: MediaEdit; before: MediaSelection; applied: boolean; kind: 'native' | 'path';
   } | null>(null);
@@ -1496,6 +1499,7 @@ function ComposerImpl({
     }
     if (!field.isConnected || field.value !== edit.value) return;
     field.focus({ preventScroll: true });
+    pathEnter.current = kind === 'path';
     field.setSelectionRange(edit.selection.start, edit.selection.end, direction);
     setCaret(edit.selection.start);
     resize();
@@ -1761,9 +1765,17 @@ function ComposerImpl({
   // Capture both ends of the selection before a pointer press or menu
   // can move focus. Keep an internal path insertion on the same undo stack
   // as typed text, including the offsets of any existing attachment links.
-  const mentionReady = localContextEnabled && !locked && !composing && !editingComment && !local &&
+  const mentionable = !locked && !composing && !editingComment && !local &&
     !preview && !plusOpen && !agentOpen && !accessOpen && !popupOpen && !searching && !attachmentBusy &&
     !plusBusy && !dragActive && !dictation.status && historyCursor === null;
+  // Quick Open covers the editor. Only inspect the selection while it is
+  // covered. The ordinary insertion target below still owns the edit.
+  useImperativeHandle(quickMentionField, () => () => {
+    const field = textareaRef.current;
+    return mentionable && !reader.current && editablePrompt(field) && field.isConnected &&
+      !field.dataset.composing && field.value === value ? field : null;
+  });
+  const mentionReady = localContextEnabled && mentionable;
   const mentionVersion = useRef(0);
   useLayoutEffect(() => () => { mentionVersion.current++; }, [mentionReady, workspacePath, sessionId, value, attachments]);
   useImperativeHandle(fileMentionRef, () => (path) => {
@@ -2420,6 +2432,16 @@ function ComposerImpl({
       event.stopPropagation();
       return;
     }
+    // Shift+Enter can move focus here before the key comes up. Repeats
+    // from that same press must not add newlines or submit the draft.
+    if (event.key === 'Enter' && pathEnter.current) {
+      if (event.repeat) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      pathEnter.current = false;
+    }
     if (locked) {
       if (keepFocusWhileLocked) {
         event.stopPropagation();
@@ -2472,6 +2494,23 @@ function ComposerImpl({
         event.preventDefault();
         event.stopPropagation();
         return;
+      }
+      // WebKit can emit a sequence of separate input events for one
+      // keyboard undo, removing text typed before a path as well. Using
+      // the focused editor's native command batches the group, so our
+      // beforeinput observer sees the path boundary before replay.
+      const field = event.currentTarget;
+      if (attachmentHistory.nativePath(value, attachments, redo) && !reader.current &&
+          editablePrompt(field) && !field.closest('[hidden],[aria-hidden="true"]') &&
+          document.hasFocus() && typeof document.execCommand === 'function') {
+        let handled = false;
+        try { handled = document.execCommand(redo ? 'redo' : 'undo'); }
+        catch { /* Leave unsupported commands to the WebView. */ }
+        if (handled || field.value !== value || document.activeElement !== field) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
       }
     }
     if (binding && (agentOpen || accessOpen || plusOpen || modelPickerOpen || projectMenuOpen ||
@@ -3321,12 +3360,16 @@ function ComposerImpl({
             editPrompt(textarea.value, before?.value === value ? before : undefined, textarea.selectionStart, edit);
           }}
           onKeyDown={handleKeydown}
+          onKeyUp={event => { if (event.key === 'Enter') pathEnter.current = false; }}
           onSelect={syncCaret}
           onClick={() => {
             syncCaret();
             fileSearch.arm();
           }}
-          onBlur={event => { if (!reviewButton.current || event.relatedTarget !== reviewButton.current) fileSearch.clear(); }}
+          onBlur={event => {
+            pathEnter.current = false;
+            if (!reviewButton.current || event.relatedTarget !== reviewButton.current) fileSearch.clear();
+          }}
           disabled={locked && !keepFocusWhileLocked}
           readOnly={locked && keepFocusWhileLocked}
           aria-disabled={locked || undefined}

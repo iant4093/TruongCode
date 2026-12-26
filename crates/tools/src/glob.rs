@@ -3,7 +3,6 @@
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use globset::GlobBuilder;
 use opencode_core::{PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -80,21 +79,9 @@ impl Tool for GlobTool {
         let args: GlobArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
 
-        // Like grep's include filter, test bare patterns against each file
-        // name. Decide before stripping an explicit search-root anchor.
-        let basename_only = !args.pattern.contains(['/', '\\']);
-        let normalized_pattern = args
-            .pattern
-            .strip_prefix('.')
-            .and_then(|rest| rest.strip_prefix(std::path::is_separator))
-            .unwrap_or(&args.pattern);
-        let matcher = GlobBuilder::new(normalized_pattern)
-            .literal_separator(true)
-            .build()
-            .map_err(|error| {
-                ToolError::InvalidInput(format!("invalid glob pattern `{}`: {error}", args.pattern))
-            })?
-            .compile_matcher();
+        let matcher = search::FilePattern::new(&args.pattern).map_err(|error| {
+            ToolError::InvalidInput(format!("invalid glob pattern `{}`: {error}", args.pattern))
+        })?;
 
         let page = args.options.page(MAX_GLOB_RESULTS)?;
         let action = PermissionAction::Glob;
@@ -131,12 +118,7 @@ impl Tool for GlobTool {
                 {
                     continue;
                 }
-                let candidate = if basename_only {
-                    std::path::Path::new(entry.file_name())
-                } else {
-                    entry.path().strip_prefix(&root).unwrap_or(entry.path())
-                };
-                if !matcher.is_match(candidate) {
+                if !matcher.matches(entry.path(), &root) {
                     continue;
                 }
                 let modified = entry

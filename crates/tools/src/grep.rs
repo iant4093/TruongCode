@@ -4,10 +4,9 @@
 //! matching and `grep-searcher` scanning; no shell `rg` subprocess is spawned.
 
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use async_trait::async_trait;
-use globset::{GlobBuilder, GlobMatcher};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
@@ -113,7 +112,7 @@ impl Tool for GrepTool {
                     },
                     "include": {
                         "type": "string",
-                        "description": "Optional glob filter for file names or paths (for example \"*.rs\" or \"src/**/*.ts\")."
+                        "description": "Match names at any depth (\"*.rs\") or paths under the search root (\"./*.rs\", \"src/**/*.ts\")."
                     }
                 },
                 "required": ["pattern"]
@@ -162,7 +161,9 @@ impl Tool for GrepTool {
             })?;
 
         let include = match args.include.as_deref() {
-            Some(pattern) => Some(IncludeFilter::new(pattern)?),
+            Some(pattern) => Some(search::FilePattern::new(pattern).map_err(|error| {
+                ToolError::InvalidInput(format!("invalid include glob `{pattern}`: {error}"))
+            })?),
             None => None,
         };
 
@@ -188,7 +189,7 @@ impl Tool for GrepTool {
             let mut candidate = |file: PathBuf| -> Result<(), ToolError> {
                 if include
                     .as_ref()
-                    .is_some_and(|rule| !rule.matches(include_candidate(&file, &root)))
+                    .is_some_and(|rule| !rule.matches(&file, &root))
                 {
                     return Ok(());
                 }
@@ -468,48 +469,6 @@ fn truncate_line(text: &str, matcher: &RegexMatcher, limit: usize) -> String {
         preview.push(LINE_ELLIPSIS);
     }
     preview
-}
-
-/// Optional `include` glob: a pattern without `/` matches the file name at any
-/// depth, while a pattern with `/` matches the path relative to the search root.
-struct IncludeFilter {
-    matcher: GlobMatcher,
-    basename_only: bool,
-}
-
-impl IncludeFilter {
-    fn new(pattern: &str) -> Result<Self, ToolError> {
-        let glob = GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-            .map_err(|error| {
-                ToolError::InvalidInput(format!("invalid include glob `{pattern}`: {error}"))
-            })?;
-        let basename_only = !pattern.contains('/') && !pattern.contains('\\');
-        Ok(Self {
-            matcher: glob.compile_matcher(),
-            basename_only,
-        })
-    }
-
-    fn matches(&self, candidate: &Path) -> bool {
-        if self.basename_only {
-            candidate
-                .file_name()
-                .is_some_and(|name| self.matcher.is_match(Path::new(name)))
-        } else {
-            self.matcher.is_match(candidate)
-        }
-    }
-}
-
-/// Path passed to the `include` filter. Files below a directory root are
-/// matched relative to that root; a single-file root matches by its own name.
-fn include_candidate<'a>(path: &'a Path, root: &Path) -> &'a Path {
-    match path.strip_prefix(root) {
-        Ok(relative) if !relative.as_os_str().is_empty() => relative,
-        _ => path,
-    }
 }
 
 #[cfg(test)]

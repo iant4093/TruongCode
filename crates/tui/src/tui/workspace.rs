@@ -278,11 +278,9 @@ impl WorkspaceMenu {
     }
 
     fn exact_id(filter: &super::sessions::ChatFilter<'_>) -> Option<Uuid> {
-        filter.literal().or_else(|| {
-            (filter.text.len() == 36)
-                .then(|| Uuid::parse_str(&filter.text).ok())
-                .flatten()
-        })
+        filter
+            .literal()
+            .or_else(|| super::sessions::bare_id(&filter.text))
     }
 
     /// Bare UUIDs outside the recent snapshot need the same single-use

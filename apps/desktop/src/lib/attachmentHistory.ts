@@ -147,6 +147,21 @@ export class AttachmentHistory {
     return this.steps.some((step) => step.kind === 'path');
   }
 
+  /** Only the same editor's contiguous path and typing steps can belong
+   * to a native group. Don't cross a card, a media edit or a prior split. */
+  nativePath(text: string, files: Files, redo: boolean) {
+    if (!this.expected || this.expected.text !== text || this.expected.files !== files) return false;
+    // Resolve the next step in the requested direction, then find the
+    // path it follows. Redoing a suffix belongs to the same path too.
+    for (let i = redo ? this.cursor : this.cursor - 1; i >= 0 && i < this.steps.length; i--) {
+      const step = this.steps[i];
+      if (step.split) return false;
+      if (step.kind === 'path') return true;
+      if (step.kind !== 'typing') return false;
+    }
+    return false;
+  }
+
   hasSplit(redo: boolean) {
     return !!this.steps[redo ? this.cursor : this.cursor - 1]?.split;
   }

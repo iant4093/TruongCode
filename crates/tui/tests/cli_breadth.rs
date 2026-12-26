@@ -607,6 +607,7 @@ fn help_and_parse_cover_every_new_subcommand() {
     assert_eq!(
         parsed.command,
         Some(CliCommand::Sessions(SessionsArgs {
+            no_pager: false,
             since: None,
             until: None,
             sort: None,

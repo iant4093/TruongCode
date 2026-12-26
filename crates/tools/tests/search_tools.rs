@@ -2031,3 +2031,92 @@ async fn relative_file_allows_never_authorize_the_resolved_spelling_or_write_a_g
     );
     assert_eq!(policy.rules().len(), 2);
 }
+
+#[tokio::test]
+async fn grep_and_glob_share_rooted_patterns_without_losing_search_boundaries() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, ".gitignore", "pkg/src/ignored.rs\n");
+    for file in [
+        "outside.rs",
+        "pkg/direct.rs",
+        "pkg/src/nested.rs",
+        "pkg/src/sub/more.rs",
+        "pkg/src/ignored.rs",
+        "pkg/extra/src/deeper.rs",
+        "pkg/!file.txt",
+        "pkg/#file.txt",
+        "pkg/src/!file.txt",
+    ] {
+        set_mtime(&write_file(root, file, "needle\n"), 1_700_000_000);
+    }
+    let ctx = context(root, Permissions::allowing());
+    let all = "pkg/direct.rs\npkg/extra/src/deeper.rs\npkg/src/nested.rs\npkg/src/sub/more.rs";
+    let src = "pkg/src/nested.rs\npkg/src/sub/more.rs";
+    for (pattern, expected) in [
+        ("*.rs", all),
+        ("./*.rs", "pkg/direct.rs"),
+        (".//.///./*.rs", "pkg/direct.rs"),
+        ("./src/**/*.rs", src),
+        ("././/src/**/*.rs", src),
+        ("./!file.txt", "pkg/!file.txt"),
+        ("./#file.txt", "pkg/#file.txt"),
+        ("././", ""),
+        ("./../*.rs", ""),
+        #[cfg(windows)]
+        (r".\.\src\**\*.rs", src),
+    ] {
+        let grep = GrepTool::new()
+            .execute(
+                json!({"path":"pkg","pattern":"needle","include":pattern,"output_mode":"files"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let glob = GlobTool::new()
+            .execute(json!({"path":"pkg","pattern":pattern}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            grep.content,
+            if expected.is_empty() {
+                "No matches found"
+            } else {
+                expected
+            },
+            "grep {pattern}"
+        );
+        assert_eq!(
+            glob.content,
+            if expected.is_empty() {
+                "No files found"
+            } else {
+                expected
+            },
+            "glob {pattern}"
+        );
+        assert!(!glob.truncated && !grep.truncated);
+    }
+}
+
+#[tokio::test]
+async fn explicit_grep_file_matches_its_own_name_and_bad_includes_request_nothing() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions.clone());
+    write_file(root, "src/name.rs", "needle\n");
+    let search = |include: &str| json!({"path":"src/name.rs","include":include,"pattern":"needle"});
+    let tool = GrepTool::new();
+    assert!(matches!(
+        tool.execute(search("./["), &ctx).await,
+        Err(ToolError::InvalidInput(_))
+    ));
+    assert!(permissions.requests().is_empty());
+    for include in ["./*.rs", "././name.rs", "*.rs"] {
+        let out = tool.execute(search(include), &ctx).await.unwrap();
+        assert_eq!(out.content, "src/name.rs:1: needle", "{include}");
+    }
+    let out = tool.execute(search("./src/*.rs"), &ctx).await.unwrap();
+    assert_eq!(out.content, "No matches found");
+}

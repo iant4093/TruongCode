@@ -1031,6 +1031,106 @@ it('drops the selection palette on a permission interruption and never replays a
   expect(bridge.read).toHaveBeenCalledTimes(1);
 });
 
+async function quickMentionDraft(busy = false) {
+  const original = bridge.invoke.getMockImplementation()!;
+  const rows = treeListing([snapPath, otherSource]).files;
+  bridge.invoke.mockImplementation((cmd, args) => cmd === 'search_workspace_files' ?
+    Promise.resolve(rows) : original(cmd, args));
+  displayed = snapshot({
+    workspace_path: '/work/demo', busy, running_session_id: busy ? SESSION_ID : null,
+    running_session_ids: busy ? [SESSION_ID] : [], messages: [userMessage('user', 'Read a file')],
+  });
+  await act(async () => root.render(createElement(App)));
+  const field = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  act(() => field.focus());
+  typeDraft(field, 'Find this word');
+  field.setSelectionRange(5, 9, 'backward');
+  await pickerKey('p');
+  const input = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+  expect(document.activeElement).toBe(input);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+  await localKey(input, 'ArrowDown');
+  expect(input.getAttribute('aria-keyshortcuts')).toContain('Shift+Enter');
+  expect(container.querySelector('.quick-open-row[aria-selected=true]')?.getAttribute('data-path')).toBe(otherSource);
+  return { input, field };
+}
+
+it.each([true, false])('inserts the live Quick Open path at the moving end of the selection while busy=%s', async busy => {
+  const { input, field } = await quickMentionDraft(busy);
+  const before = bridge.invoke.mock.calls.length;
+  expect(await localKey(input, 'Enter', { shiftKey: true })).toBe(true);
+  expect(container.querySelector('.quick-open-input')).toBeNull();
+  expect(document.activeElement).toBe(field);
+  expect(field.value).toBe('Find @' + otherSource + ' this word');
+  expect(field.selectionStart).toBe(('Find @' + otherSource + ' ').length);
+  expect(field.selectionEnd).toBe(field.selectionStart);
+  // Holding Enter through focus transfer must not edit or send again.
+  expect(await localKey(field, 'Enter', { shiftKey: true, repeat: true })).toBe(true);
+  expect(await localKey(field, 'Enter', { repeat: true })).toBe(true);
+  await act(async () => { field.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true })); });
+  expect(await localKey(field, 'Enter', { shiftKey: true })).toBe(false);
+  expect(container.querySelector('.file-viewer-panel')).toBeNull();
+  expect(bridge.read).not.toHaveBeenCalled();
+  expect(bridge.invoke.mock.calls.slice(before).filter(([cmd]) => /file|prompt|steer|queue/.test(cmd))).toEqual([]);
+});
+
+it('undoes a grouped Quick Open path separately from earlier typing, then redoes at the same selection', async () => {
+  const { input, field } = await quickMentionDraft();
+  await localKey(input, 'Enter', { shiftKey: true });
+  const inserted = field.value;
+  const cursor = field.selectionStart;
+  const prior = Object.getOwnPropertyDescriptor(document, 'execCommand');
+  const fire = (event: string) => field.dispatchEvent(new InputEvent(event, {
+    inputType: 'historyUndo', bubbles: true, cancelable: true,
+  }));
+  const restore = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+  const command = vi.fn(() => {
+    fire('beforeinput');
+    restore.call(field, 'Find this word');
+    fire('beforeinput');
+    restore.call(field, '');
+    fire('input');
+    return true;
+  });
+  Object.defineProperty(document, 'execCommand', { configurable: true, value: command });
+  try {
+    expect(await localKey(field, 'z', { ctrlKey: true, code: 'KeyZ' })).toBe(true);
+    expect(command).toHaveBeenCalledExactlyOnceWith('undo');
+    expect(field.value).toBe('Find this word');
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([5, 9, 'backward']);
+    expect(await localKey(field, 'z', { ctrlKey: true, shiftKey: true, code: 'KeyZ' })).toBe(true);
+    expect(field.value).toBe(inserted);
+    expect([field.selectionStart, field.selectionEnd]).toEqual([cursor, cursor]);
+    expect(command).toHaveBeenCalledTimes(1);
+  } finally {
+    if (prior) Object.defineProperty(document, 'execCommand', prior);
+    else Reflect.deleteProperty(document, 'execCommand');
+  }
+});
+
+it.each(['draft', 'caret', 'hidden', 'watch', 'permission'])('rejects an interrupted Quick Open insertion after %s changes', async reason => {
+  const { input, field } = await quickMentionDraft();
+  if (reason === 'draft') {
+    typeDraft(field, 'Moved');
+    typeDraft(field, 'Find this word');
+    field.setSelectionRange(5, 9, 'backward');
+  }
+  if (reason === 'caret') field.setSelectionRange(5, 9, 'forward');
+  if (reason === 'hidden') field.hidden = true;
+  if (reason === 'watch') await changeSource(otherSource);
+  if (reason === 'permission') {
+    await act(async () => bridge.agent?.({ payload: { type: 'permission_requested', request: {
+      id: 'prompt', action: 'read', target: snapPath, session_id: SESSION_ID,
+    } } }));
+    expect(input.isConnected).toBe(false);
+  }
+  await localKey(input, 'Enter', { shiftKey: true });
+  expect(field.value).toBe('Find this word');
+  expect(bridge.read).not.toHaveBeenCalled();
+  expect(bridge.invoke.mock.calls.filter(([cmd]) => /send_prompt|steer|queue/.test(cmd))).toEqual([]);
+  if (reason !== 'permission') expect(input.isConnected).toBe(true);
+});
+
 async function mountFileHistory() {
   const current: FileTabs = {
     root: SESSION_ID, workspace: '/work/demo',
@@ -1258,6 +1358,108 @@ function folderListing(answer: () => Promise<ReturnType<typeof treeListing>>) {
   const invoke = bridge.invoke.getMockImplementation()!;
   bridge.invoke.mockImplementation((cmd: string, args: unknown) => cmd === 'list_workspace_tree' ? answer() : invoke(cmd, args));
 }
+
+async function showFileInTree() {
+  await activate('[data-open-in-menu]');
+  const item = document.querySelector<HTMLButtonElement>('[data-menu-item="show-in-files"]')!;
+  expect(item?.textContent).toContain('Show in Files');
+  await act(async () => { item.focus(); item.click(); });
+  await act(async () => { await vi.dynamicImportSettled(); });
+}
+
+it('reveals the full active source path and keeps its tab without a second read or native reveal', async () => {
+  folderListing(async () => treeListing(['other/lines.rs', snapPath], true));
+  await displaySnapshot(false);
+  const before = loadFileTabs();
+  const initialCalls = bridge.invoke.mock.calls.length;
+  await showFileInTree();
+  const match = container.querySelector(dockCell(snapPath));
+  expect(match?.getAttribute('data-tree-kind')).toBe('file');
+  expect(document.activeElement).toBe(match);
+  expect(container.querySelector(dockCell('other'))?.getAttribute('aria-expanded')).toBe('false');
+  expect(container.querySelector('.file-viewer-panel')).toBeNull();
+  expect(loadFileTabs()).toEqual(before);
+  expect(readCalls().map(([name]) => name)).toEqual(['read_workspace_file', 'workspace_file_stat', 'list_workspace_tree']);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(snapPath);
+  expect(bridge.invoke.mock.calls.slice(initialCalls).filter(([cmd]) => /reveal|open_in/.test(cmd))).toEqual([]);
+  expect(bridge.external).not.toHaveBeenCalled();
+});
+
+it('keeps existing expansions while revealing a Unicode filename under an already open Files tab', async () => {
+  await openDockFiles([], [otherSource, 'lib/keep.rs']);
+  await activate(dockCell('lib'));
+  await dockClick(dockCell(otherSource));
+  await showFileInTree();
+  expect(document.activeElement).toBe(container.querySelector(dockCell(otherSource)));
+  expect(container.querySelector(dockCell('lib'))?.getAttribute('aria-expanded')).toBe('true');
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(otherSource);
+  expect(readCalls().filter(([name]) => name === 'list_workspace_tree')).toHaveLength(2);
+});
+
+it('offers no in-app reveal for a file with a mismatched displayed label', async () => {
+  bridge.read.mockResolvedValueOnce({ ...source(snapPath), name: 'different.rs' });
+  await mount('[Source](src/lines.rs)');
+  await activate(link);
+  await activate('[data-open-in-menu]');
+  expect(document.querySelector('[data-menu-item="reveal"]')).not.toBeNull();
+  expect(document.querySelector('[data-menu-item="show-in-files"]')).toBeNull();
+  expect(readCalls().filter(([name]) => name === 'list_workspace_tree')).toEqual([]);
+});
+
+it('does not request a listing from a stale menu after a watcher invalidation', async () => {
+  await displaySnapshot(false);
+  await activate('[data-open-in-menu]');
+  const item = document.querySelector<HTMLButtonElement>('[data-menu-item="show-in-files"]')!;
+  expect(item).not.toBeNull();
+  await changeSource(snapPath);
+  await act(async () => { item.focus(); item.click(); });
+  expect(readCalls().filter(([name]) => name === 'list_workspace_tree')).toEqual([]);
+  expect(container.querySelector('.file-viewer-panel')).not.toBeNull();
+});
+
+it.each(['missing', 'collision', 'malformed', 'failed'])('retains a preview on a %s file lookup', async reason => {
+  folderListing(async () => {
+    if (reason === 'failed') throw new Error('private error');
+    const rows = treeListing(reason === 'missing' ? ['src/guide.md'] : ['docs/guide.md'], true);
+    if (reason === 'collision') rows.files.push(...treeListing(['docs/guide.md/details.md']).files);
+    if (reason === 'malformed') rows.files[0].dir = 'src';
+    return rows;
+  });
+  await openCodeGuide('See `labels/`');
+  const before = loadFileTabs();
+  const view = container.querySelector<HTMLElement>('.file-preview-scroll')!;
+  view.scrollTop = 160;
+  await showFileInTree();
+  expect(document.activeElement).toBe(container.querySelector('[data-open-in-menu]'));
+  expect(container.querySelector('.file-preview-scroll')).toBe(view);
+  expect(view.scrollTop).toBe(160);
+  expect(loadFileTabs()).toEqual(before);
+  expect(container.textContent).not.toContain('private error');
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith('docs/guide.md');
+  expect(readCalls().filter(([name]) => name === 'list_workspace_tree')).toHaveLength(1);
+});
+
+it.each(['permission', 'watcher', 'keyboard'])('discards a pending file reveal after a %s interruption', async reason => {
+  let finish!: (listing: ReturnType<typeof treeListing>) => void;
+  folderListing(() => new Promise(done => { finish = done; }));
+  await displaySnapshot(false);
+  await showFileInTree();
+  if (reason === 'permission') {
+    await act(async () => bridge.agent?.({ payload: { type: 'permission_requested', request: {
+      id: 'prompt', action: 'read', target: snapPath, session_id: SESSION_ID,
+    } } }));
+    expect(container.querySelector('.file-viewer-layer[inert]')).not.toBeNull();
+    await act(async () => bridge.agent?.({ payload: {
+      type: 'permission_resolved', request_id: 'prompt', decision: 'allow',
+    } }));
+  }
+  if (reason === 'watcher') await changeSource(snapPath);
+  if (reason === 'keyboard') await localKey(document.activeElement as HTMLElement, 'ArrowDown');
+  await act(async () => finish(treeListing([snapPath])));
+  expect(container.querySelector('.file-viewer-panel')).not.toBeNull();
+  expect(container.querySelector(dockCell(snapPath))).toBeNull();
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(snapPath);
+});
 
 it('hands the exact verified preview folder to Files once and keeps the Markdown tab open', async () => {
   folderListing(async () => treeListing(['src/views/panel.ts', 'src/sibling.ts']));

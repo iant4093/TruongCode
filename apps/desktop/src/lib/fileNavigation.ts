@@ -52,14 +52,15 @@ export function replyFolder(raw: string, workspace: string, code = false): strin
 
 /** Preserve a mounted Files panel's listing owner (including opt-in Git
  * status). Otherwise deliver the single fresh listing with its exact jump. */
-export interface FolderNavigation {
+export interface TreeNavigation {
   listed?: (position: TreePosition) => boolean;
   incoming: WeakMap<TreePosition, WorkspaceTreeListing>;
 }
 
-export function listedFolder(position: TreePosition, workspace: string,
+export function listedTreeTarget(position: TreePosition, workspace: string,
   { files, limit }: Pick<WorkspaceTreeListing, 'files' | 'limit'>) {
-  if (position.folderTick === undefined || !Number.isInteger(limit) || limit < 1 || limit > 2000 ||
+  if (!position.jump || !visibleWorkspacePath(workspace, position.path) ||
+      !Number.isInteger(limit) || limit < 1 || limit > 2000 ||
       !Array.isArray(files) || files.length > limit) return null;
   const prefix = position.path + '/';
   for (const file of files) {

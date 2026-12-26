@@ -1,0 +1,218 @@
+use super::*;
+
+fn records(out: &[u8]) -> Vec<Value> {
+    std::str::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn retry_and_chunked_unicode_keep_one_parent_step_and_real_usage() {
+    let session_id = Uuid::new_v4();
+    let message_id = Uuid::new_v4();
+    let mut stream = Stream::new(session_id, false);
+    let mut out = Vec::new();
+    let delta = format!("{}文\n", "x".repeat(TEXT_LIMIT - 1));
+    for event in [
+        AgentEvent::ProviderRetry {
+            session_id,
+            message_id,
+            attempt: 1,
+            delay_ms: 250,
+            status: Some(429),
+        },
+        AgentEvent::ProviderRetry {
+            session_id,
+            message_id,
+            attempt: 2,
+            delay_ms: u64::MAX,
+            status: None,
+        },
+        AgentEvent::ReasoningDelta {
+            session_id,
+            message_id,
+            delta: "not requested".into(),
+        },
+        AgentEvent::TextDelta {
+            session_id: Uuid::new_v4(),
+            message_id,
+            delta: "worker".into(),
+        },
+        AgentEvent::TextDelta {
+            session_id,
+            message_id,
+            delta: delta.clone(),
+        },
+        AgentEvent::TextDelta {
+            session_id,
+            message_id,
+            delta: "done".into(),
+        },
+        AgentEvent::StepFinished {
+            session_id,
+            message_id,
+            step: 1,
+            model_id: "m".into(),
+            usage: TokenUsage {
+                input_tokens: 2,
+                output_tokens: 10,
+                cache_read_tokens: 3,
+                cache_write_tokens: 4,
+            },
+            cost_usd: 0.025,
+        },
+    ] {
+        stream.handle(&mut out, &event).unwrap();
+    }
+    stream
+        .finish(&mut out, TurnStopReason::Completed, false)
+        .unwrap();
+    let events = records(&out);
+    assert_eq!(events.len(), 6);
+    assert_eq!(events[0]["type"], "step_start");
+    assert_eq!(events[1]["messageID"], json!(message_id));
+    assert_eq!(
+        events[1]["nextRetryAt"].as_i64().unwrap() - events[1]["timestamp"].as_i64().unwrap(),
+        250
+    );
+    assert_eq!(events[2]["nextRetryAt"], i64::MAX);
+    let combined: String = events[3..5]
+        .iter()
+        .map(|r| r["part"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(combined, format!("{delta}done"));
+    assert_ne!(events[3]["part"]["id"], events[4]["part"]["id"]);
+    assert_eq!(events[5]["part"]["cost"], 0.025);
+    assert_eq!(
+        events[5]["part"]["tokens"],
+        json!({"input":2,"output":10,"reasoning":0,"cache":{"read":3,"write":4}})
+    );
+}
+
+#[test]
+fn incomplete_calls_lag_and_cancellation_never_report_success() {
+    for case in 0..5 {
+        let session_id = Uuid::new_v4();
+        let message_id = Uuid::new_v4();
+        let mut out = Vec::new();
+        let mut stream = Stream::new(session_id, false);
+        let start = AgentEvent::ToolCallStarted {
+            session_id,
+            message_id,
+            call_id: "a".into(),
+            name: "read".into(),
+            arguments: json!({"path":"uncommitted"}),
+        };
+        let result = match case {
+            0 => stream.incomplete(&mut out),
+            1 => stream.handle(
+                &mut out,
+                &AgentEvent::ToolCallCompleted {
+                    session_id,
+                    message_id,
+                    call_id: "orphan".into(),
+                    name: "read".into(),
+                    output: "unexpected".into(),
+                    is_error: false,
+                    cancelled: false,
+                    truncated: false,
+                    diff: None,
+                    images: vec![],
+                },
+            ),
+            2 => {
+                stream.handle(&mut out, &start).unwrap();
+                stream.finish(&mut out, TurnStopReason::Completed, false)
+            }
+            3 => {
+                stream.input_bytes = INPUT_LIMIT;
+                stream.handle(&mut out, &start)
+            }
+            _ => {
+                stream.handle(&mut out, &start).unwrap();
+                stream.finish(&mut out, TurnStopReason::Cancelled, false)
+            }
+        };
+        assert_eq!(result.is_err(), case != 4);
+        let events = records(&out);
+        assert_eq!(events.last().unwrap()["type"], "error");
+        assert!(!events
+            .iter()
+            .any(|e| e["type"] == "step_finish" || e["type"] == "tool_use"));
+        let raw = String::from_utf8(out).unwrap();
+        assert!(!raw.contains("uncommitted") && !raw.contains("unexpected"));
+    }
+}
+
+#[test]
+fn out_of_order_receipts_keep_original_inputs_and_skip_private_payloads() {
+    let session_id = Uuid::new_v4();
+    let message_id = Uuid::new_v4();
+    let mut stream = Stream::new(session_id, false);
+    let mut out = Vec::new();
+    stream
+        .handle(
+            &mut out,
+            &AgentEvent::StepFinished {
+                session_id,
+                message_id,
+                step: 1,
+                model_id: "m".into(),
+                usage: TokenUsage::default(),
+                cost_usd: 0.0,
+            },
+        )
+        .unwrap();
+    for id in ["first", "second"] {
+        stream
+            .handle(
+                &mut out,
+                &AgentEvent::ToolCallStarted {
+                    session_id,
+                    message_id,
+                    call_id: id.into(),
+                    name: "read".into(),
+                    arguments: json!({"path":id}),
+                },
+            )
+            .unwrap();
+    }
+    for id in ["second", "first"] {
+        stream
+            .handle(
+                &mut out,
+                &AgentEvent::ToolCallCompleted {
+                    session_id,
+                    message_id,
+                    call_id: id.into(),
+                    name: "read".into(),
+                    output: id.into(),
+                    is_error: id == "second",
+                    cancelled: false,
+                    truncated: true,
+                    diff: Some("private-diff".into()),
+                    images: vec![opencode_core::ToolResultImage {
+                        media_type: "image/png".into(),
+                        data: "private-image".into(),
+                        name: None,
+                    }],
+                },
+            )
+            .unwrap();
+    }
+    stream
+        .finish(&mut out, TurnStopReason::MaxSteps, false)
+        .unwrap();
+    let events = records(&out);
+    assert_eq!(events.len(), 4);
+    for row in &events[1..=2] {
+        assert_eq!(row["part"]["state"]["input"]["path"], row["part"]["id"]);
+        assert_eq!(row["part"]["state"]["metadata"]["truncated"], true);
+    }
+    assert_eq!(events[1]["part"]["state"]["error"], "second");
+    assert_eq!(events[2]["part"]["state"]["output"], "first");
+    assert_eq!(events[3]["part"]["reason"], "tool-calls");
+    assert!(!String::from_utf8(out).unwrap().contains("private-"));
+}

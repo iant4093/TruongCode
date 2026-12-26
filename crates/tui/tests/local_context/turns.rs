@@ -621,3 +621,128 @@ async fn structured_output_applies_only_to_an_explicit_turn_even_when_the_sessio
     assert_eq!(env.read_workspace_file("continued.txt"), "ordinary");
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn opencode_run_events_bind_tools_to_steps_and_keep_the_resumed_session() {
+    for denied in [false, true] {
+        let (env, server, key, _) = local_project(4096, denied).await;
+        let output = env
+            .command(&[
+                "run",
+                "--format=opencode-json",
+                "--title",
+                "local turn",
+                "-o",
+                "receipt.txt",
+                "Read demo.txt.",
+            ])
+            .env_remove("OPENCODE_RS_MODELS")
+            .env_remove(&key)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if denied { 2 } else { 0 }),
+            "{}",
+            stderr_of(&output)
+        );
+        let events: Vec<Value> = stdout_of(&output)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let mut kinds = vec![
+            "step_start",
+            "tool_use",
+            "step_finish",
+            "step_start",
+            "text",
+            "step_finish",
+        ];
+        if denied {
+            kinds.push("error");
+        }
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| e["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            kinds
+        );
+        let session = events[0]["sessionID"].as_str().unwrap();
+        uuid::Uuid::parse_str(session).unwrap();
+        for (index, row) in events.iter().take(6).enumerate() {
+            assert_eq!(row["sessionID"], session);
+            assert!(row["timestamp"].as_i64().unwrap() > 0);
+            assert_eq!(row["part"]["sessionID"], session);
+            assert_eq!(
+                row["part"]["messageID"],
+                events[if index < 3 { 0 } else { 3 }]["part"]["messageID"]
+            );
+        }
+        assert_ne!(
+            events[0]["part"]["messageID"],
+            events[3]["part"]["messageID"]
+        );
+        assert_eq!(events[1]["part"]["type"], "tool");
+        assert_eq!(events[1]["part"]["id"], "call_1");
+        assert_eq!(events[1]["part"]["tool"], "read");
+        let state = &events[1]["part"]["state"];
+        assert_eq!(state["input"]["path"], "demo.txt");
+        assert_eq!(events[2]["part"]["reason"], "tool-calls");
+        assert_eq!(events[4]["part"]["text"], "finished local turn");
+        assert_eq!(events[5]["part"]["reason"], "stop");
+        if denied {
+            assert_eq!(state["status"], "error");
+            assert!(state["error"].is_string() && state.get("output").is_none());
+            assert!(!env.workspace.join("receipt.txt").exists());
+        } else {
+            assert_eq!(state["status"], "completed");
+            assert!(state["output"]
+                .as_str()
+                .unwrap()
+                .contains("read-result-marker"));
+            assert_eq!(
+                fs::read_to_string(env.workspace.join("receipt.txt")).unwrap(),
+                "finished local turn"
+            );
+        }
+        assert_eq!(server.request_count(), 2);
+        server.shutdown().await;
+    }
+    let script = format!(
+        "{}{}",
+        answer_turn("initial", "stop"),
+        answer_turn("second", "stop")
+    );
+    let (env, server, key, _) = local_script(4096, false, "", Some(script)).await;
+    let mut id = String::new();
+    for expected in ["initial", "second"] {
+        let mut args = vec!["run", "--format", "opencode", "Say it."];
+        if id.is_empty() {
+            args.extend(["--title", "continued"]);
+        } else {
+            args.extend(["--session", &id]);
+        }
+        let output = env
+            .command(&args)
+            .env_remove("OPENCODE_RS_MODELS")
+            .env_remove(&key)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+        let events: Vec<Value> = stdout_of(&output)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events.len(), 3);
+        if id.is_empty() {
+            id = events[0]["sessionID"].as_str().unwrap().to_owned();
+        }
+        assert!(events.iter().all(|e| e["sessionID"] == id));
+        assert_eq!(events[1]["part"]["text"], expected);
+    }
+    assert_eq!(server.request_count(), 2);
+    server.shutdown().await;
+}

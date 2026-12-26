@@ -114,14 +114,15 @@ impl Scope {
     }
 
     pub(super) fn capture(&self, marks: Vec<Mark>, visible: &Visible) -> Option<StreamChunk> {
-        if marks.iter().all(|mark| {
+        // A visible summary is ordinary reasoning, not evidence of a
+        // provider signature. Only signed turns need private replay state.
+        if !marks.iter().any(|mark| {
             matches!(
                 mark,
-                Mark::Text(_)
-                    | Mark::Function { signature: None }
+                Mark::Function { signature: Some(_) }
                     | Mark::Thought {
-                        bytes: 0,
-                        signature: None
+                        signature: Some(_),
+                        ..
                     }
             )
         }) {

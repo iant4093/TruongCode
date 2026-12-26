@@ -5369,6 +5369,17 @@ fn render_session_picker(
         (false, true) => title.push_str(" · ▼"),
         (false, false) => {}
     }
+    // Keep the pin and archive controls visible in the footer. The title
+    // can carry the reset hint when there is space after the match count.
+    if state.can_clear_session_filter() {
+        let room = inner_width.saturating_sub(Span::raw(title.as_str()).width() + 2);
+        if let Some(hint) = [" · Ctrl+U clear filter", " · Ctrl+U"]
+            .into_iter()
+            .find(|hint| Span::raw(*hint).width() <= room)
+        {
+            title.push_str(hint);
+        }
+    }
     let rect = centered_rect(area, width, height);
     frame.render_widget(Clear, rect);
     let block = modal_block(title, theme.accent, theme);
