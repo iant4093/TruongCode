@@ -46,15 +46,18 @@ impl SubagentTool {
                         .as_deref()
                         .is_some_and(|model| !job.matches_model(model))
                     || (args.allow_writes && !args.background)
+                    || (args.notify_parent && (!args.background || !job.notify_parent))
                 {
                     return Err(unavailable());
                 }
                 // Steering always goes through the existing job's permission
-                // and mode checks. A launch title cannot rename the worker.
+                // and mode checks. Repeating a launch may neither rename
+                // the worker nor change its result delivery while it runs.
                 args.agent = None;
                 args.model = None;
                 args.description = None;
                 args.background = false;
+                args.notify_parent = false;
                 args.allow_writes = false;
                 args.action = Action::Steer;
             }

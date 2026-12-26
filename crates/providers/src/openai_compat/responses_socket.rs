@@ -1,5 +1,6 @@
 //! Opt-in direct Responses transport. Each request has an exclusive socket
 //! and an unpredictable stream ID. The pool holds no prompts or reply text.
+mod chain;
 mod pool;
 #[cfg(test)]
 mod tests;
@@ -81,15 +82,17 @@ struct Turn {
     connection: Option<pool::Lease>,
     id: String,
     decoder: ResponseState,
+    prefix: Option<chain::Prefix>,
+    recovery: Option<Value>,
+    delivery: std::time::Duration,
 }
 
 impl pool::Lease {
-    pub(in crate::openai_compat) async fn start(
-        mut self,
-        client: &OpenAiCompatProvider,
-        protocol: Protocol,
+    async fn deliver(
+        &mut self,
         mut body: Value,
-    ) -> Result<ProviderStream, ProviderError> {
+        deadline: std::time::Duration,
+    ) -> Result<String, ProviderError> {
         let id = Uuid::new_v4().to_string();
         let fields = body
             .as_object_mut()
@@ -101,21 +104,30 @@ impl pool::Lease {
             .map_err(|_| failure("Could not encode Responses request."))?;
         drop(body);
         let delivery = self.socket().send(Message::Text(data.into()));
-        if !matches!(
-            tokio::time::timeout(
-                client
-                    .timeouts
-                    .headers
-                    .min(std::time::Duration::from_secs(30)),
-                delivery
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
+        if !matches!(tokio::time::timeout(deadline, delivery).await, Ok(Ok(()))) {
             return Err(failure(
                 "Responses connection interrupted during delivery. The request was not replayed.",
             ));
         }
+        Ok(id)
+    }
+
+    pub(in crate::openai_compat) async fn start(
+        mut self,
+        client: &OpenAiCompatProvider,
+        protocol: Protocol,
+        mut body: Value,
+    ) -> Result<ProviderStream, ProviderError> {
+        let delivery = client
+            .timeouts
+            .headers
+            .min(std::time::Duration::from_secs(30));
+        let prefix = chain::Prefix::new(&body);
+        let recovery = self
+            .previous()
+            .take()
+            .and_then(|prior| prior.shorten(&mut body));
+        let id = self.deliver(body, delivery).await?;
         let mut decoder = ResponseState::new(
             Box::pin(futures::stream::empty()),
             client.config.api_key.clone(),
@@ -125,6 +137,9 @@ impl pool::Lease {
             connection: Some(self),
             decoder,
             id,
+            prefix,
+            recovery,
+            delivery,
         };
         let stream = futures::stream::unfold(turn, |mut turn| async move {
             let item = turn.next().await?;
@@ -163,7 +178,31 @@ impl Turn {
                         self.connection.take();
                         return Some(Err(failure("Unexpected Responses WebSocket stream.")));
                     }
+                    // Only an explicit missing-parent rejection as the
+                    // first event can retry. Any other frame spends this
+                    // one-use opportunity, even if no text was emitted.
+                    if let Some(full) = self.recovery.take() {
+                        if chain::missing_parent(&value) {
+                            match connection.deliver(full, self.delivery).await {
+                                Ok(id) => {
+                                    self.id = id;
+                                    continue;
+                                }
+                                Err(error) => {
+                                    self.connection.take();
+                                    return Some(Err(error));
+                                }
+                            }
+                        }
+                    }
                     self.decoder.decoded_event("", &value);
+                    if matches!(self.decoder.queue.back(),Some(Ok(StreamChunk::Done{stop_reason})) if stop_reason=="tool_calls")
+                    {
+                        *connection.previous() = self
+                            .prefix
+                            .take()
+                            .and_then(|prefix| prefix.completed(&value));
+                    }
                     if self.decoder.terminal
                         && !matches!(
                             self.decoder.queue.back(),

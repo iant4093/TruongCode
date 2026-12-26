@@ -1219,6 +1219,9 @@ export function FileViewer({
               : refreshing || checkingPreview ? 'Checking this file…'
               : freshness !== 'current' ? 'Refresh the file before quoting.' : undefined}
             ready={() => currentMarkdown() !== null}
+            onOpenImage={paths && !loaded.truncated ? imagePath => {
+              if (copyCurrent() && currentMarkdown()) onOpenFile(imagePath);
+            } : undefined}
             find={find.markdown}
             onClick={handlePreviewClick}
           />

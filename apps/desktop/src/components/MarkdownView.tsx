@@ -43,6 +43,8 @@ import {
   type SessionLinkLookup,
 } from '../lib/sessionMentions';
 import { MermaidDiagram } from './MermaidDiagram';
+import { MarkdownImages } from './MarkdownImage';
+import { markdownImagePlan, type ImageDocument } from '../lib/markdownImage';
 
 const MarkdownViewImpl: FC<{
   text: string;
@@ -54,6 +56,7 @@ const MarkdownViewImpl: FC<{
   navigation?: FileNavigation;
   previewTab?: (href: string) => boolean;
   previewCode?: MarkdownOptions['previewCode'];
+  imageDocument?: ImageDocument;
   math?: boolean;
   /**
    * T104: render ```mermaid fences as live diagrams (FileViewer Markdown
@@ -66,7 +69,7 @@ const MarkdownViewImpl: FC<{
   mermaid?: boolean | 'closed';
   uiPreviews?: boolean;
 }> = ({ text, findMessageId, sessionLinks, onOpenSessionLink, navigation, previewTab, previewCode,
-  mermaid = false, uiPreviews = false, math = false }) => {
+  mermaid = false, uiPreviews = false, math = false, imageDocument }) => {
   const [appearanceTick, setAppearanceTick] = useState(0);
   const [pageTick, setPageTick] = useState(0);
   const timers = useRef<Set<number>>(new Set());
@@ -117,7 +120,7 @@ const MarkdownViewImpl: FC<{
   // T104: with `mermaid` enabled, split fences before rendering so only the
   // non-Mermaid Markdown goes through marked → DOMPurify. With no fences the
   // output is the exact single-container HTML as before.
-  const { rendered, pending, hasSyntax, paged, chips, formulas } = useMemo(() => {
+  const { rendered, pending, hasSyntax, paged, chips, formulas, pictures } = useMemo(() => {
     // Let the Markdown renderer identify actual code. Inline examples, raw
     // HTML, diagrams and unfenced prose must not start grammar downloads.
     const missing = new Set<string>();
@@ -131,9 +134,14 @@ const MarkdownViewImpl: FC<{
     };
     const inlineFiles = inlineFileBudget();
     const formulas = math ? formulaPlan() : undefined;
+    const pictures = imageDocument && text.includes('![') && (imageDocument.path === null
+      ? !renderOptions.previewLinks && navigation?.pictures && navigation.workspace === imageDocument.workspace
+      : renderOptions.previewLinks) ? markdownImagePlan(imageDocument) : undefined;
     const render = (source: string) => renderMarkdown(source, {
       ...renderOptions,
       previewCode,
+      previewImage: renderOptions.previewLinks ? pictures?.add : undefined,
+      replyImage: renderOptions.previewLinks ? undefined : pictures?.add,
       inlineFiles,
       formulas,
       uiPreviews,
@@ -167,8 +175,8 @@ const MarkdownViewImpl: FC<{
           ),
         }
       : { kind: 'single' as const, html: render(text) };
-    return { rendered, hasSyntax, paged, chips, formulas, pending: [...missing].sort().join(' ') };
-  }, [text, renderOptions, mermaid, uiPreviews, appearanceTick, previewCode, math]);
+    return { rendered, hasSyntax, paged, chips, formulas, pictures, pending: [...missing].sort().join(' ') };
+  }, [text, renderOptions, mermaid, uiPreviews, appearanceTick, previewCode, math, imageDocument, navigation?.pictures]);
 
   useLayoutEffect(() => {
     if (root.current && formulas?.entries.length) return observeFormulas(root.current, formulas.entries);
@@ -307,8 +315,7 @@ const MarkdownViewImpl: FC<{
   // applies the allowlist before it ever reaches the DOM. Mermaid renders in
   // its own component from the exact source string (its SVG is sanitized
   // separately in `lib/mermaid.ts`).
-  if (rendered.kind === 'mixed') {
-    return (
+  const body = rendered.kind === 'mixed' ? (
       <div ref={root} className="md-body" data-find-message-id={findMessageId}
         onClick={handleClick} onAuxClick={handleClick}>
         {rendered.segments.map((segment, index) =>
@@ -328,9 +335,7 @@ const MarkdownViewImpl: FC<{
           ),
         )}
       </div>
-    );
-  }
-  return (
+  ) : (
     <div
       ref={root}
       className="md-body"
@@ -340,6 +345,8 @@ const MarkdownViewImpl: FC<{
       dangerouslySetInnerHTML={{ __html: rendered.html }}
     />
   );
+  if (!imageDocument || !pictures?.entries.length) return body;
+  return <>{body}<MarkdownImages region={root} owner={imageDocument} pictures={pictures.entries} /></>;
 };
 
 export const MarkdownView = memo(MarkdownViewImpl);

@@ -925,6 +925,7 @@ import { subscribeToasts } from './lib/toastBus';
 import { watchToastPlacement } from './lib/toastPlacement';
 import { isTauri, openExternalUrl } from './lib/tauri';
 import type { FileNavigation } from './lib/fileNavigation';
+import { imageBudget } from './lib/markdownImage';
 import { referenceQuery } from './lib/referenceSearch';
 import { matchesTimelineFile, type ToolChangeRequest } from './lib/toolChange';
 import type { FilesReviewRequest } from './lib/reviewFile';
@@ -20240,9 +20241,37 @@ export function App() {
     const owner = state.composerOwner;
     const tab = state.preferences.activeTabId;
     const created = board.activeSession?.created_at;
+    const root = openFiles.root;
     return {
       workspace: origin.workspacePath,
       sessionId: origin.activeSessionId,
+      pictures: origin.activeSessionId && board.activeSession?.id === origin.activeSessionId && root && created !== undefined ? {
+        budget: imageBudget(),
+        current(turn, block, anchor) {
+          const cur = ref.current;
+          const chat = cur.board.activeSession;
+          const viewport = scrollerRef.current;
+          if (!viewport || document.hidden || !document.hasFocus() || !anchor.isConnected ||
+              !viewport.contains(anchor) || !anchor.closest('.turn-feed') ||
+              anchor.closest<HTMLElement>('.turn')?.dataset.turnId !== turn.id ||
+              anchor.closest('[inert],[hidden],[aria-hidden="true"],details:not([open])') ||
+              !chat || chat.id !== origin.activeSessionId || chat.created_at !== created ||
+              !sameComposerOrigin(origin, cur.board) || cur.composerOwner !== owner ||
+              cur.preferences.activeTabId !== tab || filesForBoard(cur.fileTabs, cur.board).root !== root ||
+              !canUseWorkbenchOverlay() || !workbenchInputAvailable(cur) || selectionTransition(cur) ||
+              getContextMenuRequest() || turn.status !== 'completed' || !turn.request || !block.messageId) return false;
+          // A reloaded or imported chat can reuse message IDs. Match the
+          // actual displayed objects and require an unambiguous owner.
+          const matching = cur.board.turns.filter(row => row.id === turn.id);
+          if (matching.length !== 1 || matching[0] !== turn) return false;
+          const blocks = turn.blocks.filter(row => row.id === block.id);
+          if (blocks.length !== 1 || blocks[0] !== block) return false;
+          const bounds = viewport.getBoundingClientRect();
+          const button = anchor.getBoundingClientRect();
+          return button.width > 0 && button.height > 0 && button.bottom > bounds.top && button.top < bounds.bottom &&
+            button.right > bounds.left && button.left < bounds.right;
+        },
+      } : undefined,
       open(target, anchor, tool) {
         const available = () => {
           const cur = ref.current;
@@ -20333,7 +20362,8 @@ export function App() {
         void loadFileViewer(target.path, target.line, undefined, { ...target, search });
       },
     };
-  }, [board.activeSessionId, board.activeSession?.created_at, board.workspacePath, state.composerOwner, state.preferences.activeTabId]);
+  }, [board.activeSessionId, board.activeSession?.id, board.activeSession?.created_at, board.workspacePath,
+    state.composerOwner, state.preferences.activeTabId, openFiles.root]);
   // Only build a directory if the user opens @ or renders a real chip.
   // Keep the rendered owner while reading live navigation guards on click.
   const sessionLinkIndex = useMemo(() => sessionMentionDirectory({

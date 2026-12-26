@@ -12,7 +12,7 @@ use opencode_core::{
 };
 use serde_json::json;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use tokio_util::sync::CancellationToken;
@@ -25,9 +25,11 @@ const MODEL: &str = "native-test-model";
 struct Store {
     rows: InMemoryMessageStore,
     usage: Mutex<Vec<AuxiliaryUsage>>,
+    reads: AtomicUsize,
 }
 impl MessageStore for Store {
     fn load_messages(&self, id: Uuid) -> Result<Vec<Message>, AgentError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         self.rows.load_messages(id)
     }
     fn save_message(&self, row: &Message) -> Result<(), AgentError> {
@@ -258,6 +260,246 @@ async fn repeated_manual_compaction_keeps_whole_exchanges_and_restores_only_on_t
     for visible in &calls[1..] {
         assert_eq!(visible.messages[..4], rows);
         assert!(!visible.messages.iter().any(window));
+    }
+}
+
+#[tokio::test]
+async fn native_tail_rewrite_invalidates_only_covered_rows_of_the_same_session() {
+    for index in [0, 3] {
+        let id = Uuid::new_v4();
+        let provider = Arc::new(Adapter::default());
+        let store = Arc::new(Store::default());
+        let mut rows = seed(&store, id);
+        let agent = runner(config(id, &provider, &store), Some(128));
+        agent.compact_now().await.unwrap().unwrap();
+        let original = store.native_checkpoint(id).unwrap().unwrap();
+        let mut later = Message::text(id, Role::User, "after checkpoint", 9);
+        store.save_message(&later).unwrap();
+        later.parts = vec![MessagePart::text("updated later")];
+        store.save_message(&later).unwrap();
+        let mut foreign = seed(&store, Uuid::new_v4());
+        foreign[0].parts = vec![MessagePart::text("another session")];
+        store.save_message(&foreign[0]).unwrap();
+        assert_eq!(store.native_checkpoint(id).unwrap(), Some(original));
+        rows[index].parts = vec![MessagePart::text("revised source")];
+        store.save_message(&rows[index]).unwrap();
+        assert!(store.native_checkpoint(id).unwrap().is_none());
+        agent.run_turn("verify").await.unwrap();
+        let requests = provider.main.lock().unwrap();
+        assert_eq!(&requests[0].messages[..rows.len()], &rows);
+        assert_eq!(requests[0].messages[rows.len()], later);
+        assert!(!requests[0].messages.iter().any(window));
+    }
+}
+
+#[tokio::test]
+async fn native_long_history_preserves_order_and_reuses_only_the_authorized_window() {
+    let id = Uuid::new_v4();
+    let provider = Arc::new(Adapter::default());
+    let store = Arc::new(Store::default());
+    let settings = config(id, &provider, &store);
+    let agent = runner(settings.clone(), Some(128));
+    let mut original = Vec::new();
+    for index in 0..160 {
+        for row in [
+            Message::text(id, Role::User, format!("request {index}"), index * 2),
+            Message::text(id, Role::Assistant, format!("reply {index}"), index * 2 + 1),
+        ] {
+            store.save_message(&row).unwrap();
+            original.push(row);
+        }
+    }
+    let first = agent.compact_now().await.unwrap().unwrap();
+    assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+    let split = original
+        .iter()
+        .position(|row| row.id == first.compacted_up_to_message_id)
+        .unwrap()
+        + 1;
+    assert!(split > 256 && split < original.len());
+    assert_eq!(original[split].role, Role::User);
+    assert_eq!(
+        provider.native.lock().unwrap()[0].messages,
+        original[..split]
+    );
+    provider.inactive.store(true, Ordering::SeqCst);
+    agent.run_turn("different credential").await.unwrap();
+    assert_eq!(store.reads.load(Ordering::Relaxed), 2);
+    let old_window = store.native_checkpoint(id).unwrap().unwrap();
+    assert_eq!(old_window.boundary.id, first.message_id);
+    provider.inactive.store(false, Ordering::SeqCst);
+    let mut active = settings;
+    active.compaction_threshold = 0.1;
+    runner(active, Some(128))
+        .run_turn("original credential")
+        .await
+        .unwrap();
+    assert_eq!(store.reads.load(Ordering::Relaxed), 3);
+    let requests = provider.main.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].messages[..original.len()], original);
+    assert!(!requests[0].messages.iter().any(window));
+    let visible = &requests[1].messages;
+    assert!(window(&visible[0]));
+    assert_eq!(visible[0].id, first.message_id);
+    assert_eq!(visible[1..=original.len() - split], original[split..]);
+    assert_eq!(
+        visible[visible.len() - 3],
+        requests[0].messages[original.len()]
+    );
+    let windows = provider.native.lock().unwrap();
+    assert_eq!(
+        windows.len(),
+        2,
+        "fresh usage must trigger a new compaction"
+    );
+    assert_eq!(windows[1].messages[0], visible[0]);
+    assert_ne!(
+        store.native_checkpoint(id).unwrap().unwrap().boundary.id,
+        first.message_id
+    );
+    assert_eq!(
+        &store.load_messages(id).unwrap()[..original.len()],
+        &original
+    );
+}
+
+#[tokio::test]
+async fn credential_mismatch_falls_back_to_local_summary_and_never_supersedes_a_newer_one() {
+    let id = Uuid::new_v4();
+    let provider = Arc::new(Adapter::default());
+    let store = Arc::new(Store::default());
+    let rows = seed(&store, id);
+    let summary = |label, cutoff, at| {
+        Message::new(
+            id,
+            Role::User,
+            vec![MessagePart::compaction(label, cutoff)],
+            at,
+        )
+    };
+    let older = summary("earlier local summary", rows[1].id, 5);
+    store.save_message(&older).unwrap();
+    let agent = runner(config(id, &provider, &store), None);
+    agent.compact_now().await.unwrap().unwrap();
+    let valid = store.native_checkpoint(id).unwrap().unwrap();
+    for generation in [rows[0].id, Uuid::nil()] {
+        let mut invalid = valid.clone();
+        invalid.boundary.id = generation;
+        assert!(store.save_native_checkpoint(&invalid).is_err());
+    }
+    provider.inactive.store(true, Ordering::SeqCst);
+    let reply = agent.run_turn("other credential").await.unwrap();
+    let newer = summary("newer local summary", reply.final_message_id.unwrap(), 9);
+    store.save_message(&newer).unwrap();
+    provider.inactive.store(false, Ordering::SeqCst);
+    agent.run_turn("original credential").await.unwrap();
+    let requests = provider.main.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].messages.len(), 4);
+    assert_eq!(requests[0].messages[0], older);
+    assert_eq!(requests[0].messages[1..3], rows[2..]);
+    assert_eq!(requests[1].messages.len(), 2);
+    assert_eq!(requests[1].messages[0], newer);
+    assert!(!requests
+        .iter()
+        .flat_map(|request| &request.messages)
+        .any(window));
+    assert_eq!(store.native_checkpoint(id).unwrap(), Some(valid));
+}
+
+#[tokio::test]
+async fn native_long_media_history_projects_receipts_in_order_without_an_extra_store_scan() {
+    let id = Uuid::new_v4();
+    let provider = Arc::new(Adapter::default());
+    let store = Arc::new(Store::default());
+    let agent = runner(config(id, &provider, &store), Some(0));
+    let mut ids = Vec::new();
+    for index in 0..160 {
+        let message = Message::new(
+            id,
+            Role::User,
+            vec![
+                MessagePart::text(format!("request {index}")),
+                MessagePart::image("image/png", "x".repeat(64 * 1024), None),
+            ],
+            index,
+        );
+        ids.push(message.id);
+        store.save_message(&message).unwrap();
+    }
+    agent.compact_now().await.unwrap().unwrap();
+    assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+    let calls = provider.native.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].messages.len(), ids.len());
+    for (index, message) in calls[0].messages.iter().enumerate() {
+        assert_eq!(message.id, ids[index]);
+        assert_eq!(
+            message.parts,
+            [
+                MessagePart::text(format!("request {index}")),
+                MessagePart::text("[image attachment]"),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn manual_compaction_never_revives_live_only_tool_payloads_even_on_reduction() {
+    use opencode_core::agent::{DocumentAttachment, RecordingAttachment};
+    for native in [false, true] {
+        let id = Uuid::new_v4();
+        let provider = Arc::new(Adapter::default());
+        let store = Arc::new(Store::default());
+        let mut source = oversized_tool(&store, id);
+        let MessagePart::ToolResult {
+            documents,
+            recordings,
+            ..
+        } = &mut source[2].parts[0]
+        else {
+            panic!("tool result");
+        };
+        documents.push(DocumentAttachment {
+            media_type: "application/pdf".into(),
+            data: "private document".into(),
+            name: None,
+        });
+        recordings.push(RecordingAttachment {
+            media_type: "audio/wav".into(),
+            data: "private recording".into(),
+            name: None,
+        });
+        store.save_message(&source[2]).unwrap();
+        *provider.requests_to_reject.lock().unwrap() = vec![oversize()];
+        let settings = config(id, &provider, &store);
+        let agent = if native {
+            runner(settings, None)
+        } else {
+            AgentRunner::new(settings)
+        };
+        agent.compact_now().await.unwrap().unwrap();
+        let requests = if native {
+            provider.native.lock().unwrap()
+        } else {
+            provider.main.lock().unwrap()
+        };
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            let MessagePart::ToolResult {
+                documents,
+                recordings,
+                output,
+                ..
+            } = &request.messages[2].parts[0]
+            else {
+                panic!("missing tool receipt");
+            };
+            assert!(documents.is_empty() && recordings.is_empty());
+            assert!(output.starts_with("START") && output.ends_with("END"));
+        }
+        assert_eq!(store.load_messages(id).unwrap()[..3], source);
     }
 }
 

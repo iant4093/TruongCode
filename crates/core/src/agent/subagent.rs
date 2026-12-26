@@ -505,7 +505,7 @@ impl SubagentTool {
         ctx: &ToolContext,
         existing: Option<Uuid>,
         progress: Option<Progress>,
-    ) -> Result<(Uuid, Uuid, ToolOutput), ToolError> {
+    ) -> Result<(Uuid, Option<Uuid>, ToolOutput), ToolError> {
         let runtime = &self.runtime;
         let agent = &task.agent;
         let prompt = task.prompt.as_str();
@@ -721,8 +721,8 @@ impl SubagentTool {
             }),
         };
         child.locks = runtime.locks.clone();
-        // An empty child answer must stay an error and must never make
-        // its foreground thread eligible for later resumption.
+        // Do not silently buy additional provider calls. An empty answer
+        // never makes a child eligible for resumption.
         child.recover_empty_answer = false;
         child.active_children = self.active_children.descendant();
         child.directory = runtime.directory.clone();
@@ -748,6 +748,7 @@ impl SubagentTool {
         // Run the child in its own task so a parent tool-future drop still lets
         // the already-cancelled child finish its cancellation path cleanly.
         let child_prompt = prompt.to_owned();
+        let background = progress.is_some();
         // Dropping a tool future detaches a JoinHandle. Cancel on drop,
         // and let the worker itself tear down shells in its own namespace.
         let cancel_on_drop = child_cancel.clone().drop_guard();
@@ -755,7 +756,7 @@ impl SubagentTool {
             let result = async {
                 let work = child.run_turn(&child_prompt);
                 tokio::pin!(work);
-                if let Some(tx) = progress {
+                if let Some(tx) = &progress {
                     // Open the steering channel before we advertise it.
                     tokio::select! {
                         biased;
@@ -768,6 +769,9 @@ impl SubagentTool {
                 work.await
             }
             .await;
+            if let Some(tx) = progress {
+                tx.send_replace(State::Finishing);
+            }
             if !mode.is_read_only() {
                 crate::background_shells::global()
                     .shutdown_session(child_id, Duration::from_secs(2))
@@ -799,28 +803,40 @@ impl SubagentTool {
         }
         let outcome = match joined {
             Ok(Ok(outcome)) => outcome,
+            // Background runs report cancellation via TurnStopReason. A
+            // request racing cleanup cannot replace a real runtime error.
+            _ if !background && (child_cancel.is_cancelled() || ctx.cancel.is_cancelled()) => {
+                return Err(ToolError::Cancelled);
+            }
             Ok(Err(error)) => {
-                return if child_cancel.is_cancelled() || ctx.cancel.is_cancelled() {
-                    Err(ToolError::Cancelled)
-                } else {
-                    Err(ToolError::Other(format!(
-                        "{agent_name} subagent failed: {error}"
-                    )))
-                };
+                return Err(ToolError::Other(format!(
+                    "{agent_name} subagent failed: {error}"
+                )));
             }
             Err(join_error) => {
-                return if child_cancel.is_cancelled() || ctx.cancel.is_cancelled() {
-                    Err(ToolError::Cancelled)
-                } else {
-                    Err(ToolError::Other(format!(
-                        "{agent_name} subagent task failed: {join_error}"
-                    )))
-                };
+                return Err(ToolError::Other(format!(
+                    "{agent_name} subagent task failed: {join_error}"
+                )));
             }
         };
 
         match outcome.reason {
             TurnStopReason::Completed => {
+                if background
+                    && outcome
+                        .final_text
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                {
+                    // A background launch promises a report. Only a real
+                    // saved answer may commit its thread for later reuse.
+                    let mut output =
+                        ToolOutput::text("Subagent completed without a text response.");
+                    output.metadata = json!({
+                        "session_id": child_id, "agent": agent_name, "model_id": model.id,
+                    });
+                    return Ok((child_id, None, output));
+                }
                 let Some(text) = outcome.final_text else {
                     return Err(ToolError::Other(format!(
                         "{agent_name} subagent finished without a final answer"
@@ -833,9 +849,11 @@ impl SubagentTool {
                 }
                 Ok((
                     child_id,
-                    outcome
-                        .final_message_id
-                        .ok_or_else(|| ToolError::Other("Child answer was not saved".into()))?,
+                    Some(
+                        outcome
+                            .final_message_id
+                            .ok_or_else(|| ToolError::Other("Child answer was not saved".into()))?,
+                    ),
                     ToolOutput {
                         content: text,
                         diff: None,
@@ -1331,7 +1349,7 @@ impl Tool for SubagentTool {
                         false,
                     )
                     .await;
-                progress.send_replace(State::Done(result.map_err(|error| error.to_string())));
+                progress.send_replace(State::done(result));
             });
             // If creation failed, the existing job still delivers the error
             // through wait or the parent's automatic result collection.
@@ -1351,7 +1369,7 @@ impl Tool for SubagentTool {
             }
             return Ok(reply);
         }
-        if self.delegation.inventory(ctx).contains_key(&label) {
+        if self.delegation.has_job(ctx, &label) {
             return Err(ToolError::InvalidInput(
                 "Collect this background thread with action=wait before resuming it.".into(),
             ));
@@ -1519,7 +1537,6 @@ impl SubagentTool {
     /// Metadata only. Never wait for a worker, consume a result, or expose
     /// user-chosen labels, prompts or routes to the system prompt.
     pub(super) fn checkpoint_threads(&self, ctx: &ToolContext) -> Vec<(Uuid, &'static str)> {
-        use super::delegation::State;
         // The built-in resolvers return newest completions first. UUID order
         // has no relationship to the worker the parent just consulted.
         let ready = self.completed(ctx).unwrap_or_default();
@@ -1538,11 +1555,7 @@ impl SubagentTool {
                     continue;
                 }
                 if let Some(id) = job.session_id().filter(|id| accept(*id)) {
-                    let status = match &*job.progress.borrow() {
-                        State::Starting | State::Running(_) => "running",
-                        State::Done(_) => "ready to collect",
-                    };
-                    rows.push((id, status));
+                    rows.push((id, job.status()));
                 }
             }
         }
@@ -1611,6 +1624,10 @@ impl SubagentTool {
         }
         let resumed = claim.existing.is_some();
         let (id, answer, mut output) = self.run_child(task, ctx, claim.existing, progress).await?;
+        output.metadata["resumed"] = json!(resumed);
+        let Some(answer) = answer else {
+            return Ok(output);
+        };
         if claim.complete(id, answer).is_err() {
             // The task may have changed files. Preserve the completed
             // answer, even when a host cannot save the binding.
@@ -1624,7 +1641,6 @@ impl SubagentTool {
                 output.content.insert_str(0, &format!("sessionID={id}\n\n"));
             }
         }
-        output.metadata["resumed"] = json!(resumed);
         Ok(output)
     }
 

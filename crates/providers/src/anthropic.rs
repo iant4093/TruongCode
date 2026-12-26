@@ -912,7 +912,9 @@ fn build_wire_messages(
                         } => content.push(WireBlock::ToolUse {
                             id: call_id.clone(),
                             name: name.clone(),
-                            input: if authenticated && arguments.is_null() {
+                            // The runner records an omitted input as null. A
+                            // Messages tool_use always carries an input object.
+                            input: if arguments.is_null() {
                                 serde_json::json!({})
                             } else {
                                 arguments.clone()
@@ -2588,6 +2590,39 @@ mod tests {
             serde_json::json!([{"type":"text","text":"visible response"}])
         );
         assert!(!body.to_string().contains("private"));
+    }
+
+    #[test]
+    fn unsigned_tool_history_restores_empty_input_and_preserves_literal_results() {
+        for text in ["", "null", r#"{"count":0}"#, " /\\\" \nline\t△\r\n "] {
+            let mut req = request();
+            req.tools[0] = ToolDefinition::new("list", "list", json!({"type":"object"}));
+            req.messages.push(message(
+                2,
+                Role::Assistant,
+                vec![MessagePart::tool_call("toolu_1", "list", Value::Null)],
+            ));
+            req.messages.push(message(
+                3,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "toolu_1", "list", text, true, false,
+                )],
+            ));
+            let prepared = PreparedRequest::build(&config(), &req).unwrap();
+            let body = serde_json::to_value(prepared.body).unwrap();
+            assert_eq!(
+                body["messages"][1]["content"][0],
+                json!({"type":"tool_use","id":"toolu_1","name":"list","input":{}})
+            );
+            assert_eq!(
+                body["messages"][2]["content"][0],
+                json!({"type":"tool_result","tool_use_id":"toolu_1","content":text,"is_error":true})
+            );
+            assert!(
+                matches!(&req.messages[1].parts[0], MessagePart::ToolCall { arguments, .. } if arguments.is_null())
+            );
+        }
     }
 
     #[test]

@@ -2,7 +2,8 @@
 // decides whether a real path exists and is contained after following links.
 import type { ReviewFile } from '../contract';
 import type { ToolChangeTarget } from './toolChange';
-import type { ToolStepView } from './ledger';
+import type { TextBlock, ToolStepView, TurnView } from './ledger';
+import type { imageBudget } from './markdownImage';
 import { parseUnifiedDiff, type DiffFile } from './diff';
 import { validTabPath } from './fileTabs';
 import { filePoint } from './fileLocation';
@@ -13,6 +14,11 @@ export interface FileNavigation {
   workspace: string;
   /** Review jumps require an active session. Source links work without one. */
   sessionId?: string | null;
+  /** Only the live, primary transcript may request explicit local pictures. */
+  pictures?: {
+    budget: ReturnType<typeof imageBudget>;
+    current: (turn: TurnView, block: TextBlock, anchor: HTMLElement) => boolean;
+  };
   /** Tool sources must still belong to the exact displayed call when activated. */
   open: (target: ReplyTarget | ToolChangeTarget, anchor: HTMLElement, tool?: ToolStepView) => void;
 }

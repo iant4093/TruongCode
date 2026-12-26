@@ -446,3 +446,91 @@ async fn direct_endpoints_reject_a_second_header_reusing_a_live_index() {
         assert!(state.next_item().await.is_none());
     }
 }
+
+#[tokio::test]
+async fn failed_chat_tool_frames_publish_only_prior_content_and_accounting() {
+    for (calls, reason) in [
+        (
+            json!([{"index":0,"id":"call_a","function":{"arguments":"{}"}}]),
+            json!("tool_calls"),
+        ),
+        (
+            json!([{"index":0,"function":{"name":"read","arguments":"{}"}}]),
+            json!("stop"),
+        ),
+        (
+            json!([
+                {"index":0,"id":"a","function":{"name":"read","arguments":"{\"private\":true}"}},
+                {"index":1,"id":"a","function":{"name":"read","arguments":"{}"}}
+            ]),
+            json!("tool_calls"),
+        ),
+        (
+            json!([{"index":0,"id":"call_a","function":{"name":"read","arguments":"{}"}}]),
+            json!(12),
+        ),
+    ] {
+        let before = json!({"choices":[{"delta":{"content":"prior"}}]});
+        let failed = json!({"choices":[{"delta":{"content":"private answer","tool_calls":calls},"finish_reason":reason}],
+            "usage":{"prompt_tokens":11,"completion_tokens":7,"cost":0.125}});
+        let mut state = stream(
+            "openrouter",
+            ROUTER,
+            &format!("data: {before}\n\ndata: {failed}\n\ndata: [DONE]\n\n"),
+        );
+        assert_eq!(
+            state.next_item().await,
+            Some(Ok(StreamChunk::TextDelta("prior".into())))
+        );
+        assert_eq!(
+            state.next_item().await,
+            Some(Ok(StreamChunk::ProviderCharge { usd: 0.125 }))
+        );
+        assert!(
+            matches!(state.next_item().await,Some(Ok(StreamChunk::Usage(u))) if u.input_tokens==11 && u.output_tokens==7)
+        );
+        assert!(
+            matches!(state.next_item().await,Some(Err(ProviderError::Stream{message})) if !message.contains("private"))
+        );
+        assert!(state.next_item().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn mixed_mistral_inputs_drop_the_failed_frame_and_keep_later_usage() {
+    let before = json!({"choices":[{"delta":{"tool_calls":[
+        {"index":0,"id":"abc123456","function":{"name":"read","arguments":"{}"}}
+    ]}}]});
+    let failed = json!({"choices":[{"delta":{"content":"private answer","tool_calls":[
+        {"index":0,"function":{"arguments":{"private":true}}}
+    ]},"finish_reason":"tool_calls"}]});
+    let usage = json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":6}});
+    let mut state = stream(
+        "mistral",
+        "https://api.mistral.ai/v1",
+        &format!("data: {before}\n\ndata: {failed}\n\ndata: {usage}\n\ndata: [DONE]\n\n"),
+    );
+    assert_eq!(
+        state.next_item().await,
+        Some(Ok(StreamChunk::ToolCallStart {
+            call_id: "abc123456".into(),
+            name: "read".into()
+        }))
+    );
+    assert_eq!(
+        state.next_item().await,
+        Some(Ok(StreamChunk::ToolCallArgsDelta {
+            call_id: "abc123456".into(),
+            delta: "{}".into()
+        }))
+    );
+    assert!(matches!(
+        state.next_item().await,
+        Some(Ok(StreamChunk::Usage(u))) if u.input_tokens == 12 && u.output_tokens == 6
+    ));
+    assert!(matches!(
+        state.next_item().await,
+        Some(Err(ProviderError::Stream { message })) if message == "Chat provider sent a malformed tool call delta."
+    ));
+    assert!(state.next_item().await.is_none());
+}

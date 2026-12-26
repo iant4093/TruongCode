@@ -332,7 +332,9 @@ impl MessageStore for InMemoryMessageStore {
             rows.iter()
                 .filter(|message| message.session_id == bound.session_id)
         };
-        if session().next_back().map(|row| row.id) != Some(bound.tail)
+        if bound.id.is_nil()
+            || rows.iter().any(|row| row.id == bound.id)
+            || session().next_back().map(|row| row.id) != Some(bound.tail)
             || !session().any(|row| row.id == bound.cutoff)
             || checkpoint.bounded_json().is_none()
         {
@@ -358,15 +360,30 @@ impl MessageStore for InMemoryMessageStore {
 
     fn save_message(&self, message: &Message) -> Result<(), AgentError> {
         let mut messages = self.lock()?;
-        match messages.iter_mut().find(|stored| stored.id == message.id) {
-            Some(stored) => {
+        match messages.iter().position(|stored| stored.id == message.id) {
+            Some(index) => {
+                let stored = &messages[index];
                 if stored.session_id != message.session_id {
                     return Err(AgentError::Storage(format!(
                         "message {} already belongs to session {}, not {}",
                         message.id, stored.session_id, message.session_id
                     )));
                 }
-                *stored = message.clone();
+                // Match SQLite's rewrite rule. The retained tail also
+                // participates in source validation. Rewriting later rows
+                // or rows in other sessions must leave this window intact.
+                let mut cache = self
+                    .checkpoints
+                    .lock()
+                    .map_err(|_| AgentError::Storage("Context cache unavailable.".into()))?;
+                if cache.get(&message.session_id).is_some_and(|entry| {
+                    messages[index..]
+                        .iter()
+                        .any(|row| row.id == entry.boundary.tail)
+                }) {
+                    cache.remove(&message.session_id);
+                }
+                messages[index] = message.clone();
             }
             None => messages.push(message.clone()),
         }

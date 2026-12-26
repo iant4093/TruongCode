@@ -581,3 +581,66 @@ fn bound_call_count_total_streamed_input_and_individual_events() {
     assert!(state().check_patch_event_size(MAX_EVENT).is_ok());
     assert!(state().check_patch_event_size(MAX_EVENT + 1).is_err());
 }
+
+#[test]
+fn escaped_patch_input_and_literal_output_survive_streaming_and_authenticated_replay() {
+    let input = concat!(
+        "*** Begin Patch\n*** Add File: src/docs/世界.txt\n",
+        r#"+{"url":"https:\/\/example.invalid/a/b","path":"C:\\docs\\a","start:":"\"quoted\""}"#,
+        "\n+\t@@ *** End Patch\n*** End Patch\n"
+    );
+    let output = " null\n{\"url\":\"/a/b\"}\r\n \\\"△\t ";
+    let mut req = request();
+    let mut stream = decoder(&req);
+    assert!(stream.event(&added(0)).unwrap().is_empty());
+    // Split between the backslash and slash, and inside a quoted value.
+    for part in input.split_inclusive('\\') {
+        let frame = json!({"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ctc_1","delta":part});
+        let wire = serde_json::to_string(&frame).unwrap();
+        assert!(stream
+            .event(&serde_json::from_str(&wire).unwrap())
+            .unwrap()
+            .is_empty());
+    }
+    let mut item = patch();
+    item["input"] = json!(input);
+    let chunks = stream.event(&completed(json!([item]))).unwrap();
+    let [StreamChunk::ToolCallStart { call_id, name }, StreamChunk::ToolCallArgsDelta {
+        call_id: args_id,
+        delta,
+    }, StreamChunk::ProviderReplay(proof), StreamChunk::Usage(_), StreamChunk::Done { stop_reason }] =
+        chunks.as_slice()
+    else {
+        panic!("invalid custom call sequence")
+    };
+    assert_eq!(call_id, args_id);
+    assert_eq!(name, NAME);
+    assert_eq!(stop_reason, "tool_calls");
+    let canonical: Value = serde_json::from_str(delta).unwrap();
+    assert_eq!(canonical, json!({"patch":input}));
+    let session = req.messages[0].session_id;
+    req.messages.push(Message::new(
+        session,
+        Role::Assistant,
+        vec![
+            MessagePart::tool_call(call_id, name, canonical),
+            MessagePart::ProviderReplay(proof.clone()),
+        ],
+        2,
+    ));
+    req.messages.push(Message::new(
+        session,
+        Role::Tool,
+        vec![MessagePart::tool_result(
+            call_id, name, output, false, false,
+        )],
+        3,
+    ));
+    let (_, _, body) = direct().prepare(&req, false).unwrap();
+    assert_eq!(body["input"][1]["type"], "custom_tool_call");
+    assert_eq!(body["input"][1]["input"], input);
+    assert_eq!(
+        body["input"][2],
+        json!({"type":"custom_tool_call_output","call_id":call_id,"output":output})
+    );
+}

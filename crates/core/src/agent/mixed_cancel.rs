@@ -64,7 +64,14 @@ impl Work<'_> {
     fn request(&self) -> bool {
         match self {
             Self::Worker(_, job) => {
-                if job.cancel.is_cancelled() || matches!(*job.progress.borrow(), State::Done(_)) {
+                // Do not race the publisher between observing a running job
+                // and requesting its cancellation. Closed senders can leave
+                // an obsolete Starting or Running value behind.
+                let state = job.progress.borrow();
+                if job.cancel.is_cancelled()
+                    || job.progress.has_changed().is_err()
+                    || matches!(*state, State::Finishing | State::Done { .. })
+                {
                     return false;
                 }
                 job.cancel.cancel();
@@ -74,7 +81,7 @@ impl Work<'_> {
         }
     }
 
-    async fn status(mut self, requested: bool, deadline: Instant, owner: &Delegation) -> String {
+    async fn status(self, requested: bool, deadline: Instant, owner: &Delegation) -> String {
         let label = match &self {
             Self::Worker(name, _) => format!("thread {name}"),
             Self::Shell(shell) => format!("shell {}", shell.id()),
@@ -83,10 +90,10 @@ impl Work<'_> {
         if !requested {
             return completed;
         }
-        let settled = match &mut self {
-            Self::Worker(name, job) => timeout_at(deadline, job.result())
-                .await
-                .map(|result| result.is_err() && owner.claim(name, job).is_ok()),
+        let settled = match &self {
+            Self::Worker(name, job) => timeout_at(deadline, job.result()).await.map(|result| {
+                matches!(result, Err(ToolError::Cancelled)) && owner.claim(name, job).is_ok()
+            }),
             Self::Shell(shell) => timeout_at(deadline, shell.wait_for_completion())
                 .await
                 .map(|done| done.status == ShellStatus::Killed && shell.claim_notice()),
@@ -102,6 +109,22 @@ impl Work<'_> {
 }
 
 impl Delegation {
+    pub(super) async fn cancel_one(
+        &self,
+        ctx: &ToolContext,
+        label: &str,
+        job: Job,
+    ) -> Result<ToolOutput, ToolError> {
+        let work = Work::Worker(label, job);
+        let requested = work.request();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+            result = work.status(requested, deadline, self) => Ok(ToolOutput::text(result)),
+        }
+    }
+
     pub(super) async fn cancel_mixed(
         &self,
         ctx: &ToolContext,
@@ -352,7 +375,7 @@ mod tests {
         assert!(worker.is_cancelled());
         assert_eq!(shell.kill_reason(), Some(KillReason::Killed));
         assert!(!shell.notice_claimed());
-        tx.send_replace(State::Done(Err("stopped".into())));
+        tx.send_replace(State::done(Err(ToolError::Cancelled)));
         finish(&shell, ShellStatus::Killed);
         let output = control.await.unwrap();
         assert!(output.content.contains("Cancelled thread review."));
@@ -374,6 +397,24 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn cancellation_racing_failure_cannot_claim_an_error_which_says_cancelled() {
+        let f = Fixture::new();
+        let (token, state) = f.job("review");
+        let ids = ["review".to_owned()];
+        let control = f.controller.cancel_mixed(&f.ctx, &ids, true);
+        tokio::pin!(control);
+        assert!(futures::poll!(&mut control).is_pending());
+        assert!(token.is_cancelled());
+        state.send_replace(State::done(Err(ToolError::Other("cancelled".into()))));
+        assert!(control.await.unwrap().content.contains("Already finished"));
+        assert_eq!(
+            f.controller.wait_any(&f.ctx).await.unwrap_err().to_string(),
+            "Thread review: cancelled"
+        );
+        assert!(f.controller.inventory(&f.ctx).is_empty());
     }
 
     #[tokio::test]
@@ -433,7 +474,7 @@ mod tests {
         assert!(f.controller.cancel_mixed(&f.ctx, &ids, true).await.is_err());
         assert!(shell.kill_reason().is_none());
         assert!(!worker.is_cancelled());
-        tx.send_replace(State::Done(Ok(ToolOutput::text("complete"))));
+        tx.send_replace(State::done(Ok(ToolOutput::text("complete"))));
         let ids = [format!("thread:{}", shell.id())];
         let result = f.controller.cancel_mixed(&f.ctx, &ids, true).await.unwrap();
         assert!(result.content.contains("Already finished"));

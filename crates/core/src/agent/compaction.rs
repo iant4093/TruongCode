@@ -409,6 +409,7 @@ impl AgentRunner {
         let _turn = self.turn_lock.lock().await;
         let session_id = self.config().session_id;
         let mut history = self.config().store.load_messages(session_id)?;
+        super::tool_documents::strip_saved(&mut history);
         self.restore_tasks(&mut history);
         self.restore_native_context(&mut history);
         match self
@@ -499,7 +500,12 @@ impl AgentRunner {
         }
         let config = self.config();
         let session_id = config.session_id;
-        let view = provider_visible_messages(history);
+        // A fresh conversation is already in visible order. Borrow the
+        // original rows until the split is known instead of cloning every
+        // attachment and tool output only to discard the retained tail.
+        let projection =
+            super::view::latest_compaction(history).map(|_| provider_visible_messages(history));
+        let view = projection.as_deref().unwrap_or(history);
         let window = match trigger {
             CompactionTrigger::Automatic => match self.compaction_budget() {
                 Some(budget) => budget.window,
@@ -507,19 +513,20 @@ impl AgentRunner {
             },
             _ => config.model.context_window,
         };
-        let prefix = summary_prefix(&view, trigger, window, self.compaction.keep_tokens);
+        let prefix = summary_prefix(view, trigger, window, self.compaction.keep_tokens);
         let Some(cutoff) = prefix.last().map(|message| message.id) else {
             return CompactionAttempt::NothingToCompact;
         };
         if let Some(compactor) = self.native_compactor() {
+            let split = prefix.len();
             return self
-                .compact_natively(history, prefix, cutoff, compactor)
+                .compact_natively(history, projection.as_deref(), split, compactor)
                 .await;
         }
         let prepared = match prepared {
             Some(draft) if trigger == CompactionTrigger::Automatic => {
                 draft
-                    .resolve(&view, cutoff, self.compaction.keep_tokens.is_some())
+                    .resolve(view, cutoff, self.compaction.keep_tokens.is_some())
                     .await
             }
             _ => None,
@@ -587,69 +594,65 @@ impl AgentRunner {
 
 /// Both text and native compaction use the same auxiliary privacy policy.
 fn summary_messages(view: &[Message]) -> Vec<Message> {
-    // Summarizers may be text-only (the cheap explore model). Never send raw
-    // binary attachments to them. Replace each attachment with a
-    // short text note and strip images off ToolResult parts (recording a short
-    // marker in the output) so the summary records that attachments were
-    // shared without requiring vision or PDF support.
+    // Build receipts directly from borrowed metadata. A large PDF or a
+    // batch of tool images should never be copied just to replace it.
     view.iter()
         .filter(|message| !super::view::accounting_only(message))
-        .cloned()
-        .map(|mut message| {
-            for part in &mut message.parts {
-                let label = match part {
-                    MessagePart::Text { text } if message.role == Role::User => {
-                        super::local_context::auxiliary(text)
-                    }
-                    MessagePart::Image { name, .. } => Some(match name.as_deref() {
-                        Some(name) if !name.trim().is_empty() => {
-                            format!("[image attachment: {}]", name.trim())
-                        }
-                        _ => "[image attachment]".to_owned(),
-                    }),
-                    MessagePart::Recording { media_type, .. } => Some(
-                        if media_type.starts_with("video/") {
-                            "[video attachment]"
-                        } else {
-                            "[audio attachment]"
-                        }
-                        .to_owned(),
-                    ),
-                    MessagePart::Document { name, .. } => Some(match name.as_deref() {
-                        Some(name) if !name.trim().is_empty() => {
-                            format!("[PDF attachment: {}]", name.trim())
-                        }
-                        _ => "[PDF attachment]".to_owned(),
-                    }),
-                    MessagePart::ToolResult { output, images, .. } if !images.is_empty() => {
-                        let mut combined = output.clone();
-                        for image in images.iter() {
-                            if !combined.is_empty() && !combined.ends_with('\n') {
-                                combined.push('\n');
-                            }
-                            combined.push_str(&match image
-                                .name
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|candidate| !candidate.is_empty())
-                            {
-                                Some(name) => format!("[image attachment: {name}]"),
-                                None => "[image attachment]".to_owned(),
-                            });
-                        }
-                        *output = combined;
-                        images.clear();
-                        None
-                    }
-                    _ => None,
-                };
-                if let Some(label) = label {
-                    *part = MessagePart::text(label);
-                }
-            }
-            message
+        .map(|message| Message {
+            id: message.id,
+            session_id: message.session_id,
+            role: message.role,
+            created_at: message.created_at,
+            parts: message
+                .parts
+                .iter()
+                .map(|part| summary_part(message.role, part))
+                .collect(),
         })
         .collect()
+}
+
+fn summary_part(role: Role, part: &MessagePart) -> MessagePart {
+    let receipt = |kind: &str, name: Option<&str>| match name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => format!("[{kind} attachment: {name}]"),
+        None => format!("[{kind} attachment]"),
+    };
+    match part {
+        MessagePart::Text { text } if role == Role::User => {
+            super::local_context::auxiliary(text).map_or_else(|| part.clone(), MessagePart::text)
+        }
+        MessagePart::Image { name, .. } => MessagePart::text(receipt("image", name.as_deref())),
+        MessagePart::Document { name, .. } => MessagePart::text(receipt("PDF", name.as_deref())),
+        MessagePart::Recording { media_type, .. } => {
+            MessagePart::text(if media_type.starts_with("video/") {
+                "[video attachment]"
+            } else {
+                "[audio attachment]"
+            })
+        }
+        MessagePart::ToolResult {
+            call_id,
+            name,
+            output,
+            images,
+            is_error,
+            truncated,
+            ..
+        } => {
+            let mut combined = output.clone();
+            for image in images {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&receipt("image", image.name.as_deref()));
+            }
+            MessagePart::tool_result(call_id, name, combined, *is_error, *truncated)
+        }
+        _ => part.clone(),
+    }
 }
 
 /// Ask `provider`/`model` to summarize `view` with a clear system instruction.

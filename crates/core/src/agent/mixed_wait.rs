@@ -2,7 +2,7 @@
 //! background shells. Readiness futures never claim results. Only the chosen
 //! branch can consume a worker or suppress a shell's completion notice.
 
-use super::delegation::Delegation;
+use super::delegation::{Delegation, Job};
 use crate::background_shells::{BackgroundNotice, BackgroundShells};
 use crate::{PermissionAction, ToolContext, ToolError, ToolOutput};
 use futures::{stream::FuturesUnordered, StreamExt};
@@ -21,7 +21,7 @@ impl Delegation {
                 "timeout_ms must be greater than 0".into(),
             ));
         }
-        let (jobs, steer) = {
+        let (mut jobs, steer) = {
             let guard = self.lock();
             let turn = guard
                 .as_ref()
@@ -51,24 +51,19 @@ impl Delegation {
                 result = ctx.check_permission(PermissionAction::Shell, format!("bash_wait {}", entry.id())) => result?,
             }
         }
-        entries.sort_by_key(|entry| {
-            entry
-                .completion()
-                .map_or(i64::MAX, |done| done.completed_at)
-        });
+        // Each waiter owns its handle. The approved candidates can then be
+        // removed in completion order, independent of the wakeup order.
         let mut shells = entries
             .iter()
-            .map(|entry| async move {
-                entry.wait_for_completion().await;
-                entry
+            .map(|entry| {
+                let shell = Arc::clone(entry);
+                async move { shell.wait_for_completion().await }
             })
             .collect::<FuturesUnordered<_>>();
         let mut workers = jobs
-            .iter()
-            .map(|(label, job)| async move {
-                let result = job.clone().result().await;
-                (label, job, result)
-            })
+            .values()
+            .cloned()
+            .map(Job::ready)
             .collect::<FuturesUnordered<_>>();
 
         let timeout_ms = timeout_ms.min(120_000);
@@ -98,31 +93,38 @@ impl Delegation {
                     output.metadata = json!({"status":"running","timed_out":true,"timeout_ms":timeout_ms});
                     return Ok(output);
                 }
-                Some((label, job, result)) = workers.next(), if !workers.is_empty() => {
-                    if self.claim(label, job).is_err() {
-                        continue;
-                    }
-                    let mut output = result.map_err(|message| {
-                        ToolError::Other(format!("Thread {label}: {message}"))
-                    })?;
-                    output.content = format!("{} thread {label}\n{}", job.display_role(), output.content);
-                    return Ok(output);
-                }
-                Some(entry) = shells.next(), if !shells.is_empty() => {
-                    // Never collect an evicted entry, even if a later job
-                    // reused its shell ID while we waited for permission.
-                    if !registry.find(ctx.session_id, &ctx.workspace_root, entry.id())
-                        .is_some_and(|live| Arc::ptr_eq(&live, entry)) {
-                        continue;
-                    }
-                    if let Some(notice) = entry.take_notice() {
-                        return Ok(shell_output(notice));
-                    }
-                }
+                Some(_) = workers.next(), if !workers.is_empty() => {}
+                Some(_) = shells.next(), if !shells.is_empty() => {}
                 _ = std::future::ready(()), if workers.is_empty() && shells.is_empty() => {
                     let mut output = ToolOutput::text("No unclaimed background workers or shells in this session.");
                     output.metadata = json!({"status":"idle","timed_out":false});
                     return Ok(output);
+                }
+            }
+            // The wakeup identifies readiness, not the winner. Several
+            // items may already have finished during permission prompts.
+            let worker = Job::oldest(&jobs);
+            let shell = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry)| entry.completion().map(|done| (i, done.completed_at)))
+                .min_by_key(|(_, at)| *at);
+            if let Some((index, _)) =
+                shell.filter(|(_, at)| worker.as_ref().is_none_or(|(_, time)| at < time))
+            {
+                let entry = entries.remove(index);
+                // Never collect an evicted entry, even if another shell reused its ID.
+                if registry
+                    .find(ctx.session_id, &ctx.workspace_root, entry.id())
+                    .is_some_and(|live| Arc::ptr_eq(&live, &entry))
+                {
+                    if let Some(notice) = entry.take_notice() {
+                        return Ok(shell_output(notice));
+                    }
+                }
+            } else if let Some((label, _)) = worker {
+                if let Some(result) = self.collect_worker(&mut jobs, &label) {
+                    return result;
                 }
             }
         }
@@ -298,7 +300,7 @@ mod tests {
         let wait = h.wait();
         tokio::pin!(wait);
         assert!(futures::poll!(&mut wait).is_pending());
-        worker.send_replace(State::Done(Ok(ToolOutput::text("finding"))));
+        worker.send_replace(State::done(Ok(ToolOutput::text("finding"))));
         let result = wait.await.unwrap();
         assert_eq!(result.content, "Explore thread audit\nfinding");
         assert!(!shell.notice_claimed());
@@ -336,7 +338,7 @@ mod tests {
         assert!(BackgroundShells::global()
             .take_pending_notices(h.ctx.session_id)
             .is_empty());
-        worker.send_replace(State::Done(Ok(ToolOutput::text("still here"))));
+        worker.send_replace(State::done(Ok(ToolOutput::text("still here"))));
         assert!(h
             .delegation
             .wait_any(&h.ctx)
@@ -344,6 +346,42 @@ mod tests {
             .unwrap()
             .content
             .contains("still here"));
+    }
+
+    #[tokio::test]
+    async fn completed_workers_and_shells_are_claimed_oldest_first() {
+        let h = Harness::new();
+        let last = h.worker();
+        let (_, first, _) = h
+            .delegation
+            .register("zeta", &mut h.ctx.clone(), "explore", false, false, |_| {
+                Ok(())
+            })
+            .unwrap();
+        let shell = h.shell("/work");
+        shell.finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(0),
+            signal: None,
+            completed_at: shell.started_at() + 10,
+        });
+        let answer = |order, summary| State::Done {
+            at: shell.started_at() + 20,
+            order,
+            result: Ok(ToolOutput::text(summary)),
+        };
+        first.send_replace(answer(1, "first"));
+        last.send_replace(answer(2, "last"));
+        assert_eq!(h.wait().await.unwrap().metadata["shell_id"], shell.id());
+        assert_eq!(
+            h.wait().await.unwrap().content,
+            "Explore thread zeta\nfirst"
+        );
+        assert_eq!(
+            h.wait().await.unwrap().content,
+            "Explore thread audit\nlast"
+        );
+        assert_eq!(h.wait().await.unwrap().metadata["status"], "idle");
     }
 
     #[tokio::test]
@@ -356,7 +394,7 @@ mod tests {
         tokio::pin!(first, second);
         assert!(futures::poll!(&mut first).is_pending());
         assert!(futures::poll!(&mut second).is_pending());
-        worker.send_replace(State::Done(Ok(ToolOutput::text("only worker"))));
+        worker.send_replace(State::done(Ok(ToolOutput::text("only worker"))));
         finish(&shell);
         let (one, two) = tokio::join!(first, second);
         let results = [one.unwrap().content, two.unwrap().content];
@@ -380,7 +418,7 @@ mod tests {
             finish(shell);
         }
         let worker = h.worker();
-        worker.send_replace(State::Done(Ok(ToolOutput::text("pending"))));
+        worker.send_replace(State::done(Ok(ToolOutput::text("pending"))));
         let blocked = format!("bash_wait {}", denied.id());
         *h.permissions.deny.lock().unwrap() = blocked.clone();
         assert!(
@@ -460,7 +498,7 @@ mod tests {
         assert!(futures::poll!(&mut waiting).is_pending());
         h.steer.submit("new message").unwrap();
         finish(&shell);
-        worker.send_replace(State::Done(Ok(ToolOutput::text("keep this"))));
+        worker.send_replace(State::done(Ok(ToolOutput::text("keep this"))));
         assert!(waiting.await.unwrap().content.contains("interrupted"));
         assert_eq!(h.steer.with(|state| state.take_pending()).len(), 1);
         h.ctx.cancel.cancel();

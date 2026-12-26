@@ -29,6 +29,7 @@ const CONNECT: Duration = Duration::from_secs(8);
 
 type Socket = WebSocketStream<Upgraded>;
 struct Connection {
+    previous: Option<super::chain::Previous>,
     socket: Socket,
     key: Key,
     _slot: OwnedSemaphorePermit,
@@ -127,6 +128,7 @@ impl Pool {
         let opened = Instant::now();
         Ok(Some(Lease {
             connection: Connection {
+                previous: None,
                 socket,
                 key,
                 opened,
@@ -197,6 +199,10 @@ impl Pool {
 }
 
 impl Lease {
+    pub(super) fn previous(&mut self) -> &mut Option<super::chain::Previous> {
+        &mut self.connection.previous
+    }
+
     pub(super) fn socket(&mut self) -> &mut Socket {
         &mut self.connection.socket
     }

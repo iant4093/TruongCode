@@ -319,6 +319,84 @@ mod tests {
         state
     }
 
+    #[test]
+    fn ordinary_tool_history_restores_omitted_arguments_and_keeps_string_results() {
+        let call_id = "abc123456";
+        for text in ["", "null", r#"{"count":0}"#, " /\\\" \nline\t△\r\n "] {
+            let mut req = request("gpt-4.1");
+            req.reasoning_effort = None;
+            req.tools.push(opencode_core::ToolDefinition::new(
+                "list",
+                "list",
+                json!({"type":"object","properties":{}}),
+            ));
+            req.messages.push(message(
+                2,
+                Role::Assistant,
+                vec![MessagePart::tool_call(call_id, "list", Value::Null)],
+            ));
+            req.messages.push(message(
+                3,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    call_id, "list", text, false, false,
+                )],
+            ));
+            for (id, base, model) in [
+                ("gateway", "https://example.invalid/v1", "gpt-4.1"),
+                ("openai", "https://api.openai.com/v1", "gpt-4.1"),
+                ("openai", "https://api.openai.com/v1/responses", "gpt-4.1"),
+                (
+                    "google",
+                    "https://generativelanguage.googleapis.com/v1beta/openai",
+                    "gemini-4-neon",
+                ),
+                (
+                    "google",
+                    crate::openai_compat::interactions::ENDPOINT,
+                    "gemini-4-neon",
+                ),
+                (
+                    "mistral",
+                    "https://api.mistral.ai/v1",
+                    "mistral-large-latest",
+                ),
+            ] {
+                let provider = client(id, base, KEY);
+                let mut selected = req.clone();
+                selected.model_id = model.into();
+                let (_, protocol, body) = provider.prepare(&selected, false).unwrap();
+                match base {
+                    "https://api.openai.com/v1/responses" => {
+                        assert!(matches!(protocol, Protocol::Responses { .. }));
+                        assert_eq!(body["input"][1]["arguments"], "{}");
+                        assert_eq!(
+                            body["input"][2],
+                            json!({"type":"function_call_output","call_id":call_id,"output":text})
+                        );
+                    }
+                    crate::openai_compat::interactions::ENDPOINT => {
+                        assert!(matches!(protocol, Protocol::Interactions(_)));
+                        assert_eq!(body["input"][1]["arguments"], json!({}));
+                        assert_eq!(body["input"][2]["call_id"], call_id);
+                        assert_eq!(body["input"][2]["result"], text);
+                    }
+                    _ => {
+                        assert_eq!(
+                            body["messages"][2]["tool_calls"][0]["function"]["arguments"], "{}",
+                            "{base}"
+                        );
+                        assert_eq!(body["messages"][3]["tool_call_id"], call_id);
+                        assert_eq!(body["messages"][3]["content"], text);
+                    }
+                }
+                assert!(
+                    matches!(&selected.messages[1].parts[0],MessagePart::ToolCall{arguments,..} if arguments.is_null())
+                );
+            }
+        }
+    }
+
     fn deepseek_history(model: &str) -> CompletionRequest {
         let provider = client("deepseek", DEEPSEEK, KEY);
         let mut req = request(model);

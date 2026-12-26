@@ -61,7 +61,7 @@ function FileProperties({ entries }: { entries: MarkdownProperty[] }) {
   </div>;
 }
 
-export function MarkdownFilePreview({ file, text, mermaid, workspace, context, revision, blocked, ready, find, onClick }: {
+export function MarkdownFilePreview({ file, text, mermaid, workspace, context, revision, blocked, ready, find, onClick, onOpenImage }: {
   file: WorkspaceFileContent;
   text: string;
   mermaid: boolean;
@@ -70,6 +70,7 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, context, r
   revision: string;
   blocked?: string;
   ready: () => boolean;
+  onOpenImage?: (path: string) => void;
   find?: MarkdownFindPosition | null;
   onClick: (event: MouseEvent<HTMLDivElement>) => void;
 }) {
@@ -85,8 +86,14 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, context, r
   const active = !!context && !blocked;
   const owner = useMemo(() => ({ file, revision, active }), [file, revision, active]);
   const live = useRef<typeof owner | null>(null);
-  const latest = useRef({ context, ready });
-  latest.current = { context, ready };
+  const latest = useRef({ context, ready, onOpenImage });
+  latest.current = { context, ready, onOpenImage };
+  const canLoadImages = !!onOpenImage && !blocked && !file.truncated;
+  const imageDocument = useMemo(() => canLoadImages && workspace ? {
+    workspace, path: file.path,
+    current: () => latest.current.ready(),
+    open: (path: string) => latest.current.onOpenImage?.(path),
+  } : undefined, [canLoadImages, workspace, file, text, revision]);
   const [selection, setSelection] = useState<MarkdownSelection | null>(null);
   const { body, properties, literal } = useMemo(() => splitMarkdownFrontmatter(text, file.truncated),
     [text, file.truncated]);
@@ -207,7 +214,7 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, context, r
     showMenu({ x: event.clientX, y: event.clientY }, event.target, selected);
   };
   const markdown = <MarkdownView key={file.path} text={body} mermaid={mermaid} math={!blocked && !file.truncated}
-    previewTab={previewTab} previewCode={previewCode} />;
+    previewTab={previewTab} previewCode={previewCode} imageDocument={imageDocument} />;
   return (
     <>
       <div className="file-preview-scroll" onClick={onClick} onAuxClick={onClick}>

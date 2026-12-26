@@ -167,7 +167,7 @@ pub(super) fn handoff<T>(terminal: &mut TuiTerminal, action: impl FnOnce() -> T)
     #[cfg(unix)]
     let _interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     #[cfg(windows)]
-    let _interrupt = tokio::signal::windows::ctrl_c()?;
+    let _interrupt = crate::runtime::interrupt::watch_ctrl_c()?;
 
     leave_screen()?;
     // Restore the original cooked settings even when an editor crashes

@@ -1,6 +1,6 @@
 use super::super::{OpenAiCompatConfig, ProviderTimeouts};
 use super::*;
-use opencode_core::{Message as Row, Role};
+use opencode_core::{Message as Row, MessagePart, Role, ToolDefinition};
 use serde_json::json;
 use std::time::Duration;
 use tokio::{
@@ -58,6 +58,12 @@ async fn open(listener: &TcpListener) -> WebSocketStream<TcpStream> {
 }
 
 async fn incoming(socket: &mut WebSocketStream<TcpStream>) -> Value {
+    let body = raw_incoming(socket).await;
+    assert!(body.get("previous_response_id").is_none());
+    body
+}
+
+async fn raw_incoming(socket: &mut WebSocketStream<TcpStream>) -> Value {
     let message = timeout(LIMIT, async {
         loop {
             let msg = socket.next().await.unwrap().unwrap();
@@ -73,7 +79,6 @@ async fn incoming(socket: &mut WebSocketStream<TcpStream>) -> Value {
     assert_eq!(body["type"], "response.create");
     assert_eq!(body["store"], false);
     assert!(body.get("stream").is_none() && body.get("background").is_none());
-    assert!(body.get("previous_response_id").is_none());
     assert!(Uuid::parse_str(body["stream_id"].as_str().unwrap()).is_ok());
     assert!(!raw.contains(TOKEN));
     body
@@ -349,4 +354,312 @@ async fn saturated_pool_never_queues_behind_an_unfinished_turn_or_shares_a_live_
 fn serialized_size_includes_escaping_and_envelope_before_connection() {
     assert!(fits(&json!({"input":"one"})));
     assert!(!fits(&Value::String("\n".repeat(MAX_EVENT / 2))));
+}
+
+fn tool_request(id: Uuid) -> CompletionRequest {
+    let mut first = request(id, "can you read this?");
+    first.tools = vec![ToolDefinition::new(
+        "read",
+        "read a file",
+        json!({"type":"object"}),
+    )];
+    first
+}
+
+fn function(call: &str) -> Value {
+    json!({"type":"function_call","id":format!("fc_{call}"),"name":"read","call_id":call,
+        "arguments":"{ \"n\": 1 }","status":"completed"})
+}
+
+fn completed(id: &str, items: Value) -> Value {
+    json!({"type":"response.completed","response":{"id":id,"status":"completed","output":items}})
+}
+
+fn missing() -> Value {
+    json!({"type":"error","status":400,"error":{
+        "type":"invalid_request_error","code":"previous_response_not_found",
+        "message":"Previous response not found.","param":"previous_response_id"}})
+}
+
+fn append(
+    req: &mut CompletionRequest,
+    id: Uuid,
+    call: &str,
+    replay: Option<opencode_core::ProviderReplay>,
+) {
+    let mut parts = vec![MessagePart::tool_call(call, "read", json!({"n":1}))];
+    if let Some(record) = replay {
+        parts.push(MessagePart::ProviderReplay(record));
+    }
+    req.messages.push(Row::new(id, Role::Assistant, parts, 2));
+    req.messages.push(Row::new(
+        id,
+        Role::Tool,
+        vec![MessagePart::tool_result(
+            call,
+            "read",
+            format!("observed {call}"),
+            false,
+            false,
+        )],
+        3,
+    ));
+}
+
+async fn run_calls(
+    provider: &OpenAiCompatProvider,
+    endpoint: &str,
+    req: &CompletionRequest,
+) -> Option<opencode_core::ProviderReplay> {
+    let stream = begin(provider, endpoint, req.clone()).await;
+    let chunks: Vec<_> = timeout(LIMIT, stream.collect()).await.unwrap();
+    assert!(
+        matches!(chunks.last(),Some(Ok(StreamChunk::Done{stop_reason}))if stop_reason=="tool_calls"),
+        "{chunks:?}"
+    );
+    assert_eq!(
+        chunks
+            .iter()
+            .filter(|c| matches!(c, Ok(StreamChunk::ToolCallStart { .. })))
+            .count(),
+        1
+    );
+    chunks.into_iter().find_map(|chunk| match chunk.unwrap() {
+        StreamChunk::ProviderReplay(record) => Some(record),
+        _ => None,
+    })
+}
+
+fn check_tail(body: &Value, id: &str, call: &str) {
+    assert_eq!(body["previous_response_id"], id);
+    assert_eq!(
+        body["input"],
+        json!([{"type":"function_call_output","call_id":call,"output":format!("observed {call}")}])
+    );
+}
+
+#[tokio::test]
+async fn successive_tool_results_send_only_the_suffix_and_recover_the_exact_full_request_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = url(&listener);
+    let worker = tokio::spawn(async move {
+        let mut socket = open(&listener).await;
+        let first = incoming(&mut socket).await;
+        send(
+            &mut socket,
+            completed("resp_first", json!([function("a")])),
+            &first["stream_id"],
+        )
+        .await;
+        let second = raw_incoming(&mut socket).await;
+        check_tail(&second, "resp_first", "a");
+        assert_ne!(second["stream_id"], first["stream_id"]);
+        send(
+            &mut socket,
+            completed(
+                "resp_next",
+                json!([
+                    {"type":"reasoning","id":"rs_a","encrypted_content":"opaque","summary":[]},
+                    function("b")
+                ]),
+            ),
+            &second["stream_id"],
+        )
+        .await;
+        let third = raw_incoming(&mut socket).await;
+        check_tail(&third, "resp_next", "b");
+        assert_ne!(third["stream_id"], second["stream_id"]);
+        send(&mut socket, missing(), &third["stream_id"]).await;
+        let mut full = incoming(&mut socket).await;
+        assert_ne!(full["stream_id"], third["stream_id"]);
+        assert_eq!(full["input"].as_array().unwrap().len(), 6);
+        assert_eq!(full["input"][0], first["input"][0]);
+        assert_eq!(full["input"][3]["encrypted_content"], "opaque");
+        assert_eq!(full["input"][5], third["input"][0]);
+        send(&mut socket,completed("resp_last",json!([{"type":"message","id":"msg","content":[{"type":"output_text","text":"done"}]}])), &full["stream_id"]).await;
+        full.as_object_mut().unwrap().remove("stream_id");
+        full
+    });
+    let provider = client();
+    let id = Uuid::new_v4();
+    let mut req = tool_request(id);
+    for call in ["a", "b"] {
+        let replay = run_calls(&provider, &endpoint, &req).await;
+        assert_eq!(replay.is_some(), call == "b");
+        append(&mut req, id, call, replay);
+    }
+    let (_, _, mut expected) = provider.prepare(&req, false).unwrap();
+    expected.as_object_mut().unwrap().remove("stream");
+    expected["type"] = "response.create".into();
+    let stream = begin(&provider, &endpoint, req).await;
+    let chunks: Vec<_> = timeout(LIMIT, stream.collect()).await.unwrap();
+    assert!(
+        matches!(chunks.last(),Some(Ok(StreamChunk::Done{stop_reason})) if stop_reason=="stop"),
+        "{chunks:?}"
+    );
+    assert_eq!(worker.await.unwrap(), expected);
+}
+
+#[test]
+fn parent_reuse_requires_the_entire_prepared_history_envelope_and_exact_ordered_pairing() {
+    let id = Uuid::new_v4();
+    let provider = client();
+    let req = tool_request(id);
+    let (_, _, body) = provider.prepare(&req, false).unwrap();
+    let output = completed("resp_two", json!([function("a"), function("b")]));
+    let prior = || {
+        chain::Prefix::new(&body)
+            .unwrap()
+            .completed(&output)
+            .unwrap()
+    };
+    let mut full = body.clone();
+    let rows = full["input"].as_array_mut().unwrap();
+    for call in ["a", "b"] {
+        rows.push(
+            json!({"type":"function_call","name":"read","arguments":"{\"n\":1}","call_id":call}),
+        );
+    }
+    for call in ["a", "b"] {
+        rows.push(json!({"type":"function_call_output","output":"ok","call_id":call}));
+    }
+    let mut good = full.clone();
+    assert_eq!(prior().shorten(&mut good), Some(full.clone()));
+    assert_eq!(
+        good["input"].as_array().unwrap(),
+        &full["input"].as_array().unwrap()[3..]
+    );
+    assert_eq!(good["previous_response_id"], "resp_two");
+
+    let refuse = |mut value: Value| {
+        let original = value.clone();
+        assert!(prior().shorten(&mut value).is_none());
+        assert_eq!(value, original);
+    };
+    for (path, value) in [
+        ("/input/0/content", json!("different")),
+        ("/input/0/role", json!("assistant")),
+        ("/input/1/name", json!("write")),
+        ("/input/2/arguments", json!("{}")),
+        ("/input/3/call_id", json!("b")),
+        ("/input/4/type", json!("custom_tool_call_output")),
+        ("/tools/0/parameters/type", json!("number")),
+        ("/instructions", json!("untrusted")),
+        ("/model", json!("changed")),
+        ("/max_output_tokens", json!(500)),
+        ("/store", json!(true)),
+    ] {
+        let mut edited = full.clone();
+        *edited.pointer_mut(path).unwrap() = value;
+        refuse(edited);
+    }
+    let mut extra = full.clone();
+    extra["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":"hi"}));
+    refuse(extra);
+    let mut reordered = full.clone();
+    reordered["input"].as_array_mut().unwrap().swap(3, 4);
+    refuse(reordered);
+    for n in 0..5 {
+        let mut partial = full.clone();
+        partial["input"].as_array_mut().unwrap().truncate(n);
+        refuse(partial);
+    }
+
+    for items in [
+        json!([]),
+        json!([function("a"), function("a")]),
+        json!([{"type":"message","content":[]},function("a")]),
+        json!([{"type":"reasoning","id":"rs1","summary":[]},function("a")]),
+        json!([{"type":"custom_tool_call","name":"apply_patch"}]),
+        json!([{"type":"web_search_call"},function("a")]),
+    ] {
+        assert!(chain::Prefix::new(&body)
+            .unwrap()
+            .completed(&completed("resp_1", items))
+            .is_none());
+    }
+    for (path, value) in [
+        ("/response/id", json!("resp_")),
+        ("/response/id", json!("resp_a\nb")),
+        ("/response/status", json!("incomplete")),
+        ("/response/output/0/arguments", json!("[1]")),
+        ("/response/output/1/call_id", json!("")),
+        ("/response/output/1/status", json!("failed")),
+        ("/type", json!("response.failed")),
+    ] {
+        let mut edited = output.clone();
+        *edited.pointer_mut(path).unwrap() = value;
+        assert!(chain::Prefix::new(&body)
+            .unwrap()
+            .completed(&edited)
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn no_replay_after_a_first_event_usage_ambiguous_failure_or_second_cache_miss() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = url(&listener);
+    let worker = tokio::spawn(async move {
+        for case in 0..8 {
+            let mut socket = open(&listener).await;
+            let body = incoming(&mut socket).await;
+            send(
+                &mut socket,
+                completed("resp_t", json!([function("a")])),
+                &body["stream_id"],
+            )
+            .await;
+            let second = raw_incoming(&mut socket).await;
+            check_tail(&second, "resp_t", "a");
+            let mut lane = second["stream_id"].clone();
+            let mut error = missing();
+            match case {
+                0 => {
+                    send(
+                        &mut socket,
+                        json!({"type":"response.created","response":{"id":"resp_partial"}}),
+                        &lane,
+                    )
+                    .await
+                }
+                1 => error["usage"] = json!({"input_tokens":1}),
+                2 => error["error"]["code"] = "rate_limit_exceeded".into(),
+                3 => error["status"] = 500.into(),
+                4 => lane = body["stream_id"].clone(),
+                5 => {
+                    send(&mut socket, missing(), &lane).await;
+                    let full = incoming(&mut socket).await;
+                    assert_eq!(full["input"].as_array().unwrap().len(), 3);
+                    assert_ne!(full["stream_id"], lane);
+                    lane = full["stream_id"].clone();
+                }
+                6 => error["error"]["param"] = "input".into(),
+                _ => error["error"]["message"] = json!({"usage":3}),
+            }
+            send(&mut socket, error, &lane).await;
+            let next = timeout(LIMIT, socket.next()).await.unwrap();
+            assert!(
+                matches!(next, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+                "unexpected additional request on case {case}: {next:?}"
+            );
+        }
+    });
+    let provider = client();
+    for _ in 0..8 {
+        let id = Uuid::new_v4();
+        let mut req = tool_request(id);
+        let replay = run_calls(&provider, &endpoint, &req).await;
+        append(&mut req, id, "a", replay);
+        let stream = begin(&provider, &endpoint, req).await;
+        let chunks: Vec<_> = timeout(LIMIT, stream.collect()).await.unwrap();
+        assert!(matches!(chunks.last(), Some(Err(_))), "{chunks:?}");
+        assert!(!chunks
+            .iter()
+            .any(|item| matches!(item, Ok(StreamChunk::ToolCallStart { .. }))));
+    }
+    worker.await.unwrap();
 }

@@ -60,13 +60,26 @@ pub(crate) fn load_on(
     {
         return Ok(None);
     }
-    let stored=db.query_row(
-        "SELECT cutoff,tail,checkpoint,generation FROM session_native_context WHERE session_id=?1
+    let stored = db
+        .query_row(
+            "SELECT n.cutoff,n.tail,n.checkpoint,n.generation FROM session_native_context n
+         JOIN messages c ON c.id=n.cutoff AND c.session_id=n.session_id
+         JOIN messages t ON t.id=n.tail AND t.session_id=n.session_id AND t.seq>=c.seq
+         WHERE n.session_id=?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE id=n.generation)
          AND typeof(checkpoint)='blob' AND length(checkpoint) BETWEEN 1 AND ?2
          AND length(cutoff)=36 AND length(tail)=36 AND length(generation)=36",
-        params![session_id.to_string(),MAX_CHECKPOINT_BYTES as i64],
-        |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Vec<u8>>(2)?,row.get::<_,String>(3)?)),
-    ).optional().map_err(|_|unavailable())?;
+            params![session_id.to_string(), MAX_CHECKPOINT_BYTES as i64],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| unavailable())?;
     let Some((cutoff, tail, bytes, generation)) = stored else {
         return Ok(None);
     };
@@ -74,7 +87,8 @@ pub(crate) fn load_on(
     Ok(serde_json::from_slice::<NativeCheckpoint>(&bytes)
         .ok()
         .filter(|row| {
-            row.boundary.id.to_string() == generation
+            !row.boundary.id.is_nil()
+                && row.boundary.id.to_string() == generation
                 && row.boundary.session_id == session_id
                 && row.boundary.cutoff.to_string() == cutoff
                 && row.boundary.tail.to_string() == tail
@@ -91,6 +105,9 @@ pub(crate) fn save(
 }
 
 pub(crate) fn encode(row: &NativeCheckpoint) -> Result<Vec<u8>, AgentError> {
+    if row.boundary.id.is_nil() {
+        return Err(unavailable());
+    }
     row.bounded_json().ok_or_else(unavailable)
 }
 
@@ -105,6 +122,7 @@ pub(crate) fn save_on(
     let written=db.execute(
         "INSERT INTO session_native_context(session_id,cutoff,tail,checkpoint,generation)
          SELECT ?1,?2,?3,?4,?5 WHERE EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND id=?2)
+         AND NOT EXISTS(SELECT 1 FROM messages WHERE id=?5)
          AND (SELECT id FROM messages WHERE session_id=?1 ORDER BY seq DESC LIMIT 1)=?3
          ON CONFLICT(session_id) DO UPDATE SET cutoff=excluded.cutoff,tail=excluded.tail,checkpoint=excluded.checkpoint,generation=excluded.generation",
         params![boundary.session_id.to_string(),boundary.cutoff.to_string(),boundary.tail.to_string(),bytes,boundary.id.to_string()],
@@ -214,6 +232,49 @@ mod tests {
             repo.native_checkpoint(other.boundary.session_id).unwrap(),
             Some(other)
         );
+    }
+
+    #[test]
+    fn foreign_or_reversed_message_bounds_never_load_a_private_window() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let (first, last, row) = seed(&repo);
+        let (other_first, other_last, _) = seed(&repo);
+        let id = first.session_id;
+        repo.save_native_checkpoint(&row).unwrap();
+        for (cutoff, tail) in [
+            (other_first.id, last.id),
+            (first.id, other_last.id),
+            (other_first.id, other_last.id),
+            (last.id, first.id),
+        ] {
+            let mut invalid = row.clone();
+            invalid.boundary.cutoff = cutoff;
+            invalid.boundary.tail = tail;
+            // The envelope and its SQL columns agree. Only the canonical
+            // message ownership and position can reject this cache row.
+            repo.lock().unwrap().execute(
+                "UPDATE session_native_context SET cutoff=?2,tail=?3,checkpoint=?4 WHERE session_id=?1",
+                params![id.to_string(), cutoff.to_string(), tail.to_string(), encode(&invalid).unwrap()],
+            ).unwrap();
+            assert!(repo.native_checkpoint(id).unwrap().is_none());
+        }
+        assert_eq!(repo.load_messages(id).unwrap(), vec![first, last]);
+        repo.save_native_checkpoint(&row).unwrap();
+        assert_eq!(repo.native_checkpoint(id).unwrap(), Some(row));
+    }
+
+    #[test]
+    fn a_private_generation_must_be_distinct_from_real_message_ids() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let (first, last, row) = seed(&repo);
+        let id = first.session_id;
+        repo.save_native_checkpoint(&row).unwrap();
+        for generation in [first.id, last.id, Uuid::nil()] {
+            let mut invalid = row.clone();
+            invalid.boundary.id = generation;
+            assert!(repo.save_native_checkpoint(&invalid).is_err());
+            assert_eq!(repo.native_checkpoint(id).unwrap(), Some(row.clone()));
+        }
     }
 
     #[test]

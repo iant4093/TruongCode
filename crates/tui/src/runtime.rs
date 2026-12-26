@@ -122,6 +122,7 @@ use chat_models::ChatModels;
 mod child_models;
 mod decisions;
 mod history;
+pub(crate) mod interrupt;
 mod language_tools;
 mod live_provider;
 pub(crate) mod model_choice;
@@ -2670,7 +2671,7 @@ pub fn exit_code_for(outcome: &TurnOutcome, denied: bool) -> i32 {
 
 /// Cancel the current turn on Ctrl+C, or Ctrl+Break in a Windows console.
 ///
-/// The `tokio::signal::ctrl_c` future is polled once before spawning the
+/// The interrupt future is polled once before spawning the
 /// handler task, which registers the signal listener synchronously. A SIGINT
 /// that arrives right after this function returns therefore cancels the runner
 /// (turning into [`TurnStopReason::Cancelled`] → exit code `130`) instead of
@@ -2678,18 +2679,7 @@ pub fn exit_code_for(outcome: &TurnOutcome, denied: bool) -> i32 {
 ///
 /// Callers should abort the returned task once the turn has finished.
 pub fn spawn_ctrl_c_canceller(runner: &AgentRunner) -> tokio::task::JoinHandle<()> {
-    let mut signal = Box::pin(async {
-        // New Windows process groups may disable Ctrl+C, but still accept
-        // targeted Ctrl+Break events. Keep Ctrl+C if Break is unavailable.
-        #[cfg(windows)]
-        if let Ok(mut ctrl_break) = tokio::signal::windows::ctrl_break() {
-            return tokio::select! {
-                result = tokio::signal::ctrl_c() => result,
-                Some(()) = ctrl_break.recv() => Ok(()),
-            };
-        }
-        tokio::signal::ctrl_c().await
-    });
+    let mut signal = Box::pin(interrupt::wait());
     let mut context = Context::from_waker(Waker::noop());
     // If registration failed immediately, never poll a completed future twice.
     let registered = signal.as_mut().poll(&mut context);

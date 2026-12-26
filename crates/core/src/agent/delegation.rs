@@ -9,7 +9,10 @@ use serde::Deserialize;
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -46,7 +49,27 @@ pub(super) enum Action {
 pub(super) enum State {
     Starting,
     Running(Box<AgentRunner>),
-    Done(Result<ToolOutput, String>),
+    // A final outcome exists, but owned shells or the thread binding may
+    // still need cleanup. The worker no longer accepts steering or stops.
+    Finishing,
+    Done {
+        at: i64,
+        order: u64,
+        result: Result<ToolOutput, ToolError>,
+    },
+}
+
+impl State {
+    pub(super) fn done(result: Result<ToolOutput, ToolError>) -> Self {
+        // Shells expose wall-clock milliseconds. Use a separate sequence
+        // for siblings so a clock adjustment or tie cannot reorder them.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self::Done {
+            at: crate::now_millis(),
+            order: NEXT.fetch_add(1, Ordering::Relaxed),
+            result,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,7 +100,7 @@ pub(super) struct Job {
     // A label or a child session may be reused later in this very turn.
     // Bind passive activity to the exact parent call, never the output.
     origin: Option<(Uuid, String)>,
-    notify_parent: bool,
+    pub(super) notify_parent: bool,
     deferred: bool,
     session: watch::Receiver<Option<WorkerSession>>,
     pub(super) role: String,
@@ -412,7 +435,7 @@ impl Delegation {
                         && runner.config().workspace_root == workspace
                         && !runner.is_cancelled()
                 }
-                State::Done(_) => false,
+                State::Finishing | State::Done { .. } => false,
             };
             if live {
                 out.push((child, *message, call.clone()));
@@ -493,6 +516,16 @@ impl Delegation {
         })
     }
 
+    // A hidden writer still reserves its name until its result is collected.
+    pub(super) fn has_job(&self, ctx: &ToolContext, label: &str) -> bool {
+        self.lock().as_ref().is_some_and(|turn| {
+            turn.parent == ctx.session_id
+                && turn.workspace == ctx.workspace_root
+                && turn.jobs.contains_key(label)
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn inventory(&self, ctx: &ToolContext) -> BTreeMap<String, String> {
         self.inventory_with_ids(ctx, false)
     }
@@ -511,11 +544,9 @@ impl Delegation {
         };
         turn.jobs
             .iter()
+            .filter(|(_, job)| !ctx.agent_mode.is_read_only() || !job.write_capable)
             .map(|(name, job)| {
-                let status = match &*job.progress.borrow() {
-                    State::Starting | State::Running(_) => "running",
-                    State::Done(_) => "ready to collect",
-                };
+                let status = job.status();
                 let id = job
                     .session_id()
                     .filter(|_| include_ids)
@@ -531,7 +562,7 @@ impl Delegation {
     pub(super) async fn wait_any(&self, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         use futures::{stream::FuturesUnordered, StreamExt};
 
-        let (jobs, steer) = {
+        let (mut jobs, steer) = {
             let guard = self.lock();
             let turn = guard
                 .as_ref()
@@ -542,27 +573,41 @@ impl Delegation {
             (turn.jobs.clone(), turn.steer.clone())
         };
         let mut pending = jobs
-            .into_iter()
-            .map(|(label, mut job)| async move {
-                let result = job.result().await;
-                (label, job, result)
-            })
+            .values()
+            .cloned()
+            .map(Job::ready)
             .collect::<FuturesUnordered<_>>();
         loop {
-            let (label, job, result) = tokio::select! {
+            tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
                 _ = steer.wait_for_input() => return Ok(ToolOutput::text("User input interrupted the wait. No job claimed.")),
                 next = pending.next() => next.ok_or_else(missing)?,
             };
-            if self.claim(&label, &job).is_err() {
-                continue;
+            if let Some((label, _)) = Job::oldest(&jobs) {
+                if let Some(result) = self.collect_worker(&mut jobs, &label) {
+                    return result;
+                }
             }
-            let mut output =
-                result.map_err(|message| ToolError::Other(format!("Thread {label}: {message}")))?;
-            output.content = format!("{} thread {label}\n{}", job.display_role(), output.content);
-            return Ok(output);
         }
+    }
+
+    pub(super) fn collect_worker(
+        &self,
+        jobs: &mut BTreeMap<String, Job>,
+        label: &str,
+    ) -> Option<Result<ToolOutput, ToolError>> {
+        let job = jobs.remove(label)?;
+        self.claim(label, &job).ok()?;
+        Some(
+            job.outcome()
+                .map(|mut output| {
+                    output.content =
+                        format!("{} thread {label}\n{}", job.display_role(), output.content);
+                    output
+                })
+                .map_err(|error| ToolError::Other(format!("Thread {label}: {error}"))),
+        )
     }
 
     pub(super) async fn control(
@@ -593,7 +638,7 @@ impl Delegation {
             )
         };
         if action == Action::Cancel {
-            job.cancel.cancel();
+            return self.cancel_one(ctx, label, job).await;
         }
         if action == Action::Steer {
             if job.write_capable && ctx.agent_mode.is_read_only() {
@@ -632,14 +677,8 @@ impl Delegation {
             result=job.result()=>result,
         };
         self.claim(label, &job)?;
-        match result {
-            Ok(output) => Ok(output),
-            Err(_) if action == Action::Cancel => Ok(ToolOutput::text(format!(
-                "Cancelled background {} thread {label}.",
-                job.display_role()
-            ))),
-            Err(message) => Err(ToolError::Other(message)),
-        }
+        // A child cancellation is a failed wait, never a parent cancellation.
+        result.map_err(|error| ToolError::Other(error.to_string()))
     }
 
     pub(super) fn claim(&self, label: &str, job: &Job) -> Result<(), ToolError> {
@@ -687,7 +726,7 @@ impl Delegation {
         };
         let mut waits = jobs
             .iter()
-            .map(|(label, job)| async move { (label, job.clone().result().await) })
+            .map(|(label, job)| async move { (label, job.result().await) })
             .collect::<FuturesUnordered<_>>();
         let mut ready = BTreeMap::new();
         while let Some((label, result)) = tokio::select! {
@@ -734,13 +773,15 @@ impl Delegation {
                     current.deferred = true;
                 }
             }
+            claimed.sort_by_key(|(_, job, _)| job.completion().map(|(order, _)| order));
             (claimed, pending)
         };
         let mut results = Vec::new();
         for (label, job, answer) in claimed {
             let (status, mut text) = match answer {
                 Ok(output) => ("completed", output.content),
-                Err(error) => ("failed", error),
+                Err(ToolError::Cancelled) => ("cancelled", "Subagent cancelled".into()),
+                Err(error) => ("failed", error.to_string()),
             };
             if text.len() > 8192 {
                 let mut end = 8192;
@@ -789,18 +830,48 @@ impl Job {
         }
     }
 
-    pub(super) async fn result(&mut self) -> Result<ToolOutput, String> {
-        match self
-            .progress
-            .wait_for(|s| matches!(s, State::Done(_)))
-            .await
-        {
-            Ok(state) => match &*state {
-                State::Done(result) => result.clone(),
-                _ => Err("Background job did not finish.".into()),
-            },
-            Err(_) => Err("Background job interrupted.".into()),
+    pub(super) fn status(&self) -> &'static str {
+        match &*self.progress.borrow() {
+            State::Done { .. } => "ready to collect",
+            _ if self.progress.has_changed().is_err() => "interrupted · ready to collect",
+            State::Finishing => "finishing",
+            _ if self.cancel.is_cancelled() => "stopping",
+            _ => "running",
         }
+    }
+
+    fn completion(&self) -> Option<(u64, i64)> {
+        match &*self.progress.borrow() {
+            State::Done { order, at, .. } => Some((*order, *at)),
+            _ if self.progress.has_changed().is_err() => Some((u64::MAX, i64::MAX)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn oldest(jobs: &BTreeMap<String, Job>) -> Option<(String, i64)> {
+        jobs.iter()
+            .filter_map(|(label, job)| job.completion().map(|(order, at)| (order, label, at)))
+            .min_by_key(|(order, _, _)| *order)
+            .map(|(_, label, at)| (label.clone(), at))
+    }
+
+    pub(super) async fn ready(mut self) {
+        let _ = self
+            .progress
+            .wait_for(|s| matches!(s, State::Done { .. }))
+            .await;
+    }
+
+    fn outcome(&self) -> Result<ToolOutput, ToolError> {
+        match &*self.progress.borrow() {
+            State::Done { result, .. } => result.clone(),
+            _ => Err(ToolError::Other("Background job interrupted.".into())),
+        }
+    }
+
+    pub(super) async fn result(&self) -> Result<ToolOutput, ToolError> {
+        self.clone().ready().await;
+        self.outcome()
     }
 }
 
@@ -1101,7 +1172,137 @@ mod report_tests {
     }
 
     fn done(text: &str) -> State {
-        State::Done(Ok(ToolOutput::text(text)))
+        State::done(Ok(ToolOutput::text(text)))
+    }
+
+    #[tokio::test]
+    async fn late_cancel_leaves_completed_answers_and_failures_collectable_once() {
+        let f = Fixture::new();
+        let first = f.start("success");
+        let second = f.start("failure");
+        first.send_replace(done("answer"));
+        second.send_replace(State::done(Err(ToolError::Other(
+            "provider rejected".into(),
+        ))));
+        for name in ["success", "failure"] {
+            let old = f.owner.lock().as_ref().unwrap().jobs[name].clone();
+            let output = f
+                .owner
+                .control(&f.ctx, name, None, Action::Cancel, "")
+                .await
+                .unwrap();
+            assert!(output.content.contains("Already finished"), "{output:?}");
+            assert!(!old.cancel.is_cancelled());
+        }
+        let report = f.report(Report::All).await.unwrap();
+        assert_eq!(report.matches("answer").count(), 1);
+        assert_eq!(report.matches("provider rejected").count(), 1);
+        assert!(f.report(Report::All).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn late_cancel_does_not_turn_an_interruption_into_a_successful_stop() {
+        let f = Fixture::new();
+        drop(f.start("orphan"));
+        assert!(f.owner.inventory(&f.ctx)["orphan"].contains("interrupted"));
+        let output = f
+            .owner
+            .control(&f.ctx, "orphan", None, Action::Cancel, "")
+            .await
+            .unwrap();
+        assert!(output.content.contains("Already finished"));
+        let error = f.owner.wait_any(&f.ctx).await.unwrap_err().to_string();
+        assert!(error.contains("interrupted"), "{error}");
+        assert!(f.owner.wait_any(&f.ctx).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn completed_workers_are_claimed_in_completion_order_across_wait_and_report() {
+        let f = Fixture::new();
+        let last = f.start("alpha");
+        let second = f.start("beta");
+        let first = f.start("zeta");
+        first.send_replace(done("one"));
+        second.send_replace(done("two"));
+        last.send_replace(done("three"));
+        assert_eq!(
+            f.owner.wait_any(&f.ctx).await.unwrap().content,
+            "Explore thread zeta\none"
+        );
+        let report = f.report(Report::All).await.unwrap();
+        assert!(report.find("two").unwrap() < report.find("three").unwrap());
+        assert!(!report.contains("zeta"));
+    }
+
+    #[tokio::test]
+    async fn read_only_inventory_hides_writer_ids_without_freeing_their_names() {
+        let f = Fixture::new();
+        let (_, state, link) = f
+            .owner
+            .register("writer", &mut f.ctx.clone(), "general", true, false, |_| {
+                Ok(())
+            })
+            .unwrap();
+        let id = Uuid::new_v4();
+        link.send_replace(Some(WorkerSession { id, model: None }));
+        let mut plan = f.ctx.clone();
+        plan.agent_mode = AgentMode::Plan;
+        assert!(f.owner.inventory_with_ids(&f.ctx, true)["writer"].contains(&id.to_string()));
+        assert!(f.owner.inventory_with_ids(&plan, true).is_empty());
+        assert!(f.owner.has_job(&plan, "writer"));
+        assert!(f
+            .owner
+            .control(&plan, "writer", None, Action::Steer, "please edit")
+            .await
+            .is_err());
+        f.owner.stop_writers();
+        state.send_replace(State::done(Err(ToolError::Cancelled)));
+        assert!(
+            matches!(f.owner.control(&plan, "writer", None, Action::Wait, "").await, Err(ToolError::Other(message)) if message == "cancelled")
+        );
+        assert!(!plan.cancel.is_cancelled());
+        assert!(!f.owner.has_job(&plan, "writer"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_grace_expires_without_claiming_a_late_answer() {
+        let f = Fixture::new();
+        let tx = f.start("inspect");
+        let result = f
+            .owner
+            .control(&f.ctx, "inspect", None, Action::Cancel, "")
+            .await
+            .unwrap();
+        assert!(result.content.contains("still pending"));
+        assert!(f.owner.inventory(&f.ctx)["inspect"].contains("stopping"));
+        tx.send_replace(done("late answer"));
+        assert_eq!(
+            f.owner.wait_any(&f.ctx).await.unwrap().content,
+            "Explore thread inspect\nlate answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_racing_failure_preserves_the_error_for_wait() {
+        let f = Fixture::new();
+        let tx = f.start("inspect");
+        let cancel = f.owner.control(&f.ctx, "inspect", None, Action::Cancel, "");
+        tokio::pin!(cancel);
+        assert!(futures::poll!(&mut cancel).is_pending());
+        assert!(f.owner.inventory(&f.ctx)["inspect"].contains("stopping"));
+        tx.send_replace(State::done(Err(ToolError::Other(
+            "provider rejected".into(),
+        ))));
+        let output = cancel.await.unwrap();
+        assert!(output.content.contains("Already finished"));
+        assert!(f
+            .owner
+            .wait_any(&f.ctx)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("provider rejected"));
+        assert!(f.report(Report::All).await.is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1187,7 +1388,7 @@ mod report_tests {
         let third = f.start("third");
         let dropped = f.start("dropped");
         second.send_replace(done(&"✔".repeat(4096)));
-        third.send_replace(State::Done(Err("worker failed".into())));
+        third.send_replace(State::done(Err(ToolError::Other("worker failed".into()))));
         drop(dropped);
         let first = f.report(Report::Ready).await.unwrap();
         assert!(first.contains("… [truncated]"));

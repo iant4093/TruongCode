@@ -6648,6 +6648,11 @@ mod background_explore {
             let steered = tool.execute(next("check fallback"), &ctx).await.unwrap();
             assert!(steered.content.contains("Steered"));
             assert!(steered.metadata.get("sessionID").is_none());
+            let mut repeated = next("check the error path");
+            repeated["background"] = json!(true);
+            repeated["notify_parent"] = json!(true);
+            let joined = tool.execute(repeated, &ctx).await.unwrap();
+            assert!(joined.content.contains("Steered"));
             gate.release.notify_one();
             let answer = tool
                 .execute(json!({"action":"wait","sessionID":id}), &ctx)
@@ -6665,6 +6670,14 @@ mod background_explore {
                 .messages
                 .iter()
                 .any(|row| text_of(row).contains("check fallback")));
+            assert_eq!(
+                requests[1]
+                    .messages
+                    .iter()
+                    .filter(|row| text_of(row) == "check the error path")
+                    .count(),
+                1
+            );
             assert!(requests[2]
                 .messages
                 .iter()
@@ -6751,6 +6764,7 @@ mod background_explore {
                 .execute(json!({"sessionID":id,"action":"cancel"}), &wrong)
                 .await
                 .is_err());
+            assert!(tool.execute(json!({"sessionID":id, "prompt":"change delivery", "background":true,"notify_parent":true}), &ctx).await.is_err());
             assert!(tool
                 .execute(json!({"sessionID":id,"prompt":"forbidden"}), &ctx)
                 .await
@@ -6837,6 +6851,206 @@ mod background_explore {
         ] {
             assert!(asked.iter().any(|p| p.target == target));
         }
+    }
+
+    #[tokio::test]
+    async fn background_terminal_no_text_is_reported_once_without_creating_a_resume_binding() {
+        for script in [Script::ok(vec![done()]), answer("  ")] {
+            let child = Arc::new(ScriptedProvider::new(vec![script]));
+            let mut h = harness(
+                Options::new(vec![
+                    start("scan"),
+                    answer("preliminary"),
+                    call("threads", "subagent", json!({"action":"list"})),
+                    answer("parent answer"),
+                ])
+                .with_subagent(SubagentConfig::new(child.clone(), cheap_model())),
+            );
+            let results = finish(&mut h).await;
+            assert_eq!(results[1].output, "No named subagent threads available.");
+            assert_eq!(child.requests().len(), 1);
+            let reports = h
+                .messages(h.session_id)
+                .iter()
+                .map(text_of)
+                .filter(|s| s.starts_with("Background agent results"))
+                .collect::<Vec<_>>();
+            assert_eq!(reports.len(), 1);
+            let rows: Value = serde_json::from_str(reports[0].split_once(": ").unwrap().1).unwrap();
+            assert_eq!(
+                rows,
+                json!([{
+                    "thread":"scan", "agent":"explore", "status":"completed",
+                    "summary":"Subagent completed without a text response."
+                }])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn background_terminal_provider_errors_are_failures_even_if_the_text_says_cancelled() {
+        let child = Arc::new(ScriptedProvider::new(vec![Script::launch_error(
+            ProviderError::Other("provider rejected request as cancelled".into()),
+        )]));
+        let mut h = harness(
+            Options::new(vec![
+                start("inspect"),
+                answer("preliminary"),
+                answer("parent answer"),
+            ])
+            .with_subagent(SubagentConfig::new(child.clone(), cheap_model())),
+        );
+        finish(&mut h).await;
+        assert_eq!(child.requests().len(), 1);
+        let reports = h
+            .messages(h.session_id)
+            .iter()
+            .map(text_of)
+            .filter(|s| s.starts_with("Background agent results"))
+            .collect::<Vec<_>>();
+        assert_eq!(reports.len(), 1);
+        let rows: Vec<Value> =
+            serde_json::from_str(reports[0].split_once(": ").unwrap().1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["thread"], "inspect");
+        assert_eq!(rows[0]["status"], "failed");
+        assert!(rows[0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("provider rejected request as cancelled"));
+    }
+
+    #[tokio::test]
+    async fn background_terminal_failure_survives_a_cancel_during_shell_teardown() {
+        use opencode_core::background_shells::{
+            BackgroundShells, ShellCompletion, ShellEntry, ShellStatus,
+        };
+        let gate = Arc::new(Gate::default());
+        let writer = Arc::new(ScriptedProvider::new(vec![
+            call("block", "gate", json!({})),
+            Script::launch_error(ProviderError::Other("writer failed before shutdown".into())),
+        ]));
+        let h = harness(
+            Options::new(vec![
+                call("park", "gate", json!({"park":true})),
+                answer("parent answer"),
+            ])
+            .with_tools(vec![gate.clone()])
+            .with_general_subagent(SubagentConfig::new(writer.clone(), general_model())),
+        );
+        let tool = h
+            .runner
+            .config()
+            .tools
+            .iter()
+            .find(|t| t.name() == SUBAGENT_TOOL_NAME)
+            .unwrap();
+        let ctx = direct_context(
+            h.session_id,
+            h.workspace.clone(),
+            AgentMode::Build,
+            h.cancel.clone(),
+            Arc::new(AllowAllPermissionRequester),
+        );
+        let controls =
+            async {
+                gate.parked.notified().await;
+                let launch = tool.execute(json!({
+                "thread":"writer","agent":"general","background":true,"allow_writes":true,
+                "prompt":"work",
+            }), &ctx).await.unwrap();
+                let id = Uuid::parse_str(launch.metadata["session_id"].as_str().unwrap()).unwrap();
+                let shell = Arc::new(ShellEntry::new(id, &ctx.workspace_root, "test child", None));
+                let mut kill = shell.subscribe_kill();
+                BackgroundShells::global().register(shell.clone()).unwrap();
+                gate.started.notify_one();
+                // Reaching shutdown proves the runner already produced its error.
+                kill.changed().await.unwrap();
+                let offered = h.runner.background_worker_cancel(id).is_some();
+                let inventory = tool.execute(json!({"action":"list"}), &ctx).await.unwrap();
+                let (stop, ()) = tokio::join!(biased;
+                    tool.execute(json!({"action":"cancel","sessionID":id}), &ctx),
+                    async {
+                        shell.finish(ShellCompletion {
+                            status: ShellStatus::Killed,
+                            exit_code: None,
+                            signal: None,
+                            completed_at: opencode_core::now_millis(),
+                        });
+                    },
+                );
+                let error = tool
+                    .execute(json!({"action":"wait","thread":"writer"}), &ctx)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("writer failed before shutdown"),
+                    "{error}"
+                );
+                assert!(stop.unwrap().content.contains("Already finished"));
+                assert!(!offered);
+                assert!(inventory.content.contains("finishing"));
+                assert!(BackgroundShells::global().list(id).is_empty());
+                gate.resume.notify_one();
+            };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(h.runner.run_turn("coordinate"), controls)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.unwrap().final_text.as_deref(),
+            Some("parent answer")
+        );
+        assert_eq!(writer.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn background_terminal_join_reports_current_answer_only_and_keeps_old_history_in_child() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            answer("old private summary"),
+            call("hold", "gate", json!({})),
+            answer("joined finding"),
+        ]));
+        let mut h = harness(Options::new(vec![
+            call("first", "subagent", json!({"thread":"inspect","prompt":"initial"})),
+            call("second", "subagent", json!({"thread":"inspect","resume":true,"background":true,"prompt":"follow up"})),
+            call("busy","gate",json!({})),
+            call("steer","subagent",json!({"action":"steer","thread":"inspect","prompt":"extra detail"})),
+            call("release","gate",json!({"release":true})),
+            answer("preliminary"), answer("parent answer"),
+        ]).with_tools(vec![gate]).with_subagent(SubagentConfig::new(child.clone(),cheap_model())));
+        let results = finish(&mut h).await;
+        assert!(results.iter().all(|r| !r.is_error));
+        assert_eq!(results[0].output, "old private summary");
+        assert_eq!(h.store.created_sessions().len(), 1);
+        let requests = child.requests();
+        assert_eq!(requests.len(), 3);
+        for expected in ["old private summary", "follow up", "extra detail"] {
+            assert_eq!(
+                requests[2]
+                    .messages
+                    .iter()
+                    .filter(|m| text_of(m) == expected)
+                    .count(),
+                1
+            );
+        }
+        let reports = h
+            .messages(h.session_id)
+            .iter()
+            .map(text_of)
+            .filter(|s| s.starts_with("Background agent results"))
+            .collect::<Vec<_>>();
+        assert_eq!(reports.len(), 1);
+        let rows: Value = serde_json::from_str(reports[0].split_once(": ").unwrap().1).unwrap();
+        assert_eq!(
+            rows,
+            json!([{
+                "thread":"inspect","agent":"explore","status":"completed","summary":"joined finding"
+            }])
+        );
     }
 
     #[tokio::test]
@@ -6931,7 +7145,13 @@ mod background_explore {
             .filter(|s| s.starts_with("Background agent results"))
             .collect::<Vec<_>>();
         assert_eq!(reports.len(), 1);
-        assert!(reports[0].contains("inspect") && reports[0].contains("failed"));
+        let rows: Value = serde_json::from_str(reports[0].split_once(": ").unwrap().1).unwrap();
+        assert_eq!(
+            rows,
+            json!([{
+                "thread":"inspect","agent":"explore","status":"cancelled","summary":"Subagent cancelled"
+            }])
+        );
     }
 
     #[tokio::test]

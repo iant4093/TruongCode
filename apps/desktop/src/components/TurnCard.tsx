@@ -60,7 +60,8 @@ import {
   type QuoteDraft,
 } from '../lib/messageQuotes';
 import { quoteMessageZone, resolveQuoteSelection } from '../lib/messageQuotesDom';
-import type { ReasoningBlock as Reasoning, ToolStepView, TurnRequest, TurnView } from '../lib/ledger';
+import type { ReasoningBlock as Reasoning, TextBlock, ToolStepView, TurnRequest, TurnView } from '../lib/ledger';
+import type { ImageDocument } from '../lib/markdownImage';
 import type { DraftAction } from '../lib/requestDraft';
 import { turnCopyText, turnFeed } from '../lib/ledger';
 import { COMPACT, presentTimeline, type TimelineDetail } from '../lib/timelineDetail';
@@ -478,6 +479,25 @@ function TurnCardImpl({
     streaming && lastFeedItem?.kind === 'block' && lastFeedItem.block.kind === 'text'
       ? lastFeedItem.block.id
       : null;
+  // Reply paths, including those in imported history, are untrusted hints
+  // relative to the currently displayed workspace. Never infer an origin
+  // from the contents of the prompt, a tool result or a local file URL.
+  const pictures = useMemo(() => {
+    const scope = navigation?.pictures;
+    if (!scope || !navigation?.sessionId || !navigation.workspace || !turn.request || turn.status !== 'completed') return;
+    const documents = new Map<TextBlock, ImageDocument>();
+    for (const block of turn.blocks) {
+      if (block.kind !== 'text' || !block.messageId || !block.text.includes('![')) continue;
+      documents.set(block, {
+        workspace: navigation.workspace, path: null, budget: scope.budget,
+        current: anchor => !!anchor && scope.current(turn, block, anchor),
+        open(path, anchor) {
+          if (scope.current(turn, block, anchor)) navigation.open({ kind: 'file', path }, anchor);
+        },
+      });
+    }
+    return documents;
+  }, [turn, navigation]);
   // Response-level copy: assistant prose only (reasoning, compaction summaries
   // and tool output stay out). No text → the action is not rendered.
   // Join potentially large blocks only on a user action.
@@ -871,6 +891,7 @@ function TurnCardImpl({
                     <StreamingText
                       key={item.block.id}
                       streaming={item.block.id === streamingTailId}
+                      imageDocument={pictures?.get(item.block)}
                       math={turn.status === 'completed'}
                       run={liveRun(item.block)}
                       findMessageId={revealPrompts ? item.block.messageId : undefined}

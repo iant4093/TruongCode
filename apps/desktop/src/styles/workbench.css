@@ -17406,6 +17406,49 @@ button.file-viewer-ln[aria-pressed="true"] {
   user-select: text;
 }
 
+/* Display the resolved path before loading. UI labels stay outside copied
+   text, heading slugs and the file's Find/quote ranges. */
+.md-body .md-picture {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 3px;
+  vertical-align: middle;
+  max-width: 100%;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.md-picture .md-picture-action {
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  padding: 5px 8px;
+  border-color: var(--border);
+  white-space: normal;
+  text-align: start;
+}
+
+.md-picture-action[aria-disabled] { cursor: wait; opacity: .75; }
+.md-picture[data-loaded] .md-picture-action { cursor: zoom-in; }
+.md-picture-action img {
+  object-fit: contain;
+  max-height: clamp(88px, calc(100dvh / var(--ui-zoom, 1) - 345px), 400px);
+}
+.md-picture .md-picture-hide { flex: none; }
+.md-picture-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.md-picture-label svg { flex: none; }
+.md-picture-label span { flex: none; max-width: min(10em, max(7em, 45%)); color: var(--text-primary); }
+.md-picture-label bdi { min-width: 0; color: var(--text-secondary); }
+.md-picture-alt { overflow-wrap: anywhere; }
+:is(.md-picture-alt, .md-picture-label) [data-label]::before { content: attr(data-label); }
+.md-picture button:focus-visible { outline: 2px solid var(--text-primary); outline-offset: 2px; }
+
 .file-preview-markdown :is(h1,h2,h3,h4,h5,h6)[tabindex='-1']:focus-visible,
 .file-preview-markdown:focus-visible {
   outline: 1px solid var(--border-strong);

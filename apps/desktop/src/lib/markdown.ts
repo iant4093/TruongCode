@@ -42,6 +42,10 @@ export interface MarkdownOptions {
   previewLinks?: boolean;
   /** Only the file reader can resolve inline code against a live document. */
   previewCode?: (text: string) => string | null;
+  /** Document-relative pictures become inert, numbered slots in file previews. */
+  previewImage?: (href: string, alt: string) => number | null;
+  /** The active workbench can offer named workspace files in complete replies. */
+  replyImage?: (href: string, alt: string) => number | null;
   /** A split document shares one link budget across all diagram segments. */
   inlineFiles?: ReturnType<typeof inlineFileBudget>;
   /** Opt-in collection for complete prose or files. The sanitized HTML
@@ -399,8 +403,16 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
         if (!href) {
           return escapeHtml(text ?? '');
         }
-        const titleAttr = title && !(options.previewLinks && linkDepth) ? ` title="${escapeHtml(title)}"` : '';
-        return `<img src="${escapeHtml(href)}" alt="${escapeHtml(text ?? '')}"${titleAttr} loading="lazy">`;
+        // Authored image URLs must never reach the WebView, even briefly
+        // during sanitization. Linked images keep their parent destination.
+        const add = options.previewLinks ? options.previewImage : options.workspace ? options.replyImage : undefined;
+        const index = !linkDepth ? add?.(href, text ?? '') : null;
+        if (index != null) return '<span data-md-picture="' + index + '" data-quote-ignore></span>';
+        const titleAttr = title && !options.workspace && !(options.previewLinks && linkDepth)
+          ? ` title="${escapeHtml(title)}"` : '';
+        const alt = escapeHtml(text || 'Image');
+        return `<span class="md-picture-alt" data-quote-ignore${titleAttr}>` +
+          `<img class="sr-only" alt="${alt}"><span aria-hidden="true" data-label="${alt}"></span></span>`;
       },
     },
   });

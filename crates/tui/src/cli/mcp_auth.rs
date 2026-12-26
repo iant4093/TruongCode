@@ -121,7 +121,7 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
     );
     let auth = tokio::select! {
         result = flow.run() => result?,
-        _ = tokio::signal::ctrl_c() => {
+        Ok(()) = crate::runtime::interrupt::wait() => {
             eprintln!("OAuth sign-in cancelled; no tokens were stored.");
             return Ok(EXIT_CANCELLED);
         }

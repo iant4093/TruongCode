@@ -49,7 +49,8 @@ impl AgentRunner {
             return;
         };
         let b = checkpoint.boundary;
-        if b.session_id != config.session_id
+        if b.id.is_nil()
+            || b.session_id != config.session_id
             || history
                 .iter()
                 .any(|row| row.id == b.id || row.session_id != b.session_id)
@@ -98,8 +99,8 @@ impl AgentRunner {
     pub(super) async fn compact_natively(
         &self,
         history: &mut Vec<Message>,
-        prefix: &[Message],
-        cutoff: Uuid,
+        projection: Option<&[Message]>,
+        split: usize,
         compactor: &dyn NativeCompactor,
     ) -> CompactionAttempt {
         let config = self.config();
@@ -114,6 +115,12 @@ impl AgentRunner {
                 "This store cannot save a private context window. No request was sent.".into(),
             );
         }
+        let Some(prefix) = projection.unwrap_or(history).get(..split) else {
+            return CompactionAttempt::NothingToCompact;
+        };
+        let Some(cutoff) = prefix.last().map(|row| row.id) else {
+            return CompactionAttempt::NothingToCompact;
+        };
         let rows = history
             .iter()
             .filter(|row| !view::native_row(row))
@@ -202,16 +209,16 @@ impl AgentRunner {
                     .into(),
             );
         }
-        history.retain(|row| !view::native_row(row));
-        let todos = self
-            .latest_todos()
-            .filter(|rows| self.tasks.guard().safe(rows));
-        let message = marker(checkpoint, todos.as_deref().unwrap_or_default());
         let label = if reductions.reduced() {
             super::reduce::NOTICE
         } else {
             LABEL
         };
+        history.retain(|row| !view::native_row(row));
+        let todos = self
+            .latest_todos()
+            .filter(|rows| self.tasks.guard().safe(rows));
+        let message = marker(checkpoint, todos.as_deref().unwrap_or_default());
         self.publish_compaction(history, message, label.into(), cutoff, todos)
     }
 }

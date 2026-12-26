@@ -1207,7 +1207,9 @@ fn convert_message(
                 kind: "function",
                 function: WireFunctionCall {
                     name: name.clone(),
-                    arguments: if signatures.is_some() && arguments.is_null() {
+                    // The canonical no-argument sentinel is null. Both Chat
+                    // and Responses expect a JSON-encoded argument object.
+                    arguments: if arguments.is_null() {
                         "{}".to_owned()
                     } else {
                         arguments.to_string()
@@ -1877,6 +1879,33 @@ impl ResponseState {
             // Usage-only chunks carry an empty `choices` array.
             return;
         };
+        // A late identity conflict can invalidate an entire frame after
+        // its text or an earlier parallel call was queued. Preserve earlier
+        // frames and accounting, including the charge observed above.
+        let start = self.queue.len();
+        self.handle_choice(choice);
+        let unfinished = !self.refused
+            && self.finish_reason.as_deref().is_some_and(|reason| {
+                matches!(crate::interruption(reason), Ok(None)) && self.unbound_tool().is_some()
+            });
+        if self.terminal || self.malformed_tool_delta || unfinished {
+            let pending = self.queue.split_off(start);
+            self.queue.extend(pending.into_iter().filter(|item| {
+                matches!(
+                    item,
+                    Err(_) | Ok(StreamChunk::Usage(_) | StreamChunk::ProviderCharge { .. })
+                )
+            }));
+        }
+    }
+
+    fn unbound_tool(&self) -> Option<u64> {
+        self.tools.iter().find_map(|(slot, call)| {
+            (call.started_call_id.is_none() && call.has_payload()).then_some(slot.wire)
+        })
+    }
+
+    fn handle_choice(&mut self, choice: &serde_json::Map<String, Value>) {
         // Account for trailing usage even after a failure, but do not add
         // content or accept a new tool after a terminal marker.
         if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
@@ -2292,16 +2321,10 @@ impl ResponseState {
             Some("length" | "content_filter" | "refusal")
         );
         if !truncated {
-            if let Some((index, _)) = self
-                .tools
-                .iter()
-                .find(|(_, call)| call.started_call_id.is_none() && call.has_payload())
-            {
-                let message = format!(
-                    "tool call at index {} ended before its id and name were received",
-                    index.wire
-                );
-                self.fail_stream(message);
+            if let Some(index) = self.unbound_tool() {
+                self.fail_stream(format!(
+                    "tool call at index {index} ended before its id and name were received"
+                ));
                 return;
             }
         }
