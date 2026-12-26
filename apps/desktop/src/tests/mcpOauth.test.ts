@@ -94,7 +94,7 @@ beforeEach(() => {
 });
 
 describe('MCP OAuth IPC wrappers', () => {
-  it('invokes the documented commands with {server} and returns the auth status', async () => {
+  it('invokes the documented commands with the server and reviewed revision and returns the auth status', async () => {
     vi.mocked(invoke)
       .mockResolvedValueOnce({ auth: 'needs_auth', auth_message: 'Sign in required.' })
       .mockResolvedValueOnce({ auth: 'pending', auth_message: 'Waiting for browser…' })
@@ -105,27 +105,27 @@ describe('MCP OAuth IPC wrappers', () => {
       auth: 'needs_auth',
       auth_message: 'Sign in required.',
     });
-    await expect(startMcpOAuth('remote')).resolves.toEqual({
+    await expect(startMcpOAuth('remote', 'a'.repeat(32))).resolves.toEqual({
       auth: 'pending',
       auth_message: 'Waiting for browser…',
     });
-    await expect(signOutMcp('remote')).resolves.toEqual(
+    await expect(signOutMcp('remote', 'a'.repeat(32))).resolves.toEqual(
       overview([httpServer({ auth: 'needs_auth' })]),
     );
-    await expect(retryMcpAuth('remote')).resolves.toEqual({
+    await expect(retryMcpAuth('remote', 'a'.repeat(32))).resolves.toEqual({
       auth: 'authorized',
       auth_message: null,
     });
 
     expect(invoke).toHaveBeenNthCalledWith(1, 'mcp_auth_status', { server: 'remote' });
-    expect(invoke).toHaveBeenNthCalledWith(2, 'start_mcp_oauth', { server: 'remote' });
-    expect(invoke).toHaveBeenNthCalledWith(3, 'sign_out_mcp', { server: 'remote' });
-    expect(invoke).toHaveBeenNthCalledWith(4, 'retry_mcp_auth', { server: 'remote' });
+    expect(invoke).toHaveBeenNthCalledWith(2, 'start_mcp_oauth', { server: 'remote', revision: 'a'.repeat(32) });
+    expect(invoke).toHaveBeenNthCalledWith(3, 'sign_out_mcp', { server: 'remote', revision: 'a'.repeat(32) });
+    expect(invoke).toHaveBeenNthCalledWith(4, 'retry_mcp_auth', { server: 'remote', revision: 'a'.repeat(32) });
   });
 
   it('propagates clean host errors without inventing a status', async () => {
     vi.mocked(invoke).mockRejectedValueOnce('OAuth is disabled for MCP server `remote`.');
-    await expect(startMcpOAuth('remote')).rejects.toBe(
+    await expect(startMcpOAuth('remote', 'a'.repeat(32))).rejects.toBe(
       'OAuth is disabled for MCP server `remote`.',
     );
   });

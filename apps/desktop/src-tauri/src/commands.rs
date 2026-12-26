@@ -1148,33 +1148,57 @@ pub async fn mcp_auth_status(
 /// browser); completion/error arrives as the `mcp-auth-changed` event and in
 /// `get_settings_overview`.
 #[tauri::command]
-pub async fn start_mcp_oauth(
+pub async fn start_mcp_oauth<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     state: State<'_, Arc<AppRuntime>>,
     server: String,
+    revision: Option<String>,
 ) -> Result<McpAuthStatusDto, String> {
-    state.inner().start_mcp_oauth(&server).await
+    if webview.label() != "main" || webview.window().label() != "main" {
+        return Err(crate::app::mcp_auth_review::CHANGED.into());
+    }
+    state
+        .inner()
+        .reviewed_mcp_oauth(&server, revision.as_deref(), false)
+        .await
 }
 
 /// T67: sign out of one remote MCP server (deletes its stored OAuth tokens and
 /// client registration, rebuilds the runtime so its tools disappear) and
 /// resolves with the refreshed overview.
 #[tauri::command]
-pub async fn sign_out_mcp(
+pub async fn sign_out_mcp<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     state: State<'_, Arc<AppRuntime>>,
     server: String,
+    revision: Option<String>,
 ) -> Result<SettingsOverview, String> {
-    state.inner().sign_out_mcp(&server).await
+    if webview.label() != "main" || webview.window().label() != "main" {
+        return Err(crate::app::mcp_auth_review::CHANGED.into());
+    }
+    state
+        .inner()
+        .sign_out_mcp(&server, revision.as_deref())
+        .await
 }
 
 /// T67: retry a failed sign-in or reconnect an already-authorized remote MCP
 /// server; returns the current auth status. With no stored tokens this starts
 /// a fresh sign-in (same as `start_mcp_oauth`).
 #[tauri::command]
-pub async fn retry_mcp_auth(
+pub async fn retry_mcp_auth<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     state: State<'_, Arc<AppRuntime>>,
     server: String,
+    revision: Option<String>,
 ) -> Result<McpAuthStatusDto, String> {
-    state.inner().retry_mcp_auth(&server).await
+    if webview.label() != "main" || webview.window().label() != "main" {
+        return Err(crate::app::mcp_auth_review::CHANGED.into());
+    }
+    state
+        .inner()
+        .reviewed_mcp_oauth(&server, revision.as_deref(), true)
+        .await
 }
 
 /// Preview an explicit OpenCode `opencode.json`/`.jsonc` MCP import (T29):

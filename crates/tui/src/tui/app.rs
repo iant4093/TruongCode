@@ -341,7 +341,9 @@ impl QuestionScreen {
 }
 
 mod background_pointer;
+pub(in crate::tui) mod composer_pointer;
 pub(in crate::tui) mod paste_pointer;
+mod permission_pointer;
 mod session_pointer;
 pub(in crate::tui) mod skill_pointer;
 pub(in crate::tui) mod slash_pointer;
@@ -1201,6 +1203,7 @@ impl Host {
             || self.state.picker_barrier
             || self.state.tabs.button_barrier
             || self.state.clipboard_barrier
+            || self.state.awaiting_drag_highlight()
             || self.state.current_saved_search().is_some_and(|menu| {
                 !menu.painted && !menu.detail && menu.pending.is_none() && !menu.query.is_empty()
             })
@@ -1415,6 +1418,7 @@ impl Host {
                     self.paste_pointer = None;
                     self.prompt_wheel = None;
                     self.state.composer_targets = None;
+                    self.state.composer_pointer = None;
                     self.state.completion_labels = None;
                     self.completion_pointer = Default::default();
                     self.state.latest_pointer = None;
@@ -1741,6 +1745,7 @@ impl Host {
                                         || self.background_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.queue_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.paste_pointer.as_ref().is_some_and(|target| target.screen!=size)
+                                        || self.state.composer_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.prompt_wheel.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.state.latest_pointer.as_ref().is_some_and(|target|target.screen!=size)
                                         || self.state.directory_pointer.as_ref().is_some_and(|target|target.screen!=size)
@@ -1749,6 +1754,7 @@ impl Host {
                                         self.background_pointer=None;
                                         self.queue_pointer=None;
                                         self.paste_pointer=None;
+                                        self.state.composer_pointer=None;
                                         self.prompt_wheel=None;
                                         self.state.latest_pointer=None;
                                         self.state.directory_pointer=None;
@@ -1767,6 +1773,7 @@ impl Host {
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
                                 self.paste_pointer=None;
+                                self.state.composer_pointer=None;
                                 self.prompt_wheel=None;
                                 self.state.latest_pointer=None;
                                 self.state.directory_pointer=None;
@@ -1785,6 +1792,7 @@ impl Host {
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
                                 self.paste_pointer=None;
+                                self.state.composer_pointer=None;
                                 self.prompt_wheel=None;
                                 self.state.latest_pointer=None;
                                 self.state.directory_pointer=None;
@@ -2366,8 +2374,12 @@ impl Host {
         } else {
             self.refresh_pip(Instant::now(), false)
         };
+        let highlighted = self.state.has_drag_highlight();
         let dirty = self.handle_chat_event(event, windows).await;
-        self.refresh_pip(Instant::now(), false) || retired || dirty
+        self.refresh_pip(Instant::now(), false)
+            || retired
+            || dirty
+            || (highlighted && !self.state.has_drag_highlight())
     }
 
     async fn handle_chat_event(&mut self, event: Event, windows: bool) -> bool {
@@ -2384,6 +2396,7 @@ impl Host {
         let tab_picker = self.state.tabs.picker.take();
         let queue = self.queue_pointer.take();
         let paste = self.paste_pointer.take();
+        let composer = self.state.composer_pointer.take();
         let prompt_wheel = self.prompt_wheel.take();
         let completion_press = self.completion_pointer.take_press();
         let skill_press = self
@@ -2397,6 +2410,11 @@ impl Host {
         ) {
             self.completion_pointer.invalidate();
         }
+        let permission_press = self
+            .state
+            .permission_view
+            .as_mut()
+            .and_then(|view| view.press.take());
         let directory_press = self
             .state
             .directory_pointer
@@ -3079,6 +3097,16 @@ impl Host {
                     }
                 }
                 if !blocked && !wheel && !selected {
+                    if let Some(target) = composer {
+                        if self
+                            .composer_drag(target, mouse, super::clipboard::send_reviewed)
+                            .await
+                        {
+                            self.state.tab_pointer.clear();
+                            self.state.scrollbar_input = None;
+                            return true;
+                        }
+                    }
                     if paste.is_some_and(|target| self.paste_click(target, mouse)) {
                         self.state.tab_pointer.clear();
                         self.state.scrollbar_input = None;
@@ -3170,8 +3198,11 @@ impl Host {
                     return true;
                 }
                 if self.state.pending_permission.is_some() {
-                    if blocked || !self.state.view.mouse_capture || !wheel {
+                    if blocked || selected || !self.state.view.mouse_capture {
                         return false;
+                    }
+                    if !wheel {
+                        return Box::pin(self.permission_click(mouse, permission_press)).await;
                     }
                     self.state.handle_mouse(mouse.kind);
                     return true;
@@ -6878,6 +6909,7 @@ mod tests {
     mod open_chat;
     mod palette;
     mod paste_pointer;
+    mod permission_pointer;
     mod permission_view;
     mod pins;
     mod queue;

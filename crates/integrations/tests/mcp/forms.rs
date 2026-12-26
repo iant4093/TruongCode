@@ -48,6 +48,19 @@ pub(super) fn reply(params: &Value) -> Value {
     if mode == 3 {
         result["inputRequests"]["invisible"] = json!({"method":"elicitation/create","params":{"mode":"url","url":"https://site.invalid"}});
     }
+    match mode {
+        4 => result["inputRequests"] = json!({"bad":{"method":"elicitation/create","params":null}}),
+        5 => {
+            result["inputRequests"] = json!({"link":{"method":"elicitation/create","params":{"mode":"url","url":"https://site.invalid"}}})
+        }
+        6 => result["inputRequests"] = json!({"query":{"method":"roots/list"}}),
+        7 => {
+            result["inputRequests"] =
+                json!({"other":{"method":"unknown","params":{"method":"elicitation/create"}}})
+        }
+        8 => result["inputRequests"] = json!([null, {"method":"elicitation/create"}]),
+        _ => {}
+    }
     result
 }
 
@@ -380,5 +393,93 @@ async fn unanswered_form_has_a_separate_hard_deadline_and_does_not_replay() {
     assert!(broker.dropped.is_cancelled());
     assert_eq!(mock.recorded().len(), 3);
     manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[derive(Default)]
+struct Observer(Mutex<Vec<Uuid>>);
+
+#[async_trait]
+impl McpFormHandler for Observer {
+    fn accepts_forms(&self) -> bool {
+        false
+    }
+    fn input_rejected(&self, owner: Uuid) {
+        self.0.lock().unwrap().push(owner);
+    }
+    async fn ask(&self, _: Uuid, _: &str, _: Arc<McpForm>) -> McpFormOutcome {
+        panic!("the headless host must never receive form contents")
+    }
+}
+
+#[tokio::test]
+async fn observing_rejected_input_is_local_to_the_authorized_call_and_never_resumes_it() {
+    let mock = HttpMock::stateless(None).await;
+    let temp = TempDir::new().unwrap();
+    for (mut config, protocol, name) in [
+        (
+            stdio_config("calendar", "modern", None),
+            McpProtocol::Modern,
+            "calendar_ping",
+        ),
+        (
+            mock.config("calendar"),
+            McpProtocol::Modern,
+            "calendar_ping",
+        ),
+        (
+            stdio_config("calendar", "legacy_form", None),
+            McpProtocol::Legacy,
+            "calendar_echo",
+        ),
+    ] {
+        let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+        config.protocol = Some(protocol);
+        manager.connect(&config).await.unwrap();
+        let observer = Arc::new(Observer::default());
+        let watched = find_tool(&manager.tools_with_form_handler(observer.clone()), name);
+        let other = find_tool(&manager.tools(), name);
+        let (mut ctx, permissions) = allowing_context(&temp);
+        permissions.set_decision(PermissionDecision::Deny);
+        assert!(matches!(
+            watched.execute(args(1), &ctx).await,
+            Err(ToolError::PermissionDenied { .. })
+        ));
+        permissions.set_decision(PermissionDecision::Allow);
+        assert!(other.execute(args(1), &ctx).await.is_err());
+        assert!(observer.0.lock().unwrap().is_empty());
+
+        let mut rejected = Vec::new();
+        for mode in [1, 3, 4, 5, 6, 7, 8] {
+            ctx.session_id = Uuid::new_v4();
+            let error = watched
+                .execute(args(mode), &ctx)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("unsupported additional interaction"),
+                "{error}"
+            );
+            assert!(!error.contains(STATE) && !error.contains("site.invalid"));
+            if !matches!(mode, 6 | 7) {
+                rejected.push(ctx.session_id);
+            }
+            assert_eq!(*observer.0.lock().unwrap(), rejected);
+        }
+        manager.shutdown().await;
+    }
+    let recorded = mock.recorded();
+    let calls = recorded
+        .iter()
+        .filter(|r| r.rpc_method() == Some("tools/call"))
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 8);
+    for sent in &recorded {
+        let params = &sent.body["params"];
+        assert!(params["_meta"][CAPS].get("elicitation").is_none());
+        assert!(params.get("inputResponses").is_none() && params.get("requestState").is_none());
+        assert!(!sent.body.to_string().contains(STATE));
+    }
     mock.stop().await;
 }

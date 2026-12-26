@@ -1,7 +1,7 @@
 //! A click may open one folded range in the private composer. A wheel
 //! moves its caret. Neither target retains text or issues a command.
 
-use super::{Guard, Host};
+use super::{composer_pointer::Grid, Guard, Host};
 use crate::tui::{state::AppState, tabs::Identity};
 use crossterm::event::{
     MouseButton::Left,
@@ -23,7 +23,7 @@ pub(in crate::tui) struct Labels {
     pressed: Option<(u16, u16)>,
 }
 
-fn eligible(state: &AppState) -> bool {
+pub(super) fn eligible(state: &AppState) -> bool {
     state.view.mouse_capture
         && state.overlay.is_none()
         && state.prompt_available()
@@ -69,6 +69,7 @@ impl Labels {
 pub(in crate::tui) struct Targets {
     paste: Option<Labels>,
     wheel: Option<Wheel>,
+    grid: Option<Grid>,
 }
 
 impl Targets {
@@ -77,6 +78,7 @@ impl Targets {
         area: Rect,
         multiline: bool,
         paste: Option<Labels>,
+        grid: Option<Grid>,
     ) -> Option<Box<Self>> {
         let wheel =
             if multiline && eligible(state) && state.composer_width == usize::from(area.width) {
@@ -91,7 +93,8 @@ impl Targets {
             } else {
                 None
             };
-        (paste.is_some() || wheel.is_some()).then(|| Box::new(Self { paste, wheel }))
+        (paste.is_some() || wheel.is_some() || grid.is_some())
+            .then(|| Box::new(Self { paste, wheel, grid }))
     }
 }
 
@@ -117,10 +120,11 @@ impl Wheel {
     }
 }
 
-pub(super) struct Pointer<T = Labels> {
+#[derive(Debug)]
+pub(in crate::tui) struct Pointer<T = Labels> {
     pub(super) screen: Size,
-    labels: T,
-    tab: Identity,
+    pub(super) labels: T,
+    pub(super) tab: Identity,
     owner: Weak<()>,
     sequence: u64,
     job: Option<u64>,
@@ -128,7 +132,7 @@ pub(super) struct Pointer<T = Labels> {
 }
 
 impl<T> Pointer<T> {
-    fn bind(host: &Host, screen: Size, labels: T) -> Option<Box<Self>> {
+    pub(super) fn bind(host: &Host, screen: Size, labels: T) -> Option<Box<Self>> {
         let tab = host.state.tabs.find(host.session_id)?;
         let pointer = Self {
             screen,
@@ -142,7 +146,7 @@ impl<T> Pointer<T> {
         pointer.current(host).then(|| Box::new(pointer))
     }
 
-    fn current(&self, host: &Host) -> bool {
+    pub(super) fn current(&self, host: &Host) -> bool {
         self.tab.id == host.session_id
             && host.state.session_id == Some(self.tab.id)
             && host
@@ -167,8 +171,10 @@ impl Host {
         let prior = self.paste_pointer.take();
         self.prompt_wheel = None;
         let Some(targets) = self.state.composer_targets.take() else {
+            self.state.composer_pointer = None;
             return;
         };
+        self.paint_composer_grid(screen, targets.grid);
         self.prompt_wheel = targets
             .wheel
             .and_then(|wheel| Pointer::bind(self, screen, wheel));
@@ -219,7 +225,7 @@ impl Host {
         true
     }
 
-    fn wheel_owner(&self, id: uuid::Uuid) -> bool {
+    pub(super) fn wheel_owner(&self, id: uuid::Uuid) -> bool {
         // Recheck the unarchived owner without waiting behind a concurrent
         // write. This interaction never needs history or a model request.
         self.active_agent == self.state.active_agent

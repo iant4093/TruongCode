@@ -45,6 +45,7 @@ fn result(call_id: &str, name: &str) -> CallOutcome {
         recordings: vec![],
         documents: vec![],
         cancelled: false,
+        exit_code: None,
     }
 }
 

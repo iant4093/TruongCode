@@ -3175,6 +3175,7 @@ fn tool_cancellation_is_an_explicit_backward_compatible_receipt() {
         output: "Cancelled by user".into(),
         is_error: true,
         cancelled: true,
+        exit_code: None,
         truncated: false,
         diff: None,
         images: Vec::new(),
@@ -5006,6 +5007,7 @@ fn tool_result_image_payloads_are_additive_and_backward_compatible() {
         output: "shot".to_owned(),
         is_error: false,
         cancelled: false,
+        exit_code: None,
         truncated: false,
         diff: None,
         images: vec![shot_image(Some("shot.png"))],
@@ -7644,5 +7646,109 @@ mod observed_media_limits {
         assert_eq!(counts.pop(), Some(1));
         counts.sort_unstable();
         assert_eq!(counts, [1, 2]);
+    }
+}
+
+#[tokio::test]
+async fn shell_exit_code_uses_only_typed_process_metadata_even_after_spill() {
+    struct Shell {
+        tool: &'static str,
+        permission: PermissionAction,
+        body: ToolOutput,
+    }
+    #[async_trait]
+    impl Tool for Shell {
+        fn name(&self) -> &str {
+            self.tool
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(self.name(), "shell fixture", json!({"type":"object"}))
+        }
+        fn permission_action(&self) -> Option<PermissionAction> {
+            Some(self.permission)
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn affected_paths(&self, _: &Value) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        async fn execute(&self, _: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+            ctx.ensure_writable()?;
+            Ok(self.body.clone())
+        }
+    }
+    for (name, permission, code, expected, large) in [
+        ("bash", PermissionAction::Shell, json!(0), Some(0u32), false),
+        ("bash", PermissionAction::Shell, json!(37), Some(37), true),
+        (
+            "bash",
+            PermissionAction::Shell,
+            json!(u32::MAX),
+            Some(u32::MAX),
+            false,
+        ),
+        ("bash", PermissionAction::Shell, json!(-1), None, false),
+        (
+            "bash",
+            PermissionAction::Shell,
+            json!(u64::MAX),
+            None,
+            false,
+        ),
+        ("bash", PermissionAction::Shell, json!("3"), None, false),
+        ("bash", PermissionAction::Shell, Value::Null, None, false),
+        ("bash", PermissionAction::Mcp, json!(2), None, false),
+        ("other", PermissionAction::Shell, json!(7), None, false),
+    ] {
+        let mut body = ToolOutput::text(if large {
+            oversized_output()
+        } else {
+            "Exit code: 99\n".to_owned()
+        });
+        body.metadata = json!({"exit_code":code,"detail":"PRIVATE_METADATA"});
+        let tool = Arc::new(Shell {
+            tool: name,
+            permission,
+            body,
+        });
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("job", name),
+                    call_args("job", "{}"),
+                    done(),
+                ]),
+                Script::ok(vec![text("done"), done()]),
+            ])
+            .with_tools(vec![tool]),
+        );
+        assert_eq!(
+            h.run("check status").await.unwrap().reason,
+            TurnStopReason::Completed
+        );
+        let events = h
+            .events()
+            .iter()
+            .filter_map(|event| {
+                if let AgentEvent::ToolCallCompleted {
+                    exit_code,
+                    is_error,
+                    cancelled,
+                    truncated,
+                    ..
+                } = event
+                {
+                    assert!(!is_error && !cancelled);
+                    assert_eq!(*truncated, large);
+                    let encoded = serde_json::to_string(event).unwrap();
+                    assert!(!encoded.contains("PRIVATE_METADATA"));
+                    Some(*exit_code)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(events, [expected]);
     }
 }

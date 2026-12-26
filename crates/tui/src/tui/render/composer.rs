@@ -4,7 +4,7 @@ use super::{
     AppState, ComposerTargets, Frame, Line, Paragraph, Position, Rect, Span, Style, Theme,
     MAX_COMPOSER_ROWS,
 };
-use crate::tui::app::paste_pointer::Labels as PasteLabels;
+use crate::tui::app::{composer_pointer::Grid, paste_pointer::Labels as PasteLabels};
 
 pub(super) fn draw(
     frame: &mut Frame,
@@ -20,6 +20,11 @@ pub(super) fn draw(
     let plain = Style::new().fg(theme.text).bg(theme.ink);
     let selected = plain.bg(theme.selection_bg);
     let chars = &layout.preview.chars;
+    let highlight = layout
+        .preview
+        .selected
+        .clone()
+        .or_else(|| focused.then(|| state.drag_preview(area)).flatten());
     let mut lines = Vec::new();
     for row in layout.rows.iter().skip(top).take(visible) {
         let mut spans = Vec::new();
@@ -39,7 +44,7 @@ pub(super) fn draw(
                 spans.push(Span::styled(text, style));
             }
         };
-        if let Some(range) = &layout.preview.selected {
+        if let Some(range) = &highlight {
             let start = range.start.clamp(row.start, row.end);
             let end = range.end.clamp(row.start, row.end);
             push(row.start, start, plain);
@@ -72,7 +77,13 @@ pub(super) fn draw(
         .then(|| PasteLabels::new(state, area))
         .flatten()
     else {
-        return ComposerTargets::painted(state, area, multiline, None);
+        let grid = Grid::painted(
+            frame,
+            state,
+            area,
+            layout.rows.iter().skip(top).take(visible),
+        );
+        return ComposerTargets::painted(state, area, multiline, None, grid);
     };
     // Only complete, single-row labels are actionable. Derive hits from
     // mark ranges and the exact same row layout, never by parsing text.
@@ -120,5 +131,6 @@ pub(super) fn draw(
         area,
         multiline,
         (!labels.rows.is_empty()).then_some(labels),
+        None,
     )
 }

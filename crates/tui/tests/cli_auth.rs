@@ -1012,6 +1012,23 @@ async fn login_and_logout_share_the_key_store_and_never_echo_values() {
 }
 
 #[tokio::test]
+async fn empty_model_id_inventory_writes_zero_bytes_even_without_a_provider_filter() {
+    let env = TestEnv::new();
+    std::fs::write(&env.models_path, "providers = []\nmodels = []\n").unwrap();
+    let empty = env.run_cli(&["models", "--ids"], None, &[]).await;
+    assert_exit(&empty, 0, "empty model catalog");
+    assert!(empty.stdout.is_empty() && empty.stderr.is_empty());
+
+    env.write_models();
+    let filtered = env
+        .run_cli(&["models", "--ids", "--provider", "openai"], None, &[])
+        .await;
+    assert_exit(&filtered, 0, "provider without models");
+    assert!(filtered.stdout.is_empty() && filtered.stderr.is_empty());
+    assert!(!env.auth_path().exists());
+}
+
+#[tokio::test]
 async fn provider_model_inventory_can_print_reusable_ids_offline() {
     let env = TestEnv::new();
     env.write_models();

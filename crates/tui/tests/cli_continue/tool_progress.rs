@@ -1,0 +1,197 @@
+//! Process status belongs to the human progress line. The tool invocation
+//! itself can succeed, giving the model a chance to recover in the same run.
+use super::*;
+
+async fn shell_run(code: u32, spill: bool, format: &[&str]) -> Output {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let spoof = if code == 0 { 23 } else { 0 };
+    let mut body = format!("PRIVATE_REPORT\nExit code: {spoof}\n\u{1b}[31mprivate\u{1b}[0m\n");
+    if spill {
+        body.push_str(&"PRIVATE_BULK\n".repeat(6000));
+    }
+    env.write_workspace_file("private-report.txt", &body);
+    #[cfg(unix)]
+    let script = format!("cat private-report.txt; exit {code}");
+    #[cfg(windows)]
+    let script = format!("type private-report.txt & exit /b {code}");
+    let lines = [
+        tool_use_turn("local_shell", "bash", &json!({"command":script})),
+        text_turn("Reviewed."),
+    ];
+    let server = MockCassetteServer::start(write_cassette(&env, "process-status", &lines)).await;
+    env.write_models(server.base_url());
+    let mut command = temporary_command(&env, &["run", "--ephemeral", "--yes", "check"]);
+    command.args(format);
+    #[cfg(unix)]
+    command.env("TRUONGCODE_SHELL", "sh");
+    let out = run_child(command, "shell status", None).await;
+    assert_exit(&out, 0, "completed parent turn");
+    assert_eq!(server.request_count(), 2);
+    let next = server.recorded_requests()[1].json();
+    let result = next["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == "local_shell")
+        .expect("shell observation");
+    assert_eq!(result["is_error"], false);
+    let receipt = result["content"].as_str().unwrap();
+    assert!(receipt.contains("PRIVATE_REPORT"));
+    assert!(receipt.contains(&format!("Exit code: {spoof}")));
+    if spill {
+        assert!(receipt.contains("output://"));
+    } else {
+        assert!(receipt.trim_end().ends_with(&format!("Exit code: {code}")));
+    }
+    server.shutdown().await;
+    no_run_scratch(&env);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_progress_keeps_the_real_status_on_stderr_without_showing_command_or_body() {
+    for (code, status) in [
+        (0, "tool bash ok (exit code 0)"),
+        (23, "tool bash failed (exit code 23)"),
+    ] {
+        let out = shell_run(code, false, &[]).await;
+        let (stdout, stderr) = (stdout_of(&out), stderr_of(&out));
+        assert!(stdout.contains("Reviewed.") && stdout.contains("| completed | 2 steps |"));
+        assert!(!stdout.contains("tool bash"));
+        let progress: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("tool "))
+            .collect();
+        assert_eq!(progress, ["tool bash started", status]);
+        for private in [
+            "private-report.txt",
+            "PRIVATE_REPORT",
+            "\u{1b}",
+            TEST_API_KEY,
+        ] {
+            assert!(!stdout.contains(private) && !stderr.contains(private));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_progress_survives_output_spill_without_disclosing_a_preview_or_private_handle() {
+    let out = shell_run(7, true, &[]).await;
+    let shown = format!("{}{}", stdout_of(&out), stderr_of(&out));
+    assert_eq!(shown.matches("tool bash failed (exit code 7)").count(), 1);
+    for private in [
+        "PRIVATE_REPORT",
+        "PRIVATE_BULK",
+        "output://",
+        "Exit code: 0",
+    ] {
+        assert!(!shown.contains(private));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_progress_keeps_native_and_compatibility_receipts_separate_from_human_status() {
+    let out = shell_run(23, false, &["--json"]).await;
+    assert!(!stderr_of(&out).contains("tool bash"));
+    let events = parse_events(&stdout_of(&out));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event,AgentEvent::ToolCallCompleted {
+        name, exit_code: Some(23), is_error:false, cancelled:false,..
+    } if name == "bash")));
+    let out = shell_run(23, false, &["--format", "opencode"]).await;
+    assert!(!stderr_of(&out).contains("tool bash"));
+    let rows: Vec<Value> = stdout_of(&out)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let receipt = rows.iter().find(|row| row["type"] == "tool_use").unwrap();
+    assert_eq!(receipt["part"]["state"]["status"], "completed");
+    assert!(!receipt.to_string().contains("exit_code"));
+    assert_eq!(rows.last().unwrap()["type"], "step_finish");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_shell_progress_reports_cancellation_without_a_guessed_process_status() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let lines = [tool_use_turn(
+        "waiting",
+        "bash",
+        &json!({"command":"echo PRIVATE_CANCEL; echo ready > entered; exec sleep 30"}),
+    )];
+    let server = MockCassetteServer::start(write_cassette(&env, "cancel-shell", &lines)).await;
+    env.write_models(server.base_url());
+    let mut cmd = temporary_command(&env, &["run", "--ephemeral", "--yes", "start"]);
+    let child = cmd
+        .env("TRUONGCODE_SHELL", "sh")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !env.workspace.join("entered").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("shell started");
+    let sent = std::process::Command::new("kill")
+        .args(["-INT", &child.id().unwrap().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let out = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_exit(&out, 130, "interrupted shell");
+    let stderr = stderr_of(&out);
+    assert_eq!(stderr.matches("tool bash cancelled").count(), 1);
+    assert!(!stderr.contains("exit code") && !stderr.contains("tool bash failed"));
+    assert!(!stderr.contains("PRIVATE_CANCEL") && !stdout_of(&out).contains("PRIVATE_CANCEL"));
+    assert_eq!(server.request_count(), 1);
+    server.shutdown().await;
+    no_run_scratch(&env);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_invocation_failure_stays_private_and_never_invents_an_exit_code() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let lines = [
+        tool_use_turn(
+            "invalid",
+            "bash",
+            &json!({"command":{"PRIVATE_ARGUMENT": "Exit code: 0"}}),
+        ),
+        text_turn("Handled."),
+    ];
+    let server = MockCassetteServer::start(write_cassette(&env, "invalid-shell", &lines)).await;
+    env.write_models(server.base_url());
+    let command = temporary_command(&env, &["run", "--ephemeral", "--yes", "check"]);
+    let out = run_child(command, "invalid shell arguments", None).await;
+    assert_exit(&out, 0, "recovered after tool failure");
+    assert!(stdout_of(&out).contains("Handled."));
+    let stderr = stderr_of(&out);
+    let progress: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("tool "))
+        .collect();
+    assert_eq!(progress, ["tool bash started", "tool bash failed"]);
+    assert!(!stderr.contains("PRIVATE_ARGUMENT") && !stderr.contains("Exit code:"));
+    assert_eq!(server.request_count(), 2);
+    let next = server.recorded_requests()[1].json();
+    assert!(next["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .any(|block| block["tool_use_id"] == "invalid" && block["is_error"] == true));
+    server.shutdown().await;
+    no_run_scratch(&env);
+}

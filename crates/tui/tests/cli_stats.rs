@@ -1517,3 +1517,55 @@ fn stats_tool_notices_distinguish_empty_history_from_unfinished_calls() {
         assert!(!shown.contains("PRIVATE_"));
     }
 }
+
+#[test]
+fn seven_day_stats_start_at_midnight_six_days_ago_and_include_the_current_millisecond() {
+    use opencode_tui::cli::stats::window;
+    use opencode_tui::runtime::session_date_range;
+
+    const DAY: i64 = 86_400_000;
+    // 2024-03-01 00:00 UTC. Exercise both sides of midnight without
+    // changing the test process clock or assuming the day never rolls over.
+    let midnight = 1_709_251_200_000_i64;
+    for now in [midnight - 1, midnight, midnight + 1] {
+        let first = if now < midnight {
+            midnight - 7 * DAY
+        } else {
+            midnight - 6 * DAY
+        };
+        assert_eq!(window(Some(7), None, false, now), (first, now + 1));
+    }
+
+    let lab = Lab::new();
+    let args = ["--days", "7"];
+    let before = now_millis();
+    let data = lab.json_in(&args, Some("UTC"));
+    let sampled = data["to_ms_exclusive"].as_i64().unwrap() - 1;
+    assert!((before..=now_millis()).contains(&sampled));
+    assert_eq!(data["from_ms"], (sampled.div_euclid(DAY) - 6) * DAY);
+
+    let before = now_millis();
+    let result = lab.run_in(&args, Some("UTC"));
+    let after = now_millis();
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{result:?}"
+    );
+    let text = String::from_utf8(result.stdout).unwrap();
+    let (start, end) = text
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("Usage · current workspace · ")
+        .unwrap()
+        .strip_suffix(" UTC")
+        .unwrap()
+        .split_once(" to ")
+        .unwrap();
+    let shown = session_date_range(Some(start), Some(end)).unwrap();
+    let first = shown.since.unwrap();
+    let last = shown.until.unwrap();
+    assert_eq!(last - first + 1, 7 * DAY);
+    assert!(last >= before && last - DAY < after);
+    assert!(!database_path(&lab.paths).exists());
+}

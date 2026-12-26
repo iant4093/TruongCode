@@ -503,6 +503,7 @@ async fn only_an_exact_live_pair_can_authorize_full_output() {
             output: lines(),
             is_error: true,
             cancelled: false,
+            exit_code: None,
             truncated: false,
             diff: None,
             images: vec![],

@@ -736,6 +736,64 @@ async fn mini_startup_preferences_only_apply_to_future_launches() {
 }
 
 #[test]
+fn reference_links_follow_the_current_reply_in_tables_find_and_source_mode() {
+    use crate::tui::{find, theme::Theme};
+    use ratatui::style::Modifier;
+    let prose="Two spots by the lake:\n\n| Spot | Why |\n| --- | --- |\n| Harbor | [nearby café][cafes] |\n| Pier | [forecast][weather] |\n\nTry the [nearby café][cafes] first.";
+    let answer = format!(
+        "{prose}\n\n[cafes]: https://example.com/cafes\n[weather]: https://example.com/weather"
+    );
+    for mini in [false, true] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.mini_replay = mini.then_some(10);
+        let id = Uuid::new_v4();
+        state.transcript.push(TranscriptEntry::Assistant {
+            message_id: id,
+            text: format!("{prose}\n\n[cafes]: https://"),
+        });
+        state.stream_assistant = Some(id);
+        state.busy = true;
+        let first = rendered_screen(&state);
+        assert!(first.contains("[nearby café][cafes]"), "{first}");
+        state.transcript[0] = TranscriptEntry::Assistant {
+            message_id: id,
+            text: answer.clone(),
+        };
+        let screen = rendered_screen(&state);
+        assert_eq!(
+            screen
+                .matches("nearby café (https://example.com/cafes)")
+                .count(),
+            2,
+            "{screen}"
+        );
+        assert!(screen.contains("forecast (https://example.com/weather)"));
+        assert!(!screen.contains("[cafes]") && !screen.contains("[weather]"));
+        state.stream_assistant = None;
+        state.busy = false;
+        let (rows, cards) = render::transcript_lines(&state, 120, &Theme::default());
+        assert!(cards.is_empty());
+        let labels = rows.iter().flat_map(|row| &row.spans).filter(|s| {
+            s.content == "nearby café" && s.style.add_modifier.contains(Modifier::UNDERLINED)
+        });
+        assert_eq!(labels.count(), 2);
+        let hits = find::search(&state, false, "https://example.com/cafes", 120);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].count, 2);
+        assert!(find::search(&state, false, "[cafes]", 120).is_empty());
+        state.view.markdown_source = true;
+        let screen = rendered_screen(&state);
+        assert!(screen.contains("[cafes]: https://example.com/cafes"));
+        assert_eq!(screen.matches("[nearby café][cafes]").count(), 2);
+        assert_eq!(find::search(&state, false, "[cafes]", 120)[0].count, 3);
+        assert!(
+            matches!(&state.transcript[0],TranscriptEntry::Assistant {text,..} if text==&answer)
+        );
+    }
+}
+
+#[test]
 fn reasoning_markdown_styles_only_visible_thoughts_and_keeps_the_source_private() {
     use crate::tui::{find, theme::Theme};
     use ratatui::style::Modifier;

@@ -7859,6 +7859,20 @@ fn render_permission_modal(
             *allow = Line::styled(hint, Style::new().fg(theme.warning));
         }
     }
+    // Enable pointer input only when the entire ordinary request and both
+    // choices are visible together. Keyboard review still works on long text.
+    let choices = if max == 0
+        && review_complete
+        && state.offers_permission_click()
+        && lines.iter().all(|line| line.width() <= inner_width)
+    {
+        permission_choices(frame.area().as_size(), inner, &mut controls)
+    } else {
+        None
+    };
+    let press = previous
+        .filter(|p| choices.is_some() && p.choices == choices && p.offset == offset && p.max == max)
+        .and_then(|p| p.press);
     let mut visible = lines
         .into_iter()
         .skip(offset)
@@ -7870,6 +7884,8 @@ fn render_permission_modal(
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
     Some(PermissionViewport {
         id,
+        choices,
+        press,
         width: inner.width,
         reviewed,
         review_complete,
@@ -8035,6 +8051,40 @@ fn permission_content(
         }
     }
     lines
+}
+
+fn permission_choices(
+    screen: ratatui::layout::Size,
+    inner: Rect,
+    controls: &mut [Line<'_>],
+) -> Option<super::state::PermissionChoices> {
+    let count = u16::try_from(controls.len()).ok()?;
+    let [once, .., deny] = controls else {
+        return None;
+    };
+    // Only the keycap and label are interactive. Do not derive targets from
+    // text in the body of a tool request.
+    let hit = |line: &Line<'_>, row| {
+        let [key, space, label, ..] = line.spans.as_slice() else {
+            return None;
+        };
+        let width = u16::try_from(
+            key.width() + space.width() + Span::raw(label.content.trim_end()).width(),
+        )
+        .ok()?;
+        (width <= inner.width).then_some(Rect::new(inner.x, row, width, 1))
+    };
+    let choices = super::state::PermissionChoices {
+        screen,
+        once: hit(once, inner.bottom().checked_sub(count)?)?,
+        deny: hit(deny, inner.bottom().checked_sub(1)?)?,
+    };
+    for control in [once, deny] {
+        if let Some(label) = control.spans.get_mut(2) {
+            label.style = label.style.add_modifier(Modifier::UNDERLINED);
+        }
+    }
+    Some(choices)
 }
 
 fn permission_choice_line(

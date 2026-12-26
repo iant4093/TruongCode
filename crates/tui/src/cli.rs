@@ -59,7 +59,7 @@
 //! printing key material.
 //!
 //! Exit codes for `run`: `0` success (`Completed` / `MaxSteps`), `1` runtime /
-//! provider / config / auth errors, `2` any permission denial, `130`
+//! provider / config / auth errors or unanswered MCP forms, `2` any permission denial, `130`
 //! cancelled by Ctrl+C, `143` cancelled by SIGTERM on Unix.
 //!
 //! The read-only/inspection and session-maintenance subcommands (`sessions`,
@@ -140,6 +140,7 @@ pub mod history;
 pub mod inventory;
 pub mod mcp_add;
 pub mod mcp_auth;
+mod mcp_input;
 mod mcp_list;
 pub mod mcp_skills;
 mod mcp_timeout;
@@ -150,6 +151,7 @@ pub mod session;
 pub mod shell_completions;
 pub mod stats;
 mod stdin;
+mod tool_progress;
 pub mod transfer;
 mod ui_outline;
 pub mod wizard;
@@ -1552,7 +1554,7 @@ async fn run_with_runtime(
 /// the session's `updated_at` is touched after the attempt. `agent` is the
 /// custom primary agent selected for this session (`None` = Build).
 async fn execute_run(
-    runtime: &Runtime,
+    runtime: &mut Runtime,
     existing: Option<SessionRecord>,
     agent: Option<String>,
     args: &RunArgs,
@@ -1618,6 +1620,8 @@ async fn execute_run(
             agent.as_deref().unwrap_or("build")
         );
     }
+    let input = Arc::new(mcp_input::RunInput::new(session.id));
+    runtime.attach_mcp_form_handler(input.clone());
     let mut runner = runtime
         .runner_for_agent(&session, agent.as_deref())
         .with_one_shot_titles();
@@ -1688,6 +1692,7 @@ async fn execute_run(
     }
     // A consumer of the progress stream may have stopped after
     // reading the session id. The requested file is independent.
+    let unanswered = input.unanswered();
     let saving = output.file.is_some();
     let progress = |result: io::Result<()>| match result {
         Err(e) if saving && e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
@@ -1696,7 +1701,7 @@ async fn execute_run(
     if let Err(error) = progress(print_result) {
         // An incomplete progress stream must not end in a success record. An
         // explicit file can still use the independently verified final answer.
-        if saving {
+        if saving && !unanswered {
             if let Ok(outcome) = &turn_result {
                 if runtime::exit_code_for(outcome, runtime.permission_tracker.is_denied())
                     == EXIT_SUCCESS
@@ -1725,8 +1730,11 @@ async fn execute_run(
 
     let denied = runtime.permission_tracker.is_denied();
     let code = runtime::exit_code_for(&outcome, denied);
-    progress(renderer.finish(&outcome, denied))?;
-    if code == EXIT_SUCCESS && output.requested() {
+    // A model may recover from the tool error and complete its turn. Keep
+    // the genuine events, but do not deliver a successful final answer.
+    let input_failed = code == EXIT_SUCCESS && unanswered;
+    progress(renderer.finish(&outcome, denied, input_failed))?;
+    if code == EXIT_SUCCESS && !unanswered && output.requested() {
         if let Err(error) = output.deliver(&runtime.repository, &outcome, json) {
             if let Some(stream) = &mut renderer.opencode {
                 progress(stream.fail(&mut io::stdout().lock(), "unknown", &error.to_string()))?;
@@ -1736,6 +1744,13 @@ async fn execute_run(
     }
     if let Some(stream) = &mut renderer.opencode {
         progress(stream.finish(&mut io::stdout().lock(), outcome.reason, denied))?;
+    }
+    if input_failed {
+        if let Some(stream) = &renderer.opencode {
+            progress(stream.fail(&mut io::stdout().lock(), "unknown", mcp_input::MESSAGE))?;
+        }
+        eprintln!("error: {}", mcp_input::MESSAGE);
+        return Ok(EXIT_ERROR);
     }
     if terminated && code == runtime::EXIT_CANCELLED {
         return Ok(143);
@@ -1935,31 +1950,27 @@ impl EventRenderer {
             AgentEvent::ToolCallStarted {
                 name, arguments, ..
             } => {
-                eprintln!(
-                    "tool {} {}",
-                    display::label(name),
-                    display::label(&arguments.to_string())
-                );
+                if name == "bash" {
+                    eprintln!("tool bash started");
+                } else {
+                    eprintln!(
+                        "tool {} {}",
+                        display::label(name),
+                        display::label(&arguments.to_string())
+                    );
+                }
             }
             AgentEvent::ToolCallCompleted {
                 name,
                 is_error,
                 cancelled,
+                exit_code,
                 output,
                 ..
             } => {
-                if *cancelled && *is_error {
-                    eprintln!("tool {} cancelled", display::label(name));
-                } else if *is_error {
-                    let first = output.lines().next().unwrap_or_default();
-                    eprintln!(
-                        "tool {} failed: {}",
-                        display::label(name),
-                        display::label(&truncate_chars(first.trim(), 200))
-                    );
-                } else {
-                    eprintln!("tool {} ok", display::label(name));
-                }
+                let status =
+                    tool_progress::completion(name, *is_error, *cancelled, *exit_code, output);
+                eprintln!("{status}");
             }
             AgentEvent::BackgroundWait {
                 shell_ids,
@@ -2005,7 +2016,12 @@ impl EventRenderer {
 
     /// Finish the human-readable output: trailing newline plus a final summary.
     /// No-op in `--json` mode (stdout stays pure event JSON lines).
-    fn finish(&mut self, outcome: &TurnOutcome, denied: bool) -> io::Result<()> {
+    fn finish(
+        &mut self,
+        outcome: &TurnOutcome,
+        denied: bool,
+        input_failed: bool,
+    ) -> io::Result<()> {
         if self.json || self.structured {
             return Ok(());
         }
@@ -2016,7 +2032,11 @@ impl EventRenderer {
         if self.streamed_text {
             stdout.write_all(b"\n")?;
         }
-        let reason = stop_reason_label(outcome.reason);
+        let reason = if input_failed {
+            "input required"
+        } else {
+            stop_reason_label(outcome.reason)
+        };
         let permission = if denied { " | permission denied" } else { "" };
         writeln!(
             stdout,

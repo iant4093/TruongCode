@@ -117,6 +117,7 @@ pub(crate) mod steering;
 pub use draft_picks::DraftSelection;
 pub(crate) mod local_context;
 pub(crate) mod mcp_apps;
+pub(crate) mod mcp_auth_review;
 pub(crate) mod mcp_import;
 pub(crate) mod mcp_mentions;
 pub(crate) mod mcp_skills;
@@ -769,6 +770,8 @@ struct Inner {
     mcp_preview: Option<mcp_apps::Lease>,
     settings_import: opencode_settings::Slot,
     mcp_import_review: Option<mcp_import::Review>,
+    mcp_auth_reviews: BTreeMap<String, mcp_auth_review::Review>,
+    mcp_auth_document: u64,
     mcp_skill_reviews: BTreeMap<String, mcp_skills::Review>,
     mcp_mention_review: Option<mcp_mentions::Review>,
     permission_review: Option<permission_settings::Review>,
@@ -885,6 +888,8 @@ impl Inner {
     /// Remember the physical directory at installation, before the first
     /// menu opens. Replacing a directory need not change its path.
     fn replace_runtime(&mut self, runtime: Arc<Runtime>) -> Option<Arc<Runtime>> {
+        self.mcp_auth_reviews.clear();
+        self.mcp_auth_overrides.clear();
         self.mcp_skill_reviews.clear();
         self.mcp_mention_review = None;
         self.open_in_root = crate::file_identity::stamp(&runtime.workspace_root, true, true);
@@ -924,6 +929,8 @@ impl Inner {
             mcp_preview: None,
             settings_import: Default::default(),
             mcp_import_review: None,
+            mcp_auth_reviews: BTreeMap::new(),
+            mcp_auth_document: 0,
             mcp_skill_reviews: BTreeMap::new(),
             mcp_mention_review: None,
             permission_review: None,
@@ -6633,6 +6640,13 @@ impl AppRuntime {
             overview.google_decisions_workspace = None;
             return;
         }
+        mcp_auth_review::issue(
+            &mut state,
+            runtime,
+            self.review_window.load(Ordering::Acquire),
+            raw,
+            &mut overview.mcp_servers,
+        );
         mcp_skills::issue(
             &mut state.mcp_skill_reviews,
             runtime,
@@ -7380,7 +7394,7 @@ impl AppRuntime {
                 return;
             }
         }
-        if let Err(error) = review.revoke().await {
+        if let Err(error) = review.revoke(None).await {
             tracing::warn!(
                 target: "truongcode::mcp_auth",
                 error = %error,
@@ -7466,9 +7480,11 @@ impl AppRuntime {
     /// `mcp-auth-changed` (`authorized` or `error`). A second call while a flow
     /// is pending returns the pending status without starting another flow.
     /// Busy turns are refused cleanly (the sign-in would rebuild the runtime).
-    pub async fn start_mcp_oauth(
+    pub async fn reviewed_mcp_oauth(
         self: &Arc<Self>,
         server: &str,
+        revision: Option<&str>,
+        retry: bool,
     ) -> Result<McpAuthStatusDto, String> {
         let name = server.trim().to_owned();
         if name.is_empty() {
@@ -7476,233 +7492,138 @@ impl AppRuntime {
         }
         let config = self.mcp_server_config(&name).await?;
         Self::validate_oauth_server(&name, &config)?;
-        let store = OAuthTokenStore::default_store().ok_or_else(|| {
-            "Could not locate the TruongCode data directory for the OAuth token store.".to_owned()
-        })?;
         let pending = McpAuthStatus::pending(format!(
             "Waiting for browser sign-in for MCP server `{name}`…"
         ));
-        let (generation, previous) = {
+        let (mut review, store, previous) = {
             let mut state = self.inner.lock().await;
-            if state.retired {
-                return Err("the TruongCode runtime has been shut down".to_owned());
-            }
             if state.busy {
-                return Err(
-                    "Cannot sign in to MCP servers while a turn is running; wait for it to finish or stop it first."
-                        .to_owned(),
-                );
+                return Err("Cannot sign in to MCP servers while a turn is running.".into());
+            }
+            let (mut review, store, previous) =
+                mcp_auth_review::Review::take(self, &mut state, &name, revision)?;
+            if state
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.loaded.config.mcp_servers.get(&name))
+                != Some(&config)
+            {
+                return Err(mcp_auth_review::CHANGED.into());
             }
             if let Some(existing) = state.mcp_auth_overrides.get(&name) {
                 if existing.state == McpAuthState::Pending {
                     return Ok(auth_status_dto(existing.clone()));
                 }
             }
-            let previous = store
-                .read_server(&name)
-                .map_err(|error| error.message().to_owned())?;
-            let next = state
-                .mcp_auth_generations
-                .get(&name)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(1);
-            state.mcp_auth_generations.insert(name.clone(), next);
-            state
-                .mcp_auth_overrides
-                .insert(name.clone(), pending.clone());
-            (next, previous)
+            review.advance(&mut state);
+            if !retry || previous.is_none() {
+                state
+                    .mcp_auth_overrides
+                    .insert(name.clone(), pending.clone());
+            }
+            (review, store, previous)
         };
+        if retry && previous.is_some() {
+            // If reconnect discovers an expired account, review the new row
+            // before starting a browser flow for that replacement runtime.
+            self.reconnect_mcp_runtime(&mut review).await?;
+            let status = {
+                let state = self.inner.lock().await;
+                review.check_account(self, &state)?;
+                state
+                    .runtime
+                    .as_ref()
+                    .ok_or(mcp_auth_review::CHANGED)?
+                    .mcp
+                    .auth_status(&name)
+            };
+            self.emit_mcp_auth(&name, &status);
+            return Ok(auth_status_dto(status));
+        }
         self.emit_mcp_auth(&name, &pending);
-        let server_url = config.url.clone().unwrap_or_default();
-        let mut flow = McpOAuthFlow::new(
-            name.clone(),
-            server_url,
+        let flow = McpOAuthFlow::new(
+            name,
+            config.url.clone().unwrap_or_default(),
             config.oauth_config().cloned(),
             store.clone(),
         )
-        .with_protocol(config.protocol);
-        if let Some(opener) = self.oauth_opener.clone() {
-            flow = flow.with_opener(opener);
-        }
+        .with_protocol(config.protocol)
+        .with_opener(review.opener(self));
         let runtime = Arc::clone(self);
         tokio::spawn(async move {
             runtime
-                .complete_mcp_oauth(name, generation, flow, store, previous)
+                .complete_mcp_oauth(review, flow, store, previous)
                 .await;
         });
         Ok(auth_status_dto(pending))
     }
 
-    /// T67: finish one background sign-in. Only the flow matching the latest
-    /// generation may persist tokens (a sign-out or newer sign-in wins);
-    /// errors become an `error` override + event and never touch existing
-    /// tokens.
+    /// Recheck the reviewed registration under the owner lock before saving.
+    /// The separate store comparison catches another writer across processes.
     async fn complete_mcp_oauth(
         self: Arc<Self>,
-        name: String,
-        generation: u64,
+        mut review: mcp_auth_review::Review,
         flow: McpOAuthFlow,
         store: OAuthTokenStore,
         previous: Option<StoredServerAuth>,
     ) {
+        let name = review.name.clone();
         let outcome = flow.run().await;
-        let terminal = match outcome {
-            Ok(auth) => {
-                let applied = {
-                    let mut state = self.inner.lock().await;
-                    let current = state.mcp_auth_generations.get(&name).copied().unwrap_or(0);
-                    if current != generation || state.retired {
-                        None
-                    } else {
-                        match store.write_server_if_current(&name, previous.as_ref(), &auth) {
-                            Ok(()) => {
-                                state
-                                    .mcp_auth_overrides
-                                    .insert(name.clone(), McpAuthStatus::authorized());
-                                Some(true)
-                            }
-                            Err(error) => {
-                                let status = McpAuthStatus::error(format!(
-                                    "Could not save the OAuth tokens for MCP server `{name}`: {}",
-                                    error.message()
-                                ));
-                                state
-                                    .mcp_auth_overrides
-                                    .insert(name.clone(), status.clone());
-                                Some(false)
-                            }
-                        }
-                    }
-                };
-                match applied {
-                    None => return, // superseded by a sign-out / newer flow
-                    Some(false) => {
-                        let state = self.inner.lock().await;
-                        state
-                            .mcp_auth_overrides
-                            .get(&name)
-                            .cloned()
-                            .unwrap_or_else(|| McpAuthStatus::error("Could not save OAuth tokens."))
-                    }
-                    Some(true) => {
-                        match self
-                            .reconnect_mcp_runtime(&format!("signing in to `{name}`"))
-                            .await
-                        {
-                            Ok(()) => {
-                                let status = self
-                                    .require_runtime()
-                                    .await
-                                    .map(|runtime| runtime.mcp.auth_status(&name))
-                                    .unwrap_or_else(|_| McpAuthStatus::authorized());
-                                let mut state = self.inner.lock().await;
-                                state.mcp_auth_overrides.remove(&name);
-                                status
-                            }
-                            Err(error) => {
-                                // Tokens are saved; the reconnect may be refused while a
-                                // turn runs. Keep `authorized` so the UI offers Reconnect
-                                // (retry_mcp_auth) instead of signing in again.
-                                tracing::warn!(
-                                    target: "truongcode::mcp_auth",
-                                    server = %name,
-                                    error = %error,
-                                    "signed in, but could not reconnect MCP servers yet"
-                                );
-                                let mut state = self.inner.lock().await;
-                                state
-                                    .mcp_auth_overrides
-                                    .entry(name.clone())
-                                    .or_insert_with(McpAuthStatus::authorized)
-                                    .clone()
-                            }
-                        }
-                    }
-                }
+        let status = {
+            let mut state = self.inner.lock().await;
+            if !review.current(&self, &state) {
+                return;
             }
-            Err(error) => {
-                let status = McpAuthStatus::error(error.message().to_owned());
-                let mut state = self.inner.lock().await;
-                let current = state.mcp_auth_generations.get(&name).copied().unwrap_or(0);
-                if current != generation || state.retired {
-                    return;
-                }
+            let result = if !mcp_auth_review::idle(&state) || review.check(&self, &state).is_err() {
+                Err(mcp_auth_review::CHANGED.to_owned())
+            } else {
+                outcome
+                    .map_err(|error| error.message().to_owned())
+                    .and_then(|auth| {
+                        review.after_write(Some(&auth))?;
+                        store
+                            .write_server_if_current(&name, previous.as_ref(), &auth)
+                            .map_err(|error| error.message().to_owned())
+                    })
+            };
+            let status = match result {
+                Ok(()) => McpAuthStatus::authorized(),
+                Err(error) => McpAuthStatus::error(error),
+            };
+            state
+                .mcp_auth_overrides
+                .insert(name.clone(), status.clone());
+            status
+        };
+        let terminal = if status.state == McpAuthState::Authorized {
+            let reconnected = self.reconnect_mcp_runtime(&mut review).await.is_ok();
+            let mut state = self.inner.lock().await;
+            if !review.current(&self, &state) {
+                return;
+            }
+            // A different client can rotate this account after the save,
+            // while the new connection is still being established. Never
+            // report the fallback success for a different registration.
+            if review.check_account(&self, &state).is_err() {
+                state.mcp_auth_reviews.remove(&name);
+                let changed = McpAuthStatus::error(mcp_auth_review::CHANGED.to_owned());
                 state
                     .mcp_auth_overrides
-                    .insert(name.clone(), status.clone());
+                    .insert(name.clone(), changed.clone());
+                changed
+            } else if reconnected {
+                let Some(runtime) = state.runtime.as_ref() else {
+                    return;
+                };
+                runtime.mcp.auth_status(&name)
+            } else {
+                // The account was saved. Let the user retry connection later.
                 status
             }
+        } else {
+            status
         };
         self.emit_mcp_auth(&name, &terminal);
-    }
-
-    /// T67: retry a failed sign-in, or reconnect an already-authorized server.
-    ///
-    /// * pending flow → returns `pending` (does not start a second flow);
-    /// * tokens stored for the server → clears `error` and rebuilds the
-    ///   runtime so the server reconnects (`needs_auth` after that starts a
-    ///   fresh sign-in instead);
-    /// * no tokens → starts a fresh interactive sign-in (same as
-    ///   [`AppRuntime::start_mcp_oauth`]).
-    pub async fn retry_mcp_auth(
-        self: &Arc<Self>,
-        server: &str,
-    ) -> Result<McpAuthStatusDto, String> {
-        let name = server.trim().to_owned();
-        if name.is_empty() {
-            return Err("Choose an MCP server to retry.".to_owned());
-        }
-        let config = self.mcp_server_config(&name).await?;
-        Self::validate_oauth_server(&name, &config)?;
-        {
-            let state = self.inner.lock().await;
-            if let Some(existing) = state.mcp_auth_overrides.get(&name) {
-                if existing.state == McpAuthState::Pending {
-                    return Ok(auth_status_dto(existing.clone()));
-                }
-            }
-        }
-        let store = OAuthTokenStore::default_store().ok_or_else(|| {
-            "Could not locate the TruongCode data directory for the OAuth token store.".to_owned()
-        })?;
-        let has_tokens = store
-            .read_server(&name)
-            .map_err(|error| {
-                format!(
-                    "Could not read the OAuth token store for MCP server `{name}`: {}",
-                    error.message()
-                )
-            })?
-            .is_some();
-        if !has_tokens {
-            return self.start_mcp_oauth(&name).await;
-        }
-        {
-            let mut state = self.inner.lock().await;
-            if state.retired {
-                return Err("the TruongCode runtime has been shut down".to_owned());
-            }
-            if state.busy {
-                return Err(
-                    "Cannot reconnect MCP servers while a turn is running; wait for it to finish or stop it first."
-                        .to_owned(),
-                );
-            }
-            state.mcp_auth_overrides.remove(&name);
-        }
-        self.reconnect_mcp_runtime(&format!("reconnecting `{name}`"))
-            .await?;
-        let status = {
-            let runtime = self.require_runtime().await?;
-            runtime.mcp.auth_status(&name)
-        };
-        if matches!(status.state, McpAuthState::NeedsAuth | McpAuthState::Error) {
-            // The stored credential no longer works: start a fresh sign-in.
-            return self.start_mcp_oauth(&name).await;
-        }
-        self.emit_mcp_auth(&name, &status);
-        Ok(auth_status_dto(status))
     }
 
     /// T67: sign out of one remote MCP server.
@@ -7717,7 +7638,11 @@ impl AppRuntime {
     /// disappear and the row flips to `needs_auth` (or `none` when the server
     /// does not require auth), and returns the refreshed overview. Busy turns
     /// are refused cleanly.
-    pub async fn sign_out_mcp(&self, server: &str) -> Result<SettingsOverview, String> {
+    pub async fn sign_out_mcp(
+        &self,
+        server: &str,
+        revision: Option<&str>,
+    ) -> Result<SettingsOverview, String> {
         let name = server.trim().to_owned();
         if name.is_empty() {
             return Err("Choose an MCP server to sign out of.".to_owned());
@@ -7728,7 +7653,7 @@ impl AppRuntime {
                 "MCP server `{name}` is a stdio server and has no OAuth sign-in."
             ));
         }
-        let review = {
+        let (review, mut owner) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -7739,13 +7664,15 @@ impl AppRuntime {
                         .to_owned(),
                 );
             }
-            let review = McpSignOut::capture(&state, &name)?;
-            review.invalidate(&mut state);
-            review
+            let (mut owner, store, previous) =
+                mcp_auth_review::Review::take(self, &mut state, &name, revision)?;
+            let review = McpSignOut::new(&state, &name, store, previous);
+            owner.advance(&mut state);
+            (review, owner)
         };
-        review.revoke().await?;
-        self.reconnect_mcp_runtime(&format!("signing out of `{name}`"))
-            .await?;
+        review.revoke(Some((self, &owner))).await?;
+        owner.after_write(None)?;
+        self.reconnect_mcp_runtime(&mut owner).await?;
         self.settings_overview().await
     }
 
@@ -7754,19 +7681,18 @@ impl AppRuntime {
     /// turn is running before touching any state; preserves the active session,
     /// transcript, model, mode and reasoning effort; a failed build keeps the
     /// old runtime. Used after sign-in and sign-out.
-    async fn reconnect_mcp_runtime(&self, change_label: &str) -> Result<(), String> {
-        {
-            let state = self.inner.lock().await;
-            if state.retired {
-                return Err("the TruongCode runtime has been shut down".to_owned());
+    async fn reconnect_mcp_runtime(
+        &self,
+        review: &mut mcp_auth_review::Review,
+    ) -> Result<(), String> {
+        self.begin_checked_transition(|state| {
+            if state.busy || state.pending_new_session || !state.pending_turns.is_empty() {
+                return Err("Wait for active turns before reconnecting MCP servers.".into());
             }
-            if state.busy {
-                return Err(format!(
-                    "Cannot reconnect MCP servers after {change_label} while a turn is running; wait for it to finish or stop it first."
-                ));
-            }
-        }
-        self.begin_transition().await?;
+            review.check_account(self, state)?;
+            Ok(((), false))
+        })
+        .await?;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
             let mode = self.inner.lock().await.mode;
@@ -7782,21 +7708,21 @@ impl AppRuntime {
             .await
             {
                 Ok(new_runtime) => new_runtime,
-                Err(error) => {
-                    return Err(format!(
-                        "failed to reconnect MCP servers after {change_label}: {error}"
-                    ));
-                }
+                Err(_) => return Err("Could not reconnect MCP servers.".into()),
             };
             let (new_runtime, new_bridge) = self.adopt_display_runtime(new_runtime);
             let (old_runtime, old_bridge) = {
                 let mut state = self.inner.lock().await;
-                if state.retired {
+                if review.check_account(self, &state).is_err()
+                    || runtime.loaded.config.mcp_servers.get(&review.name)
+                        != new_runtime.loaded.config.mcp_servers.get(&review.name)
+                {
                     drop(state);
                     retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-                    return Err("the TruongCode runtime has been shut down".to_owned());
+                    return Err(mcp_auth_review::CHANGED.into());
                 }
                 let old_runtime = state.replace_runtime(Arc::clone(&new_runtime));
+                review.adopted(&new_runtime);
                 let old_bridge = state.bridge.replace(new_bridge);
                 if let Some(session) = state.session.clone() {
                     // T85: keep the selected primary agent (and its permission
@@ -11717,7 +11643,10 @@ impl McpSignOut {
         true
     }
 
-    async fn revoke(self) -> Result<(), String> {
+    async fn revoke(
+        self,
+        action: Option<(&AppRuntime, &mcp_auth_review::Review)>,
+    ) -> Result<(), String> {
         let Some(reviewed) = self.reviewed else {
             return Ok(());
         };
@@ -11733,10 +11662,27 @@ impl McpSignOut {
                     .to_owned(),
             );
         }
+        if let Some((app, owner)) = action {
+            let state = app.inner.lock().await;
+            if !mcp_auth_review::idle(&state) {
+                return Err(mcp_auth_review::CHANGED.into());
+            }
+            owner.check_account(app, &state)?;
+        }
         let outcome = revoke_stored_tokens(&self.server, &reviewed, REVOCATION_TIMEOUT).await;
         if outcome.attempted && !outcome.revoked {
             tracing::debug!(target: "truongcode::mcp_auth", "MCP token revocation failed, attempting local sign-out");
         }
+        let _guard = if let Some((app, owner)) = action {
+            let state = app.inner.lock().await;
+            if !mcp_auth_review::idle(&state) {
+                return Err(mcp_auth_review::CHANGED.into());
+            }
+            owner.check(app, &state)?;
+            Some(state)
+        } else {
+            None
+        };
         // Compare once more under the writer lease, acquired after transport.
         self.store
             .remove_server_if_current(&self.server, &reviewed)

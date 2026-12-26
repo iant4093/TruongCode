@@ -21,6 +21,7 @@ mod diagram;
 mod diagram_tests;
 mod fence;
 mod math;
+mod references;
 pub(super) mod table;
 
 use std::sync::OnceLock;
@@ -899,16 +900,30 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     count >= 3
 }
 
+// Both projections must agree on visible definitions. Never form a new
+// Markdown token by deleting a control from an untrusted label or URL.
+fn document(text: &str, source: bool) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let control = |ch: char| ch.is_control() && ch != '\n';
+    let clean = if text.chars().any(control) {
+        Cow::Owned(sanitize(text))
+    } else {
+        Cow::Borrowed(text)
+    };
+    if !source && clean.contains("]:") && text.split("\r\n").all(|s| !s.chars().any(control)) {
+        if let Some(resolved) = references::resolve(&clean) {
+            return Cow::Owned(resolved);
+        }
+    }
+    clean
+}
+
 /// Plain text visible in normal Markdown mode. Reuse the renderer's
 /// parsing for inline styles, link labels and fenced blocks. Fence
 /// metadata is never rendered except for the displayed language.
 pub(super) fn search_text(text: &str, source: bool) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
-    let clean = if text.chars().any(|ch| ch.is_control() && ch != '\n') {
-        Cow::Owned(sanitize(text))
-    } else {
-        Cow::Borrowed(text)
-    };
+    let clean = document(text, source);
     let inline = |text: &str| {
         text.contains(['*', '`', '$', '\\']) || text.contains("~~") || text.contains("](")
     };
@@ -999,7 +1014,7 @@ pub(super) fn render_markdown_with(
     theme: &Theme,
     diff_wrap: DiffWrap,
 ) -> Vec<Line<'static>> {
-    let clean = sanitize(text);
+    let clean = document(text, false);
     let width = width.max(1);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut in_fence = false;

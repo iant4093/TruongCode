@@ -60,6 +60,7 @@ fn finish_change(host: &mut Host, owner: Uuid, call: &str, name: &str, file: &st
         output: "done".into(),
         is_error: false,
         cancelled: false,
+        exit_code: None,
         truncated: false,
         diff: Some(format!("--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-x\n+y\n")),
         images: Vec::new(),

@@ -19,6 +19,47 @@ fn browse(state: &mut AppState, next: bool) {
 }
 
 #[test]
+fn single_line_down_preserves_one_key_history_and_does_not_change_modified_motion() {
+    use KeyCode::*;
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.composer.record_prompt("first");
+    state.composer.record_prompt("second");
+    state.handle_paste("ab\tcd");
+    key(&mut state, Left, KeyModifiers::NONE);
+    assert_eq!(state.composer.cursor(), 7);
+    for modifiers in [
+        KeyModifiers::ALT,
+        KeyModifiers::SUPER,
+        KeyModifiers::CONTROL,
+    ] {
+        key(&mut state, Down, modifiers);
+        assert_eq!(state.composer.cursor(), 7, "{modifiers:?}");
+    }
+    state.keymap = serde_json::from_str(r#"{"input.move.down":"f7"}"#).unwrap();
+    key(&mut state, F(7), KeyModifiers::NONE);
+    assert_eq!(state.composer.cursor(), 7);
+    key(&mut state, Up, KeyModifiers::NONE);
+    assert_eq!(state.composer.text(), "second");
+    key(&mut state, Up, KeyModifiers::NONE);
+    assert_eq!(state.composer.text(), "first");
+    key(&mut state, Left, KeyModifiers::NONE);
+    key(&mut state, Down, KeyModifiers::NONE);
+    assert_eq!(state.composer.text(), "second");
+    key(&mut state, Left, KeyModifiers::NONE);
+    key(&mut state, Down, KeyModifiers::NONE);
+    assert_eq!(state.composer.text(), "ab    cd");
+    assert_eq!(state.composer.cursor(), 7);
+    key(&mut state, Down, KeyModifiers::NONE);
+    assert_eq!(state.composer.cursor(), 8);
+    assert!(state.composer.selection().is_none());
+    key(&mut state, Char('X'), KeyModifiers::NONE);
+    assert_eq!(state.composer.text(), "ab    cdX");
+    assert_eq!(state.composer.history(), ["first", "second"]);
+    assert!(state.overlay.is_none() && !state.busy);
+}
+
+#[test]
 fn empty_recall_preserves_tool_navigation_completion_and_background_event_boundaries() {
     let mut state = AppState::new(".").with_workspace_files(vec!["foo.rs".into()]);
     let session_id = Uuid::new_v4();

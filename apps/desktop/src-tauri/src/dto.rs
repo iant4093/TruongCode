@@ -568,6 +568,9 @@ pub struct McpServerSettingDto {
     /// Opaque review of this exact saved registration, never a digest of its secrets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills_revision: Option<String>,
+    /// Opaque review of this HTTP registration, account and owner document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_revision: Option<String>,
     /// Exact stdio command (empty for HTTP servers) — same data as `summary`,
     /// needed to prefill the edit form.
     pub command: String,

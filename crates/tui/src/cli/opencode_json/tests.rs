@@ -117,6 +117,7 @@ fn incomplete_calls_lag_and_cancellation_never_report_success() {
                     output: "unexpected".into(),
                     is_error: false,
                     cancelled: false,
+                    exit_code: None,
                     truncated: false,
                     diff: None,
                     images: vec![],
@@ -191,6 +192,7 @@ fn out_of_order_receipts_keep_original_inputs_and_skip_private_payloads() {
                     output: id.into(),
                     is_error: id == "second",
                     cancelled: false,
+                    exit_code: None,
                     truncated: true,
                     diff: Some("private-diff".into()),
                     images: vec![opencode_core::ToolResultImage {

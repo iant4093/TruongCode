@@ -531,6 +531,43 @@ fn session_list_retains_sessions_search_and_limit_behavior() {
 }
 
 #[test]
+fn redirected_session_table_labels_empty_titles_and_keeps_each_chat_on_one_line() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let mut rows = Vec::new();
+    for (title, shown) in [
+        ("", "(untitled)"),
+        (" \t ", "(untitled)"),
+        ("first\tsecond\nlast", "first second last"),
+    ] {
+        let chat = repo
+            .create_session(&NewSession::new(&key, "test").with_title(title))
+            .unwrap();
+        rows.push((chat.id.to_string(), shown));
+    }
+    seed(&repo, "other-workspace", None);
+    let output = lab.run(&["session", "list"]);
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains(['\t', '\r', '\x1b']) && !text.contains("private title"));
+    let mut lines = text.lines();
+    assert!(lines.next().unwrap().starts_with("ID "));
+    let data: Vec<_> = lines.collect();
+    assert_eq!(data.len(), rows.len(), "{text}");
+    for (id, title) in rows {
+        assert!(
+            data.iter()
+                .any(|line| line.starts_with(&id[..8]) && line.ends_with(title)),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn session_list_filters_before_count_and_keeps_global_inventory_separate() {
     let lab = Lab::new();
     let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();

@@ -1242,10 +1242,21 @@ impl std::fmt::Debug for HelpFilter {
     }
 }
 
+/// Only direct, one-time answers have pointer targets. This never includes
+/// the persistent approval key or its description.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PermissionChoices {
+    pub screen: ratatui::layout::Size,
+    pub once: ratatui::layout::Rect,
+    pub deny: ratatui::layout::Rect,
+}
+
 /// Scroll bounds from the most recent unobscured permission frame.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PermissionViewport {
     pub id: Uuid,
+    pub choices: Option<PermissionChoices>,
+    pub press: Option<(ToolFrame, (u16, u16))>,
     /// Track the continuous prefix actually painted for a one-shot chat action.
     pub reviewed: usize,
     pub width: u16,
@@ -2316,6 +2327,7 @@ pub struct AppState {
     /// Only the complete, unobscured Ctrl+B footer hint in the last frame.
     pub(super) queue_labels: super::queue::Labels,
     pub(super) composer_targets: Option<Box<super::app::paste_pointer::Targets>>,
+    pub(super) composer_pointer: Option<Box<super::app::composer_pointer::Receipt>>,
     pub(super) background_hint: Option<ratatui::layout::Rect>,
     pub(super) selection: super::clipboard::selection::Selection,
     /// Per-entry overrides belong to this replay only, never to settings.
@@ -2658,6 +2670,7 @@ impl AppState {
             tab_link: None,
             queue_labels: Default::default(),
             composer_targets: None,
+            composer_pointer: None,
             background_hint: None,
             selection: Default::default(),
             folded_summaries: HashMap::new(),
@@ -3105,6 +3118,7 @@ impl AppState {
         self.tab_link = None;
         self.queue_labels = Default::default();
         self.composer_targets = None;
+        self.composer_pointer = None;
         self.background_hint = None;
         self.selection.clear();
         self.transcript.clear();
@@ -5355,6 +5369,7 @@ impl AppState {
         self.tab_link = None;
         self.queue_labels = Default::default();
         self.composer_targets = None;
+        self.composer_pointer = None;
         self.background_hint = None;
         self.selection.clear();
         self.variant_request = None;
@@ -6850,6 +6865,7 @@ mod tests {
             output: "updated greeting.txt".to_owned(),
             is_error: false,
             cancelled: false,
+            exit_code: None,
             truncated: false,
             diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
             images: Vec::new(),
@@ -6881,6 +6897,7 @@ mod tests {
             output: "exit status 1".to_owned(),
             is_error: true,
             cancelled: false,
+            exit_code: None,
             truncated: false,
             diff: None,
             images: Vec::new(),
@@ -7148,6 +7165,7 @@ mod tests {
             output: text.into(),
             is_error: false,
             cancelled: false,
+            exit_code: None,
             truncated: false,
             images: vec![],
             diff: None,
@@ -7230,6 +7248,7 @@ mod tests {
             output: "first only".into(),
             is_error: false,
             cancelled: false,
+            exit_code: None,
             truncated: false,
             images: vec![],
             diff: None,
@@ -7263,6 +7282,7 @@ mod tests {
             output: output.into(),
             is_error: false,
             cancelled: false,
+            exit_code: None,
             truncated: false,
             images: vec![],
             diff: None,
@@ -7546,6 +7566,7 @@ mod tests {
                 output: output.to_owned(),
                 is_error: false,
                 cancelled: false,
+                exit_code: None,
                 truncated: false,
                 diff: None,
                 images: Vec::new(),

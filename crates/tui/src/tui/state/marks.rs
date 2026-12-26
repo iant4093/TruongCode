@@ -292,6 +292,15 @@ impl Composer {
         .then(|| self.projection_revision())
     }
 
+    pub(in crate::tui) fn drag_revision(&self) -> Option<Weak<()>> {
+        (self.chars.len() >= 2
+            && self.chars.len() <= crate::tui::clipboard::MAX_BYTES
+            && self.plain_queue_input()
+            && self.edit.selection.anchor.is_none()
+            && !self.command_prefix())
+        .then(|| self.projection_revision())
+    }
+
     /// A click changes presentation only. Preserve undo history, all
     /// restrictions and the user's global preference for later pastes.
     pub(in crate::tui) fn open_paste(&mut self, source: &Range<usize>) -> bool {

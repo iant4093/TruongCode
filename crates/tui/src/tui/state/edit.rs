@@ -121,6 +121,12 @@ impl Composer {
         self.place(self.chars.len(), true);
     }
 
+    pub(in crate::tui) fn select_drag(&mut self, span: Range<usize>, forward: bool) {
+        let Range { start, end } = span;
+        self.place(if forward { start } else { end }, false);
+        self.place(if forward { end } else { start }, true);
+    }
+
     fn replace(
         &mut self,
         span: Range<usize>,

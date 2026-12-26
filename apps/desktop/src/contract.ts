@@ -2291,6 +2291,8 @@ export interface McpServerSetting {
   skills?: boolean;
   /** Opaque review of this exact saved registration, issued only by a supporting host. */
   skills_revision?: string | null;
+  /** Opaque HTTP registration and account review from this window. */
+  auth_revision?: string | null;
   /** Exact stdio command (empty for HTTP servers). */
   command: string;
   /** Fixed stdio launch directory, when configured. */
@@ -3292,8 +3294,8 @@ export function mcpAuthStatus(server: string): Promise<McpAuthStatus> {
  * `mcp-auth-changed` and in the settings overview (the host reconnects the
  * runtime so the server's tools appear).
  */
-export function startMcpOAuth(server: string): Promise<McpAuthStatus> {
-  return invoke<McpAuthStatus>('start_mcp_oauth', { server });
+export function startMcpOAuth(server: string, revision: string): Promise<McpAuthStatus> {
+  return invoke<McpAuthStatus>('start_mcp_oauth', { server, revision });
 }
 
 /**
@@ -3301,8 +3303,8 @@ export function startMcpOAuth(server: string): Promise<McpAuthStatus> {
  * and client registration, reconnects the runtime and resolves with the
  * refreshed overview.
  */
-export function signOutMcp(server: string): Promise<SettingsOverview> {
-  return invoke<SettingsOverview>('sign_out_mcp', { server });
+export function signOutMcp(server: string, revision: string): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('sign_out_mcp', { server, revision });
 }
 
 /**
@@ -3310,8 +3312,8 @@ export function signOutMcp(server: string): Promise<SettingsOverview> {
  * Returns the current status; with no stored tokens the host starts a fresh
  * interactive sign-in.
  */
-export function retryMcpAuth(server: string): Promise<McpAuthStatus> {
-  return invoke<McpAuthStatus>('retry_mcp_auth', { server });
+export function retryMcpAuth(server: string, revision: string): Promise<McpAuthStatus> {
+  return invoke<McpAuthStatus>('retry_mcp_auth', { server, revision });
 }
 
 /**

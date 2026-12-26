@@ -3,6 +3,7 @@ import type { CSSProperties, RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { History } from 'lucide-react';
 import { promptHits } from '../lib/promptHistory';
+import { optionInView } from '../lib/optionVisibility';
 import { pickerAliases, pickerFieldStep } from '../lib/pickerNavigation';
 import { matchesFixedStopTurn, type EffectiveKeymap } from '../lib/keymap';
 
@@ -22,6 +23,8 @@ export function PromptHistory({
   const id = useId();
   const searchLabel = shell ? 'Search recent shell commands' : 'Search sent prompts';
   const popup = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
   // Escape restores editor focus synchronously. Ignore that focusin before
@@ -38,6 +41,28 @@ export function PromptHistory({
   const hits = useMemo(() => promptHits(entries, query), [entries, query]);
   const selected = hits[active];
   const preview = selected ? entries[selected.index]! : '';
+  const visible = useCallback(() => optionInView(
+    list.current?.querySelector('[aria-selected="true"]'), true,
+  ), []);
+  const checkSelection = useCallback(() => {
+    if (!visible()) setActive(-1);
+  }, [visible]);
+
+  function step(delta: number) {
+    if (active >= 0 && visible()) {
+      setActive(Math.max(0, Math.min(hits.length - 1, active + delta)));
+      return;
+    }
+    // The user browsed with the scrollbar or resized the window. Re-enter
+    // the visible rows without jumping back to the former selection.
+    for (let i = delta > 0 ? 0 : hits.length - 1; i >= 0 && i < hits.length; i += delta) {
+      if (optionInView(list.current?.children[i])) {
+        setActive(i);
+        return;
+      }
+    }
+    setActive(-1);
+  }
 
   useLayoutEffect(() => {
     const place = () => {
@@ -54,7 +79,7 @@ export function PromptHistory({
       const up = above >= 120 || above >= below;
       setPosition({
         width, left: Math.max(8, Math.min(box.left, window.innerWidth - width - 8)),
-        maxHeight: Math.max(72, Math.min(330, up ? above : below)),
+        maxHeight: Math.max(88, Math.min(330, up ? above : below)),
         ...(up ? { bottom: window.innerHeight - box.top + 6 } : { top: box.bottom + 6, bottom: 'auto' }),
       });
     };
@@ -62,24 +87,31 @@ export function PromptHistory({
     input.current?.focus({ preventScroll: true });
     const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(place) : null;
     if (editor.current) resize?.observe(editor.current);
+    const bounds = typeof ResizeObserver === 'function' ? new ResizeObserver(checkSelection) : null;
+    if (list.current) bounds?.observe(list.current);
     window.addEventListener('resize', place);
     return () => {
       resize?.disconnect();
+      bounds?.disconnect();
       window.removeEventListener('resize', place);
     };
-  }, [editor]);
+  }, [editor, checkSelection]);
 
   useLayoutEffect(() => {
     onPreview?.(preview);
-    const row = popup.current?.querySelector<HTMLElement>('[aria-selected="true"]');
-    const list = row?.parentElement;
-    if (!row || !list) return;
+    const pane = list.current;
+    const row = pane?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!row || !pane) return;
     // Scroll only the results, never the conversation behind them.
     const top = row.offsetTop;
     const bottom = top + row.offsetHeight;
-    if (top < list.scrollTop) list.scrollTop = top;
-    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
+    if (top < pane.scrollTop) pane.scrollTop = Math.max(0, top - 3);
+    else if (bottom > pane.scrollTop + pane.clientHeight) pane.scrollTop = bottom - pane.clientHeight + 3;
   }, [preview, onPreview, active, query]);
+
+  useLayoutEffect(() => {
+    if (position.width !== undefined) checkSelection();
+  }, [position, checkSelection]);
 
   useLayoutEffect(() => {
     const outside = (event: Event) => {
@@ -87,7 +119,8 @@ export function PromptHistory({
       if (target instanceof Node && popup.current?.contains(target)) return;
       if (target === editor.current) {
         if (event.type === 'focusin') {
-          onClose(!shell && !composing.current && input.current?.value === query && preview ? preview : null, false);
+          onClose(!shell && !composing.current && input.current?.value === query && preview && visible()
+            ? preview : null, false);
         }
       } else {
         onClose(null, false);
@@ -102,7 +135,7 @@ export function PromptHistory({
       document.removeEventListener('focusin', outside, true);
       window.removeEventListener('blur', leaveWindow);
     };
-  }, [editor, onClose, preview, query, shell]);
+  }, [editor, onClose, preview, query, shell, visible]);
 
   return createPortal(
     <div className="composer-popup prompt-history" ref={popup} style={position}>
@@ -140,19 +173,24 @@ export function PromptHistory({
             } else if (event.key === 'Enter' || event.key === 'Tab') {
               event.preventDefault();
               if (event.repeat || !ready) return;
+              if (hits.length && !visible()) {
+                setActive(-1);
+                return;
+              }
               if (selected || event.key === 'Tab') onClose(preview || null, true);
             } else if (hits.length && ready) {
-              const step = pickerFieldStep(event.nativeEvent, keymap, input.current);
-              if (!step) return;
+              const direction = pickerFieldStep(event.nativeEvent, keymap, input.current);
+              if (!direction) return;
               event.preventDefault();
-              const delta = step === 'previous' ? -1 : 1;
-              setActive((at) => Math.max(0, Math.min(hits.length - 1, at + delta)));
+              step(direction === 'previous' ? -1 : 1);
             }
           }}
         />
-        <span className="muted" aria-hidden="true">{selected ? active + 1 + ' / ' + hits.length : '0'}</span>
+        <span className="muted" aria-hidden="true">{hits.length ? (selected ? active + 1 : '–') + ' / ' + hits.length : '0'}</span>
       </div>
-      <div role="listbox" aria-label={shell ? 'Recent shell commands' : 'Sent prompts'} id={id} className="prompt-history-list">
+      <div role="listbox" aria-label={shell ? 'Recent shell commands' : 'Sent prompts'} id={id} className="prompt-history-list"
+        ref={list} onScroll={checkSelection}
+        onWheelCapture={event => { pointer.current = { x: event.clientX, y: event.clientY }; }}>
         {hits.map((item, at) => (
           <div
             key={item.index}
@@ -161,11 +199,16 @@ export function PromptHistory({
             className={'composer-popup-row' + (at === active ? ' is-active' : '')}
             aria-selected={at === active}
             onPointerMove={(event) => {
-              if (event.pointerType !== 'touch' && !composing.current) setActive(at);
+              if (event.pointerType === 'touch' || composing.current) return;
+              // WebKit sends pointer moves as new rows scroll beneath the cursor.
+              const { clientX: x, clientY: y } = event;
+              if (pointer.current?.x === x && pointer.current.y === y) return;
+              pointer.current = { x, y };
+              setActive(at);
             }}
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => {
-              if (!composing.current && input.current?.value === query) onClose(entries[item.index]!, true);
+              if (!document.hidden && !composing.current && input.current?.value === query) onClose(entries[item.index]!, true);
             }}
           >
             <span dir="auto">{item.before}{item.match && <mark>{item.match}</mark>}{item.after}</span>

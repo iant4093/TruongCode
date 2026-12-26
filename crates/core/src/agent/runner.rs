@@ -2940,6 +2940,7 @@ impl AgentRunner {
                             output: outcome.output.clone(),
                             is_error: outcome.is_error,
                             cancelled: outcome.cancelled,
+                            exit_code: outcome.exit_code,
                             truncated: outcome.truncated,
                             diff: outcome.diff.clone(),
                             images: outcome.images.clone(),

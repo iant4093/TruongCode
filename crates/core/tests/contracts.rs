@@ -369,6 +369,7 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
             output: "1: hello".to_owned(),
             is_error: false,
             cancelled: false,
+            exit_code: None,
             truncated: false,
             diff: None,
             images: Vec::new(),
@@ -768,4 +769,26 @@ fn live_tool_recordings_never_import_serialize_or_print_attachments() {
         .unwrap()
         .recordings
         .is_empty());
+}
+
+#[test]
+fn optional_shell_exit_code_round_trips_without_changing_old_completion_events() {
+    let legacy = json!({
+        "type":"tool_call_completed", "session_id":Uuid::new_v4(), "message_id":Uuid::new_v4(),
+        "call_id":"legacy", "name":"bash", "output":"Exit code: 0\n", "is_error":false,
+        "truncated":false
+    });
+    let mut event = serde_json::from_value::<AgentEvent>(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&event).unwrap(), legacy);
+    let AgentEvent::ToolCallCompleted { exit_code, .. } = &mut event else {
+        panic!("wrong event")
+    };
+    assert_eq!(*exit_code, None);
+    *exit_code = Some(0xc000_013a);
+    let encoded = serde_json::to_value(&event).unwrap();
+    assert_eq!(encoded["exit_code"], 0xc000_013au32);
+    assert_eq!(
+        serde_json::from_value::<AgentEvent>(encoded).unwrap(),
+        event
+    );
 }

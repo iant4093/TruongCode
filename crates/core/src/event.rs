@@ -110,6 +110,11 @@ pub enum AgentEvent {
         /// cancellation from a tool's (possibly untrusted) output text.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancelled: bool,
+        /// Exit status supplied by the foreground shell tool. A nonzero exit
+        /// can be a successful tool invocation. Never infer this from text,
+        /// which can be produced by a command or shortened by spillover.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<u32>,
         truncated: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<String>,

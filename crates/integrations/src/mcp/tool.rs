@@ -119,7 +119,7 @@ impl McpTool {
                 &self.original_name,
                 input,
                 &self.parameters,
-                handler.is_some(),
+                handler,
                 reply.take(),
                 ctx,
             );

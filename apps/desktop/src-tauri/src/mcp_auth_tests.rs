@@ -81,6 +81,14 @@ struct MockOAuthState {
     last_revocation_auth: Option<String>,
     revocation_status: u16,
     revocation_delay_ms: u64,
+    reconnect_gate: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+    discovery_gate: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     revocation_gate: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -111,6 +119,8 @@ impl MockOAuthState {
             last_revocation_auth: None,
             revocation_status: 200,
             revocation_delay_ms: 0,
+            reconnect_gate: None,
+            discovery_gate: None,
             revocation_gate: None,
         }
     }
@@ -196,6 +206,15 @@ async fn protected_metadata(State(state): State<MockHandle>) -> Json<Value> {
 }
 
 async fn authorization_server_metadata(State(state): State<MockHandle>) -> Json<Value> {
+    let gate = state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .discovery_gate
+        .take();
+    if let Some((arrived, wait)) = gate {
+        let _ = arrived.send(());
+        let _ = wait.await;
+    }
     let base = state
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -472,6 +491,15 @@ async fn mcp(
     };
     match method.as_str() {
         "initialize" => {
+            let gate = state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reconnect_gate
+                .take();
+            if let Some((arrived, wait)) = gate {
+                let _ = arrived.send(());
+                let _ = wait.await;
+            }
             let mut response = Json(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -703,6 +731,18 @@ impl Lab {
         self.fixture.paths().data_dir.join("mcp-oauth.json")
     }
 
+    fn reviewed(&self, command: &str) -> Result<Value, Value> {
+        let revision = self.auth_row(&self.overview(), "remote")["auth_revision"]
+            .as_str()
+            .expect("reviewed HTTP registration")
+            .to_owned();
+        invoke_ipc(
+            &self.webview,
+            command,
+            json!({"server": "remote", "revision":revision}),
+        )
+    }
+
     fn overview(&self) -> Value {
         invoke_ipc(&self.webview, "get_settings_overview", json!({}))
             .expect("get_settings_overview IPC")
@@ -720,10 +760,18 @@ impl Lab {
     /// Receive the captured authorization URL, follow `/authorize` → loopback
     /// callback like a browser would, and return the callback HTML.
     async fn follow_current_authorization(&mut self) -> String {
-        let url = tokio::time::timeout(WAIT, self.opener_rx.recv())
+        let url = self.authorization_url().await;
+        self.follow_authorization(url).await
+    }
+
+    async fn authorization_url(&mut self) -> String {
+        tokio::time::timeout(WAIT, self.opener_rx.recv())
             .await
             .expect("authorization URL timeout")
-            .expect("authorization URL channel closed");
+            .expect("authorization URL channel closed")
+    }
+
+    async fn follow_authorization(&self, url: String) -> String {
         assert!(
             url.starts_with(&format!("{}/authorize?", self.mock.base)),
             "unexpected authorization URL: {url}"
@@ -894,7 +942,8 @@ async fn mcp_oauth_ipc_sign_in_reconnects_tools_and_sign_out() {
     );
 
     // --- start the flow: returns pending immediately, then emits events ------
-    let pending = invoke_ipc(&lab.webview, "start_mcp_oauth", json!({"server": "remote"}))
+    let pending = lab
+        .reviewed("start_mcp_oauth")
         .expect("start_mcp_oauth IPC");
     assert_eq!(pending["auth"], "pending");
     let pending_event = lab
@@ -907,7 +956,8 @@ async fn mcp_oauth_ipc_sign_in_reconnects_tools_and_sign_out() {
         .await;
     assert!(pending_event.auth_message.is_some());
     // A second start while pending is idempotent (no second browser step).
-    let again = invoke_ipc(&lab.webview, "start_mcp_oauth", json!({"server": "remote"}))
+    let again = lab
+        .reviewed("start_mcp_oauth")
         .expect("second start while pending");
     assert_eq!(again["auth"], "pending");
 
@@ -1011,8 +1061,7 @@ async fn mcp_oauth_ipc_sign_in_reconnects_tools_and_sign_out() {
     assert!(!status_wire.contains(&access_token));
 
     // --- sign out: tokens removed, runtime reconnected, tools gone -----------
-    let signed_out = invoke_ipc(&lab.webview, "sign_out_mcp", json!({"server": "remote"}))
-        .expect("sign_out_mcp IPC");
+    let signed_out = lab.reviewed("sign_out_mcp").expect("sign_out_mcp IPC");
     let row = lab.auth_row(&signed_out, "remote");
     assert_eq!(row["auth"], "needs_auth", "signed out → needs_auth");
     assert_eq!(row["connected"], false);
@@ -1073,8 +1122,7 @@ async fn mcp_oauth_ipc_sign_in_reconnects_tools_and_sign_out() {
         .contains("Sign in"));
 
     // Sign-out is idempotent (no tokens → still needs_auth, nothing errors).
-    let again = invoke_ipc(&lab.webview, "sign_out_mcp", json!({"server": "remote"}))
-        .expect("second sign-out");
+    let again = lab.reviewed("sign_out_mcp").expect("second sign-out");
     assert_eq!(lab.auth_row(&again, "remote")["auth"], "needs_auth");
 
     lab.runtime.shutdown().await;
@@ -1094,8 +1142,7 @@ async fn mcp_oauth_flow_error_shows_clean_message_and_retry_succeeds() {
     assert_eq!(row["oauth"]["configured"], true);
 
     // First sign-in: the browser opener fails (no authorize request is made).
-    let pending = invoke_ipc(&lab.webview, "start_mcp_oauth", json!({"server": "remote"}))
-        .expect("start IPC");
+    let pending = lab.reviewed("start_mcp_oauth").expect("start IPC");
     assert_eq!(pending["auth"], "pending");
     let failed = lab
         .auth_sink
@@ -1135,8 +1182,7 @@ async fn mcp_oauth_flow_error_shows_clean_message_and_retry_succeeds() {
     assert_eq!(registration_after_failure, 1);
 
     // Retry (no tokens → starts a fresh interactive sign-in).
-    let retry = invoke_ipc(&lab.webview, "retry_mcp_auth", json!({"server": "remote"}))
-        .expect("retry_mcp_auth IPC");
+    let retry = lab.reviewed("retry_mcp_auth").expect("retry_mcp_auth IPC");
     assert_eq!(retry["auth"], "pending");
     lab.follow_current_authorization().await;
     lab.auth_sink
@@ -1191,7 +1237,7 @@ async fn mcp_oauth_disable_keeps_tokens_and_delete_removes_them() {
     let _env = ENV_LOCK.lock().await;
     let mut lab = start_lab().await;
     lab.add_server("remote", json!({"auto": true}));
-    invoke_ipc(&lab.webview, "start_mcp_oauth", json!({"server": "remote"})).expect("start IPC");
+    lab.reviewed("start_mcp_oauth").expect("start IPC");
     lab.follow_current_authorization().await;
     lab.auth_sink
         .wait_for(
@@ -1378,7 +1424,7 @@ async fn mcp_oauth_sign_out_and_deletion_preserve_a_replacement_during_revocatio
         state.clients.insert("pre-client".to_owned(), None);
     });
     lab.add_server("remote", json!({"auto": true, "clientId": "pre-client"}));
-    invoke_ipc(&lab.webview, "start_mcp_oauth", json!({"server": "remote"})).unwrap();
+    lab.reviewed("start_mcp_oauth").unwrap();
     lab.follow_current_authorization().await;
     wait_for_overview(&lab, "signed in", |overview| {
         let row = &overview["mcp_servers"][0];
@@ -1406,7 +1452,7 @@ async fn mcp_oauth_sign_out_and_deletion_preserve_a_replacement_during_revocatio
             before
         });
         if action == "sign_out_mcp" {
-            let failed = invoke_ipc(&lab.webview, action, json!({"server": "remote"})).unwrap_err();
+            let failed = lab.reviewed(action).unwrap_err();
             let error = failed.as_str().unwrap();
             assert!(error.contains("sign-in changed"), "{error}");
             assert!(!error.contains(&old.tokens.access_token));
@@ -1435,7 +1481,7 @@ async fn mcp_oauth_pending_browser_sign_in_preserves_a_later_external_account() 
         state.clients.insert("pre-client".to_owned(), None);
     });
     lab.add_server("remote", json!({"auto": true, "clientId": "pre-client"}));
-    invoke_ipc(&lab.webview, "start_mcp_oauth", json!({"server": "remote"})).unwrap();
+    lab.reviewed("start_mcp_oauth").unwrap();
     lab.follow_current_authorization().await;
     wait_for_overview(&lab, "signed in", |overview| {
         overview["mcp_servers"][0]["connected"] == true
@@ -1443,11 +1489,12 @@ async fn mcp_oauth_pending_browser_sign_in_preserves_a_later_external_account() 
     .await;
     let store = OAuthTokenStore::new(lab.token_file());
     let mut newer = store.read_server("remote").unwrap().unwrap();
-    invoke_ipc(&lab.webview, "start_mcp_oauth", json!({"server": "remote"})).unwrap();
+    lab.reviewed("start_mcp_oauth").unwrap();
+    let authorization = lab.authorization_url().await;
     newer.tokens.access_token = "other-client-token".into();
     store.write_server("remote", &newer).unwrap();
     let before = std::fs::read(store.path()).unwrap();
-    lab.follow_current_authorization().await;
+    lab.follow_authorization(authorization).await;
     let error = lab
         .auth_sink
         .wait_for(
@@ -1495,7 +1542,8 @@ async fn mcp_oauth_sign_out_still_deletes_local_tokens_when_revocation_fails() {
         "remote",
         json!({"auto": true, "clientId": "pre-client", "scope": "mcp:tools"}),
     );
-    let pending = invoke_ipc(&lab.webview, "start_mcp_oauth", json!({"server": "remote"}))
+    let pending = lab
+        .reviewed("start_mcp_oauth")
         .expect("start_mcp_oauth IPC");
     assert_eq!(pending["auth"], "pending");
     lab.follow_current_authorization().await;
@@ -1513,7 +1561,8 @@ async fn mcp_oauth_sign_out_still_deletes_local_tokens_when_revocation_fails() {
     assert!(token_path.exists(), "signed in: local token entry exists");
 
     // Revocation answers 500 but sign-out still succeeds and deletes the local entry.
-    let signed_out = invoke_ipc(&lab.webview, "sign_out_mcp", json!({"server": "remote"}))
+    let signed_out = lab
+        .reviewed("sign_out_mcp")
         .expect("sign-out must succeed even when revocation fails");
     let row = lab.auth_row(&signed_out, "remote");
     assert_eq!(row["auth"], "needs_auth");
@@ -1547,13 +1596,232 @@ async fn mcp_oauth_sign_out_still_deletes_local_tokens_when_revocation_fails() {
     assert!(!overview_wire.contains("client-secret"));
 
     // Idempotent second sign-out: nothing stored, so no second revocation request.
-    let again = invoke_ipc(&lab.webview, "sign_out_mcp", json!({"server": "remote"}))
-        .expect("second sign-out");
+    let again = lab.reviewed("sign_out_mcp").expect("second sign-out");
     assert_eq!(lab.auth_row(&again, "remote")["auth"], "needs_auth");
     assert_eq!(
         lab.mock.with(|state| state.revocation_requests),
         1,
         "no stored token means local-only sign-out"
     );
+    lab.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_auth_review_requires_the_original_window_workspace_registration_and_account() {
+    let _env = ENV_LOCK.lock().await;
+    let mut lab = start_lab().await;
+    lab.mock.with(|state| {
+        state.clients.insert("pre-client".to_owned(), None);
+    });
+    lab.add_server("remote", json!({"auto":true,"clientId":"pre-client"}));
+    let receipt = |lab: &Lab| {
+        lab.auth_row(&lab.overview(), "remote")["auth_revision"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let reject = |lab: &Lab, revision: &str| {
+        for command in ["start_mcp_oauth", "retry_mcp_auth", "sign_out_mcp"] {
+            let error = invoke_ipc(
+                &lab.webview,
+                command,
+                json!({"server":"remote","revision":revision}),
+            )
+            .unwrap_err();
+            assert_eq!(error, crate::app::mcp_auth_review::CHANGED);
+        }
+    };
+    let original = receipt(&lab);
+    assert_eq!(original.len(), 32);
+    assert_eq!(receipt(&lab), original);
+    for command in ["start_mcp_oauth", "retry_mcp_auth", "sign_out_mcp"] {
+        assert_eq!(
+            invoke_ipc(&lab.webview, command, json!({"server":"remote"})).unwrap_err(),
+            crate::app::mcp_auth_review::CHANGED
+        );
+    }
+    reject(&lab, "unreviewed");
+    lab.runtime.disconnect_reviews(false);
+    reject(&lab, &original);
+    let before = receipt(&lab);
+    assert_ne!(before, original);
+    let destination = lab.fixture.add_workspace("second");
+    lab.runtime
+        .open_workspace(destination.to_str().unwrap())
+        .await
+        .unwrap();
+    reject(&lab, &before);
+    let before = receipt(&lab);
+    let config = &lab.fixture.paths().global_config;
+    let old = std::fs::read_to_string(config).unwrap();
+    assert!(old.contains("pre-client"));
+    std::fs::write(config, old.replace("pre-client", "replacement-client")).unwrap();
+    reject(&lab, &before);
+    assert!(lab
+        .auth_row(&lab.overview(), "remote")
+        .get("auth_revision")
+        .is_none());
+    std::fs::write(config, &old).unwrap();
+    reject(&lab, &before);
+    let issued = receipt(&lab);
+    std::fs::write(config, format!("{old}\n# harmless unrelated edit\n")).unwrap();
+    assert_eq!(receipt(&lab), issued);
+    assert!(lab.opener_rx.try_recv().is_err());
+    assert!(!lab.token_file().exists());
+    lab.reviewed("start_mcp_oauth").unwrap();
+    lab.follow_current_authorization().await;
+    wait_for_overview(&lab, "reviewed sign-in", |v| {
+        v["mcp_servers"][0]["connected"] == true
+    })
+    .await;
+    let before = receipt(&lab);
+    let store = OAuthTokenStore::new(lab.token_file());
+    let mut replacement = store.read_server("remote").unwrap().unwrap();
+    store.write_server("other", &replacement).unwrap();
+    assert_eq!(receipt(&lab), before);
+    replacement.tokens.access_token = "private-replacement-label".to_owned();
+    store.write_server("remote", &replacement).unwrap();
+    let expected = std::fs::read(store.path()).unwrap();
+    reject(&lab, &before);
+    assert_eq!(std::fs::read(store.path()).unwrap(), expected);
+    assert_ne!(receipt(&lab), before);
+    assert!(!lab
+        .overview()
+        .to_string()
+        .contains("private-replacement-label"));
+    assert_eq!(lab.mock.with(|state| state.revocation_requests), 0);
+    lab.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_auth_review_rechecks_registration_before_opening_browser_and_saving() {
+    let _env = ENV_LOCK.lock().await;
+    for before_browser in [true, false] {
+        let mut lab = start_lab().await;
+        lab.mock.with(|state| {
+            state.clients.insert("pre-client".to_owned(), None);
+        });
+        lab.add_server("remote", json!({"auto":true,"clientId":"pre-client"}));
+        let change = |lab: &Lab| {
+            let path = &lab.fixture.paths().global_config;
+            let old = std::fs::read_to_string(path).unwrap();
+            assert!(old.contains("pre-client"));
+            std::fs::write(path, old.replace("pre-client", "replacement-client")).unwrap();
+        };
+        if before_browser {
+            let (arrived, waiting) = tokio::sync::oneshot::channel();
+            let (resume, held) = tokio::sync::oneshot::channel();
+            lab.mock
+                .with(|state| state.discovery_gate = Some((arrived, held)));
+            lab.reviewed("start_mcp_oauth").unwrap();
+            tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+            change(&lab);
+            resume.send(()).unwrap();
+        } else {
+            lab.reviewed("start_mcp_oauth").unwrap();
+            let url = lab.authorization_url().await;
+            change(&lab);
+            lab.follow_authorization(url).await;
+        }
+        let error = lab
+            .auth_sink
+            .wait_for(
+                "stale reviewed registration",
+                |event| event.server == "remote" && event.auth == McpAuthState::Error,
+                WAIT,
+            )
+            .await;
+        assert_eq!(
+            error.auth_message.as_deref(),
+            Some(crate::app::mcp_auth_review::CHANGED)
+        );
+        assert!(lab.opener_rx.try_recv().is_err());
+        assert!(!lab.token_file().exists());
+        assert!(lab
+            .auth_row(&lab.overview(), "remote")
+            .get("auth_revision")
+            .is_none());
+        lab.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_auth_review_sign_out_abandons_local_removal_after_window_reload() {
+    let _env = ENV_LOCK.lock().await;
+    let mut lab = start_lab().await;
+    lab.mock.with(|state| {
+        state.clients.insert("pre-client".to_owned(), None);
+    });
+    lab.add_server("remote", json!({"auto":true,"clientId":"pre-client"}));
+    lab.reviewed("start_mcp_oauth").unwrap();
+    lab.follow_current_authorization().await;
+    wait_for_overview(&lab, "reviewed login", |v| {
+        v["mcp_servers"][0]["connected"] == true
+    })
+    .await;
+    let before = std::fs::read(lab.token_file()).unwrap();
+    let (arrived, waiting) = tokio::sync::oneshot::channel();
+    let (resume, held) = tokio::sync::oneshot::channel();
+    lab.mock
+        .with(|state| state.revocation_gate = Some((arrived, held)));
+    let runtime = Arc::clone(&lab.runtime);
+    let change = tokio::spawn(async move {
+        tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+        runtime.disconnect_reviews(false);
+        resume.send(()).unwrap();
+    });
+    let result = lab.reviewed("sign_out_mcp").unwrap_err();
+    change.await.unwrap();
+    assert_eq!(result, crate::app::mcp_auth_review::CHANGED);
+    assert_eq!(std::fs::read(lab.token_file()).unwrap(), before);
+    assert_eq!(lab.mock.with(|state| state.revocation_requests), 1);
+    lab.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_auth_review_reports_account_replacement_after_save_before_reconnect() {
+    let _env = ENV_LOCK.lock().await;
+    let mut lab = start_lab().await;
+    lab.mock.with(|state| {
+        state.clients.insert("pre-client".to_owned(), None);
+    });
+    lab.add_server("remote", json!({"auto":true,"clientId":"pre-client"}));
+    let (arrived, waiting) = tokio::sync::oneshot::channel();
+    let (resume, held) = tokio::sync::oneshot::channel();
+    lab.mock
+        .with(|state| state.reconnect_gate = Some((arrived, held)));
+    lab.reviewed("start_mcp_oauth").unwrap();
+    lab.follow_current_authorization().await;
+    tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+    let store = OAuthTokenStore::new(lab.token_file());
+    let mut replacement = store.read_server("remote").unwrap().unwrap();
+    replacement.tokens.access_token = "replacement-after-save".to_owned();
+    // A concurrent valid sign-in. Do not prompt the normal 401 refresh
+    // during the subsequent tools/list request.
+    lab.mock.with(|state| {
+        state.access.insert(replacement.tokens.access_token.clone());
+    });
+    store.write_server("remote", &replacement).unwrap();
+    let before = std::fs::read(store.path()).unwrap();
+    resume.send(()).unwrap();
+    let error = lab
+        .auth_sink
+        .wait_for(
+            "replaced while reconnecting",
+            |event| event.server == "remote" && event.auth != McpAuthState::Pending,
+            WAIT,
+        )
+        .await;
+    assert_eq!(error.auth, McpAuthState::Error);
+    assert_eq!(
+        error.auth_message.as_deref(),
+        Some(crate::app::mcp_auth_review::CHANGED)
+    );
+    let overview = lab.overview();
+    let row = lab.auth_row(&overview, "remote");
+    assert_eq!(row["auth"], "error");
+    assert_eq!(row["connected"], false);
+    assert!(!overview.to_string().contains("replacement-after-save"));
+    assert_eq!(std::fs::read(store.path()).unwrap(), before);
     lab.runtime.shutdown().await;
 }

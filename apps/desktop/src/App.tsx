@@ -229,6 +229,7 @@ import {
   type McpAuthState,
   type McpCatalogChangedEvent,
   type McpServerInput,
+  type McpServerSetting,
   type MessageDto,
   type OpenInEditor,
   type PermissionDecision,
@@ -404,7 +405,7 @@ import { DockReadPanel, type DockFiles } from './components/DockFileTabs';
 import { diagnosticLocation, diagnosticSource, type DiagnosticTarget } from './lib/lspDiagnostic';
 import type { QuickOpenScope, TabScope } from './lib/quickOpen';
 import { FindBar } from './components/FindBar';
-import { McpPicker } from './components/McpPicker';
+import { McpPicker, type McpPickerAction } from './components/McpPicker';
 import { MessageNav } from './components/MessageNav';
 import { adjacentPrompt, promptRows, samePrompts, scrollToPrompt, type PromptCursor, type PromptRow } from './lib/messageNav';
 import { leavePromptFocus, loadedLabel, loadedPromptLabel, moveFindFocus, moveTranscriptFocus, prepareLatestJump, promptFocus, transcriptShortcuts } from './lib/transcript';
@@ -3005,7 +3006,7 @@ export function App() {
         previous.preferences.activeTabId === next.preferences.activeTabId && previous.draft === next.draft &&
         sameSetupDraft(previous, next.board);
       next = {
-        ...next, composerOwner: previous.composerOwner + 1, attachmentRead: null,
+        ...next, composerOwner: previous.composerOwner + 1, attachmentRead: null, mcpPickerOpen: false,
         toasts: next.toasts.filter((toast) => !toast.action?.queueReview && !toast.action?.terminalLink),
         pendingAttachments: keep ? next.pendingAttachments : [], quotes: keep ? next.quotes : [], worktreeMenuAnchor: null,
         renameOpen: false, renameTarget: null, renameSuggest: false, renameBusy: false,
@@ -7412,6 +7413,7 @@ export function App() {
   async function handleSetMcpServerEnabled(
     name: string,
     enabled: boolean,
+    current?: () => boolean,
   ): Promise<string | null> {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
@@ -7423,6 +7425,7 @@ export function App() {
     settingsSeqRef.current += 1;
     try {
       const overview = await setMcpServerEnabled(name, enabled);
+      if (current && !current()) return null;
       void refreshComposerMenu(true);
       update((s) => ({
         ...s,
@@ -7433,7 +7436,8 @@ export function App() {
       pushToast('success', `MCP server ${name} ${enabled ? 'enabled' : 'disabled'}.`);
       return null;
     } catch (reason) {
-      const message = describeError(reason);
+      if (current && !current()) return null;
+      const message = current ? 'Check the server in Settings.' : describeError(reason);
       pushToast('error', `Could not update the MCP server: ${message}`);
       return message;
     }
@@ -7761,7 +7765,8 @@ export function App() {
       // up the live connection, tool counts and final auth state.
       void refreshSettingsOverview();
     } else if (event.auth === 'error') {
-      pushToast('error', event.auth_message ?? `MCP sign-in failed for ${event.server}.`);
+      pushToast('error', ref.current.mcpPickerOpen ? 'MCP sign-in failed. Review the server in Settings.'
+        : event.auth_message ?? `MCP sign-in failed for ${event.server}.`);
       void refreshSettingsOverview();
     } else if (event.auth === 'pending') {
       void refreshSettingsOverview();
@@ -7837,45 +7842,60 @@ export function App() {
     if (targets.palette) scheduler.surface('palette', workspace);
   }
 
-  function mcpAuthActionGuard(message: string): string | null {
-    const cur = ref.current;
-    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
-      const blocked = 'Settings are read-only right now; try again in a moment.';
-      pushToast('error', blocked);
-      return blocked;
+  // Settings and the picker must authorize the same visible HTTP row.
+  // Never substitute a newer receipt by looking up a name after an await.
+  function mcpAuthAction(server: string, picker?: () => boolean) {
+    const view = state.settingsOverview;
+    const rows = view?.mcp_servers.filter(row => row.name === server);
+    const revision = rows?.[0]?.auth_revision;
+    function current() {
+      const s = ref.current;
+      return picker ? picker() : s.view === 'settings' && s.settingsTab === 'mcp' &&
+        s.settingsOverview === view && s.settingsWorkspace === state.board.workspacePath &&
+        s.board.workspacePath === state.board.workspacePath && s.composerOwner === state.composerOwner &&
+        !s.settingsLoading && !s.settingsError && !settingsChangeLocked(s) && !s.paletteOpen &&
+        !s.board.busy && !runningSessionIdsOf(s.board).length;
     }
-    if (cur.board.busy) {
-      pushToast('error', message);
-      return message;
-    }
-    return null;
+    if (!current() || document.hidden || rows?.length !== 1 || rows[0].transport !== 'http' ||
+        !revision || !/^[0-9a-f]{32}$/.test(revision) ||
+        view?.mcp_servers.some(row => row.auth === 'pending')) return null;
+    return { current, revision };
   }
 
-  async function handleStartMcpOAuth(server: string): Promise<string | null> {
-    const blocked = mcpAuthActionGuard(
-      'A turn is running — stop it before signing in to MCP servers.',
-    );
-    if (blocked !== null) return blocked;
+  function mcpAuthUnavailable() {
+    const message = 'Could not verify this sign-in. Review the current server and try again.';
+    const s = ref.current;
+    if (s.composerOwner === state.composerOwner && s.settingsOverview === state.settingsOverview &&
+        (s.mcpPickerOpen || (s.view === 'settings' && s.settingsTab === 'mcp'))) {
+      pushToast('error', message);
+      void refreshSettingsOverview();
+    }
+    return message;
+  }
+
+  async function handleStartMcpOAuth(server: string, picker?: () => boolean): Promise<string | null> {
+    const action = mcpAuthAction(server, picker);
+    if (!action) return mcpAuthUnavailable();
     try {
-      const status = await startMcpOAuth(server);
+      const status = await startMcpOAuth(server, action.revision);
+      if (!action.current()) return null;
       applyMcpAuthRow(server, status.auth, status.auth_message);
       pushToast('info', `Browser opened for ${server}. Finish signing in there.`);
       return null;
-    } catch (reason) {
-      const message = describeError(reason);
-      pushToast('error', `Could not start MCP sign-in: ${message}`);
-      return message;
+    } catch {
+      return action.current() ? mcpAuthUnavailable() : null;
     }
   }
 
-  async function handleSignOutMcp(server: string): Promise<string | null> {
-    const blocked = mcpAuthActionGuard(
-      'A turn is running — stop it before signing out of MCP servers.',
-    );
-    if (blocked !== null) return blocked;
+  async function handleSignOutMcp(server: string, picker?: () => boolean): Promise<string | null> {
+    const action = mcpAuthAction(server, picker);
+    if (!action) return mcpAuthUnavailable();
     settingsSeqRef.current += 1;
     try {
-      const overview = await signOutMcp(server);
+      const overview = await signOutMcp(server, action.revision);
+      if (!action.current()) return null;
+      setMcpSkillSignal(value => value + 1);
+      catalogRefresh.current?.reconnected();
       update((s) => ({
         ...s,
         settingsOverview: overview,
@@ -7884,30 +7904,25 @@ export function App() {
       }));
       pushToast('success', `Signed out of ${server}.`);
       return null;
-    } catch (reason) {
-      const message = describeError(reason);
-      pushToast('error', `Could not sign out of ${server}: ${message}`);
-      return message;
+    } catch {
+      return action.current() ? mcpAuthUnavailable() : null;
     }
   }
 
-  async function handleRetryMcpAuth(server: string): Promise<string | null> {
-    const blocked = mcpAuthActionGuard(
-      'A turn is running — stop it before reconnecting MCP servers.',
-    );
-    if (blocked !== null) return blocked;
+  async function handleRetryMcpAuth(server: string, picker?: () => boolean): Promise<string | null> {
+    const action = mcpAuthAction(server, picker);
+    if (!action) return mcpAuthUnavailable();
     try {
-      const status = await retryMcpAuth(server);
+      const status = await retryMcpAuth(server, action.revision);
+      if (!action.current()) return null;
       applyMcpAuthRow(server, status.auth, status.auth_message);
       if (status.auth === 'pending') {
         pushToast('info', `Browser opened for ${server}. Finish signing in there.`);
       }
       void refreshSettingsOverview();
       return null;
-    } catch (reason) {
-      const message = describeError(reason);
-      pushToast('error', `Could not retry MCP sign-in: ${message}`);
-      return message;
+    } catch {
+      return action.current() ? mcpAuthUnavailable() : null;
     }
   }
 
@@ -15739,15 +15754,51 @@ export function App() {
   }
 
   const mcpPickerFocus = useRef<HTMLElement | null>(null);
+  const mcpPickerSequence = useRef(0);
+  const pickerGeneration = mcpPickerSequence.current;
+
+  function currentMcpPicker() {
+    const s = ref.current;
+    return s.mcpPickerOpen && pickerGeneration === mcpPickerSequence.current &&
+      state.composerOwner === s.composerOwner && state.board.workspacePath === s.board.workspacePath &&
+      s.settingsWorkspace === s.board.workspacePath && s.settingsOverview === state.settingsOverview &&
+      !s.settingsLoading && !s.settingsError && !settingsChangeLocked(s) && !s.board.busy &&
+      !runningSessionIdsOf(s.board).length;
+  }
+
+  async function pickerAction(server: McpServerSetting, action: McpPickerAction) {
+    const rows = state.settingsOverview?.mcp_servers;
+    if (!currentMcpPicker() || !rows?.includes(server) || rows.some(row => row.auth === 'pending') ||
+        rows.filter(row => row.name === server.name).length !== 1) return null;
+    if (action === 'toggle') return handleSetMcpServerEnabled(server.name, !server.enabled, currentMcpPicker);
+    // The workspace or a registration can change while the user is reviewing
+    // a row. Never switch a confirmation to a newer entry with the same name.
+    const overview = await getSettingsOverview();
+    if (!currentMcpPicker() || document.hidden) return null;
+    const fresh = overview.mcp_servers.filter(row => row.name === server.name);
+    if (overview.config_path !== state.settingsOverview?.config_path || fresh.length !== 1 ||
+        !server.auth_revision || fresh[0]?.auth_revision !== server.auth_revision ||
+        fresh[0].enabled !== server.enabled || fresh[0].auth !== server.auth ||
+        fresh[0].connected !== server.connected || fresh[0].skills_revision !== server.skills_revision ||
+        overview.mcp_servers.some(row => row.auth === 'pending')) {
+      void refreshSettingsOverview();
+      return 'changed';
+    }
+    if (action === 'signIn') return handleStartMcpOAuth(server.name, currentMcpPicker);
+    if (action === 'retry') return handleRetryMcpAuth(server.name, currentMcpPicker);
+    return handleSignOutMcp(server.name, currentMcpPicker);
+  }
 
   function openMcpPicker(anchor: HTMLElement | null) {
     if (navigationLocked(ref.current)) return;
+    mcpPickerSequence.current++;
     mcpPickerFocus.current = anchor;
     update((s) => ({ ...s, mcpPickerOpen: true }));
     void refreshSettingsOverview();
   }
 
   function closeMcpPicker(manage = false) {
+    mcpPickerSequence.current++;
     const anchor = mcpPickerFocus.current;
     mcpPickerFocus.current = null;
     update((s) => ({ ...s, mcpPickerOpen: false }));
@@ -24831,8 +24882,9 @@ export function App() {
           servers={state.settingsOverview?.mcp_servers ?? []}
           loading={state.settingsLoading}
           failed={state.settingsError !== null}
-          locked={board.busy || runningSessionIds.length > 0 || navigationLocked(state)}
-          onToggle={handleSetMcpServerEnabled}
+          locked={board.busy || runningSessionIds.length > 0 || settingsChangeLocked(state)}
+          current={currentMcpPicker}
+          onAction={pickerAction}
           onDismiss={() => closeMcpPicker()}
           onManage={() => closeMcpPicker(true)}
         />

@@ -2,6 +2,56 @@ use super::*;
 use crate::tui::state::AppState;
 
 #[test]
+fn single_line_down_uses_source_indices_and_keeps_wheel_wrap_and_fold_boundaries() {
+    use crate::tui::state::QueueOrigin;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let down = |state: &mut AppState| {
+        assert!(state
+            .handle_key(
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                std::time::Instant::now()
+            )
+            .is_empty());
+    };
+    let mut state = AppState::new(".");
+    state.composer_width = 64;
+    for text in ["ab    cd", "界👩‍💻", "cafe\u{301}"] {
+        state.composer.restore_queued(text, QueueOrigin::plain());
+        state.composer.move_left();
+        let before = state.composer.cursor();
+        state.wheel_prompt(true);
+        assert_eq!(state.composer.cursor(), before);
+        down(&mut state);
+        assert_eq!(state.composer.cursor(), text.chars().count());
+        assert!(state.composer.selection().is_none());
+        state.composer.insert_char('X');
+        assert_eq!(state.composer.text(), format!("{text}X"));
+        state.composer.undo_edit(false);
+        assert_eq!(state.composer.cursor(), text.chars().count());
+        assert_eq!(state.composer.take_prompt().as_deref(), Some(text));
+    }
+    let paste = "one\ntwo\nthree\nfour";
+    state.handle_paste(paste);
+    state.composer.buffer_edge(false, false);
+    assert_eq!(state.editor_layout(64).rows.len(), 1);
+    down(&mut state);
+    assert_eq!(state.composer.cursor(), paste.chars().count());
+    assert_eq!(
+        state.projected_draft().chars.iter().collect::<String>(),
+        "[Pasted 4 lines]"
+    );
+    assert_eq!(state.composer.take_prompt().as_deref(), Some(paste));
+    for (width, text, next) in [(4, "abcdefghij", 5), (30, "abcd\nefghij", 6)] {
+        state.composer_width = width;
+        state.composer.set_text(text);
+        state.composer.place(1, false);
+        down(&mut state);
+        assert_eq!(state.composer.cursor(), next);
+        assert_eq!(state.composer.text(), text);
+    }
+}
+
+#[test]
 fn grapheme_navigation_never_slices_combining_marks_or_joined_emoji() {
     let mut composer = Composer::default();
     composer.set_text("e\u{301}👩‍💻界\n文");

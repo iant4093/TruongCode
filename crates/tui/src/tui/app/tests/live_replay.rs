@@ -373,6 +373,7 @@ fn typed_tool_cancellation_stops_the_owned_clock_without_marking_workers_active(
         output: "Worker active".into(),
         is_error: cancelled,
         cancelled,
+        exit_code: None,
         truncated: false,
         diff: None,
         images: vec![],

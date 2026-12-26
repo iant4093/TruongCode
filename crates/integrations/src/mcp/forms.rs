@@ -74,11 +74,39 @@ pub enum McpFormOutcome {
     Unavailable,
 }
 
-/// An interactive host, installed once on its own MCP manager.
+/// A host bound to its own tool handles, never to a shared connection.
 #[async_trait]
 pub trait McpFormHandler: Send + Sync {
+    /// Interactive hosts can review elicitation. A headless observer opts
+    /// out of both the advertised capability and any form continuation.
+    fn accepts_forms(&self) -> bool {
+        true
+    }
+
+    /// A tool result requested unadvertised elicitation. No form contents,
+    /// routing keys or request state are exposed to an observing host.
+    fn input_rejected(&self, _session_id: Uuid) {}
+
     /// Display for the exact tool owner. Drop removes the pending form.
     async fn ask(&self, session_id: Uuid, call_id: &str, form: Arc<McpForm>) -> McpFormOutcome;
+}
+
+// A rejected elicitation need not have a valid or supported schema. Look
+// only at the method in the input request slots. Text, errors and arbitrary
+// nested metadata must never be interpreted as a demand for input.
+pub(super) fn requested_input(result: &Value) -> bool {
+    if result["resultType"] != "input_required" {
+        return false;
+    }
+    let requests = &result["inputRequests"];
+    let asks = |item: &Value| item["method"] == "elicitation/create";
+    asks(requests)
+        || requests
+            .as_object()
+            .is_some_and(|map| map.values().any(asks))
+        || requests
+            .as_array()
+            .is_some_and(|list| list.iter().any(asks))
 }
 
 /// One validated form. A form with no fields still needs an explicit

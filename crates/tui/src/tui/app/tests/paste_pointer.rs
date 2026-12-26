@@ -3,6 +3,8 @@ use super::*;
 use crossterm::event::{MouseButton, MouseEventKind};
 use ratatui::buffer::Buffer;
 
+mod drag;
+
 const LABEL: &str = "[Pasted 3 lines]";
 const BODY: &str = "start\nmiddle\nend";
 

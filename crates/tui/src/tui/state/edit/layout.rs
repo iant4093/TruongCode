@@ -170,6 +170,18 @@ impl AppState {
         self.move_row(down, extend, true)
     }
 
+    /// Plain Down has no forward history destination on a fresh draft.
+    /// Use the source end, including any folded ranges, never the display
+    /// column. Up and Down while browsing retain one-key history access.
+    pub(in crate::tui) fn down_to_draft_end(&mut self) -> bool {
+        if self.composer.history_pos.is_some() || self.composer.cursor == self.composer.chars.len()
+        {
+            return false;
+        }
+        self.composer.buffer_edge(true, false);
+        true
+    }
+
     /// One wheel notch steps one projected row, including soft wraps.
     /// At the first or last row the column stays put. In particular,
     /// this never falls through to prompt recall or command completion.

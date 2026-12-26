@@ -8,6 +8,9 @@ mod auth_backup;
 #[path = "mini_terminal/auth_picker.rs"]
 mod auth_picker;
 
+#[path = "mini_terminal/composer_drag.rs"]
+mod composer_drag;
+
 #[path = "mini_terminal/secret_entry.rs"]
 mod secret_entry;
 
@@ -15,6 +18,10 @@ mod secret_entry;
 mod failure;
 #[path = "mini_terminal/fence.rs"]
 mod fence;
+#[path = "mini_terminal/launch_chat.rs"]
+mod launch_chat;
+#[path = "mini_terminal/link_references.rs"]
+mod link_references;
 #[path = "mini_terminal/mcp_auth.rs"]
 mod mcp_auth;
 #[path = "support/mcp_form.rs"]
@@ -23,6 +30,8 @@ mod mcp_form;
 mod mcp_list;
 #[path = "support/mention_skills.rs"]
 mod mention_skills;
+#[path = "mini_terminal/permission_pointer.rs"]
+mod permission_pointer;
 #[path = "mini_terminal/picker_signals.rs"]
 mod picker_signals;
 #[path = "mini_terminal/piped.rs"]
@@ -40,6 +49,8 @@ mod tab_activity;
 mod usage;
 #[path = "mini_terminal/version.rs"]
 mod version;
+#[path = "mini_terminal/wizard.rs"]
+mod wizard;
 #[path = "mini_terminal/worker_mentions.rs"]
 mod worker_mentions;
 
@@ -151,6 +162,20 @@ impl Pty {
         editor: Option<&str>,
         image: Option<&str>,
     ) -> Command {
+        let (mut cmd, id) = Self::session_fixture(root, url, args, no_color, saved, editor, image);
+        cmd.args(["-s", &id.to_string()]);
+        cmd
+    }
+
+    fn session_fixture(
+        root: &Path,
+        url: &str,
+        args: &[&str],
+        no_color: Option<&str>,
+        saved: Option<&str>,
+        editor: Option<&str>,
+        image: Option<&str>,
+    ) -> (Command, uuid::Uuid) {
         let project = root.join("project");
         fs::create_dir(&project).unwrap();
         let project = canonicalize_workspace(&project).unwrap();
@@ -223,15 +248,14 @@ impl Pty {
             .env("XDG_STATE_HOME", root.join("state"))
             .env("OPENCODE_RS_MODELS", models)
             .env("PTY_TEST_KEY", KEY)
-            .args(args)
-            .args(["-s", &session.id.to_string()]);
+            .args(args);
         if let Some(editor) = editor {
             cmd.env("VISUAL", editor);
         }
         if let Some(no_color) = no_color {
             cmd.env("NO_COLOR", no_color);
         }
-        cmd
+        (cmd, session.id)
     }
 
     fn attach(cmd: Command, capture_stdout: bool) -> Self {
@@ -3960,6 +3984,25 @@ fn paste_pointer_reveals_only_the_clicked_fold_in_both_private_composers() {
             assert!(!public.contains(private), "released {private}");
         }
         assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]52;"));
+    }
+}
+
+#[test]
+fn single_line_down_lands_after_the_last_character_of_a_tabbed_paste_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut term = Pty::launch_mode(root.path(), "http://127.0.0.1:1", &[mode], None, None);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"\x1b[200~ab\tcd\x1b[201~");
+        screen.wait(&mut term, &["ab    cd"]);
+        term.send(b"\x1b[D\x1b[BX");
+        screen.check(&mut term, &["ab    cdX"], &["ab    cXd"]);
+        term.send("界Y\x1b[D\x1b[D\x1b[BZ".as_bytes());
+        screen.check(&mut term, &["ab    cdX界YZ"], &["Z界"]);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("ab    cd") && !public.contains("cdX"));
     }
 }
 

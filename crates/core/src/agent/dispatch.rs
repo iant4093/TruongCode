@@ -126,6 +126,7 @@ pub(crate) struct CallOutcome {
     pub(crate) recordings: Vec<super::RecordingAttachment>,
     /// `true` when this outcome is a synthetic `"Cancelled by user"` result.
     pub(crate) cancelled: bool,
+    pub(crate) exit_code: Option<u32>,
 }
 
 impl CallOutcome {
@@ -143,6 +144,7 @@ impl CallOutcome {
             documents: Vec::new(),
             recordings: Vec::new(),
             cancelled: true,
+            exit_code: None,
         }
     }
 }
@@ -424,6 +426,18 @@ impl AgentRunner {
                             Vec::new()
                         },
                         cancelled: false,
+                        exit_code: if call.name == "bash"
+                            && !tool.is_read_only()
+                            && tool.permission_action() == Some(crate::PermissionAction::Shell)
+                        {
+                            output
+                                .metadata
+                                .get("exit_code")
+                                .and_then(serde_json::Value::as_u64)
+                                .and_then(|code| u32::try_from(code).ok())
+                        } else {
+                            None
+                        },
                     },
                     Err(error) => self.error_outcome(
                         call,
@@ -451,6 +465,7 @@ impl AgentRunner {
                 documents: Vec::new(),
                 recordings: Vec::new(),
                 cancelled: false,
+                exit_code: None,
             },
             Err(error) => CallOutcome {
                 call_id: call.call_id.clone(),
@@ -463,6 +478,7 @@ impl AgentRunner {
                 documents: Vec::new(),
                 recordings: Vec::new(),
                 cancelled: false,
+                exit_code: None,
             },
         }
     }

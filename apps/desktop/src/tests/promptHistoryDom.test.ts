@@ -92,7 +92,82 @@ function noSend() {
   expect(actions).toEqual([]);
 }
 
+function historyViewport(count = 2) {
+  const list = document.querySelector<HTMLElement>('.prompt-history-list')!;
+  Object.defineProperty(list, 'clientHeight', { value: count * 32 });
+  list.getBoundingClientRect = () => new DOMRect(0, 80, 220, list.clientHeight);
+  rows().forEach((row, index) => {
+    Object.defineProperties(row, { offsetTop: { value: index * 32 }, offsetHeight: { value: 32 } });
+    row.getBoundingClientRect = () => new DOMRect(0, 80 + row.offsetTop - list.scrollTop, 220, 32);
+  });
+  list.scrollTop = 32;
+  return list;
+}
+
 describe('Shift+Up sent-prompt browser', () => {
+  it.each(['Enter', 'Tab', 'focus'])('rechecks visibility before %s even if scroll has not fired', async how => {
+    await mount();
+    open();
+    const list = historyViewport();
+    if (how !== 'focus') {
+      expect(key(filter(), how)).toBe(true);
+      expect(document.activeElement).toBe(filter());
+      expect(filter().hasAttribute('aria-activedescendant')).toBe(false);
+      expect(list.scrollTop).toBe(32);
+      expect(editor().placeholder).not.toBe(recent[0]);
+    }
+    act(() => editor().focus());
+    expect(filter()).toBeNull();
+    expect(editor().value).toBe('');
+    expect(saved()).toBeUndefined();
+    noSend();
+  });
+
+  it.each(['ArrowDown', 'ArrowUp'])('recovers from scrolling with %s at a visible edge', async arrow => {
+    await mount();
+    open();
+    const list = historyViewport();
+    const point = { bubbles: true, clientX: 10, clientY: 95 };
+    act(() => {
+      list.dispatchEvent(new WheelEvent('wheel', point));
+      list.dispatchEvent(new Event('scroll'));
+    });
+    expect(filter().hasAttribute('aria-activedescendant')).toBe(false);
+    act(() => { rows()[1]!.dispatchEvent(new MouseEvent('pointermove', point)); });
+    expect(filter().hasAttribute('aria-activedescendant')).toBe(false);
+    expect(key(filter(), 'Enter')).toBe(true);
+    expect(key(filter(), 'Tab')).toBe(true);
+    expect(editor().value).toBe('');
+    expect(key(filter(), arrow)).toBe(true);
+    const index = arrow === 'ArrowDown' ? 1 : 2;
+    expect(filter().getAttribute('aria-activedescendant')).toBe(rows()[index]!.id);
+    expect(editor().placeholder).toBe(recent[index]);
+    expect(list.scrollTop).toBe(32);
+    expect(key(filter(), 'Enter')).toBe(true);
+    expect(editor().value).toBe(recent[index]);
+    noSend();
+  });
+
+  it('accepts a deliberate visible click after scrolling, but leaves composition alone', async () => {
+    await mount();
+    open();
+    const list = historyViewport();
+    act(() => {
+      list.dispatchEvent(new Event('scroll'));
+      filter().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    });
+    const move = () => rows()[2]!.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientY: 122 }));
+    act(() => { move(); rows()[2]!.click(); });
+    expect(filter().hasAttribute('aria-activedescendant')).toBe(false);
+    expect(editor().value).toBe('');
+    act(() => { filter().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    act(() => { move(); });
+    expect(filter().getAttribute('aria-activedescendant')).toBe(rows()[2]!.id);
+    act(() => rows()[1]!.click());
+    expect(editor().value).toBe(recent[1]);
+    noSend();
+  });
+
   it('cancels only on a fresh Ctrl+G and never replaces the draft during composition', async () => {
     await mount();
     open();
@@ -168,6 +243,19 @@ describe('Shift+Up sent-prompt browser', () => {
     expect(document.activeElement).toBe(editor());
     expect(host.invoke.mock.calls.map(([cmd, args]) => [cmd, args.command])).toEqual(
       commands.map(command => ['run_session_shell', command]));
+    type(editor(), '');
+    expect(key(editor(), 'ArrowUp', { shiftKey: true })).toBe(true);
+    const reopened = document.querySelector<HTMLInputElement>('.prompt-history input')!;
+    const list = historyViewport(1);
+    act(() => { list.dispatchEvent(new Event('scroll')); });
+    expect(key(reopened, 'Enter')).toBe(true);
+    expect(editor().value).toBe('');
+    expect(reopened.hasAttribute('aria-activedescendant')).toBe(false);
+    expect(key(reopened, 'n', { ctrlKey: true, code: 'KeyN' })).toBe(true);
+    expect(reopened.getAttribute('aria-activedescendant')).toBe(rows()[1]!.id);
+    act(() => editor().focus());
+    expect(editor().value).toBe('');
+    expect(host.invoke).toHaveBeenCalledTimes(commands.length);
   });
 
   it('previews newest first, clamps arrows and highlights literal matching text without changing the draft', async () => {

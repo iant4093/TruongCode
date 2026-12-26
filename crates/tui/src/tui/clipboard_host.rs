@@ -285,7 +285,7 @@ impl Host {
         true
     }
 
-    fn copy_guard(&self) -> Result<Guard, &'static str> {
+    pub(super) fn copy_guard(&self) -> Result<Guard, &'static str> {
         self.copy_guard_for(CopySurface::Composer)
     }
 

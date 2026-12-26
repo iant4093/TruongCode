@@ -128,7 +128,7 @@ impl McpClient {
                 "MCP Skills unavailable on this connection".into(),
             ));
         }
-        let result = self.send(method, params, schema, false, None, None).await?;
+        let result = self.send(method, params, schema, None, None, None).await?;
         if skill_request && !self.supports_skills(generation) {
             return Err(McpError::Protocol("MCP Skills session expired".into()));
         }
@@ -140,7 +140,7 @@ impl McpClient {
         method: &str,
         params: Value,
         schema: Option<&Value>,
-        forms: bool,
+        forms: Option<(&dyn super::McpFormHandler, uuid::Uuid)>,
         progress: Option<super::progress::Lease<'_>>,
         resource_generation: Option<u64>,
     ) -> Result<Value, McpError> {
@@ -164,7 +164,9 @@ impl McpClient {
                 capabilities["extensions"][SKILLS] = json!({});
             }
         }
-        let interactive = forms && self.modern && method == "tools/call";
+        let interactive = self.modern
+            && method == "tools/call"
+            && forms.is_some_and(|(host, _)| host.accepts_forms());
         if interactive {
             params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["elicitation"] =
                 json!({"form": {}});
@@ -190,6 +192,11 @@ impl McpClient {
                 self.modern && kind != "complete"
             }
         }) {
+            if let Some((host, owner)) = forms {
+                if method == "tools/call" && super::forms::requested_input(&result) {
+                    host.input_rejected(owner);
+                }
+            }
             return Err(McpError::Protocol(format!(
                 "MCP {method} requires an unsupported additional interaction"
             )));
@@ -537,7 +544,7 @@ impl McpClient {
             "resources/read",
             json!({"uri":uri}),
             None,
-            false,
+            None,
             None,
             Some(generation),
         )
@@ -572,7 +579,7 @@ impl McpClient {
         tool: &str,
         arguments: &Value,
         schema: &Value,
-        forms: bool,
+        handler: Option<&dyn super::McpFormHandler>,
         response: Option<super::forms::Reply>,
         ctx: &opencode_core::tool::ToolContext,
     ) -> Result<Value, McpError> {
@@ -582,6 +589,7 @@ impl McpClient {
             response.attach(&mut params);
         }
         let lease = self.progress.bind(ctx, response_round);
+        let forms = handler.map(|host| (host, ctx.session_id));
         self.send("tools/call", params, Some(schema), forms, Some(lease), None)
             .await
     }

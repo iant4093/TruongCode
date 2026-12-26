@@ -367,6 +367,7 @@ pub fn mcp_server_settings(table: &toml::Table) -> Vec<McpServerSettingDto> {
             enabled,
             skills: entry.get("skills").and_then(toml::Value::as_bool) == Some(true),
             skills_revision: None,
+            auth_revision: None,
             command: if http { String::new() } else { command },
             args: if http { Vec::new() } else { args },
             cwd: if http {

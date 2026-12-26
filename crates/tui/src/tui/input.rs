@@ -1309,7 +1309,10 @@ impl AppState {
                     } else {
                         self.select_prev_tool();
                     }
-                } else if !self.composer.is_empty() && self.vertical(down, false) {
+                } else if !self.composer.is_empty()
+                    && (self.vertical(down, false)
+                        || down && key.modifiers.is_empty() && self.down_to_draft_end())
+                {
                     self.refresh_completion_overlay();
                 } else if key.modifiers.is_empty() {
                     self.recall_prompt(down, protect);
@@ -1865,35 +1868,23 @@ impl AppState {
             }
             return Vec::new();
         }
-        let excerpt = matches!(self.overlay, Overlay::Excerpt(_));
-        let hidden = !self.permission_ready()
-            || matches!(&self.overlay,Overlay::Excerpt(review)
-            if review.grant_visible != self.pending_permission.as_ref().map(|modal| modal.request.id));
-        let jobs = matches!(self.overlay, Overlay::Jobs(_));
-        let cancel = (excerpt || jobs)
+        use opencode_core::permission::PermissionDecision;
+        let cancel = matches!(self.overlay, Overlay::Excerpt(_) | Overlay::Jobs(_))
             && key.modifiers == KeyModifiers::CONTROL
             && matches!(key.code, KeyCode::Char('c' | 'C'));
-        let modifier = !(key.modifiers - KeyModifiers::SHIFT).is_empty();
-        let Some(modal) = self.pending_permission.as_mut() else {
-            return Vec::new();
-        };
-        let once_only = opencode_core::permission::engine::requires_one_time_consent(
-            modal.request.action,
-            &modal.request.target,
-        );
-        if modal.answered.is_some() || (modifier && !cancel) {
+        if (!(key.modifiers - KeyModifiers::SHIFT).is_empty() && !cancel)
+            || self
+                .pending_permission
+                .as_ref()
+                .is_none_or(|modal| modal.answered.is_some())
+        {
             return Vec::new();
         }
-        let visible = self
-            .permission_view
-            .as_mut()
-            .filter(|v| v.id == modal.request.id);
-        let hidden = hidden
-            || (super::render::requires_full_review(&modal.request)
-                && visible.as_ref().is_none_or(|view| !view.review_complete))
-            || (super::render::file_proposal(&modal.request) && visible.is_none())
-            || (jobs && visible.as_ref().is_none_or(|view| view.max != 0));
-        if let Some(view) = visible {
+        if let Some(view) = self.permission_view.as_mut().filter(|v| {
+            self.pending_permission
+                .as_ref()
+                .is_some_and(|modal| modal.request.id == v.id)
+        }) {
             view.offset = match key.code {
                 KeyCode::Up => view.offset.saturating_sub(1),
                 KeyCode::Down => view.offset.saturating_add(1).min(view.max),
@@ -1909,25 +1900,47 @@ impl AppState {
             return Vec::new();
         }
         let decision = match key.code {
-            KeyCode::Char('y' | 'Y') if !hidden => {
-                Some(opencode_core::permission::PermissionDecision::Allow)
-            }
-            KeyCode::Char('a' | 'A')
-                if self.user_shell != UserShell::Running
-                    && !hidden
-                    && !excerpt
-                    && !jobs
-                    && !once_only =>
-            {
-                Some(opencode_core::permission::PermissionDecision::AllowAlways)
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                Some(opencode_core::permission::PermissionDecision::Deny)
-            }
-            _ if cancel => Some(opencode_core::permission::PermissionDecision::Deny),
-            _ => None,
+            KeyCode::Char('y' | 'Y') => PermissionDecision::Allow,
+            KeyCode::Char('a' | 'A') => PermissionDecision::AllowAlways,
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => PermissionDecision::Deny,
+            _ if cancel => PermissionDecision::Deny,
+            _ => return Vec::new(),
         };
-        let Some(decision) = decision else {
+        self.answer_permission(decision)
+    }
+
+    pub(super) fn answer_permission(
+        &mut self,
+        decision: opencode_core::permission::PermissionDecision,
+    ) -> Vec<Effect> {
+        use opencode_core::permission::{engine::requires_one_time_consent, PermissionDecision};
+        let Some(modal) = self
+            .pending_permission
+            .as_ref()
+            .filter(|m| m.answered.is_none())
+        else {
+            return Vec::new();
+        };
+        if decision != PermissionDecision::Deny {
+            let jobs = matches!(self.overlay, Overlay::Jobs(_));
+            let visible = self.permission_view.filter(|v| v.id == modal.request.id);
+            let hidden = !self.permission_ready()
+                || matches!(&self.overlay, Overlay::Excerpt(review) if review.grant_visible!=Some(modal.request.id))
+                || (super::render::requires_full_review(&modal.request)
+                    && visible.is_none_or(|view| !view.review_complete))
+                || (super::render::file_proposal(&modal.request) && visible.is_none())
+                || (jobs && visible.is_none_or(|view| view.max != 0));
+            if hidden
+                || (decision == PermissionDecision::AllowAlways
+                    && (self.user_shell == UserShell::Running
+                        || matches!(self.overlay, Overlay::Excerpt(_))
+                        || jobs
+                        || requires_one_time_consent(modal.request.action, &modal.request.target)))
+            {
+                return Vec::new();
+            }
+        }
+        let Some(modal) = self.pending_permission.as_mut() else {
             return Vec::new();
         };
         let request_id = modal.request.id;

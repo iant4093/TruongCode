@@ -87,6 +87,7 @@ pub struct MockCassetteServer {
 }
 
 type ResponseGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+type FrameGate = (usize, ResponseGate);
 
 impl MockCassetteServer {
     /// Load the cassette at `cassette_path`, bind an ephemeral `127.0.0.1` port
@@ -109,6 +110,19 @@ impl MockCassetteServer {
     pub async fn start_with_gates(
         cassette_path: impl AsRef<Path>,
         gates: Vec<Option<ResponseGate>>,
+    ) -> Self {
+        Self::start_with_frame_gates(
+            cassette_path,
+            gates.into_iter().map(|gate| gate.map(|g| (0, g))).collect(),
+        )
+        .await
+    }
+
+    /// Hold a connection before the headers (0) or after a precise number
+    /// of complete SSE frames. The test controls when the stream continues.
+    pub async fn start_with_frame_gates(
+        cassette_path: impl AsRef<Path>,
+        gates: Vec<Option<FrameGate>>,
     ) -> Self {
         let turns = load_cassette(cassette_path.as_ref());
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -188,7 +202,7 @@ async fn run_server(
     turns: Arc<Mutex<VecDeque<CassetteTurn>>>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
     ready: oneshot::Sender<()>,
-    mut gates: std::vec::IntoIter<Option<ResponseGate>>,
+    mut gates: std::vec::IntoIter<Option<FrameGate>>,
 ) {
     // The listener is already bound; signal readiness right before accepting.
     let _ = ready.send(());
@@ -211,7 +225,7 @@ async fn handle_connection(
     mut stream: TcpStream,
     turns: Arc<Mutex<VecDeque<CassetteTurn>>>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
-    gate: Option<ResponseGate>,
+    gate: Option<FrameGate>,
 ) -> std::io::Result<()> {
     let Some(request) = read_request(&mut stream).await? else {
         return Ok(());
@@ -232,11 +246,15 @@ async fn handle_connection(
                 .to_owned(),
         ],
     });
-    if let Some((arrived, release)) = gate {
-        let _ = arrived.send(());
-        let _ = release.await;
-    }
-    write_turn(&mut stream, &turn).await?;
+    let gate = match gate {
+        Some((0, (arrived, release))) => {
+            let _ = arrived.send(());
+            let _ = release.await;
+            None
+        }
+        other => other,
+    };
+    write_turn(&mut stream, &turn, gate).await?;
     stream.shutdown().await?;
     Ok(())
 }
@@ -308,7 +326,20 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-async fn write_turn(stream: &mut TcpStream, turn: &CassetteTurn) -> std::io::Result<()> {
+async fn write_sse(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
+    for chunk in payload.chunks(WRITE_CHUNK_BYTES) {
+        stream.write_all(chunk).await?;
+        stream.flush().await?;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    Ok(())
+}
+
+async fn write_turn(
+    stream: &mut TcpStream,
+    turn: &CassetteTurn,
+    gate: Option<FrameGate>,
+) -> std::io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\n",
         turn.status,
@@ -337,11 +368,20 @@ async fn write_turn(stream: &mut TcpStream, turn: &CassetteTurn) -> std::io::Res
 
     let payload = turn.sse_frames.concat();
     if turn.status == 200 {
-        for chunk in payload.as_bytes().chunks(WRITE_CHUNK_BYTES) {
-            stream.write_all(chunk).await?;
-            stream.flush().await?;
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        let mut body = payload.as_bytes();
+        if let Some((count, (arrived, release))) = gate {
+            assert!(
+                count < turn.sse_frames.len(),
+                "missing SSE frame after gate"
+            );
+            let split = turn.sse_frames[..count].iter().map(String::len).sum();
+            let (first, rest) = body.split_at(split);
+            write_sse(stream, first).await?;
+            let _ = arrived.send(());
+            let _ = release.await;
+            body = rest;
         }
+        write_sse(stream, body).await?;
     } else {
         // Non-2xx turns use `sse_frames` as raw response-body fragments.
         stream.write_all(payload.as_bytes()).await?;

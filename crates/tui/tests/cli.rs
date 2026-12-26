@@ -2029,6 +2029,12 @@ async fn sigterm_cancels_turn_and_exits_143() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_interrupts_an_active_prompt_while_stdin_is_still_open_and_silent() {
+    assert_signal_with_input("-TERM", 143, false, true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ephemeral_signals_stop_tools_and_remove_temporary_files_without_an_answer() {
     assert_signal_cancels_turn("-INT", 130, true).await;
     assert_signal_cancels_turn("-TERM", 143, true).await;
@@ -2101,6 +2107,10 @@ fn send_ctrl_break(group: u32) {
 }
 
 async fn assert_signal_cancels_turn(signal: &str, exit_code: i32, ephemeral: bool) {
+    assert_signal_with_input(signal, exit_code, ephemeral, false).await;
+}
+
+async fn assert_signal_with_input(signal: &str, exit_code: i32, ephemeral: bool, idle_pipe: bool) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
     let env = TestEnv::new();
@@ -2145,7 +2155,14 @@ async fn assert_signal_cancels_turn(signal: &str, exit_code: i32, ephemeral: boo
             .env(SIGNAL_PROBE, std::env::current_exe().unwrap())
             .creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP
     }
+    if idle_pipe {
+        command.stdin(Stdio::piped());
+    }
     let mut child = command.spawn().expect("spawn opencode-rs for signal test");
+    // Child::wait would implicitly close stdin. Hold the writer separately
+    // until the CLI has exited, without ever writing a byte or sending EOF.
+    let writer = child.stdin.take();
+    assert_eq!(writer.is_some(), idle_pipe);
     let pid = child.id().expect("child pid");
     let stdout = child.stdout.take().expect("child stdout pipe");
     let mut stderr_pipe = child.stderr.take().expect("child stderr pipe");
@@ -2209,6 +2226,7 @@ async fn assert_signal_cancels_turn(signal: &str, exit_code: i32, ephemeral: boo
         .await
         .expect("the child must exit promptly after cancellation")
         .expect("wait for opencode-rs child");
+    drop(writer);
     let stderr = stderr_task.await.expect("stderr reader task");
     assert!(
         !env.workspace.join("interrupted.txt").exists(),
@@ -2721,6 +2739,42 @@ async fn run_with_muse_ember_sends_the_optimized_system_prompt() {
 // ---------------------------------------------------------------------------
 // 11. Human-readable (non---json) output stream
 // ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_retry_warns_once_on_stderr_and_recovers_with_a_single_step() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let cassette = repo_root().join("tests/cassettes/anthropic/retry_429_then_ok.jsonl");
+    let server = MockCassetteServer::start(&cassette).await;
+    env.write_models(server.base_url());
+    let output = env
+        .run_cli(&["run", "try once more"], Some(TEST_API_KEY), None)
+        .await;
+    assert_exit(&output, 0, "human retry after rate limit");
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    let warnings: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("Retry "))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
+    assert!(
+        warnings[0].starts_with("Retry 1 ") && warnings[0].ends_with(" · HTTP 429"),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("Retry ") && !stdout.contains("HTTP 429") && !stderr.contains("recovered")
+    );
+    assert_eq!(stdout.matches("recovered").count(), 1, "{stdout}");
+    assert_eq!(
+        stdout.matches("| completed | 1 steps |").count(),
+        1,
+        "{stdout}"
+    );
+    assert_eq!(server.request_count(), 2);
+    assert_eq!(server.remaining_turns(), 0);
+    server.shutdown().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_human_output_streams_text_and_summary() {

@@ -27,9 +27,13 @@
 
 #[path = "cli_continue/foreground_wait.rs"]
 mod foreground_wait;
+#[path = "cli_continue/mcp_input.rs"]
+mod mcp_input;
 #[path = "cli_continue/pressure.rs"]
 mod pressure;
 mod support;
+#[path = "cli_continue/tool_progress.rs"]
+mod tool_progress;
 
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};

@@ -14,6 +14,7 @@ fn receipt(i: usize, bytes: usize) -> CallOutcome {
         documents: Vec::new(),
         recordings: Vec::new(),
         cancelled: false,
+        exit_code: None,
     };
     let data = "a".repeat(bytes);
     if bytes > 0 {
