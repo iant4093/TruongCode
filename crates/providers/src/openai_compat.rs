@@ -415,13 +415,22 @@ impl OpenAiCompatProvider {
         Ok(post.bearer_auth(&self.config.api_key))
     }
 
+    #[cfg(test)]
     async fn send_attempt(
         &self,
         client: &reqwest::Client,
         url: &str,
         body: &Value,
     ) -> Result<reqwest::Response, ProviderError> {
-        self.build_post(client, url, body)?
+        self.send_buffered(&self.build_post(client, url, body)?)
+            .await
+    }
+
+    async fn send_buffered(
+        &self,
+        post: &reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, ProviderError> {
+        crate::timeout::buffered_attempt(post)?
             .send()
             .await
             .map_err(|error| {
@@ -839,31 +848,38 @@ impl OpenAiCompatProvider {
         // Reject malformed credentials before a failed upgrade could
         // disable the socket pool or fall back to another transport.
         crate::timeout::api_key_header(&self.config.api_key)?;
-        if let Some(pool) = &self.socket {
-            if let Some(key) = responses_socket::eligible(&self.provider_id, &url, &request, &body)
+        let socket = self.socket.as_ref().and_then(|pool| {
+            responses_socket::eligible(&self.provider_id, &url, &request, &body)
+                .map(|key| (pool, key))
+        });
+        let media = Media::in_request(&request);
+        let has_tools = !request.tools.is_empty();
+        // All protocol identity, privacy and media decisions are owned now.
+        // Don't retain another transcript through socket or HTTP waits.
+        drop(request);
+        if let Some((pool, key)) = socket {
+            if let Some(connection) = pool
+                .acquire(key, &url, &self.config.api_key, self.timeouts)
+                .await?
             {
-                if let Some(connection) = pool
-                    .acquire(key, &url, &self.config.api_key, self.timeouts)
-                    .await?
-                {
-                    // This consumes the exclusive lease. No fallback or
-                    // automatic retransmission once writing can begin.
-                    return connection.start(self, protocol, body).await;
-                }
+                // This consumes the exclusive lease. No fallback or
+                // automatic retransmission once writing can begin.
+                return connection.start(self, protocol, body).await;
             }
         }
-        let media = Media::in_request(&request);
         let may_parse_pdf = media.may_parse_pdf(&self.provider_id, &url);
         let private = protocol
             .private_history(&body)
             .or((media != Media::None).then_some(PrivateHistory::Media))
             .or(schema.is_some().then_some(PrivateHistory::Structured))
             .or_else(|| self.mistral_privacy());
+        let post = self.build_post(client, &url, &body)?;
+        drop(body);
         let mut attempt: u32 = 0;
         loop {
             let error = match self
                 .timeouts
-                .wait_for_headers(self.send_attempt(client, &url, &body))
+                .wait_for_headers(self.send_buffered(&post))
                 .await
             {
                 Ok(Ok(response)) if response.status().is_success() => {
@@ -871,7 +887,7 @@ impl OpenAiCompatProvider {
                         response,
                         protocol,
                         media != Media::None || schema.is_some(),
-                        !request.tools.is_empty(),
+                        has_tools,
                     );
                     return Ok(self.timeouts.guard_stream(stream));
                 }

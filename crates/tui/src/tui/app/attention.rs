@@ -2,6 +2,7 @@
 //! A tab carries its own deduplication state as it moves between foreground
 //! and background. No terminal I/O happens on a hidden host.
 use super::Host;
+use crate::tui::tabs::{Identity, RunState};
 use std::{collections::HashMap, mem};
 use uuid::Uuid;
 
@@ -30,9 +31,61 @@ impl Signals {
 }
 
 impl Host {
+    /// Only hosts running locally in this terminal contribute. Persisted
+    /// tabs, workers, and activity observed from other clients are excluded.
+    pub(super) fn program_activity(&self) -> Vec<(Identity, RunState)> {
+        self.state
+            .tabs
+            .open
+            .iter()
+            .filter(|tab| tab.parent.is_none())
+            .filter_map(|tab| {
+                let host = if tab.id == self.session_id {
+                    self
+                } else {
+                    self.live_tabs.get(&tab.id)?.as_ref()
+                };
+                let job = host.active_job?;
+                let mini = tab.id == self.session_id
+                    && self.options.mini_replay.is_some()
+                    && !self.options.mini_scrollback;
+                if !host.state.busy
+                    || !(mini || host.state.live_tab_job == Some(job))
+                    || !host.primary_turn(job)
+                {
+                    return None;
+                }
+                let status = if host.state.pending_secret.is_some() {
+                    // Never reveal why private input is required.
+                    RunState::Input
+                } else if host
+                    .state
+                    .pending_question
+                    .as_ref()
+                    .is_some_and(|q| !q.submitting)
+                {
+                    RunState::Question
+                } else if host
+                    .state
+                    .pending_permission
+                    .as_ref()
+                    .is_some_and(|p| p.answered.is_none())
+                {
+                    RunState::Permission
+                } else {
+                    RunState::Running
+                };
+                Some((tab.identity(), status))
+            })
+            .collect()
+    }
+
     pub(super) fn bell_turn(&self, job: u64) -> bool {
+        self.state.live_tab_job == Some(job) && self.primary_turn(job)
+    }
+
+    fn primary_turn(&self, job: u64) -> bool {
         self.active_job == Some(job)
-            && self.state.live_tab_job == Some(job)
             && self.job_seq == job
             && self.state.session_id == Some(self.session_id)
             && self.state.worker_parent.is_none()

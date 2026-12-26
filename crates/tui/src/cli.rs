@@ -10,6 +10,7 @@
 //!                 [--json | --format <default|json>] [--thinking]
 //! opencode-rs sessions [--json] [--full] [--archived] [--search <query> [--search-offset <n>]] [--limit <n>]
 //! opencode-rs session list [--json] [--full] [--archived] [--search <query> [--search-offset <n>]] [--limit <n>]
+//! opencode-rs session new [--title <text>] [--model <id>] [--mode <build|plan>] [--agent <name>] [--json]
 //! opencode-rs session lineage <uuid> [--json]
 //! opencode-rs session archive <uuid> [--json]
 //! opencode-rs session unarchive <uuid> [--json]
@@ -125,6 +126,8 @@ mod export_pick;
 mod final_output;
 pub(crate) mod highlights;
 mod interactive;
+mod logging;
+pub use logging::LogLevel;
 mod opencode_json;
 mod output_schema;
 mod references;
@@ -173,6 +176,17 @@ pub struct Cli {
     /// Build and review this command interactively before running it.
     #[arg(long, global = true)]
     pub wizard: bool,
+    /// File-only diagnostics for this invocation. Use none to disable.
+    /// Overrides OPENCODE_RS_LOG and limits logging to TruongCode. Trace and
+    /// debug logs can include local paths. Fatal uses the error level.
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        ignore_case = true,
+        value_name = "LEVEL"
+    )]
+    pub log_level: Option<LogLevel>,
     /// Print shell completions and exit without opening a project.
     #[arg(long, global = true, value_enum, value_name = "SHELL")]
     pub completions: Option<shell_completions::Shell>,
@@ -770,7 +784,14 @@ pub enum AuthCommand {
     Logout {
         /// Provider ID. In a terminal, choose from providers with saved keys.
         provider: Option<String>,
-        /// Remove one named profile. Required when multiple profiles exist.
+        /// Profile name. Required for multiple profiles outside a terminal.
+        #[arg(
+            value_name = "PROFILE",
+            conflicts_with = "profile",
+            requires = "provider"
+        )]
+        account: Option<String>,
+        /// Supply the profile name as an option instead.
         #[arg(long)]
         profile: Option<String>,
     },
@@ -925,8 +946,10 @@ pub async fn run(cli: Cli) -> i32 {
         Command::Upgrade(_) | Command::Uninstall(_) | Command::Highlights { .. }
     ) {
         opencode_integrations::config::provider_roots::capture();
-        if !matches!(&command, Command::Run(args) if args.ephemeral) {
-            init_logging();
+        if !matches!(&command, Command::Run(args) if args.ephemeral)
+            && !matches!(&command, Command::Session(args) if args.creates_session())
+        {
+            logging::init(cli.log_level);
         }
     }
     // A launch can construct a runtime, terminal and agent in one call.
@@ -980,50 +1003,6 @@ async fn dispatch(command: Command, auto: bool) -> Result<i32, CliError> {
 // ---------------------------------------------------------------------------
 // Logging (file-only; never stdout)
 // ---------------------------------------------------------------------------
-
-/// Install the file-only tracing subscriber at
-/// `${XDG_STATE_HOME:-~/.local/state}/opencode-rs/debug.log`.
-///
-/// Best effort: if the state directory cannot be created or the log file cannot
-/// be opened, logging stays disabled rather than failing the command. Logs are
-/// never written to stdout (or stderr).
-fn init_logging() {
-    let Some(state_root) = opencode_storage::snapshots::default_state_root() else {
-        return;
-    };
-    let log_path = state_root.join("opencode-rs").join("debug.log");
-    if let Some(parent) = log_path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    else {
-        return;
-    };
-    let filter = tracing_subscriber::EnvFilter::try_from_env("OPENCODE_RS_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    // Editor frames can contain unsaved buffer text. Keep frame traces out
-    // of the file even when an explicit log directive enables trace output.
-    use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt};
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(filter_fn(|metadata| {
-            !matches!(
-                metadata.target().split("::").next(),
-                Some("tungstenite" | "tokio_tungstenite")
-            )
-        }))
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(file)
-                .with_ansi(false),
-        )
-        .try_init();
-}
 
 fn print_missing_key_hint(missing: &MissingApiKey) {
     eprintln!(
@@ -1107,23 +1086,17 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
         args.prompt = text.into_iter().collect();
     }
     let attachments = attachments::load(&args.files, context_bytes)?;
-    if args.ephemeral && attachments.is_empty() && args.prompt.iter().all(|s| s.trim().is_empty()) {
-        return Err(CliError::Message(
-            "--ephemeral requires a prompt or attachment.".into(),
-        ));
-    }
-    if args.fast && attachments.is_empty() && args.prompt.iter().all(|s| s.trim().is_empty()) {
-        return Err(CliError::Message(
-            "Fast mode requires a prompt or attachment.".into(),
-        ));
-    }
-    if output.requested()
-        && attachments.is_empty()
-        && args.prompt.iter().all(|s| s.trim().is_empty())
-    {
-        return Err(CliError::Message(
-            "Saving or validating a final answer requires a prompt or attachment.".into(),
-        ));
+    if attachments.is_empty() && args.prompt.iter().all(|text| stdin::is_blank(text)) {
+        let message = if args.ephemeral {
+            "--ephemeral requires a prompt or attachment."
+        } else if args.fast {
+            "Fast mode requires a prompt or attachment."
+        } else if output.requested() {
+            "Saving or validating a final answer requires a prompt or attachment."
+        } else {
+            "A run requires a prompt or attachment."
+        };
+        return Err(CliError::Message(message.into()));
     }
     let workspace_root = worktree::resolve(runtime::current_workspace_root()?, &args).await?;
     let workspace_key = normalize_path(&workspace_root);
@@ -3203,19 +3176,44 @@ async fn doctor_command(args: DoctorArgs) -> Result<i32, CliError> {
 // `auth set`
 // ---------------------------------------------------------------------------
 
-fn select_provider(provider: Option<String>, logout: bool) -> Result<String, CliError> {
-    if let Some(id) = provider {
-        return Ok(id);
+fn select_provider(
+    provider: Option<String>,
+    saved: Option<&opencode_integrations::config::AuthFile>,
+) -> Result<String, CliError> {
+    let selected = match provider {
+        Some(id) => id,
+        None => pick_provider(saved)?,
+    };
+    let id = selected.trim();
+    if id.is_empty() {
+        return Err(CliError::Message("provider id must not be empty".into()));
     }
+    // Hand-edited files may have distinct keys that look identical when
+    // pasted into a terminal. Do not guess which account was intended.
+    if saved.is_some_and(|file| {
+        file.providers
+            .keys()
+            .any(|key| key != id && key.trim() == id)
+    }) {
+        return Err(CliError::Message(
+            "Ambiguous saved provider ID. Check auth.toml.".into(),
+        ));
+    }
+    Ok(id.to_owned())
+}
+
+fn pick_provider(
+    saved: Option<&opencode_integrations::config::AuthFile>,
+) -> Result<String, CliError> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return Err(CliError::Message(
             "Supply a provider ID when running without a terminal.".into(),
         ));
     }
-    let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
-    let mut ids: Vec<String> = if logout {
-        paths.auth_store().load()?.providers.into_keys().collect()
+    let mut ids: Vec<String> = if let Some(saved) = saved {
+        saved.providers.keys().cloned().collect()
     } else {
+        let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
         catalog_for(&paths)?
             .providers
             .into_iter()
@@ -3228,7 +3226,7 @@ fn select_provider(provider: Option<String>, logout: bool) -> Result<String, Cli
     ids.sort_unstable();
     eprintln!(
         "{}",
-        if logout {
+        if saved.is_some() {
             "Choose a provider with saved keys"
         } else {
             "Choose a provider"
@@ -3245,18 +3243,25 @@ fn select_provider(provider: Option<String>, logout: bool) -> Result<String, Cli
     if selection.is_empty() {
         return Err(CliError::Message("Cancelled.".into()));
     }
-    selection
+    let numbered = selection
         .parse::<usize>()
         .ok()
         .and_then(|n| n.checked_sub(1))
-        .and_then(|i| ids.get(i))
-        .or_else(|| ids.iter().find(|id| id.as_str() == selection))
+        .and_then(|i| ids.get(i));
+    let exact = ids.iter().find(|id| id.as_str() == selection);
+    if numbered.zip(exact).is_some_and(|(a, b)| a != b) {
+        return Err(CliError::Message(
+            "Ambiguous selection. Pass the provider ID on the command line.".into(),
+        ));
+    }
+    numbered
+        .or(exact)
         .cloned()
         .ok_or_else(|| CliError::Message("Choose a provider from the list.".into()))
 }
 
 async fn login_command(args: LoginArgs) -> Result<i32, CliError> {
-    let provider = select_provider(args.provider, false)?;
+    let provider = select_provider(args.provider, None)?;
     auth_set(&provider, args.profile.as_deref()).await
 }
 
@@ -3269,11 +3274,18 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
         } => auth_backup::export(provider.as_deref(), all, &output),
         AuthCommand::Import { file } => auth_backup::import(&file),
         AuthCommand::Login(args) => login_command(args).await,
-        AuthCommand::Switch { provider, profile } => {
-            auth::switch_command(&select_provider(provider, true)?, profile)
-        }
-        AuthCommand::Logout { provider, profile } => {
-            auth::logout_command(&select_provider(provider, true)?, profile.as_deref()).await
+        AuthCommand::Switch { provider, profile } => auth::switch_command(provider, profile),
+        AuthCommand::Logout {
+            provider,
+            account,
+            profile,
+        } => {
+            if account.is_some() && profile.is_some() {
+                return Err(CliError::Message(
+                    "Supply the profile name only once.".into(),
+                ));
+            }
+            auth::logout_command(provider, account.or(profile).as_deref())
         }
         AuthCommand::Set { provider } => auth_set(&provider, None).await,
         AuthCommand::List(list) => {
@@ -3307,6 +3319,10 @@ async fn auth_set(provider: &str, profile: Option<&str>) -> Result<i32, CliError
         )));
     }
 
+    let auth_store = paths.auth_store();
+    if let Some(name) = profile {
+        auth_store.validate_profile(provider, name)?;
+    }
     let stdin = io::stdin();
     let interactive = stdin.is_terminal();
     if interactive {
@@ -3329,7 +3345,6 @@ async fn auth_set(provider: &str, profile: Option<&str>) -> Result<i32, CliError
         )));
     }
 
-    let auth_store = paths.auth_store();
     if let Some(name) = profile {
         auth_store.save_profile(provider, name, key)?;
     } else {

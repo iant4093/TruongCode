@@ -857,6 +857,7 @@ export type PaletteEntry =
   | { kind: 'recent'; hit: ClosedHit }
   | { kind: 'setting'; setting: SettingHit; disabledReason?: string }
   | { kind: 'filter'; project: SidebarProject | null }
+  | { kind: 'draft'; project: SidebarProject }
   | { kind: 'project'; project: SidebarProject; disabledReason?: string }
   | { kind: 'command'; command: PaletteCommand }
   | { kind: 'session'; session: HomeSession; scoped?: boolean; reference?: boolean; verified?: boolean }
@@ -870,6 +871,7 @@ export function paletteEntryKey(entry: PaletteEntry): string {
   if (entry.kind === 'recent') return 'recent:' + entry.hit.sessionId;
   if (entry.kind === 'setting') return 'setting:' + entry.setting.tab + ':' + entry.setting.label;
   if (entry.kind === 'filter') return 'filter:' + JSON.stringify([entry.project?.path, entry.project?.name]);
+  if (entry.kind === 'draft') return 'draft:' + JSON.stringify([entry.project.path, entry.project.name]);
   if (entry.kind === 'project') return `project:${entry.project.path}`;
   if (entry.kind === 'command') return `command:${entry.command.id}`;
   if (entry.kind === 'session' && entry.verified) {
@@ -1023,7 +1025,7 @@ export function paletteResults(
     : ['command', 'setting', 'file', 'session'];
   if (reference) order.unshift(...order.splice(order.indexOf('session'), 1));
   const groups = { command: commandEntries, file: fileEntries, project: projects, session: sessionEntries,
-    setting: settingEntries, filter: [], closed: [], recent: [], worker: [], message: [] };
+    setting: settingEntries, filter: [], draft: [], closed: [], recent: [], worker: [], message: [] };
   return {
     order,
     commands: matchedCommands,

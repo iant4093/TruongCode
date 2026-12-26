@@ -2,7 +2,8 @@
 // decides whether a real path exists and is contained after following links.
 import type { ReviewFile, WorkspaceTreeListing } from '../contract';
 import type { ToolChangeTarget } from './toolChange';
-import type { TextBlock, ToolStepView, TurnView } from './ledger';
+import type { TextBlock, ToolStepView, TurnRequest, TurnView } from './ledger';
+import type { PromptLink } from './promptLinks';
 import type { imageBudget } from './markdownImage';
 import type { ReplyMediaSlot } from './replyMedia';
 import { parseUnifiedDiff, type DiffFile } from './diff';
@@ -20,6 +21,8 @@ export interface FileNavigation {
   sessionId?: string | null;
   /** A folder is an explicit Files tree jump, never a file or shell URL. */
   openFolder?: (path: string, anchor: HTMLElement) => void;
+  /** Only an active sent prompt may expose a literal web destination. */
+  openPromptLink?: (link: PromptLink, request: TurnRequest, anchor: HTMLElement) => void;
   /** Only the active primary transcript may act on a recorded turn edit. */
   currentTurn?: (turn: TurnView, tool: ToolStepView, anchor: HTMLElement) => boolean;
   /** Only the live, primary transcript may request explicit local media. */

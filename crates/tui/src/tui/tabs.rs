@@ -18,7 +18,7 @@ use crate::cli::attachments::PendingFiles;
 
 const CLOSED_LIMIT: usize = 25;
 const FILTER_CHARS: usize = 256;
-const INVALID_QUERY: &str = "Use one plain line of up to 256 characters.";
+pub(super) const INVALID_QUERY: &str = "Use one plain line of up to 256 characters.";
 pub(super) const MAX_BOOKMARK_BYTES: usize = 256 * 1024;
 const VISIT_LIMIT: usize = 100;
 
@@ -194,6 +194,7 @@ impl Mention {
             selected,
             query,
             painted: Some(id),
+            filter_rejected: false,
             closed: false,
         } = &state.overlay
         else {
@@ -354,6 +355,7 @@ impl ActionFrame {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let Overlay::Tabs {
             closed: false,
+            filter_rejected: false,
             painted: Some(id),
             selected,
             matches,
@@ -928,6 +930,16 @@ impl AppState {
     }
 
     pub(super) fn tab_request(&mut self, action: TabAction, slash: bool) -> Vec<Effect> {
+        // F5 and switching lists must never rebuild from a rejected prefix.
+        if matches!(
+            self.overlay,
+            Overlay::Tabs {
+                filter_rejected: true,
+                ..
+            }
+        ) {
+            return Vec::new();
+        }
         // Even requesting the already-active tab should bring it back into view.
         self.tab_pointer.clear();
         self.tabs.picker = None;
@@ -981,6 +993,7 @@ impl AppState {
         let Overlay::Tabs {
             query,
             closed,
+            filter_rejected: false,
             painted: Some(painted),
             matches,
             selected,
@@ -1065,6 +1078,7 @@ impl AppState {
         let Overlay::Tabs {
             closed,
             query,
+            filter_rejected: false,
             matches,
             selected,
             painted: Some(id),
@@ -1138,6 +1152,7 @@ impl AppState {
         self.overlay = Overlay::Tabs {
             closed,
             painted: None,
+            filter_rejected: false,
             query,
             matches,
             selected,
@@ -1145,9 +1160,27 @@ impl AppState {
     }
 
     pub(super) fn edit_tab_query(&mut self, text: Option<&str>) {
+        self.update_tab_query(text, false);
+    }
+
+    pub(super) fn clear_tab_query(&mut self) {
+        if self.tab_switch_ready()
+            && self
+                .session_id
+                .is_some_and(|id| self.tabs.find(id).is_some())
+            && self.tabs.rename.is_none()
+            && matches!(&self.overlay, Overlay::Tabs { query, filter_rejected, .. }
+                if *filter_rejected || !query.is_empty())
+        {
+            self.update_tab_query(None, true);
+        }
+    }
+
+    fn update_tab_query(&mut self, text: Option<&str>, clear: bool) {
         self.tabs.picker = None;
         self.tab_lookup_ticket = None;
         self.tabs.action_frame = None;
+        self.tab_mention = None;
         if let Some(rename) = &mut self.tabs.rename {
             rename.error = Some("Type the new name directly. Esc cancels.");
             return;
@@ -1156,6 +1189,7 @@ impl AppState {
             closed,
             painted,
             query,
+            filter_rejected,
             matches,
             selected,
         } = &mut self.overlay
@@ -1163,16 +1197,18 @@ impl AppState {
             return;
         };
         match text {
+            None if clear => query.clear(),
             None => {
                 query.pop();
             }
+            Some("") => return,
             Some(text) => {
                 let room = FILTER_CHARS.saturating_sub(query.chars().count());
                 if !super::sessions::plain_filter(text, room) {
                     *painted = None;
                     matches.clear();
                     *selected = 0;
-                    self.push_notice(NoticeKind::Warning, INVALID_QUERY);
+                    *filter_rejected = true;
                     return;
                 }
                 query.push_str(text);
@@ -1181,6 +1217,9 @@ impl AppState {
         *painted = None;
         *matches = self.tabs.filter(query, *closed);
         *selected = 0;
+        if std::mem::take(filter_rejected) || clear {
+            self.await_picker_frame();
+        }
     }
 }
 

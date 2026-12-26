@@ -2120,3 +2120,135 @@ async fn explicit_grep_file_matches_its_own_name_and_bad_includes_request_nothin
     let out = tool.execute(search("./src/*.rs"), &ctx).await.unwrap();
     assert_eq!(out.content, "No matches found");
 }
+
+#[tokio::test]
+async fn exclude_globs_narrow_all_discovery_tools_before_sorting_and_pagination() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, ".gitignore", "pkg/ignored.txt\n");
+    for name in [
+        "!note.txt",
+        "one.txt",
+        "two.txt",
+        "skip.log",
+        "ignored.txt",
+        "cache/root.txt",
+        "src/cache/nested.txt",
+        "src/cache/discard.log",
+        "src/temp.gen.txt",
+        "src/one.txt",
+        "src/two.txt",
+        "src/other",
+        "held/other/never.txt",
+        ".git/private.txt",
+        ".private.txt",
+    ] {
+        set_mtime(
+            &write_file(root, &format!("pkg/{name}"), "needle\nneedle\n"),
+            1_700_000_000,
+        );
+    }
+    let ctx = context(root, Permissions::allowing());
+    let exclude = json!(["./cache/", "*.log", "./*.txt", "src/**/*.gen.txt", "other/"]);
+    let expected = "pkg/src/cache/nested.txt\npkg/src/one.txt\npkg/src/two.txt";
+    let glob = json!({"path":"pkg","pattern":"*.txt","exclude":exclude});
+    let grep = json!({"path":"pkg","pattern":"needle","include":"*.txt","exclude":exclude,"output_mode":"files"});
+    for (tool, mut args) in [(&GlobTool as &dyn Tool, glob), (&GrepTool, grep)] {
+        let all = tool.execute(args.clone(), &ctx).await.unwrap();
+        assert_eq!(all.content, expected);
+        assert!(!all.truncated);
+        args["limit"] = json!(2);
+        let first = tool.execute(args.clone(), &ctx).await.unwrap();
+        assert_eq!(first.metadata["next_offset"], 3);
+        assert_eq!(
+            first.content.lines().take(2).collect::<Vec<_>>(),
+            ["pkg/src/cache/nested.txt", "pkg/src/one.txt"]
+        );
+        args["offset"] = json!(3);
+        let last = tool.execute(args, &ctx).await.unwrap();
+        assert_eq!(last.content, "pkg/src/two.txt");
+        assert!(!last.truncated);
+    }
+    let listed = ListTool
+        .execute(json!({"path":"pkg","depth":6,"exclude":exclude}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(listed.content,"pkg/held/\npkg/src/\npkg/src/cache/\npkg/src/cache/nested.txt\npkg/src/one.txt\npkg/src/other\npkg/src/two.txt");
+    let hidden=GrepTool.execute(json!({"path":"pkg","pattern":"needle","include":"*.txt","hidden":true,"exclude":["cache","src/","held","!note.txt"],"output_mode":"count"}),&ctx).await.unwrap();
+    assert_eq!(
+        hidden.content,
+        "pkg/.private.txt: 2\npkg/one.txt: 2\npkg/two.txt: 2"
+    );
+}
+
+#[tokio::test]
+async fn exclude_filters_validate_before_permissions_and_cannot_authorize_or_expand_a_root() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, "sub/deny.txt", "needle\n");
+    let denied = Permissions::denying();
+    let ctx = context(root, denied.clone());
+    for tool in [&ListTool as &dyn Tool, &GlobTool, &GrepTool] {
+        let schema = tool.definition().parameters;
+        let field = &schema["properties"]["exclude"];
+        assert_eq!(field["type"], "array");
+        assert_eq!(field["maxItems"], 16);
+        assert_eq!(field["items"]["type"], "string");
+        for exclude in [
+            json!(null),
+            json!("*.txt"),
+            json!([1]),
+            json!([" "]),
+            json!(["./"]),
+            json!(["["]),
+            json!(["../foo"]),
+            json!(["/root"]),
+            json!(["bad\npath"]),
+            json!(["x".repeat(513)]),
+            json!(vec!["*"; 17]),
+        ] {
+            let result = tool
+                .execute(json!({"pattern":"needle","exclude":exclude}), &ctx)
+                .await;
+            assert!(
+                matches!(result, Err(ToolError::InvalidArguments(_))),
+                "{} {exclude}: {result:?}",
+                tool.name()
+            );
+        }
+    }
+    assert!(denied.requests().is_empty());
+    for tool in [&ListTool as &dyn Tool, &GlobTool, &GrepTool] {
+        let result = tool
+            .execute(json!({"pattern":"needle","exclude":["**"]}), &ctx)
+            .await;
+        assert!(matches!(result, Err(ToolError::PermissionDenied { .. })));
+    }
+    assert_eq!(denied.requests().len(), 3);
+    let allowed = Permissions::allowing();
+    let ctx = context(root, allowed.clone());
+    for (pattern, found) in [
+        ("deny.txt", false),
+        ("./*.txt", false),
+        ("*.txt/", true),
+        ("!deny.txt", true),
+        ("elsewhere/*", true),
+    ] {
+        let result = GrepTool
+            .execute(
+                json!({"pattern":"needle","path":"sub/deny.txt","exclude":[pattern]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.content,
+            if found {
+                "sub/deny.txt:1: needle"
+            } else {
+                "No matches found"
+            }
+        );
+    }
+    assert_eq!(allowed.requests().len(), 5);
+}

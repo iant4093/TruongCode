@@ -238,6 +238,61 @@ async fn session_pins_merge_independent_terminals_and_prune_deleted_rows_on_next
 }
 
 #[tokio::test]
+async fn all_project_pins_ignore_stale_preferences_and_recheck_before_opening() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let owner = host.session_id;
+    let row = saved_session(&host, "Checked bookmark", None);
+    let (path, lock) = files(&host);
+    host.open_sessions();
+    host_key(&mut host, KeyCode::Char('a'), KeyModifiers::CONTROL).await;
+    assert!(matches!(host.state.overlay, Overlay::Workspaces(_)));
+    assert!(!path.exists() && !lock.exists());
+    host.state.close_overlay();
+    focus(&mut host, &row).await;
+    pin(&mut host).await;
+    // An explicit pin leaves an unlocked file on disk. Move that fixture
+    // aside so even an accidental lock acquisition on read is detectable.
+    let prior = fixture._root.path().join("prior-pin-lock");
+    fs::rename(&lock, &prior).unwrap();
+    let original = fs::read(&path).unwrap();
+    let mut stale: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    stale["pins"][0]["created_at"] = (row.created_at + 1).into();
+    host_key(&mut host, KeyCode::Char('a'), KeyModifiers::CONTROL).await;
+    let screen = fork_picker::draw(&mut host, 106, 24);
+    assert!(screen.contains("[pinned] Checked bookmark"), "{screen}");
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(!lock.exists());
+    let stale = serde_json::to_vec(&stale).unwrap();
+    fs::write(&path, &stale).unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, owner);
+    host.state.close_overlay();
+    for data in [&stale[..], b"malformed"] {
+        fs::write(&path, data).unwrap();
+        host.open_sessions();
+        host_key(&mut host, KeyCode::Char('a'), KeyModifiers::CONTROL).await;
+        let screen = fork_picker::draw(&mut host, 106, 24);
+        assert!(screen.contains("Checked bookmark"), "{screen}");
+        assert!(!screen.contains("[pinned]"), "{screen}");
+        assert_eq!(fs::read(&path).unwrap(), data);
+        assert!(!lock.exists());
+        host.state.close_overlay();
+    }
+    assert!(prior.exists());
+    fs::write(&path, &original).unwrap();
+    fixture.write_global_config("[permissions]\nread = 'deny'\n");
+    host.open_sessions();
+    host_key(&mut host, KeyCode::Char('a'), KeyModifiers::CONTROL).await;
+    assert!(!fork_picker::draw(&mut host, 106, 24).contains("[pinned]"));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(!lock.exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn session_pins_keep_last_good_state_on_lock_failure_and_never_replace_bad_preferences() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);

@@ -59,6 +59,7 @@ impl Setting {
             Self::TabWidth => "vertical tabs width compact numbers resize columns drag border",
             Self::TabLayout => "vertical horizontal tabs column sidebar strip left layout",
             Self::Title => "terminal window activity",
+            Self::TerminalStatus => "program status osc 7501 terminal activity approval input",
             Self::Bell => {
                 "alert sound notifications unfocused focus always input permission done completion"
             }
@@ -141,6 +142,7 @@ impl TranscriptDisplay {
             Setting::TabWidth => self.tab_width = initial.tab_width,
             Setting::TabLayout => self.vertical_tabs = initial.vertical_tabs,
             Setting::Title => self.terminal_title = initial.terminal_title,
+            Setting::TerminalStatus => self.terminal_status = initial.terminal_status,
             Setting::Bell => self.bell = initial.bell,
             Setting::FileContext => self.file_context = initial.file_context,
             Setting::PasteSummary => self.paste_summary = initial.paste_summary,

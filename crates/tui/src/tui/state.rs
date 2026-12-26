@@ -1835,6 +1835,7 @@ pub enum Overlay {
         closed: bool,
         painted: Option<Uuid>,
         query: String,
+        filter_rejected: bool,
         matches: Vec<Uuid>,
         selected: usize,
     },
@@ -1927,6 +1928,9 @@ pub enum Overlay {
         /// Matches title, mode, model id and short id; see
         /// [`filter_session_indices`].
         query: String,
+        /// A rejected edit keeps the previous text for repair only. No
+        /// metadata or preference refresh may reactivate its old matches.
+        filter_rejected: bool,
         /// Selected index into the *filtered* rows (see
         /// [`AppState::session_overlay_indices`]).
         selected: usize,
@@ -4260,6 +4264,7 @@ impl AppState {
             archived: HashSet::new(),
             pins: Box::default(),
             query: String::new(),
+            filter_rejected: false,
             selected: 0,
             action: SessionAction::Browse,
             error: None,
@@ -4361,10 +4366,28 @@ impl AppState {
     /// Pasting into a browse filter is all-or-nothing. A clipped or
     /// multiline UUID cannot silently leave the previously selected row armed.
     pub(super) fn paste_session_filter(&mut self, text: &str) {
+        self.append_session_filter(text);
+    }
+
+    pub(super) fn session_filter_rejected(&self) -> bool {
+        matches!(
+            self.overlay,
+            Overlay::Sessions {
+                filter_rejected: true,
+                ..
+            }
+        )
+    }
+
+    fn append_session_filter(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
         self.invalidate_local_scope();
         let Overlay::Sessions {
             action: SessionAction::Browse,
             query,
+            filter_rejected,
             pins,
             selected,
             matches,
@@ -4373,24 +4396,28 @@ impl AppState {
             error,
         } = &mut self.overlay
         else {
-            return;
+            return false;
         };
         pins.disarm();
         *selected = 0;
-        if text.len() > 4 * MAX_SESSION_FILTER_CHARS
-            || !super::sessions::transferable_query(text)
-            || query.chars().count() + text.chars().count() > MAX_SESSION_FILTER_CHARS
-        {
+        let room = MAX_SESSION_FILTER_CHARS.saturating_sub(query.chars().count());
+        if !super::sessions::plain_filter(text, room) {
+            *filter_rejected = true;
             matches.clear();
             *error = Some(format!(
-                "Use one line up to {MAX_SESSION_FILTER_CHARS} characters."
+                "Use one line up to {MAX_SESSION_FILTER_CHARS} characters. Ctrl+U clears."
             ));
-            return;
+            return false;
         }
+        let repaired = std::mem::take(filter_rejected);
         query.push_str(text);
         *matches = pins.matches(sessions, archived, query);
         *error = None;
         self.sync_literal_scope();
+        if repaired {
+            self.await_picker_frame();
+        }
+        true
     }
 
     /// Indices into the overlay's `sessions` in ranked display order for the
@@ -4405,6 +4432,7 @@ impl AppState {
     /// The currently highlighted session, if the filter has matches.
     pub fn selected_session_record(&self) -> Option<&SessionRecord> {
         let Overlay::Sessions {
+            filter_rejected: false,
             sessions,
             matches,
             selected,
@@ -4431,33 +4459,7 @@ impl AppState {
     /// best-ranked result; the query is capped at [`MAX_SESSION_FILTER_CHARS`]
     /// characters and never accepts control characters.
     pub fn push_session_filter_char(&mut self, ch: char) -> bool {
-        self.invalidate_local_scope();
-        if ch.is_control() {
-            return false;
-        }
-        let Overlay::Sessions {
-            pins,
-            archived,
-            query,
-            selected,
-            action,
-            sessions,
-            matches,
-            error,
-            ..
-        } = &mut self.overlay
-        else {
-            return false;
-        };
-        if *action != SessionAction::Browse || query.chars().count() >= MAX_SESSION_FILTER_CHARS {
-            return false;
-        }
-        query.push(ch);
-        *selected = 0;
-        *matches = pins.matches(sessions, archived, query);
-        *error = None;
-        self.sync_literal_scope();
-        true
+        self.append_session_filter(ch.encode_utf8(&mut [0; 4]))
     }
 
     /// Remove the last filter character.
@@ -4473,20 +4475,20 @@ impl AppState {
                 .as_ref()
                 .is_none_or(|scope| Some(scope.session) == self.session_id)
             && matches!(&self.overlay,
-                Overlay::Sessions { action: SessionAction::Browse, query, .. } if !query.is_empty())
+                Overlay::Sessions { action: SessionAction::Browse, query, filter_rejected, .. }
+                    if *filter_rejected || !query.is_empty())
     }
 
     pub(super) fn clear_session_filter(&mut self) {
-        if self.can_clear_session_filter() && self.trim_session_filter(true) {
-            // A reset may replace the selected chat with a pin. Buffered
-            // Enter, delete or archive keys must wait for the new row.
-            self.await_picker_frame();
+        if self.can_clear_session_filter() {
+            self.trim_session_filter(true);
         }
     }
 
     fn trim_session_filter(&mut self, all: bool) -> bool {
         self.invalidate_local_scope();
         let Overlay::Sessions {
+            filter_rejected,
             pins,
             archived,
             query,
@@ -4500,9 +4502,10 @@ impl AppState {
         else {
             return false;
         };
-        if *action != SessionAction::Browse || query.is_empty() {
+        if *action != SessionAction::Browse || query.is_empty() && !*filter_rejected {
             return false;
         }
+        let repaired = std::mem::take(filter_rejected);
         if all {
             query.clear();
         } else {
@@ -4512,6 +4515,11 @@ impl AppState {
         *matches = pins.matches(sessions, archived, query);
         *error = None;
         self.sync_literal_scope();
+        if repaired || all {
+            // A reset may replace the selected chat with a pin. Buffered
+            // Enter, delete or archive keys must wait for the new row.
+            self.await_picker_frame();
+        }
         true
     }
 
@@ -4647,6 +4655,7 @@ impl AppState {
     pub fn apply_sessions_refresh(&mut self, mut sessions: Vec<SessionRecord>) -> bool {
         self.invalidate_local_scope();
         let Overlay::Sessions {
+            filter_rejected,
             pins,
             archived,
             sessions: current,
@@ -4669,6 +4678,9 @@ impl AppState {
         *current = sessions;
         if let Some(active) = current.iter().find(|row| Some(row.id) == self.session_id) {
             self.session_title = active.title.clone();
+        }
+        if *filter_rejected {
+            return true;
         }
         *matches = pins.matches(current, archived, query);
         let indices = &*matches;
@@ -4699,6 +4711,7 @@ impl AppState {
             self.session_title = updated.title.clone();
         }
         if let Overlay::Sessions {
+            filter_rejected,
             pins,
             archived,
             sessions,
@@ -4716,14 +4729,16 @@ impl AppState {
                 sessions.push(updated.clone());
             }
             sort_sessions_newest_first(sessions);
-            *matches = pins.matches(sessions, archived, query);
-            let indices = &*matches;
-            *selected = indices
-                .iter()
-                .position(|&index| sessions.get(index).is_some_and(|row| row.id == updated.id))
-                .unwrap_or_else(|| (*selected).min(indices.len().saturating_sub(1)));
-            *action = SessionAction::Browse;
-            *error = None;
+            if !*filter_rejected {
+                *matches = pins.matches(sessions, archived, query);
+                let indices = &*matches;
+                *selected = indices
+                    .iter()
+                    .position(|&index| sessions.get(index).is_some_and(|row| row.id == updated.id))
+                    .unwrap_or_else(|| (*selected).min(indices.len().saturating_sub(1)));
+                *action = SessionAction::Browse;
+                *error = None;
+            }
         }
         self.push_notice(
             NoticeKind::Success,
@@ -4771,6 +4786,9 @@ impl AppState {
     /// Report a failed list refresh (F5 / Ctrl+R). Shown inline in the open
     /// manager so F5 can simply be pressed again; becomes a notice otherwise.
     pub fn sessions_refresh_failed(&mut self, message: String) {
+        if self.session_filter_rejected() {
+            return;
+        }
         if let Overlay::Sessions { error, .. } = &mut self.overlay {
             *error = Some(message);
             return;
@@ -4789,6 +4807,7 @@ impl AppState {
         updated_at: i64,
     ) {
         let Overlay::Sessions {
+            filter_rejected,
             pins,
             archived,
             sessions,
@@ -4814,6 +4833,9 @@ impl AppState {
         }
         record.updated_at = record.updated_at.max(updated_at);
         sort_sessions_newest_first(sessions);
+        if *filter_rejected {
+            return;
+        }
         *matches = pins.matches(sessions, archived, query);
         let indices = &*matches;
         if let Some(id) = selected_id {
@@ -5789,6 +5811,7 @@ impl AppState {
             selected,
             closed,
             painted,
+            filter_rejected: false,
             ..
         } = &self.overlay
         {

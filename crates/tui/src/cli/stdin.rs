@@ -6,6 +6,12 @@ use super::CliError;
 
 const MAX_BYTES: usize = 1024 * 1024;
 
+/// A byte-order mark or whitespace alone does not make a prompt. Leave
+/// every character of nonblank input intact for history and the provider.
+pub(super) fn is_blank(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || c == '\u{feff}')
+}
+
 pub(super) fn read_prompt(prefix: Option<String>) -> Result<String, CliError> {
     let stdin = io::stdin();
     if stdin.is_terminal() {
@@ -26,7 +32,7 @@ pub(super) fn read_prompt(prefix: Option<String>) -> Result<String, CliError> {
     if input.contains('\0') {
         return Err(CliError::Message("--stdin contains a NUL byte.".into()));
     }
-    if input.trim().is_empty() {
+    if is_blank(&input) {
         return Err(CliError::Message("--stdin requires nonempty text.".into()));
     }
     match prefix {

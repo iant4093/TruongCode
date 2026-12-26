@@ -92,6 +92,178 @@ async fn padded_tab_id_absent_from_this_list_never_activates_a_title() {
 }
 
 #[tokio::test]
+async fn tab_filter_rejects_stale_actions_until_the_user_repairs_or_clears() {
+    let provider = MockAnthropic::start().await;
+    for closed in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let target = host.session_id;
+        host.rename_session(target, "Cobalt".into());
+        let current = new_tab(&mut host).await;
+        host.state.composer.set_text("untouched draft");
+        if closed {
+            host.tab_action(current, TabAction::Close(target)).await;
+        }
+        for bad in ["\nforbidden", "\u{200b}", &"z".repeat(257)] {
+            host.state.browse_tabs("Cob".into(), None, closed);
+            assert!(draw(&mut host, 104, 20).contains("Cobalt"));
+            host.state.handle_paste(bad);
+            host.state.handle_paste("");
+            for (key, modifiers) in [
+                (KeyCode::F(5), KeyModifiers::NONE),
+                (KeyCode::Char('l'), KeyModifiers::CONTROL),
+                (KeyCode::Char('r'), KeyModifiers::CONTROL),
+                (
+                    KeyCode::Char('T'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ),
+                (KeyCode::Char('y'), KeyModifiers::CONTROL),
+                (
+                    KeyCode::Char('U'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ),
+                (KeyCode::Tab, KeyModifiers::NONE),
+                (KeyCode::F(2), KeyModifiers::NONE),
+                (KeyCode::Delete, KeyModifiers::NONE),
+                (KeyCode::Enter, KeyModifiers::NONE),
+            ] {
+                host.handle_terminal_event(Event::Key(KeyEvent::new(key, modifiers)))
+                    .await;
+                assert!(
+                    matches!(&host.state.overlay, Overlay::Tabs {
+                    query, matches, closed: scope, painted: None, ..
+                } if *scope == closed && query == "Cob" && matches.is_empty()),
+                    "{key:?}"
+                );
+                assert!(host.state.tabs.rename.is_none());
+                assert!(host.state.accept_overlay_selection().is_empty());
+                let frame = draw(&mut host, 104, 20);
+                assert!(frame.contains("one plain line") && frame.contains("Ctrl+U"));
+                assert!(!frame.contains("forbidden") && !frame.contains("No matching tabs"));
+            }
+            host_type(&mut host, "a").await;
+            assert!(host.state.accept_overlay_selection().is_empty());
+            assert!(matches!(&host.state.overlay, Overlay::Tabs {
+                query, matches, painted: None, ..
+            } if query == "Coba" && matches.as_slice() == [target]));
+            assert!(draw(&mut host, 104, 20).contains("Cobalt"));
+            host_key_plain(&mut host, KeyCode::Esc).await;
+        }
+        host.state.browse_tabs(String::new(), None, closed);
+        host.state.handle_paste(&format!("Cob{}", " ".repeat(253)));
+        assert!(draw(&mut host, 104, 20).contains("Cobalt"));
+        host_type(&mut host, "x").await;
+        assert!(draw(&mut host, 104, 20).contains("one plain line"));
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+        assert!(host.state.accept_overlay_selection().is_empty());
+        assert!(draw(&mut host, 104, 20).contains("Cobalt"));
+        assert_eq!(host.session_id, current);
+        assert_eq!(host.state.composer.text(), "untouched draft");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tab_filter_ctrl_u_forgets_explicit_ids_and_requires_a_visible_new_row() {
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    for closed in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let first = host.session_id;
+        host.rename_session(first, "Before reset".into());
+        let next = new_tab(&mut host).await;
+        host.rename_session(next, "After reset".into());
+        let current = new_tab(&mut host).await;
+        if closed {
+            host.tab_action(current, TabAction::Close(first)).await;
+            host.tab_action(current, TabAction::Close(next)).await;
+        }
+        host.state
+            .browse_tabs(format!("@session:{first}"), None, closed);
+        assert!(draw(&mut host, 108, 20).contains("Before reset"));
+        assert!(host.state.tab_lookup_ticket.is_some());
+        host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        )))
+        .await;
+        assert!(matches!(&host.state.overlay, Overlay::Tabs { query, .. } if !query.is_empty()));
+        for invalid in [false, true] {
+            if invalid {
+                host.state.handle_paste("\u{2066}rejected");
+                assert!(draw(&mut host, 108, 20).contains("one plain line"));
+            }
+            host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+            assert!(matches!(&host.state.overlay, Overlay::Tabs {
+                query, matches, selected: 0, painted: None, closed: scope, ..
+            } if *scope == closed && query.is_empty() && matches.contains(&next) && matches.contains(&first)));
+            assert!(host.state.tab_lookup_ticket.is_none());
+            assert!(host.state.tab_mention.is_none());
+            assert!(host.state.tabs.action_frame.is_none());
+            draw(&mut host, 30, 7);
+            host_key_plain(&mut host, KeyCode::Enter).await;
+            assert!(host.state.accept_overlay_selection().is_empty());
+            assert_eq!(host.session_id, current);
+            let text = draw(&mut host, 108, 20);
+            assert!(text.contains("Before reset") && text.contains("After reset"));
+        }
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, if closed { next } else { first });
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tab_filter_rejection_revokes_held_clicks_and_survives_live_refresh() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let a = host.session_id;
+    host.rename_session(a, "Aurora".into());
+    let b = new_tab(&mut host).await;
+    host.restore_open_tabs();
+    host.state.view.mouse_capture = true;
+    host.state.browse_tabs("Aur".into(), None, false);
+    draw(&mut host, 104, 20);
+    let click = |kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 12,
+            row: 9,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    host.handle_terminal_event(click(MouseEventKind::Down(MouseButton::Left)))
+        .await;
+    assert!(host
+        .state
+        .tabs
+        .picker
+        .as_ref()
+        .is_some_and(|frame| frame.waiting()));
+    host.handle_terminal_event(Event::Paste("bad\nfilter".into()))
+        .await;
+    assert!(host.state.tabs.picker.is_none() && host.state.tab_mention.is_none());
+    draw(&mut host, 104, 20);
+    host.handle_terminal_event(click(MouseEventKind::Up(MouseButton::Left)))
+        .await;
+    host.state.busy = true;
+    host.state.live_tab_job = Some(31);
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert!(draw(&mut host, 104, 20).contains("one plain line"));
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    assert!(draw(&mut host, 104, 20).contains("Aurora"));
+    assert_eq!(host.session_id, b);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn prompt_history_at_capacity_preserves_turns_from_another_terminal() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);

@@ -708,6 +708,53 @@ describe('a project outside the Home recents limit', () => {
   });
 });
 
+describe('pinned local sessions outside the recent history page', () => {
+  const recent = Array.from({ length: 200 }, (_, i) => ({
+    ...session({ id: String(30000000 + i) + '-1111-4111-8111-111111111111', title: 'Chat ' + i }),
+    workspace_path: here,
+  }));
+  const local = { ...a!, title: 'Old local pin', updated_at: NOW - 55_000 };
+  const scopeProjects = [{ ...projects[0]!, session_count: 201 }, { ...projects[1]!, session_count: 0 }];
+  const source = { workspace_path: here, projects: scopeProjects, sessions: recent };
+  const props = {
+    sessions: recent, projects: scopeProjects, historyOverview: source, pinnedIds: [local.id], olderPins: [local],
+    historyBoard: { workspacePath: here, sessions: [local], activeSession: local },
+  };
+  const summary = () => document.querySelector('.search-summary')?.textContent;
+
+  it('keeps all 200 native results, counts an older pin once and never leaks it to another project', async () => {
+    await show(props);
+    expect(titles()).toEqual([local.title, ...recent.map(row => row.title)]);
+    expect(summary()).toContain('201 sessions · including 1 older pin');
+    await change(here);
+    expect(titles()).toHaveLength(201);
+    expect(summary()).toContain('recent list limited to 200');
+    await change(other);
+    expect(titles()).toEqual([]);
+    expect(summary()).toBeUndefined();
+    expect(document.querySelector('.search-empty')?.textContent).toBe('No recent sessions here. Search this project by title or message.');
+    await change('');
+    expect(titles()[0]).toBe(local.title);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('uses the scoped native page instead of an extra pin on duplicate, replacement or removal', async () => {
+    const matching = { ...local, title: 'Updated in this project' };
+    const project = { ...projects[0]!, session_count: 2 };
+    const scoped = { workspace_path: here, projects: [project], sessions: [matching, recent[0]!] };
+    const elsewhere = recent.map(row => ({ ...row, workspace_path: other }));
+    const opts = { ...props, sessions: elsewhere, initialWorkspace: here, projects: [project] };
+    invoke.mockResolvedValueOnce(scoped);
+    await show({ ...opts, historyOverview: { ...source, sessions: elsewhere, projects: [project] } });
+    expect(titles()).toEqual([matching.title, recent[0]!.title]);
+    expect(summary()).not.toContain('older pin');
+    invoke.mockResolvedValueOnce({ ...scoped, sessions: recent.slice(0, 2) });
+    await show({ ...opts, historyOverview: { ...source, sessions: elsewhere, projects: [project] } });
+    expect(titles()).toEqual([recent[0]!.title, recent[1]!.title]);
+    expect(searches()).toEqual([]);
+  });
+});
+
 describe('read visible chats from the Home project menu', () => {
   const more = Array.from({ length: 9 }, (_, i) => ({
     ...b!, id: '5555555' + i + '-1111-4111-8111-111111111111', updated_at: b!.updated_at - i - 1,

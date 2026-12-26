@@ -148,6 +148,7 @@ pub(super) struct TranscriptDisplay {
     pub keep_position: bool,
     pub animations: bool,
     pub terminal_title: bool,
+    pub terminal_status: bool,
     pub cursor_shape: CursorShape,
     pub cursor_blink: bool,
     pub bell: Bell,
@@ -199,6 +200,7 @@ impl Default for TranscriptDisplay {
             keep_position: false,
             animations: true,
             terminal_title: false,
+            terminal_status: false,
             cursor_shape: CursorShape::Default,
             cursor_blink: false,
             bell: Bell::default(),
@@ -267,13 +269,14 @@ pub(super) enum Setting {
     DiffContinuous,
     ReviewWrap,
     Bell,
+    TerminalStatus,
     ImagePreviews,
     SessionImages,
     Sidebar,
 }
 
 impl Setting {
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 45] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -316,6 +319,7 @@ impl Setting {
         Self::MiniReplay,
         Self::MiniReplies,
         Self::MiniFooter,
+        Self::TerminalStatus,
         // Keep the original Mini controls anchored to End and End, Up.
         Self::TurnSummary,
         Self::Colors,
@@ -357,6 +361,7 @@ impl Setting {
             Self::CursorBlink => "Cursor blink",
             Self::Title => "Terminal title",
             Self::Bell => "Terminal bell",
+            Self::TerminalStatus => "Terminal status",
             Self::FileContext => "File context",
             Self::PasteSummary => "Paste summary",
             Self::MiniReplay => "Mini replay",
@@ -410,6 +415,7 @@ impl Setting {
                 _ => "Blink the typing cursor in terminals that support it.",
             },
             Self::Title => "Show TruongCode and current activity in the terminal title. Chat names and paths stay private.",
+            Self::TerminalStatus => "Report activity and input requests to your terminal via OSC 7501. Names, paths and messages stay private.",
             Self::Bell => match view.bell {
                 Bell::Unfocused => "Ring for input and completed chats when your terminal reports losing focus.",
                 _ => "Ring for questions, approvals and successful chats in open tabs. Silent in Mini scrollback.",
@@ -496,6 +502,9 @@ impl TranscriptDisplay {
             }
             if values.get("diff_layout").is_some_and(|v| v == "unified") {
                 values.remove("diff_layout");
+            }
+            if values.get("terminal_status").and_then(|v| v.as_bool()) == Some(false) {
+                values.remove("terminal_status");
             }
             if values.get("bell").is_some_and(|v| v == "off") {
                 values.remove("bell");
@@ -627,6 +636,7 @@ impl TranscriptDisplay {
             }
             Setting::Animations => toggle(self.animations),
             Setting::Title => toggle(self.terminal_title),
+            Setting::TerminalStatus => toggle(self.terminal_status),
             Setting::Bell => match self.bell {
                 Bell::Off => "Off",
                 Bell::Unfocused => "Unfocused",
@@ -779,6 +789,7 @@ impl TranscriptDisplay {
             Setting::OnSend => self.keep_position = !self.keep_position,
             Setting::Animations => self.animations = !self.animations,
             Setting::Title => self.terminal_title = !self.terminal_title,
+            Setting::TerminalStatus => self.terminal_status = !self.terminal_status,
             Setting::Bell => cycle(
                 &mut self.bell,
                 [Bell::Off, Bell::Unfocused, Bell::Always],

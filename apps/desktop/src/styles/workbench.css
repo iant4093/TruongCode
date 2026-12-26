@@ -919,6 +919,26 @@
   content-visibility: auto;
 }
 
+.turn-prompt-link {
+  cursor: pointer;
+  user-select: text;
+  -webkit-user-select: text;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 2px;
+}
+
+.turn-prompt-link:hover,
+.turn-prompt-link:focus-visible {
+  text-decoration-color: currentColor;
+}
+
+.turn-prompt-link:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+}
+
 .turn-bubble-text.is-folded:not(.has-quoted-preview) {
   max-height: 12.4em;
   max-height: 8lh;

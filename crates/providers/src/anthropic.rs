@@ -213,21 +213,24 @@ impl AnthropicProvider {
     ) -> Result<reqwest::Response, ProviderError> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
         let key = crate::timeout::api_key_header(&self.config.api_key)?;
-        let mut body = prepared.encode()?;
-        let mut retries_used: u32 = 0;
-        loop {
-            let mut repaired = false;
-            let mut request = client
+        let build = |prepared: &PreparedRequest| -> Result<reqwest::RequestBuilder, ProviderError> {
+            let mut post = client
                 .post(&prepared.url)
                 .header("x-api-key", key.clone())
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .header("content-type", "application/json")
                 .header("accept", "text/event-stream")
-                .body(body.to_vec());
+                .body(prepared.encode()?);
             if let Some(beta) = prepared.beta_header {
-                request = request.header("anthropic-beta", beta);
+                post = post.header("anthropic-beta", beta);
             }
-
+            Ok(post)
+        };
+        let mut post = build(prepared)?;
+        let mut retries_used: u32 = 0;
+        loop {
+            let mut repaired = false;
+            let request = crate::timeout::buffered_attempt(&post)?;
             let error = match self.timeouts.wait_for_headers(request.send()).await? {
                 Ok(response) if response.status().is_success() => return Ok(response),
                 Ok(response) => {
@@ -249,7 +252,9 @@ impl AnthropicProvider {
                         && retry_after.is_none_or(|delay| delay < crate::timeout::MAX_RETRY_AFTER)
                         && binding::recover(self, prepared, &excerpt)
                     {
-                        body = prepared.encode()?;
+                        // An approved replay repair changes both the wire
+                        // body and its beta header. Never reuse the old pair.
+                        post = build(prepared)?;
                         repaired = true;
                     }
                     let detail = if prepared.private || excerpt.contains("redacted_thinking") {
@@ -416,11 +421,14 @@ impl AnthropicProvider {
             // HTTP and SSE diagnostics may quote the submitted schema.
             prepared.private = true;
         }
-        let response = self.send_with_retry(&mut prepared, on_retry).await?;
+        // Capture owns the validated anchor. A binding repair may only
+        // adjust output settings and cannot change that anchor.
         let capture = prepared
             .scope
             .as_ref()
             .and_then(|scope| redacted::Capture::new(scope, request.messages.last()?));
+        drop(request);
+        let response = self.send_with_retry(&mut prepared, on_retry).await?;
         Ok(self.timeouts.guard_stream(scoped_stream(
             Box::pin(
                 stream_limits::event_lines(

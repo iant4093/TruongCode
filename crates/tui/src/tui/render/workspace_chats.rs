@@ -61,7 +61,15 @@ pub(super) fn draw(
         path,
         id,
     } = layout(area, menu);
-    let title = format!("{} · {}", menu.title(), menu.matches.len());
+    let mut title = format!("{} · {}", menu.title(), menu.matches.len());
+    if menu
+        .rows
+        .first()
+        .and_then(|row| row.target.chat.as_ref())
+        .is_some_and(|chat| chat.pin.is_some())
+    {
+        title.push_str(" · local pins first");
+    }
     let block = modal_block(title, theme.accent, theme);
     let inner = block.inner(rect);
     let width = usize::from(inner.width);
@@ -96,7 +104,17 @@ pub(super) fn draw(
             (" ", theme.base())
         };
         let current = if row.current { "[current] " } else { "" };
-        let title = format!("{marker} {current}{}  ·  {}", row.resume, row.label);
+        let pin = if row
+            .target
+            .chat
+            .as_ref()
+            .is_some_and(|chat| chat.pin.is_some())
+        {
+            "[pinned] "
+        } else {
+            ""
+        };
+        let title = format!("{marker} {current}{pin}{}  ·  {}", row.resume, row.label);
         if let Some(picker) = &mut picker {
             picker.add_workspace(pos, inner, lines.len(), &title);
         }

@@ -7,6 +7,8 @@ use opencode_storage::repository::SqliteRepository;
 use serde_json::json;
 use uuid::Uuid;
 
+mod create;
+
 use super::{
     export_command, import_command, runtime, sessions_command, CliError, ExportArgs, ImportArgs,
     SessionsArgs, EXIT_SUCCESS,
@@ -37,6 +39,12 @@ pub struct SessionArgs {
     operation: Operation,
 }
 
+impl SessionArgs {
+    pub(super) fn creates_session(&self) -> bool {
+        matches!(self.operation, Operation::New(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 struct ArchiveArgs {
     /// Top-level session in the current workspace.
@@ -51,6 +59,13 @@ struct ArchiveArgs {
 enum Operation {
     /// List active top-level chats in this workspace (newest 100 by default) or search in batches.
     List(ListArgs),
+    /// Save an empty local chat and print a fresh UUID for run --session.
+    ///
+    /// Uses this workspace's model settings without contacting a provider
+    /// or starting tools. No API key is needed until you run a turn. The
+    /// new active chat is eligible for --continue.
+    #[command(visible_alias = "create")]
+    New(create::NewArgs),
     /// Show the direct fork source and copies in this workspace.
     Lineage {
         /// UUID of a top-level conversation.
@@ -84,6 +99,7 @@ enum Operation {
 
 pub(super) async fn command(args: SessionArgs) -> Result<i32, CliError> {
     let (id, yes, json) = match args.operation {
+        Operation::New(args) => return create::command(args),
         Operation::List(args) => {
             let mut options = args.options;
             options.json |= args.format == Some(ListFormat::Json);

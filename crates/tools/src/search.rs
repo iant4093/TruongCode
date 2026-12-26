@@ -1,6 +1,8 @@
 //! Shared pagination, cancellation and guarded dispatch for native searches.
 use crate::path_guard::{guard_workspace_path, DenyFilter, GuardedPath};
+mod exclude;
 mod page;
+pub(crate) use exclude::schema as exclude_schema;
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
@@ -14,6 +16,7 @@ use tokio::sync::Semaphore;
 /// A bare file name matches at any depth. A path pattern is relative to
 /// the directory being searched, even if removing leading "./" segments
 /// leaves no separator. This is a matcher, never a path to open.
+#[derive(Debug)]
 pub(crate) struct FilePattern {
     matcher: GlobMatcher,
     basename_only: bool,
@@ -120,6 +123,8 @@ impl Roots {
 pub(crate) struct Options {
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default)]
+    pub exclude: exclude::Exclusions,
     offset: Option<usize>,
     limit: Option<usize>,
 }
@@ -158,6 +163,7 @@ impl Options {
     ) -> WalkBuilder {
         let root = root.clone();
         let mut builder = WalkBuilder::new(&root.logical);
+        let exclude = self.exclude.clone();
         builder
             .hidden(!self.hidden)
             .git_ignore(true)
@@ -171,7 +177,14 @@ impl Options {
                 if entry.depth() == 0 {
                     return true;
                 }
-                if entry.file_name() == ".git" || !include(entry) {
+                if entry.file_name() == ".git"
+                    || !include(entry)
+                    || exclude.matches(
+                        entry.path(),
+                        &root.logical,
+                        entry.file_type().is_some_and(|kind| kind.is_dir()),
+                    )
+                {
                     return false;
                 }
                 let path = entry.path();

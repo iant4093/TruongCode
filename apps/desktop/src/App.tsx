@@ -622,6 +622,7 @@ import {
   type WorkspaceWatchScheduler,
 } from './lib/workspaceWatch';
 import { homeSessionToDto } from './lib/home';
+import { olderProjectPins } from './lib/homeQuick';
 import { projectActivity, verifyHomeRead } from './lib/homeUnread';
 import {
   collectSidebarProjects,
@@ -958,6 +959,7 @@ import { composerFallback, pointFromElement } from './lib/fieldEdit';
 import { subscribeToasts } from './lib/toastBus';
 import { watchToastPlacement } from './lib/toastPlacement';
 import { isTauri, openExternalUrl } from './lib/tauri';
+import { promptSegments } from './lib/promptLinks';
 import { listedTreeTarget, replyFolder, type FileNavigation, type TreeNavigation } from './lib/fileNavigation';
 import { imageBudget } from './lib/markdownImage';
 import { replyMediaSlot } from './lib/replyMedia';
@@ -20675,6 +20677,16 @@ export function App() {
           },
     [state.overview, hiddenEmptyIds],
   );
+  // Keep the native Home page as the authoritative recent sample. Pins
+  // may supplement these two views only, never counts, ownership or IPC.
+  const olderPins = useMemo(() => {
+    if ((state.view !== 'home' && state.view !== 'search') || state.overviewLoading || state.overviewError) return NO_SESSIONS;
+    return olderProjectPins(state.overview, board, state.sessionUi, [...hiddenEmptyIds, ...pendingDeletedIds]);
+  }, [state.view, state.overview, state.overviewLoading, state.overviewError, board.workspacePath,
+    board.sessions, board.activeSession, state.sessionUi, hiddenEmptyIds, pendingDeletedIds]);
+  const homeListing = useMemo(() => visibleOverview && olderPins.length
+    ? { ...visibleOverview, sessions: [...visibleOverview.sessions, ...olderPins] } : visibleOverview,
+  [visibleOverview, olderPins]);
   // T71: the started ephemeral new-thread draft row (rail + Inbox). While on
   // the draft it is computed live from the composer (text, staged attachments/quotes,
   // non-default agent/model/access); while away, the saved `new` draft text and
@@ -20868,9 +20880,69 @@ export function App() {
     const tab = state.preferences.activeTabId;
     const created = board.activeSession?.created_at;
     const root = openFiles.root;
+    function openWebLink(url: string, anchor: HTMLElement, available: () => boolean) {
+      void openExternalUrl(url).catch(() => {
+        if (!available()) return;
+        const message = 'Could not open this external link.';
+        const destination = normalizeBrowserUrl(url);
+        if (!destination.ok || !destination.url.startsWith('https://')) {
+          pushToast('warning', message);
+          return;
+        }
+        // Keep the shell scope unchanged. Visiting an untrusted site
+        // inside the browser dock requires a second, explicit action.
+        const host = new URL(destination.url).host;
+        const id = pushToast('warning', message + ' ' + host, {
+          duration: 10000,
+          action: {
+            label: 'View in Browser',
+            ariaLabel: 'Open ' + host + ' in a new Browser tab',
+            onClick: () => {
+              dismissToast(id);
+              if (!available()) return;
+              void openBrowserTab(destination.url).then(() => {
+                if (available()) openBrowser(anchor);
+              }).catch(() => {
+                if (available()) pushToast('warning', 'Could not open a Browser tab.');
+              });
+            },
+          },
+        });
+      });
+    }
     return {
       workspace: origin.workspacePath,
       sessionId: origin.activeSessionId,
+      openPromptLink: primaryTranscript && created !== undefined ? (link, request, anchor) => {
+        const available = () => {
+          const cur = ref.current;
+          const viewport = scrollerRef.current;
+          if (!request.id || !sameComposerOrigin(origin, cur.board) || cur.board.activeSession?.created_at !== created ||
+              cur.composerOwner !== owner || cur.preferences.activeTabId !== tab || !snapshotAllowed(cur) ||
+              cur.pendingDelete?.hiddenIds.includes(cur.board.activeSession.id) || !canUseWorkbenchOverlay() ||
+              !workbenchInputAvailable(cur.findOpen ? { ...cur, findOpen: false } : cur) || getContextMenuRequest() ||
+              !windowVisible() || !document.hasFocus() || !viewport?.contains(anchor) || !anchor.isConnected ||
+              !anchor.matches('.turn-request-row .turn-bubble-text .turn-prompt-link[role="link"]') ||
+              anchor.closest('.is-folded,[hidden],[inert],[aria-hidden="true"]') || anchor.textContent !== link.raw ||
+              anchor.childNodes.length !== 1 || anchor.firstChild?.nodeType !== Node.TEXT_NODE ||
+              getComputedStyle(anchor).visibility !== 'visible') return false;
+          const label = anchor.getBoundingClientRect();
+          const area = viewport.getBoundingClientRect();
+          if (!label.width || !label.height || label.bottom <= area.top || label.top >= area.bottom ||
+              label.left >= area.right || label.right <= area.left) return false;
+          const id = anchor.closest<HTMLElement>('.turn')?.dataset.turnId;
+          let found = false;
+          for (const row of cur.board.turns) {
+            if (row.request?.id !== request.id) continue;
+            if (found || row.request !== request || row.id !== id || row.steerPending) return false;
+            found = true;
+          }
+          return found;
+        };
+        if (!available() || !promptSegments(request.text, true).some(part => part.kind === 'web' &&
+            part.start === link.start && part.raw === link.raw && part.url === link.url)) return;
+        openWebLink(link.url, anchor, available);
+      } : undefined,
       openFolder: primaryTranscript ? (path, anchor) => {
         const cur = ref.current;
         if (!anchor.isConnected || anchor.dataset.replyFolder !== path || anchor.closest('[hidden],[inert]') ||
@@ -21012,34 +21084,7 @@ export function App() {
           return;
         }
         if (target.kind === 'external') {
-          void openExternalUrl(target.url).catch(() => {
-            if (!available()) return;
-            const message = 'Could not open this external link.';
-            const destination = normalizeBrowserUrl(target.url);
-            if (!destination.ok || !destination.url.startsWith('https://')) {
-              pushToast('warning', message);
-              return;
-            }
-            // Keep the shell scope unchanged. Visiting an untrusted site
-            // inside the browser dock requires a second, explicit action.
-            const host = new URL(destination.url).host;
-            const id = pushToast('warning', message + ' ' + host, {
-              duration: 10000,
-              action: {
-                label: 'View in Browser',
-                ariaLabel: 'Open ' + host + ' in a new Browser tab',
-                onClick: () => {
-                  dismissToast(id);
-                  if (!available()) return;
-                  void openBrowserTab(destination.url).then(() => {
-                    if (available()) openBrowser(anchor);
-                  }).catch(() => {
-                    if (available()) pushToast('warning', 'Could not open a Browser tab.');
-                  });
-                },
-              },
-            });
-          });
+          openWebLink(target.url, anchor, available);
           return;
         }
         fileViewerReturnFocusRef.current = anchor;
@@ -24013,12 +24058,41 @@ export function App() {
     return (rows: readonly HomeSession[]) => projectActivity(scope, rows, running, inboxWaitingSignals);
   }, [state.overview, state.sessionUi, state.pendingDelete, state.tabFailures, board.workspacePath,
     board.sessions, board.activeSession, inboxWaitingSignals]);
+  function currentRecent(row: HomeSession) {
+    if (!olderPins.includes(row)) return true;
+    const cur = ref.current;
+    if (cur.view !== state.view || cur.overview !== state.overview || cur.overviewLoading || cur.overviewError ||
+        cur.composerOwner !== state.composerOwner || cur.workspaceBusy || !cur.sessionUi.pinned.includes(row.id) ||
+        cur.sessionUi.archived.includes(row.id) || cur.sessionUi.hidden.includes(row.id)) return false;
+    // A storage mutation in another window can precede its event here.
+    const stored = readSessionState();
+    return !!stored && olderProjectPins(cur.overview, cur.board, stored,
+      [...previousHidden.current, ...(cur.pendingDelete?.hiddenIds ?? [])]).some(pin =>
+      pin.id === row.id && pin.workspace_path === row.workspace_path && pin.created_at === row.created_at &&
+      pin.updated_at === row.updated_at && pin.title === row.title);
+  }
+  function openHomeRecent(id: string, selected?: HomeSession) {
+    const pin = olderPins.find(row => row.id === id);
+    if (!pin) {
+      void handleOpenSession(id, selected ? { homeResult: selected } : undefined);
+    } else if (state.overview && (!selected || selected === pin) && currentRecent(pin)) {
+      void handleOpenSession(id, { projectResult: {
+        row: pin, source: state.overview, current: () => currentRecent(pin),
+      } });
+    }
+  }
+  function backgroundRecent(row: HomeSession, anchor: HTMLButtonElement) {
+    if (currentRecent(row)) void openBackgroundTab(row, anchor);
+  }
+  function recentMenu(row: HomeSession, anchor: HTMLElement, point: ContextMenuPoint) {
+    if (currentRecent(row)) openSessionRowContextMenu(row, anchor, point);
+  }
   const homeView = (
     <HomeView
       pickerKeymap={currentKeymap}
       recentActivity={recentActivity}
       projectNames={state.projectNames}
-      overview={visibleOverview}
+      overview={homeListing}
       loading={state.overviewLoading}
       error={state.overviewError}
       currentWorkspacePath={board.workspacePath}
@@ -24037,11 +24111,11 @@ export function App() {
       onImportSession={() => void handleImportSession()}
       onOpenProject={handleSelectProject}
       onOpenFolder={openWorkspaceDialog}
-      onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
-      onBackground={openBackgroundTab}
+      onOpenSession={(sessionId) => openHomeRecent(sessionId)}
+      onBackground={backgroundRecent}
       onSearch={handleOpenSearch}
       quickBoard={board}
-      onPickTitle={(row) => void handleOpenSession(row.id, { homeResult: row })}
+      onPickTitle={(row) => openHomeRecent(row.id, row)}
       onRetry={() => void refreshHomeOverview(true)}
       pinnedIds={state.sessionUi.pinned}
       archivedIds={state.sessionUi.archived}
@@ -24051,7 +24125,7 @@ export function App() {
       runningSessionIds={runningSessionIds}
       hiddenIds={state.sessionUi.hidden}
       pendingDeletedIds={pendingDeletedIds}
-      onOpenSessionMenu={openSessionRowContextMenu}
+      onOpenSessionMenu={recentMenu}
       onProjectMenu={openProjectRowContextMenu}
     />
   );
@@ -24100,10 +24174,12 @@ export function App() {
     <SearchView
       projectNames={state.projectNames}
       sessions={visibleOverview?.sessions ?? NO_SESSIONS}
+      olderPins={olderPins}
       projects={visibleOverview?.workspace_path === board.workspacePath ? visibleOverview.projects : undefined}
       historyOverview={state.overview?.workspace_path === board.workspacePath ? state.overview : undefined}
       historyBoard={board}
-      canActivate={(row) => currentSearchSession(row.id) && searchOwnerMatches(row, ref.current.board, ref.current.overview)}
+      canActivate={(row) => currentSearchSession(row.id) && currentRecent(row) &&
+        searchOwnerMatches(row, ref.current.board, ref.current.overview)}
       onOpenReference={openSearchReference}
       onOpenSession={(row, current) => {
         const target = { sessionId: row.id, workspace: row.workspace_path, createdAt: row.created_at };
@@ -24130,11 +24206,11 @@ export function App() {
       runningSessionId={runningSessionId}
       runningSessionIds={runningSessionIds}
       pendingDeletedIds={pendingDeletedIds}
-      onBackground={openBackgroundTab}
+      onBackground={backgroundRecent}
       onUnarchive={handleUnarchiveSession}
       onUnhide={handleUnhideSession}
       onRetry={() => void refreshHomeOverview(true)}
-      onOpenSessionMenu={openSessionRowContextMenu}
+      onOpenSessionMenu={recentMenu}
     />
   );
 

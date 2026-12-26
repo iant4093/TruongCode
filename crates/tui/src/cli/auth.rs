@@ -21,7 +21,7 @@ use std::io::{self, IsTerminal, Write};
 
 use serde::Serialize;
 
-use opencode_integrations::config::{catalog_for, provider_auth_env_aliases};
+use opencode_integrations::config::{catalog_for, provider_auth_env_aliases, AuthProvider};
 
 use crate::cli::{CliError, ListArgs};
 use crate::runtime::{self, EXIT_SUCCESS};
@@ -196,46 +196,90 @@ fn format_auth_table(payload: &AuthListPayload) -> String {
     output
 }
 
-pub(super) fn switch_command(provider: &str, name: Option<String>) -> Result<i32, CliError> {
+fn interactive() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal()
+}
+
+fn profile_choices(entry: &AuthProvider) -> Result<Vec<&str>, CliError> {
+    let names = entry.profile_names();
+    // The active account comes first. A hand-edited file could also name
+    // it in the map of inactive accounts, making either action ambiguous.
+    if names
+        .iter()
+        .skip(1)
+        .any(|name| *name == entry.active_profile())
+    {
+        return Err(CliError::Message(
+            "Ambiguous saved profile name. Check auth.toml.".into(),
+        ));
+    }
+    Ok(names)
+}
+
+fn pick_profile<'a>(names: &[&'a str]) -> Result<&'a str, CliError> {
+    for (i, label) in names.iter().enumerate() {
+        eprintln!(
+            "{:>3}. {}{}",
+            i + 1,
+            super::display::label(label),
+            if i == 0 { " (selected)" } else { "" }
+        );
+    }
+    eprint!("Choose a profile number (blank to cancel) > ");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    line.trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| names.get(i))
+        .copied()
+        .ok_or_else(|| CliError::Message("No profile selected.".into()))
+}
+
+fn confirm_logout(provider: &str, name: &str) -> Result<(), CliError> {
+    eprint!(
+        "Remove saved profile {} for {}? [y/N] ",
+        super::display::label(name),
+        super::display::label(provider)
+    );
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    if !matches!(line.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
+        return Err(CliError::Message("Cancelled.".into()));
+    }
+    Ok(())
+}
+
+pub(super) fn switch_command(
+    provider: Option<String>,
+    name: Option<String>,
+) -> Result<i32, CliError> {
+    if (provider.is_none() || name.is_none()) && !interactive() {
+        return Err(CliError::Message(
+            "Supply a provider ID and profile name. See auth list.".into(),
+        ));
+    }
     let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
     let catalog = catalog_for(&paths)?;
     let store = paths.auth_store();
-    let profile = match name {
+    // Keep both pickers and the final write tied to one account snapshot.
+    let auth = store.load()?;
+    let provider = super::select_provider(provider, Some(&auth))?;
+    let provider = provider.as_str();
+    let entry = auth
+        .providers
+        .get(provider)
+        .ok_or_else(|| CliError::Message("No saved profiles for that provider.".into()))?;
+    let revision = entry.revision();
+    let names = profile_choices(entry)?;
+    let profile = match name.as_deref() {
         Some(profile) => profile,
-        None if io::stdin().is_terminal() && io::stderr().is_terminal() => {
-            let auth = store.load()?;
-            let entry = auth
-                .providers
-                .get(provider)
-                .ok_or_else(|| CliError::Message("No saved profiles for that provider.".into()))?;
-            let names = entry.profile_names();
-            for (i, label) in names.iter().enumerate() {
-                eprintln!(
-                    "{:>3}. {}{}",
-                    i + 1,
-                    super::display::label(label),
-                    if i == 0 { " (selected)" } else { "" }
-                );
-            }
-            eprint!("Choose a profile number (blank to cancel) > ");
-            io::stderr().flush()?;
-            let mut line = String::new();
-            io::stdin().read_line(&mut line)?;
-            line.trim()
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| i.checked_sub(1))
-                .and_then(|i| names.get(i))
-                .ok_or_else(|| CliError::Message("No profile selected.".into()))?
-                .to_string()
-        }
-        None => {
-            return Err(CliError::Message(
-                "Supply a profile name. See auth list.".into(),
-            ))
-        }
+        None => pick_profile(&names)?,
     };
-    store.switch_profile(provider, &profile)?;
+    store.switch_profile_if_current(provider, profile, &revision)?;
     println!(
         "Selected {profile} for {}.",
         super::display::label(provider)
@@ -246,25 +290,11 @@ pub(super) fn switch_command(provider: &str, name: Option<String>) -> Result<i32
     Ok(EXIT_SUCCESS)
 }
 
-pub(super) async fn logout_command(provider: &str, profile: Option<&str>) -> Result<i32, CliError> {
-    let store = runtime::config_paths(&runtime::current_workspace_root()?)?.auth_store();
-    if let Some(profile) = profile {
-        store.remove_profile(provider, profile)?;
-        println!(
-            "Removed saved profile {profile} for {}.",
-            super::display::label(provider)
-        );
-        return Ok(EXIT_SUCCESS);
-    }
-    if store
-        .load()?
-        .providers
-        .get(provider)
-        .is_some_and(|p| p.profile_names().len() > 1)
-    {
-        return Err(CliError::Message("Multiple saved profiles. Specify --profile or use auth remove to delete all profiles for this provider.".into()));
-    }
-    remove_command(provider).await
+pub(super) fn logout_command(
+    provider: Option<String>,
+    profile: Option<&str>,
+) -> Result<i32, CliError> {
+    remove(provider, Removal::Profile(profile))
 }
 
 fn yes_no(flag: bool) -> &'static str {
@@ -277,18 +307,38 @@ fn yes_no(flag: bool) -> &'static str {
 
 /// `opencode-rs auth remove <provider>`.
 pub async fn remove_command(provider: &str) -> Result<i32, CliError> {
-    let workspace_root = runtime::current_workspace_root()?;
-    let paths = runtime::config_paths(&workspace_root)?;
-    let catalog = catalog_for(&paths)?;
-    let provider = provider.trim();
-    if provider.is_empty() {
+    remove(Some(provider.to_owned()), Removal::All)
+}
+
+enum Removal<'a> {
+    Profile(Option<&'a str>),
+    All,
+}
+
+fn remove(provider: Option<String>, removal: Removal<'_>) -> Result<i32, CliError> {
+    let pick_provider = provider.is_none();
+    if pick_provider && !interactive() {
         return Err(CliError::Message(
-            "provider id must not be empty".to_owned(),
+            "Supply a provider ID when running without a terminal.".into(),
         ));
     }
+    let workspace_root = runtime::current_workspace_root()?;
+    let paths = runtime::config_paths(&workspace_root)?;
+    // A named logout works even when a local catalog needs repair.
+    let catalog = match removal {
+        Removal::Profile(Some(_)) => catalog_for(&paths).ok(),
+        _ => Some(catalog_for(&paths)?),
+    };
     let store = paths.auth_store();
-    let stored = store.load()?.providers.contains_key(provider);
-    if !stored {
+    let auth = store.load()?;
+    let provider = super::select_provider(provider, Some(&auth))?;
+    let provider = provider.as_str();
+    let Some(entry) = auth.providers.get(provider) else {
+        let Some(catalog) = catalog.as_ref() else {
+            return Err(CliError::Message(
+                "No such saved profile. See auth list.".into(),
+            ));
+        };
         if catalog.provider(provider).is_none() {
             let mut available: Vec<&str> = catalog
                 .providers
@@ -309,24 +359,54 @@ pub async fn remove_command(provider: &str) -> Result<i32, CliError> {
             "no stored API key for provider `{provider}` in {}; nothing to remove",
             store.path().display()
         );
-        if let Some(env_name) = first_present_env(&catalog, provider) {
+        if let Some(env_name) = first_present_env(catalog, provider) {
             message.push_str(&format!(
                 " (the environment variable {env_name} is set and is not managed by auth.toml)"
             ));
         }
         return Err(CliError::Message(message));
+    };
+    let revision = entry.revision();
+    match removal {
+        Removal::Profile(name) => {
+            let names = profile_choices(entry)?;
+            let profile = match name {
+                Some(name) => name,
+                None if names.len() == 1 => entry.active_profile(),
+                None if interactive() => pick_profile(&names)?,
+                None => {
+                    return Err(CliError::Message(
+                        "Multiple saved profiles. Supply a profile name or use --profile.".into(),
+                    ))
+                }
+            };
+            if names.len() > 1 && profile == entry.active_profile() {
+                return Err(CliError::Message(
+                    "Switch to another profile before removing the active one.".into(),
+                ));
+            }
+            if (pick_provider || name.is_none()) && interactive() {
+                confirm_logout(provider, profile)?;
+            }
+            store.remove_profile_if_current(provider, profile, &revision)?;
+            println!(
+                "Removed saved profile {profile} for {}.",
+                super::display::label(provider)
+            );
+        }
+        Removal::All => {
+            store.remove_api_key_if_current(provider, &revision)?;
+            println!(
+                "Removed stored API key for provider `{}` from {}.",
+                super::display::label(provider),
+                super::display::label(&store.path().to_string_lossy())
+            );
+        }
     }
-    if !store.remove_api_key(provider)? {
-        return Err(CliError::Message(format!(
-            "no stored API key for provider `{provider}` in {}; nothing to remove",
-            store.path().display()
-        )));
-    }
-    println!(
-        "Removed stored API key for provider `{provider}` from {}.",
-        store.path().display()
-    );
-    if let Some(env_name) = first_present_env(&catalog, provider) {
+    if let Some(env_name) = catalog
+        .as_ref()
+        .and_then(|catalog| first_present_env(catalog, provider))
+    {
         println!("Environment variable {env_name} is still set and was not changed.");
     }
     Ok(EXIT_SUCCESS)

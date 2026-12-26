@@ -3545,6 +3545,149 @@ async fn run_stdin_reads_only_on_request_and_preserves_multiline_text_with_files
 }
 
 #[tokio::test]
+async fn blank_run_prompts_do_not_create_resume_or_fork_sessions() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "blank", "unused")).await;
+    env.write_models(server.base_url());
+    let blank = " \u{feff}\t\u{3000}\u{feff} ";
+    for (args, expected) in [
+        (vec!["run", ""], "requires a prompt or attachment"),
+        (
+            vec!["run", " \n", blank, "--worktree=unused"],
+            "requires a prompt or attachment",
+        ),
+        (vec!["run", "\u{feff}", "--fast"], "Fast mode requires"),
+        (vec!["run", blank, "--ephemeral"], "--ephemeral requires"),
+        (
+            vec!["run", blank, "-o", "unused.txt"],
+            "Saving or validating",
+        ),
+        (vec!["run", "--stdin"], "--stdin requires nonempty text"),
+    ] {
+        let out = env
+            .run_cli(
+                &[&args[..], &["--json"]].concat(),
+                Some(TEST_API_KEY),
+                Some(blank),
+            )
+            .await;
+        assert_exit(&out, 1, "blank input");
+        assert!(out.stdout.is_empty());
+        assert!(stderr_of(&out).contains(expected), "{out:?}");
+        assert!(!env.db_path().exists());
+        assert!(!env.workspace.join("unused.txt").exists());
+    }
+
+    let db = env.repository();
+    let source = db
+        .create_session(&NewSession::new(normalize_path(&env.workspace), TEST_MODEL))
+        .unwrap();
+    let id = source.id.to_string();
+    for (args, expected) in [
+        (
+            vec!["run", blank, "--session", &id, "--mode", "plan", "--json"],
+            "requires a prompt or attachment",
+        ),
+        (
+            vec![
+                "run",
+                "--stdin",
+                "--continue",
+                "--fork",
+                "--title",
+                "unused",
+                "--json",
+            ],
+            "--stdin requires nonempty text",
+        ),
+    ] {
+        let out = env.run_cli(&args, Some(TEST_API_KEY), Some(blank)).await;
+        assert_exit(&out, 1, "blank continuation");
+        assert!(out.stdout.is_empty());
+        assert!(stderr_of(&out).contains(expected), "{out:?}");
+    }
+    assert!(db.load_messages(source.id).unwrap().is_empty());
+    assert_eq!(db.list_sessions().unwrap(), [source]);
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_keeps_bom_and_whitespace_around_real_text_in_argv_and_stdin() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "real", "received")).await;
+    env.write_models(server.base_url());
+    let argv = "\u{feff}  prompt \t\u{feff}";
+    let input = "\u{feff}\r\n  内容 \u{feff} \n";
+    let out = env
+        .run_cli(
+            &["run", argv, "--stdin", "--title", "Unmodified", "--json"],
+            Some(TEST_API_KEY),
+            Some(input),
+        )
+        .await;
+    assert_exit(&out, 0, "nonblank input");
+    let id = first_session_id(&parse_events(&stdout_of(&out)));
+    let expected = format!("{argv}\n{input}");
+    let request = server.recorded_requests()[0].json();
+    assert_eq!(request["messages"][0]["content"][0]["text"], expected);
+    let messages = env.repository().load_messages(id).unwrap();
+    assert_eq!(messages[0].parts, [MessagePart::text(expected)]);
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn signals_interrupt_open_stdin_before_session_or_provider_startup() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "partial", "unused")).await;
+    env.write_models(server.base_url());
+    for (flag, signal) in [("-TERM", libc::SIGTERM), ("-INT", libc::SIGINT)] {
+        let mut child = env
+            .command_in(
+                &env.workspace,
+                &["run", "--stdin", "--json", "-o", "partial.txt"],
+            )
+            .env("ANTHROPIC_API_KEY", TEST_API_KEY)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut writer = child.stdin.take().unwrap();
+        // Exceed the normal pipe capacity so the child starts reading, but
+        // stay below the 1 MiB limit. Keep the pipe open until after exit.
+        let deadline = Duration::from_secs(10);
+        tokio::time::timeout(deadline, writer.write_all(&vec![b'a'; 512 * 1024]))
+            .await
+            .expect("child started reading stdin")
+            .unwrap();
+        let sent = std::process::Command::new("kill")
+            .arg(flag)
+            .arg(child.id().unwrap().to_string())
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let out = tokio::time::timeout(deadline, child.wait_with_output())
+            .await
+            .expect("child terminated with stdin still open")
+            .unwrap();
+        drop(writer);
+        assert_eq!(out.status.signal(), Some(signal), "{out:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+        assert!(!env.db_path().exists());
+        assert!(!env.workspace.join("partial.txt").exists());
+    }
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn run_stdin_refuses_invalid_bytes_before_any_session_or_provider_setup() {
     let env = TestEnv::new();
     let server = MockCassetteServer::start(one_text_cassette(&env, "bad-input", "unused")).await;
@@ -3553,6 +3696,7 @@ async fn run_stdin_refuses_invalid_bytes_before_any_session_or_provider_setup() 
     for (input, expected) in [
         (vec![], "nonempty"),
         (b"  \t\r\n".to_vec(), "nonempty"),
+        ("\u{feff} \u{a0}\u{feff}".as_bytes().to_vec(), "nonempty"),
         (b"private\0text".to_vec(), "NUL"),
         (b"private\xfftext".to_vec(), "UTF-8"),
         (vec![b'x'; 1024 * 1024 + 1], "1 MiB"),
@@ -5621,5 +5765,83 @@ async fn ephemeral_large_output_and_background_shell_end_with_the_invocation() {
     assert!(!env.data_home.join("opencode-rs").exists());
     assert!(!env.state_home.join("opencode-rs").exists());
     no_run_scratch(&env);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_new_then_run_resumes_the_selected_agent_and_keeps_its_denials() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    env.write_project_agent(
+        "locked",
+        &format!("---\nmode: primary\nmodel: {CHEAP_MODEL}\ntools: read, edit, bash\npermission:\n  edit: deny\n---\nLOCKED AGENT BODY\n"),
+    );
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "preallocated",
+        &phase1_tool_turn_lines(),
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let new = env
+        .run_cli(
+            &[
+                "session",
+                "new",
+                "--agent",
+                "locked",
+                "--title",
+                "private planned work",
+                "--json",
+            ],
+            None,
+            None,
+        )
+        .await;
+    assert_exit(&new, 0, "reserve a chat before connecting a provider");
+    assert!(new.stderr.is_empty());
+    let saved: Value = serde_json::from_slice(&new.stdout).unwrap();
+    let id = Uuid::parse_str(saved["session_id"].as_str().unwrap()).unwrap();
+    assert_eq!(saved, json!({"session_id":id}));
+    assert_eq!(server.request_count(), 0);
+    let repo = env.repository();
+    assert!(repo.load_messages(id).unwrap().is_empty());
+    let before = session_record(&env, id);
+    assert_eq!(before.model_id, CHEAP_MODEL);
+    assert_eq!(before.title, "private planned work");
+
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "--session",
+                &id.to_string(),
+                "--yes",
+                "--json",
+                FIRST_PROMPT,
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(
+        &out,
+        2,
+        "stored agent permission still blocks edits under --yes",
+    );
+    assert_eq!(first_session_id(&parse_events(&stdout_of(&out))), id);
+    let first = server.recorded_requests()[0].json();
+    assert_eq!(first["model"], CHEAP_MODEL);
+    assert!(system_text(&first).contains("LOCKED AGENT BODY"));
+    assert_eq!(server.request_count(), 4);
+    assert_eq!(env.read_workspace_file("greeting.txt"), ORIGINAL_GREETING);
+    assert_eq!(repo.list_sessions().unwrap().len(), 1);
+    assert_eq!(
+        repo.get_session_agent(id).unwrap().as_deref(),
+        Some("locked")
+    );
+    assert_eq!(session_record(&env, id).title, before.title);
+    assert!(!repo.load_messages(id).unwrap().is_empty());
     server.shutdown().await;
 }

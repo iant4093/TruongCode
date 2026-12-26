@@ -30,9 +30,10 @@ impl Lab {
         Self { root, paths }
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    fn command(&self, args: &[&str]) -> Command {
         let root = self.root.path();
-        Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rs"));
+        command
             .args(args)
             .current_dir(&self.paths.workspace_root)
             .env("XDG_CONFIG_HOME", root.join("cfg"))
@@ -41,7 +42,19 @@ impl Lab {
             .env("HOME", root)
             .env("USERPROFILE", root)
             .env("APPDATA", root.join("cfg"))
-            .env("LOCALAPPDATA", root.join("data"))
+            .env("LOCALAPPDATA", root.join("data"));
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn offline(&self, args: &[&str]) -> Output {
+        self.command(args)
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("OPENCODE_RS_MODELS")
             .output()
             .unwrap()
     }
@@ -786,4 +799,271 @@ fn session_pager_never_intercepts_redirected_results() {
             assert_eq!(result.stderr, plain.stderr);
         }
     }
+}
+
+fn new_id(result: Output, json: bool) -> Uuid {
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(result.stderr.is_empty());
+    let text = String::from_utf8(result.stdout).unwrap();
+    let id: Uuid = if json {
+        let value = serde_json::from_str::<Value>(&text).unwrap();
+        let id = Uuid::parse_str(value["session_id"].as_str().unwrap()).unwrap();
+        assert_eq!(value, json!({"session_id":id}));
+        id
+    } else {
+        let id = Uuid::parse_str(text.trim_end()).unwrap();
+        assert_eq!(text, format!("{id}\n"));
+        id
+    };
+    assert_eq!(id.get_version_num(), 4);
+    id
+}
+
+#[test]
+fn session_new_creates_only_fresh_visible_primary_ids_and_survives_empty_chat_cleanup() {
+    use opencode_core::AgentMode;
+    let lab = Lab::new();
+    std::fs::write(
+        &lab.paths.project_config,
+        "default_model = \"claude-sonnet-5-5\"\n[agents.plan]\nmodel = \"gpt-6.2-sol\"\n",
+    )
+    .unwrap();
+    let path = database_path(&lab.paths);
+    let key = normalize_path(&lab.paths.workspace_root);
+    assert!(!path.exists());
+    let id = new_id(lab.offline(&["session", "new"]), false);
+    let repo = SqliteRepository::open(&path).unwrap();
+    let row = repo.get_session(id).unwrap().unwrap();
+    assert_eq!(row.workspace_path, key);
+    assert_eq!(row.title, "New session");
+    assert_eq!(row.model_id, "claude-sonnet-5-5");
+    assert_eq!(row.mode, AgentMode::Build);
+    assert!(row.parent_id.is_none());
+    assert!(repo.load_messages(id).unwrap().is_empty());
+    assert!(repo.get_session_agent(id).unwrap().is_none());
+    assert_eq!(
+        repo.session_effort(&row, "build", &row.model_id).unwrap(),
+        None
+    );
+    assert!(repo
+        .workspace_empty_session_candidates(&key)
+        .unwrap()
+        .is_empty());
+    assert!(!repo
+        .prune_workspace_empty_session(&key, id, &row.title)
+        .unwrap());
+    assert!(repo.get_session(id).unwrap().is_some());
+    assert!(lab.delete(id).status.success());
+    assert!(repo.get_session(id).unwrap().is_none());
+
+    let again = new_id(
+        lab.offline(&[
+            "session",
+            "create",
+            "--mode",
+            "plan",
+            "--title",
+            "  private follow-up   ",
+            "--json",
+        ]),
+        true,
+    );
+    assert_ne!(id, again);
+    let row = repo.get_session(again).unwrap().unwrap();
+    assert_eq!(row.title, "private follow-up");
+    assert_eq!(row.mode, AgentMode::Plan);
+    assert_eq!(row.model_id, "gpt-6.2-sol");
+    assert_eq!(repo.list_sessions().unwrap(), [row]);
+    let listing = lab.offline(&["session", "list", "--json"]);
+    let rows: Value = serde_json::from_slice(&listing.stdout).unwrap();
+    assert_eq!(rows[0]["id"], again.to_string());
+    assert!(repo.session_archives().unwrap().is_empty());
+    assert!(!lab.paths.auth_file.exists());
+}
+
+#[test]
+fn session_new_saves_custom_model_and_explicit_effort_without_auth_or_turn_startup() {
+    use opencode_core::ReasoningEffort;
+    let lab = Lab::new();
+    std::fs::write(
+        &lab.paths.project_config,
+        "default_model = \"claude-sonnet-5-5\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&lab.paths.project_agents_dir).unwrap();
+    std::fs::write(
+        lab.paths.project_agents_dir.join("writer.md"),
+        "---\nmode: primary\nmodel: gpt-6.2-sol\n---\nprivate author instructions",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&lab.paths.data_dir).unwrap();
+    std::fs::write(&lab.paths.auth_file, "invalid [private credentials").unwrap();
+    let configured = new_id(
+        lab.offline(&["session", "new", "--agent", "writer", "--json"]),
+        true,
+    );
+    let selected = new_id(
+        lab.offline(&[
+            "session",
+            "new",
+            "-m",
+            "openai/gpt-6.2-sol#high",
+            "--agent",
+            "writer",
+            "--json",
+        ]),
+        true,
+    );
+    let cleared = new_id(
+        lab.offline(&[
+            "session",
+            "new",
+            "--model",
+            "gpt-6.2-sol#default",
+            "--agent",
+            "build",
+        ]),
+        false,
+    );
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    for (id, agent, effort) in [
+        (configured, Some("writer"), None),
+        (selected, Some("writer"), Some(Some(ReasoningEffort::High))),
+        (cleared, None, Some(None)),
+    ] {
+        let row = repo.get_session(id).unwrap().unwrap();
+        assert_eq!(row.model_id, "gpt-6.2-sol");
+        assert_eq!(repo.get_session_agent(id).unwrap().as_deref(), agent);
+        assert_eq!(
+            repo.session_effort(&row, agent.unwrap_or("build"), "gpt-6.2-sol")
+                .unwrap(),
+            effort
+        );
+        assert!(repo.load_messages(id).unwrap().is_empty());
+    }
+    assert_eq!(
+        std::fs::read_to_string(&lab.paths.auth_file).unwrap(),
+        "invalid [private credentials"
+    );
+    assert!(!lab.root.path().join("state/opencode-rs/snapshots").exists());
+}
+
+#[test]
+fn session_new_rejects_unusable_or_ambiguous_selections_before_creating_a_database() {
+    let lab = Lab::new();
+    let path = database_path(&lab.paths);
+    let reject = |options: &[&str]| {
+        let args = [&["session", "new", "--json"][..], options].concat();
+        let out = lab.offline(&args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty());
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(!text.contains("private-detail"), "{text}");
+        assert!(!path.exists(), "{args:?}");
+        text.into_owned()
+    };
+    reject(&[]); // broken project configuration
+    std::fs::write(&lab.paths.project_config, "").unwrap();
+    assert!(reject(&[]).contains("--model"));
+    std::fs::write(
+        &lab.paths.project_config,
+        "default_model = \"gpt-6.2-sol\"\nreasoning_effort = \"high\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&lab.paths.project_agents_dir).unwrap();
+    for (name, fields) in [
+        ("child", "mode: subagent"),
+        ("stale", "mode: primary\nmodel: private-detail"),
+        ("fixed", "mode: primary\nmodel: claude-sonnet-5-5"),
+    ] {
+        std::fs::write(
+            lab.paths.project_agents_dir.join(format!("{name}.md")),
+            format!("---\n{fields}\n---\nprivate-detail"),
+        )
+        .unwrap();
+    }
+    let id = Uuid::new_v4().to_string();
+    assert!(reject(&["--title", "  UnTITLed  "]).contains("cleanup"));
+    assert!(reject(&["--title", "\u{feff} Untitled \u{3000}"]).contains("cleanup"));
+    for args in [
+        &["--mode", "explore"][..],
+        &["--title", "  "],
+        &["--title", " \u{feff} \u{3000}"],
+        &["--title", "private-detail\nbad"],
+        &["--title", &"x".repeat(121)],
+        &["--agent", "child"],
+        &["--agent", "stale"],
+        &["--agent", "private-detail"],
+        &["--agent", "fixed", "--model", "gpt-6.2-sol"],
+        &["--model", "gpt-6.2-sol#low"],
+        &["--model", "gpt-6.2-sol#default"],
+        &["--model", "gpt-6.2-sol#persistent"],
+        &["--model", "private-detail"],
+        &["--session", &id],
+        &["--id", &id],
+        &[&id],
+    ] {
+        reject(args);
+    }
+    let valid = new_id(
+        lab.offline(&["session", "new", "--model", "gpt-6.2-sol#high"]),
+        false,
+    );
+    let rows = SqliteRepository::open(path)
+        .unwrap()
+        .list_sessions()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, valid);
+}
+
+#[test]
+fn session_new_reports_failed_id_delivery_without_deleting_an_already_visible_chat() {
+    let lab = Lab::new();
+    std::fs::write(&lab.paths.project_config, "").unwrap();
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let out = lab
+        .command(&[
+            "session",
+            "new",
+            "--model",
+            "gpt-6.2-sol",
+            "--title",
+            "private detail",
+            "--json",
+        ])
+        .env_remove("OPENCODE_RS_MODELS")
+        .stdout(write)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(error.contains("saved") && error.contains("session list --full"));
+    assert!(!error.contains("private detail"));
+    let rows = SqliteRepository::open(database_path(&lab.paths))
+        .unwrap()
+        .list_sessions()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "private detail");
+}
+
+#[cfg(unix)]
+#[test]
+fn session_new_never_launches_configured_mcp_or_worktree_commands() {
+    let lab = Lab::new();
+    std::fs::write(
+        &lab.paths.project_config,
+        "[worktree]\nstartup = \"echo startup > launched\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&lab.paths.global_config_dir).unwrap();
+    std::fs::write(&lab.paths.global_config,"default_model = \"gpt-6.2-sol\"\n[mcp.servers.test]\ntransport = \"stdio\"\ncommand = \"sh\"\nargs = [\"-c\", \"echo mcp > launched\"]\n").unwrap();
+    let _id = new_id(lab.offline(&["session", "new"]), false);
+    assert!(!lab.paths.workspace_root.join("launched").exists());
 }

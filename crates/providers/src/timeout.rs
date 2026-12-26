@@ -86,6 +86,21 @@ pub(crate) fn api_key_header(key: &str) -> Result<reqwest::header::HeaderValue, 
     Ok(value)
 }
 
+fn build_error() -> ProviderError {
+    ProviderError::Other(
+        "Could not build the provider request. Check the API endpoint and configuration.".into(),
+    )
+}
+
+/// Produce only the next authorized attempt. Buffered JSON requests share
+/// immutable body bytes. A failed builder or streaming body must fail closed
+/// rather than reconstruct the POST, change authentication or trigger repair.
+pub(crate) fn buffered_attempt(
+    post: &reqwest::RequestBuilder,
+) -> Result<reqwest::RequestBuilder, ProviderError> {
+    post.try_clone().ok_or_else(build_error)
+}
+
 /// Builder failures precede delivery. They cannot incur charges and
 /// retrying the same endpoint and configuration cannot repair them.
 pub(crate) fn send_error(
@@ -93,10 +108,7 @@ pub(crate) fn send_error(
     transport: impl FnOnce(reqwest::Error) -> String,
 ) -> ProviderError {
     if error.is_builder() {
-        return ProviderError::Other(
-            "Could not build the provider request. Check the API endpoint and configuration."
-                .into(),
-        );
+        return build_error();
     }
     ProviderError::Transport {
         message: transport(error.without_url()),
@@ -233,6 +245,45 @@ pub(crate) fn should_retry(error: &ProviderError) -> bool {
 mod tests {
     use super::*;
     use opencode_core::StreamChunk;
+
+    #[test]
+    fn buffered_attempts_share_only_the_immutable_payload_and_preserve_sensitive_headers() {
+        let client = http_client(vec![]).unwrap();
+        let url = "http://127.0.0.1:1/v1/messages";
+        let input = serde_json::json!({"query":"private".repeat(64*1024)});
+        let data = serde_json::to_vec(&input).unwrap();
+        for post in [
+            client.post(url).json(&input),
+            client.post(url).body(data.clone()),
+        ] {
+            let post = post.header("x-test", api_key_header("synthetic").unwrap());
+            let mut first = buffered_attempt(&post).unwrap().build().unwrap();
+            let second = buffered_attempt(&post).unwrap().build().unwrap();
+            let bytes = first.body().unwrap().as_bytes().unwrap();
+            assert_eq!(bytes.len(), data.len());
+            assert!(bytes == data);
+            assert!(std::ptr::eq(
+                bytes,
+                second.body().unwrap().as_bytes().unwrap()
+            ));
+            assert!(first.headers()["x-test"].is_sensitive());
+            first.headers_mut().clear();
+            assert!(second.headers()["x-test"].is_sensitive());
+            assert_eq!(second.url().as_str(), url);
+            assert_eq!(second.method(), reqwest::Method::POST);
+        }
+    }
+
+    #[test]
+    fn a_broken_request_builder_never_replays_or_prints_the_address() {
+        let post = http_client(vec![])
+            .unwrap()
+            .post("bad address private-sentinel");
+        let error = buffered_attempt(&post).unwrap_err();
+        assert!(matches!(error, ProviderError::Other(_)));
+        assert!(!should_retry(&error));
+        assert!(!error.to_string().contains("private-sentinel"));
+    }
 
     #[test]
     fn retry_veto_also_prevents_pre_stream_context_and_media_repairs() {

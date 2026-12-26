@@ -7,6 +7,9 @@ import { formatRelativeTime } from './format';
 import { orderPinnedFirst } from './sessionState';
 import { workspaceBasename } from './view';
 
+/** Native Home metadata page size, independent of full-text search. */
+export const HOME_SESSION_LIMIT = 200;
+
 export interface HomeSessionGroup {
   key: 'today' | 'older';
   label: string;

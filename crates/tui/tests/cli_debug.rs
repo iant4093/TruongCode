@@ -29,9 +29,12 @@ impl Lab {
     }
 
     fn invoke(&self, args: &[&str]) -> Output {
+        self.command(&[&["debug"][..], args].concat())
+    }
+
+    fn command(&self, args: &[&str]) -> Output {
         let root = self.root.path();
         Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
-            .arg("debug")
             .args(args)
             .current_dir(&self.paths.workspace_root)
             .env("XDG_CONFIG_HOME", root.join("cfg"))
@@ -338,4 +341,56 @@ fn debug_paths_uses_local_data_and_profile_fallback_without_shell_cache_discover
         assert_eq!(paths["cache"], paths["data"]);
         assert!(!expected.exists());
     }
+}
+
+#[test]
+fn log_level_controls_only_the_private_file_and_never_changes_json() {
+    let lab = Lab::new();
+    let log = lab.root.path().join("state/opencode-rs/debug.log");
+    let quiet = lab.command(&["--log-level", "none", "debug", "paths", "--json"]);
+    assert!(quiet.status.success() && quiet.stderr.is_empty());
+    let _: Value = serde_json::from_slice(&quiet.stdout).unwrap();
+    assert!(!log.exists());
+    let detail = lab.invoke(&["paths", "--json", "--log-level=all"]);
+    assert!(detail.status.success() && detail.stderr.is_empty());
+    assert_eq!(detail.stdout, quiet.stdout);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("Local CLI diagnostics enabled"));
+    assert!(!text.contains("private-api-value") && !text.contains("private-unparseable"));
+    let warn = lab.command(&["--log-level=WARNING", "debug", "paths", "--json"]);
+    assert!(warn.status.success() && warn.stderr.is_empty());
+    assert_eq!(warn.stdout, quiet.stdout);
+    assert_eq!(std::fs::read_to_string(log).unwrap(), text);
+}
+
+#[test]
+fn log_level_does_not_open_a_writer_for_offline_session_preallocation() {
+    let lab = Lab::new();
+    let retired = lab.command(&[
+        "--log-level=trace",
+        "session",
+        "new",
+        "--model",
+        "claude-sonnet-4-5",
+        "--json",
+    ]);
+    assert!(!retired.status.success() && retired.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&retired.stderr).contains("available model"));
+    assert!(!lab.root.path().join("state/opencode-rs/debug.log").exists());
+    let out = lab.command(&[
+        "--log-level=trace",
+        "session",
+        "new",
+        "--model",
+        "claude-sonnet-5-5",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(value["session_id"].is_string());
+    assert!(!lab.root.path().join("state/opencode-rs/debug.log").exists());
 }

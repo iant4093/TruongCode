@@ -15,7 +15,9 @@ use std::io::{self, IsTerminal};
 /// The terminal is restored before control reaches the selected command.
 pub fn parse() -> Result<Option<Cli>, &'static str> {
     let mut args: Vec<_> = std::env::args_os().collect();
-    if !requested(&mut args)? {
+    let wizard = requested(&mut args)?;
+    super::logging::position_level(&mut args);
+    if !wizard {
         return Ok(Some(Cli::parse_from(args)));
     }
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {

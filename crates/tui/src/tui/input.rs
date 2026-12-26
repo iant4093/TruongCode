@@ -2713,6 +2713,7 @@ impl AppState {
                 matches,
                 closed,
                 painted,
+                ..
             } if !alt => {
                 let closed = *closed;
                 let focus = matches.get(*selected).copied();
@@ -2783,6 +2784,9 @@ impl AppState {
                             && !closed =>
                     {
                         return self.tab_request(TabAction::Reopen, false);
+                    }
+                    KeyCode::Char('u' | 'U') if press && key.modifiers == KeyModifiers::CONTROL => {
+                        self.clear_tab_query();
                     }
                     KeyCode::Backspace if !ctrl => self.edit_tab_query(None),
                     KeyCode::Char(c) if !ctrl && !c.is_control() => {
@@ -2994,6 +2998,18 @@ impl AppState {
     }
 
     fn handle_sessions_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if self.session_filter_rejected() {
+            let edit = (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                && matches!(
+                    key.code,
+                    KeyCode::Char(_) | KeyCode::Esc | KeyCode::Backspace
+                );
+            let clear = key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('u' | 'U'));
+            if !edit && !clear {
+                return Vec::new();
+            }
+        }
         let confirming = self.delete_confirmation_key(key);
         // During the return from an all-project search, the UUID and the
         // selected local row must have been shown together before acting.

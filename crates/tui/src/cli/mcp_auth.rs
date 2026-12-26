@@ -24,14 +24,27 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use opencode_integrations::config::{load_config, McpServerConfig};
+use opencode_integrations::config::{load_config, ConfigPaths, McpServerConfig};
 use opencode_integrations::mcp::{
     revoke_stored_tokens, McpOAuthFlow, McpTransport, OAuthBrowserOpener, OAuthTokenStore,
     MCP_OAUTH_FILE_NAME, REVOCATION_TIMEOUT,
 };
 
 use crate::cli::{CliError, McpAuthArgs, McpLogoutArgs};
-use crate::runtime::{self, EXIT_CANCELLED, EXIT_SUCCESS};
+use crate::runtime::{EXIT_CANCELLED, EXIT_SUCCESS};
+
+fn token_store(paths: &ConfigPaths) -> Result<OAuthTokenStore, CliError> {
+    // A relative XDG_DATA_HOME or LOCALAPPDATA would select credentials
+    // from the invoking project instead of the user's global store.
+    if !paths.data_dir.is_absolute() {
+        return Err(CliError::Message(
+            "The global data directory must be absolute.".into(),
+        ));
+    }
+    Ok(OAuthTokenStore::new(
+        paths.data_dir.join(MCP_OAUTH_FILE_NAME),
+    ))
+}
 
 /// Validate that `server` can use interactive OAuth sign-in (same rules as the
 /// desktop `start_mcp_oauth` path): Streamable HTTP, OAuth not opted out,
@@ -67,15 +80,15 @@ fn validate_oauth_server(name: &str, server: &McpServerConfig) -> Result<(), Cli
 
 /// `opencode-rs mcp auth <server> [--no-browser] [--timeout <seconds>]`.
 pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
-    let workspace_root = runtime::current_workspace_root()?;
-    let paths = runtime::config_paths(&workspace_root)?;
-    let config = load_config(&paths)?;
     let name = args.server.trim();
     if name.is_empty() {
         return Err(CliError::Message(
             "choose an MCP server to sign in to".to_owned(),
         ));
     }
+    let paths = super::mcp_add::global_paths()?;
+    let store = token_store(&paths)?;
+    let config = load_config(&paths)?;
     let server = config.mcp_servers.get(name).ok_or_else(|| {
         CliError::Message(format!(
             "MCP server `{name}` was not found in the global config ({})",
@@ -89,7 +102,6 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
         ));
     }
     let server_url = server.url.clone().unwrap_or_default();
-    let store = OAuthTokenStore::new(paths.data_dir.join(MCP_OAUTH_FILE_NAME));
     // Surface a malformed token store before starting an interactive flow.
     if store.read_server(name)?.is_some() {
         eprintln!(
@@ -137,19 +149,18 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
 /// `opencode-rs mcp logout <server>`: best-effort RFC 7009 revocation followed
 /// by unconditional local token deletion.
 pub async fn logout_command(args: McpLogoutArgs) -> Result<i32, CliError> {
-    let workspace_root = runtime::current_workspace_root()?;
-    let paths = runtime::config_paths(&workspace_root)?;
     let name = args.server.trim();
     if name.is_empty() {
         return Err(CliError::Message(
             "choose an MCP server to sign out of".to_owned(),
         ));
     }
-    let store = OAuthTokenStore::new(paths.data_dir.join(MCP_OAUTH_FILE_NAME));
+    // The registration may have been deleted or the config may need
+    // repair. A saved account can still be signed out in either case.
+    let store = token_store(&ConfigPaths::from_env(".")?)?;
     let Some(stored) = store.read_server(name)? else {
-        let configured = load_config(&paths)
-            .map(|config| config.mcp_servers.contains_key(name))
-            .unwrap_or(false);
+        let paths = super::mcp_add::global_paths()?;
+        let configured = load_config(&paths)?.mcp_servers.contains_key(name);
         let message = if configured {
             format!(
                 "no stored OAuth tokens for MCP server `{name}` in {}; nothing to sign out of",

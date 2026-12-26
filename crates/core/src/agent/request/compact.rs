@@ -173,7 +173,7 @@ fn has_static_help(name: &str, field: &str) -> bool {
             | ("apply_patch", "patch")
             | (
                 "list" | "glob" | "grep",
-                "path" | "hidden" | "limit" | "offset"
+                "path" | "hidden" | "exclude" | "limit" | "offset"
             )
             | ("list", "depth")
             | ("glob" | "grep", "pattern")

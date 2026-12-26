@@ -93,6 +93,152 @@ const scopeTab = (label: string) => host.querySelector<HTMLButtonElement>('#quic
 const chooseScope = (label: string) => click('#quick-switch-' + label);
 const selectedScope = () => host.querySelector<HTMLElement>('.quick-switch-tabs [aria-selected=true]')?.textContent;
 
+describe('New session inside a project filter', () => {
+  const action = () => host.querySelector<HTMLElement>('.palette-draft-row');
+  const filter = async (path: string) => {
+    await chooseScope('sessions');
+    await click('.palette-project-filter');
+    await click('.palette-filter-row[data-path="' + path + '"]');
+  };
+
+  it('uses the same-project command only after deliberate keyboard selection, preserving search and scope', async () => {
+    await render();
+    await chooseScope('sessions');
+    await type('project:C:/work');
+    await key('Enter');
+    expect(input().value).toBe('');
+    expect(selectedScope()).toBe('Sessions');
+    expect(action()?.getAttribute('aria-label')).toBe('New session in ' + here);
+    expect(titles()).toEqual(['Local']);
+    await act(async () => { action()?.dispatchEvent(new MouseEvent('mousemove', { bubbles: true })); });
+    expect(active()).toBeNull();
+    await key('Enter');
+    await key('Enter', { repeat: true });
+    expect(open).not.toHaveBeenCalled();
+    expect(pick).not.toHaveBeenCalled();
+    await key('ArrowDown');
+    expect(active()).toBe(action());
+    await key('ArrowDown');
+    expect(active()?.textContent).toContain('Local');
+    await key('ArrowUp');
+    expect(active()).toBe(action());
+    for (const init of [{ repeat: true }, { ctrlKey: true }, { altKey: true }, { isComposing: true }]) {
+      await key('Enter', init);
+    }
+    expect(open).not.toHaveBeenCalled();
+    await key('Enter');
+    expect(open).toHaveBeenCalledExactlyOnceWith(here);
+    expect(pick).not.toHaveBeenCalled();
+    expect(files).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('offers a verified other project by pointer, including an empty project (%s)', async empty => {
+    const saved = empty ? { ...source, projects: [groups[0]!, { ...groups[1]!, session_count: 0 }] } : source;
+    await render({ inventory: { ...inventory, source: saved } });
+    await filter(other);
+    expect(titles()).toEqual(empty ? [] : ['Visible', 'Muted']);
+    expect(action()?.textContent).toContain('New session');
+    expect(action()?.title).toContain(other);
+    expect(active()).toBeNull();
+    await act(async () => { action()?.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); });
+    expect(open).not.toHaveBeenCalled();
+    await click('.palette-draft-row');
+    expect(open).toHaveBeenCalledExactlyOnceWith(other);
+    expect(pick).not.toHaveBeenCalled();
+    expect(invoke.mock.calls).toEqual(empty ? [] : [['get_home_overview', { workspace: other }]]);
+    expect(files).not.toHaveBeenCalled();
+  });
+
+  it('keeps a typed query, Archive, All and a cleared filter outside draft creation', async () => {
+    await render();
+    await type('Loc');
+    await filter(here);
+    expect(input().value).toBe('Loc');
+    expect(action()).toBeNull();
+    expect(titles()).toEqual(['Local']);
+    await type('');
+    const previous = action()!;
+    expect(previous).not.toBeNull();
+    await chooseScope('archived');
+    expect(action()).toBeNull();
+    await chooseScope('quick');
+    expect(action()).toBeNull();
+    await chooseScope('sessions');
+    expect(action()).not.toBeNull();
+    await key('Backspace');
+    expect(action()).toBeNull();
+    act(() => previous.click());
+    expect(open).not.toHaveBeenCalled();
+    expect(pick).not.toHaveBeenCalled();
+  });
+
+  it('requires a new choice after a failed or interrupted history lookup', async () => {
+    let reject!: (error: Error) => void;
+    invoke.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    await render();
+    await filter(other);
+    expect(action()).toBeNull();
+    await key('Enter');
+    await act(async () => reject(new Error('fixture')));
+    expect(action()).toBeNull();
+    await key('Enter');
+    await click('.palette-empty-clear');
+    expect(action()).not.toBeNull();
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(open).not.toHaveBeenCalled();
+    expect(pick).not.toHaveBeenCalled();
+  });
+
+  it('refuses stale owners, ambiguous aliases and blocked projects without redirecting Enter', async () => {
+    for (const changes of [
+      { projectBlocked: 'Finish the current turn' },
+      { inventory: { ...inventory, loading: true } },
+      { inventory: { ...inventory, source: { ...source } } },
+      { inventory: { ...inventory, board: { ...inventory.board, activeSession: null } } },
+      { inventory: { ...inventory, board: { ...inventory.board, activeSession: { ...local, created_at: NOW + 1 } } } },
+      { projects: [projects[0]!, projects[1]!, projects[0]!] },
+      { projects: [{ ...projects[0]!, name: 'Renamed' }, projects[1]!] },
+      { projects: [{ ...projects[0]!, isCurrent: false }, projects[1]!] },
+      { workspacePath: other },
+      { onOpenProject: undefined },
+    ]) {
+      await render();
+      await filter(here);
+      await key('ArrowDown');
+      const before = action();
+      expect(before).not.toBeNull();
+      expect(active()).toBe(before);
+      await render(changes);
+      expect(action()).toBeNull();
+      act(() => before!.click());
+      await key('Enter');
+      expect(open).not.toHaveBeenCalled();
+      expect(pick).not.toHaveBeenCalled();
+    }
+  });
+
+  it('will not open a scrolled-away row or commit a previously selected result over new input', async () => {
+    await render();
+    await filter(here);
+    await key('ArrowDown');
+    const row = action()!;
+    expect(active()).toBe(row);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input(), 'changed');
+    await key('Enter');
+    act(() => row.click());
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input(), '');
+    row.getBoundingClientRect = () => ({ top: -42, bottom: -4 } as DOMRect);
+    await key('Enter');
+    act(() => { host.querySelector('.palette-list')!.dispatchEvent(new Event('scroll')); });
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(open).not.toHaveBeenCalled();
+    expect(pick).not.toHaveBeenCalled();
+  });
+});
+
 describe('Quick switcher tabs', () => {
   it('turns bug project:river into a scoped query and keeps it through Archived without starting a new thread', async () => {
     const restore = vi.fn();
@@ -687,6 +833,106 @@ describe('project chat browsing in the desktop switcher', () => {
 });
 
 describe('pasted session identity', () => {
+  const uuid = 'a0000001-d111-4eea-8111-123456789abc';
+  const target = { ...local, id: uuid };
+  const copy = { ...visible, title: uuid };
+  const repeated = { ...source, sessions: [target, copy] };
+  const complete = {
+    ...inventory, source: repeated, board: { ...inventory.board, sessions: [target], activeSession: target },
+  };
+
+  it.each(['quick', 'all', 'sessions'] as const)(
+    'accepts only the exact live owner on Enter for a bare copied UUID in %s', async mode => {
+      const onOpenSession = vi.fn();
+      const settings = { mode, sessions: [copy, target], pinnedIds: [copy.id], inventory: complete, onOpenSession };
+      await render(settings);
+      await type(' ' + uuid.toUpperCase() + '  ');
+      await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+      expect(active()?.textContent).toContain('ID match');
+      expect(titles()).toEqual([target.title, copy.title]);
+      await key('Enter');
+      expect(pick).toHaveBeenCalledExactlyOnceWith(target, repeated);
+      for (const patch of [{ hidden: [uuid] }, { pending: [uuid] }, { loading: true }, { error: true },
+        { source: { ...repeated, sessions: [target, target, copy] } }]) {
+        await render({ ...settings, inventory: { ...complete, ...patch } });
+        await type(uuid);
+        expect(active()).toBeNull();
+        await key('Enter');
+      }
+      expect(pick).toHaveBeenCalledTimes(1);
+      expect(onOpenSession).not.toHaveBeenCalled();
+      expect(files).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['quick', 'all', 'sessions'] as const)(
+    'keeps a UUID namesake out of implicit Enter and available by deliberate selection in %s', async mode => {
+      const onOpenSession = vi.fn();
+      await render({ mode, sessions: [copy], onOpenSession });
+      await type(uuid);
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(titles()).toEqual([uuid]);
+      const row = host.querySelector('.palette-session-row')!;
+      expect(row.textContent).toContain('Text match');
+      expect(row.textContent).not.toContain('ID match');
+      expect(input().getAttribute('aria-description')).toContain('No result selected');
+      expect(host.querySelector('.palette-footer')?.textContent).toContain('choose a result');
+      await act(async () => { row.dispatchEvent(new MouseEvent('mousemove', { bubbles: true })); });
+      expect(active()).toBeNull();
+      await key('Enter');
+      await key('Enter', { repeat: true });
+      expect(onOpenSession).not.toHaveBeenCalled();
+      expect(pick).not.toHaveBeenCalled();
+      expect(files).not.toHaveBeenCalled();
+      await key('ArrowDown');
+      expect(input().getAttribute('aria-description') ?? '').not.toContain('No result selected');
+      await key('Enter');
+      expect(onOpenSession).toHaveBeenCalledExactlyOnceWith(copy.id);
+      await type(' ' + uuid);
+      await click('.palette-session-row');
+      expect(onOpenSession.mock.calls).toEqual([[copy.id], [copy.id]]);
+    },
+  );
+
+  it('respects a scoped project even when a namesake there points at another project’s ID', async () => {
+    const moved = { ...visible, title: local.id };
+    invoke.mockResolvedValueOnce({ ...remote, sessions: [moved, ...remote.sessions.slice(1)] });
+    await render();
+    await drill();
+    await type(local.id);
+    expect(active()).toBeNull();
+    expect(titles()).toEqual([local.id]);
+    await key('Enter');
+    expect(pick).not.toHaveBeenCalled();
+    await click('.palette-session-row');
+    expect(pick).toHaveBeenCalledExactlyOnceWith(moved, source);
+    await type(muted.id);
+    expect(active()?.textContent).toContain('ID match');
+    await key('Enter');
+    expect(pick).toHaveBeenLastCalledWith(muted, source);
+    expect(files).not.toHaveBeenCalled();
+  });
+
+  it('cancels a stale file response on pasting a complete ID and leaves file fragments searchable', async () => {
+    let resolve!: (rows: { name: string; path: string; dir: string }[]) => void;
+    const searchFiles = vi.fn(() => new Promise<{ name: string; path: string; dir: string }[]>(done => { resolve = done; }));
+    const onOpenFile = vi.fn();
+    await render({ sessions: [], searchFiles, onOpenFile });
+    await type(uuid.slice(0, 15));
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(searchFiles).toHaveBeenCalledTimes(1);
+    await type(uuid);
+    await act(async () => { resolve([{ name: uuid, path: uuid, dir: '' }]); await vi.advanceTimersByTimeAsync(450); });
+    expect(searchFiles).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('.palette-file-row')).toBeNull();
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(onOpenFile).not.toHaveBeenCalled();
+    await type(uuid + '.txt');
+    await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+    expect(searchFiles).toHaveBeenCalledTimes(2);
+  });
+
   it.each(['quick', 'all', 'sessions'] as const)(
     'never defaults to a note or impersonator in %s and keeps explicit note search available', async mode => {
       const token = '@session:' + local.id;

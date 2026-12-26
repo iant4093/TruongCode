@@ -506,6 +506,108 @@ if ($env:T107_GLOBAL_TOKEN) { 'g=' + $env:T107_GLOBAL_TOKEN } else { 'g=unset' }
 // CLI: `opencode-rs secrets ...`
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn cli_secrets_preserve_exact_byte_limits_and_reject_invalid_replacements() {
+    use opencode_integrations::env_secrets::MAX_ENV_SECRET_VALUE_BYTES as MAX;
+    let env = TuiEnv::new();
+    let args = ["secrets", "set", "T107_BOUNDED"];
+    for ending in ["", "\n", "\r\n"] {
+        let mut exact = format!(" \t{SECRET_A}β\r\n");
+        exact.push_str(&"x".repeat(MAX - exact.len() - 2));
+        exact.push_str(" \t");
+        let out = env.run_cli(&args, Some(&format!("{exact}{ending}"))).await;
+        assert!(out.status.success());
+        assert!(!stdout_text(&out).contains(SECRET_A) && !stderr_text(&out).contains(SECRET_A));
+        assert!(env.store().resolve(&env.workspace).unwrap()["T107_BOUNDED"] == exact);
+    }
+    let path = env.paths.secrets_file();
+    let previous = std::fs::read(&path).unwrap();
+    let over = format!("{SECRET_A}{}", "x".repeat(MAX + 1 - SECRET_A.len()));
+    for ending in ["", "\n", "\r\n"] {
+        let out = env.run_cli(&args, Some(&format!("{over}{ending}"))).await;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty() && stderr_text(&out).contains("16 KiB"));
+        assert!(!stderr_text(&out).contains(SECRET_A));
+        assert!(std::fs::read(&path).unwrap() == previous);
+    }
+    let invalid = env.workspace.join("invalid-utf8");
+    std::fs::write(&invalid, [SECRET_A.as_bytes(), b"\xff\r\n"].concat()).unwrap();
+    let out = env
+        .command(&args)
+        .stdin(std::fs::File::open(invalid).unwrap())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty() && stderr_text(&out).contains("UTF-8"));
+    assert!(!stderr_text(&out).contains(SECRET_A));
+    assert!(std::fs::read(path).unwrap() == previous);
+}
+
+#[tokio::test]
+async fn cli_secrets_cancelled_partial_pipe_never_creates_a_value() {
+    let env = TuiEnv::new();
+    let mut child = env
+        .command(&["secrets", "set", "T107_PARTIAL"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut writer = child.stdin.take().unwrap();
+    writer
+        .write_all(format!("{SECRET_A}\n").as_bytes())
+        .await
+        .unwrap();
+    // A line ending alone is not EOF. A cancelled producer or consumer must
+    // not have published the first line while more input could still arrive.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), child.wait())
+            .await
+            .is_err()
+    );
+    child.start_kill().unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(writer);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty() && !stderr_text(&out).contains(SECRET_A));
+    assert!(!env.paths.secrets_file().exists());
+}
+
+#[tokio::test]
+async fn cli_secrets_stop_at_the_overflow_marker_without_waiting_for_eof() {
+    use opencode_integrations::env_secrets::MAX_ENV_SECRET_VALUE_BYTES as MAX;
+    let env = TuiEnv::new();
+    let mut child = env
+        .command(&["secrets", "set", "T107_BOUNDED", "--global"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut writer = child.stdin.take().unwrap();
+    let partial = format!("{SECRET_A}{}\r\n", "x".repeat(MAX - SECRET_A.len()));
+    let deadline = Duration::from_secs(10);
+    tokio::time::timeout(deadline, writer.write_all(partial.as_bytes()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!env.paths.secrets_file().exists());
+    writer.write_all(b"!").await.unwrap();
+    let out = tokio::time::timeout(deadline, child.wait_with_output())
+        .await
+        .expect("a bounded read must reject overflow before EOF")
+        .unwrap();
+    drop(writer);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty() && stderr_text(&out).contains("16 KiB"));
+    assert!(!stderr_text(&out).contains(SECRET_A));
+    assert!(!env.paths.secrets_file().exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_secrets_commands_manage_the_store_and_never_print_values() {
     let env = TuiEnv::new();

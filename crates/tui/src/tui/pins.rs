@@ -19,6 +19,13 @@ pub(in crate::tui) struct Scope {
     pub workspace: String,
 }
 
+/// Only the originating workspace can contribute additional picker rows.
+#[derive(PartialEq, Eq)]
+pub(in crate::tui) struct ChatPins {
+    pub scope: Scope,
+    pub keys: Vec<(Uuid, i64)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct Intent {
     ticket: Uuid,
@@ -195,6 +202,7 @@ impl AppState {
 
     pub(in crate::tui) fn set_session_pins(&mut self, next: Pins, preserve: bool) {
         let Overlay::Sessions {
+            filter_rejected,
             sessions,
             archived,
             matches,
@@ -206,6 +214,10 @@ impl AppState {
         else {
             return;
         };
+        if *filter_rejected {
+            **pins = next;
+            return;
+        }
         let focus = matches.get(*selected).copied();
         *matches = next.matches(sessions, archived, query);
         **pins = next;

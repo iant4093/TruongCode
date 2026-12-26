@@ -25,6 +25,8 @@
 //! [`AuthStore::remove_api_key`].
 
 mod backup;
+#[cfg(test)]
+mod reviewed_removal;
 mod writer;
 
 use writer::Writer;
@@ -419,7 +421,9 @@ impl AuthStore {
     }
 
     /// Profile names are displayed as plain text in local pickers.
-    fn validate_profile(&self, provider: &str, name: &str) -> Result<(), ConfigError> {
+    /// Check the provider and label before prompting for a key. This does
+    /// not open the store or select a profile.
+    pub fn validate_profile(&self, provider: &str, name: &str) -> Result<(), ConfigError> {
         if provider.trim().is_empty()
             || name.is_empty()
             || name.len() > 64
@@ -490,20 +494,39 @@ impl AuthStore {
 
     /// Never silently select a different account when signing out.
     pub fn remove_profile(&self, provider: &str, name: &str) -> Result<(), ConfigError> {
+        self.remove_named(provider, name, Expected::Any)
+    }
+
+    /// Remove one profile only if the provider still matches the selected
+    /// account and alternatives that were shown to the caller.
+    pub fn remove_profile_if_current(
+        &self,
+        provider: &str,
+        name: &str,
+        expected: &AuthRevision,
+    ) -> Result<(), ConfigError> {
+        self.remove_named(provider, name, Expected::Reviewed(Some(expected)))
+    }
+
+    fn remove_named(
+        &self,
+        provider: &str,
+        name: &str,
+        expected: Expected<'_>,
+    ) -> Result<(), ConfigError> {
+        let provider = provider.trim();
         self.validate_profile(provider, name)?;
         let (writer, mut auth) = Writer::open(&self.path)?;
+        expected.check(&self.path, auth.providers.get(provider))?;
         let missing = || self.invalid("No such saved profile. See auth list.");
-        let entry = auth
-            .providers
-            .get_mut(provider.trim())
-            .ok_or_else(missing)?;
+        let entry = auth.providers.get_mut(provider).ok_or_else(missing)?;
         if name == entry.active_profile() {
             if !entry.inactive_profiles.is_empty() {
                 return Err(
                     self.invalid("Switch to another profile before removing the active one.")
                 );
             }
-            auth.providers.remove(provider.trim());
+            auth.providers.remove(provider);
         } else {
             entry.inactive_profiles.remove(name).ok_or_else(missing)?;
         }
@@ -515,14 +538,34 @@ impl AuthStore {
     /// Returns `true` when an entry was removed and `false` when the file or
     /// provider was absent (in which case the file is not created/rewritten).
     pub fn remove_api_key(&self, provider_id: &str) -> Result<bool, ConfigError> {
+        self.remove_provider(provider_id, Expected::Any)
+    }
+
+    /// Explicitly remove all profiles for a provider, failing if any
+    /// selection, stored value or profile name changed after review.
+    pub fn remove_api_key_if_current(
+        &self,
+        provider_id: &str,
+        expected: &AuthRevision,
+    ) -> Result<bool, ConfigError> {
+        self.remove_provider(provider_id, Expected::Reviewed(Some(expected)))
+    }
+
+    fn remove_provider(
+        &self,
+        provider_id: &str,
+        expected: Expected<'_>,
+    ) -> Result<bool, ConfigError> {
         if self
             .path
             .symlink_metadata()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
+            expected.check(&self.path, None)?;
             return Ok(false);
         }
         let (writer, mut auth) = Writer::open(&self.path)?;
+        expected.check(&self.path, auth.providers.get(provider_id))?;
         if auth.providers.remove(provider_id).is_none() {
             return Ok(false);
         }

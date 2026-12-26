@@ -3,7 +3,9 @@ import { act, createElement, useLayoutEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { FILE_VIEWER_WATCH_DEBOUNCE_MS } from '../lib/workspaceWatch';
+import { createTranscriptScanner } from '../lib/findDom';
+import { resolveQuoteSelection } from '../lib/messageQuotesDom';
+import * as workspaceWatch from '../lib/workspaceWatch';
 import { ToolTimeline } from '../components/ToolTimeline';
 import type { ToolStepView } from '../lib/ledger';
 import { FILE_TABS_KEY, loadFileTabs, type FileTabs } from '../lib/fileTabs';
@@ -788,24 +790,43 @@ it('rejects a snapshot request when the file changed during its read, then permi
   const valid = () => ({ ...source(snapPath), copy_ticket: snapshotTicket });
   let resolve!: (file: WorkspaceFileContent) => void;
   bridge.read.mockImplementationOnce(() => new Promise<WorkspaceFileContent>(done => { resolve = done; }));
-  await mount('[Source](src/lines.rs)');
-  await activate(link);
-  // Deliberately deliver the old notification after the fresh read.
-  // Otherwise the watcher and click race on slow runners.
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  // Hold just the watcher's debounce. Replacing the global timer can
+  // strand a pending jsdom render and prevent later focus frames.
+  const scheduled = new Map<number, { run: () => void; ms: number }>();
+  let serial = 0;
+  const create = workspaceWatch.createWorkspaceWatchScheduler;
+  const watch = vi.spyOn(workspaceWatch, 'createWorkspaceWatchScheduler').mockImplementation(options => create({
+    ...options,
+    timers: {
+      setTimeout(run, ms) {
+        const id = ++serial;
+        scheduled.set(id, { run, ms });
+        return id;
+      },
+      clearTimeout(id) { scheduled.delete(id); },
+    },
+  }));
   try {
-    await changeSource(snapPath);
-    await act(async () => resolve(valid()));
-    await activate('.file-keep-source');
-    expect(container.querySelector(dockedSource)).toBeNull();
-    expect(bridge.read).toHaveBeenCalledTimes(1);
-    bridge.read.mockResolvedValueOnce(valid());
-    await activate('[data-refresh-file]');
-    await act(async () => { await vi.advanceTimersByTimeAsync(FILE_VIEWER_WATCH_DEBOUNCE_MS); });
-    expect(bridge.read).toHaveBeenCalledTimes(2);
+    await mount('[Source](src/lines.rs)');
   } finally {
-    vi.useRealTimers();
+    watch.mockRestore();
   }
+  await activate(link);
+  await changeSource(snapPath);
+  expect([...scheduled.values()].some(timer => timer.ms === workspaceWatch.FILE_VIEWER_WATCH_DEBOUNCE_MS)).toBe(true);
+  await act(async () => resolve(valid()));
+  await activate('.file-keep-source');
+  expect(container.querySelector(dockedSource)).toBeNull();
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  bridge.read.mockResolvedValueOnce(valid());
+  await activate('[data-refresh-file]');
+  // Deliver any still-pending notification after the fresh read.
+  await act(async () => {
+    for (const [id, timer] of [...scheduled]) {
+      if (timer.ms <= workspaceWatch.FILE_VIEWER_WATCH_DEBOUNCE_MS && scheduled.delete(id)) timer.run();
+    }
+  });
+  expect(bridge.read).toHaveBeenCalledTimes(2);
   await activate('.file-keep-source');
   expect(container.querySelector(dockedSource)).toBeTruthy();
   expect(bridge.read).toHaveBeenCalledTimes(2);
@@ -2042,6 +2063,111 @@ it('keeps traversal, unsafe schemes and raw HTML inert, including a tampered but
   expect(bridge.read).not.toHaveBeenCalled();
   expect(bridge.external).not.toHaveBeenCalled();
   expect(window.open).not.toHaveBeenCalled();
+});
+
+const promptUrl = '.turn-bubble-text [role="link"]';
+const promptPage = 'https://example.org/docs?topic=partial';
+
+async function mountPrompt(text: string, duplicate = false) {
+  displayed = snapshot({ workspace_path: '/work/demo', messages: [
+    userMessage('prompt', text),
+    assistantMessage('reply', [textPart('Done')]),
+    ...(duplicate ? [userMessage('prompt', 'A different copy')] : []),
+  ] });
+  await act(async () => root.render(createElement(App)));
+  const viewport = container.querySelector<HTMLElement>('.workbench-scroll')!;
+  viewport.getBoundingClientRect = () => new DOMRect(0, 0, 500, 300);
+  for (const anchor of container.querySelectorAll<HTMLElement>(promptUrl)) {
+    anchor.getBoundingClientRect = () => new DOMRect(30, 10, 160, 20);
+  }
+  expect(bridge.external).not.toHaveBeenCalled();
+  expect(window.open).not.toHaveBeenCalled();
+  return container.querySelector<HTMLElement>(promptUrl)!;
+}
+
+it('keeps user links literal, quotable and searchable beside session chips without launching on selection', async () =>
+  withSourceSearch(async () => {
+    const anchor = await mountPrompt('See (' + promptPage + '). Next @session:' + SESSION_ID_2 + ' <img src=x>.');
+    expect(anchor.textContent).toBe(promptPage);
+    expect(anchor.tabIndex).toBe(0);
+    expect(container.querySelector('.turn-bubble-text :is(img, [href])')).toBeNull();
+    expect(container.querySelector('.turn-bubble-text .session-link')?.getAttribute('data-session-id')).toBe(SESSION_ID_2);
+    expect(container.querySelector('.turn-bubble-text')?.textContent).toContain('See (' + promptPage + '). Next');
+    const selection = window.getSelection()!;
+    selection.selectAllChildren(anchor);
+    expect(resolveQuoteSelection(selection)?.text).toBe(promptPage);
+    await activate(promptUrl);
+    const viewport = container.querySelector<HTMLElement>('.workbench-scroll')!;
+    expect(createTranscriptScanner('docs?topic')(viewport, viewport, 0, true).previews).toHaveLength(1);
+    expect(selection.toString()).toBe(promptPage);
+    selection.removeAllRanges();
+    await act(async () => anchor.focus());
+    expect((await activate(promptUrl, 'auxclick', { button: 1 })).defaultPrevented).toBe(true);
+    await activate(promptUrl, 'click', { shiftKey: true });
+    await localKey(anchor, 'Enter', { repeat: true });
+    await localKey(anchor, 'Enter', { isComposing: true });
+    expect(bridge.external).not.toHaveBeenCalled();
+    expect(await localKey(anchor, 'Enter')).toBe(true);
+    expect(bridge.external).toHaveBeenCalledExactlyOnceWith(promptPage);
+    expect(window.open).not.toHaveBeenCalled();
+    expect(readCalls()).toEqual([]);
+  }));
+
+it('requires a separate origin-labelled action to open a rejected prompt URL inside the Browser', async () => {
+  const anchor = await mountPrompt(promptPage);
+  await act(async () => anchor.focus());
+  bridge.external.mockRejectedValueOnce(new Error('private native message'));
+  await activate(promptUrl);
+  expect(bridge.external).toHaveBeenCalledExactlyOnceWith(promptPage);
+  expect(container.querySelector('.toast')?.textContent).not.toContain('partial');
+  expect(container.querySelector('.toast')?.textContent).not.toContain('private native message');
+  expect(bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'browser_tabs_open')).toHaveLength(0);
+  await activate('.toast-action[aria-label="Open example.org in a new Browser tab"]');
+  expect(bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'browser_tabs_open')).toEqual([
+    ['browser_tabs_open', { url: promptPage }],
+  ]);
+  expect(window.open).not.toHaveBeenCalled();
+});
+
+it.each(['hidden', 'covered', 'offscreen', 'changed', 'duplicate'])('cannot open a %s prompt URL', async reason => {
+  const anchor = await mountPrompt(promptPage, reason === 'duplicate');
+  await act(async () => anchor.focus());
+  if (reason === 'hidden') anchor.hidden = true;
+  if (reason === 'covered') anchor.closest('.turn-bubble')!.setAttribute('inert', '');
+  if (reason === 'offscreen') anchor.getBoundingClientRect = () => new DOMRect(0, 500, 100, 30);
+  if (reason === 'changed') anchor.textContent = 'https://another.example/';
+  await activate(promptUrl);
+  expect(bridge.external).not.toHaveBeenCalled();
+  expect(window.open).not.toHaveBeenCalled();
+});
+
+it('retains the full URL as text and offers no hidden action until a prompt is expanded', async () => {
+  await mountPrompt('a line\n'.repeat(14) + promptPage);
+  expect(container.querySelector('.turn-bubble-text')?.textContent).toContain(promptPage);
+  expect(container.querySelector(promptUrl)).toBeNull();
+  await activate('.turn-fold-toggle');
+  expect(container.querySelector(promptUrl)?.textContent).toBe(promptPage);
+  await activate('.turn-fold-toggle');
+  expect(container.querySelector(promptUrl)).toBeNull();
+  expect(bridge.external).not.toHaveBeenCalled();
+});
+
+it('drops the prompt URL fallback when its source session is replaced', async () => {
+  const anchor = await mountPrompt(promptPage);
+  await act(async () => anchor.focus());
+  let reject!: () => void;
+  bridge.external.mockReturnValueOnce(new Promise<void>((_, fail) => { reject = fail; }));
+  await activate(promptUrl);
+  expect(bridge.external).toHaveBeenCalledExactlyOnceWith(promptPage);
+  const next = session({ id: SESSION_ID_2 });
+  displayed = snapshot({ workspace_path: '/work/next', session: next, sessions: [next] });
+  await act(async () => bridge.agent?.({
+    payload: { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 },
+  }));
+  await act(async () => reject());
+  expect(anchor.isConnected).toBe(false);
+  expect(container.querySelector('.toast-action[aria-label*="example.org"]')).toBeNull();
+  expect(bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'browser_tabs_open')).toHaveLength(0);
 });
 
 it('consumes auxiliary clicks and never bypasses native external link restrictions', async () => {

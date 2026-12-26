@@ -54,6 +54,7 @@ impl Tool for ListTool {
                 "properties": {
                     "offset": {"type":"integer","minimum":1,"description":"First result to return (1-based)."},
                     "limit": {"type":"integer","minimum":1,"description":"Results per page, capped at 200."},
+                    "exclude": search::exclude_schema(),
                     "hidden": {"type":"boolean","description":"Include hidden paths while respecting ignore rules. Defaults to false."},
                     "path": {
                         "type": "string",

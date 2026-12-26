@@ -450,13 +450,14 @@ fn draw_chat(
             selected,
             painted,
             query,
+            filter_rejected,
             ..
         } = &mut state.overlay
         {
             *painted = matches
                 .get(*selected)
                 .copied()
-                .filter(|_| visible && tab_query_fits(area, query));
+                .filter(|_| !*filter_rejected && visible && tab_query_fits(area, query));
             if painted.is_some() && *painted == super::sessions::literal_id(query) {
                 state
                     .tab_lookup_ticket
@@ -3315,6 +3316,11 @@ fn footer_with_hint(
                 add_key_hint(&mut spans, "Ctrl+U", "clear", theme);
                 add_key_hint(&mut spans, "Esc", "back", theme);
             }
+            SessionAction::Browse if state.session_filter_rejected() => {
+                add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
+                add_key_hint(&mut spans, "Backspace", "edit filter", theme);
+                add_key_hint(&mut spans, "Esc", "close", theme);
+            }
             SessionAction::Browse if sessions.is_empty() => {
                 if state.can_change_session_scope() {
                     add_key_hint(&mut spans, "Ctrl+A", "all projects", theme);
@@ -3597,7 +3603,15 @@ fn footer_with_hint(
                 add_key_hint(&mut spans, "Esc", "close", theme);
             }
         }
-        Overlay::Tabs { closed, .. } => {
+        Overlay::Tabs {
+            filter_rejected: true,
+            ..
+        } => {
+            add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
+            add_key_hint(&mut spans, "Backspace", "edit", theme);
+            add_key_hint(&mut spans, "Esc", "back", theme);
+        }
+        Overlay::Tabs { closed, query, .. } => {
             if state.tabs.rename.is_some() {
                 add_key_hint(&mut spans, "Enter", "save name", theme);
                 add_key_hint(&mut spans, "Ctrl+U", "clear", theme);
@@ -3619,6 +3633,9 @@ fn footer_with_hint(
                 add_key_hint(&mut spans, "Ctrl+L", "closed tabs", theme);
             }
             if state.tabs.rename.is_none() {
+                if !query.is_empty() {
+                    add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
+                }
                 add_key_hint(&mut spans, "F5", "refresh", theme);
                 add_key_hint(&mut spans, "Esc", "back", theme);
             }
@@ -5055,7 +5072,7 @@ impl SessionPickerView<'_> {
         }
         match self.action {
             SessionAction::Browse => {
-                if self.matches.is_empty() {
+                if self.matches.is_empty() && !self.state.session_filter_rejected() {
                     let start = lines.len();
                     let query = truncate_display(self.query.trim(), 48);
                     let message =
@@ -5338,6 +5355,9 @@ fn render_session_picker(
     let mut title = match action {
         SessionAction::Rename { .. } => "sessions · rename".to_owned(),
         SessionAction::ConfirmDelete { .. } => "sessions · delete".to_owned(),
+        SessionAction::Browse if state.session_filter_rejected() => {
+            "sessions · edit filter".to_owned()
+        }
         SessionAction::Browse => {
             let total = sessions.len();
             let shown = matches.len();
@@ -6382,6 +6402,7 @@ fn render_tab_picker(
         matches,
         selected,
         closed,
+        filter_rejected,
         ..
     } = &state.overlay
     else {
@@ -6404,7 +6425,7 @@ fn render_tab_picker(
                 "Open tabs · {} · {unread_count} unread",
                 state.tabs.open.len()
             );
-            if state.view.mouse_capture && tab_strip_visible(area, state) {
+            if !*filter_rejected && state.view.mouse_capture && tab_strip_visible(area, state) {
                 let available = usize::from(rect.width.saturating_sub(5));
                 for hint in [
                     " · Drag to move",
@@ -6425,6 +6446,22 @@ fn render_tab_picker(
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
+    if *filter_rejected {
+        let limit = usize::from(inner.width.saturating_sub(3));
+        let lines = vec![
+            Line::styled(
+                "Ctrl+U clear filter · Backspace edit",
+                Style::new().fg(theme.accent),
+            ),
+            Line::styled(super::tabs::INVALID_QUERY, Style::new().fg(theme.warning)),
+            Line::styled(
+                format!("› {}▌", tail_display(query, limit)),
+                theme.muted_style(),
+            ),
+        ];
+        frame.render_widget(Paragraph::new(lines), inner);
+        return None;
+    }
     if !tab_query_fits(area, query) {
         frame.render_widget(Paragraph::new("Widen for chat ID"), inner);
         return None;
@@ -6527,6 +6564,12 @@ fn render_tab_picker(
             picker.add(tab, inner, lines.len(), Span::raw(row.as_str()).width());
         }
         lines.push(Line::styled(truncate_display(&row, width), style));
+    }
+    if !unfiltered && state.tabs.rename.is_none() {
+        let clear = Span::styled(" · Ctrl+U clear filter", theme.muted_style());
+        if lines[0].width() + clear.width() <= width {
+            lines[0].spans.push(clear);
+        }
     }
     if unfiltered && picker.as_ref().is_some_and(|frame| frame.all_clickable()) {
         let hint = if closed {

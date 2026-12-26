@@ -86,6 +86,8 @@ pub(super) struct ChatSelection {
     pub(super) source: std::sync::Arc<opencode_storage::repository::SessionRecord>,
     pub(super) directory: DirectoryId,
     pub(super) destination: opencode_storage::repository::SessionRecord,
+    pub(super) pin: Option<std::sync::Arc<super::state::pins::Scope>>,
+    pub(super) outside_recent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,7 +289,12 @@ impl WorkspaceMenu {
     /// review as explicit mentions. Ordinary recent rows keep their routing.
     pub(super) fn reviewed_id(&self) -> Option<Uuid> {
         let filter = super::sessions::ChatFilter::parse(&self.query)?;
-        if self.recent_chats.is_some() {
+        if self.recent_chats.is_some()
+            || self
+                .selection()
+                .and_then(|row| row.target.chat.as_ref())
+                .is_some_and(|chat| chat.outside_recent)
+        {
             Self::exact_id(&filter)
         } else {
             filter.literal()
@@ -622,7 +629,11 @@ impl AppState {
         self.worker_parent.is_none()
             && self.tab_idle()
             && match &self.overlay {
-                Overlay::Sessions { action, .. } => {
+                Overlay::Sessions {
+                    action,
+                    filter_rejected: false,
+                    ..
+                } => {
                     action.is_browse()
                         && self
                             .local_scope

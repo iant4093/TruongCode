@@ -6,6 +6,7 @@ import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
 import { homeSessionTitle } from '../lib/home';
 import { quickCandidates, quickMatches, type HomeBoard } from '../lib/homeQuick';
 import { SEARCH_QUERY_MAX_CHARS } from '../lib/search';
+import { parseSessionReference } from '../lib/sessionReference';
 import { resultFieldBlocked } from '../lib/sessionResultKeys';
 import { backgroundGesture } from '../lib/tabBackground';
 import type { BackgroundOpen } from './SessionResultRow';
@@ -56,6 +57,7 @@ export function HomeSearch({
   [open, overview, board?.workspacePath, board?.sessions, board?.activeSession, sessions]);
   const rows = useMemo(() => quickMatches(candidates, query, pinnedIds, visibleNames),
     [candidates, query, pinnedIds, visibleNames]);
+  const requestedId = parseSessionReference(query);
   const index = active ? rows.indexOf(active) : -1;
   const mac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent);
 
@@ -224,7 +226,10 @@ export function HomeSearch({
                 title={[homeSessionTitle(row), visibleNames.get(row.workspace_path), row.workspace_path].filter(Boolean).join(' · ')}
               >
                 <span>{homeSessionTitle(row)}</span>
-                <span className="home-quick-project">{labels.get(row.workspace_path)}</span>
+                <span className="home-quick-project">
+                  {requestedId && (requestedId === row.id ? 'ID match · ' : 'Text match · ')}
+                  {labels.get(row.workspace_path)}
+                </span>
               </button>
             ))}
           </div>

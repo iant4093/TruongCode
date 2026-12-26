@@ -1,8 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { getHomeOverview, type HomeOverview, type HomeSession } from '../contract';
-
-// Matches the native Home metadata bound, independent of full-text results.
-const HOME_LIMIT = 200;
+import { HOME_SESSION_LIMIT as HOME_LIMIT } from './home';
 
 interface Request {
   status: 'missing';

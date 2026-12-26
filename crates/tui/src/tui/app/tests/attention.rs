@@ -304,3 +304,51 @@ async fn terminal_bell_queued_prompts_only_ring_when_the_last_turn_finishes() {
     assert!(!host.take_bell(true));
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn program_status_is_local_and_opt_in_and_excludes_cancelled_or_stale_owners() {
+    use crate::tui::tabs::RunState;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_workspace_file("tui-view.json", r#"{"terminal_status":true}"#);
+    let mut host = test_host(&f).await;
+    assert!(!host.state.view.terminal_status);
+    submit_draft(&mut host, "/settings 7501").await;
+    assert!(
+        matches!(&host.state.overlay,Overlay::Settings(menu) if menu.choice()==Some(Setting::TerminalStatus))
+    );
+    for enabled in [true, false] {
+        assert!(fork_picker::draw(&mut host, 104, 26).contains("Terminal status"));
+        super::display::press(&mut host, KeyCode::Right).await;
+        assert_eq!(host.state.view.terminal_status, enabled);
+        assert_eq!(
+            TranscriptDisplay::load(&f.paths.data_dir).terminal_status,
+            enabled
+        );
+    }
+    let path = f.paths.data_dir.join("tui-view.json");
+    assert!(!std::fs::read_to_string(path)
+        .unwrap()
+        .contains("terminal_status"));
+    super::display::press(&mut host, KeyCode::Esc).await;
+    assert!(host.program_activity().is_empty());
+    turn(&mut host);
+    let tab = host.state.tabs.find(host.session_id).unwrap().identity();
+    assert_eq!(host.program_activity(), [(tab, RunState::Running)]);
+    let request = permission(&host);
+    ask(&mut host, &request);
+    assert_eq!(host.program_activity(), [(tab, RunState::Permission)]);
+    resolve(&mut host, &request);
+    assert_eq!(host.program_activity(), [(tab, RunState::Running)]);
+    host.state.cancelling = true;
+    assert!(host.program_activity().is_empty());
+    host.state.cancelling = false;
+    host.state.live_tab_job = None;
+    assert!(host.program_activity().is_empty());
+    host.options.mini_replay = Some(0);
+    assert_eq!(host.program_activity(), [(tab, RunState::Running)]);
+    assert!(!host.bell_turn(host.job_seq));
+    host.options.mini_scrollback = true;
+    assert!(host.program_activity().is_empty());
+    assert!(provider.turn_requests().is_empty());
+}

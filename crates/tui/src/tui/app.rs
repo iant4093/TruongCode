@@ -1223,6 +1223,7 @@ impl Host {
                 closed,
                 query,
                 painted: None,
+                filter_rejected: false,
             } => matches.get(*selected).is_some_and(|id| {
                 (!closed && *id != self.session_id)
                     || super::sessions::literal_id(query) == Some(*id)
@@ -1304,6 +1305,7 @@ impl Host {
         let mut title_failed = false;
         let mut cursor_enabled = super::terminal::cursor::enabled();
         let mut bell = super::terminal::attention::Screen::default();
+        let mut status = super::terminal::program_status::Screen::default();
         let mut colors = super::theme::colors::ColorOverride::default();
         // Keep this binding outside Host. Project switches replace the
         // host, but never inherit consent to retain another conversation.
@@ -1436,11 +1438,21 @@ impl Host {
                     self.request_session_image();
                 }
                 self.state.terminals.painted_chat();
-                let mode = if native
-                    || self.quitting
-                    || self.options.mini_scrollback
-                    || self.options.mini_replay.is_some()
+                // Mini's replay limit only affects loading history. A live turn in
+                // its private screen can still publish anonymous activity.
+                let interactive = !native && !self.quitting && !self.options.mini_scrollback;
+                if status
+                    .update(interactive && self.state.view.terminal_status, || {
+                        self.program_activity()
+                    })
+                    .is_err()
                 {
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Terminal status is unavailable for this run.",
+                    );
+                }
+                let mode = if !interactive || self.options.mini_replay.is_some() {
                     super::display::Bell::Off
                 } else {
                     self.state.view.bell

@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     tui::{
         palette::unsafe_character,
+        state::pins::Scope,
         workspace::{ChatSelection, RECENT_CHAT_LIMIT},
     },
     worktrees::WorkspaceDirectory,
@@ -45,18 +46,27 @@ fn directory(text: &str) -> Option<DirectoryId> {
 impl Host {
     pub(super) fn chat_rows(&self) -> Result<Vec<WorkspaceRow>> {
         let source = self.check_workspace_owner(self.session_id)?;
-        let rows = self
+        let pins = self.chat_pins();
+        let (recent, pinned) = self
             .runtime
             .repository
-            .recent_primary_chats(RECENT_CHAT_LIMIT)
+            .primary_chat_page(
+                RECENT_CHAT_LIMIT,
+                &self.runtime.workspace_key,
+                pins.as_ref().map_or(&[], |p| p.keys.as_slice()),
+            )
             .map_err(|_| STORAGE)?;
-        self.chat_choices(source, rows)
+        if !pinned.is_empty() && self.chat_pins() != pins {
+            return Err(STALE);
+        }
+        self.chat_choices(source, recent, pins.map(|p| (p.scope, pinned)))
     }
 
     fn chat_choices(
         &self,
         source: SessionRecord,
-        destinations: impl IntoIterator<Item = SessionRecord>,
+        recent: Vec<SessionRecord>,
+        pins: Option<(Scope, Vec<SessionRecord>)>,
     ) -> Result<Vec<WorkspaceRow>> {
         let source = Arc::new(source);
         if !self
@@ -70,7 +80,18 @@ impl Host {
         let source_dir = self.workspaces.current.ok_or(STALE)?;
         let mut directories = HashMap::new();
         let mut rows = Vec::new();
-        for destination in destinations {
+        // Keep every ordinary recent chat, but show a pinned one only at
+        // its pin position. Older pins still require full ID lookup review.
+        let recent_ids: HashSet<_> = recent.iter().map(|row| row.id).collect();
+        let mut shown = HashSet::new();
+        let pinned = pins.into_iter().flat_map(|(scope, rows)| {
+            let scope = Arc::new(scope);
+            rows.into_iter().map(move |row| (row, Some(scope.clone())))
+        });
+        for (destination, pin) in pinned.chain(recent.into_iter().map(|row| (row, None))) {
+            if !shown.insert(destination.id) {
+                continue;
+            }
             // A session can have a free-form title, but never a multi-line
             // label or terminal control sequence in this picker.
             let title: String = destination
@@ -118,6 +139,8 @@ impl Host {
                     chat: Some(Arc::new(ChatSelection {
                         source: source.clone(),
                         directory: source_dir,
+                        outside_recent: !recent_ids.contains(&destination.id),
+                        pin,
                         destination,
                     })),
                 },
@@ -176,7 +199,7 @@ impl Host {
         {
             return;
         }
-        if let Ok(mut rows) = self.chat_choices(source, [destination]) {
+        if let Ok(mut rows) = self.chat_choices(source, vec![destination], None) {
             if let (Some(row), Overlay::Workspaces(menu)) = (rows.pop(), &mut self.state.overlay) {
                 menu.show_lookup(row);
             }
@@ -191,6 +214,16 @@ impl Host {
     ) -> Result<SessionRecord> {
         let row = &selection.destination;
         let repo = &self.runtime.repository;
+        if let Some(scope) = &selection.pin {
+            if row.workspace_path != self.runtime.workspace_key
+                || target.identity != scope.project
+                || !self.chat_pins().is_some_and(|pins| {
+                    pins.scope == **scope && pins.keys.contains(&(row.id, row.created_at))
+                })
+            {
+                return Err(STALE);
+            }
+        }
         if !self.directory_policy_current()
             || source != selection.source.as_ref()
             // The primary agent is stored separately from the session row.

@@ -64,6 +64,7 @@ type SearchState = { status: 'idle' } | SearchOutcome;
 const NO_HITS: SessionSearchHit[] = [];
 const NO_SESSION_IDS: readonly string[] = [];
 const NO_PROJECTS: ProjectDto[] = [];
+const NO_EXTRA_PINS: readonly HomeSession[] = [];
 
 // A duplicate ID must never be routed through the ID-only fallback,
 // even if changing the project filter would hide the conflicting owner.
@@ -78,6 +79,7 @@ function uniqueSessions<T extends HomeSession>(rows: readonly T[], keep: (row: T
 
 export function SearchView({
   sessions: recent,
+  olderPins = NO_EXTRA_PINS,
   projects = NO_PROJECTS,
   projectNames,
   historyOverview,
@@ -110,6 +112,8 @@ export function SearchView({
   onOpenSessionMenu,
 }: {
   sessions: readonly HomeSession[];
+  /** Additional active-project pins, separate from each native history page. */
+  olderPins?: readonly HomeSession[];
   projects?: readonly ProjectDto[];
   projectNames?: ProjectNames;
   /** Unfiltered Home snapshot for detecting when other projects filled the list. */
@@ -215,8 +219,16 @@ export function SearchView({
   const history = useSearchRecents(historyOverview, unavailable ? '' : workspace, loading, historyRetry, filtering);
   const sessions = useMemo(() => {
     if (history && history.status !== 'ready') return [];
-    return uniqueSessions(history?.sessions ?? recent, (row) => !workspace || row.workspace_path === workspace);
-  }, [history, recent, workspace]);
+    const page = history?.sessions ?? recent;
+    // The project-specific page can contain a pin absent from the global
+    // overview. Its original rows and duplicate checks always win.
+    const rows = uniqueSessions(page, row => !workspace || row.workspace_path === workspace);
+    if (!olderPins.length || (history && !history.truncated) || loading || error || !historyBoard || !historyOverview ||
+        historyBoard.workspacePath !== historyOverview.workspace_path ||
+        (workspace && workspace !== historyBoard.workspacePath)) return rows;
+    const present = new Set(page.map(row => normalizeSessionId(row.id) ?? row.id));
+    return rows.concat(olderPins.filter(row => !present.has(row.id) && row.workspace_path === historyBoard.workspacePath));
+  }, [history, recent, workspace, olderPins, loading, error, historyBoard?.workspacePath, historyOverview]);
 
   const filters = useMemo(() => searching ? searchFilterKey({
     archivedIds, hiddenIds, pinnedIds, showArchived, showHidden,
@@ -333,6 +345,11 @@ export function SearchView({
     () => searchHomeSessions(candidates, '', pinnedIds),
     [candidates, pinnedIds],
   );
+  const olderCount = useMemo(() => {
+    if (!olderPins.length) return 0;
+    const extra = new Set(olderPins);
+    return recents.filter(row => extra.has(row)).length;
+  }, [olderPins, recents]);
   const mention = searching ? parseSessionMention(trimmed) : null;
   const textHits = useMemo(
     () =>
@@ -479,7 +496,10 @@ export function SearchView({
     summary = `${sessionCountLabel(recents.length)}${
       showArchived && overviewArchivedCount > 0 ? ' · incl. archived' : ''
     }${showHidden && overviewHiddenCount > 0 ? ' · incl. hidden' : ''}`;
-    if (history?.status === 'ready' && history.truncated) summary += ' · most recent 200';
+    if (olderCount) summary += ' · including ' + olderCount + (olderCount === 1 ? ' older pin' : ' older pins');
+    if (history?.status === 'ready' && history.truncated) {
+      summary += olderCount ? ' · recent list limited to 200' : ' · most recent 200';
+    }
   } else if (reference) {
     summary = `${sessionCountLabel(visibleHits.length)} · exact ID first${searchLoading ? ' · searching…' : ''}`;
   } else if (onlyProjects || (lookup && !visibleHits.length)) {

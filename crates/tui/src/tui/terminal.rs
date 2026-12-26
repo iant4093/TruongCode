@@ -9,6 +9,7 @@
 //! * `EnableMouseCapture` -> `DisableMouseCapture`
 //! * EnableBracketedPaste -> DisableBracketedPaste
 //! * Optional EnableFocusChange -> DisableFocusChange
+//! * Optional program activity -> clear root and all its reports
 //! * Optional cursor shape -> terminal default
 //! * `Hide` -> `Show`
 //!
@@ -25,6 +26,7 @@ pub(super) mod attention;
 pub(super) mod cursor;
 pub(super) mod inline;
 pub(super) mod input;
+pub(super) mod program_status;
 pub(super) mod title;
 
 use std::io::{self, Stdout, Write};
@@ -214,6 +216,7 @@ pub fn restore_terminal() {
 }
 
 fn leave_screen() -> io::Result<()> {
+    program_status::restore();
     attention::restore();
     title::restore();
     let mut stdout = io::stdout();

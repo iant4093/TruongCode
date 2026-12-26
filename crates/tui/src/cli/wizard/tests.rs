@@ -120,7 +120,26 @@ fn settings_roundtrip_as_exact_cli_values_with_no_secret_or_shell_interpolation(
         &["run", "-w", "--auto", "--", "--wizard"],
         &["run", "--worktree=clean", "--", "x"],
         &["auth", "export", "--all", "-o", "file name"],
+        &["auth", "logout", "openai", "personal"],
+        &["auth", "logout", "openai", "--profile", "personal"],
         &["session", "list", "--json", "--search", "foo bar"],
+        &[
+            "session",
+            "new",
+            "--title",
+            "future task",
+            "--mode",
+            "plan",
+            "--json",
+        ],
+        &[
+            "session",
+            "create",
+            "--model",
+            "provider/name#high",
+            "--agent",
+            "editor",
+        ],
         &[
             "session",
             "lineage",
@@ -304,4 +323,27 @@ fn nested_delete_needs_the_real_required_flag_and_the_final_confirmation() {
     assert!(wizard.approved.is_some());
     key(&mut wizard, KeyCode::Esc);
     assert!(wizard.approved.is_none());
+}
+
+#[test]
+fn wizard_retains_an_explicit_level_for_the_reviewed_leaf() {
+    let root = root();
+    let mut args = words(&[
+        "tc",
+        "--log-level",
+        "debug",
+        "--wizard",
+        "session",
+        "list",
+        "--json",
+    ]);
+    assert!(requested(&mut args).unwrap());
+    crate::cli::logging::position_level(&mut args);
+    let mut wizard = Wizard::new(&root, &args[1..]).unwrap();
+    let parsed = confirm(&mut wizard);
+    assert_eq!(parsed.log_level, Some(crate::cli::LogLevel::Debug));
+    assert!(matches!(
+        parsed.command,
+        Some(crate::cli::Command::Session(_))
+    ));
 }

@@ -2212,6 +2212,95 @@ async fn session_project_filter_preserves_exact_id_review_and_authorization_in_b
 }
 
 #[tokio::test]
+async fn all_project_pins_keep_the_entire_recent_page_and_review_older_ids() {
+    use crate::tui::workspace::RECENT_CHAT_LIMIT;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let owner = host.session_id;
+    let repo = host.runtime.repository.clone();
+    let root = host.runtime.workspace_root.clone();
+    let foreign = second_workspace(&fixture);
+    let older = saved(&host, &root, "Older bookmark", "test-model");
+    repo.append_message(&Message::text(
+        older.id,
+        Role::Assistant,
+        "ONLY_AFTER_PIN_REVIEW",
+        older.created_at,
+    ))
+    .unwrap();
+    let stale = saved(&host, &root, "No longer active", "test-model");
+    let mut recent = Vec::new();
+    for i in 0..RECENT_CHAT_LIMIT {
+        recent.push(saved(&host, &foreign, &format!("Recent {i:03}"), "test-model").id);
+    }
+    let latest = saved(&host, &root, "Recent bookmark", "test-model");
+    recent.reverse();
+    recent.pop();
+    host.state.composer.set_text("preserved draft");
+    for id in [older.id, stale.id, latest.id] {
+        host.open_sessions();
+        host.state.handle_paste(&id.to_string());
+        host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    repo.set_session_archived(stale.id, true).unwrap();
+    let before = repo.list_sessions().unwrap();
+    host.open_sessions();
+    assert_eq!(host.state.pin_slots(), [older.id, latest.id]);
+    host.state.handle_paste("bookmark");
+    scope(&mut host).await;
+    assert_eq!(menu(&host).query, "bookmark");
+    assert_eq!(menu(&host).matches, [0, 1]);
+    assert_eq!(
+        menu(&host).selection().unwrap().target.session,
+        Some(older.id)
+    );
+    let screen = frame(&mut host, 112, 27);
+    assert!(screen.contains("[pinned] Older bookmark"), "{screen}");
+    assert!(screen.contains("[pinned] Recent bookmark"), "{screen}");
+    assert!(!screen.contains("ONLY_AFTER_PIN_REVIEW"));
+    scope(&mut host).await;
+    assert_eq!(local(&host), ("bookmark", Some(older.id)));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    open(&mut host, "").await;
+    let mut expected = vec![older.id, latest.id];
+    expected.extend(recent);
+    assert_eq!(
+        menu(&host)
+            .rows
+            .iter()
+            .filter_map(|row| row.target.session)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let screen = frame(&mut host, 112, 27);
+    assert!(screen.contains("local pins first"), "{screen}");
+    assert!(screen.contains("512 recent"), "{screen}");
+    let query = format!(" {} ", older.id);
+    host.handle_terminal_event(Event::Paste(query.clone()))
+        .await;
+    assert_eq!(menu(&host).reviewed_id(), Some(older.id));
+    assert!(host.state.choose_workspace(false).is_empty());
+    frame(&mut host, 112, 27);
+    let ticket = menu(&host).lookup_ticket.unwrap();
+    host_key_plain(&mut host, KeyCode::Backspace).await;
+    assert!(menu(&host).lookup_target(ticket, older.id).is_none());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.session_id, owner);
+    assert_eq!(host.state.composer.text(), "preserved draft");
+    assert_eq!(repo.list_sessions().unwrap(), before);
+    open(&mut host, "Older bookmark").await;
+    let screen = frame(&mut host, 112, 27);
+    assert!(!screen.contains("ONLY_AFTER_PIN_REVIEW"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, older.id);
+    assert!(rendered_screen(&host.state).contains("ONLY_AFTER_PIN_REVIEW"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn session_exact_older_id_only_shows_the_requested_eligible_primary_and_restores_the_page() {
     use crate::tui::workspace::RECENT_CHAT_LIMIT;
     let provider = MockAnthropic::start().await;
@@ -2618,6 +2707,118 @@ async fn session_scope_refuses_replayed_keys_and_keeps_review_commands_in_their_
     assert_eq!(host.session_id, original);
     assert_eq!(host.state.composer.text(), "unchanged");
     assert_eq!(repo.get_session(row.id).unwrap(), Some(row));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_rejected_filter_overflow_cannot_act_on_the_matching_prefix() {
+    use crate::tui::sessions::MAX_SESSION_FILTER_CHARS;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let owner = host.session_id;
+    let prefix = "雪".repeat(MAX_SESSION_FILTER_CHARS);
+    let row = saved(&host, &host.runtime.workspace_root, &prefix, "test-model");
+    host.state.composer.set_text("unchanged");
+    host.open_sessions();
+    host_type(&mut host, &prefix).await;
+    assert_eq!(local(&host), (prefix.as_str(), Some(row.id)));
+    host_type(&mut host, "different").await;
+    assert_eq!(local(&host), (prefix.as_str(), None));
+    let message = frame(&mut host, 107, 25);
+    assert!(
+        message.contains("Use one line up to 80 characters"),
+        "{message}"
+    );
+    assert!(message.contains("Ctrl+U"), "{message}");
+    assert!(!message.contains("No sessions match"), "{message}");
+    assert!(!message.contains("different"));
+    for code in [
+        KeyCode::Enter,
+        KeyCode::Delete,
+        KeyCode::F(2),
+        KeyCode::F(3),
+        KeyCode::Tab,
+    ] {
+        host_key_plain(&mut host, code).await;
+        assert_eq!(local(&host), (prefix.as_str(), None));
+    }
+    host_key_plain(&mut host, KeyCode::Backspace).await;
+    assert_eq!(local(&host).1, Some(row.id));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, owner);
+    assert_eq!(host.state.composer.text(), "unchanged");
+    frame(&mut host, 107, 25);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, row.id);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_rejected_filter_survives_metadata_refresh_scope_and_pin_updates() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let owner = host.session_id;
+    let row = saved(
+        &host,
+        &host.runtime.workspace_root,
+        "Pinned chat",
+        "test-model",
+    );
+    host.open_sessions();
+    host_type(&mut host, "Pinn").await;
+    host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+    assert_eq!(host.state.pin_slots(), [row.id]);
+    let repo = host.runtime.repository.clone();
+    let before = repo.list_sessions().unwrap();
+    for invalid in ["\nrejected", "\u{1b}", "\u{200b}"] {
+        host.state.handle_paste(invalid);
+        assert_eq!(local(&host), ("Pinn", None));
+        host.state.handle_paste("");
+        host.handle_agent_event(AgentEvent::SessionUpdated {
+            session_id: owner,
+            title: Some("Pinned owner".to_owned()),
+            updated_at: opencode_core::now_millis(),
+        });
+        assert_eq!(local(&host), ("Pinn", None));
+        host.refresh_sessions();
+        host.load_session_pins(true);
+        assert!(host.state.session_overlay_indices().is_empty());
+        assert!(!host.state.can_change_session_scope());
+        for (code, mods) in [
+            (KeyCode::F(5), KeyModifiers::NONE),
+            (KeyCode::Char('r'), KeyModifiers::CONTROL),
+            (KeyCode::Char('a'), KeyModifiers::CONTROL),
+            (KeyCode::Char('f'), KeyModifiers::CONTROL),
+            (KeyCode::Char('1'), KeyModifiers::ALT),
+            (KeyCode::Enter, KeyModifiers::NONE),
+        ] {
+            host_key(&mut host, code, mods).await;
+            assert_eq!(local(&host), ("Pinn", None));
+            assert_eq!(host.session_id, owner);
+        }
+        let message = frame(&mut host, 107, 25);
+        assert!(message.contains("Use one line"), "{message}");
+        host.state.handle_paste("ed");
+        assert_eq!(local(&host), ("Pinned", Some(row.id)));
+        assert!(host.state.accept_overlay_selection().is_empty());
+        frame(&mut host, 107, 25);
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+    }
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.open_sessions();
+    host.state.handle_paste(&"x".repeat(81));
+    assert_eq!(local(&host), ("", None));
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    assert_eq!(local(&host), ("", Some(row.id)));
+    assert!(host.state.accept_overlay_selection().is_empty());
+    frame(&mut host, 107, 25);
+    assert_eq!(host.state.pin_slots(), [row.id]);
+    assert_eq!(repo.list_sessions().unwrap(), before);
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }

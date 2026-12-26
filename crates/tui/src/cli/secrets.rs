@@ -30,7 +30,7 @@ use serde::Serialize;
 
 use opencode_integrations::config::ConfigPaths;
 use opencode_integrations::env_secrets::{
-    validate_env_secret_name, EnvSecretScope, EnvSecretStore,
+    validate_env_secret_name, EnvSecretScope, EnvSecretStore, MAX_ENV_SECRET_VALUE_BYTES,
 };
 
 use crate::cli::{read_secret_line, CliError, ListArgs, SecretsArgs, SecretsCommand};
@@ -194,18 +194,33 @@ fn read_secret_value(name: &str, scope: EnvSecretScope) -> Result<String, CliErr
         eprintln!();
         return Ok(value);
     }
-    let mut text = String::new();
-    stdin.lock().read_to_string(&mut text).map_err(|error| {
-        CliError::Message(format!(
-            "could not read the secret value from stdin: {error}"
-        ))
-    })?;
+    // Allow CRLF at the exact limit, then one extra byte to distinguish
+    // oversized input without waiting for a still-open pipe to close.
+    let mut bytes = Vec::new();
+    stdin
+        .lock()
+        .take((MAX_ENV_SECRET_VALUE_BYTES + 3) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            CliError::Message(format!(
+                "could not read the secret value from stdin: {error}"
+            ))
+        })?;
     // Strip exactly one trailing line ending so `printf '%s\n' "$secret" | ...`
     // stores the secret itself; all other whitespace is preserved exactly.
-    if let Some(stripped) = text.strip_suffix('\n') {
-        text = stripped.strip_suffix('\r').unwrap_or(stripped).to_owned();
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
     }
-    Ok(text)
+    if bytes.len() > MAX_ENV_SECRET_VALUE_BYTES {
+        return Err(CliError::Message(
+            "Secret value is too large (max 16 KiB).".into(),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| CliError::Message("Secret value must be valid UTF-8.".into()))
 }
 
 /// `opencode-rs secrets remove <name>` — remove one secret (idempotent).

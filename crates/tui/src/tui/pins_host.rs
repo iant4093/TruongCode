@@ -7,19 +7,18 @@ use crate::{
         preference_store::{self, StoreLock},
         sessions::SessionAction,
         state::{
-            pins::{Intent, Pins, Scope, INVALID, STALE},
+            pins::{ChatPins, Intent, Pins, Scope, INVALID, STALE},
             PinSource,
         },
     },
     worktrees::WorkspaceDirectory,
 };
-use opencode_storage::snapshots::workspace_hash;
+use opencode_storage::{repository::MAX_CHAT_PINS as MAX_PINS, snapshots::workspace_hash};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::PathBuf};
 use uuid::Uuid;
 
 const MAX_BYTES: u64 = 128 * 1024;
-const MAX_PINS: usize = 1024;
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Serialize, Deserialize)]
@@ -173,6 +172,35 @@ impl Store {
 }
 
 impl Host {
+    /// Load only the active project's trusted preferences. Another
+    /// project's recent rows never authorize a read of its pin store.
+    pub(super) fn chat_pins(&self) -> Option<ChatPins> {
+        let store = Store::open(self).ok()?;
+        let data = store.read().ok()?;
+        if data.pins.is_empty()
+            || !self.history_input_ready()
+            || self.state.active_agent != self.active_agent
+            || self.state.model_id != self.runner.config().model.id
+            || !self.directory_policy_current()
+        {
+            return None;
+        }
+        let access = crate::tui::saved_search::scan::Access {
+            base: self.runtime.permission_requester.clone(),
+            agent: self.runner.config().permission_requester.clone(),
+        };
+        let keys: Vec<_> = data
+            .pins
+            .into_iter()
+            .filter(|pin| access.permits(pin.session))
+            .map(|pin| (pin.session, pin.created_at))
+            .collect();
+        (!keys.is_empty() && store.current(self)).then_some(ChatPins {
+            scope: store.scope,
+            keys,
+        })
+    }
+
     fn pin_owner(&self, intent: &Intent, row: &SessionRecord) -> bool {
         self.state.tab_idle()
             && self.active_job.is_none()

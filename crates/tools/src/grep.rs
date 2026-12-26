@@ -91,6 +91,7 @@ impl Tool for GrepTool {
                 "properties": {
                     "offset": {"type":"integer","minimum":1,"description":"First result to return (1-based)."},
                     "limit": {"type":"integer","minimum":1,"description":"Results per page, capped at 100."},
+                    "exclude": search::exclude_schema(),
                     "hidden": {"type":"boolean","description":"Include hidden paths while respecting ignore rules. Defaults to false."},
                     "literal": {"type":"boolean","description":"Match the exact pattern, including characters such as | and *. Leave false to use a regular expression such as foo|bar to match either term."},
                     "case_sensitive":{"type":"boolean","description":"Match case (default true)."},
@@ -207,7 +208,10 @@ impl Tool for GrepTool {
                 Ok(())
             };
             if metadata.is_file() {
-                candidate(root.clone())?;
+                // A single-file root bypasses the directory walker.
+                if !args.options.exclude.matches(&root, &root, false) {
+                    candidate(root.clone())?;
+                }
             } else if metadata.is_dir() {
                 let walker = args.options.walker(&guarded, filter.clone()).build();
                 for entry in walker.flatten() {

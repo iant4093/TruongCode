@@ -803,6 +803,161 @@ async fn mcp_auth_and_logout_reject_non_oauth_or_unconfigured_servers_cleanly() 
 }
 
 #[tokio::test]
+async fn mcp_account_commands_use_only_global_registrations_even_in_a_broken_project() {
+    let env = TestEnv::new();
+    let global = r#"
+        [mcp.servers.local]
+        transport = "stdio"
+        command = "unused-global-command"
+        [mcp.servers.off]
+        transport = "streamable_http"
+        url = "http://127.0.0.1:9/mcp"
+        enabled = false
+    "#;
+    env.write_global_config(global);
+    let path = env.workspace.join("opencode.toml");
+    for project in [
+        "private-project-invalid [",
+        r#"
+            [mcp.servers.local]
+            transport = "streamable_http"
+            url = "http://127.0.0.1:9/mcp"
+            oauth = false
+            [mcp.servers.project]
+            transport = "stdio"
+            command = "private-project-command"
+        "#,
+    ] {
+        std::fs::write(&path, project).unwrap();
+        for (action, name, expected) in [
+            ("auth", "local", "is a stdio server"),
+            ("auth", "off", "is disabled"),
+            ("logout", "local", "no stored OAuth tokens for MCP server"),
+            ("auth", "project", "was not found in the global config"),
+            ("logout", "project", "was not found in the global config"),
+        ] {
+            let mut args = vec!["mcp", action, name];
+            if action == "auth" {
+                args.extend(["--no-browser", "--timeout", "0"]);
+            }
+            let out = env.run_cli(&args, None, &[]).await;
+            assert_exit(&out, 1, action);
+            assert!(out.stdout.is_empty());
+            assert!(stderr_of(&out).contains(expected), "{out:?}");
+            assert_no_secret(&out, &["private-project-", "unused-global-command"], action);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), project);
+    }
+    assert!(!env.oauth_store_path().exists());
+    assert!(!env.auth_path().exists());
+}
+
+#[tokio::test]
+async fn mcp_account_commands_require_absolute_global_roots_before_lookup() {
+    let env = TestEnv::new();
+    let local = env.workspace.join("relative/opencode-rs");
+    std::fs::create_dir_all(&local).unwrap();
+    for file in ["mcp-oauth.json", "config.toml"] {
+        std::fs::write(local.join(file), "private-malformed-marker [").unwrap();
+    }
+    for (roots, directory) in [
+        (["XDG_DATA_HOME", "LOCALAPPDATA"], "data"),
+        (["XDG_CONFIG_HOME", "APPDATA"], "config"),
+    ] {
+        for args in [
+            &["mcp", "auth", "local", "--no-browser", "--timeout", "0"][..],
+            &["mcp", "logout", "local"],
+        ] {
+            let envs = roots.map(|key| (key, "relative"));
+            let out = env.run_cli(args, None, &envs).await;
+            assert_exit(&out, 1, "relative home");
+            assert!(out.stdout.is_empty());
+            assert!(
+                stderr_of(&out).contains(&format!("global {directory} directory must be absolute"))
+            );
+            assert_no_secret(&out, &["private-malformed-marker"], "relative home");
+        }
+    }
+    for file in ["mcp-oauth.json", "config.toml"] {
+        assert_eq!(
+            std::fs::read_to_string(local.join(file)).unwrap(),
+            "private-malformed-marker ["
+        );
+    }
+    assert!(!env.oauth_store_path().exists());
+}
+
+#[tokio::test]
+async fn mcp_logout_keeps_local_signout_available_without_a_valid_global_config() {
+    use opencode_integrations::mcp::{OAuthTokenStore, StoredServerAuth, StoredTokens};
+
+    for malformed in [true, false] {
+        let env = TestEnv::new();
+        if malformed {
+            env.write_global_config("private-global-invalid [");
+        }
+        std::fs::write(
+            env.workspace.join("opencode.toml"),
+            "private-project-invalid [",
+        )
+        .unwrap();
+        let store = OAuthTokenStore::new(env.oauth_store_path());
+        let synthetic = |label: &str| StoredServerAuth {
+            server_url: format!("http://127.0.0.1:9/{label}"),
+            resource: None,
+            tokens: StoredTokens {
+                access_token: format!("synthetic-local-{label}"),
+                refresh_token: None,
+                token_type: None,
+                scope: None,
+                expires_at: None,
+            },
+            client: None,
+            // No revocation endpoint. Sign-out is entirely local.
+            discovery: None,
+            updated_at: 1,
+        };
+        for name in ["old", "other"] {
+            store.write_server(name, &synthetic(name)).unwrap();
+        }
+        let args = ["mcp", "logout", "old"];
+        let out = env.run_cli(&args, None, &[]).await;
+        assert_exit(&out, 0, "local sign-out");
+        assert!(stdout_of(&out).contains("local tokens deleted"));
+        assert_no_secret(&out, &["synthetic-local-", "private-"], "local sign-out");
+        assert!(store.read_server("old").unwrap().is_none());
+        assert_eq!(
+            store.read_server("other").unwrap(),
+            Some(synthetic("other"))
+        );
+
+        let missing = env.run_cli(&args, None, &[]).await;
+        assert_exit(&missing, 1, "tokenless sign-out");
+        let error = stderr_of(&missing);
+        if malformed {
+            assert!(
+                error.contains("Invalid TOML") && !error.contains("was not found"),
+                "{error}"
+            );
+        } else {
+            assert!(
+                error.contains("was not found in the global config"),
+                "{error}"
+            );
+        }
+        assert_no_secret(
+            &missing,
+            &["synthetic-local-", "private-"],
+            "tokenless sign-out",
+        );
+        assert_eq!(
+            store.read_server("other").unwrap(),
+            Some(synthetic("other"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn login_and_logout_share_the_key_store_and_never_echo_values() {
     let env = TestEnv::new();
     env.write_models();
@@ -858,6 +1013,35 @@ async fn provider_model_inventory_can_print_reusable_ids_offline() {
     let incompatible = env.run_cli(&["models", "--ids", "--json"], None, &[]).await;
     assert_exit(&incompatible, 2, "conflicting output formats");
     assert!(!env.auth_path().exists());
+}
+
+#[tokio::test]
+async fn invalid_profile_rejects_login_before_reading_an_open_pipe() {
+    let env = TestEnv::new();
+    env.write_models();
+    for args in [
+        &["auth", "login", "openai", "--profile", "invalid profile"][..],
+        &["login", "openai", "--profile", "../unusable"],
+    ] {
+        let mut child = env
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let writer = child.stdin.take().unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .expect("invalid profile must not wait for a key")
+            .unwrap();
+        drop(writer);
+        assert_exit(&out, 1, "invalid profile");
+        assert!(out.stdout.is_empty());
+        assert!(stderr_of(&out).contains("profile name"));
+        assert!(!stderr_of(&out).contains("API key for provider"));
+        assert!(!env.auth_path().exists());
+    }
 }
 
 #[tokio::test]
@@ -933,6 +1117,121 @@ async fn named_logins_preserve_legacy_keys_and_switch_without_printing_credentia
     assert!(!std::fs::read_to_string(env.auth_path())
         .unwrap()
         .contains(secrets[2]));
+}
+
+#[tokio::test]
+async fn logout_targets_only_the_reviewed_profile_even_with_padded_provider_ids() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    store
+        .save_profile("openai", "personal", OPENAI_SECRET)
+        .unwrap();
+    store.save_profile("openai", "work", LEGACY_SECRET).unwrap();
+    store.save_api_key("anthropic", ANTHROPIC_SECRET).unwrap();
+    let overrides = [("OPENAI_API_KEY", ENV_OPENAI_SECRET)];
+    let secrets = [
+        OPENAI_SECRET,
+        LEGACY_SECRET,
+        ANTHROPIC_SECRET,
+        ENV_OPENAI_SECRET,
+    ];
+    let disk = std::fs::read(env.auth_path()).unwrap();
+    let pasted = " \topenai\u{3000}";
+    for (args, code) in [
+        (&["auth", "logout", pasted][..], 1),
+        (&["auth", "logout", pasted, "missing"], 1),
+        (&["auth", "logout", pasted, "work"], 1),
+        (
+            &[
+                "auth",
+                "logout",
+                pasted,
+                "personal",
+                "--profile",
+                "personal",
+            ],
+            2,
+        ),
+        (&["auth", "logout", "  "], 1),
+    ] {
+        let result = env.run_cli(args, None, &overrides).await;
+        assert_exit(&result, code, "ambiguous logout");
+        assert_no_secret(&result, &secrets, "ambiguous logout");
+        assert!(std::fs::read(env.auth_path()).unwrap() == disk);
+    }
+    for args in [
+        ["auth", "switch", pasted, "personal"],
+        ["auth", "logout", pasted, "work"],
+    ] {
+        let result = env.run_cli(&args, None, &overrides).await;
+        assert_exit(&result, 0, "select or remove one profile");
+        assert_no_secret(&result, &secrets, "select or remove one profile");
+        let out = stdout_of(&result);
+        assert!(out.contains("OPENAI_API_KEY") && !out.contains(pasted));
+    }
+    let saved = store.load().unwrap();
+    assert_eq!(saved.providers["openai"].profile_names(), ["personal"]);
+    assert!(saved.providers["openai"].api_key == OPENAI_SECRET);
+    let logout = env
+        .run_cli(&["auth", "logout", pasted], None, &overrides)
+        .await;
+    assert_exit(&logout, 0, "single remaining profile");
+    assert_no_secret(&logout, &secrets, "single remaining profile");
+    assert!(stdout_of(&logout).contains("OPENAI_API_KEY"));
+    assert_eq!(store.load().unwrap().providers.len(), 1);
+    assert!(store.load().unwrap().providers["anthropic"].api_key == ANTHROPIC_SECRET);
+    let missing = env
+        .run_cli(&["auth", "logout", pasted, "work"], None, &overrides)
+        .await;
+    assert_exit(&missing, 1, "environment only");
+    assert_no_secret(&missing, &secrets, "environment only");
+    assert!(stderr_of(&missing).contains("OPENAI_API_KEY"));
+    assert!(!env.data_home.join("opencode-rs/opencode.db").exists());
+}
+
+#[tokio::test]
+async fn account_selection_refuses_duplicate_normalized_ids_or_profile_names() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    store.save_api_key("openai", OPENAI_SECRET).unwrap();
+    for extra in [
+        "[providers.' openai ']\napi_key='synthetic-extra'",
+        "[providers.openai.inactive_profiles]\ndefault='synthetic-extra'",
+    ] {
+        let source = format!("[providers.openai]\napi_key='{OPENAI_SECRET}'\n{extra}\n");
+        std::fs::write(env.auth_path(), &source).unwrap();
+        for action in ["logout", "switch"] {
+            let out = env
+                .run_cli(&["auth", action, "openai", "default"], None, &[])
+                .await;
+            assert_exit(&out, 1, action);
+            assert!(stderr_of(&out).contains("Ambiguous saved"));
+            assert_no_secret(&out, &[OPENAI_SECRET, "synthetic-extra"], action);
+            assert!(std::fs::read_to_string(env.auth_path()).unwrap() == source);
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_explicit_auth_remove_clears_all_saved_profiles() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    store
+        .save_profile("openai", "first", OPENAI_SECRET)
+        .unwrap();
+    store
+        .save_profile("openai", "second", LEGACY_SECRET)
+        .unwrap();
+    let out = env
+        .run_cli(&["auth", "remove", " openai "], None, &[])
+        .await;
+    assert_exit(&out, 0, "explicit removal");
+    assert_no_secret(&out, &[OPENAI_SECRET, LEGACY_SECRET], "explicit removal");
+    assert!(store.load().unwrap().providers.is_empty());
+    assert_regular_store(&env.auth_path());
 }
 
 #[tokio::test]

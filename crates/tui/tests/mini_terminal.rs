@@ -4,6 +4,8 @@
 
 #[path = "support/mcp_form.rs"]
 mod mcp_form;
+#[path = "mini_terminal/program_status.rs"]
+mod program_status;
 #[path = "support/silent_video.rs"]
 mod silent_video;
 mod support;
@@ -8729,6 +8731,71 @@ fn saved_message_search_is_explicit_and_never_prints_other_chats_to_scrollback()
 }
 
 #[test]
+fn terminal_tab_filter_clears_and_repairs_in_open_and_closed_tabs_without_switching() {
+    for mini in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(
+            dir.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.send(b"\x1b[200~DRAFT_ORIGIN\x1b[201~");
+        term.wait_for_draft_frame("DRAFT_ORIGIN");
+        term.send(b"\x0e\x1b[200~DRAFT_PARKED\x1b[201~");
+        term.wait_for_draft_frame("DRAFT_PARKED");
+        term.send(b"\x18d");
+        let mut screen = WorkbenchScreen::new();
+        // The drafts share a prefix. Check the painted cells because the
+        // terminal may emit only the changed suffix on a tab switch.
+        term.wait("\x1b[?25h");
+        screen.check(&mut term, &["DRAFT_ORIGIN"], &["DRAFT_PARKED"]);
+        term.send(b"\x18t");
+        for heading in ["Open tabs · 1", "Recently closed tabs · 1"] {
+            if heading.starts_with("Recently") {
+                term.send(b"\x0c");
+            }
+            screen.wait(&mut term, &[heading, "Type to filter"]);
+            term.send(b"zzzZZZ");
+            screen.wait(&mut term, &[heading, "No matching tabs", "Ctrl+U"]);
+            term.send(b"\x15");
+            screen.check(
+                &mut term,
+                &[heading, "Type to filter"],
+                &["No matching tabs"],
+            );
+            term.send(format!("\x1b[200~{}\x1b[201~", "x".repeat(257)).as_bytes());
+            screen.check(
+                &mut term,
+                &[heading, "one plain line", "Ctrl+U"],
+                &["xxxxxxxx"],
+            );
+            // F5 and Ctrl+L must not revive the discarded list.
+            term.send(b"\x1b[15~\x0c\x15");
+            screen.check(&mut term, &[heading, "Type to filter"], &["one plain line"]);
+        }
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["DRAFT_ORIGIN"],
+            &["Recently closed tabs", "DRAFT_PARKED"],
+        );
+        term.shutdown();
+    }
+}
+
+#[test]
 fn terminal_padded_tab_id_picks_the_real_tab_after_a_title_collision() {
     for mini in [true, false] {
         let dir = tempfile::tempdir().unwrap();
@@ -8861,6 +8928,65 @@ fn terminal_padded_session_id_ignores_the_same_title_across_scope_changes() {
         term.shutdown();
         assert!(!Pty::primary(&term.bytes).contains(&target));
         assert!(!String::from_utf8_lossy(&term.bytes).contains("WRONG_ID_REPLY"));
+        assert_eq!(db.list_sessions().unwrap(), before);
+    }
+}
+
+#[test]
+fn terminal_rejected_session_filter_cannot_open_a_clipped_or_replayed_prefix() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let local = normalize_path(&canonicalize_workspace(&paths.workspace_root).unwrap());
+        let target = db
+            .create_session(&NewSession::new(&local, "fixture").with_title("Checkout Refactor"))
+            .unwrap();
+        db.append_message(&Message::text(
+            target.id,
+            Role::Assistant,
+            "ONLY_AFTER_FILTER_REPAIR",
+            target.created_at,
+        ))
+        .unwrap();
+        let before = db.list_sessions().unwrap();
+        let mut screen = WorkbenchScreen::new();
+        term.send(if mini { b"\x12" } else { b"\x0c" });
+        screen.wait(&mut term, &["sessions · newest first", "Checkout Refactor"]);
+        for invalid in [
+            format!("Checkout{}different", " ".repeat(72)),
+            "Checkout\x1b[200~\nREJECTED_TEXT\x1b[201~".into(),
+        ] {
+            term.send(invalid.as_bytes());
+            screen.check(
+                &mut term,
+                &["Use one line up to 80 characters", "Ctrl+U"],
+                &["Checkout Refactor"],
+            );
+            term.send(b"\x1b[15~\x12\x01\r\x15");
+            screen.wait(&mut term, &["sessions · newest first", "Checkout Refactor"]);
+            let output = String::from_utf8_lossy(&term.bytes);
+            assert!(!output.contains("ONLY_AFTER_FILTER_REPAIR"));
+            assert!(!output.contains("REJECTED_TEXT"));
+            assert!(!output.contains("Chats across projects"));
+        }
+        term.send(b"Checkout");
+        screen.wait(&mut term, &["1 of 2 match", "Checkout Refactor"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["ONLY_AFTER_FILTER_REPAIR"]);
+        term.shutdown();
         assert_eq!(db.list_sessions().unwrap(), before);
     }
 }
@@ -9110,6 +9236,90 @@ fn terminal_project_chat_filter_is_private_and_requires_a_visible_folder_in_both
             assert!(!public.contains(hidden));
         }
         assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_RIVER_REPLY"));
+        assert_eq!(db.list_sessions().unwrap(), before);
+    }
+}
+
+#[test]
+fn terminal_all_project_pins_survive_the_recent_limit_and_scope_round_trip() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let local = normalize_path(&canonicalize_workspace(&paths.workspace_root).unwrap());
+        let old = db
+            .create_session(&NewSession::new(&local, "fixture").with_title("BOOKMARKED_TASK"))
+            .unwrap();
+        db.append_message(&Message::text(
+            old.id,
+            Role::Assistant,
+            "ONLY_AFTER_BOOKMARK_REVIEW",
+            old.created_at,
+        ))
+        .unwrap();
+        let other = root.path().join("Foreign project");
+        fs::create_dir(&other).unwrap();
+        let remote = normalize_path(&canonicalize_workspace(&other).unwrap());
+        for i in 0..512 {
+            db.create_session(
+                &NewSession::new(&remote, "fixture").with_title(format!("NEWER_CHOICE_{i}")),
+            )
+            .unwrap();
+        }
+        let before = db.list_sessions().unwrap();
+        let mut screen = WorkbenchScreen::new();
+        term.send(if mini { b"\x12" } else { b"\x0c" });
+        screen.wait(&mut term, &["sessions · newest first", "BOOKMARKED_TASK"]);
+        term.send(b"BOOKMARKED_TASK");
+        screen.wait(&mut term, &["1 of 2 match", "BOOKMARKED_TASK"]);
+        term.send(b"\x06");
+        screen.wait(&mut term, &["[pinned] Alt+1 BOOKMARKED_TASK"]);
+        term.send(b"\x01");
+        screen.wait(
+            &mut term,
+            &[
+                "Chats across projects · 1",
+                "[pinned] BOOKMARKED_TASK",
+                &old.id.to_string(),
+            ],
+        );
+        term.send(b"\x01");
+        screen.wait(
+            &mut term,
+            &["1 of 2 match", "[pinned] Alt+1 BOOKMARKED_TASK"],
+        );
+        term.send(b"\x01");
+        screen.wait(
+            &mut term,
+            &["Chats across projects · 1", "[pinned] BOOKMARKED_TASK"],
+        );
+        term.send(b"\x15");
+        screen.wait(
+            &mut term,
+            &[
+                "Chats across projects · 513",
+                "local pins first",
+                "NEWER_CHOICE_511",
+                &old.id.to_string(),
+            ],
+        );
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("ONLY_AFTER_BOOKMARK_REVIEW"));
+        term.send(b"\r");
+        screen.wait(&mut term, &["ONLY_AFTER_BOOKMARK_REVIEW"]);
+        term.shutdown();
+        assert!(!Pty::primary(&term.bytes).contains("[pinned]"));
         assert_eq!(db.list_sessions().unwrap(), before);
     }
 }
@@ -10090,6 +10300,102 @@ fn terminal_export_picker_keeps_a_protected_title_out_of_the_terminal_and_file_r
         fs::read_to_string(output).unwrap(),
         opencode_tui::cli::transfer::export_session_json(&db, &row).unwrap()
     );
+}
+
+#[test]
+fn cli_auth_logout_picker_requires_a_fresh_confirmed_profile_and_a_full_terminal() {
+    for case in ["cancel", "decline", "rotated", "confirmed", "redirected"] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let store = paths.auth_store();
+        store.save_profile("openai", "personal", KEY).unwrap();
+        store
+            .save_profile("openai", "work", "synthetic-work")
+            .unwrap();
+        let command = export_command(
+            root.path(),
+            &paths.workspace_root,
+            &["auth", "logout", "openai"],
+        );
+        let mut term = Pty::attach(command, case == "redirected");
+        let before = store.load().unwrap();
+        if case == "redirected" {
+            assert!(finish_export(&mut term, 1).is_empty());
+            let text = String::from_utf8_lossy(&term.bytes);
+            assert!(text.contains("Multiple saved profiles") && !text.contains("Choose a profile"));
+            assert_eq!(store.load().unwrap(), before);
+            continue;
+        }
+        term.wait("work (selected)");
+        term.wait("personal");
+        term.wait("Choose a profile number");
+        if case == "cancel" {
+            term.send(b"\r");
+        } else {
+            term.send(b"2\r");
+            term.wait("Remove saved profile personal for openai? [y/N]");
+            assert_eq!(store.load().unwrap(), before);
+            if case == "rotated" {
+                store
+                    .save_profile("openai", "work", "synthetic-rotation")
+                    .unwrap();
+            }
+            term.send(if case == "decline" { b"\r" } else { b"yes\r" });
+        }
+        wait_for_export_exit(&mut term, if case == "confirmed" { 0 } else { 1 });
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(!text.contains(KEY) && !text.contains("synthetic-"));
+        let after = store.load().unwrap();
+        match case {
+            "confirmed" => assert_eq!(after.providers["openai"].profile_names(), ["work"]),
+            "rotated" => {
+                assert!(text.contains("changed. Review it again."));
+                assert!(after.providers["openai"].api_key == "synthetic-rotation");
+                assert_eq!(
+                    after.providers["openai"].profile_names(),
+                    ["work", "personal"]
+                );
+            }
+            _ => assert_eq!(before, after),
+        }
+    }
+}
+
+#[test]
+fn cli_auth_switch_picker_rechecks_the_account_seen_in_both_menus() {
+    for menu in ["provider", "profile"] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let store = paths.auth_store();
+        store.save_profile("openai", "personal", KEY).unwrap();
+        store
+            .save_profile("openai", "work", "synthetic-work")
+            .unwrap();
+        let mut term = Pty::attach(
+            export_command(root.path(), &paths.workspace_root, &["auth", "switch"]),
+            false,
+        );
+        term.wait("Provider number or ID");
+        if menu == "provider" {
+            store
+                .save_profile("openai", "work", "synthetic-rotation")
+                .unwrap();
+        }
+        term.send(b"1\r");
+        term.wait("Choose a profile number");
+        if menu == "profile" {
+            store
+                .save_profile("openai", "work", "synthetic-rotation")
+                .unwrap();
+        }
+        let before = store.load().unwrap();
+        term.send(b"2\r");
+        wait_for_export_exit(&mut term, 1);
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(text.contains("changed. Review it again."));
+        assert!(!text.contains(KEY) && !text.contains("synthetic-"));
+        assert_eq!(store.load().unwrap(), before);
+    }
 }
 
 #[test]

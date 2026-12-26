@@ -54,6 +54,7 @@ import { copyToClipboard } from '../lib/clipboard';
 import { estimateContextMenuHeight, messageMenuSections } from '../lib/contextMenu';
 import { composerFallback, findCodeBlockText, pointFromElement, selectElementText } from '../lib/fieldEdit';
 import { oversizedPrompt, promptChunks, promptPreview } from '../lib/promptLayout';
+import { promptSegments, type PromptLink } from '../lib/promptLinks';
 import { promptQuotePreview } from '../lib/promptQuotes';
 import { useTimelineDisclosure, type DisclosureControls } from '../lib/timelineDisclosure';
 import type { PromptFoldControls } from '../lib/promptFold';
@@ -73,7 +74,6 @@ import { COMPACT, presentTimeline, type TimelineDetail } from '../lib/timelineDe
 import {
   sessionLinkLabel,
   sessionLinkTitle,
-  tokenizeSessionMentions,
   type SessionLinkLookup,
 } from '../lib/sessionMentions';
 import { emitToast } from '../lib/toastBus';
@@ -199,23 +199,25 @@ function SessionChip({
 }
 
 /**
- * User-bubble text: literal text plus session chips for valid `@session:`
- * tokens. Every non-token segment is rendered as React text (unsafe HTML is
- * never interpreted); copy/export read the raw `turn.request.text`.
+ * User prompts remain literal text. A web link has no href, alternate
+ * label or browser navigation. Copy/export read the raw request.
  */
 function UserMessageText({
   text,
   finding,
   sessionLinks,
   onOpenSessionLink,
+  onOpenLink,
 }: {
   text: string;
   finding: boolean;
   sessionLinks: SessionLinkLookup;
   onOpenSessionLink: (sessionId: string) => void;
+  onOpenLink?: (link: PromptLink, anchor: HTMLElement) => void;
 }) {
   const chunks = useMemo(() => finding ? null : promptChunks(text), [finding, text]);
-  const segments = useMemo(() => chunks ? [] : tokenizeSessionMentions(text), [text, chunks]);
+  const linked = !!onOpenLink;
+  const segments = useMemo(() => chunks ? [] : promptSegments(text, linked), [text, chunks, linked]);
   if (chunks) {
     return <>{chunks.map((chunk) => (
       <span key={chunk.offset} className="prompt-chunk"
@@ -230,6 +232,27 @@ function UserMessageText({
       {segments.map((segment, index) => {
         if (segment.kind === 'text') {
           return <span key={`text:${index}`}>{segment.text}</span>;
+        }
+        if (segment.kind === 'web') {
+          return (
+            <span key={`url:${segment.start}:${segment.url}`} className="turn-prompt-link" role="link" tabIndex={0} dir="ltr"
+              onAuxClick={event => event.preventDefault()}
+              onClick={event => {
+                if (event.defaultPrevented || event.button !== 0 || event.detail > 1 || event.ctrlKey ||
+                    event.altKey || event.metaKey || event.shiftKey || window.getSelection()?.isCollapsed === false) return;
+                event.preventDefault();
+                event.stopPropagation();
+                onOpenLink?.(segment, event.currentTarget);
+              }}
+              onKeyDown={event => {
+                if (event.defaultPrevented || event.key !== 'Enter' || event.nativeEvent.isComposing ||
+                    event.nativeEvent.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (!event.repeat && document.activeElement === event.currentTarget) onOpenLink?.(segment, event.currentTarget);
+              }}
+            >{segment.raw}</span>
+          );
         }
         const target = sessionLinks.get(segment.id);
         const label = sessionLinkLabel(segment.id, target?.title);
@@ -258,7 +281,7 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, request, 
   text: string;
   reveal: boolean;
   onResize?: () => void;
-  children: (visible: string) => ReactNode;
+  children: (visible: string, folded: boolean) => ReactNode;
 }) {
   const id = useId();
   const body = useRef<HTMLDivElement>(null);
@@ -365,7 +388,7 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, request, 
                 {promptPreview(part.text)}
               </span>
             )
-          )) : children(folded ? promptPreview(text) : text)}
+          )) : children(folded ? promptPreview(text) : text, folded)}
         </div>
       </div>
       {foldable && (
@@ -712,8 +735,11 @@ function TurnCardImpl({
         : 'Copy response';
   const copyTitle =
     copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy response';
-  const prompt = (text: string) => (
+  const request = turn.request;
+  const prompt = (text: string, folded = false) => (
     <UserMessageText text={text} finding={revealPrompts} sessionLinks={sessionLinks}
+      onOpenLink={!folded && !history && request?.id && !turn.steerPending && request.text === text && navigation?.openPromptLink
+        ? (link, anchor) => navigation.openPromptLink?.(link, request, anchor) : undefined}
       onOpenSessionLink={onOpenSessionLink} />
   );
 

@@ -284,6 +284,47 @@ describe('Home title matches', () => {
     expect(pick).not.toHaveBeenCalled();
   });
 
+  it('checks older local pins at display and activation without fetching history or resolving IDs', async () => {
+    const saved = { ...first, title: 'Older local pin', created_at: NOW - 600_000, updated_at: NOW - 500_000 };
+    const activeSession = { ...first, id: 'aaaaaaaa-1111-4111-8111-111111111111' };
+    const recent = Array.from({ length: 200 }, (_, i) => ({
+      ...other, id: String(20000000 + i) + '-1111-4111-8111-111111111111', title: 'Other project ' + i,
+    }));
+    const state = JSON.stringify({ pinned: [saved.id] });
+    localStorage.setItem('truongcode.sessions.v1', state);
+    invoke.mockImplementation(async (name: string) => {
+      switch (name) {
+        case 'bootstrap': return snapshot({ workspace_path: here, session: activeSession, sessions: [saved, activeSession] });
+        case 'get_home_overview': return { workspace_path: here,
+          projects: [{ ...projects[0]!, session_count: 2 }, { ...projects[1]!, session_count: 200 }], sessions: recent };
+        case 'open_session_anywhere': return snapshot({ workspace_path: here, session: saved, sessions: [saved, activeSession],
+          messages: [userMessage(MESSAGE_ID, 'Opened', NOW, saved.id)] });
+        case 'get_session_archives': return {};
+        case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+        case 'pending_questions': case 'pending_secret_requests': case 'list_projects':
+        case 'list_empty_sessions': return [];
+        default: throw new Error('Unexpected IPC ' + name);
+      }
+    });
+    await act(async () => root.render(createElement(App)));
+    await act(async () => { key('b', { ctrlKey: true }, window); });
+    expect(host.querySelector('.home-recents .session-result-title')?.textContent).toBe(saved.title);
+    await type('@session:' + saved.id);
+    expect(choices()).toHaveLength(1);
+    expect(choices()[0]?.textContent).toContain('ID match');
+    localStorage.setItem('truongcode.sessions.v1', JSON.stringify({ pinned: [] }));
+    await act(async () => choices()[0]!.click());
+    localStorage.setItem('truongcode.sessions.v1', JSON.stringify({ pinned: [saved.id], hidden: [saved.id] }));
+    await act(async () => choices()[0]!.click());
+    expect(invoke.mock.calls.filter(([name]) => ['closed_chat_owners', 'open_session_anywhere', 'search_sessions'].includes(name)))
+      .toEqual([]);
+    localStorage.setItem('truongcode.sessions.v1', state);
+    await act(async () => choices()[0]!.click());
+    expect(invoke.mock.calls.filter(([name]) => name === 'open_session_anywhere')).toEqual([['open_session_anywhere', {
+      sessionId: saved.id, expectedWorkspace: here, expectedCreatedAt: saved.created_at,
+    }]]);
+  });
+
   it('verifies a background tab without navigating, then passes the exact owner for foreground activation', async () => {
     invoke.mockImplementation(async (name: string) => {
       switch (name) {
@@ -318,6 +359,27 @@ describe('Home title matches', () => {
     expect(list()).toBeNull();
     expect(input()).toBeNull();
   });
+});
+
+it('distinguishes a pasted UUID from literal Home alternatives, even when its owner is hidden', async () => {
+  const copied = { ...rows[2]!, title: other.id };
+  const sampled = { ...overview, sessions: [first, other, copied] };
+  await render({ overview: sampled, pinnedIds: [copied.id] });
+  await type('  ' + other.id + '  ');
+  expect(choices().map(row => row.firstElementChild?.textContent)).toEqual([other.title, copied.title]);
+  expect(choices()[0]?.textContent).toContain('ID match');
+  expect(choices()[1]?.textContent).toContain('Text match');
+  expect(active()).toBeNull();
+  expect(key('ArrowDown')).toBe(true);
+  expect(active()?.textContent).toContain('ID match');
+  await render({ overview: sampled, hiddenIds: [other.id] });
+  expect(active()).toBeNull();
+  expect(choices()).toHaveLength(1);
+  expect(choices()[0]?.textContent).toContain('Text match');
+  expect(key('Enter')).toBe(false);
+  expect(pick).not.toHaveBeenCalled();
+  act(() => { choices()[0]!.click(); });
+  expect(pick).toHaveBeenCalledExactlyOnceWith(copied);
 });
 
 it('rejects exact mention title impostors while retaining intentional visible notes', async () => {

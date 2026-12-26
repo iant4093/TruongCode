@@ -87,6 +87,9 @@ pub use workers::{WorkerInventory, WorkerRecord};
 /// failing immediately.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum number of explicit local chat preferences in a picker snapshot.
+pub const MAX_CHAT_PINS: usize = 1024;
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -550,6 +553,60 @@ impl SqliteRepository {
             let rows =
                 statement.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], raw_session)?;
             rows.map(|row| row?.into_record()).collect()
+        })
+    }
+
+    /// Read the complete recent page and eligible local pins together. The
+    /// two ordered lists may overlap. The picker keeps the first occurrence
+    /// of each pin and distinguishes recent IDs from older, extra results.
+    pub fn primary_chat_page(
+        &self,
+        limit: usize,
+        workspace: &str,
+        pins: &[(Uuid, i64)],
+    ) -> Result<(Vec<SessionRecord>, Vec<SessionRecord>), StorageError> {
+        if pins.is_empty() || pins.len() > MAX_CHAT_PINS || workspace.is_empty() {
+            return self.recent_primary_chats(limit).map(|rows| (rows, vec![]));
+        }
+        let keys = serde_json::to_string(pins)?;
+        self.picker_read(|db| {
+            let active = crate::archive::unarchived_filter(db)?;
+            // One statement gives the page and each pin the same snapshot.
+            // Drive the extra lookups by the bounded input, probing sessions
+            // by primary key rather than scanning the workspace for matches.
+            let mut statement = db.prepare_cached(&format!(
+                "WITH recent AS (
+                    SELECT id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at, s.rowid AS tie
+                    FROM sessions s WHERE s.parent_id IS NULL {active}
+                    ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?1
+                 )
+                 SELECT id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at,
+                        0 AS pinned, NULL AS priority, tie
+                 FROM recent
+                 UNION ALL
+                 SELECT s.id, s.parent_id, s.title, s.workspace_path, s.mode, s.model_id, s.created_at, s.updated_at,
+                        1, MIN(p.key), NULL
+                 FROM json_each(?3) p CROSS JOIN sessions s
+                 WHERE s.id=json_extract(p.value, '$[0]') AND s.created_at=json_extract(p.value, '$[1]')
+                 AND s.workspace_path=?2 AND s.parent_id IS NULL {active}
+                 GROUP BY s.id
+                 ORDER BY pinned, priority, updated_at DESC, tie DESC"
+            ))?;
+            let mut rows = statement.query(params![
+                i64::try_from(limit).unwrap_or(i64::MAX),
+                workspace,
+                keys
+            ])?;
+            let (mut recent, mut pinned) = (Vec::new(), Vec::new());
+            while let Some(row) = rows.next()? {
+                let record = raw_session(row)?.into_record()?;
+                if row.get::<_, bool>(8)? {
+                    pinned.push(record);
+                } else {
+                    recent.push(record);
+                }
+            }
+            Ok((recent, pinned))
         })
     }
 
@@ -1666,15 +1723,19 @@ fn configure_connection(connection: &Connection) -> Result<(), StorageError> {
 
 /// Create indexes that are not part of the frozen Phase 0 migration file.
 ///
-/// `001_init.sql` and `migrations.rs` are frozen, so the index the
-/// workspace-filtered session list relies on is created idempotently on every
-/// open instead of via a schema-version bump. Existing databases pick it up on
-/// their next launch. Failures are ignored so a read-only or locked database
-/// still opens: the query stays correct, just without index acceleration.
+/// Existing databases pick up these optional indexes on the next writable
+/// open. Read-only and locked databases retain the same query results.
 fn ensure_runtime_indexes(connection: &Connection) {
     let _ = connection.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_sessions_workspace_updated \
          ON sessions(workspace_path, updated_at DESC, created_at DESC);",
+    );
+    // The picker constrains parent_id, then walks backwards for descending
+    // update time AND descending rowid on ties. The older DESC index has
+    // the opposite tie order. Keep child sessions out of this index.
+    let _ = connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_primary_updated \
+         ON sessions(parent_id, updated_at ASC) WHERE parent_id IS NULL;",
     );
 }
 
@@ -2004,6 +2065,164 @@ mod tests {
     }
 
     #[test]
+    fn picker_index_stops_at_a_tied_primary_page_and_remains_optional() {
+        use rusqlite::StatementStatus;
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let version = repo.schema_version().unwrap();
+        repo.lock()
+            .unwrap()
+            .execute_batch(
+                "WITH RECURSIVE fixture(i) AS (
+                SELECT 1 UNION ALL SELECT i+1 FROM fixture WHERE i<8192
+             )
+             INSERT INTO sessions(id, parent_id, workspace_path, model_id, created_at, updated_at)
+             SELECT printf('00000000-0000-0000-0000-%012d', i),
+                    CASE WHEN i%3=0 THEN '00000000-0000-0000-0000-000000000001' END,
+                    '/project', 'fixture', i, 77 FROM fixture;
+             INSERT INTO session_archives(session_id, archived)
+             SELECT id, 1 FROM sessions WHERE parent_id IS NULL AND created_at%4=0;",
+            )
+            .unwrap();
+        let key = |i| {
+            (
+                Uuid::parse_str(&format!("00000000-0000-0000-0000-{i:012}")).unwrap(),
+                i,
+            )
+        };
+        let pins = [key(1), key(8191)];
+        let read = || {
+            let page = repo.recent_primary_chats(32).unwrap();
+            let (recent, pinned) = repo.primary_chat_page(32, "/project", &pins).unwrap();
+            assert_eq!(recent, page);
+            assert_eq!(
+                pinned.iter().map(|p| p.id).collect::<Vec<_>>(),
+                [pins[0].0, pins[1].0]
+            );
+            assert_eq!(
+                page.iter().map(|s| s.created_at).collect::<Vec<_>>(),
+                (1..=8192)
+                    .rev()
+                    .filter(|i| i % 3 != 0 && i % 4 != 0)
+                    .take(32)
+                    .collect::<Vec<_>>()
+            );
+            let db = repo.lock().unwrap();
+            let active = crate::archive::unarchived_filter(&db).unwrap();
+            // Inspect the actual cached picker read, without timing the OS.
+            let sql = format!(
+                "SELECT id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at
+                 FROM sessions s WHERE s.parent_id IS NULL {active}
+                 ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?1"
+            );
+            let stmt = db.prepare_cached(&sql).unwrap();
+            assert_eq!(stmt.get_status(StatementStatus::Run), 1);
+            let plan = db
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([32], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            (
+                page,
+                stmt.get_status(StatementStatus::VmStep),
+                stmt.get_status(StatementStatus::Sort),
+                plan,
+            )
+        };
+        let (expected, indexed, sorts, plan) = read();
+        {
+            let db = repo.lock().unwrap();
+            db.flush_prepared_statement_cache();
+            db.execute_batch(
+                "DROP INDEX IF EXISTS idx_sessions_primary_updated; PRAGMA query_only=ON;",
+            )
+            .unwrap();
+            ensure_runtime_indexes(&db);
+            db.execute_batch("PRAGMA query_only=OFF;").unwrap();
+        }
+        let (actual, fallback, _, _) = read();
+        assert_eq!(actual, expected);
+        assert!(
+            indexed * 8 < fallback,
+            "indexed {indexed}, fallback {fallback}, {plan:?}"
+        );
+        assert_eq!(sorts, 0);
+        assert!(
+            plan.iter()
+                .any(|s| s.contains("idx_sessions_primary_updated")),
+            "{plan:?}"
+        );
+        ensure_runtime_indexes(&repo.lock().unwrap());
+        assert_eq!(repo.schema_version().unwrap(), version);
+    }
+
+    #[test]
+    fn picker_pins_and_recents_share_the_active_snapshot_without_spending_recent_slots() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("picker-pins.sqlite");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let create = |workspace: &str| {
+            repo.create_session(&NewSession::new(workspace, "fixture"))
+                .unwrap()
+        };
+        let older = create("/project");
+        let moved = create("/other");
+        let stale = create("/project");
+        let recent = create("/project");
+        let foreign = create("/other");
+        let child = repo
+            .create_session(&NewSession::new("/project", "fixture").with_parent_id(older.id))
+            .unwrap();
+        let archived = create("/project");
+        repo.set_session_archived(archived.id, true).unwrap();
+        repo.lock()
+            .unwrap()
+            .execute("UPDATE sessions SET updated_at=42", [])
+            .unwrap();
+        let key = |row: &SessionRecord| (row.id, row.created_at);
+        let pins = [
+            key(&older),
+            key(&moved),
+            (stale.id, stale.created_at + 1),
+            key(&child),
+            key(&archived),
+            (Uuid::new_v4(), 0),
+            key(&recent),
+            key(&older),
+        ];
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .execute(
+                "UPDATE sessions SET title='new title' WHERE id=?1",
+                [recent.id.to_string()],
+            )
+            .unwrap();
+        let (page, shown) = repo.primary_chat_page(2, "/project", &pins).unwrap();
+        assert_eq!(page, repo.recent_primary_chats(2).unwrap());
+        assert_eq!(
+            page.iter().map(key).collect::<Vec<_>>(),
+            [key(&foreign), key(&recent)]
+        );
+        assert_eq!(
+            shown.iter().map(key).collect::<Vec<_>>(),
+            [key(&older), key(&recent)]
+        );
+        assert_eq!(page[1], shown[1]);
+        assert_ne!(page[1].title, "new title");
+        writer.execute_batch("COMMIT").unwrap();
+        let (page, shown) = repo.primary_chat_page(2, "/project", &pins).unwrap();
+        assert_eq!(page[1], shown[1]);
+        assert_eq!(page[1].title, "new title");
+        let oversized = vec![key(&older); MAX_CHAT_PINS + 1];
+        assert_eq!(
+            repo.primary_chat_page(2, "/project", &oversized).unwrap(),
+            (page, vec![])
+        );
+    }
+
+    #[test]
     fn picker_reads_fail_fast_and_restore_prior_busy_timeout_on_every_result() {
         use std::sync::mpsc;
         let root = tempfile::tempdir().unwrap();
@@ -2028,8 +2247,13 @@ mod tests {
         });
         ready.recv().unwrap();
         let blocked = repo.recent_primary_chats(1);
+        let keys = [(Uuid::new_v4(), 1)];
+        let blocked_pins = repo.primary_chat_page(1, "/project", &keys);
         release.send(()).unwrap();
         holder.join().unwrap();
+        assert!(
+            matches!(blocked_pins,Err(StorageError::Io(e)) if e.kind()==std::io::ErrorKind::WouldBlock)
+        );
         assert!(
             matches!(blocked,Err(StorageError::Io(e)) if e.kind()==std::io::ErrorKind::WouldBlock)
         );
@@ -2045,7 +2269,11 @@ mod tests {
         let writer = Connection::open(&path).unwrap();
         writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
         let blocked = repo.try_primary_chat_pair(id, None, id);
+        let blocked_pins = repo.primary_chat_page(1, "/project", &keys);
         writer.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            matches!(blocked_pins, Err(StorageError::Sqlite(error)) if error.sqlite_error_code()==Some(rusqlite::ErrorCode::DatabaseBusy))
+        );
         assert!(
             matches!(blocked, Err(StorageError::Sqlite(error)) if error.sqlite_error_code()==Some(rusqlite::ErrorCode::DatabaseBusy))
         );
@@ -2060,6 +2288,7 @@ mod tests {
             connection: Arc::new(Mutex::new(borrowed)),
         };
         assert!(reader.try_primary_chat_pair(id, None, id).is_err());
+        assert!(reader.primary_chat_page(1, "/project", &keys).is_err());
         assert_eq!(timeout(&reader.lock().unwrap()), 17);
     }
 
