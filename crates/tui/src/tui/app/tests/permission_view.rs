@@ -403,6 +403,185 @@ async fn one_time_chat_reviews_require_contiguous_paint_after_enlargement_scroll
     provider.shutdown();
 }
 
+fn proposal(description: &str) -> PermissionRequest {
+    let mut req = request(Uuid::new_v4());
+    req.action = PermissionAction::Edit;
+    req.description = Some(format!("Proposed file change · {description}"));
+    req
+}
+
+#[test]
+fn relative_preview_lines_count_old_and_new_per_hunk_without_trusting_anchors() {
+    let req = proposal(concat!(
+        "Apply patch · Preview truncated\nUpdate src/module.rs\n",
+        "@@ line 904, 4 original lines\n  first\n- before\n  [no final newline]\n",
+        "- obsolete\n+ after\n  second\n  [end of file]\n",
+        "@@ arbitrary anchor\n+ @@ synthetic\n+ Update another.rs\n- original\n",
+        "Create new.rs\n+ fresh\nMove from a.rs\nMove to b.rs\n+ moved",
+    ));
+    let theme = crate::tui::theme::Theme::default();
+    let rows = render::permission_modal_lines(&req, None, 80, &theme);
+    let text = rows.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let expected = [
+        "1/1   first",
+        "2 - before",
+        "[no final newline]",
+        "3 - obsolete",
+        "2 + after",
+        "4/3   second",
+        "[end of file]",
+        "@@ arbitrary anchor",
+        "1 + @@ synthetic",
+        "2 + Update another.rs",
+        "1 - original",
+        "Create new.rs",
+        "1 + fresh",
+        "Move from a.rs",
+        "Move to b.rs",
+        "1 + moved",
+    ];
+    assert!(text.iter().any(|line| line.contains("Relative lines")
+        && line.contains("- old")
+        && line.contains("+ new")));
+    let start = text
+        .iter()
+        .position(|line| line.contains("@@ line 904, 4 original lines"))
+        .unwrap()
+        + 1;
+    let body = &text[start..start + expected.len()];
+    assert_eq!(
+        body.iter()
+            .map(|line| line.trim_start())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    for (marker, color) in [
+        ("Preview truncated", theme.warning),
+        ("@@ arbitrary anchor", theme.diff_hunk),
+        ("2 - before", theme.diff_remove),
+        ("2 + after", theme.diff_add),
+    ] {
+        let row = &rows[text.iter().position(|line| line.contains(marker)).unwrap()];
+        assert_eq!(row.spans.last().unwrap().style.fg, Some(color));
+    }
+    assert!(text
+        .iter()
+        .any(|line| line.contains("Submitted text before matching and formatting.")));
+}
+
+#[test]
+fn proposal_wraps_without_losing_spaces_or_counting_display_rows() {
+    let theme = crate::tui::theme::Theme::default();
+    let long = format!("-    {}  TAIL  ", "   界a\u{301} xyz ".repeat(12));
+    let req = proposal(&format!(
+        "Replace every match\n{long}\n- next\n  [no final newline]\n+ first\n+ last",
+    ));
+    for (width, numbered) in [(80, true), (46, true), (23, false)] {
+        let rows = render::permission_modal_lines(&req, None, width, &theme);
+        let lines = rows.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            lines.iter().any(|row| row.contains("Relative lines")),
+            numbered
+        );
+        let start = lines
+            .iter()
+            .position(|line| line.contains("-    "))
+            .unwrap();
+        let end = lines
+            .iter()
+            .position(|line| line.contains("- next"))
+            .unwrap();
+        assert!(end > start + 1);
+        assert!(rows[start..end + 1]
+            .iter()
+            .all(|line| line.width() <= width));
+        let restored: String = rows[start..end]
+            .iter()
+            .map(|line| line.spans.last().unwrap().content.as_ref())
+            .collect();
+        assert_eq!(restored, long);
+        if numbered {
+            assert!(lines[start].trim_start().starts_with("1 -    "));
+            assert!(lines[start + 1..end]
+                .iter()
+                .all(|row| row.trim_start().starts_with("│ ")));
+            assert_eq!(lines[end].trim_start(), "2 - next");
+            assert_eq!(lines[end + 1].trim_start(), "[no final newline]");
+            assert_eq!(lines[end + 2].trim_start(), "1 + first");
+            assert_eq!(lines[end + 3].trim_start(), "2 + last");
+        } else {
+            assert_eq!(lines[end].trim_start(), "- next");
+            assert!(lines.iter().any(|line| line.trim_start() == "+ first"));
+        }
+    }
+}
+
+#[test]
+fn proposal_annotates_only_recognized_bounded_edits_and_keeps_an_empty_replacement_visible() {
+    let theme = crate::tui::theme::Theme::default();
+    let review = |req: PermissionRequest| {
+        render::permission_modal_lines(&req, None, 80, &theme)
+            .into_iter()
+            .map(|row| row.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let write = review(proposal(&format!(
+        "Write entire file (106 bytes)\n{}+ visible",
+        "+ \n".repeat(99)
+    )));
+    assert!(write.contains("100 + visible"));
+    let deletion = review(proposal(
+        "Replace one match\n- old\n  [remove matched text]",
+    ));
+    assert!(deletion.contains("1 - old\n    [remove matched text]"));
+    let mut read = proposal("Apply patch\n+ visible");
+    read.action = PermissionAction::Read;
+    for req in [
+        read,
+        proposal("Other format\n+ visible"),
+        proposal("Apply patch\nunexpected\n+ visible"),
+        proposal(&format!("Apply patch\n{}+ visible", "+ line\n".repeat(144))),
+    ] {
+        let text = review(req);
+        assert!(text.contains("+ visible"));
+        assert!(!text.contains("Relative lines"));
+    }
+}
+
+#[tokio::test]
+async fn relative_preview_reflow_needs_a_new_frame_before_deny() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let mut req = proposal(&format!(
+        "Replace one match\n{}+ final review marker",
+        "- detailed line\n".repeat(55)
+    ));
+    req.session_id = host.session_id;
+    let id = req.id;
+    host.state.present_permission(req);
+    assert!(draw(&mut host, 130, 22).contains("Relative lines"));
+    host_key_plain(&mut host, KeyCode::End).await;
+    assert!(draw(&mut host, 130, 22).contains("1 + final review marker"));
+    host.handle_terminal_event(Event::Resize(36, 16)).await;
+    assert!(answer(&mut host, 'y').is_empty());
+    let small = draw(&mut host, 36, 16);
+    assert!(small.contains("+ final review marker") && !small.contains("1 + final review marker"));
+    host.handle_terminal_event(Event::Resize(130, 22)).await;
+    assert!(answer(&mut host, 'a').is_empty());
+    assert!(draw(&mut host, 130, 22).contains("1 + final review marker"));
+    assert_eq!(
+        answer(&mut host, 'n'),
+        vec![Effect::AnswerPermission {
+            request_id: id,
+            decision: PermissionDecision::Deny,
+        }]
+    );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn ordinary_file_review_keeps_its_end_visible_after_switching_layout_and_resize() {
     let provider = MockAnthropic::start().await;

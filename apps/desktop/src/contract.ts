@@ -698,6 +698,9 @@ export interface WorktreeInfo {
 export interface WorktreeList {
   /** Single-use native inventory receipt. A path by itself never authorizes a checkout switch. */
   review_id?: string;
+  /** Separate one-use create review. A switch receipt cannot approve a
+   * checkout at a different commit or run a project's startup script. */
+  creation?: { id: string; head: string; branches: [string, string][]; startup: string };
   repo_root: string;
   repo_name: string;
   /** App-managed parent folder for new worktrees (`${data_dir}/worktrees/<repo-hash>`). */
@@ -3988,14 +3991,23 @@ export function restoreDraftCheckout(source: DraftCheckout, target: DraftCheckou
  * `base` is `null`/blank for the active checkout's HEAD or an existing local
  * branch name. Resolves with the new row and the one-shot startup script
  * outcome (the script runs server-side before this resolves; failures never
- * undo the worktree). Switch to it with `openWorkspace`.
+ * undo the worktree). Switch to it with a fresh `openWorktree` review.
  */
-export function createWorktree(
+export async function createWorktree(
   expectedWorkspace: string,
   name: string,
-  base: string | null = null,
+  base: string | null,
+  creationId: string,
+  commit: string,
 ): Promise<WorktreeCreateResult> {
-  return invoke<WorktreeCreateResult>('create_worktree', { expectedWorkspace, name, base });
+  if (!expectedWorkspace || !name || !validNativeTicket(creationId) || !validWorktreeCommit(commit)) {
+    throw Error('Review the base commit and startup script again before creating this worktree.');
+  }
+  return invoke<WorktreeCreateResult>('create_worktree', { expectedWorkspace, name, base, creationId, commit });
+}
+
+export function validWorktreeCommit(commit: unknown): commit is string {
+  return typeof commit === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) && !/^0+$/.test(commit);
 }
 
 /**

@@ -688,13 +688,18 @@ describe('pending project drafts', () => {
 describe('Git draft workspace commands', () => {
   const reviewId = 'aaaaaaaa-1111-4111-8111-111111111111';
   const createdReview = 'bbbbbbbb-1111-4111-8111-111111111111';
+  const creationId = 'cccccccc-1111-4111-8111-111111111111';
+  const head = 'a'.repeat(40);
+  const release = 'b'.repeat(40);
   const checkout = (name: string, current = false) => ({
-    name, path: '/work/' + name, is_main: current, is_current: current, head: 'abc',
+    name, path: '/work/' + name, is_main: current, is_current: current, head: current ? head : release,
     branch: current ? 'main' : 'truongcode/' + name, detached: false, prunable: false, locked: false,
   });
-  function inventory(): WorktreeList {
+  function inventory(branches = ['main', 'release']): WorktreeList {
     return {
-      review_id: reviewId, repo_root: alpha, repo_name: 'alpha', worktrees_dir: '/work', branches: ['main', 'release'],
+      review_id: reviewId, repo_root: alpha, repo_name: 'alpha', worktrees_dir: '/work', branches,
+      creation: { id: creationId, head, startup: 'echo configured',
+        branches: branches.map(name => [name, name === 'main' ? head : release]) },
       worktrees: [checkout('alpha', true), { ...checkout('missing'), prunable: true }, checkout('bravo')],
     };
   }
@@ -821,13 +826,77 @@ describe('Git draft workspace commands', () => {
     expect(optIn()?.checked).toBe(false);
     noWrites();
     await act(async () => create().click());
-    expect(calls('create_worktree')).toEqual([['create_worktree', { expectedWorkspace: alpha, name: 'ticket', base: 'release' }]]);
+    expect(calls('create_worktree')).toEqual([['create_worktree', {
+      expectedWorkspace: alpha, name: 'ticket', base: 'release', creationId, commit: release,
+    }]]);
     expect(calls('open_workspace')).toEqual([]);
     expect(calls('open_worktree')).toEqual([['open_worktree',
       { path: created.worktree.path, expectedWorkspace: alpha, reviewId: createdReview }]]);
     expect(input().value).toBe('');
     expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe('Alpha only');
     expect(draftOffer()).toBeNull();
+    expectNoSideEffects();
+  });
+
+  it.each(['missing', 'id', 'tip', 'startup', 'branch'])(
+    'keeps the name and base but blocks creation on a %s receipt mismatch', async reason => {
+      const host = git();
+      await mount();
+      await prepare();
+      const review = () => menu()?.querySelector('.worktree-create-review');
+      expect(create().getAttribute('aria-describedby')).toBe(review()?.id);
+      expect(review()?.querySelector('summary')?.textContent).toContain(release.slice(0, 12));
+      expect(review()?.querySelector('details > code')?.textContent).toBe(release);
+      expect(review()?.querySelector('pre')?.textContent).toBe('echo configured');
+      const next = inventory();
+      if (reason === 'missing') delete next.creation;
+      if (reason === 'id') next.creation!.id = 'bad';
+      if (reason === 'tip') next.creation!.head = release;
+      if (reason === 'startup') next.creation!.startup = 'PRIVATE_SCRIPT';
+      if (reason === 'branch') next.creation!.branches[1][0] = 'Release';
+      host.list.mockResolvedValueOnce(next);
+      await act(async () => menu()!.querySelector<HTMLButtonElement>('.worktree-menu-refresh')!.click());
+      expect((field('name') as HTMLInputElement).value).toBe('ticket');
+      expect((field('base') as HTMLSelectElement).value).toBe('release');
+      expect(review()).toBeNull();
+      expect(menu()?.textContent).not.toContain('PRIVATE_SCRIPT');
+      expect(create().disabled).toBe(true);
+      await act(async () => create().form!.requestSubmit(create()));
+      noWrites();
+    },
+  );
+
+  it('does not replay a failed create and requires a new deliberate click on a refreshed commit', async () => {
+    const host = git();
+    await mount();
+    await prepare();
+    const form = create().form!;
+    await act(async () => form.requestSubmit());
+    noWrites();
+    const before = host.list.mock.calls.length;
+    let fail!: (error: Error) => void;
+    host.create.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+    await act(async () => { create().click(); create().click(); });
+    expect(create().disabled).toBe(true);
+    expect(host.create).toHaveBeenCalledTimes(1);
+    await act(async () => fail(new Error('Review the commit again.')));
+    expect(host.list.mock.calls.length).toBe(before + 1);
+    expect(menu()?.textContent).toContain('Review the commit again.');
+    expect(create().disabled).toBe(true);
+    expect((field('name') as HTMLInputElement).value).toBe('ticket');
+    const next = inventory();
+    const commit = 'c'.repeat(40);
+    next.creation!.id = 'dddddddd-1111-4111-8111-111111111111';
+    next.creation!.branches[1][1] = commit;
+    host.list.mockResolvedValueOnce(next);
+    await act(async () => menu()!.querySelector<HTMLButtonElement>('.worktree-menu-refresh')!.click());
+    expect((field('base') as HTMLSelectElement).value).toBe('release');
+    expect(menu()?.querySelector('details > code')?.textContent).toBe(commit);
+    expect(host.create).toHaveBeenCalledTimes(1);
+    await act(async () => create().click());
+    expect(calls('create_worktree')[1]).toEqual(['create_worktree', {
+      expectedWorkspace: alpha, name: 'ticket', base: 'release', creationId: next.creation!.id, commit,
+    }]);
     expectNoSideEffects();
   });
 
@@ -1097,6 +1166,181 @@ describe('Git draft workspace commands', () => {
     }
 
     const fresh = { repo_root: alpha, project_id: first.project_id, create: true as const };
+    const preset = () => container.querySelector<HTMLElement>('[data-worktree-preset]');
+    const keep = () => menu()!.querySelector<HTMLButtonElement>('.worktree-menu-keep')!;
+    const review = () => click('[data-worktree-preset] .button');
+    async function keepChoice() {
+      const host = checked();
+      await mount();
+      await type(plain);
+      await prepare();
+      expect(optIn()?.checked).toBe(false);
+      await act(async () => optIn()!.click());
+      expect(host.identify).not.toHaveBeenCalled();
+      expect(keep().disabled).toBe(false);
+      await act(async () => keep().click());
+      expect(menu()).toBeNull();
+      expect(preset()?.textContent).toContain('ticket from release');
+      expect(preset()?.textContent).toContain('Send still uses the current checkout.');
+      expect(host.identify).toHaveBeenCalledExactlyOnceWith(alpha);
+      expect(host.recall).not.toHaveBeenCalled();
+      expect(input().value).toBe(plain);
+      expect(checkoutChoices()).toEqual([]);
+      expect(JSON.stringify(localStorage)).not.toMatch(/ticket|release|echo configured/);
+      noImplicitActions();
+      return host;
+    }
+
+    it('keeps one draft choice through typing and prefills only on a fresh explicit review', async () => {
+      const host = await keepChoice();
+      await type('Updated draft');
+      const callsBefore = host.list.mock.calls.length;
+      await review();
+      expect(host.list).toHaveBeenCalledTimes(callsBefore + 1);
+      expect(host.identify).toHaveBeenCalledTimes(2);
+      expect(menu()?.textContent).toContain('Review worktree');
+      expect((field('name') as HTMLInputElement).value).toBe('ticket');
+      expect((field('base') as HTMLSelectElement).value).toBe('release');
+      expect(document.activeElement).toBe(field('name'));
+      expect(optIn()?.checked).toBe(false);
+      expect(await key({ key: 'Enter' })).toBe(true);
+      expect(input().value).toBe('Updated draft');
+      noImplicitActions();
+      const next = inventory();
+      host.create.mockImplementationOnce(async () => {
+        next.worktrees.push(created.worktree);
+        next.review_id = createdReview;
+        host.list.mockResolvedValue(next);
+        return created;
+      });
+      await act(async () => create().click());
+      expect(calls('create_worktree')).toEqual([['create_worktree', {
+        expectedWorkspace: alpha, name: 'ticket', base: 'release', creationId, commit: release,
+      }]]);
+      expect(calls('open_worktree')).toEqual([['open_worktree',
+        { path: created.worktree.path, expectedWorkspace: alpha, reviewId: createdReview }]]);
+      expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe('Updated draft');
+      expect(input().value).toBe('');
+      expect(draftOffer()).toBeNull();
+      expect(preset()).toBeNull();
+      expectNoSideEffects();
+    });
+
+    it.each(['owner', 'config', 'script', 'inventory', 'tip', 'branch', 'directory', 'conflict', 'taken'])(
+      'retires an unavailable or changed worktree choice on review of %s', async reason => {
+        const host = await keepChoice();
+        const list = inventory();
+        if (reason === 'owner') host.identify.mockResolvedValueOnce({ ...first, project_id: '9-7', checkout_id: '9-7' });
+        if (reason === 'config') host.settings.mockResolvedValueOnce({ startup: 'echo configured', config_path: '/other/opencode.toml' });
+        if (reason === 'script') host.settings.mockResolvedValueOnce({ startup: 'PRIVATE_SCRIPT', config_path: alpha + '/opencode.toml' });
+        if (reason === 'tip') list.worktrees[0].head = 'new head';
+        if (reason === 'branch') list.branches = ['main'];
+        if (reason === 'directory') list.worktrees_dir = '/elsewhere';
+        if (reason === 'conflict') list.worktrees.push(created.worktree);
+        if (reason === 'taken') list.branches.push('TruongCode/Ticket');
+        if (reason === 'inventory') host.list.mockRejectedValueOnce(new Error('Unavailable'));
+        else host.list.mockResolvedValueOnce(list);
+        await review();
+        expect(menu()).toBeNull();
+        expect(preset()).toBeNull();
+        expect(container.textContent).not.toContain('PRIVATE_SCRIPT');
+        expect(input().value).toBe(plain);
+        expect(host.recall).not.toHaveBeenCalled();
+        noImplicitActions();
+      },
+    );
+
+    it.each(['edit', 'blur', 'permission', 'dismiss', 'remount', 'escape', 'reopen'])(
+      'never opens the preset after an interruption by %s', async reason => {
+        const host = await keepChoice();
+        let finish!: (value: DraftCheckout) => void;
+        host.identify.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+        await review();
+        expect(preset()?.textContent).toContain('Checking');
+        if (reason === 'edit') await type('Edited while waiting');
+        if (reason === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
+        if (reason === 'dismiss') await click('[aria-label="Forget worktree choice"]');
+        if (reason === 'escape') await key({ key: 'Escape' }, preset()!.querySelector('.button')!);
+        if (reason === 'reopen') await key(branch, input());
+        if (reason === 'permission') await act(async () => {
+          bridge.agent!({ payload: { type: 'permission_requested', request: {
+            id: 'notice', session_id: SESSION_ID, action: 'read', target: 'Review first',
+          } } });
+        });
+        if (reason === 'remount') {
+          await act(async () => root.unmount());
+          root = createRoot(container);
+          await mount();
+        }
+        await act(async () => finish(first));
+        expect(preset()).toBeNull();
+        if (reason === 'reopen') {
+          expect((field('name') as HTMLInputElement).value).toBe('');
+          expect((field('base') as HTMLSelectElement).value).toBe('');
+        } else expect(menu()).toBeNull();
+        expect(input().value).toBe(reason === 'edit' ? 'Edited while waiting' : plain);
+        noImplicitActions();
+      },
+    );
+
+    it('expires the old approval without discarding the reviewed form or automatically creating', async () => {
+      const host = await keepChoice();
+      await review();
+      const next = inventory();
+      next.creation!.id = 'dddddddd-1111-4111-8111-111111111111';
+      next.creation!.branches[1][1] = 'e'.repeat(40);
+      host.list.mockResolvedValueOnce(next);
+      const later = Date.now() + 16 * 60_000;
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(later);
+      try {
+        await act(async () => create().click());
+        expect(menu()?.textContent).toContain('Check the refreshed commit');
+        expect(menu()?.querySelector('details > code')?.textContent).toBe('e'.repeat(40));
+        expect((field('name') as HTMLInputElement).value).toBe('ticket');
+        expect((field('base') as HTMLSelectElement).value).toBe('release');
+        expect(create().disabled).toBe(false);
+        noImplicitActions();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('drops the kept form before an ordinary send and keeps this checkout active', async () => {
+      await keepChoice();
+      await enter();
+      expect(preset()).toBeNull();
+      expect(menu()).toBeNull();
+      expect(calls('send_prompt')).toHaveLength(1);
+      expect(calls('create_worktree')).toEqual([]);
+      expect(calls('open_worktree')).toEqual([]);
+      expect(displayed.workspace_path).toBe(alpha);
+    });
+
+    it('keeps HEAD for an empty draft, allows edits and forgets the choice when the picker closes', async () => {
+      checked();
+      await mount();
+      await key(branch, input());
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field('name'), 'ticket');
+        field('name').dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => keep().click());
+      expect(preset()?.textContent).toContain('current HEAD');
+      await review();
+      expect(menu()?.textContent).toContain('Review worktree');
+      expect(optIn()).toBeNull();
+      await act(async () => {
+        (field('base') as HTMLSelectElement).value = 'release';
+        field('base').dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(menu()?.textContent).toContain('New worktree');
+      expect(menu()?.textContent).toContain('from release');
+      await key({ key: 'Escape' });
+      expect(menu()).toBeNull();
+      expect(preset()).toBeNull();
+      expect(checkoutChoices()).toEqual([]);
+      noImplicitActions();
+    });
     const frame = () => act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
     const choose = async (label: string) => {
       const buttons = container.querySelectorAll<HTMLElement>('[data-checkout-preference] button');
@@ -1562,14 +1806,60 @@ describe('Git draft workspace commands', () => {
     expect(submit().disabled).toBe(false);
     await act(async () => submit().click());
     expect(calls('create_worktree')).toEqual([['create_worktree', {
-      expectedWorkspace: alpha, name: 'ticket', base: 'release',
+      expectedWorkspace: alpha, name: 'ticket', base: 'release', creationId, commit: release,
     }]]);
     expect(calls('open_workspace')).toEqual([]);
     expect(calls('open_worktree')).toEqual([]);
   });
 
+  it('blocks unsaved startup edits, then requires review of the saved script with the same branch draft', async () => {
+    const host = git();
+    const startup = 'echo "<strong>sample</strong>"\necho 比較';
+    const saved = { startup, config_path: alpha + '/opencode.toml' };
+    const next = inventory();
+    next.creation!.id = 'dddddddd-1111-4111-8111-111111111111';
+    next.creation!.startup = startup;
+    const app = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd !== 'set_worktree_startup') return app(cmd, args);
+      host.list.mockResolvedValueOnce(next);
+      host.settings.mockResolvedValueOnce(saved);
+      return saved;
+    });
+    await mount();
+    await openSettings();
+    const name = container.querySelector<HTMLInputElement>('[name="worktree-name"]')!;
+    const select = container.querySelector<HTMLSelectElement>('[name="worktree-base"]')!;
+    const editor = container.querySelector<HTMLTextAreaElement>('[aria-label="Startup script"]')!;
+    const submit = () => container.querySelector<HTMLButtonElement>('.settings-worktree-create-button')!;
+    act(() => {
+      setFieldValue(name, 'ticket', 6);
+      select.value = 'release';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      setFieldValue(editor, startup, startup.length);
+    });
+    expect(submit().disabled).toBe(true);
+    expect(container.querySelector('.worktree-create-review')).toBeNull();
+    const before = host.list.mock.calls.length;
+    await click('[data-worktree-startup-save]');
+    expect(calls('set_worktree_startup')).toEqual([['set_worktree_startup', { script: startup }]]);
+    expect(host.list.mock.calls.length).toBe(before + 1);
+    expect(name.value).toBe('ticket');
+    expect(select.value).toBe('release');
+    const preview = container.querySelector('.worktree-create-review pre');
+    expect(preview?.textContent).toBe(startup);
+    expect(preview?.children).toHaveLength(0);
+    expect(submit().disabled).toBe(false);
+    expect(host.create).not.toHaveBeenCalled();
+    await act(async () => submit().click());
+    expect(calls('create_worktree')).toEqual([['create_worktree', {
+      expectedWorkspace: alpha, name: 'ticket', base: 'release', creationId: next.creation!.id, commit: release,
+    }]]);
+    expect(calls('open_worktree')).toEqual([]);
+  });
+
   it('filters long branch lists in the menu and preserves the current selection on Escape', async () => {
-    git({ ...inventory(), branches: ['main', ...Array.from({ length: 95 }, (_, i) => 'feature/test-' + i)] });
+    git(inventory(['main', ...Array.from({ length: 95 }, (_, i) => 'feature/test-' + i)]));
     await mount();
     await key(branch, input());
     const filter = menu()!.querySelector<HTMLInputElement>('[aria-label="Filter base branches"]')!;

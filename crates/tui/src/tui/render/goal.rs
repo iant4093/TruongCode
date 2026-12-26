@@ -3,18 +3,62 @@ use super::{centered_rect, modal_block, render_text_block, Frame, Line, Paragrap
 use crate::tui::{
     aside::Paint,
     goal::{Menu, Phase},
+    markdown::{sanitize, wrap_ranges, WrapMode},
 };
 use serde_json::json;
 
-pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
+// Status is ordinary multiline text. Approval and removal also show
+// the exact escapes and delimiters, including any literal backslashes.
+// Break at real newlines only, never the two ordinary characters "\n".
+fn objective_rows(value: &str, columns: usize, style: Style, exact: bool) -> Vec<Line<'static>> {
+    let mut rows = Vec::new();
+    let mut lines = value.split('\n').peekable();
+    while let Some(raw) = lines.next() {
+        let line = if exact {
+            let encoded = json!(raw).to_string();
+            let start = usize::from(!rows.is_empty());
+            if lines.peek().is_some() {
+                format!("{}\\n", &encoded[start..encoded.len() - 1])
+            } else {
+                encoded[start..].to_owned()
+            }
+        } else {
+            sanitize(raw)
+        };
+        let ranges = wrap_ranges(&line, columns, WrapMode::Word);
+        if ranges.len() == 1 {
+            rows.push(Line::styled(line, style));
+        } else {
+            rows.extend(
+                ranges
+                    .into_iter()
+                    .map(|range| Line::styled(line[range].to_owned(), style)),
+            );
+        }
+    }
+    rows
+}
+
+pub(super) fn draw(frame: &mut Frame, menu: &Menu, mouse: bool) -> Paint {
     let area = frame.area();
     let width = area.width.saturating_sub(2).min(94);
-    let height = area.height.saturating_sub(2);
+    let status_page = matches!(menu.phase, Phase::Status);
+    let height = if status_page {
+        // Leave some margin around a read-only status card. A 24-row
+        // terminal has ten body rows. Paid reviews get all available rows.
+        let body = (area.height.saturating_mul(3) / 5)
+            .min(area.height.saturating_sub(area.height.div_ceil(4) + 8))
+            .max(3);
+        (body + 4).min(area.height.saturating_sub(2))
+    } else {
+        area.height.saturating_sub(2)
+    };
     let theme = Theme::default();
     let accent = Style::new().fg(theme.accent);
     let warning = Style::new().fg(theme.warning);
     let text = Style::new().fg(theme.text);
-    if width < 50 || height < 10 {
+    let (min_width, min_height) = if status_page { (30, 7) } else { (50, 10) };
+    if width < min_width || height < min_height {
         frame.render_widget(
             Paragraph::new("Resize for /goal · Esc Close").style(warning),
             area,
@@ -34,8 +78,11 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
             let complete = menu.status.as_ref().is_some_and(|s| s.complete);
             if clearing {
                 lines.extend(block_text("Remove the saved goal from this chat? Previous prompts, replies and usage stay in history.",warning));
+                lines.extend(block_text("Objective", accent));
             }
             if let Some(status) = &menu.status {
+                lines.extend(objective_rows(&status.objective, columns, text, clearing));
+                lines.push(Line::default());
                 lines.extend(block_text(
                     &format!("{} checks · {} stalls", status.rounds, status.stalls),
                     accent,
@@ -43,9 +90,6 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
                 if !active && !status.reason.is_empty() {
                     lines.extend(block_text(&status.reason, text));
                 }
-                lines.push(Line::default());
-                lines.extend(block_text("Objective", accent));
-                lines.extend(block_text(&json!(status.objective).to_string(), text));
             } else {
                 lines.extend(block_text("Current goal details are unavailable.", text));
             }
@@ -55,6 +99,8 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
                 ("Goal running · /goal", "P Pause · Esc Close")
             } else if complete {
                 ("Goal complete · /goal", "N New · C Clear · Esc Close")
+            } else if columns < 38 {
+                ("Goal paused · /goal", "R Resume · N New · C Clear")
             } else {
                 (
                     "Goal paused · /goal",
@@ -90,7 +136,7 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
             lines.extend(block_text("Tools use the usual permissions. The objective is saved in this chat.\nNo scheduling or automatic resume.\nEach resume needs a new approval and starts a fresh budget.",text));
             lines.push(Line::default());
             lines.extend(block_text("Exact objective to send", accent));
-            lines.extend(block_text(&json!(review.objective()).to_string(), text));
+            lines.extend(objective_rows(review.objective(), columns, text, true));
             (
                 if *resume {
                     "Resume goal · review"
@@ -102,13 +148,15 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
         }
     };
 
-    let mut paint = if (width, height) == (menu.paint.width, menu.paint.height) {
+    // Bind each contiguous review to the actual screen. The dialog's
+    // capped width alone cannot distinguish two wide terminal sizes.
+    let mut paint = if (area.width, area.height) == (menu.paint.width, menu.paint.height) {
         menu.paint
     } else {
         Paint::default()
     };
-    paint.width = width;
-    paint.height = height;
+    paint.width = area.width;
+    paint.height = area.height;
     paint.max = lines.len().saturating_sub(rows);
     paint.page = rows.saturating_sub(1).max(1);
     paint.offset = cursor
@@ -127,7 +175,12 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
     paint.complete = paint.visible && paint.reviewed >= count;
     let details = match menu.phase {
         Phase::Edit => menu.error.unwrap_or("Shift+Enter New line · Ctrl+U Clear"),
-        Phase::Status if paint.max > 0 => "PgUp/PgDn Scroll",
+        Phase::Status if paint.max > 0 && columns >= 44 && mouse => {
+            "↑↓ j/k · PgUp/PgDn · Home/End · Wheel"
+        }
+        Phase::Status if paint.max > 0 && columns >= 38 => "↑↓ j/k · PgUp/PgDn · Home/End",
+        Phase::Status if paint.max > 0 => "↑↓ j/k · PgUp/PgDn · Esc",
+        Phase::Status if columns < 38 => "Esc Close",
         Phase::Status => "",
         _ if !paint.visible => "Resize to review",
         _ if paint.offset > paint.reviewed => "Home to review skipped lines",
@@ -145,4 +198,28 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
     frame.render_widget(block, rect);
     frame.render_widget(Paragraph::new(page), inner);
     paint
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goal_wrapping_preserves_graphemes_indent_empty_lines_and_exact_escapes() {
+        let value = "  Check e\u{301}💡🙂字  \n\n\"Use \\\\n\"\\n\n";
+        for exact in [false, true] {
+            let rows = objective_rows(value, 7, Style::new(), exact);
+            assert!(rows.iter().all(|line| line.width() <= 7));
+            assert!(rows
+                .iter()
+                .all(|line| !line.to_string().starts_with('\u{301}')));
+            let reconstructed = rows.iter().map(ToString::to_string).collect::<String>();
+            if exact {
+                assert_eq!(reconstructed, json!(value).to_string());
+            } else {
+                assert_eq!(reconstructed, value.replace('\n', ""));
+                assert_eq!(rows.iter().filter(|line| line.width() == 0).count(), 2);
+            }
+        }
+    }
 }

@@ -19,6 +19,34 @@ const SECTIONS: usize = 128;
 const LINE_BYTES: usize = 4096;
 
 impl Menu {
+    pub(super) fn latest_prompt(transcript: &[TranscriptEntry]) -> Option<usize> {
+        transcript
+            .iter()
+            .enumerate()
+            .rev()
+            .take(SCAN)
+            .find_map(|(index, entry)| {
+                matches!(entry, TranscriptEntry::User { text }
+                if !opencode_core::agent::starts_with_background_result(text))
+                .then_some(index)
+            })
+    }
+
+    pub(in crate::tui) fn review_rows<'a>(
+        &self,
+        transcript: &'a [TranscriptEntry],
+    ) -> &'a [TranscriptEntry] {
+        if self.last_turn {
+            // A partial Mini history may contain tools but no user prompt.
+            // Never silently fall back to the entire chat.
+            self.turn_start
+                .and_then(|index| transcript.get(index + 1..))
+                .unwrap_or_default()
+        } else {
+            transcript
+        }
+    }
+
     pub(in crate::tui) fn saved_keys(
         transcript: &[TranscriptEntry],
     ) -> impl Iterator<Item = &SavedChangeKey> {
@@ -38,7 +66,11 @@ impl Menu {
         saved: &[SavedToolChange],
     ) {
         let entries = &transcript[transcript.len().saturating_sub(SCAN)..];
-        self.limited = transcript.len() > entries.len();
+        let scoped = self.review_rows(transcript);
+        self.limited = scoped.len() > entries.len()
+            || (self.last_turn && self.turn_start.is_none() && transcript.len() >= SCAN);
+        // Keep ambiguity checks across the entire visible window. Selecting
+        // a smaller period must never make a duplicate call ID trustworthy.
         let mut counts = HashMap::new();
         for entry in entries {
             if let TranscriptEntry::Tool(card) = entry {
@@ -51,7 +83,7 @@ impl Menu {
         }
         let mut bytes = BYTES;
         let mut lines = LINES;
-        for entry in entries.iter().rev() {
+        for entry in scoped.iter().rev().take(SCAN) {
             let TranscriptEntry::Tool(card) = entry else {
                 continue;
             };

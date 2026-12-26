@@ -16,6 +16,7 @@ use std::{
 };
 
 pub(super) mod browse;
+pub(super) mod create;
 mod remove;
 pub use remove::{review_worktree_remove, ReviewedWorktreeRemove};
 
@@ -548,6 +549,18 @@ impl ReviewedWorktreeCreate {
         self,
         still_allowed: impl Fn() -> bool,
     ) -> Result<ManagedWorktree, WorktreeError> {
+        let commit = self.scope.head.clone();
+        self.create_at(&commit, still_allowed)
+            .map(|(entry, _, _)| entry)
+    }
+
+    // Only a checked, exact commit may cross into Git. The desktop also
+    // keeps both destination handles until its separate setup review ends.
+    fn create_at(
+        self,
+        selected: &str,
+        still_allowed: impl Fn() -> bool,
+    ) -> Result<(ManagedWorktree, Pin, Pin), WorktreeError> {
         if self != review_worktree_create(&self.scope.active, &self.scope.data, &self.name)?
             || !still_allowed()
         {
@@ -591,7 +604,7 @@ impl ReviewedWorktreeCreate {
                 &self.branch,
                 "--",
                 &self.destination,
-                &self.scope.head,
+                selected,
             ],
             0,
         )?;
@@ -606,11 +619,11 @@ impl ReviewedWorktreeCreate {
         {
             return Err(unsafe_review());
         }
-        let (entry, _, _) = after.verify(row, self.name)?;
-        if entry.head != self.scope.head || entry.is_current || entry.locked {
+        let (entry, directory, admin) = after.verify(row, self.name)?;
+        if entry.head != selected || entry.is_current || entry.locked {
             return Err(unsafe_review());
         }
-        Ok(entry)
+        Ok((entry, directory, admin))
     }
 }
 
@@ -625,7 +638,10 @@ pub fn review_worktree_create(
     if name != name.trim() {
         return Err(WorktreeError::NameInvalid);
     }
-    let mut scope = Scope::capture(workspace, data_dir)?;
+    prepare_create(Scope::capture(workspace, data_dir)?, name)
+}
+
+fn prepare_create(mut scope: Scope, name: &str) -> Result<ReviewedWorktreeCreate, WorktreeError> {
     let branch = worktree_branch_name(name);
     let destination = scope.base.join(name);
     if scope.rows.iter().any(|r| Path::new(&r.path) == destination) {

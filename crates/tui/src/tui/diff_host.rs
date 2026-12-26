@@ -2,6 +2,12 @@
 use super::{excerpt_host::reference_protection, Host, NoticeKind, Overlay, Uuid};
 
 impl Host {
+    pub(super) fn refresh_turn_diff(&mut self) {
+        if let Some(ticket) = self.state.refresh_turn_ticket() {
+            self.open_diff(ticket);
+        }
+    }
+
     pub(super) fn open_diff(&mut self, ticket: Uuid) {
         if !matches!(&self.state.overlay,Overlay::Diff(menu) if menu.pending == Some(ticket)) {
             return;
@@ -32,7 +38,11 @@ impl Host {
         {
             return self.open_git_diff(ticket, source, protected);
         }
-        let mut keys = crate::tui::state::diff::Menu::saved_keys(&self.state.transcript).peekable();
+        let Some(menu) = self.state.displayed_diff() else {
+            return;
+        };
+        let rows = menu.review_rows(&self.state.transcript);
+        let mut keys = crate::tui::state::diff::Menu::saved_keys(rows).peekable();
         let saved = if keys.peek().is_some() && self.primary_route_current() {
             self.runtime.review_saved_changes(&owner, keys)
         } else {

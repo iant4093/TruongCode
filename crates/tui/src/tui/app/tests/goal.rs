@@ -580,3 +580,5 @@ async fn goal_receipt_is_required_to_consume_the_exact_unchanged_draft() {
         provider.shutdown();
     }
 }
+
+mod scroll;

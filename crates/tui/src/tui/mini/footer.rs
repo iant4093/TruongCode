@@ -255,6 +255,10 @@ impl Preview {
             " Waiting for the final result"
         } else if let Some(hint) = state.steer_hint().filter(|_| settled) {
             hint
+        } else if settled && state.goal_badge().is_some() {
+            // This surface goes into the terminal's normal history. The
+            // status, objective and pause reason belong in the private UI.
+            " /goal for details   Type to edit"
         } else if compact {
             const FULL: &str = " Scrollback on   Type to edit   F1 help   Ctrl+L clear";
             if room >= FULL.len() {

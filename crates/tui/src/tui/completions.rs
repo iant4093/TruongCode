@@ -489,7 +489,7 @@ impl BuiltinCommand {
             BuiltinCommand::Jobs => "Inspect or stop this chat's background shells",
             BuiltinCommand::Terminal => "New terminal · list, hide, close, 1-4 or shell name",
             BuiltinCommand::Workers => "Browse this chat's active and inactive workers",
-            BuiltinCommand::Diff => "Chat edits · /diff worktree or /diff branch for Git",
+            BuiltinCommand::Diff => "Chat edits · /diff turn · /diff worktree · /diff branch",
             BuiltinCommand::Todos => "Review tasks and progress in this chat",
             BuiltinCommand::Handoffs => "Review terminal chat actions across all projects",
             BuiltinCommand::Update => "Check for a signed CLI update",

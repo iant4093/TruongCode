@@ -15,18 +15,23 @@ import { setFieldValue } from '../lib/fieldEdit';
 const REPO_ROOT = '/work/truongcode';
 const CONFIG_PATH = '/work/truongcode/opencode.toml';
 
-function repoList(): WorktreeList {
+function repoList(branches = ['main'], startup = ''): WorktreeList {
+  const head = '0123456789abcdef0123456789abcdef01234567';
   return {
     repo_root: REPO_ROOT,
     repo_name: 'truongcode',
     worktrees_dir: '/data/opencode-rs/worktrees/repo-hash',
-    branches: ['main'],
+    branches,
+    creation: {
+      id: '11111111-1111-4111-8111-111111111111', head, startup,
+      branches: branches.map(name => [name, head]),
+    },
     worktrees: [
       {
         name: 'truongcode',
         path: REPO_ROOT,
         branch: 'main',
-        head: '0123456789abcdef0123456789abcdef01234567',
+        head,
         is_main: true,
         is_current: true,
         detached: false,
@@ -58,7 +63,7 @@ function report(result: WorktreeStartupResult): WorktreeStartupReport {
 
 function baseProps(overrides: Partial<WorktreesPanelProps> = {}): WorktreesPanelProps {
   return {
-    worktrees: repoList(),
+    worktrees: repoList(['main'], overrides.startup?.startup),
     loading: false,
     error: null,
     busy: null,
@@ -136,7 +141,7 @@ describe('WorktreesPanel — T48 startup script', () => {
     expect(nameField().value).toBe('work');
     expect(submit().disabled).toBe(false);
 
-    rerender({ onCreate, worktrees: { ...repoList(), branches: ['next'] } });
+    rerender({ onCreate, worktrees: repoList(['next']) });
     expect(baseField().value).toBe('main');
     expect(baseField().selectedOptions[0]?.disabled).toBe(true);
     expect(baseField().getAttribute('aria-invalid')).toBe('true');
@@ -162,7 +167,7 @@ describe('WorktreesPanel — T48 startup script', () => {
     render({ onCreate });
     act(() => setFieldValue(nameField(), 'fix', 3));
     selectBase('main');
-    rerender({ onCreate, worktrees: { ...repoList(), branches: [] } });
+    rerender({ onCreate, worktrees: repoList([]) });
     expect(submit().disabled).toBe(true);
     selectBase('');
     expect(submit().disabled).toBe(false);
@@ -190,7 +195,7 @@ describe('WorktreesPanel — T48 startup script', () => {
   it('finds a late local branch by substring without choosing it or creating from a filter', async () => {
     const branches = Array.from({ length: 140 }, (_, i) => 'feature/area-' + i);
     const onCreate = vi.fn(async () => true);
-    render({ onCreate, worktrees: { ...repoList(), branches } });
+    render({ onCreate, worktrees: repoList(branches) });
     act(() => setFieldValue(nameField(), 'test', 4));
     const filter = container.querySelector<HTMLInputElement>('[aria-label="Filter base branches"]')!;
     expect(filter.getAttribute('aria-controls')).toBe(baseField().id);

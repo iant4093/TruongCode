@@ -11,6 +11,7 @@ import type {
   WorktreeStartupResult,
   WorktreeStartupStatus,
 } from '../contract';
+import { validNativeTicket, validWorktreeCommit } from '../contract';
 import { normalizeProjectPath } from './projects';
 
 export type WorktreePickerTarget = 'name' | 'location' | 'branch' | 'create';
@@ -34,6 +35,69 @@ export function worktreeSettingsMatch(list: WorktreeList, settings: WorktreeSett
   const root = normalizeProjectPath(list.repo_root);
   return !!root && typeof settings.startup === 'string' &&
     normalizeProjectPath(settings.config_path) === root.replace(/\/$/, '') + '/opencode.toml';
+}
+
+export interface WorktreeCreation {
+  id: string;
+  commit: string;
+  startup: string;
+}
+
+/** Only approve what can be shown verbatim. Resolve the exact local branch
+ * from the same inventory, never substitute the current HEAD on failure. */
+export function worktreeCreation(
+  list: WorktreeList | null, settings: WorktreeSettings | null, base: string,
+): WorktreeCreation | undefined {
+  const receipt = list?.creation;
+  if (!list || !Array.isArray(list.branches) || !Array.isArray(list.worktrees) ||
+      !receipt || !validNativeTicket(receipt.id) || !validWorktreeCommit(receipt.head) ||
+      !settings || !worktreeSettingsMatch(list, settings) || receipt.startup !== settings.startup ||
+      validateWorktreeStartup(receipt.startup) || /[\p{Cf}\p{Cs}\u2028\u2029]/u.test(receipt.startup) ||
+      !Array.isArray(receipt.branches) || receipt.branches.length > 4096 ||
+      receipt.branches.length !== list.branches.length || base === 'HEAD' ||
+      base.startsWith('-') || /[\s\p{C}]/u.test(base)) return;
+  const current = list.worktrees.filter(row => row.is_current);
+  if (current.length !== 1 || current[0].prunable || current[0].head !== receipt.head) return;
+  const seen = new Set<string>();
+  let commit = base ? undefined : receipt.head;
+  for (const [i, pair] of receipt.branches.entries()) {
+    if (!Array.isArray(pair) || pair.length !== 2) return;
+    const [name, tip] = pair;
+    if (!name || typeof name !== 'string' || name !== list.branches[i] || seen.has(name) ||
+        !validWorktreeCommit(tip) || tip.length !== receipt.head.length ||
+        (name === current[0].branch && tip !== receipt.head)) return;
+    seen.add(name);
+    if (name === base) commit = tip;
+  }
+  if (commit) return { id: receipt.id, commit, startup: receipt.startup };
+}
+
+/** Relisting identical choices may return the same id. Do not reset its
+ * age or reuse a submitted id, including when the host call threw. Native
+ * remains authoritative for expiry, owner and filesystem changes. */
+export class WorktreeCreationReviews {
+  private readonly seen = new Map<string, number>();
+
+  receive(list: WorktreeList, now = Date.now()): WorktreeList {
+    const id = list?.creation?.id;
+    if (!validNativeTicket(id)) return list;
+    if (!this.seen.has(id)) {
+      if (this.seen.size >= 64) this.seen.delete(this.seen.keys().next().value!);
+      this.seen.set(id, now);
+    }
+    return this.available(id, now) ? list : { ...list, creation: undefined };
+  }
+
+  private available(id: string, now: number) {
+    const start = this.seen.get(id);
+    return start !== undefined && start >= 0 && now >= start && now - start < 15 * 60_000;
+  }
+
+  consume(id: string, now = Date.now()) {
+    if (!this.available(id, now)) return false;
+    this.seen.set(id, -1);
+    return true;
+  }
 }
 
 /** Largest accepted worktree name (mirrors the Rust host). */

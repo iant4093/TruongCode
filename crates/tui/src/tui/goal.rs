@@ -6,8 +6,11 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use opencode_core::{agent::MAX_GOAL_OBJECTIVE, AgentMode};
+use ratatui::layout::{Rect, Size};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -85,9 +88,37 @@ impl fmt::Debug for Run {
     }
 }
 
+/// An idle badge identifies one saved revision. A running badge belongs
+/// to a foreground job, whose progress may change between paints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Badge {
+    Paused(Uuid),
+    Running(u64),
+}
+
+impl Badge {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Paused(_) => "◎ goal paused",
+            Self::Running(_) => "◎ goal running",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Hint {
+    pub screen: Size,
+    pub hit: Rect,
+    session: Uuid,
+    badge: Badge,
+    epoch: u64,
+    pressed: Option<(u16, u16)>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
     Open,
+    Inspect(Badge),
     Review,
     Resume,
     Clear,
@@ -141,14 +172,20 @@ impl Menu {
         self.pending = None;
     }
 
+    pub(super) fn check_screen(&mut self, size: Size) {
+        if (self.paint.width, self.paint.height) != (size.width, size.height) {
+            self.invalidate();
+        }
+    }
+
     pub(super) fn scroll(&mut self, code: KeyCode) {
-        if matches!(self.phase, Phase::Edit) {
+        if self.pending.is_some() || matches!(self.phase, Phase::Edit) {
             return;
         }
         let p = &mut self.paint;
         let next = match code {
-            KeyCode::Up => p.offset.saturating_sub(1),
-            KeyCode::Down => p.offset.saturating_add(1),
+            KeyCode::Up | KeyCode::Char('k') => p.offset.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => p.offset.saturating_add(1),
             KeyCode::PageUp => p.offset.saturating_sub(p.page),
             KeyCode::PageDown | KeyCode::Char(' ') => p.offset.saturating_add(p.page),
             KeyCode::Home => 0,
@@ -242,6 +279,82 @@ impl AppState {
                         .is_some_and(|id| !self.followups.running(id)))
     }
 
+    pub(super) fn goal_badge(&self) -> Option<Badge> {
+        if self.goal_run.is_none() && self.paused_goal.is_none()
+            || !self.overlay.is_none()
+            || !self.goal_available()
+            || self.leader_pending()
+            || self.can_close_shell_review()
+            || self.quit_armed
+            || self.status_location().is_some()
+            || self.restored_review().is_some()
+            || self.has_fast_prefix()
+        {
+            return None;
+        }
+        if let Some(run) = &self.goal_run {
+            return Some(Badge::Running(run.job));
+        }
+        let (session, revision) = self.paused_goal?;
+        (self.session_id == Some(session)).then_some(Badge::Paused(revision))
+    }
+
+    pub(super) fn paint_goal_hint(
+        &self,
+        hit: Rect,
+        screen: Size,
+        prior: Option<Hint>,
+    ) -> Option<Hint> {
+        if !self.view.mouse_capture
+            || self.selection.active()
+            || self.directory_blurred
+            || self.terminals.focused()
+        {
+            return None;
+        }
+        let mut hint = Hint {
+            hit,
+            screen,
+            session: self.session_id?,
+            badge: self.goal_badge()?,
+            epoch: self.transcript_epoch,
+            pressed: None,
+        };
+        hint.pressed = prior.and_then(|mut old| {
+            let pressed = old.pressed.take();
+            (old == hint).then_some(pressed).flatten()
+        });
+        Some(hint)
+    }
+
+    pub(super) fn goal_click(&mut self, mut hint: Hint, mouse: MouseEvent) -> Option<Vec<Effect>> {
+        let point = (mouse.column, mouse.row);
+        let pressed = hint.pressed.take();
+        if self.paint_goal_hint(hint.hit, hint.screen, None) != Some(hint) {
+            return None;
+        }
+        if mouse.kind == MouseEventKind::Moved {
+            // A hover need not cause a fresh frame. Disarm the press
+            // while retaining this painted target for a new click.
+            self.goal_hint = Some(hint);
+            return None;
+        }
+        if !mouse.modifiers.is_empty() || !hint.hit.contains(point.into()) {
+            return None;
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                hint.pressed = Some(point);
+                self.goal_hint = Some(hint);
+                Some(Vec::new())
+            }
+            MouseEventKind::Up(MouseButton::Left) if pressed == Some(point) => {
+                Some(self.open_goal(false, Action::Inspect(hint.badge)))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn consume_goal_slash(&mut self, source: Option<Uuid>) {
         if source.is_some() && self.composer.goal_id() == source {
             self.composer.clear();
@@ -258,6 +371,10 @@ impl AppState {
     }
 
     pub(super) fn request_goal(&mut self, slash: bool) -> Vec<Effect> {
+        self.open_goal(slash, Action::Open)
+    }
+
+    fn open_goal(&mut self, slash: bool, mut action: Action) -> Vec<Effect> {
         self.suppress_repeat = true;
         if self.overlay.is_modal() {
             return Vec::new();
@@ -266,7 +383,6 @@ impl AppState {
             self.push_notice(NoticeKind::Warning, IDLE);
             return Vec::new();
         };
-        let mut action = Action::Open;
         let mut text = Zeroizing::new(String::new());
         let mut source = None;
         if slash {

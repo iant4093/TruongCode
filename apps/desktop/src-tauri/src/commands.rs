@@ -2164,6 +2164,17 @@ pub async fn list_worktrees<R: tauri::Runtime>(
     state.inner().reviewed_worktrees().await
 }
 
+fn visible_worktree_picker<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> bool {
+    let window = webview.window();
+    webview.label() == "main"
+        && window.label() == "main"
+        && window.is_visible().is_ok_and(|shown| shown)
+        && window.is_minimized().is_ok_and(|minimized| !minimized)
+        && webview
+            .url()
+            .is_ok_and(|url| crate::settings_window::local_document(&url))
+}
+
 /// Activate only an unchanged checkout reviewed in the main workbench.
 #[tauri::command]
 pub(crate) async fn open_worktree<R: tauri::Runtime>(
@@ -2173,16 +2184,7 @@ pub(crate) async fn open_worktree<R: tauri::Runtime>(
     path: String,
     review_id: uuid::Uuid,
 ) -> Result<WorkspaceSnapshot, String> {
-    let visible = || {
-        let window = webview.window();
-        webview.label() == "main"
-            && window.label() == "main"
-            && window.is_visible().is_ok_and(|shown| shown)
-            && window.is_minimized().is_ok_and(|minimized| !minimized)
-            && webview
-                .url()
-                .is_ok_and(|url| crate::settings_window::local_document(&url))
-    };
+    let visible = || visible_worktree_picker(&webview);
     state
         .inner()
         .open_worktree(&expected_workspace, review_id, &path, visible)
@@ -2195,15 +2197,25 @@ pub(crate) async fn open_worktree<R: tauri::Runtime>(
 /// in the base repo's `opencode.toml`) runs once in the new worktree and its
 /// outcome (`skipped`/`ok`/`failed`/`timeout`) never undoes the worktree.
 #[tauri::command]
-pub async fn create_worktree(
+pub async fn create_worktree<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     state: State<'_, Arc<AppRuntime>>,
     expected_workspace: String,
     name: String,
     base: Option<String>,
+    creation_id: uuid::Uuid,
+    commit: String,
 ) -> Result<WorktreeCreateResult, String> {
     state
         .inner()
-        .create_worktree_for_workspace(&expected_workspace, &name, base.as_deref())
+        .create_worktree_for_workspace(
+            &expected_workspace,
+            &name,
+            base.as_deref(),
+            creation_id,
+            &commit,
+            move || visible_worktree_picker(&webview),
+        )
         .await
 }
 

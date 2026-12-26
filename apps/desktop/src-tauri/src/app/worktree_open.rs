@@ -12,7 +12,7 @@ use uuid::Uuid;
 pub(crate) const CHANGED: &str =
     "This checkout changed or is no longer available. Refresh worktrees and try again.";
 const BUSY: &str = "Finish the current action before opening a checkout.";
-const MAX_AGE: Duration = Duration::from_secs(15 * 60);
+pub(super) const MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
 #[derive(serde::Serialize)]
 pub struct Listing {
@@ -20,8 +20,11 @@ pub struct Listing {
     pub(super) list: WorktreeList,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) review_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) creation: Option<super::worktree_create::Preview>,
 }
 
+#[derive(Clone)]
 pub(super) struct Owner {
     runtime: Weak<Runtime>,
     runner: Option<Weak<AgentRunner>>,
@@ -43,7 +46,13 @@ impl Owner {
         })
     }
 
-    fn current(&self, state: &Inner) -> bool {
+    pub(super) fn stored(&self, runtime: &Runtime) -> bool {
+        self.session
+            .as_ref()
+            .is_none_or(|owner| owner.read(runtime).is_ok())
+    }
+
+    pub(super) fn current(&self, state: &Inner) -> bool {
         !state.retired
             && state
                 .runtime

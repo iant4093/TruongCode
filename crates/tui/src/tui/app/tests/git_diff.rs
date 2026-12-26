@@ -583,6 +583,13 @@ async fn base_picker_displays_only_authorized_refs_and_compares_a_painted_select
         .collect::<Vec<_>>();
     assert_eq!(paths, ["draft.txt", "new.txt"]);
     assert!(panel(&host).files.iter().all(|f| !f.reviewed));
+    host_key_plain(&mut host, KeyCode::Char('d')).await;
+    let chooser = fork_picker::draw(&mut host, 110, 26);
+    assert!(
+        chooser.contains("Branch · current") && chooser.contains("Base · Remote · origin/release"),
+        "{chooser}"
+    );
+    host_key_plain(&mut host, KeyCode::Esc).await;
     let reopened = browse_bases(&mut host).await;
     assert!(reopened.contains("› Remote · origin/release"), "{reopened}");
     host_key_plain(&mut host, KeyCode::Home).await;

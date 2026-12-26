@@ -40,6 +40,7 @@ import {
   worktreeCanRemove,
   worktreeCountLabel,
   worktreeCreateHint,
+  worktreeCreation,
   worktreeStartupFailed,
   worktreeStartupLength,
   worktreeStartupMeta,
@@ -50,6 +51,7 @@ import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Badge, type BadgeTone } from './ui';
 import { SegmentedControl, Spinner } from './ui';
 import { WorktreeBase, useWorktreeBase } from './WorktreeBase';
+import { WorktreeCreateReview } from './WorktreeCreateReview';
 import type { CheckoutMode } from '../lib/worktreeChoice';
 
 const BADGE_TONES: Record<string, BadgeTone> = {
@@ -305,7 +307,7 @@ export function WorktreesPanel({
   const creating = busy === 'create';
   const formLocked = switchLocked || mutateLocked || busy !== null || loading || !!error;
   const startupUnavailable = !startup || startupLoading || !!startupError || startupSaving;
-  const createBlocked = formLocked || selection.blocked || startupUnavailable;
+  const review = worktreeCreation(worktrees, startup, base);
   const initialLoading = loading && worktrees === null && error === null;
   const nonGit = isNotGitRepository(error);
   const rowText = checkoutRowText(worktrees);
@@ -319,6 +321,7 @@ export function WorktreesPanel({
   const startupLength = worktreeStartupLength(startupDraft);
   const startupValidation = validateWorktreeStartup(startupDraft);
   const startupDirty = startupDraft !== startupSaved;
+  const createBlocked = formLocked || selection.blocked || startupUnavailable || startupDirty || !review;
   const startupOverLimit = startupLength > WORKTREE_STARTUP_MAX_CHARS;
   const startupConfigured = startupSaved.trim().length > 0;
   const startupLocked = startup === null || startupSaving || switchLocked;
@@ -332,7 +335,7 @@ export function WorktreesPanel({
 
   async function submitCreate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (createBlocked) return;
+    if (createBlocked || !(event.nativeEvent as SubmitEvent).submitter) return;
     const message = validateWorktreeName(name);
     if (message !== null) {
       setLocalError(message);
@@ -688,7 +691,13 @@ export function WorktreesPanel({
                   Open to switch to it.
                 </p>
               </div>
-              <form onSubmit={(event) => void submitCreate(event)} noValidate>
+              <form onSubmit={(event) => void submitCreate(event)} noValidate onKeyDown={event => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === 'Enter' && (event.target instanceof HTMLInputElement ||
+                    event.target instanceof HTMLSelectElement)) event.preventDefault();
+                if (event.repeat && event.target instanceof HTMLButtonElement &&
+                    (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+              }}>
                 <div className="settings-worktree-form-grid">
                   <label className="settings-field settings-worktree-field">
                     <span>Name</span>
@@ -727,6 +736,11 @@ export function WorktreesPanel({
                     {formError}
                   </div>
                 )}
+                {!creating && !startupUnavailable && !selection.blocked && (
+                  startupDirty ? <p className="worktree-menu-busy-note" role="status">
+                    Save or undo startup script edits before creating a worktree.
+                  </p> : <WorktreeCreateReview key={review?.commit} review={review} />
+                )}
                 <div className="settings-worktree-create-foot">
                   <p className="muted settings-worktree-hint settings-worktree-create-hint">
                     {creating
@@ -738,9 +752,11 @@ export function WorktreesPanel({
                         : worktreeCreateHint(name, base, worktrees.worktrees_dir)}
                   </p>
                   <button
+                    key={review?.id + ':' + base}
                     type="submit"
                     className="button button-primary settings-worktree-create-button"
                     disabled={createBlocked}
+                    aria-describedby={createBlocked ? undefined : 'worktree-create-review'}
                     aria-busy={creating ? true : undefined}
                     data-worktree-creating={creating ? 'true' : undefined}
                     title={`Create a new worktree from ${

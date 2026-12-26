@@ -11,8 +11,8 @@ const SEARCH_THRESHOLD = 50;
 /** Refreshing, including a failed load, must not change what the user chose.
  * A deleted branch might be recreated at another commit before the next
  * refresh. In that case require an explicit selection, even of the same name. */
-export function useWorktreeBase(list: WorktreeList | null, ready: boolean) {
-  const [base, setBase] = useState('');
+export function useWorktreeBase(list: WorktreeList | null, ready: boolean, initialBase = '') {
+  const [base, setBase] = useState(initialBase);
   const [review, setReview] = useState(false);
   const [query, setQuery] = useState('');
   const options = useMemo(() => worktreeBaseOptions(list?.branches ?? []), [list]);

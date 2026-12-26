@@ -74,6 +74,7 @@ mod media;
 mod models;
 mod move_session;
 mod palette;
+mod proposal;
 mod reference;
 mod review_chat;
 mod saved_search;
@@ -116,7 +117,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     } else if let Some(menu) = state.displayed_directory_copy() {
         directory_copy(frame, menu);
     } else if let Some(menu) = state.displayed_goal() {
-        goal::draw(frame, menu);
+        goal::draw(frame, menu, state.view.mouse_capture);
     } else if let Some(menu) = state.displayed_aside() {
         aside::draw(frame, menu);
     } else if let Overlay::Update(menu) = &state.overlay {
@@ -142,6 +143,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     // Every private overlay, early return and hidden strip retires the
     // clock unless this draw actually paints a running tab.
     let prior_spinner = state.tabs.spinner.due.take();
+    let prior_goal = state.goal_hint.take();
     state.tab_pointer.tooltip = None;
     if let Some(banner) = &mut state.failure {
         banner.painted = None;
@@ -346,7 +348,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
         return;
     }
     if let Some(menu) = state.displayed_goal() {
-        let paint = goal::draw(frame, menu);
+        let paint = goal::draw(frame, menu, state.view.mouse_capture);
         if let Overlay::Goal(menu) = &mut state.overlay {
             menu.paint = paint;
         }
@@ -428,6 +430,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
             prior_latest,
             prior_directory,
             prior_spinner,
+            prior_goal,
         );
         if state.terminals.visible() {
             state.terminals.paint(frame, state.monochrome());
@@ -456,6 +459,7 @@ fn draw_chat(
     prior_latest: Option<Box<super::display::Latest>>,
     prior_directory: Option<Box<super::clipboard::DirectoryPointer>>,
     prior_spinner: Option<Instant>,
+    prior_goal: Option<super::goal::Hint>,
 ) {
     state.prepare_permission_frame();
     // A very small viewport falls back to a borderless prompt at full width.
@@ -851,6 +855,9 @@ fn draw_chat(
     state.composer_targets = modals.composer_targets;
     state.completion_labels = modals.completion_labels;
     state.background_hint = modals.background_hint;
+    state.goal_hint = modals
+        .goal_hint
+        .and_then(|hit| state.paint_goal_hint(hit, frame.area().as_size(), prior_goal));
     state.permission_view = modals.permission;
     state.mark_tool_frame(modals.secret_visible);
     if let Some(review) = &mut state.composer.restored_steer {
@@ -964,6 +971,7 @@ struct ModalLayout {
     composer_targets: Option<Box<ComposerTargets>>,
     status: StatusTargets,
     background_hint: Option<Rect>,
+    goal_hint: Option<Rect>,
     permission: Option<PermissionViewport>,
     help: Option<HelpScroll>,
 }
@@ -1015,6 +1023,7 @@ fn draw_frame(
                 composer_targets: None,
                 status: StatusTargets::default(),
                 background_hint: None,
+                goal_hint: None,
                 navigation: None,
                 permission: render_permission_modal(frame, area, modal, state, &theme),
                 help: None,
@@ -1160,7 +1169,7 @@ fn draw_frame(
             (interactive && state.queue_label_ready()).then_some(&mut queue_labels),
         )
     };
-    let background_hint = render_footer(frame, footer_area, state, &theme);
+    let (background_hint, goal_hint) = render_footer(frame, footer_area, state, &theme);
     let (file_path, completion_labels) =
         render_completion_popups(frame, area, composer_area, state, &theme);
     let mut modals = render_modal_overlays(frame, area, state, &theme, width, dock);
@@ -1188,6 +1197,7 @@ fn draw_frame(
     modals.queue_labels = queue_labels;
     modals.composer_targets = composer_targets;
     modals.background_hint = background_hint;
+    modals.goal_hint = goal_hint;
     modals.failure = failure;
     (offset, modals)
 }
@@ -1642,10 +1652,24 @@ fn status_glyph(state: &AppState, theme: &Theme) -> (String, String, Style) {
 // Transcript
 // ---------------------------------------------------------------------------
 
+const WIDE_TRANSCRIPT: u16 = 64;
+
+fn transcript_scrollbar(area: Rect, state: &AppState) -> bool {
+    state.view.scrollbar && area.width >= 6 && area.height > 1
+}
+
 fn transcript_content(area: Rect, state: &AppState) -> Rect {
-    let scrollbar = state.view.scrollbar && area.width >= 6 && area.height > 1;
+    let width = area.width - u16::from(transcript_scrollbar(area, state));
+    // On compact screens, keep wrapped edits and path labels clear of
+    // the right edge and the optional track. Leave the first 32 cells
+    // for content. Find, selection and pointer targets share this rect.
+    let margin = if width < WIDE_TRANSCRIPT && !state.transcript.is_empty() {
+        width.saturating_sub(32).min(2)
+    } else {
+        0
+    };
     Rect {
-        width: area.width - u16::from(scrollbar),
+        width: width - margin,
         ..area
     }
 }
@@ -1767,7 +1791,7 @@ fn render_transcript(
         return None;
     }
     let mut content = transcript_content(area, state);
-    let scrollbar = content.width != area.width;
+    let scrollbar = transcript_scrollbar(area, state);
     let width = usize::from(content.width);
     let mut starts = Vec::with_capacity(state.transcript.len());
     let mut images = session_images::Layout::default();
@@ -2332,14 +2356,6 @@ fn transcript_layout(
                 );
                 out.extend(render_text_block(&hint, width, theme.muted_style(), &[]));
             }
-            TranscriptEntry::User { text } if compact => {
-                out.extend(render_text_block(
-                    text,
-                    width,
-                    theme.base(),
-                    &[Span::styled("› ", Style::new().fg(theme.user))],
-                ));
-            }
             TranscriptEntry::Assistant { message_id, .. }
                 if hidden.as_ref().is_some_and(|ids| ids.contains(message_id)) => {}
             TranscriptEntry::Reasoning { .. } if quiet => {}
@@ -2363,6 +2379,24 @@ fn transcript_layout(
                 }
             }
             TranscriptEntry::User { text } => {
+                let grouped = state.repeated_image_caption(entry_index, text, width).map(
+                    |(caption, count)| {
+                        // Every original part still has a transcript position.
+                        index = entry_index + count;
+                        starts.resize(index, out.len());
+                        caption
+                    },
+                );
+                let text = grouped.as_deref().unwrap_or(text);
+                if compact {
+                    out.extend(render_text_block(
+                        text,
+                        width,
+                        theme.base(),
+                        &[Span::styled("› ", Style::new().fg(theme.user))],
+                    ));
+                    continue;
+                }
                 out.push(Line::from(vec![
                     Span::styled(
                         "▌ ",
@@ -3285,6 +3319,7 @@ fn render_composer(
 /// confirmation, an exit warning or the controls for a running turn.
 fn show_footer(state: &AppState) -> bool {
     state.view.prompt_hints
+        || state.goal_badge().is_some()
         || state.restored_review().is_some()
         || state.status_location().is_some()
         || state.leader_pending()
@@ -3300,9 +3335,14 @@ fn show_footer(state: &AppState) -> bool {
         || state.has_fast_prefix()
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) -> Option<Rect> {
+fn render_footer(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> (Option<Rect>, Option<Rect>) {
     if area.height == 0 || area.width == 0 {
-        return None;
+        return (None, None);
     }
     frame.render_widget(Block::new().style(Style::new().bg(theme.surface)), area);
     if let Some(review) = state.restored_review() {
@@ -3319,7 +3359,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
             Paragraph::new(hint).style(Style::new().fg(theme.warning)),
             area,
         );
-        return None;
+        return (None, None);
     }
     if let Some(folder) = state.status_location() {
         let width = usize::from(area.width);
@@ -3337,26 +3377,29 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
             Span::styled(suffix, theme.muted_style()),
         ]);
         frame.render_widget(Paragraph::new(line), area);
-        return None;
+        return (None, None);
     }
-    let mut hint = None;
-    let line = footer_with_hint(state, theme, &mut hint);
+    let (mut background, mut goal) = (None, None);
+    let line = footer_with_hint(state, theme, &mut background, &mut goal);
     frame.render_widget(Paragraph::new(line), area);
-    let (start, width) = hint?;
-    (start + width <= usize::from(area.width))
-        .then(|| Rect::new(area.x + start as u16, area.y, width as u16, 1))
+    let painted = |(start, width): (usize, usize)| {
+        (start + width <= usize::from(area.width))
+            .then(|| Rect::new(area.x + start as u16, area.y, width as u16, 1))
+    };
+    (background.and_then(painted), goal.and_then(painted))
 }
 
 /// Concise key hints for the current state (modal hints replace the normal
 /// keymap; a busy turn shows cancel/scroll hints instead of send).
 pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
-    footer_with_hint(state, theme, &mut None)
+    footer_with_hint(state, theme, &mut None, &mut None)
 }
 
 fn footer_with_hint(
     state: &AppState,
     theme: &Theme,
     background: &mut Option<(usize, usize)>,
+    goal: &mut Option<(usize, usize)>,
 ) -> Line<'static> {
     if !show_footer(state) {
         return Line::default();
@@ -4182,6 +4225,22 @@ fn footer_with_hint(
             }
         }
         Overlay::None => {
+            let mut add_goal = |spans: &mut Vec<Span<'static>>| {
+                let Some(badge) = state.goal_badge() else {
+                    return;
+                };
+                if !spans.is_empty() {
+                    spans.push(Span::styled(" · ", Style::new().fg(theme.border)));
+                }
+                let label = Span::styled(
+                    badge.label(),
+                    Style::new()
+                        .fg(theme.accent_soft)
+                        .add_modifier(Modifier::UNDERLINED),
+                );
+                *goal = Some((spans.iter().map(Span::width).sum(), label.width()));
+                spans.push(label);
+            };
             let add_binding =
                 |spans: &mut Vec<Span<'static>>, id: &str, default: &'static str, label: &str| {
                     let key = state.short_hint(id, default, "");
@@ -4228,6 +4287,7 @@ fn footer_with_hint(
                         ));
                     }
                 }
+                add_goal(&mut spans);
                 if !state.cancelling && !state.has_files() {
                     add_key_hint(
                         &mut spans,
@@ -4271,6 +4331,10 @@ fn footer_with_hint(
                 add_binding(&mut spans, "", "Ctrl+U", "undo");
                 add_key_hint(&mut spans, "?", "help", theme);
             } else {
+                add_goal(&mut spans);
+                if !state.view.prompt_hints && goal.is_some() {
+                    return Line::from(spans);
+                }
                 add_binding(&mut spans, "mode.cycle", "Tab", "mode");
                 add_key_hint(&mut spans, "Enter", "send", theme);
                 add_key_hint(&mut spans, "?", "help", theme);
@@ -5200,6 +5264,7 @@ fn render_modal_overlays(
         composer_targets: None,
         status: StatusTargets::default(),
         background_hint: None,
+        goal_hint: None,
         permission: permission
             .filter(|_| state.pending_secret.is_none() && state.pending_question.is_none()),
         help,
@@ -6221,7 +6286,7 @@ fn vertical_tab_width(area: Rect, state: &AppState) -> (u16, u16) {
     // narrower space uses the existing horizontal strip with no lost tabs.
     let limit = transcript_content(available, state)
         .width
-        .saturating_sub(64)
+        .saturating_sub(WIDE_TRANSCRIPT)
         .min(super::display::TAB_WIDTH_MAX);
     let minimum = tab_strip::Projection::minimum(state.tabs.open.len());
     let width = match state.view.tab_width {
@@ -8156,25 +8221,7 @@ fn permission_content(
         if !description.trim().is_empty() {
             lines.push(Line::default());
             if file_proposal(request) {
-                for row in description.lines() {
-                    let color = if row.starts_with("+ ") {
-                        theme.diff_add
-                    } else if row.starts_with("- ") {
-                        theme.diff_remove
-                    } else if row.starts_with("@@") {
-                        theme.diff_hunk
-                    } else if row.starts_with("Proposed file change · ") {
-                        theme.warning
-                    } else {
-                        theme.text
-                    };
-                    lines.extend(render_text_block(
-                        row,
-                        inner_width,
-                        Style::new().fg(color),
-                        &[Span::raw("  ")],
-                    ));
-                }
+                lines.extend(proposal::lines(description, inner_width, theme));
                 lines.extend(render_text_block(
                     "Submitted text before matching and formatting.",
                     inner_width,

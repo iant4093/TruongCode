@@ -110,6 +110,11 @@ impl File {
 pub struct Menu {
     origin: Origin,
     pub(in crate::tui) source: ReviewSource,
+    // Both local scopes share the same diff parser and authorization.
+    // Only a visible prompt can delimit the most recent turn.
+    pub(in crate::tui) last_turn: bool,
+    pub(in crate::tui) choosing_turn: bool,
+    turn_start: Option<usize>,
     draft: Option<review::Intent>,
     pub(in crate::tui) pending: Option<Uuid>,
     pub(in crate::tui) loading: Option<std::sync::Arc<Uuid>>,
@@ -282,6 +287,16 @@ impl Menu {
         ReviewSource::Branch,
     ];
 
+    pub(in crate::tui) fn sources(&self) -> impl Iterator<Item = (ReviewSource, bool)> {
+        Self::SOURCES
+            .into_iter()
+            .map(|source| (source, false))
+            .chain(
+                (self.turn_start.is_some() || self.last_turn)
+                    .then_some((ReviewSource::Session, true)),
+            )
+    }
+
     fn choose(&mut self, key: KeyEvent) {
         use KeyCode::*;
         let Some(source) = self.choice else { return };
@@ -292,9 +307,17 @@ impl Menu {
         if plain && key.code == Char('d') && key.kind == KeyEventKind::Press {
             self.choice = None;
         } else if prev || next {
-            let index = Self::SOURCES.iter().position(|s| *s == source).unwrap_or(0);
-            let len = Self::SOURCES.len();
-            self.choice = Some(Self::SOURCES[(index + if prev { len - 1 } else { 1 }) % len]);
+            let index = self
+                .sources()
+                .position(|row| row == (source, self.choosing_turn))
+                .unwrap_or(0);
+            let len = self.sources().count();
+            let next = (index + if prev { len - 1 } else { 1 }) % len;
+            let row = self.sources().nth(next);
+            if let Some((source, last)) = row {
+                self.choice = Some(source);
+                self.choosing_turn = last;
+            }
         } else {
             return;
         }
@@ -366,6 +389,7 @@ impl Menu {
             Some(DiffSingle) if press => self.continuous = !self.continuous,
             Some(DiffChoose) if press => {
                 self.choice = Some(self.source);
+                self.choosing_turn = self.last_turn;
                 self.visible_choice = None;
             }
             // Fixed keys are also protected from reassignment by the parser.
@@ -414,6 +438,9 @@ impl AppState {
         let mut args = text.split_whitespace().skip(1);
         match (args.next(), args.next()) {
             (None, None) => Some(self.request_diff(true)),
+            (Some(scope), None) if scope.eq_ignore_ascii_case("turn") => {
+                Some(self.request_diff_scope(true, ReviewSource::Session, true))
+            }
             (Some(scope), None) if scope.eq_ignore_ascii_case("worktree") => {
                 Some(self.request_diff_source(true, ReviewSource::Uncommitted))
             }
@@ -423,7 +450,7 @@ impl AppState {
             _ => {
                 self.push_notice(
                     NoticeKind::Warning,
-                    "Use /diff, /diff worktree or /diff branch. No files are opened.",
+                    "Use /diff, /diff turn, /diff worktree or /diff branch.",
                 );
                 Some(Vec::new())
             }
@@ -438,6 +465,15 @@ impl AppState {
         &mut self,
         slash: bool,
         source: ReviewSource,
+    ) -> Vec<Effect> {
+        self.request_diff_scope(slash, source, false)
+    }
+
+    pub(in crate::tui) fn request_diff_scope(
+        &mut self,
+        slash: bool,
+        source: ReviewSource,
+        last_turn: bool,
     ) -> Vec<Effect> {
         let Some(session) = self.session_id else {
             return Vec::new();
@@ -487,6 +523,9 @@ impl AppState {
             pending: Some(id),
             draft: review::Intent::begin(self, source),
             source,
+            last_turn,
+            choosing_turn: last_turn,
+            turn_start: Menu::latest_prompt(&self.transcript),
             loading: None,
             files: vec![],
             saved: false,
@@ -546,18 +585,47 @@ impl AppState {
         let Overlay::Diff(menu) = &mut self.overlay else {
             return Vec::new();
         };
-        if source == menu.source {
+        if source == menu.source && menu.last_turn == menu.choosing_turn {
             menu.choice = None;
             menu.visible_choice = None;
             return Vec::new();
         }
-        self.change_diff_source(source, None)
+        let last = menu.choosing_turn;
+        self.change_diff_scope(source, None, last)
     }
 
     fn change_diff_source(
         &mut self,
         source: ReviewSource,
         base: Option<bases::Base>,
+    ) -> Vec<Effect> {
+        self.change_diff_scope(source, base, false)
+    }
+
+    /// A completed turn invalidates every mark, search and pointer hit
+    /// from the old range. Never replace a permission or another picker.
+    pub(in crate::tui) fn refresh_turn_ticket(&mut self) -> Option<Uuid> {
+        let menu = self.displayed_diff()?;
+        if !menu.last_turn
+            || menu.bases.is_some()
+            || menu.pending.is_some()
+            || menu.loading.is_some()
+            || !self.tab_idle()
+        {
+            return None;
+        }
+        let effects = self.change_diff_scope(ReviewSource::Session, None, true);
+        match effects.as_slice() {
+            [Effect::Diff(id)] => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn change_diff_scope(
+        &mut self,
+        source: ReviewSource,
+        base: Option<bases::Base>,
+        last_turn: bool,
     ) -> Vec<Effect> {
         let Some(menu) = self.displayed_diff() else {
             return Vec::new();
@@ -568,7 +636,7 @@ impl AppState {
             return Vec::new();
         }
         self.close_overlay();
-        let effects = self.request_diff_source(false, source);
+        let effects = self.request_diff_scope(false, source, last_turn);
         if let Overlay::Diff(menu) = &mut self.overlay {
             (menu.layout, menu.tree, menu.continuous, menu.wrap) = view;
             menu.chat = chat;

@@ -1033,6 +1033,8 @@ import { useShortcutSequence } from './components/ShortcutSequence';
 import {
   composerWorktreeControl,
   worktreeBaseOptions,
+  worktreeCreation,
+  WorktreeCreationReviews,
   worktreeSettingsMatch,
   worktreesForWorkspace,
   type WorktreePickerTarget,
@@ -1049,6 +1051,7 @@ import {
   confirmedWorktreeDraft, copyWorktreeDraft, plainWorktreeDraft, prepareWorktreeDraft,
   worktreeDraftSource, type WorktreeDraftOffer,
 } from './lib/worktreeDraft';
+import { matchesWorktreePreset, worktreePreset, type WorktreePreset } from './lib/worktreePreset';
 import {
   canCheckForUpdates,
   canInstallUpdate,
@@ -1391,6 +1394,7 @@ interface AppState {
   worktreeMenuTarget: WorktreePickerTarget;
   checkoutOffer?: CheckoutChoice;
   worktreeDraftOffer?: WorktreeDraftOffer;
+  worktreePreset?: WorktreePreset;
   /** Busy worktree action: `create`, `remove:<path>` (null when idle). */
   worktreeBusy: string | null;
   worktreeCreateError: string | null;
@@ -3207,6 +3211,21 @@ export function App() {
     if (next.worktreeDraftOffer && (changedOwner || previous.composerRevision !== next.composerRevision ||
         !canCopyWorktreeDraft(next, next.worktreeDraftOffer))) {
       next = { ...next, worktreeDraftOffer: undefined };
+    }
+    // A kept form can survive ordinary typing. A pending review cannot
+    // take focus from an edit, a different checkout or another action.
+    const preset = next.worktreePreset;
+    if (preset && (changedOwner || preset.owner !== next.composerOwner ||
+        preset.source.path !== next.board.workspacePath || !presetContext(next) ||
+        next.preferences.activeTabId !== previous.preferences.activeTabId ||
+        next.board.mode !== previous.board.mode || next.board.modelId !== previous.board.modelId ||
+        next.board.agent !== previous.board.agent || next.board.reasoningEffort !== previous.board.reasoningEffort ||
+        (preset.stage !== 'kept' && previous.composerRevision !== next.composerRevision) ||
+        (preset.stage === 'review') !== !!next.worktreeMenuAnchor ||
+        (preset.stage !== 'checking' && (next.worktreesLoading || next.worktreeSettingsLoading ||
+          previous.worktrees !== next.worktrees || previous.worktreeSettings !== next.worktreeSettings)))) {
+      next = { ...next, worktreePreset: undefined,
+        ...(preset.stage === 'review' && !next.worktreeBusy && { worktreeMenuAnchor: null }) };
     }
     if (next.checkoutOffer && (changedOwner || changedInputs(previous, next) ||
         next.worktreeMenuAnchor || next.workspaceBusy || next.worktreeBusy || next.shellMode ||
@@ -6185,6 +6204,7 @@ export function App() {
 
 
   const worktreesSeqRef = useRef(0);
+  const [creationReviews] = useState(() => new WorktreeCreationReviews());
   async function refreshWorktrees(reset = false): Promise<void> {
     if (ref.current.phase !== 'ready') return;
     const workspace = ref.current.board.workspacePath;
@@ -6216,7 +6236,7 @@ export function App() {
     ]);
     if (seq !== worktreesSeqRef.current || ref.current.board.workspacePath !== workspace) return;
     if (listResult.status === 'fulfilled') {
-      const list = listResult.value;
+      const list = creationReviews.receive(listResult.value);
       const settings = settingsResult.status === 'fulfilled' && settingsResult.value &&
         worktreeSettingsMatch(list, settingsResult.value) ? settingsResult.value : null;
       const settingsError = settingsResult.status === 'rejected' ? describeError(settingsResult.reason) :
@@ -12222,7 +12242,10 @@ export function App() {
   // so tabs, drafts, models and snapshots stay consistent.
   function retireWorktreeDraft() {
     worktreeDraftEpoch.current++;
-    if (ref.current.worktreeDraftOffer) update(s => ({ ...s, worktreeDraftOffer: undefined }));
+    if (ref.current.worktreeDraftOffer || ref.current.worktreePreset) update(s => ({
+      ...s, worktreeDraftOffer: undefined, worktreePreset: undefined,
+      ...(s.worktreePreset?.stage === 'review' && { worktreeMenuAnchor: null }),
+    }));
   }
 
   function worktreeDraftVisible(s: AppState) {
@@ -12268,7 +12291,7 @@ export function App() {
     }
   }
 
-  function draftWorktreeBlocked(s: AppState): string | undefined {
+  function draftWorktreeContext(s: AppState): string | undefined {
     const { board } = s;
     if (s.view !== 'workbench' || board.activeSessionId !== null || board.activeSession ||
         board.turns.length || s.shellMode) return 'Start a new chat first';
@@ -12277,6 +12300,13 @@ export function App() {
         s.sendingTurnId || sendInFlightRef.current || mcpPromptBusyRef.current || firstSendRef.current ||
         s.workspaceDock.expanded) return 'Another action is in progress';
     if (s.pendingAttachments.length || s.quotes.length || s.attachmentRead) return 'Send or remove staged context first';
+    return undefined;
+  }
+
+  function draftWorktreeBlocked(s: AppState): string | undefined {
+    const blocked = draftWorktreeContext(s);
+    if (blocked) return blocked;
+    const { board } = s;
     if (s.draft && draftAt(draftBookRef.current, board.workspacePath)?.text !== s.draft) {
       return 'Save or clear this draft first';
     }
@@ -12285,6 +12315,94 @@ export function App() {
       return 'Open a Git project with an available checkout';
     }
     return undefined;
+  }
+
+  function presetContext(s: AppState) {
+    return worktreeDraftVisible(s) && !draftWorktreeContext(s) && !s.pendingDelete &&
+      !s.selection && !s.switchingEffort && !s.terminalOpen && !s.paletteOpen &&
+      !s.checkoutOffer && !s.worktreeDraftOffer && !s.workspaceBusy;
+  }
+
+  function presetReady(s: AppState) {
+    return presetContext(s) && !draftWorktreeBlocked(s) && !s.worktreeSettingsLoading &&
+      !s.worktreeSettingsError && !!s.worktreeSettings && !!s.worktrees &&
+      worktreeSettingsMatch(s.worktrees, s.worktreeSettings) && worktreeDraftSource(s.worktrees, s.board.workspacePath);
+  }
+
+  async function keepWorktreePreset(name: string, base: string): Promise<boolean> {
+    const cur = ref.current;
+    if (!currentWorktreePicker() || !presetReady(cur) || cur.composerRevision !== state.composerRevision ||
+        cur.worktreeSettings !== state.worktreeSettings || worktreeSwitchBlocked()) return false;
+    const epoch = worktreeDraftEpoch.current;
+    const workspace = cur.board.workspacePath;
+    const source = await draftCheckout(workspace).catch(() => null);
+    const latest = ref.current;
+    if (!source || worktreeDraftEpoch.current !== epoch || !currentWorktreePicker() ||
+        !presetReady(latest) || latest.composerRevision !== cur.composerRevision ||
+        latest.worktreeSettings !== cur.worktreeSettings || latest.worktrees !== cur.worktrees) return false;
+    const preset = worktreePreset(cur.composerOwner, workspace, source, name, base, cur.worktrees, cur.worktreeSettings);
+    if (!preset) return false;
+    update(s => ({
+      ...s, worktreeMenuAnchor: null, worktreePreset: preset, worktreeCreateError: null,
+      worktreeActionError: null, focusSignal: s.focusSignal + 1,
+    }));
+    return true;
+  }
+
+  function forgetWorktreePreset(preset: WorktreePreset, focus: boolean) {
+    if (ref.current.worktreePreset !== preset) return;
+    update(s => ({ ...s, worktreePreset: undefined, focusSignal: s.focusSignal + Number(focus) }));
+  }
+
+  // End capture with the prompt, even when a native refresh is still
+  // pending. Let the choice's own controls restore focus on dismissal.
+  useLayoutEffect(() => {
+    const checking = state.worktreePreset;
+    if (checking?.stage !== 'checking') return;
+    const cancel = (event: Event) => {
+      if (event.target instanceof Element && event.target.closest('[data-worktree-preset]')) return;
+      forgetWorktreePreset(checking, false);
+    };
+    const listeners = ['pointerdown', 'focusin', 'keydown'] as const;
+    for (const type of listeners) window.addEventListener(type, cancel, true);
+    return () => {
+      for (const type of listeners) window.removeEventListener(type, cancel, true);
+    };
+  }, [state.worktreePreset]);
+
+  async function reviewWorktreePreset(preset: WorktreePreset) {
+    const cur = ref.current;
+    if (cur.worktreePreset !== preset || preset.stage !== 'kept' || cur.worktreeMenuAnchor ||
+        cur.composerOwner !== preset.owner || !presetReady(cur) || worktreeSwitchBlocked()) return;
+    const checking: WorktreePreset = { ...preset, stage: 'checking' };
+    const workspace = cur.board.workspacePath;
+    const origin = document.activeElement;
+    const epoch = worktreeDraftEpoch.current;
+    update(s => ({ ...s, worktreePreset: checking }));
+    if (ref.current.worktreePreset !== checking) return;
+    const request = worktreesSeqRef.current + 1;
+    const [source] = await Promise.all([draftCheckout(workspace).catch(() => null), refreshWorktrees(false)]);
+    const latest = ref.current;
+    if (latest.worktreePreset !== checking) return;
+    if (epoch !== worktreeDraftEpoch.current || document.activeElement !== origin ||
+        request !== worktreesSeqRef.current || latest.composerRevision !== cur.composerRevision) {
+      forgetWorktreePreset(checking, false);
+      return;
+    }
+    const anchor = worktreeTriggerRef.current;
+    if (!source || !anchor?.isConnected || anchor.disabled || !presetReady(latest) ||
+        !matchesWorktreePreset(checking, workspace, source, latest.worktrees, latest.worktreeSettings)) {
+      forgetWorktreePreset(checking, true);
+      pushToast('warning', 'This worktree choice is no longer available. Select a name and base again.');
+      return;
+    }
+    // Prefill the ordinary guarded form with the freshly loaded inventory.
+    // Creating, opening and offering a copy still need explicit actions.
+    update(s => ({
+      ...s, worktreePreset: { ...checking, stage: 'review' },
+      worktreeMenuAnchor: anchor, worktreeMenuTarget: 'create',
+      worktreeCreateError: null, worktreeActionError: null,
+    }));
   }
 
   /** Both shortcuts open the same picker as the composer button. Recheck the
@@ -12320,6 +12438,7 @@ export function App() {
       ...s,
       worktreeMenuAnchor: anchor,
       worktreeMenuTarget: target,
+      worktreePreset: undefined,
       worktreeCreateError: null,
       worktreeActionError: null,
       projectMenuAnchor: null,
@@ -12451,6 +12570,8 @@ export function App() {
     if (
       worktreeSwitchBlocked() ||
       cur.board.busy ||
+      !windowVisible() || document.querySelector('[aria-modal="true"]') ||
+      cur.composerOwner !== state.composerOwner ||
       (surface === 'menu' ? !currentWorktreePicker() :
         cur.view !== 'settings' || cur.settingsTab !== 'worktrees') ||
       cur.board.workspacePath !== state.board.workspacePath ||
@@ -12463,22 +12584,42 @@ export function App() {
     ) {
       return false;
     }
+    const preset = cur.worktreePreset;
+    if (preset && (preset.stage !== 'review' || preset.name !== name || preset.base !== base ||
+        !matchesWorktreePreset(preset, cur.board.workspacePath, preset.source, cur.worktrees, cur.worktreeSettings))) {
+      return false;
+    }
     const offer = offerDraft && surface === 'menu' && state.composerRevision === cur.composerRevision &&
       canOfferWorktreeDraft(cur) ? prepareWorktreeDraft(
         draftBookRef.current, cur.board.workspacePath, cur.worktrees, name.trim(), worktreeDraftEpoch.current,
       ) : undefined;
+    const review = worktreeCreation(cur.worktrees, cur.worktreeSettings, base);
+    if (!review || !creationReviews.consume(review.id)) {
+      // Retire the preset, not the open editor. The user can compare the
+      // refreshed commit and script without retyping the branch name.
+      update(s => ({ ...s, worktreePreset: undefined,
+        worktreeCreateError: 'Check the refreshed commit and startup script before creating.' }));
+      await refreshWorktrees(false);
+      return false;
+    }
     update((s) => ({ ...s, worktreeBusy: 'create', worktreeCreateError: null }));
     let created: WorktreeCreateResult;
     try {
-      created = await createWorktree(cur.board.workspacePath, name.trim(), base || null);
+      created = await createWorktree(cur.board.workspacePath, name.trim(), base || null, review.id, review.commit);
     } catch (reason) {
+      // A failed IPC can still consume the receipt. Keep the chosen name
+      // and base, refresh their preview, and never retry the creation.
+      const latest = ref.current;
+      const current = latest.board.workspacePath === cur.board.workspacePath &&
+        latest.composerOwner === cur.composerOwner &&
+        (surface === 'menu' ? latest.worktreeMenuAnchor === cur.worktreeMenuAnchor :
+          latest.view === 'settings' && latest.settingsTab === 'worktrees');
       update((s) => ({
         ...s,
         worktreeBusy: null,
-        worktreeCreateError: s.board.workspacePath === cur.board.workspacePath &&
-          (surface !== 'menu' || (s.composerOwner === cur.composerOwner && s.worktreeMenuAnchor === cur.worktreeMenuAnchor))
-          ? describeError(reason) : null,
+        worktreeCreateError: current ? describeError(reason) : null,
       }));
+      if (current && windowVisible()) await refreshWorktrees(false);
       return false;
     }
     const info: WorktreeInfo = created.worktree;
@@ -12595,6 +12736,13 @@ export function App() {
     }));
     try {
       const saved = await setWorktreeStartup(script);
+      const latest = ref.current;
+      if (latest.board.workspacePath !== cur.board.workspacePath || latest.worktreeSettings !== cur.worktreeSettings ||
+          !latest.worktrees || !worktreeSettingsMatch(latest.worktrees, saved)) {
+        update(s => ({ ...s, worktreeSettingsSaving: false }));
+        if (latest.board.workspacePath === cur.board.workspacePath) await refreshWorktrees(false);
+        return false;
+      }
       update((s) => ({
         ...s,
         worktreeSettings: saved,
@@ -12607,6 +12755,7 @@ export function App() {
         'success',
         saved.startup.trim().length > 0 ? 'Startup script saved.' : 'Startup script cleared.',
       );
+      await refreshWorktrees(false);
       return true;
     } catch (reason) {
       update((s) => ({
@@ -12672,8 +12821,8 @@ export function App() {
         worktreeConfirmPath: null,
       }));
       pushToast('success', `Removed worktree ${target?.name ?? worktreeNameFromPath(path)}.`);
-      // Removal returns repository metadata without a new open receipt.
-      if (list.worktrees.some(row => !row.is_current && !row.prunable)) void refreshWorktrees(false);
+      // Removal returns repository metadata without new creation or open receipts.
+      if (ref.current.board.workspacePath === cur.board.workspacePath) void refreshWorktrees(false);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -22093,6 +22242,7 @@ export function App() {
   const pickerOpen = state.worktreeMenuAnchor !== null;
   const draftOffer = state.worktreeDraftOffer && canCopyWorktreeDraft(state, state.worktreeDraftOffer)
     ? state.worktreeDraftOffer : undefined;
+  const keptWorktree = state.worktreePreset?.stage !== 'review' ? state.worktreePreset : undefined;
   const staleWorktrees = state.worktrees !== null && !worktreesForWorkspace(state.worktrees, board.workspacePath);
   const worktreesError = staleWorktrees ? 'These checkouts no longer match this workspace. Refresh the list.' :
     state.worktreesError;
@@ -23887,6 +24037,32 @@ export function App() {
                 onReuse={() => handleTurnRedo(turnRedo, 'reuse')}
                 onDiscard={() => handleTurnRedo(turnRedo, 'forget')} />
             )}
+            {keptWorktree && !recoveries.length && (
+              <div className="composer-recovery checkout-offer" data-worktree-preset=""
+                onKeyDown={event => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                  if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    forgetWorktreePreset(keptWorktree, true);
+                  }
+                }}>
+                <div role="status">
+                  <strong><bdi>{keptWorktree.name}</bdi> from <bdi>{keptWorktree.base || 'current HEAD'}</bdi></strong>
+                  <span className="muted">Send still uses the current checkout.</span>
+                </div>
+                <button type="button" className="button" aria-busy={keptWorktree.stage === 'checking'}
+                  aria-disabled={keptWorktree.stage === 'checking'}
+                  onClick={() => void reviewWorktreePreset(keptWorktree)}>
+                  {keptWorktree.stage === 'checking' ? 'Checking…' : 'Review worktree'}
+                </button>
+                <button type="button" className="icon-button" aria-label="Forget worktree choice"
+                  title="Forget worktree choice" onClick={() => forgetWorktreePreset(keptWorktree, true)}>
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+            )}
             {draftOffer && !recoveries.length && (
               <div className="composer-recovery checkout-offer" data-worktree-draft=""
                 onKeyDown={event => {
@@ -25008,10 +25184,7 @@ export function App() {
             createLocked={worktreeSwitchLocked}
             settingsUnavailable={!state.worktreesLoading &&
               (!state.worktreeSettings || !!state.worktreeSettingsError || state.worktreeSettingsLoading)}
-            startupConfigured={
-              state.worktreeSettings !== null &&
-              state.worktreeSettings.startup.trim().length > 0
-            }
+            settings={state.worktreeSettings}
             onRefresh={() => void refreshWorktrees(false)}
             onOpen={(path) => {
               if (!currentWorktreePicker()) return;
@@ -25027,6 +25200,11 @@ export function App() {
                 void rememberCheckout(intent, board.workspacePath, 'remember');
               } : undefined}
             offerDraftRevision={canOfferWorktreeDraft(state) ? state.composerRevision : undefined}
+            preset={state.worktreePreset?.stage === 'review' ? state.worktreePreset : undefined}
+            onChangePreset={() => {
+              if (state.worktreePreset?.stage === 'review') forgetWorktreePreset(state.worktreePreset, false);
+            }}
+            onKeep={presetReady(state) ? keepWorktreePreset : undefined}
             onCreate={(name, base, offerDraft) => handleCreateWorktree(name, base, 'menu', offerDraft)}
             onClose={closeWorktreeMenu}
           />

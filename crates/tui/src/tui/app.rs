@@ -848,6 +848,7 @@ impl Host {
         if fresh_mini {
             state.debug.startup_started = super::terminal::take_startup();
         }
+        state.paused_goal = goal_host::paused(&runtime, &session);
         state.set_active_agent(agent.clone());
         // Reconstruct recents from a bounded sample of primary chats in
         // this workspace. Workers and unknown models must not become targets.
@@ -1527,6 +1528,7 @@ impl Host {
                     self.state.failure = None;
                     self.state.tabs.spinner.due = None;
                     self.background_pointer = None;
+                    self.state.goal_hint = None;
                     self.queue_pointer = None;
                     self.state.queue_labels = Default::default();
                     self.paste_pointer = None;
@@ -1702,6 +1704,7 @@ impl Host {
                             // chat actions never pass through this route.
                             if self.state.terminals.private()
                                 && self.terminal_input(&event, terminal.size()?, mouse_capture) {
+                                self.state.goal_hint = None;
                                 if let Event::Paste(text) = &mut event {
                                     zeroize::Zeroize::zeroize(text);
                                 }
@@ -1737,6 +1740,10 @@ impl Host {
                                 menu.check_screen(terminal.size()?);
                             }
                             if let Overlay::DirectoryCopy(menu) = &mut self.state.overlay {
+                                menu.check_screen(terminal.size()?);
+                            }
+                            // A key can arrive before the terminal's resize event.
+                            if let Overlay::Goal(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
                             }
                             if let Event::Key(key) = &event {
@@ -1862,6 +1869,7 @@ impl Host {
                                         || self.state.tab_pointer.moved_screen(size)
                                         || self.state.tabs.picker.as_ref().is_some_and(|frame| frame.screen != size)
                                         || self.background_pointer.as_ref().is_some_and(|target| target.screen!=size)
+                                        || self.state.goal_hint.is_some_and(|target| target.screen!=size)
                                         || self.queue_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.paste_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.attachment_pointer.as_ref().is_some_and(|target| target.screen!=size)
@@ -1872,6 +1880,7 @@ impl Host {
                                         || self.state.tool_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                     {
                                         self.background_pointer=None;
+                                        self.state.goal_hint=None;
                                         self.queue_pointer=None;
                                         self.paste_pointer=None;
                                         self.attachment_pointer=None;
@@ -1892,6 +1901,7 @@ impl Host {
                             if !mouse_capture && matches!(event, Event::Mouse(_)) {
                                 self.state.tabs.picker = None;
                                 self.background_pointer=None;
+                                self.state.goal_hint=None;
                                 self.queue_pointer=None;
                                 self.paste_pointer=None;
                                 self.attachment_pointer=None;
@@ -1912,6 +1922,7 @@ impl Host {
                                 self.interrupt_clipboard(&event);
                                 self.state.close_activity();
                                 self.background_pointer=None;
+                                self.state.goal_hint=None;
                                 self.queue_pointer=None;
                                 self.paste_pointer=None;
                                 self.attachment_pointer=None;
@@ -2529,6 +2540,7 @@ impl Host {
         // Any other input or earlier consumer (including a transcript
         // selection) breaks a background gesture, even between frames.
         let background = self.background_pointer.take();
+        let goal = self.state.goal_hint.take();
         let button_press = self.state.tab_pointer.button_press.take();
         let tab_picker = self.state.tabs.picker.take();
         let queue = self.queue_pointer.take();
@@ -3298,7 +3310,8 @@ impl Host {
                         .and_then(|target| self.queue_click(target, mouse))
                         .or_else(|| {
                             background.and_then(|target| self.background_click(target, mouse))
-                        });
+                        })
+                        .or_else(|| goal.and_then(|target| self.state.goal_click(target, mouse)));
                     if let Some(effects) = clicked {
                         self.state.tab_pointer.clear();
                         self.state.scrollbar_input = None;
@@ -5338,6 +5351,7 @@ impl Host {
         self.state.begin_session_with(session, messages, || {
             excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
         });
+        self.state.paused_goal = goal_host::paused(&self.runtime, session);
         self.state.set_model(&self.runtime.model.id);
         self.state.set_active_agent(active_agent);
         self.refresh_agent_choices();
@@ -6380,9 +6394,15 @@ impl Host {
         {
             return;
         }
+        let refresh = self.state.busy
+            && self.active_job.is_none()
+            && matches!(&event, AgentEvent::TurnFinished { session_id, .. } if *session_id == self.session_id);
         self.state.apply_event_with(&event, || {
             excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
         });
+        if refresh {
+            self.refresh_turn_diff();
+        }
     }
 
     /// T101: fold a broker question lifecycle event into the ask-user overlay.
@@ -6819,6 +6839,7 @@ impl Host {
                 {
                     self.record_failure();
                 }
+                self.refresh_turn_diff();
                 self.finish_goal(job_id);
                 self.state
                     .finish_aside_turn(job_id, can_continue && !denied);

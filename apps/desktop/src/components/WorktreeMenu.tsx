@@ -19,7 +19,7 @@ import {
   RefreshCw,
   WifiOff,
 } from 'lucide-react';
-import type { WorktreeList } from '../contract';
+import type { WorktreeList, WorktreeSettings } from '../contract';
 import { checkoutRowText } from '../lib/paletteWorktrees';
 import { useProjectMenuNavigation } from '../lib/projectMenuNavigation';
 import { placePopover } from '../lib/popover';
@@ -32,10 +32,12 @@ import {
   worktreeBranchName,
   worktreeCanOpen,
   worktreeCountLabel,
+  worktreeCreation,
   type WorktreePickerTarget,
 } from '../lib/worktrees';
 import { Spinner } from './ui';
 import { WorktreeBase, useWorktreeBase } from './WorktreeBase';
+import { WorktreeCreateReview } from './WorktreeCreateReview';
 
 /** Shared id so the composer trigger can point `aria-controls` at the popover. */
 export const WORKTREE_MENU_ID = 'worktree-menu';
@@ -52,7 +54,10 @@ export function WorktreeMenu({
   createLocked,
   settingsUnavailable = false,
   offerDraftRevision,
-  startupConfigured,
+  preset,
+  onKeep,
+  onChangePreset,
+  settings,
   onRefresh,
   onOpen,
   onRememberCurrent,
@@ -73,8 +78,10 @@ export function WorktreeMenu({
   createLocked: boolean;
   settingsUnavailable?: boolean;
   offerDraftRevision?: number;
-  /** T48: the active repo has a non-empty startup script; creating takes longer. */
-  startupConfigured: boolean;
+  preset?: { name: string; base: string };
+  onKeep?: (name: string, base: string) => Promise<boolean>;
+  onChangePreset?: () => void;
+  settings: WorktreeSettings | null;
   onRefresh: () => void;
   onOpen: (path: string) => void;
   onRememberCurrent?: () => void;
@@ -89,9 +96,13 @@ export function WorktreeMenu({
   const callbacks = useRef({ onClose });
   callbacks.current.onClose = onClose;
   const [position, setPosition] = useState<CSSProperties>({});
-  const [name, setName] = useState('');
-  const selection = useWorktreeBase(list, !!list && !loading && !error);
+  const [name, setName] = useState(preset?.name ?? '');
+  const [keeping, setKeeping] = useState(false);
+  const selection = useWorktreeBase(list, !!list && !loading && !error, preset?.base);
   const { base } = selection;
+  useLayoutEffect(() => {
+    if (preset && (name !== preset.name || base !== preset.base)) onChangePreset?.();
+  }, [name, base, preset, onChangePreset]);
   const [offerDraft, setOfferDraft] = useState(false);
   useLayoutEffect(() => {
     setOfferDraft(false);
@@ -198,8 +209,9 @@ export function WorktreeMenu({
   }, [anchor]);
 
   const creating = busy === 'create';
-  const formLocked = switchLocked || createLocked || busy !== null || loading || !!error;
-  const createBlocked = formLocked || settingsUnavailable || selection.blocked;
+  const formLocked = keeping || switchLocked || createLocked || busy !== null || loading || !!error;
+  const review = worktreeCreation(list, settings, base);
+  const createBlocked = formLocked || settingsUnavailable || selection.blocked || !review;
   const formError = selection.error ?? localError ?? createError;
   const nonGit = isNotGitRepository(error);
   const loaded = list !== null && !nonGit;
@@ -210,9 +222,19 @@ export function WorktreeMenu({
     base.trim().length > 0 ? `from ${base.trim()}` : 'from the current HEAD'
   } in the app worktrees folder.`;
 
+  async function keep() {
+    if (!onKeep || createBlocked || validateWorktreeName(name)) return;
+    setLocalError(null);
+    setKeeping(true);
+    if (!await onKeep(name.trim(), base)) {
+      setKeeping(false);
+      setLocalError('Could not keep this choice. Refresh worktrees and check the name and base.');
+    }
+  }
+
   async function submitCreate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (createBlocked) return;
+    if (createBlocked || !(event.nativeEvent as SubmitEvent).submitter) return;
     const message = validateWorktreeName(name);
     if (message !== null) {
       setLocalError(message);
@@ -236,12 +258,14 @@ export function WorktreeMenu({
   const createForm = (
     <form className="worktree-menu-form" onSubmit={(event) => void submitCreate(event)} noValidate
       onKeyDown={(event) => {
-        if (target === 'name' || event.key !== 'Enter' || event.nativeEvent.isComposing ||
-            event.keyCode === 229 || event.target instanceof HTMLButtonElement) return;
+        if (event.repeat && event.target instanceof HTMLButtonElement &&
+            (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+        if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229 ||
+            !(event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement)) return;
         event.preventDefault();
         if (!event.repeat && event.target === branchRef.current) nameRef.current?.focus();
       }}>
-      <div className="project-menu-label worktree-menu-label">New worktree</div>
+      <div className="project-menu-label worktree-menu-label">{preset ? 'Review worktree' : 'New worktree'}</div>
       <div className="worktree-menu-fields">
         <label className="worktree-menu-field worktree-menu-field-name">
           <span>Name</span>
@@ -290,12 +314,10 @@ export function WorktreeMenu({
           Stop the running turn to create a worktree.
         </p>
       )}
-      {!creating && startupConfigured && (
-        <p className="muted worktree-menu-busy-note">
-          Creating a worktree runs this project’s startup script.
-        </p>
+      {!creating && !loading && !error && !settingsUnavailable && list && !selection.blocked && (
+        <WorktreeCreateReview key={review?.commit} review={review} />
       )}
-      {creating && startupConfigured && (
+      {creating && settings?.startup.trim() && (
         <p className="muted worktree-menu-busy-note" role="status">
           Creating the worktree, then running the startup script…
         </p>
@@ -307,17 +329,28 @@ export function WorktreeMenu({
           Offer to copy my draft text after opening
         </label>
       )}
-      <button
-        type="submit"
-        className="button button-primary worktree-menu-create"
-        disabled={createBlocked}
-        aria-busy={creating ? true : undefined}
-        data-worktree-creating={creating ? 'true' : undefined}
-        title="Create the worktree and switch this workspace to it"
-      >
-        {creating ? <Spinner size={13} /> : <Plus size={14} aria-hidden="true" />}
-        {creating ? 'Creating worktree…' : 'Create & open worktree'}
-      </button>
+      <div className="worktree-menu-actions">
+        <button
+          key={review?.id + ':' + base}
+          type="submit"
+          className="button button-primary worktree-menu-create"
+          disabled={createBlocked}
+          aria-describedby={createBlocked ? undefined : 'worktree-create-review'}
+          aria-busy={creating ? true : undefined}
+          data-worktree-creating={creating ? 'true' : undefined}
+          title="Create the worktree and switch this workspace to it"
+        >
+          {creating ? <Spinner size={13} /> : <Plus size={14} aria-hidden="true" />}
+          {creating ? 'Creating worktree…' : 'Create & open worktree'}
+        </button>
+        {onKeep && (
+          <button type="button" className="button worktree-menu-keep" disabled={createBlocked || !!validateWorktreeName(name)}
+            title="Keep this name and base for review before creating the worktree"
+            aria-busy={keeping || undefined} onClick={() => void keep()}>
+            {keeping ? 'Checking…' : 'Keep for this chat'}
+          </button>
+        )}
+      </div>
     </form>
   );
 
@@ -352,7 +385,7 @@ export function WorktreeMenu({
           aria-label="Refresh worktrees"
           title="Refresh worktrees"
           onClick={refresh}
-          disabled={loading || busy !== null}
+          disabled={keeping || loading || busy !== null}
         >
           <RefreshCw size={13} aria-hidden="true" className={loading ? 'spin' : undefined} />
         </button>

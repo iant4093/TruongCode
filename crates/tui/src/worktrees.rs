@@ -65,6 +65,7 @@ pub use agent::WorktreeAccess;
 mod removal;
 mod reviewed;
 pub(crate) use reviewed::browse::{browse_project_worktrees, ProjectWorktrees};
+pub use reviewed::create::{review_checkout_choices, CheckoutChoices};
 pub(crate) use reviewed::data_root as checked_user_directory;
 pub use reviewed::{
     review_managed_worktrees, review_worktree_create, review_worktree_move, review_worktree_remove,
@@ -566,7 +567,11 @@ fn add_checkout(
     let raw = repo.raw;
     let main_root = repo.main_root;
     let branches = local_branches(&main_root)?;
-    let base_ref = resolve_base(base, &branches)?;
+    let mut base_ref = resolve_base(base, &branches)?;
+    if base_ref != "HEAD" {
+        // A same-named tag must never select a different base.
+        base_ref.insert_str(0, "refs/heads/");
+    }
     let branch = worktree_branch_name(name);
     if branches.iter().any(|candidate| candidate == &branch) {
         return Err(WorktreeError::BranchExists(branch));
@@ -1100,7 +1105,7 @@ fn read_worktrees(repo_root: &Path) -> Result<Vec<RawWorktree>, WorktreeError> {
 fn local_branches(repo_root: &Path) -> Result<Vec<String>, WorktreeError> {
     let output = run_git_ok(
         repo_root,
-        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        &["for-each-ref", "--format=%(refname:strip=2)", "refs/heads"],
     )?;
     let mut branches: Vec<String> = output
         .lines()
@@ -1758,6 +1763,7 @@ mod tests {
     use crate::runtime::windows_shell::powershell;
     use tempfile::TempDir;
 
+    mod create_review;
     mod removal_guards;
     mod reviewed;
 

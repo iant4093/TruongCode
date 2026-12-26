@@ -48,7 +48,7 @@ function menu(overrides: Partial<ComponentProps<typeof ProjectMenu>> = {}) {
 function checkouts(overrides: Partial<ComponentProps<typeof WorktreeMenu>> = {}) {
   act(() => root.render(createElement(WorktreeMenu, {
     anchor, list, loading: false, error: null, busy: null, createError: null, switchLocked: false,
-    createLocked: false, startupConfigured: false, target: 'location', onRefresh: vi.fn(),
+    createLocked: false, settings: null, target: 'location', onRefresh: vi.fn(),
     onOpen: select, onCreate: vi.fn(), onClose: vi.fn(), ...overrides,
   })));
   return document.querySelector<HTMLElement>('.worktree-menu-list')!;

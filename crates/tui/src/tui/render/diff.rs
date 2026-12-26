@@ -53,9 +53,9 @@ pub(super) fn prepare(area: Rect, menu: &mut Menu, idle: bool) {
     if let std::borrow::Cow::Owned(flow) = menu.reflow(width, split) {
         menu.flow = flow;
     }
-    menu.visible_choice = menu
-        .choice
-        .filter(|s| menu.page != 0 && (idle || *s == menu.source));
+    menu.visible_choice = menu.choice.filter(|s| {
+        menu.page != 0 && (idle || (*s == menu.source && menu.last_turn == menu.choosing_turn))
+    });
 }
 
 /// Keep whole display clusters when panning through tabs or wide characters.
@@ -561,21 +561,32 @@ fn sources(
         "Change diff source",
         Style::new().fg(theme.accent).bold(),
     )];
-    for source in Menu::SOURCES {
+    for (source, turn) in menu.sources() {
+        let chosen = source == choice && turn == menu.choosing_turn;
         let (label, info) = match source {
+            ReviewSource::Session if turn => {
+                ("Last turn", "Completed edits since the latest prompt")
+            }
             ReviewSource::Session => ("Session", "Completed edits in this chat"),
             ReviewSource::Uncommitted => ("Worktree", "Local changes against HEAD"),
             ReviewSource::Branch => ("Branch", "Branch and local changes since the merge base"),
         };
-        let mut name = format!("{} {label}", if source == choice { "›" } else { " " });
-        if source == menu.source {
+        let mut name = format!("{} {label}", if chosen { "›" } else { " " });
+        if source == menu.source && turn == menu.last_turn {
             name.push_str(" · current");
         }
-        if inner.width >= 52 {
+        if let Some(base) = menu
+            .base
+            .as_ref()
+            .filter(|_| source == ReviewSource::Branch)
+        {
+            name.push_str("   Base · ");
+            name.push_str(&base.label());
+        } else if inner.width >= 52 {
             name.push_str("   ");
             name.push_str(info);
         }
-        let style = if source == choice {
+        let style = if chosen {
             Style::new().fg(theme.accent).bg(theme.selection_bg).bold()
         } else {
             theme.base()
@@ -598,14 +609,21 @@ fn sources(
             theme.muted_style()
         },
     ));
-    lines.push(Line::styled(
-        "↑↓ Move  Enter Open",
-        Style::new().fg(theme.accent_soft),
-    ));
-    lines.push(Line::styled(
-        "Esc Back  B Base",
-        Style::new().fg(theme.accent_soft),
-    ));
+    if usize::from(inner.height) <= lines.len() + 1 {
+        lines.push(Line::styled(
+            "↑↓ Enter  Esc Back",
+            Style::new().fg(theme.accent_soft),
+        ));
+    } else {
+        lines.push(Line::styled(
+            "↑↓ Move  Enter Open",
+            Style::new().fg(theme.accent_soft),
+        ));
+        lines.push(Line::styled(
+            "Esc Back  B Base",
+            Style::new().fg(theme.accent_soft),
+        ));
+    }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -772,6 +790,11 @@ pub(super) fn draw(
     frame.render_widget(Clear, area);
     frame.render_widget(Block::new().style(theme.base()), area);
     let (title, summary, refresh) = match menu.source {
+        ReviewSource::Session if menu.last_turn => (
+            "Last turn changes",
+            "Edits since the latest prompt · newest first",
+            "Read-only · refreshes when the turn finishes",
+        ),
         ReviewSource::Session if menu.saved => (
             "Chat file changes",
             "This chat · includes saved edits · newest first",
@@ -945,6 +968,11 @@ pub(super) fn draw(
             content.push(Line::styled("No reviewable changes", active));
             content.push(Line::raw(
                 "Only permitted files with supported patches appear here.",
+            ));
+        } else if menu.last_turn {
+            content.push(Line::styled("No edits this turn", active));
+            content.push(Line::raw(
+                "Only completed edits after a visible prompt appear here.",
             ));
         } else {
             content.push(Line::styled("No live changes", active));

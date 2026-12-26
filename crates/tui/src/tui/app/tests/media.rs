@@ -364,6 +364,199 @@ async fn staged_browsing_uses_snapshots_and_visible_confirmations_without_losing
 }
 
 #[tokio::test]
+async fn repeated_image_caption_is_a_single_row_but_gallery_keeps_both_ordinals() {
+    use crate::tui::{clipboard, state::CopyTarget};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let guard = Guard::new(&host.runtime, &host.secret_store).unwrap();
+    let id = host.session_id;
+    let row = host.runtime.repository.get_session(id).unwrap().unwrap();
+    let prompt = "Look at [Image 1] and [Image 1]";
+    let encoded = opencode_core::encode_base64(&png(1, 1));
+    let image = MessagePart::image("image/png", &encoded, Some("pixel.png".into()));
+    let history = [
+        Message::new(
+            id,
+            Role::User,
+            vec![MessagePart::text(prompt), image.clone(), image],
+            1,
+        ),
+        Message::text(id, Role::Assistant, "A single pixel.", 2),
+    ];
+    for (mini, quiet) in [(false, false), (true, false), (true, true)] {
+        host.state.mini_replay = mini.then_some(8);
+        host.state.mini_quiet = quiet;
+        host.state.view.session_images = false;
+        host.state.begin_session(&row, &history);
+        let screen = display(&mut host, 116, 30);
+        assert_eq!(screen.matches("[image: pixel.png]").count(), 1, "{screen}");
+        assert!(screen.contains("[image: pixel.png] ×2"));
+        assert!(screen.contains(prompt) && screen.contains("A single pixel."));
+        assert!(!screen.contains(&encoded));
+        assert_eq!(host.state.transcript.len(), 4);
+        for index in [1, 2] {
+            assert!(
+                matches!(&host.state.transcript[index],TranscriptEntry::User{text} if text=="[image: pixel.png]")
+            );
+            assert_eq!(
+                host.state
+                    .media_history
+                    .sent_image(index)
+                    .unwrap()
+                    .1
+                    .as_ref(),
+                encoded
+            );
+        }
+        let copy = clipboard::checked(&host.state, CopyTarget::Chat, &guard).unwrap();
+        assert_eq!(copy.matches(prompt).count(), 1);
+        assert!(!copy.contains("pixel.png") && !copy.contains("×2"));
+        host.state.open_media(id, false);
+        let Overlay::Media(view) = &host.state.overlay else {
+            panic!("expected media gallery")
+        };
+        assert_eq!(view.rows.len(), 2);
+        assert!(view.rows[0].source == Source::User(1));
+        assert!(view.rows[1].source == Source::User(2));
+        assert!(host.active_preview.is_none());
+        host.state.close_media();
+    }
+}
+
+// Read the rendered transcript without the independent Esc ×2 footer.
+fn caption_rows(state: &AppState, width: usize) -> String {
+    let (rows, _) = render::transcript_lines(state, width, &crate::tui::theme::Theme::default());
+    assert!(rows.iter().all(|line| line.width() <= width));
+    rows.into_iter().map(|line| line.to_string()).collect()
+}
+
+#[tokio::test]
+async fn repeated_image_caption_needs_contiguous_equal_parts_of_a_single_visible_message() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let row = host.runtime.repository.get_session(id).unwrap().unwrap();
+    let bytes = opencode_core::encode_base64(&png(2, 3));
+    let named = |name: &str| MessagePart::image("image/png", &bytes, Some(name.into()));
+    let a = named("test.png");
+    let pdf = MessagePart::document("application/pdf", "JVBERi0xLjc=", Some("test.pdf".into()));
+    let audio = MessagePart::recording("audio/wav", "UklGRg==", Some("test.wav".into()));
+    let user = |parts| Message::new(id, Role::User, parts, 1);
+    let pair = |part: MessagePart| vec![part.clone(), part];
+    for parts in [
+        vec![a.clone(), named("other.png")],
+        vec![
+            a.clone(),
+            MessagePart::image("image/jpeg", &bytes, Some("test.png".into())),
+        ],
+        vec![
+            a.clone(),
+            MessagePart::image(
+                "image/png",
+                opencode_core::encode_base64(&png(2, 4)),
+                Some("test.png".into()),
+            ),
+        ],
+        vec![a.clone(), MessagePart::text(""), a.clone()],
+        vec![a.clone(), named("other.png"), a.clone()],
+        pair(named("/private/test.png")),
+        pair(named("te\u{202e}st.png")),
+        pair(named("test.png] ×3 [name")),
+        pair(named("")),
+        pair(MessagePart::image("image/unknown", &bytes, None)),
+        pair(MessagePart::image("image/png", "bad", None)),
+        pair(pdf),
+        pair(audio),
+        pair(MessagePart::text("[image: test.png]")),
+    ] {
+        host.state.begin_session(&row, &[user(parts)]);
+        let screen = caption_rows(&host.state, 120);
+        assert!(!screen.contains("×2"), "{screen}");
+        assert_eq!(screen.matches("▌ you").count(), host.state.transcript.len());
+    }
+    host.state
+        .begin_session(&row, &[user(vec![a.clone()]), user(vec![a.clone()])]);
+    let separate = caption_rows(&host.state, 120);
+    assert_eq!(separate.matches("[image: test.png]").count(), 2);
+    assert!(!separate.contains("×2"));
+    let unnamed = MessagePart::image("image/png", &bytes, None);
+    let grouped = user(vec![
+        a.clone(),
+        a.clone(),
+        MessagePart::text("[image: test.png]"),
+        unnamed.clone(),
+        unnamed.clone(),
+        unnamed,
+    ]);
+    host.state
+        .begin_session(&row, std::slice::from_ref(&grouped));
+    let screen = rendered_screen(&host.state);
+    assert_eq!(screen.matches("[image: test.png]").count(), 2);
+    assert_eq!(screen.matches("[image: test.png] ×2").count(), 1);
+    assert_eq!(screen.matches("[image] ×3").count(), 1);
+    host.state.begin_session(
+        &row,
+        &[Message::new(Uuid::new_v4(), Role::User, pair(a), 4)],
+    );
+    assert!(!caption_rows(&host.state, 120).contains("×2"));
+    host.state.mini_replay = Some(1);
+    host.state.begin_session(
+        &row,
+        &[
+            grouped,
+            Message::text(id, Role::Assistant, "Visible last answer", 5),
+        ],
+    );
+    let clipped = caption_rows(&host.state, 120);
+    assert!(clipped.contains("Visible last answer"));
+    assert!(!clipped.contains("test.png") && !clipped.contains("×2") && !clipped.contains("×3"));
+}
+
+#[tokio::test]
+async fn repeated_image_caption_requires_a_whole_retained_run_and_enough_room_for_the_count() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let row = host.runtime.repository.get_session(id).unwrap().unwrap();
+    let bytes = opencode_core::encode_base64(&png(1, 1));
+    let image = MessagePart::image("image/png", &bytes, Some("界.png".into()));
+    let history = [Message::new(id, Role::User, vec![image.clone(); 3], 1)];
+    let label = "[image: 界.png]";
+    let width = ratatui::text::Span::raw(format!("› {label} ×3")).width();
+    for mini in [false, true] {
+        host.state.mini_replay = mini.then_some(4);
+        host.state.begin_session(&row, &history);
+        assert!(caption_rows(&host.state, width).contains("[image: 界.png] ×3"));
+        let clipped = caption_rows(&host.state, width - 1);
+        assert_eq!(clipped.matches(label).count(), 3);
+        assert!(!clipped.contains("×3"));
+        assert!(caption_rows(&host.state, 120).contains("[image: 界.png] ×3"));
+        host.state.view.session_images = true;
+        assert_eq!(caption_rows(&host.state, 120).matches(label).count(), 3);
+        host.state.view.session_images = false;
+        host.state.session_id = Some(Uuid::new_v4());
+        assert_eq!(caption_rows(&host.state, 120).matches(label).count(), 3);
+        host.state.session_id = Some(id);
+        host.state.media_history.trim_payloads(bytes.len() * 2);
+        let evicted = caption_rows(&host.state, 120);
+        assert_eq!(evicted.matches(label).count(), 3);
+        assert!(!evicted.contains('×'));
+        assert!(host.state.media_history.sent_image(0).is_none());
+        assert!(host.state.media_history.sent_image(2).is_some());
+    }
+    // The oldest item's metadata was discarded. Do not silently
+    // reinterpret the visible suffix as a shorter complete run.
+    host.state
+        .begin_session(&row, &[Message::new(id, Role::User, vec![image; 129], 1)]);
+    let bounded = caption_rows(&host.state, 120);
+    assert_eq!(bounded.matches(label).count(), 129);
+    assert!(!bounded.contains('×'));
+    assert!(!host.state.media_history.contains(0));
+    assert!(host.state.media_history.contains(128));
+    assert!(host.active_preview.is_none());
+}
+
+#[tokio::test]
 async fn gallery_obeys_visible_replay_and_tool_detail_boundaries_and_drops_stale_results() {
     let _media = MEDIA_TEST.lock().await;
     let endpoint = MockAnthropic::start().await;

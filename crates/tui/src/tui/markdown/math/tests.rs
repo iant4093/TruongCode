@@ -17,6 +17,16 @@ fn lines(text: &str, width: usize) -> String {
 }
 
 #[test]
+fn opening_formula_keeps_its_first_row_and_one_gap_before_prose() {
+    let source = "```latex\nx^2\n```\n\nThat is the area.";
+    for width in [24, 58, 100] {
+        assert_eq!(lines(source, width), "│ x²\n\nThat is the area.");
+    }
+    assert_eq!(search_text(source, false), "x²\n\nThat is the area.");
+    assert_eq!(search_text(source, true), source);
+}
+
+#[test]
 fn terminal_math_agrees_with_visible_search_and_respects_source_mode() {
     let md = r"Mass $E=mc^2$, compare \(\alpha \le \frac{1}{2}\).
 

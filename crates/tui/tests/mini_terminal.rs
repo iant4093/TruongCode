@@ -25,12 +25,16 @@ mod export_location;
 
 #[path = "mini_terminal/attachment_marks.rs"]
 mod attachment_marks;
+#[path = "mini_terminal/diff_scope.rs"]
+mod diff_scope;
 #[path = "mini_terminal/escapes.rs"]
 mod escapes;
 #[path = "mini_terminal/failure.rs"]
 mod failure;
 #[path = "mini_terminal/fence.rs"]
 mod fence;
+#[path = "mini_terminal/image_captions.rs"]
+mod image_captions;
 #[path = "mini_terminal/launch_chat.rs"]
 mod launch_chat;
 #[path = "mini_terminal/launch_session.rs"]
@@ -39,6 +43,8 @@ mod launch_session;
 mod leader_editor;
 #[path = "mini_terminal/link_references.rs"]
 mod link_references;
+#[path = "mini_terminal/margins.rs"]
+mod margins;
 #[path = "mini_terminal/math_stream.rs"]
 mod math_stream;
 #[path = "mini_terminal/mcp_auth.rs"]
@@ -57,6 +63,8 @@ mod picker_signals;
 mod piped;
 #[path = "mini_terminal/program_status.rs"]
 mod program_status;
+#[path = "mini_terminal/proposal.rs"]
+mod proposal;
 #[path = "mini_terminal/run_progress.rs"]
 mod run_progress;
 #[path = "mini_terminal/settings_keys.rs"]
@@ -11707,10 +11715,24 @@ async fn mini_pty_only_spends_on_a_painted_goal_and_never_prints_private_reviews
     term.wait("Ready");
     assert_eq!(server.request_count(), 2);
     term.send(b"/goal\r");
-    term.wait("Goal paused");
-    term.wait("PRIVATE_OBJECTIVE");
+    // The paused footer and private transcript also contain the status
+    // and objective. Require the actual dialog and its controls together
+    // before typing. Moving between dialogs can repaint only changed
+    // cells of the confirmation hint, so inspect the terminal screen.
+    let mut screen = WorkbenchScreen::new();
+    screen.wait(
+        &mut term,
+        &[
+            "Goal paused · /goal",
+            "PRIVATE_OBJECTIVE",
+            "R Resume · N New · C Clear",
+        ],
+    );
     term.send(b"c");
-    term.wait("Ctrl+Y Clear");
+    screen.wait(
+        &mut term,
+        &["Clear goal", "PRIVATE_OBJECTIVE", "Ctrl+Y Clear saved goal"],
+    );
     term.send(b"\x19");
     term.wait("Scrollback on");
     let public = term.quit();

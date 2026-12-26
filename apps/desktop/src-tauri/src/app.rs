@@ -135,6 +135,7 @@ pub(crate) mod stats;
 mod task_replay;
 mod terminal_launch;
 pub(crate) mod workers;
+mod worktree_create;
 pub(crate) mod worktree_open;
 pub use worktree_open::Listing as ReviewedWorktrees;
 mod worktree_removal;
@@ -184,7 +185,7 @@ use crate::workspace_watch::{
     WorkspaceFilesEventSink, WorkspaceWatchStatus, WorkspaceWatcher, IGNORED_DIR_NAMES,
     MAX_CHANGED_PATHS, WATCH_DEBOUNCE_MS, WATCH_MAX_BATCH_MS,
 };
-use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
+use crate::worktrees::{WorktreeList, WorktreeSettings};
 use opencode_tui::tui::commit_preference_change;
 
 /// The chat or unsent draft that owned the model, agent or effort picker.
@@ -838,6 +839,7 @@ struct Inner {
     /// Only rows returned by the desktop Worktrees commands.
     displayed_worktrees: HashMap<String, crate::worktrees::WorktreeInfo>,
     worktree_review: Option<worktree_open::Review>,
+    worktree_creation: Option<worktree_create::Review>,
     /// An explicit user command has its own runner, never the chat runner.
     user_shell: Option<(LocalShell, AgentRunner)>,
     /// T64: a display-runtime build/install for view-while-running is in
@@ -892,6 +894,7 @@ impl Inner {
     /// menu opens. Replacing a directory need not change its path.
     fn replace_runtime(&mut self, runtime: Arc<Runtime>) -> Option<Arc<Runtime>> {
         self.worktree_review = None;
+        self.worktree_creation = None;
         self.mcp_auth_reviews.clear();
         self.mcp_auth_overrides.clear();
         self.mcp_skill_reviews.clear();
@@ -968,6 +971,7 @@ impl Inner {
             removing_worktree: std::sync::Weak::new(),
             displayed_worktrees: HashMap::new(),
             worktree_review: None,
+            worktree_creation: None,
             user_shell: None,
             display_switching: false,
             mode,
@@ -1028,6 +1032,13 @@ impl Inner {
             .is_some_and(|review| !review.current(self))
         {
             self.worktree_review = None;
+        }
+        if self
+            .worktree_creation
+            .as_ref()
+            .is_some_and(|review| !review.current(self))
+        {
+            self.worktree_creation = None;
         }
         if self
             .mcp_import_review
@@ -4853,6 +4864,7 @@ impl AppRuntime {
             // A new empty thread has a different owner even when all of its
             // settings match. Drop any outstanding picker and goal review.
             state.worktree_review = None;
+            state.worktree_creation = None;
             state.tree_inventory_request = Uuid::nil();
             if let Some(owner) = state.context_picker.upgrade() {
                 owner.invalidate();
@@ -8477,7 +8489,7 @@ impl AppRuntime {
         let workspace = runtime.workspace_root.clone();
         let data_dir = self.paths_for(&workspace)?.data_dir;
         let request = Uuid::new_v4();
-        let (owner, previous) = {
+        let (owner, previous, prior_create) = {
             let mut state = self.inner.lock().await;
             if !state
                 .runtime
@@ -8491,20 +8503,26 @@ impl AppRuntime {
             (
                 worktree_open::Owner::capture(&state),
                 state.worktree_review.take(),
+                state.worktree_creation.take(),
             )
         };
         let display = runtime.clone();
-        let (list, inventory, rows) = run_worktree_task(move || {
+        let (list, inventory, rows, choices) = run_worktree_task(move || {
             let list = crate::worktrees::list_worktrees(&workspace, &data_dir)?;
             let inventory = crate::workspace_files::Inventory::capture(&display, &list);
             let rows = worktree_open::Rows::capture(&list);
-            Ok((list, inventory, rows))
+            // Creation is optional. An unavailable or unreviewable base
+            // cannot prevent listing or opening existing worktrees.
+            let choices =
+                crate::worktrees::review_checkout_choices(&workspace, &data_dir, &list).ok();
+            Ok((list, inventory, rows, choices))
         })
         .await?;
         self.remember_worktrees(&runtime, &list.worktrees, true)
             .await;
         let mut state = self.inner.lock().await;
         let mut review_id = None;
+        let mut creation = None;
         if !state.retired
             && request == state.tree_inventory_request
             && state
@@ -8513,67 +8531,18 @@ impl AppRuntime {
                 .is_some_and(|active| Arc::ptr_eq(active, &runtime))
         {
             state.tree_inventory = inventory;
+            if let (Some(owner), Some(choices)) = (owner.clone(), choices) {
+                creation = worktree_create::register(&mut state, prior_create, owner, choices);
+            }
             if let (Some(owner), Some(rows)) = (owner, rows) {
                 review_id = worktree_open::register(&mut state, previous, owner, rows);
             }
         }
-        Ok(worktree_open::Listing { list, review_id })
-    }
-
-    #[cfg(test)]
-    pub async fn create_worktree(
-        &self,
-        name: &str,
-        base: Option<&str>,
-    ) -> Result<WorktreeCreateResult, String> {
-        let runtime = self.require_runtime().await?;
-        self.create_worktree_for_workspace(&runtime.workspace_key, name, base)
-            .await
-    }
-
-    /// T37/T48: create worktree `truongcode/<name>` at the app-managed worktrees
-    /// folder, based on `HEAD` (default) or an existing local branch, then run
-    /// the base repository's project-level startup script once inside it. The
-    /// runtime keeps serving the current workspace. The picker refreshes
-    /// the Git inventory before explicitly opening the new checkout.
-    ///
-    /// Resolves with the new worktree row **and** the startup result; a script
-    /// failure or timeout never removes the worktree and never errors here.
-    pub async fn create_worktree_for_workspace(
-        &self,
-        expected_workspace: &str,
-        name: &str,
-        base: Option<&str>,
-    ) -> Result<WorktreeCreateResult, String> {
-        // Match the exact workspace displayed when the branch was chosen.
-        // Never resolve a new runtime after accepting this request.
-        let runtime = {
-            let state = self.inner.lock().await;
-            state
-                .runtime
-                .as_ref()
-                .filter(|runtime| {
-                    !state.retired
-                        && !state.transitioning
-                        && !state.display_switching
-                        && !expected_workspace.is_empty()
-                        && runtime.workspace_key == expected_workspace
-                })
-                .cloned()
-                .ok_or("The workspace changed. Refresh worktrees and try again.")?
-        };
-        crate::worktrees::validate_worktree_name(name).map_err(|error| error.to_string())?;
-        let workspace = runtime.workspace_root.clone();
-        let data_dir = self.paths_for(&workspace)?.data_dir;
-        let name = name.trim().to_owned();
-        let base = base.map(ToOwned::to_owned);
-        let result = run_worktree_task(move || {
-            crate::worktrees::create_worktree(&workspace, &data_dir, &name, base.as_deref())
+        Ok(worktree_open::Listing {
+            list,
+            review_id,
+            creation,
         })
-        .await?;
-        self.remember_worktrees(&runtime, std::slice::from_ref(&result.worktree), false)
-            .await;
-        Ok(result)
     }
 
     /// T37: remove one worktree currently listed for the active repository.

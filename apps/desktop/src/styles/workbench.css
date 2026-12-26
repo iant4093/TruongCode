@@ -23620,6 +23620,56 @@ html[data-resolved-scheme='light'] .composer-worktree-switcher.is-worktree-activ
   line-height: 1.4;
 }
 
+.worktree-create-review {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px 10px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.worktree-create-review > details {
+  min-width: 0;
+}
+
+.worktree-create-review summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.worktree-create-review code,
+.worktree-create-review pre {
+  color: var(--text-primary);
+  font: 11px/1.5 var(--font-mono);
+  user-select: text;
+}
+
+.worktree-create-review > pre {
+  flex: 1 0 100%;
+  min-width: 0;
+  max-height: 104px;
+  margin: 0;
+  padding: 5px 7px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  tab-size: 4;
+}
+
+.worktree-create-review :focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.settings-worktree-create .worktree-create-review {
+  margin-top: 10px;
+}
+
 .worktree-menu-draft {
   display: flex;
   align-items: center;
@@ -23633,7 +23683,15 @@ html[data-resolved-scheme='light'] .composer-worktree-switcher.is-worktree-activ
   margin: 0;
 }
 
-.worktree-menu-create {
+.worktree-menu-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.worktree-menu-actions .button {
+  flex: 1 0 auto;
+  max-width: 100%;
   justify-content: center;
   min-height: 30px;
   padding: 5px 10px;

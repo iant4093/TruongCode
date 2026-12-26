@@ -30,6 +30,7 @@ enum Action {
     CycleVariant,
     Terminal(Control),
     GitDiff(ReviewSource),
+    LastDiff,
     Custom(usize),
     Setting(usize),
     Editor(super::editor_context::Action, Uuid),
@@ -490,6 +491,7 @@ impl Row {
             }
             Action::Native(Builtin::Queue) => "Opening the queue pauses waiting prompts.",
             Action::Native(Builtin::Diff) => "Review live and saved edits from this chat without changing the draft.",
+            Action::LastDiff => "Review completed edits since the latest prompt. Your draft stays in place.",
             Action::GitDiff(ReviewSource::Branch) => "Compare the branch and local edits with the merge base. Your draft stays in place.",
             Action::GitDiff(_) => "Review staged, unstaged and untracked files. Your draft stays in place.",
             Action::Native(Builtin::Workers) => {
@@ -696,6 +698,10 @@ impl AppState {
                         row.command = command.into();
                         add(row);
                     }
+                    let mut row =
+                        Row::new(Action::LastDiff, "Review last turn changes", "Session", "");
+                    row.command = "diff turn".into();
+                    add(row);
                 }
                 SlashCommandKind::Builtin(command) => add(Row::native(command)),
                 SlashCommandKind::Custom
@@ -1221,6 +1227,7 @@ impl AppState {
         }
         match row.action {
             Action::GitDiff(source) => return self.request_diff_source(false, source),
+            Action::LastDiff => return self.request_diff_scope(false, ReviewSource::Session, true),
             Action::Native(native) => return self.run_native(native),
             Action::CycleVariant => return self.cycle_primary_or_variant(false, true),
             Action::Terminal(control) => {

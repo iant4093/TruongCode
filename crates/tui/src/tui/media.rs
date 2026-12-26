@@ -139,6 +139,39 @@ struct Sent {
     item: Item,
     data: Option<Arc<str>>,
     saved: Option<VisibleImage>,
+    caption: Option<Caption>,
+}
+
+// A display hint only. Compare admitted parts once, never their labels
+// alone, and never scan image data on the drawing path.
+struct Caption {
+    session: Uuid,
+    message: Uuid,
+    ordinal: usize,
+    repeated: bool,
+}
+
+impl Caption {
+    fn capture(message: &opencode_core::Message, ordinal: usize) -> Option<Self> {
+        let part = message.parts.get(ordinal)?;
+        let opencode_core::MessagePart::Image { name, .. } = part else {
+            return None;
+        };
+        if let Some(name) = name {
+            if safe_name(Some(name)).as_ref() != Some(name)
+                || name.contains(['[', ']', '×'])
+                || name.chars().any(super::palette::unsafe_character)
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            session: message.session_id,
+            message: message.id,
+            ordinal,
+            repeated: ordinal.checked_sub(1).and_then(|i| message.parts.get(i)) == Some(part),
+        })
+    }
 }
 
 /// Only user-image payloads need a separate cache. Tool cards already own
@@ -218,6 +251,7 @@ impl MediaHistory {
                 item,
                 data,
                 saved: None,
+                caption: None,
             },
         );
     }
@@ -239,6 +273,10 @@ impl MediaHistory {
         if let Some(sent) = self.items.get_mut(&entry) {
             if sent.data.is_some() {
                 sent.saved = VisibleImage::capture(message, ordinal);
+                sent.caption = sent
+                    .saved
+                    .as_ref()
+                    .and_then(|_| Caption::capture(message, ordinal));
             } else if matches!(sent.item.mime, "video/mp4" | "video/quicktime") {
                 sent.item.recording = VisibleRecording::index(message, ordinal);
             }
@@ -435,6 +473,58 @@ pub enum MediaAction {
 }
 
 impl AppState {
+    /// Coalesce only a fully retained run belonging to one visible
+    /// message. Preview cells and gallery ordinals remain one per part.
+    pub(super) fn repeated_image_caption(
+        &self,
+        entry: usize,
+        text: &str,
+        width: usize,
+    ) -> Option<(String, usize)> {
+        if self.view.session_images || self.worker_parent.is_some() {
+            return None;
+        }
+        let first = self.media_history.items.get(&entry)?;
+        let image = first.caption.as_ref()?;
+        if image.repeated
+            || self.session_id != Some(image.session)
+            || first.data.is_none()
+            || (text != "[image]"
+                && text
+                    .strip_prefix("[image: ")
+                    .and_then(|label| label.strip_suffix(']'))
+                    != Some(first.item.name.as_str()))
+        {
+            return None;
+        }
+        let mut count = 1;
+        for (&index, sent) in self.media_history.items.range(entry..).skip(1) {
+            let Some(next) = sent.caption.as_ref() else {
+                break;
+            };
+            if index != entry + count
+                || !next.repeated
+                || next.message != image.message
+                || next.session != image.session
+                || next.ordinal != image.ordinal + count
+            {
+                break;
+            }
+            if sent.data.is_none()
+                || self.prompt_folded(index)
+                || !matches!(self.transcript.get(index),Some(TranscriptEntry::User{text:caption}) if caption==text)
+            {
+                return None;
+            }
+            count += 1;
+        }
+        if count == 1 {
+            return None;
+        }
+        let caption = format!("{text} ×{count}");
+        (ratatui::text::Span::raw(&caption).width() + 2 <= width).then_some((caption, count))
+    }
+
     pub(super) fn request_media(&mut self, slash: bool) -> Vec<Effect> {
         self.suppress_repeat = true;
         let Some(session) = self.session_id else {

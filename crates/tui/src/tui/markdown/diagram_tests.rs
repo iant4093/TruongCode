@@ -26,6 +26,42 @@ fn opening_mermaid_block_projects_only_when_closed_and_keeps_the_next_paragraph(
 }
 
 #[test]
+fn adjacent_fences_keep_one_gap_between_formulas_and_before_a_final_diagram() {
+    let source = concat!(
+        "The area is:\n\n```latex\nx^2\n```\n\nand the root:\n\n",
+        "```latex\n\\sqrt{x}\n```\n\n```latex\na+b\n```\n\n",
+        "- parse\n- render\n\n```mermaid\nflowchart LR\n  A --> B\n```",
+    );
+    for width in [28, 58, 100] {
+        let rendered = drawing(source, width);
+        let rows = rendered.lines().map(str::trim).collect::<Vec<_>>();
+        assert_eq!(
+            &rows[..14],
+            [
+                "The area is:",
+                "",
+                "│ x²",
+                "",
+                "and the root:",
+                "",
+                "│ √x",
+                "",
+                "│ a+b",
+                "",
+                "• parse",
+                "• render",
+                "",
+                "┌───┐    ┌───┐"
+            ]
+        );
+        assert_eq!(rows.len(), 16, "{rendered}");
+        assert_eq!(rows[14], "│ A │───▶│ B │");
+        assert_eq!(rows[15], "└───┘    └───┘");
+    }
+    assert_eq!(search_text(source, true), source);
+}
+
+#[test]
 fn diagram_search_tracks_only_labels_between_math_tables_and_code() {
     let md = r"Cost $x^2$
 ~~~MERMAID

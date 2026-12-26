@@ -19778,7 +19778,10 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
         let rejected = invoke_ipc(
             &webview,
             "create_worktree",
-            json!({"expectedWorkspace": wrong, "name":"stale", "base":"main"}),
+            worktree_create::reviewed(
+                &webview,
+                json!({"expectedWorkspace": wrong, "name":"stale", "base":"main"}),
+            ),
         )
         .unwrap_err();
         assert_eq!(
@@ -19796,7 +19799,10 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
     let created = invoke_ipc(
         &webview,
         "create_worktree",
-        json!({"expectedWorkspace": owner, "name": "ipc-worktree", "base": "main"}),
+        worktree_create::reviewed(
+            &webview,
+            json!({"expectedWorkspace": owner, "name": "ipc-worktree", "base": "main"}),
+        ),
     )
     .expect("create_worktree IPC ok");
     assert_eq!(created["worktree"]["name"], "ipc-worktree");
@@ -19820,7 +19826,10 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
     let head_made = invoke_ipc(
         &webview,
         "create_worktree",
-        json!({"expectedWorkspace": owner, "name": "ipc-head"}),
+        worktree_create::reviewed(
+            &webview,
+            json!({"expectedWorkspace": owner, "name": "ipc-head"}),
+        ),
     )
     .expect("create_worktree default base IPC ok");
     assert_eq!(head_made["worktree"]["branch"], "truongcode/ipc-head");
@@ -19834,7 +19843,10 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
     let bad_name = invoke_ipc(
         &webview,
         "create_worktree",
-        json!({"expectedWorkspace": owner, "name": "Bad Name"}),
+        worktree_create::reviewed(
+            &webview,
+            json!({"expectedWorkspace": owner, "name": "Bad Name"}),
+        ),
     )
     .expect_err("invalid worktree name");
     assert_eq!(
@@ -19846,7 +19858,10 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
     let bad_base = invoke_ipc(
         &webview,
         "create_worktree",
-        json!({"expectedWorkspace": owner, "name": "bad-base", "base": "nope"}),
+        worktree_create::reviewed(
+            &webview,
+            json!({"expectedWorkspace": owner, "name": "bad-base", "base": "nope"}),
+        ),
     )
     .expect_err("invalid base branch");
     assert_eq!(
@@ -19862,7 +19877,10 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
     assert!(invoke_ipc(
         &webview,
         "create_worktree",
-        json!({"expectedWorkspace": owner, "name":"after-switch", "base":"main"})
+        worktree_create::reviewed(
+            &webview,
+            json!({"expectedWorkspace": owner, "name":"after-switch", "base":"main"})
+        )
     )
     .is_err());
     assert!(!Path::new(dir).join("after-switch").exists());
@@ -20081,7 +20099,10 @@ $path = $env:TRUONGCODE_WORKTREE_PATH
     let created = invoke_ipc(
         &webview,
         "create_worktree",
-        json!({"expectedWorkspace": owner, "name": "ipc-started"}),
+        worktree_create::reviewed(
+            &webview,
+            json!({"expectedWorkspace": owner, "name": "ipc-started"}),
+        ),
     )
     .expect("create_worktree IPC ok with startup");
     let created_path = created["worktree"]["path"]
@@ -20129,7 +20150,10 @@ $path = $env:TRUONGCODE_WORKTREE_PATH
     let broken = invoke_ipc(
         &webview,
         "create_worktree",
-        json!({"expectedWorkspace": owner, "name": "ipc-broken"}),
+        worktree_create::reviewed(
+            &webview,
+            json!({"expectedWorkspace": owner, "name": "ipc-broken"}),
+        ),
     )
     .expect("create IPC still succeeds when startup fails");
     assert_eq!(broken["startup"]["status"], "failed");
@@ -35044,7 +35068,10 @@ async fn move_session_ipc_commands_are_registered_with_the_documented_wire_shape
     let worktree = invoke_ipc(
         &webview,
         "create_worktree",
-        json!({"expectedWorkspace": source_key, "name": "ipc-target", "base": null}),
+        worktree_create::reviewed(
+            &webview,
+            json!({"expectedWorkspace": source_key, "name": "ipc-target", "base": null}),
+        ),
     )
     .expect("create worktree over IPC");
     let worktree_path = worktree["worktree"]["path"]
@@ -37531,6 +37558,7 @@ mod user_shell;
 mod worker_activity;
 mod worker_guards;
 mod workspace_files_git;
+mod worktree_create;
 mod worktree_draft;
 mod worktree_open;
 mod worktree_removal;
