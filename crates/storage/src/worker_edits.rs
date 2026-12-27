@@ -55,14 +55,19 @@ impl Scope {
 }
 
 pub(crate) fn scope(repo: &SqliteRepository, requested: Uuid) -> Result<Scope, StorageError> {
+    let db = repo.lock()?;
+    scope_on(&db, requested)
+}
+
+pub(crate) fn scope_on(db: &Connection, requested: Uuid) -> Result<Scope, StorageError> {
     let direct = Scope {
         owner: requested,
         worker_entries: None,
     };
-    let Some(parent) = repo.get_session(requested)?.and_then(|s| s.parent_id) else {
+    let Some(parent) = crate::repository::select_session(db, requested)?.and_then(|s| s.parent_id)
+    else {
         return Ok(direct);
     };
-    let db = repo.lock()?;
     if !db.table_exists(None, "worker_edits")? {
         return Ok(direct);
     }

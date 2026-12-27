@@ -935,8 +935,18 @@ impl AppState {
             return Vec::new();
         }
 
-        if key.modifiers == KeyModifiers::SUPER && matches!(key.code, KeyCode::Char('f' | 'F')) {
-            if key.kind == KeyEventKind::Press {
+        // Explicit shortcuts and modal keys already had priority. Neither
+        // Super+F nor a shifted Ctrl+F may revive a displaced Find binding.
+        if matches!(key.code, KeyCode::Char('f' | 'F'))
+            && (key.modifiers == KeyModifiers::SUPER || ctrl && !alt)
+        {
+            if key.kind == KeyEventKind::Press
+                && self.keymap.default_find()
+                && self.prompt_available()
+                && !self.picker_barrier
+                && !self.clipboard_barrier
+                && !self.context_paint_pending()
+            {
                 self.open_navigation(false, "");
             }
             return Vec::new();
@@ -990,10 +1000,6 @@ impl AppState {
         // 6. Global control shortcuts.
         if ctrl {
             match key.code {
-                KeyCode::Char('f' | 'F') if !alt => {
-                    self.open_navigation(false, "");
-                    return Vec::new();
-                }
                 KeyCode::Home | KeyCode::Char('g' | 'G') => {
                     TranscriptMotion::First.apply(self);
                     return Vec::new();
@@ -1005,22 +1011,33 @@ impl AppState {
                 KeyCode::Char('k' | 'K') if !alt => {
                     return self.queue_request(QueueAction::First);
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') => {
-                    // A second queued picker shortcut cannot open a Build
-                    // chat before the newly selected agent has painted.
-                    if self.picker_barrier {
+                KeyCode::Char(c @ ('n' | 'N' | 'l' | 'L' | 'r' | 'R')) => {
+                    // Explicit bindings ran first. A modified fallback may
+                    // use only its own original key, so replacing Ctrl+R
+                    // leaves Ctrl+L intact and never revives Ctrl+Shift+R.
+                    let original = KeyEvent::new(key.code, KeyModifiers::CONTROL);
+                    if key.kind != KeyEventKind::Press
+                        || !self.keymap.unassigned(original)
+                        || !self.prompt_available()
+                        || self.picker_barrier
+                        || self.clipboard_barrier
+                        || self.context_paint_pending()
+                    {
                         return Vec::new();
                     }
-                    self.overlay = Overlay::None;
-                    return vec![Effect::NewSession];
-                }
-                KeyCode::Char('l')
-                | KeyCode::Char('L')
-                | KeyCode::Char('r')
-                | KeyCode::Char('R') => {
+                    if matches!(c, 'n' | 'N') {
+                        self.overlay = Overlay::None;
+                        return vec![Effect::NewSession];
+                    }
                     return vec![Effect::OpenSessions];
                 }
-                KeyCode::Char('u') | KeyCode::Char('U') => {
+                // This legacy shortcut writes files. Enhanced terminals
+                // distinguish held keys and unrelated chords like Ctrl+Shift+U.
+                KeyCode::Char('u' | 'U')
+                    if key.modifiers == KeyModifiers::CONTROL
+                        && key.kind == KeyEventKind::Press
+                        && self.prompt_available() =>
+                {
                     if self.busy {
                         self.push_notice(
                             NoticeKind::Warning,
@@ -4112,6 +4129,49 @@ mod tests {
             t0 + std::time::Duration::from_millis(100),
         );
         assert!(after_typing.is_empty(), "typing disarms the quit");
+    }
+
+    #[test]
+    fn snapshot_shortcut_keeps_modified_navigation_editing_and_custom_keys_local() {
+        use KeyModifiers as Mods;
+        let mut state = state();
+        let now = Instant::now();
+        let ctrl = Mods::CONTROL;
+        let stroke = |mods, kind| KeyEvent::new_with_kind(KeyCode::Char('u'), mods, kind);
+        state.composer.set_text("draft");
+        state.viewport_rows = 14;
+        for mods in [Mods::SHIFT, Mods::SUPER, Mods::HYPER, Mods::META] {
+            assert!(state
+                .handle_key(stroke(ctrl | mods, KeyEventKind::Press), now)
+                .is_empty());
+        }
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            assert!(state.handle_key(stroke(ctrl, kind), now).is_empty());
+        }
+        assert!(state
+            .handle_key(stroke(ctrl | Mods::ALT, KeyEventKind::Press), now)
+            .is_empty());
+        assert_eq!(state.scroll_back, 7);
+        assert_eq!(state.composer.text(), "draft");
+        state.keymap =
+            serde_json::from_str(r#"{"input.delete":"ctrl+u","settings.open":"ctrl+shift+u"}"#)
+                .unwrap();
+        state.composer.move_left();
+        assert!(state
+            .handle_key(stroke(ctrl, KeyEventKind::Press), now)
+            .is_empty());
+        assert_eq!(state.composer.text(), "draf");
+        assert!(state
+            .handle_key(stroke(ctrl | Mods::SHIFT, KeyEventKind::Press), now)
+            .is_empty());
+        assert!(matches!(state.overlay, Overlay::Transcript { .. }));
+        state.handle_key(press(KeyCode::Esc), now);
+        assert!(state.overlay.is_none());
+        state.cancelling = true;
+        assert!(state
+            .handle_key(stroke(ctrl, KeyEventKind::Press), now)
+            .is_empty());
+        assert_eq!(state.composer.text(), "draf");
     }
 
     #[test]

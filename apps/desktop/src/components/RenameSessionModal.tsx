@@ -6,7 +6,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Pencil } from 'lucide-react';
-import { generateTitle, type TitleTarget } from '../contract';
 import {
   SESSION_TITLE_MAX_CHARS,
   validateSessionTitle,
@@ -15,14 +14,18 @@ import { Spinner } from './ui';
 
 export function RenameSessionModal({
   currentTitle,
-  suggestion,
+  suggestOnOpen,
+  previousRequest,
+  onGenerate,
   busy,
   error,
   onCancel,
   onSubmit,
 }: {
   currentTitle: string;
-  suggestion?: TitleTarget | null;
+  suggestOnOpen: boolean;
+  previousRequest?: Promise<void>;
+  onGenerate?: () => Promise<string | null>;
   busy: boolean;
   /** Server-side failure from the last save attempt (kept in the dialog). */
   error: string | null;
@@ -30,11 +33,17 @@ export function RenameSessionModal({
   onSubmit: (title: string) => Promise<void> | void;
 }) {
   const [value, setValue] = useState(currentTitle);
-  const [generating, setGenerating] = useState(Boolean(suggestion));
-  const [suggestionError, setSuggestionError] = useState<string | null>(null);
+  // Snapshot the previous request once, before this dialog starts its own.
+  const [waiting, setWaiting] = useState(previousRequest);
+  const [generating, setGenerating] = useState(suggestOnOpen && !previousRequest);
+  const [suggestion, setSuggestion] = useState<string | null>(null);
+  const [suggestionError, setSuggestionError] = useState<string | null>(
+    suggestOnOpen && previousRequest ? 'Could not generate a second title while a request was pending.' : null,
+  );
   const [validation, setValidation] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const requesting = useRef(false);
   const busyRef = useRef(busy);
   busyRef.current = busy;
 
@@ -48,26 +57,51 @@ export function RenameSessionModal({
     );
   }
 
-  useEffect(() => {
-    if (!suggestion) return;
-    let cancelled = false;
-    // React may immediately remount effects in development. Only send once.
-    queueMicrotask(async () => {
-      if (cancelled) return;
-      try {
-        const next = await generateTitle(suggestion);
-        if (!cancelled) setValue(next);
-      } catch {
-        if (!cancelled) setSuggestionError('Could not generate a title. Try again or enter one manually.');
-      } finally {
-        if (!cancelled) setGenerating(false);
-      }
+  function accept(title: string, focus = false) {
+    setValue(title);
+    setValidation(null);
+    setSuggestionError(null);
+    if (focus) queueMicrotask(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
     });
+  }
+
+  async function generate() {
+    if (busyRef.current || requesting.current || waiting || !panelRef.current?.isConnected) return;
+    requesting.current = true;
+    setGenerating(true);
+    setSuggestionError(null);
+    const next = await onGenerate?.();
+    requesting.current = false;
+    if (!panelRef.current?.isConnected) return;
+    setGenerating(false);
+    if (!next) {
+      setSuggestionError('Could not generate a title. Try again or enter one manually.');
+      return;
+    }
+    setSuggestion(next);
+    // Preserve a typed draft until the user explicitly takes the suggestion.
+    if (value === currentTitle || value === suggestion) accept(next);
+  }
+
+  // Capture only the opening action. A completed earlier request, a prop
+  // refresh or a retry must never start another model call on its own.
+  const openRequest = useRef(suggestOnOpen && !previousRequest ? generate : null);
+  useEffect(() => {
+    let cancelled = false;
+    if (waiting) {
+      void waiting.then(() => { if (!cancelled) setWaiting(undefined); });
+    } else if (openRequest.current) {
+      // Only the explicit Commands action can start a request on open.
+      queueMicrotask(() => { if (!cancelled) void openRequest.current?.(); });
+    }
     return () => { cancelled = true; };
-  }, [suggestion]);
+  }, [waiting]);
 
   useEffect(() => {
     queueMicrotask(() => {
+      if (panelRef.current?.contains(document.activeElement) && document.activeElement !== panelRef.current) return;
       if (generating) {
         panelRef.current?.focus();
         return;
@@ -79,6 +113,7 @@ export function RenameSessionModal({
 
   useEffect(() => {
     const handleWindowKeydown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
         if (!busyRef.current) {
           event.preventDefault();
@@ -126,7 +161,7 @@ export function RenameSessionModal({
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || generating) return;
+    if (busy || generating || requesting.current) return;
     const message = validateSessionTitle(value);
     if (message !== null) {
       setValidation(message);
@@ -140,7 +175,7 @@ export function RenameSessionModal({
   const trimmed = value.trim();
   const count = Array.from(trimmed).length;
   const over = count > SESSION_TITLE_MAX_CHARS;
-  const shownError = validation ?? error ?? suggestionError;
+  const shownError = suggestionError ?? validation ?? error;
 
   return (
     <div
@@ -160,10 +195,14 @@ export function RenameSessionModal({
       >
         <h3 id="rename-title">Rename session</h3>
         <p id="rename-desc">
-          {suggestion ? <>Review before saving. Current title “{currentTitle}”</> : 'Updates everywhere after saving.'}
+          {suggestOnOpen || suggestion ? <>Review before saving. Current title “{currentTitle}”</> : 'Updates everywhere after saving.'}
         </p>
 
-        <form onSubmit={submit} noValidate>
+        <form onSubmit={submit} noValidate onKeyDown={(event) => {
+          if (event.key === 'Enter' && (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229)) {
+            event.preventDefault();
+          }
+        }}>
           <label className="settings-field" htmlFor="rename-title-input">
             <span>Session title</span>
           </label>
@@ -179,7 +218,7 @@ export function RenameSessionModal({
             autoComplete="off"
             autoCapitalize="off"
             disabled={busy || generating}
-            aria-invalid={shownError !== null || over ? 'true' : undefined}
+            aria-invalid={validation !== null || error !== null || over ? 'true' : undefined}
             aria-describedby="rename-title-hint"
           />
           <div className="rename-meta">
@@ -193,6 +232,26 @@ export function RenameSessionModal({
               {count}/{SESSION_TITLE_MAX_CHARS}
             </span>
           </div>
+          {onGenerate && !generating && (
+            <div className="rename-generator">
+              <button type="button" className="button rename-generate" onClick={() => void generate()}
+                disabled={busy || !!waiting} aria-describedby="rename-model-note">
+                {suggestion ? 'Regenerate title' : 'Generate title'}
+              </button>
+              <span className="muted" id="rename-model-note">
+                {waiting ? 'Waiting for the previous request to finish…' : 'Uses the title model with the first prompt in this chat.'}
+              </span>
+            </div>
+          )}
+          {suggestion && suggestion !== value && (
+            <div className="rename-generator">
+              <button type="button" className="button" onClick={() => accept(suggestion, true)}
+                disabled={busy || generating} aria-describedby="rename-suggestion">
+                Use suggestion
+              </button>
+              <span id="rename-suggestion" role="status" dir="auto">{suggestion}</span>
+            </div>
+          )}
           {shownError !== null && (
             <div className="error-banner workspace-inline-error rename-error" role="alert">
               {shownError}
@@ -204,7 +263,7 @@ export function RenameSessionModal({
               {generating ? 'Generating title…' : 'Saving…'}
             </p>
           )}
-          <div className="confirm-actions workspace-actions">
+          <div className="confirm-actions">
             <button type="button" className="button" onClick={onCancel} disabled={busy}>
               Cancel
             </button>

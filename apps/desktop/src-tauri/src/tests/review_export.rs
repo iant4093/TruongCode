@@ -508,3 +508,30 @@ async fn working_tree_legacy_explicit_owner_obeys_the_target_projects_local_deni
     assert!(!wire.contains("private.txt") && !wire.contains("confidential contents"));
     host.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_review_reads_live_snapshots_and_hides_invalid_stored_paths_at_ipc() {
+    let host = Workbench::start().await;
+    let db = SqliteRepository::open(import_file_path(&host.fixture)).unwrap();
+    let request = host.query("session");
+    let clean = invoke_ipc(&host.main, "review_changes", request.clone()).unwrap();
+    assert_eq!(clean["files"], json!([]));
+    db.insert_snapshot(&opencode_core::SnapshotRecord {
+        id: Uuid::new_v4(),
+        session_id: host.session,
+        message_id: Uuid::new_v4(),
+        git_tree_oid: "0".repeat(40),
+        files: vec!["../PRIVATE_REVIEW_PATH".into()],
+        created_at: 10,
+    })
+    .unwrap();
+    let error = invoke_ipc(&host.main, "review_changes", request)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Refresh Review"), "{error}");
+    assert!(!error.contains("PRIVATE_REVIEW_PATH"));
+    assert_eq!(db.list_snapshots(host.session).unwrap().len(), 1);
+    assert_eq!(host.fixture.read_workspace_file("app.txt"), "visible\n");
+    drop(db);
+    host.close().await;
+}

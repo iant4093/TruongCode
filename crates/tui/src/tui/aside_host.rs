@@ -125,6 +125,10 @@ impl Host {
                 workspace,
                 route: Route(Arc::clone(&config.provider)),
                 model: model.clone(),
+                pricing_known: opencode_integrations::config::model_pricing_known(
+                    &runtime.loaded.catalog,
+                    model,
+                ),
                 body,
                 entries,
                 limit,

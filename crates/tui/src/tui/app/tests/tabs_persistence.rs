@@ -42,6 +42,10 @@ async fn launch(fixture: &TuiFixture, id: Option<Uuid>) -> Host {
     let runtime = Runtime::build(fixture.options().runtime_options())
         .await
         .unwrap();
+    restore_tabs(fixture, runtime, id)
+}
+
+fn restore_tabs(fixture: &TuiFixture, runtime: Runtime, id: Option<Uuid>) -> Host {
     let existing = id.map(|id| runtime.repository.get_session(id).unwrap().unwrap());
     let mut host = Host::open(runtime, fixture.options(), existing, None).unwrap();
     host.restore_open_tabs();
@@ -362,9 +366,27 @@ async fn tab_memory_refuses_symlinked_file_and_user_data_ancestor() {
     symlink(&saved, data_parent).unwrap();
     host.checkpoint_open_tabs();
     assert_eq!(fs::read(&path).unwrap(), before);
-    let resumed = launch(&fixture, Some(host.session_id)).await;
+    // A fresh launch must now reject the linked history directory
+    // before reading any tab files. An already-open repository can
+    // still reach tab restoration and needs its own independent guard.
+    assert!(matches!(
+        Runtime::build(fixture.options().runtime_options()).await,
+        Err(crate::runtime::RuntimeError::Storage(_))
+    ));
+    let runtime = Runtime::build(
+        fixture
+            .options()
+            .runtime_options()
+            .with_repository(host.runtime.repository.clone())
+            .with_snapshot_manager(host.runtime.snapshot_manager.clone()),
+    )
+    .await
+    .unwrap();
+    let resumed = restore_tabs(&fixture, runtime, Some(host.session_id));
     assert!(!resumed.state.view.remember_tabs);
     assert_eq!(ids(&resumed), [host.session_id]);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(provider.turn_requests().is_empty());
 }
 
 #[tokio::test]

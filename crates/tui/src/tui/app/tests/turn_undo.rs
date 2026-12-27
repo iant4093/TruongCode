@@ -553,6 +553,56 @@ async fn cannot_skip_inverse_action_pages_or_reuse_paste_resize_or_cancel_as_app
 }
 
 #[tokio::test]
+async fn snapshot_shortcut_requires_a_fresh_ctrl_u_and_keeps_the_reviewed_redo_until_then() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (f, mut host, rows) = fixture(&provider, mini, true).await;
+        f.write_workspace_file("earlier.txt", "old");
+        host.runtime
+            .snapshot_manager
+            .snapshot(
+                host.session_id,
+                rows[1].id,
+                &[f.workspace.join("earlier.txt")],
+            )
+            .await
+            .unwrap();
+        f.write_workspace_file("earlier.txt", "current");
+        undo(&mut host, false).await;
+        let receipt = host.state.turn_redo.unwrap();
+        draw(&mut host, 98, 21);
+        typed(&mut host, "remain unsent").await;
+
+        for (extra, kind) in [
+            (KeyModifiers::SHIFT, KeyEventKind::Press),
+            (KeyModifiers::SUPER, KeyEventKind::Press),
+            (KeyModifiers::NONE, KeyEventKind::Repeat),
+            (KeyModifiers::NONE, KeyEventKind::Release),
+        ] {
+            draw(&mut host, 98, 21);
+            let event =
+                KeyEvent::new_with_kind(KeyCode::Char('u'), KeyModifiers::CONTROL | extra, kind);
+            host.handle_terminal_event(Event::Key(event)).await;
+            assert_eq!(f.read_workspace_file("earlier.txt"), "current", "{event:?}");
+            assert_eq!(host.state.turn_redo, Some(receipt));
+            assert!(host.turn_redo.is_some());
+            assert_eq!(stored(&host), rows[..2]);
+            assert_eq!(host.state.composer.text(), "remain unsent");
+        }
+
+        draw(&mut host, 98, 21);
+        control(&mut host, 'u').await;
+        assert_eq!(f.read_workspace_file("earlier.txt"), "old");
+        assert!(host.state.turn_redo.is_none() && host.turn_redo.is_none());
+        assert_eq!(f.read_workspace_file(PATH), "original");
+        assert_eq!(stored(&host), rows[..2]);
+        assert_eq!(host.state.composer.text(), "remain unsent");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn undo_is_direct_only_does_not_replace_receipts_and_never_doubles_as_file_undo() {
     let provider = MockAnthropic::start().await;
     let (f, mut host, rows) = fixture(&provider, false, true).await;
@@ -746,5 +796,289 @@ async fn turn_undo_explains_an_oversize_review_without_revealing_a_path_or_commi
         assert!(host.state.composer.is_empty());
     }
     assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+/// Exercise the same event order as a real compact → failure → new turn.
+/// A replay or a second model call must not stand in for the saved inverse.
+#[tokio::test]
+async fn manual_compaction_and_a_failed_step_survive_reviewed_undo_and_redo_of_the_next_turn() {
+    const OBJECTIVE: &str = "## Objective\n- Fix the **parser**.";
+    let provider=MockAnthropic::start_scripted(vec![
+        text_sse("Reading the parser."),
+        text_sse(OBJECTIVE),
+        sse("error",json!({"type":"error","error":{"type":"invalid_request_error","message":"Request too large"}})),
+        text_sse("Rewrote the lexer."),
+    ]).await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.rename_session(host.session_id, "Fix the parser".into());
+    direct(&mut host, "Why does the parser fail?").await;
+    next_turn(&mut host).await;
+    assert!(draw(&mut host, 112, 40).contains("Reading the parser."));
+
+    direct(&mut host, "/compact").await;
+    let compacted = tokio::time::timeout(Duration::from_secs(20), host.bg_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&compacted,Background::Compact {result: Ok(Some(result)), ..} if result.summary.contains(OBJECTIVE))
+    );
+    host.handle_background(compacted).await;
+    let assert_summary = |host: &Host| {
+        let summaries: Vec<_> = host
+            .state
+            .transcript
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Compaction { summary } => Some(summary),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].contains(OBJECTIVE));
+        let rows = stored(host);
+        let mut expected = opencode_storage::history::RewindWindow::default();
+        expected.include(&rows);
+        assert_eq!(
+            host.state.rewind_window,
+            expected,
+            "complete replay expected for {} rows",
+            rows.len()
+        );
+        assert_eq!(rows.iter().flat_map(|message|&message.parts).filter(|part|matches!(part,MessagePart::Compaction{summary,..} if summary.contains(OBJECTIVE))).count(),1);
+    };
+    assert_summary(&host);
+    direct(&mut host, "Try again").await;
+    let failed = tokio::time::timeout(Duration::from_secs(20), host.bg_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        &failed,
+        Background::Turn { result: Err(_), .. }
+            | Background::Turn {
+                result: Ok(TurnOutcome {
+                    reason: TurnStopReason::Error,
+                    ..
+                }),
+                ..
+            }
+    ));
+    host.handle_background(failed).await;
+    assert_summary(&host);
+    let frame = draw(&mut host, 112, 40);
+    assert!(
+        frame.contains("Try again") && frame.contains("Session failed"),
+        "{frame}"
+    );
+    let before = stored(&host);
+    assert!(before
+        .iter()
+        .any(|row| row.role == Role::User && row.parts.contains(&MessagePart::text("Try again"))));
+    direct(&mut host, PROMPT).await;
+    next_turn(&mut host).await;
+    let complete = stored(&host);
+    assert!(complete.starts_with(&before));
+    assert_eq!(complete.len(), before.len() + 2);
+    assert!(complete
+        .last()
+        .unwrap()
+        .parts
+        .contains(&MessagePart::text("Rewrote the lexer.")));
+    assert_summary(&host);
+
+    undo(&mut host, false).await;
+    assert_eq!(stored(&host), before);
+    assert_summary(&host);
+    let banner = draw(&mut host, 112, 40);
+    for label in [
+        "Try again",
+        "2 messages reverted",
+        "0 file paths",
+        "/redo turn",
+    ] {
+        assert!(banner.contains(label), "{label} missing from {banner}");
+    }
+    assert!(!banner.contains("Rewrote the lexer.") && !banner.contains(CELLS));
+    direct(&mut host, "/redo turn").await;
+    control(&mut host, 'y').await;
+    assert_eq!(stored(&host), before);
+    let review = draw(&mut host, 112, 40);
+    assert!(review.contains("Ctrl+Y Redo"), "{review}");
+    control(&mut host, 'y').await;
+    assert_eq!(stored(&host), complete);
+    assert_summary(&host);
+    let restored = draw(&mut host, 112, 40);
+    assert!(
+        restored.contains("Rewrote the lexer.") && !restored.contains("/redo turn"),
+        "{restored}"
+    );
+    let requests = provider.turn_requests();
+    assert_eq!(requests.len(), 4);
+    for body in &requests[2..] {
+        assert!(body.contains("Fix the **parser**."));
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn failed_step_can_only_extend_the_exact_observed_prefix_and_is_never_an_editable_anchor() {
+    for situation in [
+        "direct",
+        "edited",
+        "partial",
+        "lagged",
+        "later",
+        "skipped",
+        "old",
+        "late_assistant",
+    ] {
+        let provider = MockAnthropic::start_scripted(vec![sse(
+            "error",
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"declined"}}),
+        )])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.rename_session(host.session_id, "Already named".into());
+        if situation == "skipped" {
+            host.state.transcript.push(TranscriptEntry::User {
+                text: "another input".into(),
+            });
+        }
+        let index = host.state.transcript.len();
+        let previous = host.state.rewind_window.clone();
+        direct(&mut host, "try this prompt").await;
+        let result = tokio::time::timeout(Duration::from_secs(20), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &result,
+            Background::Turn {
+                result: Err(AgentError::Provider(_)),
+                ..
+            }
+        ));
+        let rows = stored(&host);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        match situation {
+            "edited" => {
+                host.state.transcript[index] = TranscriptEntry::User {
+                    text: "changed".into(),
+                }
+            }
+            "partial" => {
+                host.state.partial_prompts.insert(index);
+            }
+            "lagged" => host.missed_events(1),
+            "later" => {
+                host.runtime
+                    .repository
+                    .append_message(&Message::text(
+                        host.session_id,
+                        Role::Assistant,
+                        "other chat state",
+                        row.created_at + 1,
+                    ))
+                    .unwrap();
+            }
+            "old" => host.state.transcript_epoch += 1,
+            "late_assistant" => host.state.transcript.push(TranscriptEntry::Assistant {
+                message_id: Uuid::new_v4(),
+                text: "not a saved answer".into(),
+            }),
+            _ => {}
+        }
+        host.handle_background(result).await;
+        assert!(!host.state.prompt_rows.contains_key(&index), "{situation}");
+        assert!(
+            !host.state.prompt_times.contains_key(&row.id),
+            "{situation}"
+        );
+        if situation == "direct" {
+            let mut expected = previous;
+            expected.include(&rows);
+            assert_eq!(host.state.rewind_window, expected);
+            direct(&mut host, PROMPT).await;
+            next_turn(&mut host).await;
+            undo(&mut host, false).await;
+            assert_eq!(stored(&host), rows);
+        } else {
+            assert_eq!(host.state.rewind_window, previous, "{situation}");
+        }
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn explicit_summary_alone_extends_the_review_once_and_never_over_a_gap() {
+    let provider = MockAnthropic::start().await;
+    for case in ["seen", "background", "hidden", "replaced", "lagged"] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.rename_session(host.session_id, "Already named".into());
+        direct(&mut host, "first prompt").await;
+        next_turn(&mut host).await;
+        let previous = host.state.rewind_window.clone();
+        assert_eq!(previous.message_count(), 2);
+        if case == "hidden" {
+            host.state.transcript.push(TranscriptEntry::User {
+                text: "unverified".into(),
+            });
+        }
+        provider.queue(text_sse("Saved objective"));
+        direct(&mut host, "/compact").await;
+        let result = tokio::time::timeout(Duration::from_secs(20), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &result,
+            Background::Compact {
+                result: Ok(Some(_)),
+                ..
+            }
+        ));
+        if case != "background" {
+            host.drain_events();
+        }
+        if case == "lagged" {
+            host.missed_events(1);
+        }
+        if case == "replaced" {
+            let entry = host
+                .state
+                .transcript
+                .iter_mut()
+                .find(|e| matches!(e, TranscriptEntry::Compaction { .. }))
+                .unwrap();
+            *entry = TranscriptEntry::Compaction {
+                summary: "another objective".into(),
+            };
+        }
+        host.handle_background(result).await;
+        assert_eq!(
+            host.state
+                .transcript
+                .iter()
+                .filter(|e| matches!(e, TranscriptEntry::Compaction { .. }))
+                .count(),
+            1
+        );
+        if matches!(case, "seen" | "background") {
+            let original = stored(&host);
+            assert_eq!(host.state.rewind_window.message_count(), 3, "{case}");
+            direct(&mut host, PROMPT).await;
+            next_turn(&mut host).await;
+            undo(&mut host, false).await;
+            assert_eq!(stored(&host), original);
+        } else {
+            assert_eq!(host.state.rewind_window, previous, "{case}");
+        }
+    }
     provider.shutdown();
 }

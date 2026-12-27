@@ -53,15 +53,16 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
                 warning,
                 &[],
             ));
-            lines.extend(render_text_block(
-                &format!(
+            let rates = if review.pricing_known {
+                format!(
                     "Catalog USD per million tokens · {} input · {} output",
                     model.input_cost_per_mtok, model.output_cost_per_mtok
-                ),
-                columns,
-                theme.muted_style(),
-                &[],
-            ));
+                )
+            } else {
+                "Catalog pricing is unavailable. Provider charges or plan limits may apply."
+                    .to_owned()
+            };
+            lines.extend(render_text_block(&rates, columns, theme.muted_style(), &[]));
             lines.extend(render_text_block("No tools or attachments. TruongCode saves usage only. The question and answer stay out of chat history.",columns,text,&[]));
             if menu.turn.is_some() {
                 lines.extend(render_text_block("Separate request. Context stops at the main prompt and excludes its streaming reply.", columns,text,&[]));

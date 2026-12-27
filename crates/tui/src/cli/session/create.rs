@@ -124,7 +124,8 @@ pub(super) fn command(args: NewArgs) -> Result<i32, CliError> {
     if !workspace.is_current() {
         return Err(changed());
     }
-    let repo = SqliteRepository::open(runtime::database_path(&paths))?;
+    let path = super::history_directory(&paths)?.join(runtime::DB_FILENAME);
+    let repo = SqliteRepository::open_history(path).map_err(|_| super::history_unavailable())?;
     if !workspace.is_current() {
         return Err(changed());
     }

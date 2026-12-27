@@ -1551,6 +1551,44 @@ async fn auth_set_saves_key_with_0600_and_run_resolves_auth_toml() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn models_shows_shortest_fractional_rates_for_custom_and_bundled_models() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_models("http://127.0.0.1:9");
+    let catalog = std::fs::read_to_string(&env.models_path)
+        .unwrap()
+        .replace("input_cost_per_mtok = 1.0", "input_cost_per_mtok = 0.001")
+        .replace(
+            "output_cost_per_mtok = 2.0",
+            "output_cost_per_mtok = 1.0e-20",
+        );
+    std::fs::write(&env.models_path, catalog).unwrap();
+    let custom = env.run_cli(&["models"], None, None).await;
+    assert_exit(&custom, 0, "custom fractional rates");
+    let table = stdout_of(&custom);
+    let line = table.lines().find(|row| row.contains(TEST_MODEL)).unwrap();
+    assert!(
+        line.split_whitespace().rev().take(2).eq(["1e-20", "0.001"]),
+        "{line}"
+    );
+
+    let bundled_env = TestEnv::new();
+    let mut command = bundled_env.command(&["models"]);
+    command.env_remove("OPENCODE_RS_MODELS");
+    let bundled = run_child(command, "bundled fractional rates", None).await;
+    assert_exit(&bundled, 0, "bundled fractional rates");
+    let table = stdout_of(&bundled);
+    let line = table
+        .lines()
+        .find(|row| row.contains("qwen/qwen4-35b-a3b"))
+        .unwrap();
+    assert!(
+        line.split_whitespace().rev().take(2).eq(["0.144", "0.024"]),
+        "{line}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn models_lists_catalog_and_marks_configured_default() {
     let env = TestEnv::new();
     env.write_project_config("ask");
@@ -1825,6 +1863,124 @@ async fn sessions_and_undo_work_against_temp_state() {
         "stderr: {}",
         stderr_of(&no_snapshots)
     );
+}
+
+#[tokio::test]
+async fn runtime_fresh_profile_only_admits_native_history_and_preserves_injection() {
+    use opencode_tui::runtime::RuntimeError;
+
+    for kind in ["new", "foreign", "damaged", "linked", "detached", "future"] {
+        let env = TestEnv::new();
+        env.write_project_config("ask");
+        env.write_models("http://127.0.0.1:9");
+        let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+            .with_model_catalog(&env.models_path);
+        paths
+            .auth_store()
+            .save_api_key("anthropic", TEST_API_KEY)
+            .unwrap();
+        let options = || {
+            RuntimeOptions::new(env.workspace.clone())
+                .with_paths(paths.clone())
+                .with_state_root(env.state_home.clone())
+        };
+        let db = env.db_path();
+        assert!(!db.exists());
+        if kind == "new" {
+            let fresh = Runtime::build(options()).await.unwrap();
+            assert_eq!(fresh.db_path, db);
+            assert_eq!(fresh.snapshot_manager.db_path(), db);
+            let chat = fresh
+                .repository
+                .create_session(&NewSession::new(normalize_path(&env.workspace), TEST_MODEL))
+                .unwrap();
+            let second = Runtime::build(options()).await.unwrap();
+            assert_eq!(second.repository.get_session(chat.id).unwrap(), Some(chat));
+            assert_eq!(
+                second.snapshot_manager.git_dir(),
+                fresh.snapshot_manager.git_dir()
+            );
+            second.shutdown().await;
+            fresh.shutdown().await;
+            continue;
+        }
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let file = match kind {
+            "future" => {
+                let database = rusqlite::Connection::open(&db).unwrap();
+                database
+                    .execute_batch(opencode_storage::migrations::MIGRATION_001_INIT.sql)
+                    .unwrap();
+                database.execute_batch("PRAGMA user_version=999;").unwrap();
+                db.clone()
+            }
+            "foreign" => {
+                rusqlite::Connection::open(&db)
+                    .unwrap()
+                    .execute_batch("CREATE TABLE private_table(value TEXT);")
+                    .unwrap();
+                db.clone()
+            }
+            "linked" => {
+                let source = env.root.path().join("private.db");
+                SqliteRepository::open(&source).unwrap();
+                std::fs::hard_link(&source, &db).unwrap();
+                db.clone()
+            }
+            _ => {
+                let file = if kind == "detached" {
+                    db.with_file_name("opencode.db-wal")
+                } else {
+                    db.clone()
+                };
+                std::fs::write(&file, b"private content").unwrap();
+                file
+            }
+        };
+        let before = std::fs::read(&file).unwrap();
+        let Err(error @ RuntimeError::Storage(_)) = Runtime::build(options()).await else {
+            panic!("{kind} history must fail with a storage error");
+        };
+        if kind == "future" {
+            assert!(matches!(
+                error,
+                RuntimeError::Storage(
+                    opencode_storage::repository::StorageError::UnsupportedSchema {
+                        found: 999,
+                        ..
+                    }
+                )
+            ));
+        }
+        let detail = error.to_string();
+        assert!(
+            !detail.contains("private") && !detail.contains(&*env.root.path().to_string_lossy())
+        );
+        if kind == "foreign" {
+            let repository = SqliteRepository::open_in_memory().unwrap();
+            let row = repository
+                .create_session(&NewSession::new(normalize_path(&env.workspace), TEST_MODEL))
+                .unwrap();
+            let manager = GitSnapshotManager::new(
+                env.workspace.clone(),
+                env.state_home.clone(),
+                env.root.path().join("injected.db"),
+            )
+            .unwrap();
+            let injected = Runtime::build(
+                options()
+                    .with_repository(repository)
+                    .with_snapshot_manager(manager.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(injected.repository.get_session(row.id).unwrap(), Some(row));
+            assert_eq!(injected.snapshot_manager.db_path(), manager.db_path());
+            injected.shutdown().await;
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(db.exists(), kind != "detached");
+    }
 }
 
 // ---------------------------------------------------------------------------

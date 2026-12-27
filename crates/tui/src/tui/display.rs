@@ -940,7 +940,12 @@ impl TranscriptDisplay {
             ),
             Setting::Colors => cycle(
                 &mut self.colors,
-                [ColorMode::Auto, ColorMode::Never, ColorMode::Always],
+                [
+                    ColorMode::Auto,
+                    ColorMode::Never,
+                    ColorMode::Contrast,
+                    ColorMode::Always,
+                ],
                 reverse,
             ),
             Setting::Hints => self.prompt_hints = !self.prompt_hints,

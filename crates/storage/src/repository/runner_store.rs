@@ -208,7 +208,14 @@ impl RunnerStore {
 impl MessageStore for RunnerStore {
     fn load_messages(&self, id: Uuid) -> Result<Vec<Message>, AgentError> {
         self.with_session(id, Access::History, |tx, _| {
-            load_messages_on(tx, id).map_err(storage)
+            // The runner publishes this diagnostic verbatim on the event
+            // bus. Keep malformed row values out of every renderer.
+            load_messages_on(tx, id).map_err(|_| {
+                AgentError::Storage(
+                    "Cannot read local chat history. Check the database and its SQLite files."
+                        .into(),
+                )
+            })
         })
     }
 

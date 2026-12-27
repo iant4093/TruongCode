@@ -136,7 +136,7 @@ fn draw_with_hint(frame: &mut Frame, state: &mut AppState, default_hint: &str) -
         let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
         frame.render_widget(Clear, footer);
         frame.render_widget(Paragraph::new(hint).style(style), footer);
-        super::theme::colors::finish(frame, state.monochrome());
+        state.finish_colors(frame);
     }
     true
 }

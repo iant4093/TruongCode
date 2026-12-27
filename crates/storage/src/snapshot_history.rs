@@ -39,7 +39,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use uuid::Uuid;
 
-use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
+use opencode_core::snapshot::{SnapshotError, SnapshotRecord};
+
+mod identity;
 
 use crate::repository::{SqliteRepository, StorageError};
 use crate::snapshots::GitSnapshotManager;
@@ -90,10 +92,11 @@ struct RedoPoint {
 }
 
 /// In-memory state for one session.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct SessionHistory {
-    /// True once the persisted snapshot rows have been loaded at least once.
-    initialized: bool,
+    /// Session identity at the first successful load, independent of title
+    /// and model changes.
+    owner: Option<identity::Owner>,
     /// Persisted snapshot rows observed at the last sync (including snapshots
     /// that have since been undone or evicted from the bounded redo stack).
     known: HashSet<Uuid>,
@@ -129,6 +132,25 @@ impl SnapshotHistory {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn review(
+        &self,
+        repository: &SqliteRepository,
+        manager: &GitSnapshotManager,
+        requested: Uuid,
+    ) -> Result<(crate::worker_edits::Scope, identity::Review), SnapshotHistoryError> {
+        if !manager.history_attached(&*repository.lock().map_err(|_| identity::changed())?) {
+            return Err(identity::changed().into());
+        }
+        let scope =
+            crate::worker_edits::scope(repository, requested).map_err(|_| identity::changed())?;
+        let review = identity::Review::open(repository, manager, requested, scope.owner)
+            .inspect_err(|_| self.invalidate_redo(manager, scope.owner))?;
+        let mut guard = self.lock_history();
+        let state = guard.entry(scope.owner).or_default();
+        sync_history(state, &review, manager)?;
+        Ok((scope, review))
+    }
+
     /// Undo the newest still-undoable snapshot of `session_id`, capturing the
     /// pre-undo workspace state as a redo point.
     ///
@@ -143,15 +165,13 @@ impl SnapshotHistory {
         session_id: Uuid,
     ) -> Result<SnapshotStepOutcome, SnapshotHistoryError> {
         let _operation = self.op_lock.lock().await;
-        let scope = crate::worker_edits::scope(repository, session_id)?;
+        let (scope, review) = self.review(repository, manager, session_id)?;
         let session_id = scope.owner;
-        let snapshots = load_snapshots_oldest_first(repository, session_id)?;
 
         // Sync and choose the target without holding the state lock across I/O.
         let (target, idempotent) = {
             let mut guard = self.lock_history();
             let state = guard.entry(session_id).or_default();
-            sync_history(state, &snapshots, manager);
             match state.undo.last().cloned() {
                 Some(target) => (Some(target), None),
                 None => (
@@ -172,7 +192,7 @@ impl SnapshotHistory {
         if let Some(last) = idempotent {
             // Bottom of the stack: re-restore the snapshot that produced the
             // current oldest state (pre-T58 idempotent repeat-undo behavior).
-            manager.restore(last.id).await?;
+            review.restore(repository, manager, &last, None).await?;
             let undo_available = self
                 .lock_history()
                 .get(&session_id)
@@ -199,7 +219,7 @@ impl SnapshotHistory {
         let point = manager
             .snapshot_ephemeral(session_id, target.message_id, &paths)
             .await?;
-        if let Err(error) = manager.restore(target.id).await {
+        if let Err(error) = review.restore(repository, manager, &target, None).await {
             manager.forget_ephemeral(point.id);
             return Err(error.into());
         }
@@ -245,14 +265,12 @@ impl SnapshotHistory {
         session_id: Uuid,
     ) -> Result<SnapshotStepOutcome, SnapshotHistoryError> {
         let _operation = self.op_lock.lock().await;
-        let scope = crate::worker_edits::scope(repository, session_id)?;
+        let (scope, review) = self.review(repository, manager, session_id)?;
         let session_id = scope.owner;
-        let snapshots = load_snapshots_oldest_first(repository, session_id)?;
 
         let point = {
             let mut guard = self.lock_history();
             let state = guard.entry(session_id).or_default();
-            sync_history(state, &snapshots, manager);
             if state
                 .redo
                 .last()
@@ -260,24 +278,29 @@ impl SnapshotHistory {
             {
                 return Err(SnapshotHistoryError::NothingToRedo);
             }
-            let Some(point) = state.redo.pop() else {
+            let Some(point) = state.redo.last().cloned() else {
                 return Err(SnapshotHistoryError::NothingToRedo);
             };
             point
         };
 
-        if let Err(error) = manager.restore(point.point.id).await {
-            // Preserve the failed redo point so a later retry can restore it.
-            let mut guard = self.lock_history();
-            let state = guard.entry(session_id).or_default();
-            state.redo.push(point);
-            return Err(error.into());
-        }
+        // Leave the point available on ordinary restore errors, and never
+        // put a concurrently invalidated point back on the stack.
+        review
+            .restore(repository, manager, &point.undo, Some(&point.point))
+            .await?;
         manager.forget_ephemeral(point.point.id);
 
         let outcome = {
             let mut guard = self.lock_history();
             let state = guard.entry(session_id).or_default();
+            if state
+                .redo
+                .last()
+                .is_some_and(|last| last.point.id == point.point.id)
+            {
+                state.redo.pop();
+            }
             state.undo.push(point.undo.clone());
             state.last_undone = None;
             SnapshotStepOutcome {
@@ -351,16 +374,6 @@ impl SnapshotHistory {
     }
 }
 
-/// Persisted snapshots for `session_id`, oldest first.
-fn load_snapshots_oldest_first(
-    repository: &SqliteRepository,
-    session_id: Uuid,
-) -> Result<Vec<SnapshotRecord>, SnapshotHistoryError> {
-    let mut snapshots = repository.list_snapshots(session_id)?;
-    snapshots.reverse();
-    Ok(snapshots)
-}
-
 /// Reconcile the in-memory branch with the current persisted snapshot rows.
 ///
 /// * First use: the undo stack is every persisted snapshot, oldest first.
@@ -371,20 +384,39 @@ fn load_snapshots_oldest_first(
 ///   database and redo is cleared.
 fn sync_history(
     state: &mut SessionHistory,
-    snapshots: &[SnapshotRecord],
+    review: &identity::Review,
     manager: &GitSnapshotManager,
-) {
-    let db_ids: HashSet<Uuid> = snapshots.iter().map(|snapshot| snapshot.id).collect();
-    if !state.initialized {
-        state.initialized = true;
-        state.undo = snapshots.to_vec();
-        state.redo.clear();
-        state.last_undone = None;
+) -> Result<(), SnapshotError> {
+    let snapshots = &review.records;
+    let current: HashMap<_, _> = snapshots.iter().map(|row| (row.id, row)).collect();
+    let mut cached = state
+        .undo
+        .iter()
+        .chain(state.last_undone.iter())
+        .chain(state.redo.iter().map(|point| &point.undo));
+    // Deletions are a legitimate rewind. Reusing a reviewed id for
+    // different paths, owner or content must never retarget a restore.
+    if current.len() != snapshots.len()
+        || state
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner != &review.owner)
+        || cached.any(|known| current.get(&known.id).is_some_and(|row| *row != known))
+    {
+        for point in state.redo.drain(..) {
+            manager.forget_ephemeral(point.point.id);
+        }
+        return Err(identity::changed());
+    }
+    let db_ids: HashSet<Uuid> = current.into_keys().collect();
+    if state.owner.is_none() {
+        state.owner = Some(review.owner.clone());
+        state.undo = snapshots.clone();
         state.known = db_ids;
-        return;
+        return Ok(());
     }
     if db_ids == state.known {
-        return;
+        return Ok(());
     }
     let removed = state.known.iter().any(|known| !db_ids.contains(known));
     let forgotten: Vec<Uuid> = state.redo.iter().map(|point| point.point.id).collect();
@@ -403,6 +435,7 @@ fn sync_history(
         }
     }
     state.known = db_ids;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -414,6 +447,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::repository::NewSession;
+    use opencode_core::snapshot::SnapshotManager;
 
     struct Fixture {
         lab: TempDir,
@@ -502,6 +536,38 @@ mod tests {
 
     fn path_list(files: &[&str]) -> Vec<String> {
         files.iter().map(|file| (*file).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn live_redo_never_uses_a_persisted_id_collision_or_a_forgotten_point() {
+        let fixture = Fixture::new();
+        fixture.seed("note.txt", "v1");
+        fixture.edit("note.txt", "v2").await;
+        fixture.undo().await.unwrap();
+        let point = fixture.history.lock_history()[&fixture.session_id]
+            .redo
+            .last()
+            .unwrap()
+            .point
+            .clone();
+        let other = fixture
+            .repository
+            .create_session(&NewSession::new("other", "test-model"))
+            .unwrap();
+        let mut collision = point.clone();
+        collision.session_id = other.id;
+        fixture.repository.insert_snapshot(&collision).unwrap();
+        assert!(fixture.redo().await.is_err());
+        assert_eq!(fixture.read("note.txt"), "v1");
+        assert_eq!(fixture.history.redo_len(fixture.session_id), 1);
+        assert_eq!(fixture.manager.ephemeral_count(), 1);
+        fixture.manager.forget_ephemeral(point.id);
+        assert!(fixture.redo().await.is_err());
+        assert_eq!(fixture.read("note.txt"), "v1");
+        assert_eq!(
+            fixture.repository.get_snapshot(point.id).unwrap(),
+            Some(collision)
+        );
     }
 
     #[tokio::test]

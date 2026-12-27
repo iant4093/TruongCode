@@ -35,7 +35,7 @@ use opencode_storage::repository::SessionRecord;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionPrompt, QuestionResolved};
 use crate::secrets::{PendingSecretRequest, SecretRequestResolved};
 use crate::tui::completions::{
-    filter_slash_commands, tui_builtin_commands, BuiltinCommand, FileMatch, SlashCommand,
+    filter_slash_by, tui_builtin_commands, BuiltinCommand, FileMatch, SlashCommand,
     SlashCommandKind,
 };
 use crate::tui::sessions::{
@@ -2798,6 +2798,7 @@ pub struct AppState {
     pub busy: bool,
     /// The current foreground step's transient pre-stream retry notice.
     pub(super) retrying: Option<String>,
+    retry_owner: Option<Uuid>,
     /// Visible only while the provider is preparing a call. Never a tool card.
     pub(super) tool_input: Option<(Uuid, String)>,
     pub(crate) user_shell: UserShell,
@@ -3170,6 +3171,7 @@ impl AppState {
             usage: Default::default(),
             busy: false,
             retrying: None,
+            retry_owner: None,
             tool_input: None,
             user_shell: UserShell::Off,
             cancelling: false,
@@ -3279,6 +3281,7 @@ impl AppState {
 
     /// Set the catalog models offered by the model picker.
     pub fn with_catalog(mut self, models: Vec<ModelSpec>) -> Self {
+        self.usage.free_routes.clear();
         self.catalog_models = models
             .into_iter()
             .filter(|model| model.retired_replacement.is_none())
@@ -3642,7 +3645,7 @@ impl AppState {
         self.tokens = TokenTotals::default();
         self.usage.reset();
         self.tool_input = None;
-        self.retrying = None;
+        self.clear_retry();
         self.busy = false;
         self.cancelling = false;
         self.fatal_notice = None;
@@ -4028,6 +4031,47 @@ impl AppState {
         self.follow_latest();
     }
 
+    /// Retain an exact visible row without making it a live, editable prompt.
+    /// A later rewind must still compare the whole window with storage. Never
+    /// skip another unaccounted user, assistant, tool, or reasoning row.
+    pub(super) fn retain_rewind_row(&mut self, row: &Message, prompt: Option<usize>) {
+        if row.id.is_nil() || self.session_id != Some(row.session_id) || row.role != Role::User {
+            return;
+        }
+        let Some(gap) = self.transcript.get(self.rewind_through..) else {
+            return;
+        };
+        let mut found = false;
+        for (offset, entry) in gap.iter().enumerate() {
+            match (entry, row.parts.as_slice()) {
+                (TranscriptEntry::Notice { .. } | TranscriptEntry::TurnSummary(_), _) => continue,
+                (
+                    TranscriptEntry::Compaction { summary },
+                    [MessagePart::Compaction {
+                        summary: stored,
+                        compacted_up_to_message_id: cutoff,
+                    }],
+                ) if !found
+                    && prompt.is_none()
+                    && self.usage.has_compaction(*cutoff)
+                    && super::todos::display_summary(stored) == *summary =>
+                {
+                    found = true
+                }
+                (TranscriptEntry::User { text }, [MessagePart::Text { text: stored }])
+                    if !found && prompt == Some(self.rewind_through + offset) && stored == text =>
+                {
+                    found = true
+                }
+                _ => return,
+            }
+        }
+        if found && self.restored_rows.insert(row.id) {
+            self.rewind_window.include(std::slice::from_ref(row));
+            self.rewind_through = self.transcript.len();
+        }
+    }
+
     pub(super) fn bind_live_prompt(
         &mut self,
         index: usize,
@@ -4057,6 +4101,31 @@ impl AppState {
             self.rewind_window = window;
             self.rewind_through = self.transcript.len();
         }
+    }
+
+    fn clear_retry(&mut self) {
+        self.retrying = None;
+        self.retry_owner = None;
+    }
+
+    // Provider retries are pre-stream only. A continuation can start before
+    // the previous reply's cursor disappears, but only after its step ended.
+    fn accepts_retry(&self, session: Uuid, message: Uuid) -> bool {
+        self.busy
+            && !self.cancelling
+            && self.session_id == Some(session)
+            && !message.is_nil()
+            && self.retry_owner.is_none_or(|owner| owner == message)
+            && self
+                .tool_input
+                .as_ref()
+                .is_none_or(|(owner, _)| *owner == message)
+            && !self.usage.awaiting_step_receipt()
+            && !self.usage.has_report(message)
+            && self
+                .stream_assistant
+                .or(self.stream_reasoning)
+                .is_none_or(|stream| self.usage.has_report(stream))
     }
 
     /// Fold one [`AgentEvent`] into the state.
@@ -4114,12 +4183,11 @@ impl AppState {
             AgentEvent::TextDelta { .. }
                 | AgentEvent::ReasoningDelta { .. }
                 | AgentEvent::ToolCallStarted { .. }
-                | AgentEvent::StepFinished { .. }
                 | AgentEvent::ContextCompacted { .. }
                 | AgentEvent::Error { .. }
         ) {
             self.tool_input = None;
-            self.retrying = None;
+            self.clear_retry();
         }
         match event {
             AgentEvent::ContextEstimated {
@@ -4128,6 +4196,9 @@ impl AppState {
                 estimate,
             } => {
                 self.stage_estimate(*session_id, *message_id, *estimate);
+                if self.retry_owner == Some(*message_id) && self.usage.awaiting_step_receipt() {
+                    self.clear_retry();
+                }
             }
             AgentEvent::ToolInputProgress {
                 session_id,
@@ -4137,6 +4208,7 @@ impl AppState {
             } => {
                 if self.session_id != Some(*session_id)
                     || message_id.is_nil()
+                    || self.retry_owner.is_some_and(|owner| owner != *message_id)
                     || self
                         .tool_input
                         .as_ref()
@@ -4147,7 +4219,7 @@ impl AppState {
                 if *pending_calls == 0 {
                     self.tool_input = None;
                 } else if self.busy && !self.cancelling && !self.usage.has_report(*message_id) {
-                    self.retrying = None;
+                    self.clear_retry();
                     let mut label = if *pending_calls == 1 {
                         String::from("Preparing tool call")
                     } else {
@@ -4165,13 +4237,14 @@ impl AppState {
             }
             AgentEvent::ProviderRetry {
                 session_id,
+                message_id,
                 attempt,
                 delay_ms,
                 status,
-                ..
             } => {
-                if self.busy && !self.cancelling && self.session_id == Some(*session_id) {
+                if self.accepts_retry(*session_id, *message_id) {
                     self.tool_input = None;
+                    self.retry_owner = Some(*message_id);
                     self.retrying = Some(retry_label(*attempt, *delay_ms, *status));
                 }
             }
@@ -4474,6 +4547,13 @@ impl AppState {
                 step,
                 ..
             } => {
+                let progress = self
+                    .retry_owner
+                    .or_else(|| self.tool_input.as_ref().map(|(id, _)| *id));
+                if !progress.is_some_and(|id| self.duplicate_for_other_step(*message_id, id)) {
+                    self.tool_input = None;
+                    self.clear_retry();
+                }
                 if !self.usage.has_report(*message_id) {
                     if let Some(turn) = &mut self.mini_turn {
                         turn.step(*message_id, *step, model_id, *usage);
@@ -4504,7 +4584,7 @@ impl AppState {
                     self.usage.finish_stream(id);
                 }
                 self.tool_input = None;
-                self.retrying = None;
+                self.clear_retry();
                 self.busy = false;
                 self.cancelling = false;
                 self.turn_finished_seen = true;
@@ -4758,7 +4838,7 @@ impl AppState {
         self.usage.clear_estimate();
         self.usage.clear_rate();
         self.tool_input = None;
-        self.retrying = None;
+        self.clear_retry();
         self.busy = false;
         self.cancelling = false;
         self.turn_finished_seen = true;
@@ -4809,7 +4889,7 @@ impl AppState {
             return false;
         }
         self.tool_input = None;
-        self.retrying = None;
+        self.clear_retry();
         self.busy = true;
         self.cancelling = false;
         self.last_stop = None;
@@ -6280,7 +6360,7 @@ impl AppState {
     pub fn begin_subtask(&mut self, call_id: &str, arguments: Value) {
         self.overlay = Overlay::None;
         self.tool_input = None;
-        self.retrying = None;
+        self.clear_retry();
         self.busy = true;
         self.cancelling = false;
         self.fatal_notice = None;
@@ -6324,7 +6404,7 @@ impl AppState {
             card.expanded = status != ToolStatus::Cancelled;
         }
         self.tool_input = None;
-        self.retrying = None;
+        self.clear_retry();
         self.busy = false;
         self.cancelling = false;
         self.turn_finished_seen = true;
@@ -7274,7 +7354,14 @@ impl AppState {
                     BuiltinCommand::Parent => self.open_relative(RelativeSession::Parent),
                     BuiltinCommand::Child => self.open_relative(RelativeSession::FirstChild),
                     BuiltinCommand::View => {
-                        if self.composer.has_recall_draft()
+                        if self
+                            .composer
+                            .text()
+                            .strip_prefix('/')
+                            .is_some_and(|verb| self.theme_alias(verb))
+                        {
+                            self.typed_themes("");
+                        } else if self.composer.has_recall_draft()
                             || self.composer.cursor() != self.composer.chars().len()
                             || self.composer.chars().iter().any(|ch| ch.is_control())
                         {
@@ -7572,7 +7659,9 @@ impl AppState {
         }
         let query: String = prefix[1..].iter().collect();
         let lookup = self.local_alias(&query).unwrap_or(&query);
-        let matches = filter_slash_commands(&self.commands, lookup);
+        let matches = filter_slash_by(&self.commands, lookup, |command| {
+            self.command_description(command, None)
+        });
         Some((query, matches))
     }
 
@@ -7801,6 +7890,82 @@ mod tests {
         assert!(state.tool_input.is_some());
         state.finish_turn_with_error("stream failed");
         assert!(state.tool_input.is_none());
+    }
+
+    #[test]
+    fn retry_receipt_accepts_early_attempts_only_until_the_owned_step_begins_streaming() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        state.busy = true;
+        let step = Uuid::new_v4();
+        let next = Uuid::new_v4();
+        let retry = |message_id, attempt| AgentEvent::ProviderRetry {
+            session_id: session,
+            message_id,
+            attempt,
+            delay_ms: 50,
+            status: Some(503),
+        };
+        state.apply_event(&retry(step, 1));
+        assert_eq!(
+            state.retrying.as_deref(),
+            Some("Retry 1 after 50 ms · HTTP 503")
+        );
+        state.apply_event(&retry(next, 2));
+        assert_eq!(
+            state.retrying.as_deref(),
+            Some("Retry 1 after 50 ms · HTTP 503")
+        );
+        state.apply_event(&retry(step, 2));
+        assert_eq!(
+            state.retrying.as_deref(),
+            Some("Retry 2 after 50 ms · HTTP 503")
+        );
+        state.apply_event(&AgentEvent::ReasoningDelta {
+            session_id: session,
+            message_id: step,
+            delta: "thinking".into(),
+        });
+        state.apply_event(&retry(step, 3));
+        assert!(state.retrying.is_none());
+        state.apply_event(&AgentEvent::TextDelta {
+            session_id: session,
+            message_id: step,
+            delta: "first reply".into(),
+        });
+        state.apply_event(&retry(next, 1));
+        assert!(state.retrying.is_none());
+        state.apply_event(&AgentEvent::StepFinished {
+            session_id: session,
+            message_id: step,
+            step: 1,
+            model_id: "test".into(),
+            usage: Default::default(),
+            cost_usd: 0.0,
+        });
+        state.apply_event(&retry(next, 1));
+        assert!(state.retrying.is_some());
+        state.apply_event(&AgentEvent::ContextEstimated {
+            session_id: session,
+            message_id: next,
+            estimate: opencode_core::agent::ContextEstimate {
+                conversation: 12,
+                ..Default::default()
+            },
+        });
+        for stale in [next, step, Uuid::new_v4()] {
+            state.apply_event(&retry(stale, 2));
+            assert!(state.retrying.is_none());
+        }
+        assert_eq!(state.tokens.steps, 1);
+        state.cancelling = true;
+        state.apply_event(&retry(next, 3));
+        assert!(state.retrying.is_none());
+        state.finish_turn_with_error("cancelled");
+        state.busy = true;
+        state.cancelling = false;
+        state.apply_event(&retry(Uuid::new_v4(), 1));
+        assert!(state.retrying.is_some());
     }
 
     #[test]

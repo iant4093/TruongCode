@@ -1,4 +1,4 @@
-import type { ModelDto, ReasoningEffort } from '../contract';
+import type { ModelDto, ReasoningEffort, ReasoningVariant, ReasoningVariantId } from '../contract';
 import { modelDisplayName } from './format';
 
 export const MODEL_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
@@ -12,6 +12,33 @@ export interface ModelPreset {
   provider: string;
   effort: ReasoningEffort | null;
 }
+
+/** Same atomic switch as a preset, without assigning a shortcut or saving a favourite. */
+export type ModelEffort = Omit<ModelPreset, 'slot'> & { slot?: never };
+
+const effortLabels: Record<ReasoningVariantId, string> = {
+  default: 'Default', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High',
+  xhigh: 'XHigh', max: 'Max', persistent: 'Persistent',
+};
+
+export function selectableVariants(variants: readonly ReasoningVariant[]): boolean {
+  return Array.isArray(variants) && variants.length > 0 && variants.length <= Object.keys(effortLabels).length &&
+    variants[0]?.id === 'default' &&
+    variants.every((v: ReasoningVariant) => v && typeof v.id === 'string' &&
+      Object.hasOwn(effortLabels, v.id) && v.label === effortLabels[v.id]) &&
+    new Set(variants.map((v) => v.id)).size === variants.length;
+}
+
+/** One route, one provider and an explicit supported variant, including Default.
+ * A display name, duplicate catalog id or missing variant list isn't a choice. */
+export function offersEffort(catalog: readonly ModelDto[], modelId: string, provider: string,
+  id: ReasoningVariantId): boolean {
+  if (!modelId || modelId.trim() !== modelId || !provider || provider.trim() !== provider) return false;
+  const rows = catalog.filter((m) => m.id === modelId);
+  return rows.length === 1 && rows[0].provider === provider && selectableVariants(rows[0].reasoning_variants) &&
+    rows[0].reasoning_variants.some((v) => v.id === id);
+}
+
 export interface ModelPresetChoice {
   preset: ModelPreset;
   label: string;

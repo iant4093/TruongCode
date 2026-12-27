@@ -147,7 +147,7 @@ fn show_paths(paths: &ConfigPaths, name: Option<&str>, json: bool) -> Result<i32
     }
 }
 
-fn config_error(paths: &ConfigPaths, error: &ConfigError) -> CliError {
+pub(super) fn config_error(paths: &ConfigPaths, error: &ConfigError) -> CliError {
     let (problem, path) = match error {
         ConfigError::Read { path, .. } => ("Could not read", path),
         ConfigError::Parse { path, .. } => ("Could not parse", path),

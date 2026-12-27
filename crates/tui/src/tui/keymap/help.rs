@@ -2,6 +2,12 @@ use super::{Action, Keymap, Stroke};
 use crate::tui::{display::TranscriptDisplay, state::AppState};
 
 impl Keymap {
+    /// The original Ctrl+F and Super+F help row represents one binding.
+    /// When a replacement owns Find or Ctrl+F, only mapped keys may run it.
+    pub(in crate::tui) fn default_find(&self) -> bool {
+        self.0.is_empty() || !self.changed(Action::Find)
+    }
+
     pub(in crate::tui) fn queue_on_f8(&self) -> bool {
         self.function_key_free(8)
     }
@@ -226,6 +232,59 @@ impl Keymap {
     }
 }
 impl AppState {
+    /// Match the same native hints that help and the slash popup show.
+    /// Only the popup has a fixed single-line description budget.
+    pub(in crate::tui) fn command_description<'a>(
+        &self,
+        command: &'a crate::tui::completions::SlashCommand,
+        width: Option<usize>,
+    ) -> std::borrow::Cow<'a, str> {
+        use crate::tui::completions::{BuiltinCommand as B, SlashCommandKind};
+        use std::borrow::Cow;
+        let description = command.description.as_str();
+        let SlashCommandKind::Builtin(builtin) = command.kind else {
+            return Cow::Borrowed(description);
+        };
+        if command.name != builtin.name() || description != builtin.description() {
+            return Cow::Borrowed(description);
+        }
+        let (id, default) = match builtin {
+            B::Agent => return Cow::Borrowed(description.trim_end_matches(" (T98)")),
+            B::Find => (Action::Find.id(), "Ctrl+F"),
+            B::Help => ("", "F1"),
+            B::Editor => ("", "Ctrl+X E"),
+            B::View => (Action::Settings.id(), "F3"),
+            B::Worktrees => (Action::Worktrees.id(), "Ctrl+X W"),
+            B::Reload => (Action::Reload.id(), "Ctrl+X R"),
+            B::Fast => ("", "Ctrl+X F"),
+            B::Queue => (Action::Queue.id(), "Ctrl+X Q"),
+            B::Media => (Action::Media.id(), "Ctrl+X I"),
+            B::Diagnostics => (Action::Diagnostics.id(), "Ctrl+X L"),
+            B::Export => (Action::Export.id(), "Ctrl+X X"),
+            B::Skills => (Action::Skills.id(), "F5"),
+            _ => return Cow::Borrowed(description),
+        };
+        let Some((before, after)) = description.split_once(default) else {
+            return Cow::Borrowed(description);
+        };
+        let key = crate::tui::render::transcript_shortcut(self, id, default, "");
+        if !key.is_empty()
+            && width.is_none_or(|room| {
+                use ratatui::text::Span;
+                Span::raw(before).width() + Span::raw(key.as_str()).width() <= room
+            })
+        {
+            if key == default {
+                return Cow::Borrowed(description);
+            }
+            return Cow::Owned(format!("{before}{key}{after}"));
+        }
+        match after.strip_prefix(" or ") {
+            Some(alias) => Cow::Owned(format!("{before}{alias}")),
+            None => Cow::Borrowed(before.trim_end_matches(" · ")),
+        }
+    }
+
     pub(in crate::tui) fn leader_label(&self) -> String {
         self.keymap.prefix(self.view)
     }

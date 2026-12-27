@@ -67,6 +67,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('shows the same unrounded token rates as the model picker before approval', async () => {
+  host.prepare.mockResolvedValueOnce({ ...review(),
+    input_cost_per_mtok: 1e-12, output_cost_per_mtok: 0.1234567890123456 });
+  await click('Review request');
+  expect(phase()).toBe('review');
+  expect(body().textContent).toContain('$0.000000000001 input · $0.1234567890123456 output');
+  expect(body().textContent).toContain('Provider charges may vary');
+  expect(host.ask).not.toHaveBeenCalled();
+});
+
 it('needs two deliberate actions, sends once, renders inert text and reviews again on retry', async () => {
   const preview = review();
   host.prepare.mockResolvedValueOnce(preview);

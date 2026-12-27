@@ -142,20 +142,33 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     } else if super::debug::draw(frame, state).is_none() && todos::draw(frame, state).is_none() {
         draw_frame(frame, state, false);
     }
-    super::theme::colors::finish(frame, state.monochrome());
+    state.finish_colors(frame);
 }
 
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     state.retire_changed_queue();
-    draw_active_screen(frame, state);
+    let start = Instant::now();
+    let terminal = draw_active_screen(frame, state);
+    // Apply monochrome to every cell. Color modes leave the embedded
+    // terminal's palette and ANSI attributes up to the running program.
+    let mono = state.monochrome();
+    if terminal && mono {
+        state.terminals.paint(frame, true);
+    }
+    state.finish_colors(frame);
+    if terminal && !mono {
+        state.terminals.paint(frame, false);
+    }
+    state.debug.painted(start.elapsed());
     state.finish_sidebar_frame();
     // A covering modal or a different screen also consumes this frame.
     state.collapsed_activity = None;
 }
 
-fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
+/// Returns whether to draw a terminal pane on top of this frame.
+fn draw_active_screen(frame: &mut Frame, state: &mut AppState) -> bool {
     // Keep only the invoking viewport while a palette is open. Its own
     // selected label must be fully painted again on every frame.
     if matches!(state.overlay, Overlay::Palette(_))
@@ -173,7 +186,6 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
     if let Some(images) = &mut state.prompt_images {
         images.drawn.clear();
     }
-    let start = Instant::now();
     // Every private overlay, early return and hidden strip retires the
     // clock unless this draw actually paints a running tab.
     let prior_spinner = state.tabs.spinner.due.take();
@@ -189,16 +201,11 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
     if state.permission_note.is_some() {
         state.tab_pointer.clear();
         permission_feedback::draw(frame, state);
-        super::theme::colors::finish(frame, state.monochrome());
-        state.debug.painted(start.elapsed());
-        return;
+        return false;
     }
     if state.terminals.exclusive(frame.area()) {
         state.tab_pointer.clear();
-        state.terminals.paint(frame, state.monochrome());
-        super::theme::colors::finish(frame, state.monochrome());
-        state.debug.painted(start.elapsed());
-        return;
+        return true;
     }
     if matches!(state.overlay, Overlay::Navigation { .. }) {
         if let Some(page) = &mut state.navigation_page {
@@ -297,9 +304,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
             state.suppress_repeat = true;
         } else if let Overlay::ToolOutput(menu) = &mut state.overlay {
             tool_output::draw(frame, menu);
-            super::theme::colors::finish(frame, state.monochrome());
-            state.debug.painted(start.elapsed());
-            return;
+            return false;
         }
     }
     if let Some(menu) = state.visible_turn_redo() {
@@ -312,9 +317,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
                 menu.reset();
             }
         }
-        super::theme::colors::finish(frame, state.monochrome());
-        state.debug.painted(start.elapsed());
-        return;
+        return false;
     }
     if let Overlay::TurnRedo(menu) = &mut state.overlay {
         menu.reset();
@@ -329,9 +332,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
                 menu.invalidate();
             }
         }
-        super::theme::colors::finish(frame, state.monochrome());
-        state.debug.painted(start.elapsed());
-        return;
+        return false;
     }
     if let Some((review, prompt)) = state.displayed_queue_steer() {
         let page = draw_queue_steer(frame, review, prompt);
@@ -341,9 +342,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
                 review.page = page.unwrap_or_default();
             }
         }
-        super::theme::colors::finish(frame, state.monochrome());
-        state.debug.painted(start.elapsed());
-        return;
+        return false;
     }
     if matches!(&state.overlay,Overlay::Queue(menu) if menu.review.is_some()) {
         state.reject_queue_steer(super::queue::STALE);
@@ -371,9 +370,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
         }
     }
     if timeline.is_some() {
-        super::theme::colors::finish(frame, state.monochrome());
-        state.debug.painted(start.elapsed());
-        return;
+        return false;
     }
     if let Overlay::AttachmentReview(menu) = &state.overlay {
         let ready = state.prompt_available();
@@ -387,9 +384,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
             }
         }
         if ready {
-            super::theme::colors::finish(frame, state.monochrome());
-            state.debug.painted(start.elapsed());
-            return;
+            return false;
         }
     }
     let directory = state
@@ -403,18 +398,14 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
         }
     }
     if directory.is_some() {
-        super::theme::colors::finish(frame, state.monochrome());
-        state.debug.painted(start.elapsed());
-        return;
+        return false;
     }
     if let Some(menu) = state.displayed_goal() {
         let paint = goal::draw(frame, menu, state.view.mouse_capture);
         if let Overlay::Goal(menu) = &mut state.overlay {
             menu.paint = paint;
         }
-        super::theme::colors::finish(frame, state.monochrome());
-        state.debug.painted(start.elapsed());
-        return;
+        return false;
     }
     if let Overlay::Goal(menu) = &mut state.overlay {
         menu.invalidate();
@@ -424,9 +415,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
         if let Overlay::Aside(menu) = &mut state.overlay {
             menu.paint = paint;
         }
-        super::theme::colors::finish(frame, state.monochrome());
-        state.debug.painted(start.elapsed());
-        return;
+        return false;
     }
     if let Overlay::Aside(menu) = &mut state.overlay {
         menu.invalidate();
@@ -434,9 +423,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
     if let Overlay::Update(menu) = &mut state.overlay {
         let complete = update::draw(frame, menu);
         menu.painted(frame.area().as_size(), complete);
-        super::theme::colors::finish(frame, state.monochrome());
-        state.debug.painted(start.elapsed());
-        return;
+        return false;
     }
     if matches!(state.overlay, Overlay::Approvals(_)) {
         let complete = state
@@ -455,9 +442,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
                 frame.area(),
             );
         }
-        super::theme::colors::finish(frame, state.monochrome());
-        state.debug.painted(start.elapsed());
-        return;
+        return false;
     }
     let handoffs = state
         .displayed_handoffs()
@@ -470,9 +455,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
         }
     }
     if handoffs.is_some() {
-        super::theme::colors::finish(frame, state.monochrome());
-        state.debug.painted(start.elapsed());
-        return;
+        return false;
     }
     if let Some(layout) = super::debug::draw(frame, state) {
         if let Overlay::Debug(view) = &mut state.overlay {
@@ -492,9 +475,6 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
             prior_spinner,
             prior_goal,
         );
-        if state.terminals.visible() {
-            state.terminals.paint(frame, state.monochrome());
-        }
         if let Some(picker) = &mut state.tabs.picker {
             picker.keep_press(prior_picker);
             if picker.workspace_press.is_some() {
@@ -510,9 +490,9 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
         if prior_question.is_some() && prior_question == state.question_page {
             state.question_pointer.keep_press(prior_pointer);
         }
+        return state.terminals.visible();
     }
-    super::theme::colors::finish(frame, state.monochrome());
-    state.debug.painted(start.elapsed());
+    false
 }
 
 fn draw_chat(
@@ -577,10 +557,10 @@ fn draw_chat(
         menu.visible = state.pending_permission.is_none()
             && state.pending_question.is_none()
             && state.pending_secret.is_none()
-            && (menu.shortcuts.is_none() || shortcuts_available)
+            && ((menu.shortcuts.is_none() && menu.themes.is_none()) || shortcuts_available)
             && settings::fits(frame.area(), menu, state.view);
-        menu.key_screen =
-            (menu.visible && menu.shortcuts.is_some()).then(|| frame.area().as_size());
+        menu.key_screen = (menu.visible && (menu.shortcuts.is_some() || menu.themes.is_some()))
+            .then(|| frame.area().as_size());
     }
     // Require the actual setting, value and project-specific explanation.
     // A cramped F3 shows fewer rows and can clip the hint completely.
@@ -1812,13 +1792,13 @@ fn status_glyph(state: &AppState, theme: &Theme) -> (String, String, Style) {
         } else if let Some(label) = &state.retrying {
             (
                 glyph.to_owned(),
-                label.clone(),
+                chrome.label(label),
                 Style::new().fg(theme.warning),
             )
         } else if let Some((_, label)) = &state.tool_input {
             (
                 glyph.to_owned(),
-                label.clone(),
+                chrome.label(label),
                 Style::new().fg(theme.accent),
             )
         } else {
@@ -4910,6 +4890,12 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "↑↓", "choose", theme);
             add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
         }
+        Overlay::Settings(menu) if menu.themes.is_some() => {
+            add_key_hint(&mut spans, "↑↓", "preview", theme);
+            add_key_hint(&mut spans, "Enter", "save", theme);
+            add_key_hint(&mut spans, "Ctrl+U", "clear", theme);
+            add_key_hint(&mut spans, "Esc", "cancel", theme);
+        }
         Overlay::Settings(menu) if menu.shortcuts.is_some() => {
             add_key_hint(&mut spans, "Esc", "back", theme);
             add_key_hint(&mut spans, "Ctrl+C", "close shortcuts", theme);
@@ -5296,19 +5282,21 @@ fn render_slash_popup(
                 continue;
             };
             let is_selected = position == selected;
+            let label = format!("/{}", command.name);
+            // Native names are ASCII. Keep the selection marker, padded verb
+            // and any extra name gap outside the shortcut's width budget.
+            let name_width = label.chars().count();
+            let gap = name_width >= 12;
+            let room = inner_width.saturating_sub(2 + name_width.max(12) + if gap { 2 } else { 0 });
+            let description = state.command_description(command, Some(room));
             // T98: surface per-invocation execution fields in the palette row
             // (`agent: … · model: … · subtask`).
             let detail = match command.overrides_summary() {
-                Some(summary) => format!("{}  ·  {summary}", command.description),
-                None => command.description.clone(),
+                Some(summary) => format!("{description}  ·  {summary}"),
+                None => description.into_owned(),
             };
-            let label = format!("/{}", command.name);
             // Long names otherwise run directly into their description.
-            let detail = if label.chars().count() >= 12 {
-                format!("  {detail}")
-            } else {
-                detail
-            };
+            let detail = if gap { format!("  {detail}") } else { detail };
             // Two cells precede the verb (the cursor and a space).
             // Exclude clipped names and leave the outside border inert.
             if let Some(labels) = labels.as_mut().filter(|_| {
@@ -8595,9 +8583,10 @@ fn render_help(
             )));
         }
         let commands = state.commands.iter().map(|command| {
+            let description = state.command_description(command, None);
             let description = match command.overrides_summary() {
-                Some(summary) => format!("{} · {summary}", command.description),
-                None => command.description.clone(),
+                Some(summary) => format!("{description} · {summary}"),
+                None => description.into_owned(),
             };
             Line::from(vec![
                 Span::styled(

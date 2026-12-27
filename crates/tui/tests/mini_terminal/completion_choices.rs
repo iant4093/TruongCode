@@ -113,6 +113,55 @@ fn palette(term: &mut Pty, screen: &mut WorkbenchScreen, search: &str, title: &s
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn builtin_help_shortcut_slash_popup_shows_a_whole_prompt_binding_or_the_command() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let bench = Workbench::new(dir, mode).await;
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let profile = r#"{"leader":"f11","prompt.skills":"<leader>z"}"#;
+        fs::write(&keys, profile).unwrap();
+        let (mut term, mut screen) = bench.launch();
+        term.send(b"/ski");
+        screen.check(
+            &mut term,
+            &[
+                "▸ /skills",
+                "Insert a skill mention · F11 Z or /skills filter",
+            ],
+            &["F5 or /skills"],
+        );
+        term.resize(30, 47);
+        screen
+            .parser
+            .set_size(30.try_into().unwrap(), 47.try_into().unwrap());
+        screen.check(
+            &mut term,
+            &["▸ /skills", "Insert a skill mention · /"],
+            &["mention · F"],
+        );
+        term.resize(30, 80);
+        screen
+            .parser
+            .set_size(30.try_into().unwrap(), 80.try_into().unwrap());
+        screen.wait(
+            &mut term,
+            &["Insert a skill mention · F11 Z or /skills filter"],
+        );
+        term.send(b"\x7f\x7f\x7ff5");
+        screen.check(&mut term, &["/f5", "No matching commands"], &["▸ /skills"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["/f5"], &["No matching commands"]);
+        finish(term, &["/ski", "/f5", "Insert a skill mention"]);
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        bench.idle();
+        bench.server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeline_restore_is_an_explicit_review_and_remains_an_unsent_private_draft() {
     for mode in ["mini", "tui"] {
         let root = tempfile::tempdir().unwrap();

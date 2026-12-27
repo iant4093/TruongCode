@@ -1070,16 +1070,20 @@ pub async fn run(cli: Cli) -> i32 {
         let explicit_log_only = matches!(
             &command,
             Command::Run(_)
+                | Command::Doctor(_)
                 | Command::Stats(_)
                 | Command::Sessions(_)
                 | Command::Export(_)
                 | Command::Import(_)
+                | Command::Undo(_)
+                | Command::Redo(_)
                 | Command::Debug(debug::DebugCommand::Config {
                     permissions: true,
                     ..
                 })
-        ) || matches!(&command, Command::Review(args) if !matches!(args.source, CliReviewSource::Session))
-            || matches!(&command, Command::Session(args) if args.explicit_log_only());
+                | Command::Review(_)
+                | Command::Artifact(_)
+        ) || matches!(&command, Command::Session(args) if args.explicit_log_only());
         if !check_launch
             && !matches!(&command, Command::Run(args) if args.ephemeral)
             && !matches!(&command, Command::Session(args) if args.creates_session())
@@ -1113,7 +1117,13 @@ async fn dispatch(
     auto: bool,
     log_level: Option<LogLevel>,
 ) -> Result<i32, CliError> {
-    match command {
+    let continuing = match &command {
+        Command::Run(args) => args.session.is_some() || args.continue_session,
+        Command::Tui(args) => args.session.is_some() || args.resume,
+        Command::Mini(args) => args.interactive.session.is_some() || args.interactive.resume,
+        _ => false,
+    };
+    let result = match command {
         Command::Tui(args) => Box::pin(interactive::launch(args, auto, log_level)).await,
         Command::Mini(args) => Box::pin(interactive::launch_mini(args, log_level)).await,
         Command::Worktree(operation) => worktree::command(operation).await,
@@ -1154,6 +1164,27 @@ async fn dispatch(
         Command::Auth(args) => auth_command(args).await,
         Command::Login(args) => login_command(args).await,
         Command::Secrets(args) => secrets::secrets_command(args).await,
+    };
+    // A damaged session or transcript can put stored text into a SQLite
+    // or decoding error. Let OpenCode classify the typed startup error
+    // above before choosing a safe diagnostic for the terminal.
+    if continuing {
+        result.map_err(continuation_error)
+    } else {
+        result
+    }
+}
+
+fn continuation_error(error: CliError) -> CliError {
+    match &error {
+        CliError::Storage(row)
+        | CliError::Runtime(RuntimeError::Storage(row))
+        | CliError::Tui(TuiError::Runtime(RuntimeError::Storage(row)))
+            if !matches!(row, StorageError::UnsupportedSchema { .. }) =>
+        {
+            session::history_unavailable()
+        }
+        _ => error,
     }
 }
 
@@ -1296,7 +1327,8 @@ async fn run_command(
         // one, after it has resolved the requested model. A new chat with an
         // explicit agent still checks the agent before touching a store.
         if args.agent.is_none() || args.session.is_some() || args.continue_session {
-            options.repository = SqliteRepository::open_existing(runtime::database_path(&paths))?;
+            options.repository = SqliteRepository::open_existing(runtime::database_path(&paths))
+                .map_err(runtime::history_open_error)?;
         }
         resolve_continued_session(
             options.repository.as_ref(),
@@ -1361,7 +1393,8 @@ async fn run_command(
         }
         if !args.ephemeral && existing.is_none() {
             options.repository =
-                SqliteRepository::open_existing(runtime::database_path(&loaded.paths))?;
+                SqliteRepository::open_existing(runtime::database_path(&loaded.paths))
+                    .map_err(runtime::history_open_error)?;
         }
         *stage = RunStage::Model;
         selected
@@ -1431,21 +1464,18 @@ enum Continuation {
     Empty,
 }
 
-// Opening or continuing a chat is a lookup, even on a fresh profile.
-// Only a valid interactive draft may proceed without a store on that path.
-// Its runtime will open the persistent store after model and agent checks.
+// A fresh explicit agent must validate before accessing the profile.
+// Otherwise check existing history now, but leave creation to a valid
+// terminal launch with a resolved model and completed setup.
 fn launch_repository(
     paths: &ConfigPaths,
     check_agent: bool,
     needs_session: bool,
 ) -> Result<Option<SqliteRepository>, CliError> {
-    if needs_session {
-        return session::existing_repository(paths);
-    }
-    if check_agent {
+    if check_agent && !needs_session {
         return Ok(None);
     }
-    Ok(Some(SqliteRepository::open(runtime::database_path(paths))?))
+    session::existing_repository(paths)
 }
 
 fn latest_continuation(
@@ -1690,8 +1720,13 @@ fn apply_session_selection(
                 session = runtime
                     .repository
                     .fork_session_for_run(&session, target, stored.as_deref(), agent.as_deref())
-                    .map_err(|error| {
-                        CliError::Message(format!("cannot fork session `{source_id}`: {error}"))
+                    .map_err(|error| match error {
+                        opencode_storage::history::HistoryError::Storage(_) => {
+                            session::history_unavailable()
+                        }
+                        other => {
+                            CliError::Message(format!("cannot fork session `{source_id}`: {other}"))
+                        }
                     })?
                     .session;
                 report(LaunchNotice::Forked {
@@ -2970,10 +3005,17 @@ pub(crate) fn format_utc_millis(millis: i64) -> String {
 // `undo` / `redo`
 // ---------------------------------------------------------------------------
 
-/// JSON result shared by `undo --json` and `redo --json`.
-#[derive(Debug, Serialize)]
-struct HistoryJson<'a> {
-    action: &'a str,
+/// Both renderings describe the one operation already committed to disk.
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum HistoryAction {
+    Undo,
+    Redo,
+}
+
+#[derive(Serialize)]
+struct HistoryReceipt<'a> {
+    action: HistoryAction,
     session_id: Uuid,
     snapshot_id: Uuid,
     restored_files: &'a [String],
@@ -2981,51 +3023,66 @@ struct HistoryJson<'a> {
     redo_available: usize,
 }
 
+impl std::fmt::Display for HistoryReceipt<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let verb = match self.action {
+            HistoryAction::Undo => "Restored",
+            HistoryAction::Redo => "Redid",
+        };
+        write!(
+            out,
+            "{verb} snapshot {} for session {}:",
+            short_id(self.snapshot_id),
+            short_id(self.session_id)
+        )?;
+        if self.restored_files.is_empty() {
+            write!(out, "\n  (the snapshot recorded no files)")?;
+        }
+        for file in self.restored_files {
+            write!(out, "\n  {}", display::label(file))?;
+        }
+        Ok(())
+    }
+}
+
 async fn undo_command(args: UndoArgs) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
     let outcome = history::undo(&workspace_root, args.session).await?;
-    print_history_outcome("undo", "Restored", &outcome, args.json)?;
-    Ok(EXIT_SUCCESS)
+    print_history_outcome(HistoryAction::Undo, &outcome, args.json)
 }
 
 async fn redo_command(args: UndoArgs) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
     let outcome = history::redo(&workspace_root, args.session).await?;
-    print_history_outcome("redo", "Redid", &outcome, args.json)?;
-    Ok(EXIT_SUCCESS)
+    print_history_outcome(HistoryAction::Redo, &outcome, args.json)
 }
 
 fn print_history_outcome(
-    action: &str,
-    human_verb: &str,
+    action: HistoryAction,
     outcome: &history::HistoryOutcome,
     json: bool,
-) -> Result<(), CliError> {
-    if json {
-        let payload = HistoryJson {
-            action,
-            session_id: outcome.session_id,
-            snapshot_id: outcome.snapshot_id,
-            restored_files: &outcome.restored_files,
-            undo_available: outcome.undo_available,
-            redo_available: outcome.redo_available,
-        };
-        println!("{}", serde_json::to_string(&payload)?);
-        return Ok(());
-    }
-    println!(
-        "{human_verb} snapshot {} for session {}:",
-        short_id(outcome.snapshot_id),
-        short_id(outcome.session_id)
-    );
-    if outcome.restored_files.is_empty() {
-        println!("  (the snapshot recorded no files)");
-    } else {
-        for file in &outcome.restored_files {
-            println!("  {}", display::label(file));
+) -> Result<i32, CliError> {
+    let failed = match action {
+        HistoryAction::Undo => {
+            "Undo was applied but printing failed. Check the workspace before retrying."
         }
+        HistoryAction::Redo => {
+            "Redo was applied but printing failed. Check the workspace before retrying."
+        }
+    };
+    let receipt = HistoryReceipt {
+        action,
+        session_id: outcome.session_id,
+        snapshot_id: outcome.snapshot_id,
+        restored_files: &outcome.restored_files,
+        undo_available: outcome.undo_available,
+        redo_available: outcome.redo_available,
+    };
+    if json {
+        let json = serde_json::to_string(&receipt).map_err(|_| CliError::Message(failed.into()))?;
+        return write_session_receipt(io::stdout().lock(), json, failed);
     }
-    Ok(())
+    write_session_receipt(io::stdout().lock(), receipt, failed)
 }
 
 // ---------------------------------------------------------------------------
@@ -3149,7 +3206,7 @@ fn format_models_table(catalog: &ModelCatalog, default_model: Option<&str>) -> S
             let known = opencode_integrations::config::model_pricing_known(catalog, model);
             let rate = |value: f64| {
                 if known {
-                    format!("{value:.2}")
+                    crate::runtime::catalog_rate(value)
                 } else {
                     "unknown".to_owned()
                 }
@@ -3507,9 +3564,7 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
 
 async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
-    let workspace_key = opencode_core::normalize_path(&workspace_root);
     let paths = runtime::config_paths(&workspace_root)?;
-    let db_path = runtime::database_path(&paths);
 
     if args.base.is_some()
         && !matches!(
@@ -3537,26 +3592,6 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
             "Ignore whitespace applies only to Git reviews.".into(),
         ));
     }
-    let history = || -> Result<_, CliError> {
-        let repository = SqliteRepository::open(&db_path)?;
-        let explicit = match args.session {
-            Some(id) => {
-                let session = repository
-                    .get_session(id)?
-                    .ok_or_else(|| CliError::Message(format!("session `{id}` was not found")))?;
-                if session.workspace_path != workspace_key {
-                    return Err(CliError::Message(format!(
-                        "session `{}` belongs to a different workspace (`{}`)",
-                        session.id, session.workspace_path
-                    )));
-                }
-                Some(session)
-            }
-            None => None,
-        };
-        Ok((repository, explicit))
-    };
-
     let review = match args.source {
         CliReviewSource::Uncommitted | CliReviewSource::Branch | CliReviewSource::Committed => {
             let unavailable = committed::unavailable(args.source.as_storage_source());
@@ -3574,36 +3609,17 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
             .map_err(|message| CliError::Message(message.into()))?
         }
         CliReviewSource::Session => {
-            let (repository, explicit) = history()?;
-            let session = match explicit {
-                Some(session) => session,
-                None => {
-                    let mut chosen = None;
-                    for candidate in repository.list_sessions()? {
-                        if candidate.workspace_path == workspace_key
-                            && repository.latest_snapshot(candidate.id)?.is_some()
-                        {
-                            chosen = Some(candidate);
-                            break;
-                        }
-                    }
-                    chosen.ok_or_else(|| {
-                        CliError::Message(
-                            "no session with a snapshot to review in this workspace: pass a session id or run a turn that edits a file"
-                                .to_owned(),
-                        )
-                    })?
-                }
-            };
-            let manager =
-                GitSnapshotManager::with_default_state_dir(workspace_root.clone(), db_path.clone())
-                    .map_err(|error| {
-                        clean_snapshot_error("failed to open the snapshot store", error)
-                    })?;
-            manager
-                .review_session(session.id)
-                .await
-                .map_err(|error| clean_snapshot_error("failed to review session changes", error))?
+            let db_path = session::history_directory(&paths)?.join(runtime::DB_FILENAME);
+            let manager = GitSnapshotManager::with_default_state_dir(workspace_root, db_path)
+                .map_err(|error| {
+                    clean_snapshot_error("failed to open the snapshot store", error)
+                })?;
+            manager.review_local_session(args.session).await
+                .map_err(|error|clean_snapshot_error("failed to review session changes",error))?
+                .ok_or_else(||CliError::Message(match args.session{
+                    Some(id)=>format!("session `{id}` was not found"),
+                    None=>"no session with a snapshot to review in this workspace: pass a session id or run a turn that edits a file".to_owned(),
+                }))?
         }
     };
 

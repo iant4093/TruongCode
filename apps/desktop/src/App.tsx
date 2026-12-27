@@ -424,9 +424,11 @@ import { ModelPickerDialog } from './components/ModelPickerDialog';
 import {
   changePreset,
   incompatiblePreset,
+  offersEffort,
   presetAction,
   presetLabel,
   slotForAction,
+  type ModelEffort,
   type ModelPreset,
   type ModelSlot,
 } from './lib/modelPresets';
@@ -450,6 +452,7 @@ import { SecretRequestModal } from './components/SecretRequestModal';
 import { QueuedFollowUps } from './components/QueuedFollowUps';
 import { QuoteSelectionPopover } from './components/QuoteSelectionPopover';
 import { RenameSessionModal } from './components/RenameSessionModal';
+import { TitleSuggestions } from './lib/titleSuggestion';
 import { RewindConfirmModal } from './components/RewindConfirmModal';
 import { TurnUndoBar } from './components/TurnUndoBar';
 import { TodoIndicator } from './components/TodoIndicator';
@@ -2053,15 +2056,6 @@ function effortBlocked(cur: AppState): string | undefined {
   return cur.modelPickerOpen ? 'Choose a model first' : pickerBlocked(cur) ?? effortDisabledReason(cur.board);
 }
 
-/** Provider retries precede the first chunk of a new assistant message.
- * A message already visible in this chat cannot be opening its stream. */
-function freshRetryMessage(board: WorkbenchState, id: string) {
-  return typeof id === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id) &&
-    !board.turns.some((turn) => turn.request?.id === id ||
-      turn.blocks.some((block) => block.kind !== 'compaction' && block.messageId === id) ||
-      turn.tools.some((tool) => tool.messageId === id));
-}
-
 function diagnosticsBlocked(s: AppState): string | undefined {
   if (s.phase !== 'ready' || s.setupReconfigure || s.workspaceOpen || s.workspaceBusy ||
       s.pendingSessionId || s.navigating || s.importing || s.deleting || s.moving || s.resyncing ||
@@ -2491,6 +2485,7 @@ export function App() {
   useWheelZoom(stepZoom, { enabled: state.phase === 'ready' && !state.setupReconfigure });
   const setupRefresh = useRef(0);
   const [mcpDrafts] = useState(() => new McpDrafts());
+  const [titleSuggestions] = useState(() => new TitleSuggestions());
   const [reviewFiles] = useState<ReviewFileMemory>(() => new Map());
   const [reviewDrafts] = useState<ReviewDraftMemory>(() => ({ entries: [] }));
   const [reviewCommentRequest, setReviewCommentRequest] = useState<ReviewCommentRequest | null>(null);
@@ -9332,11 +9327,12 @@ export function App() {
     // Do not replay pre-receipt notices into a recording that may have been
     // started later. Only the foreground reducer can accept a live retry.
     if (event.type === 'provider_retry' && delivery === 'live' && cur === ref.current &&
-        nextBoard !== cur.board && nextBoard.retryStatus && diagnosticHistory.snapshot().status === 'recording' &&
+        nextBoard.retryOwner !== cur.board.retryOwner && nextBoard.retryOwner?.messageId === event.message_id &&
+        diagnosticHistory.snapshot().status === 'recording' &&
         windowFocusedRef.current && !streamDocumentHidden() && cur.view === 'workbench' && !cur.shellMode &&
         !cur.selection && !diagnosticsBlocked(cur) && cur.board.activeSessionId === event.session_id &&
         cur.board.activeSession?.id === event.session_id && runningIdsAtEvent.includes(event.session_id) &&
-        !cur.pendingDelete?.hiddenIds.includes(event.session_id) && freshRetryMessage(cur.board, event.message_id)) {
+        !cur.pendingDelete?.hiddenIds.includes(event.session_id)) {
       diagnosticHistory.observeRetry(event.status);
     }
 
@@ -10403,6 +10399,12 @@ export function App() {
       }
       const board = applySelection(current.board, selection, snapshot);
       if (setup && board === current.board) throw new Error('Stale model setup');
+      if (request.kind === 'model' && request.preset && !request.preset.slot &&
+          (board === current.board || !samePickerOwner(state, current) ||
+           current.preferences.hiddenModels.includes(request.model) ||
+           snapshot.session?.created_at !== current.board.activeSession?.created_at)) {
+        throw new Error('The model or its reasoning options changed. Choose it again.');
+      }
       const draftEffort = board === current.board ? current.draftEffort
         : request.kind === 'restore' ? request.selection.effort
         : request.kind === 'model' && request.preset ? request.preset.effort ?? 'default' : undefined;
@@ -10424,7 +10426,8 @@ export function App() {
         }
         dismissModelNotice();
         const label = selected ? modelName(selected, 'route') : modelDisplayName(board.modelId);
-        pushToast('success', preset ? `Preset ${preset.slot} · ${presetLabel(preset)}`
+        pushToast('success', preset?.slot ? `Preset ${preset.slot} · ${presetLabel(preset)}`
+          : preset ? `Model switched to ${label} · ${preset.effort ?? 'default'}.`
           : `Model switched to ${label}.`, { modelSwitch: true });
       }
     } catch (reason) {
@@ -16530,14 +16533,18 @@ export function App() {
   }
 
   /** Picking a model closes the dialog and runs the existing `set_model` flow. */
-  function handleModelPickerSelect(modelId: string, search?: PickerSearch) {
+  function handleModelPickerSelect(modelId: string, search?: PickerSearch, choice?: ModelEffort) {
     const cur = ref.current;
     if (!cur.modelPickerOpen || state.selectionRevision !== cur.selectionRevision || pickerBlocked(cur)) return;
     const shown = state.board.models.find((entry) => entry.id === modelId);
     if (!shown || cur.preferences.hiddenModels.includes(modelId) ||
         cur.board.models.find((entry) => entry.id === modelId)?.provider !== shown.provider) return;
+    if (choice && (!samePickerDraft(state, cur) || workerParentId(cur.board) !== null ||
+        choice.modelId !== modelId || choice.provider !== shown.provider ||
+        search?.cursor.id !== modelId || search.cursor.provider !== choice.provider ||
+        !offersEffort(cur.board.models, modelId, choice.provider, choice.effort ?? 'default'))) return;
     closeModelPicker(true);
-    void changeSelection({ kind: 'model', model: modelId, provider: shown.provider }, cur.selectionRevision,
+    void changeSelection({ kind: 'model', model: modelId, provider: shown.provider, preset: choice }, cur.selectionRevision,
       undefined, search);
   }
 
@@ -17146,8 +17153,23 @@ export function App() {
 
   function titleGenerationBlocked(cur: AppState): string | undefined {
     if (!cur.board.activeSession || workerParentId(cur.board) !== null) return 'Open a primary chat';
-    if (navigationLocked(cur) || cur.board.busy) return 'Wait for the chat to become idle';
+    if (selectionTransition(cur) || navigationLocked(cur) || cur.renameBusy ||
+        selectionDisabledReason(cur.board) || cur.board.busy) return 'Wait for the chat to become idle';
     if (!cur.board.turns.some((turn) => turn.request && !turn.steerPending)) return 'Send a prompt first';
+  }
+
+  function suggestTitle(target: TitleTarget | null) {
+    if (!target) return Promise.resolve(null);
+    const { composerOwner, preferences: { activeTabId }, board: { activeSession, modelId, agent } } = ref.current;
+    return titleSuggestions.request(target, () => {
+      const cur = ref.current;
+      return !document.hidden && !sendInFlightRef.current && cur.renameOpen && cur.renameTarget === target &&
+        cur.composerOwner === composerOwner && cur.preferences.activeTabId === activeTabId &&
+        !!activeSession && cur.board.activeSession?.created_at === activeSession.created_at &&
+        cur.board.activeSession.updated_at === activeSession.updated_at &&
+        cur.board.modelId === modelId && cur.board.agent === agent &&
+        ownsRename(cur, target) && !titleGenerationBlocked(cur);
+    });
   }
 
   function renameTarget(cur: AppState): TitleTarget | null {
@@ -26417,7 +26439,9 @@ export function App() {
       {state.renameOpen && state.renameTarget && (
         <RenameSessionModal
           key={board.activeSessionId ?? 'no-session'}
-          suggestion={state.renameSuggest ? state.renameTarget : null}
+          suggestOnOpen={state.renameSuggest}
+          previousRequest={titleSuggestions.waitingFor(state.renameTarget)}
+          onGenerate={titleGenerationBlocked(state) ? undefined : () => suggestTitle(state.renameTarget)}
           currentTitle={state.renameTarget.title}
           busy={state.renameBusy}
           error={state.renameError}

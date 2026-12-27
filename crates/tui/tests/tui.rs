@@ -57,6 +57,9 @@ use opencode_tui::tui::terminal::TerminalGuard;
 use opencode_tui::tui::theme::Theme;
 use opencode_tui::tui::{undo_last_snapshot, UndoError};
 
+#[path = "tui/snapshot_owner.rs"]
+mod snapshot_owner;
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -1162,6 +1165,46 @@ fn model_picker_release_search_keeps_each_active_version_and_resolves_exact_ids(
     assert_eq!(
         state.handle_key(press(KeyCode::Tab), now),
         vec![Effect::SwitchModel("keep-old".into())]
+    );
+}
+
+#[test]
+fn model_picker_shows_complete_fractional_rates_or_hides_the_quote_at_every_width() {
+    let mut model = model_spec("fractional");
+    model.input_cost_per_mtok = 0.024;
+    model.output_cost_per_mtok = 0.144;
+    let mut state = dashboard_state().with_catalog(vec![model]);
+    state.open_models();
+    for cols in 12..=124 {
+        let frame = buffer_text(&render_at(&state, cols, 18));
+        // Inspect the centered picker separately from header spend.
+        let picker = frame
+            .lines()
+            .skip(3)
+            .take(12)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shown = picker.contains("$0.024 in / $0.144 out per 1M");
+        assert_eq!(
+            picker.matches('$').count(),
+            if shown { 2 } else { 0 },
+            "{cols}: {frame}"
+        );
+        if cols >= 40 {
+            assert!(shown, "{cols}: {frame}");
+        }
+    }
+    let mut model = model_spec("openrouter/free");
+    model.provider = "openrouter".into();
+    model.input_cost_per_mtok = 0.0;
+    model.output_cost_per_mtok = 0.0;
+    let mut state = dashboard_state().with_catalog(vec![model]);
+    state.open_models();
+    let frame = buffer_text(&render_at(&state, 114, 18));
+    assert!(frame.contains("Pricing unavailable"), "{frame}");
+    assert!(
+        !frame.contains("Free") && !frame.contains("$0.00 in"),
+        "{frame}"
     );
 }
 

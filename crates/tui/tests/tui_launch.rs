@@ -97,6 +97,53 @@ fn selection_error(root: &std::path::Path, args: &[&str], code: i32) -> String {
 }
 
 #[test]
+fn fresh_interactive_commands_wait_for_a_terminal_before_creating_profile_or_log() {
+    for command in [&[][..], &["tui"], &["mini"]] {
+        let lab = tempdir().unwrap();
+        let root = lab.path();
+        // Terminal validation still precedes configuration on a fresh launch.
+        std::fs::write(root.join("opencode.toml"), "damaged = [").unwrap();
+        for extra in [&[][..], &["--model", "missing"], &["--agent", "missing"]] {
+            let detail = selection_error(root, &[command, extra].concat(), 1);
+            assert!(detail.contains("requires a terminal"), "{detail}");
+            for name in ["data", "state", "cfg"] {
+                assert!(!root.join(name).exists(), "{name}");
+            }
+        }
+        let detail = selection_error(root, &[command, &["--log-level", "debug"]].concat(), 1);
+        assert!(detail.contains("requires a terminal"), "{detail}");
+        let log = std::fs::read_to_string(root.join("state/opencode-rs/debug.log")).unwrap();
+        assert!(log.contains("Local CLI diagnostics enabled") && !log.contains("PRIVATE_DRAFT"));
+        assert!(!root.join("data").exists());
+    }
+}
+
+#[test]
+fn fresh_interactive_commands_check_an_existing_store_without_adopting_it() {
+    let lab = tempdir().unwrap();
+    let root = lab.path();
+    let directory = root.join("data/opencode-rs");
+    std::fs::create_dir_all(&directory).unwrap();
+    let db = directory.join("opencode.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE private_data(value TEXT);")
+        .unwrap();
+    let original = std::fs::read(&db).unwrap();
+    for command in [&[][..], &["tui"], &["mini"]] {
+        let detail = selection_error(root, command, 1);
+        assert!(
+            detail.contains("Cannot open local session history"),
+            "{detail}"
+        );
+        assert!(!detail.contains("private") && !detail.contains(&*root.to_string_lossy()));
+        assert_eq!(std::fs::read(&db).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        assert!(!root.join("state").exists());
+    }
+}
+
+#[test]
 fn missing_interactive_sessions_fail_before_startup_and_only_log_when_requested() {
     let lab = tempdir().unwrap();
     let root = lab.path();

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createTranscriptScanner, FIND_HIGHLIGHT_LIMIT, FIND_PREVIEW_LIMIT } from '../lib/findDom';
 import { FIND_ANCHOR_LIMIT } from '../lib/findAnchor';
 import { findDestination } from '../lib/findPosition';
+import { renderCodeBlock, renderMarkdown } from '../lib/markdown';
 
 const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects');
 const measured = vi.fn();
@@ -107,6 +108,60 @@ it('matches phrases across emphasis, links and code spans with DOM ranges in sou
   expect(code.total).toBe(1);
   expect(measured).toHaveBeenLastCalledWith('let x = 42');
   expect(content.innerHTML).toBe(before);
+});
+
+it('counts the prose, not the generated fence label, then keeps that hit as code streams in', () => {
+  const source = ['~~~typescript', 'const x = 1', '~~~', '', 'We use typescript, **foo**bar.'].join('\n');
+  content.className = 'turn-feed';
+  content.innerHTML = renderMarkdown(source);
+  expect(content.querySelector('.md-code-lang')?.textContent).toBe('TYPESCRIPT');
+  const scan = createTranscriptScanner('typescript');
+  const result = scan(content, scroller, 0, true);
+  expect(result.total).toBe(1);
+  expect(result.previews).toEqual([
+    { index: 0, source: 'Reply', before: 'We use ', match: 'typescript', after: ', foobar.' },
+  ]);
+  expect(measured).toHaveBeenCalledExactlyOnceWith('typescript');
+  expect(createTranscriptScanner('foobar')(content, scroller, 0, true).total).toBe(1);
+
+  const tail = document.createElement('div');
+  tail.className = 'md-streaming';
+  content.append(tail);
+  tail.textContent = '~~~sh\necho typescript\n~~~';
+  const streaming = scan(content, scroller, 0, true);
+  expect(streaming.total).toBe(2);
+  expect(streaming.previews[0]).toEqual(result.previews[0]);
+  tail.innerHTML = renderCodeBlock('echo typescript', 'sh');
+  const final = scan(content, scroller, 0, true);
+  expect(final.total).toBe(2);
+  expect(final.previews[0]).toEqual(result.previews[0]);
+  expect(final.previews[1]?.before).toBe('echo ');
+});
+
+it('keeps first-line matches, headings, links and native selection across plain and highlighted code', () => {
+  content.innerHTML = '<h2>TEXT</h2><p><a href="#anchor">Text</a></p>' +
+    renderCodeBlock('text one', '') +
+    renderCodeBlock('Text two', 'textual', () => '<pre><span>Te</span><span>xt two</span></pre>');
+  const selected = document.getSelection()!;
+  const node = content.querySelector('a')!.firstChild!;
+  selected.setBaseAndExtent(node, 4, node, 1);
+  const before = content.innerHTML;
+  const result = createTranscriptScanner('text')(content, scroller, 2, true);
+  expect(result.total).toBe(4);
+  expect(result.previews.map(row => row.after)).toEqual(['', '', ' one', ' two']);
+  expect(result.rects.map(row => row.index)).toEqual([0, 1, 2, 3]);
+  expect(selected.anchorNode).toBe(node);
+  expect(selected.anchorOffset).toBe(4);
+  expect(selected.focusOffset).toBe(1);
+  expect(content.innerHTML).toBe(before);
+});
+
+it('preserves literal text and UI mockup captions outside a generated language heading', () => {
+  content.innerHTML = '<span class="md-code-lang">rust</span><div class="md-streaming">~~~rust\nfn main() {}</div>' +
+    '<div class="md-code md-ui" data-lang="ui"><div class="md-code-head">' +
+    '<span class="md-code-lang">UI mockup</span></div></div>';
+  expect(createTranscriptScanner('rust')(content, scroller, 0, true).total).toBe(2);
+  expect(createTranscriptScanner('mockup')(content, scroller, 0, true).total).toBe(1);
 });
 
 it('folds complete graphemes split by formatting, including a trailing combining mark', () => {

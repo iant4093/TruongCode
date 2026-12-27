@@ -1737,3 +1737,96 @@ fn commands_search_ids_recheck_owner_keep_effective_hints_and_never_guess_an_id(
             .any(|item| matches!(item.title.as_str(), "Find messages" | "Jump to a prompt")));
     }
 }
+
+#[tokio::test]
+async fn theme_palette_previews_only_until_a_visible_selection_and_keeps_unsent_text() {
+    use crate::tui::theme::ColorMode;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("unsubmitted λ");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    let view = host.state.view;
+    for query in ["theme.switch", "/themes", "switch theme"] {
+        search_transcript(&mut host, query).await;
+        let row = &menu(&host).rows[0];
+        assert_eq!(row.title, "Switch theme");
+        assert!(row.blocked(&host.state).is_none());
+        transcript_key(&mut host, KeyCode::Enter).await;
+        assert!(fork_picker::draw(&mut host, 94, 28).contains("Search themes"));
+        host.state.handle_paste("high contrast");
+        assert_eq!(host.state.frame_colors(), ColorMode::Contrast);
+        assert_eq!(host.state.view, view);
+        transcript_key(&mut host, KeyCode::Enter).await;
+        assert!(matches!(host.state.overlay, Overlay::Settings(_)));
+        assert!(fork_picker::draw(&mut host, 14, 6).contains("Enlarge"));
+        transcript_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.view, view);
+        let frame = fork_picker::draw(&mut host, 94, 28);
+        assert!(frame.contains("High contrast"));
+        let Overlay::Settings(menu) = &mut host.state.overlay else {
+            panic!()
+        };
+        menu.check_keys(ratatui::layout::Size::new(90, 28));
+        transcript_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.view, view);
+        assert!(matches!(host.state.overlay, Overlay::Settings(_)));
+        host.state.handle_paste("\ninvalid");
+        assert_ne!(host.state.frame_colors(), ColorMode::Contrast);
+        fork_picker::draw(&mut host, 94, 28);
+        transcript_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.view, view);
+        transcript_key(&mut host, KeyCode::Esc).await;
+        assert!(matches!(host.state.overlay, Overlay::None));
+        assert_eq!(host.state.frame_colors(), view.colors);
+        assert_eq!(host.state.composer.text(), "unsubmitted λ");
+        assert_eq!(host.state.composer.cursor(), cursor);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn theme_aliases_filter_locally_respect_user_commands_and_explain_launch_overrides() {
+    use crate::tui::theme::ColorMode;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_command(
+        "themes",
+        "---\ndescription: Custom themes\n---\nCustom theme prompt",
+    );
+    let mut host = test_host(&fixture).await;
+    submit_draft(&mut host, "/themes").await;
+    assert_eq!(host.state.composer.text().trim(), "Custom theme prompt");
+    host.state.composer.clear();
+    host.state.colors.choice = Some(ColorMode::Never);
+    submit_draft(&mut host, "/theme high").await;
+    let screen = fork_picker::draw(&mut host, 106, 28);
+    assert!(
+        screen.contains("Search themes") && screen.contains("High contrast"),
+        "{screen}"
+    );
+    assert!(screen.contains("Launch override · Monochrome"), "{screen}");
+    assert!(host.state.monochrome());
+    transcript_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.view.colors, ColorMode::Contrast);
+    assert!(host.state.monochrome());
+    assert!(host.state.composer.text().is_empty());
+    drop(host);
+    let mut host = test_host(&fixture).await;
+    assert_eq!(host.state.view.colors, ColorMode::Contrast);
+    submit_draft(&mut host, "/view").await;
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Transcript { selected: 0 }
+    ));
+    transcript_key(&mut host, KeyCode::Esc).await;
+    submit_draft(&mut host, "/theme nothingmatches").await;
+    assert!(fork_picker::draw(&mut host, 99, 28).contains("No matching themes"));
+    transcript_key(&mut host, KeyCode::Enter).await;
+    assert!(matches!(host.state.overlay, Overlay::Settings(_)));
+    assert_eq!(host.state.view.colors, ColorMode::Contrast);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

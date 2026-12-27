@@ -327,6 +327,121 @@ fn estimated_categories_are_separate_from_usage_and_follow_only_the_selected_vis
 }
 
 #[test]
+fn replayed_step_preserves_only_the_owned_pending_estimate_and_never_rebills() {
+    use opencode_core::{agent::ContextEstimate, AgentEvent, TurnStopReason};
+    let estimate = ContextEstimate {
+        conversation: 19,
+        ..Default::default()
+    };
+    for measured in [false, true] {
+        let mut s = chat();
+        let session_id = s.session_id.unwrap();
+        let past = Uuid::new_v4();
+        let current = Uuid::new_v4();
+        let usage = if measured {
+            TokenUsage {
+                input_tokens: 12,
+                output_tokens: 3,
+                ..Default::default()
+            }
+        } else {
+            TokenUsage::default()
+        };
+        let report = |message_id, cost_usd| AgentEvent::StepFinished {
+            session_id,
+            message_id,
+            model_id: "inclusive".into(),
+            step: 1,
+            usage,
+            cost_usd,
+        };
+        s.busy = true;
+        s.apply_event(&report(past, 0.125));
+        let previous = s.tokens;
+        s.transcript.push(TranscriptEntry::Assistant {
+            message_id: current,
+            text: "new reply".into(),
+        });
+        s.apply_event(&AgentEvent::ContextEstimated {
+            session_id,
+            message_id: current,
+            estimate,
+        });
+        for _ in 0..2 {
+            s.apply_event(&report(past, 99.0));
+            assert_eq!(s.tokens, previous);
+            assert!(s.usage.awaiting_step_receipt());
+        }
+        s.apply_event(&report(current, 0.25));
+        assert!(!s.usage.awaiting_step_receipt());
+        s.apply_event(&report(current, 99.0));
+        s.apply_event(&AgentEvent::TurnFinished {
+            session_id,
+            steps: 1,
+            reason: TurnStopReason::Completed,
+        });
+        assert_eq!(s.usage.reports[&past].cost, Some(0.125));
+        assert!(s.usage.reports[&past].estimate.is_none());
+        assert_eq!(s.usage.reports[&current].cost, Some(0.25));
+        assert_eq!(s.tokens.steps, 2);
+        assert_eq!(s.tokens.cost_usd, 0.375);
+        assert_eq!(s.tokens.input_tokens, 2 * u64::from(usage.input_tokens));
+        assert_eq!(s.tokens.output_tokens, 2 * u64::from(usage.output_tokens));
+        s.open_usage_history();
+        assert_eq!(view(&s).estimate(&s), Some(estimate));
+        assert!(screen(&mut s, 90, 25).contains("Tab for estimate"));
+    }
+}
+
+#[test]
+fn replayed_step_rejects_estimate_after_cancellation_or_an_invalidated_owner() {
+    use opencode_core::{agent::ContextEstimate, AgentEvent};
+    for fault in ["cancel", "idle", "worker", "changed owner", "new report"] {
+        let mut s = chat();
+        let past = reply(&mut s, "inclusive");
+        let session_id = s.session_id.unwrap();
+        let current = Uuid::new_v4();
+        s.busy = true;
+        s.stage_estimate(
+            session_id,
+            current,
+            ContextEstimate {
+                conversation: 13,
+                ..Default::default()
+            },
+        );
+        assert!(s.usage.awaiting_step_receipt());
+        match fault {
+            "cancel" => s.cancelling = true,
+            "idle" => s.busy = false,
+            "worker" => s.worker_parent = Some(Uuid::new_v4()),
+            "changed owner" => s.session_id = Some(Uuid::new_v4()),
+            _ => {}
+        }
+        s.apply_event(&AgentEvent::StepFinished {
+            session_id: s.session_id.unwrap(),
+            message_id: if fault == "new report" {
+                Uuid::new_v4()
+            } else {
+                past
+            },
+            model_id: "inclusive".into(),
+            step: 1,
+            usage: Default::default(),
+            cost_usd: 0.5,
+        });
+        assert!(!s.usage.awaiting_step_receipt(), "{fault}");
+        assert_eq!(s.tokens.steps, if fault == "new report" { 2 } else { 1 });
+        s.busy = true;
+        s.cancelling = false;
+        s.worker_parent = None;
+        s.session_id = Some(session_id);
+        s.live_usage_step(current, "inclusive", Default::default(), 0.0);
+        assert!(s.usage.reports[&current].estimate.is_none(), "{fault}");
+    }
+}
+
+#[test]
 fn only_a_live_exact_success_can_adopt_request_estimates() {
     use opencode_core::{agent::ContextEstimate, AgentEvent};
     let estimate = ContextEstimate {

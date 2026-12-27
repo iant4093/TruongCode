@@ -881,6 +881,15 @@ describe('Owner-checked desktop slash actions', () => {
 
 describe('Generate title', () => {
   const target = { session_id: owner.id, workspace: '/work/demo', title: owner.title };
+  const input = () => container.querySelector<HTMLInputElement>('#rename-title-input')!;
+  const generate = () => container.querySelector<HTMLButtonElement>('.rename-generate');
+  const save = () => container.querySelector<HTMLButtonElement>('.rename-dialog [type=submit]')!;
+  const requests = (name: string) => bridge.invoke.mock.calls.filter(([cmd]) => cmd === name);
+  const rename = async () => act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'r', code: 'KeyR', ctrlKey: true, bubbles: true, cancelable: true,
+    }));
+  });
   const originalScroll = Element.prototype.scrollIntoView;
   beforeEach(() => { Element.prototype.scrollIntoView = vi.fn(); });
   afterEach(() => { Element.prototype.scrollIntoView = originalScroll; });
@@ -895,6 +904,88 @@ describe('Generate title', () => {
     await act(async () => command.click());
     return command;
   }
+
+  it('leaves manual text untouched through a suggestion, failed retry and explicit adoption before Save', async () => {
+    await mount(false, false, 'build');
+    await rename();
+    expect(generate()?.textContent).toBe('Generate title');
+    expect(container.querySelector('#rename-model-note')?.textContent).toContain('first prompt');
+    expect(requests('generate_title')).toEqual([]);
+    const draft = 'My private draft';
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input(), draft);
+      input().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    bridge.title.mockResolvedValueOnce('A suggestion').mockRejectedValueOnce(new Error('private detail'));
+    await act(async () => generate()!.click());
+    expect(input().value).toBe(draft);
+    expect(generate()?.textContent).toBe('Regenerate title');
+    expect(container.querySelector('#rename-suggestion')?.textContent).toBe('A suggestion');
+    await act(async () => generate()!.click());
+    expect(input().value).toBe(draft);
+    expect(container.querySelector('#rename-suggestion')?.textContent).toBe('A suggestion');
+    expect(container.querySelector('.rename-dialog [role=alert]')?.textContent).toContain('Try again');
+    expect(container.textContent).not.toContain('private detail');
+    expect(requests('generate_title')).toEqual([['generate_title', { target }], ['generate_title', { target }]]);
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-describedby=rename-suggestion]')!.click());
+    expect(input().value).toBe('A suggestion');
+    expect(document.activeElement).toBe(input());
+    expect(input().selectionEnd).toBe(input().value.length);
+    expect(container.querySelector('.rename-dialog [role=alert]')).toBeNull();
+    expect(requests('rename_session')).toEqual([]);
+    bridge.invoke.mockResolvedValueOnce(snapshot({ ...owner, title: 'A suggestion' }, false));
+    await act(async () => save().click());
+    expect(requests('rename_session')).toEqual([['rename_session', { title: 'A suggestion', expected: target }]]);
+    expectNoSubmissions();
+  });
+
+  it('holds repeated clicks and a reopened dialog until the original call settles without reusing its title', async () => {
+    await mount(false, false, 'build');
+    let finish!: (value: string) => void;
+    bridge.title.mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }));
+    await rename();
+    const button = generate()!;
+    await act(async () => { button.click(); button.click(); });
+    expect(bridge.title).toHaveBeenCalledTimes(1);
+    expect(save().disabled).toBe(true);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    });
+    await rename();
+    expect(input().value).toBe(owner.title);
+    expect(generate()?.disabled).toBe(true);
+    await act(async () => { generate()!.click(); finish('Discarded title'); });
+    expect(bridge.title).toHaveBeenCalledTimes(1);
+    expect(input().value).toBe(owner.title);
+    expect(container.textContent).not.toContain('Discarded title');
+    expect(generate()?.disabled).toBe(false);
+    bridge.title.mockResolvedValueOnce('New choice');
+    await act(async () => generate()!.click());
+    expect(input().value).toBe('New choice');
+    expect(requests('rename_session')).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it('retires a pending suggestion after the reviewed title changes and changes back', async () => {
+    await mount(false, false, 'build');
+    let finish!: (value: string) => void;
+    bridge.title.mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }));
+    await rename();
+    await act(async () => generate()!.click());
+    for (const [index, title] of ['Other title', owner.title].entries()) {
+      await act(async () => bridge.agentEvent?.({ payload: {
+        type: 'session_updated', session_id: owner.id, title, updated_at: index + 4,
+      } }));
+    }
+    expect(input()).toBeNull();
+    await act(async () => finish('Old title'));
+    await rename();
+    expect(input().value).toBe(owner.title);
+    expect(container.textContent).not.toContain('Old title');
+    expect(bridge.title).toHaveBeenCalledTimes(1);
+    expect(requests('rename_session')).toEqual([]);
+    expectNoSubmissions();
+  });
 
   it('previews in Rename and only saves after confirmation with the original target', async () => {
     await mount(false, false, 'build');
@@ -919,7 +1010,11 @@ describe('Generate title', () => {
     bridge.title.mockRejectedValueOnce(new Error('failed'));
     await chooseTitle();
     await act(async () => resolve('Late answer'));
+    expect(bridge.title).toHaveBeenCalledTimes(1);
     expect(container.querySelector('.rename-dialog [role=alert]')?.textContent).toContain('Could not generate');
+    await act(async () => generate()!.click());
+    expect(bridge.title).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('.rename-dialog [role=alert]')?.textContent).toContain('Try again');
     expect(container.querySelector<HTMLInputElement>('#rename-title-input')?.value).toBe(owner.title);
     expect(bridge.invoke.mock.calls.some(([name]) => name === 'rename_session')).toBe(false);
   });

@@ -1,0 +1,171 @@
+use super::*;
+
+fn syntax(screen: &WorkbenchScreen) -> (vt100::Color, vt100::Color) {
+    let grid = screen.parser.screen();
+    let (rows, cols) = grid.size();
+    for row in 0..rows.get() {
+        for col in 0..cols.get() {
+            if let Some(cell) = grid.cell(row, col).filter(|c| c.contents() == "λ") {
+                return (cell.fgcolor(), cell.bgcolor());
+            }
+        }
+    }
+    panic!("syntax comment missing from {}", grid.contents());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn theme_switch_recolors_a_streaming_fence_and_the_finished_reply_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        live_fence(mode, false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slash_theme_search_previews_and_cancels_then_restylizes_a_live_fence_and_completed_table()
+{
+    for mode in ["tui", "mini"] {
+        live_fence(mode, true).await;
+    }
+}
+
+async fn live_fence(mode: &str, picker: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("themes.jsonl");
+    let mut answer: serde_json::Value = serde_json::from_str(
+        include_str!("../../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap(),
+    )
+    .unwrap();
+    let frames = answer["sse_frames"].as_array_mut().unwrap();
+    for (frame, chunk) in frames[2..=4].iter_mut().zip([
+        "```rust\nlet value = 42; // note λ\n",
+        "```\n\n| start | end |\n|---|---|\n| 1 | 2 |\n\n",
+        "Done.",
+    ]) {
+        let data = serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":chunk}});
+        *frame = serde_json::Value::String(format!("event: content_block_delta\ndata: {data}\n\n"));
+    }
+    fs::write(&path, format!("{answer}\n")).unwrap();
+    let (arrived, ready) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    let server =
+        MockCassetteServer::start_with_frame_gates(path, vec![Some((3, (arrived, held)))]).await;
+    let (mut cmd, id) =
+        Pty::session_fixture(root, server.base_url(), &[mode], None, None, None, None);
+    cmd.args(["-s", &id.to_string()]);
+    let mut term = Pty::attach(cmd, false);
+    let mut screen = WorkbenchScreen::new();
+    screen.wait(&mut term, &["RECENT_REPLY"]);
+    term.send(b"Show a fence\r");
+    screen.wait(&mut term, &["// note λ"]);
+    tokio::time::timeout(Duration::from_secs(12), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    let normal = syntax(&screen);
+    assert_eq!(normal.1, vt100::Color::Rgb(19, 23, 31));
+    if picker {
+        term.send(b"/themes");
+        screen.wait(&mut term, &["/themes"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["Search themes", "High contrast"]);
+        term.send(b"high");
+        screen.check(
+            &mut term,
+            &["Find › high▏", "High contrast", "Preview"],
+            &["Copper Tide"],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &["// note λ"], &["Search themes"]);
+        // A read may end between clearing the picker title and
+        // repainting the fence. Observe the next composer edit too.
+        term.send(b"back");
+        screen.check(
+            &mut term,
+            &["back", "// note λ"],
+            &["Search themes", "Done."],
+        );
+        assert_eq!(syntax(&screen), normal);
+        term.send(b"\x7f\x7f\x7f\x7f/themes\r");
+        screen.wait(&mut term, &["Search themes"]);
+        term.send(b"contrast");
+        screen.check(
+            &mut term,
+            &["Find › contrast▏", "High contrast", "Preview"],
+            &["Copper Tide"],
+        );
+        term.send(b"\r");
+        screen.check(&mut term, &["// note λ"], &["Search themes", "Done."]);
+    }
+    term.send(b"keep draft");
+    screen.wait(&mut term, &["keep draft"]);
+    if !picker {
+        term.send(b"\x1bOR\x1b[F");
+        screen.wait(&mut term, &["Terminal colors", "Auto follows"]);
+        term.send(b"\x1b[D\x1b[D");
+        screen.wait(&mut term, &["Terminal colors", "High contrast"]);
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["keep draft", "// note λ"],
+            &["Terminal colors", "Done."],
+        );
+    }
+    let contrast = syntax(&screen);
+    assert_ne!(contrast.0, normal.0);
+    assert_eq!(contrast.1, vt100::Color::Rgb(3, 6, 10));
+    release.send(()).unwrap();
+    screen.wait(&mut term, &["Done.", "ready", "// note λ", "keep draft"]);
+    assert_eq!(syntax(&screen), contrast);
+    screen.wait(&mut term, &["start", "end", "Done."]);
+    if picker {
+        term.send(b"\x10theme.switch");
+        screen.wait(&mut term, &["Switch theme", "theme.switch"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["Search themes", "High contrast"]);
+        term.send(b"copper");
+        screen.check(
+            &mut term,
+            &["Find › copper▏", "Copper Tide", "Preview"],
+            &["High contrast"],
+        );
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["keep draft", "start", "end", "// note λ", "Done."],
+            &["Search themes"],
+        );
+        term.send(b"!");
+        screen.check(
+            &mut term,
+            &["keep draft!", "start", "end", "// note λ", "Done."],
+            &["Search themes"],
+        );
+    } else {
+        term.send(b"\x1bOR\x1b[F");
+        screen.wait(&mut term, &["Terminal colors", "High contrast"]);
+        term.send(b"\x1b[C");
+        screen.wait(&mut term, &["Terminal colors", "Copper Tide"]);
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["Done.", "// note λ", "keep draft"],
+            &["Terminal colors"],
+        );
+    }
+    assert_eq!(syntax(&screen), normal);
+    term.shutdown();
+    let paths =
+        ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+    let prefs: serde_json::Value =
+        serde_json::from_slice(&fs::read(paths.data_dir.join("tui-view.json")).unwrap()).unwrap();
+    assert_eq!(prefs["colors"], "always");
+    assert_eq!(server.request_count(), 1);
+    for hidden in ["Show a fence", "// note", "keep draft"] {
+        assert!(!Pty::primary(&term.bytes).contains(hidden));
+    }
+    server.shutdown().await;
+}

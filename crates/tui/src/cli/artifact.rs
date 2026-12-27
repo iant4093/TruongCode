@@ -44,11 +44,24 @@ pub(super) fn command(command: ArtifactCommand) -> Result<i32, CliError> {
     let id = match &command {
         ArtifactCommand::List { session, .. } | ArtifactCommand::Show { session, .. } => *session,
     };
-    let repo = SqliteRepository::open(runtime::database_path(&paths))?;
-    let session = repo
-        .get_session(id)?
-        .filter(|session| session.workspace_path == opencode_core::normalize_path(&workspace))
-        .ok_or_else(|| CliError::Message("Session not found in this workspace.".into()))?;
+    let path = super::session::history_directory(&paths)?.join(runtime::DB_FILENAME);
+    let key = opencode_core::normalize_path(&workspace);
+    if std::path::Path::new(&key) != workspace {
+        return Err(super::session::history_unavailable());
+    }
+    let owner = || {
+        SqliteRepository::inspect_session(&path, id)
+            .map_err(|_| super::session::history_unavailable())?
+            .filter(|session| session.workspace_path == key)
+            .ok_or_else(|| CliError::Message("Session not found in this workspace.".into()))
+    };
+    let session = owner()?;
+    let verify = || {
+        if owner()? != session || runtime::current_workspace_root()? != workspace {
+            return Err(super::session::history_unavailable());
+        }
+        Ok(())
+    };
     let store = runtime::artifacts::store(&paths, &workspace);
     let failure = |err: opencode_core::tool::ToolError| {
         CliError::Message(display::label(&err.to_string()).into_owned())
@@ -56,6 +69,7 @@ pub(super) fn command(command: ArtifactCommand) -> Result<i32, CliError> {
     match command {
         ArtifactCommand::List { json, .. } => {
             let entries = store.list(session.id).map_err(failure)?;
+            verify()?;
             if json {
                 print_json_listing(&entries)
             } else if entries.is_empty() {
@@ -84,6 +98,7 @@ pub(super) fn command(command: ArtifactCommand) -> Result<i32, CliError> {
             ..
         } => {
             let content = store.read(session.id, &id, revision).map_err(failure)?;
+            verify()?;
             if json {
                 print_json_listing(&content)
             } else {

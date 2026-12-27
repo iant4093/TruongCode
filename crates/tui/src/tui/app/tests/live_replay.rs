@@ -31,6 +31,165 @@ fn delta(host: &mut Host, id: Uuid, s: &str) {
     });
 }
 
+#[tokio::test]
+async fn replayed_step_preserves_the_next_retry_and_argument_progress_only_while_live() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let session_id = host.session_id;
+    let mut saved = Message::text(session_id, Role::Assistant, "old reply", 2);
+    saved
+        .parts
+        .push(MessagePart::step_meta("test", 5, 3, 0, 0, 0.125));
+    host.state.load_messages(std::slice::from_ref(&saved));
+    activate(&mut host, 1);
+    let totals = host.state.tokens;
+    assert_eq!(totals.steps, 1);
+    let live = Uuid::new_v4();
+    let finish = |message_id| AgentEvent::StepFinished {
+        session_id,
+        message_id,
+        model_id: "test".into(),
+        step: 1,
+        usage: Default::default(),
+        cost_usd: 0.25,
+    };
+    let retry = || AgentEvent::ProviderRetry {
+        session_id,
+        message_id: live,
+        attempt: 1,
+        delay_ms: 50,
+        status: Some(429),
+    };
+    let progress = || AgentEvent::ToolInputProgress {
+        session_id,
+        message_id: live,
+        pending_calls: 1,
+        argument_bytes: 1234,
+    };
+    host.handle_agent_event(retry());
+    host.handle_agent_event(finish(saved.id));
+    assert_eq!(
+        host.state.retrying.as_deref(),
+        Some("Retry 1 after 50 ms · HTTP 429")
+    );
+    assert!(rendered_screen(&host.state).contains("HTTP 429"));
+    host.handle_agent_event(progress());
+    host.handle_agent_event(finish(saved.id));
+    assert_eq!(
+        host.state.tool_input,
+        Some((live, "Preparing tool call · 1 KiB".into()))
+    );
+    assert!(rendered_screen(&host.state).contains("Preparing tool call"));
+    assert_eq!(host.state.tokens, totals);
+
+    // A new, mismatched step is not a replay. Stop showing prior progress.
+    host.handle_agent_event(finish(Uuid::new_v4()));
+    assert!(host.state.tool_input.is_none());
+    assert_eq!(host.state.tokens.steps, 2);
+    host.handle_agent_event(retry());
+    assert!(host.state.retrying.is_some());
+    host.state.cancelling = true;
+    host.handle_agent_event(finish(saved.id));
+    assert!(host.state.retrying.is_none());
+    host.state.cancelling = false;
+
+    // Reloading the current report during a stream still retires that
+    // exact provisional call on its own duplicate finish notification.
+    host.handle_agent_event(progress());
+    assert!(host.state.tool_input.is_some());
+    host.state
+        .usage_step(live, "test", Default::default(), 0.125);
+    host.handle_agent_event(finish(live));
+    assert!(host.state.tool_input.is_none());
+    assert_eq!(host.state.tokens.steps, 3);
+    assert_eq!(host.state.tokens.cost_usd, 0.5);
+    assert_eq!(host.state.transcript.len(), 1);
+}
+
+#[tokio::test]
+async fn retry_receipt_never_replaces_live_argument_progress_with_a_delayed_step() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let session_id = host.session_id;
+    let restored = Message::text(session_id, Role::Assistant, "saved reply", 2);
+    host.state.load_messages(std::slice::from_ref(&restored));
+    activate(&mut host, 1);
+    let completed = Uuid::new_v4();
+    host.handle_agent_event(AgentEvent::StepFinished {
+        session_id,
+        message_id: completed,
+        model_id: "test".into(),
+        step: 1,
+        usage: Default::default(),
+        cost_usd: 0.0,
+    });
+    let retry = |message_id| AgentEvent::ProviderRetry {
+        session_id,
+        message_id,
+        attempt: 1,
+        delay_ms: 500,
+        status: Some(429),
+    };
+    let live = Uuid::new_v4();
+    host.handle_agent_event(AgentEvent::ToolInputProgress {
+        session_id,
+        message_id: live,
+        pending_calls: 1,
+        argument_bytes: 1234,
+    });
+    let progress = host.state.tool_input.clone();
+    let rows = host.state.transcript.len();
+    assert_eq!(progress, Some((live, "Preparing tool call · 1 KiB".into())));
+    for stale in [completed, restored.id, Uuid::nil(), Uuid::new_v4()] {
+        host.handle_agent_event(retry(stale));
+        assert_eq!(host.state.tool_input, progress);
+        assert!(host.state.retrying.is_none());
+    }
+    host.handle_agent_event(AgentEvent::ProviderRetry {
+        session_id: Uuid::new_v4(),
+        message_id: live,
+        attempt: 1,
+        delay_ms: 500,
+        status: Some(429),
+    });
+    assert_eq!(host.state.tool_input, progress);
+    assert!(host.state.retrying.is_none());
+    let shown = rendered_screen(&host.state);
+    assert!(
+        shown.contains("Preparing tool call · 1 KiB") && !shown.contains("HTTP 429"),
+        "{shown}"
+    );
+    // Only this session's exact provisional message can change phase.
+    host.handle_agent_event(retry(live));
+    assert!(host.state.tool_input.is_none());
+    let expected = Some("Retry 1 after 500 ms · HTTP 429");
+    assert_eq!(host.state.retrying.as_deref(), expected);
+    let progress_for = |message_id| AgentEvent::ToolInputProgress {
+        session_id,
+        message_id,
+        pending_calls: 1,
+        argument_bytes: 1234,
+    };
+    host.handle_agent_event(progress_for(Uuid::new_v4()));
+    assert_eq!(host.state.retrying.as_deref(), expected);
+    assert!(host.state.tool_input.is_none());
+    host.handle_agent_event(progress_for(live));
+    assert!(host.state.retrying.is_none());
+    assert_eq!(host.state.tool_input, progress);
+    host.handle_agent_event(AgentEvent::ToolInputProgress {
+        session_id,
+        message_id: live,
+        pending_calls: 0,
+        argument_bytes: 0,
+    });
+    for stale in [completed, restored.id, Uuid::nil()] {
+        host.handle_agent_event(retry(stale));
+        assert!(host.state.retrying.is_none());
+    }
+    assert_eq!(host.state.tokens.steps, 1);
+    assert_eq!(host.state.transcript.len(), rows);
+}
+
 fn finished(session_id: Uuid, id: Uuid, body: &str) -> TurnOutcome {
     TurnOutcome {
         session_id,

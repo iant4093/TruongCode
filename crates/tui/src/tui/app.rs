@@ -1628,7 +1628,7 @@ impl Host {
             };
             if dirty && !buffered {
                 self.state.colors.interactive = true;
-                colors.apply(self.state.colors, self.state.view.colors);
+                colors.apply(self.state.colors, self.state.frame_colors());
                 self.prepare_file_search(true);
                 self.refresh_worker_launches();
                 self.expire_compact_preview();
@@ -7007,7 +7007,8 @@ impl Host {
 
     fn recover_compaction(&mut self, result: CompactionResult) {
         let cutoff = result.compacted_up_to_message_id;
-        if self.state.usage.has_compaction(cutoff) || !self.can_repair_replay() {
+        let seen = self.state.usage.has_compaction(cutoff);
+        if !self.can_repair_replay() {
             return;
         }
         let Ok(rows) = self
@@ -7028,11 +7029,22 @@ impl Host {
                     )
                 })
         }) {
-            self.state.apply_event(&AgentEvent::ContextCompacted {
-                session_id: self.session_id,
-                summary: result.summary,
-                compacted_up_to_message_id: cutoff,
-            });
+            if !seen {
+                self.state.apply_event(&AgentEvent::ContextCompacted {
+                    session_id: self.session_id,
+                    summary: result.summary,
+                    compacted_up_to_message_id: cutoff,
+                });
+            }
+            // An explicit summary is saved outside run_turn's row observer.
+            // Keep it in the retained window even when its event arrived first.
+            if let [row] = rows.as_slice() {
+                if self.lagged_turn
+                    != Some((self.session_id, self.job_seq, self.state.transcript_epoch))
+                {
+                    self.state.retain_rewind_row(row, None);
+                }
+            }
         }
     }
 
@@ -7304,6 +7316,9 @@ impl Host {
                 let denied =
                     self.runtime.permission_tracker.is_denied() && !self.denied_at_turn_start;
                 self.settle_interruption(job_id, result.as_ref().ok().filter(|_| !denied));
+                if failed && !denied && matches!(&result, Err(AgentError::Provider(_))) {
+                    self.retain_failed_prompt(job_id);
+                }
                 self.settle_live_prompt(
                     job_id,
                     result.as_ref().ok().filter(|_| can_continue && !denied),

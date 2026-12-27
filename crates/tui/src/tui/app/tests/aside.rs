@@ -1321,3 +1321,71 @@ async fn shared_aside_review_fits_only_the_question_and_sends_the_exact_allowanc
     assert_eq!(wire["messages"][0]["content"][0]["text"], body.as_str());
     assert_eq!(usage(&host).input_tokens, 12);
 }
+
+#[tokio::test]
+async fn side_question_distinguishes_missing_and_fractional_rates_and_rechecks_the_review() {
+    let provider = MockAnthropic::start().await;
+    for (input, output, expected) in [
+        (
+            "0.0",
+            "0.0",
+            "Catalog pricing is unavailable. Provider charges or plan limits may apply.",
+        ),
+        (
+            "0.024",
+            "0.144",
+            "Catalog USD per million tokens · 0.024 input · 0.144 output",
+        ),
+        (
+            "0.0",
+            "0.001",
+            "Catalog USD per million tokens · 0 input · 0.001 output",
+        ),
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let path = fixture._root.path().join("models.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let catalog = before
+            .replacen(
+                "input_cost_per_mtok = 1.0",
+                &format!("input_cost_per_mtok = {input}"),
+                1,
+            )
+            .replacen(
+                "output_cost_per_mtok = 2.0",
+                &format!("output_cost_per_mtok = {output}"),
+                1,
+            );
+        std::fs::write(&path, catalog).unwrap();
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "/btw personal question").await;
+        let screen = draw(&mut host);
+        assert!(
+            screen.contains(expected) && screen.contains("Ctrl+Y"),
+            "{screen}"
+        );
+        assert!(!screen.contains("0 input · 0 output"));
+        if input == "0.0" && output == "0.0" {
+            // Even with identical numeric fields, an approval for a
+            // different price disclosure cannot authorize this request.
+            let Overlay::Aside(dialog) = &mut host.state.overlay else {
+                panic!()
+            };
+            let Phase::Review(receipt) = &mut dialog.phase else {
+                panic!()
+            };
+            let approved = std::sync::Arc::get_mut(receipt).unwrap();
+            assert!(!approved.pricing_known);
+            approved.pricing_known = true;
+            assert!(draw(&mut host).contains("0 input · 0 output"));
+        } else {
+            std::fs::write(&path, before).unwrap();
+        }
+        approve(&mut host).await;
+        assert!(matches!(menu(&host).phase, Phase::Failed(_)));
+        assert!(!draw(&mut host).contains("personal question"));
+        assert_eq!(sent(&host), 0);
+        assert!(provider.turn_requests().is_empty());
+    }
+    provider.shutdown();
+}

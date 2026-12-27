@@ -24,6 +24,109 @@ fn hint(host: &mut Host, width: u16) -> bool {
         .contains("→ args")
 }
 
+#[test]
+fn builtin_help_shortcut_keeps_complete_chords_and_never_rewrites_source_text() {
+    use crate::tui::completions::{BuiltinCommand as B, SlashCommand, SlashCommandKind};
+    let mut state = AppState::new(".");
+    for builtin in B::ALL.iter().copied().filter(|b| *b != B::Agent) {
+        let command = SlashCommand::builtin(builtin);
+        assert_eq!(
+            state.command_description(&command, None),
+            command.description
+        );
+    }
+    state.keymap =
+        serde_json::from_str(r#"{"leader":"f11","prompt.skills":"<leader>z","session.list":"f3"}"#)
+            .unwrap();
+    let command = SlashCommand::builtin(B::Skills);
+    let current = "Insert a skill mention · F11 Z";
+    for width in 0..=current.chars().count() + 3 {
+        let shown = state.command_description(&command, Some(width));
+        assert_eq!(
+            shown,
+            if width >= current.chars().count() {
+                "Insert a skill mention · F11 Z or /skills filter"
+            } else {
+                "Insert a skill mention · /skills filter"
+            }
+        );
+    }
+    assert_eq!(
+        state.command_description(&SlashCommand::builtin(B::View), None),
+        "Display and input · /settings [filter]"
+    );
+    let mut edited = command.clone();
+    edited.description.push_str(" (local override)");
+    let custom = SlashCommand::custom(command.name.clone(), command.description.clone(), "unused");
+    let mut external = command.clone();
+    external.kind = SlashCommandKind::McpPrompt(crate::tui::mcp_prompt::Binding {
+        connection: Uuid::new_v4(),
+        info: std::sync::Arc::new(opencode_integrations::mcp::McpPromptInfo {
+            server: "local".into(),
+            name: "skills".into(),
+            title: None,
+            description: Some(command.description.clone()),
+            arguments: Vec::new(),
+            command: "local:skills".into(),
+        }),
+    });
+    let mut renamed = command;
+    renamed.name = "local:skills".into();
+    for literal in [custom, external, edited, renamed] {
+        for width in [None, Some(6)] {
+            assert_eq!(
+                state.command_description(&literal, width),
+                literal.description
+            );
+        }
+    }
+}
+
+#[test]
+fn builtin_help_shortcut_slash_query_keeps_exact_custom_names_ahead_of_live_hints() {
+    use crate::tui::completions::{filter_slash_commands, BuiltinCommand, SlashCommand};
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.keymap = serde_json::from_str(
+        r#"{"prompt.skills":"f4","settings.open":"none","session.find":"none","leader":"none"}"#,
+    )
+    .unwrap();
+    let mut custom = SlashCommand::custom("f4", "Literal F5 (T98)", "DO_NOT_INSERT");
+    custom.agent = Some("coach".into());
+    state.commands.push(custom);
+    let registry = state.commands.clone();
+    let rows = |state: &mut AppState, query: &str| {
+        state.composer.clear();
+        type_into(state, query);
+        let Overlay::Slash { matches, .. } = &state.overlay else {
+            panic!("{query}")
+        };
+        matches
+            .iter()
+            .map(|index| state.commands[*index].name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&mut state, "/f4"), ["f4", "skills"]);
+    let shown = rendered_screen(&state);
+    assert!(shown.contains("Literal F5 (T98)") && shown.contains("agent: coach"));
+    assert!(
+        shown.contains("Insert a skill mention · F4 or /skills filter"),
+        "{shown}"
+    );
+    assert!(!shown.contains("DO_NOT_INSERT"));
+    assert_eq!(rows(&mut state, "/f5"), ["f4"]);
+    assert!(rows(&mut state, "/f3").is_empty());
+    assert!(rows(&mut state, "/ctrl+x").is_empty());
+    assert!(!rows(&mut state, "/t98").contains(&"agent".to_owned()));
+    assert_eq!(rows(&mut state, "/agent")[0], "agent");
+    let shown = rendered_screen(&state);
+    assert!(shown.contains("Switch the active primary agent") && !shown.contains("(T98)"));
+    assert_eq!(state.commands, registry);
+    assert!(filter_slash_commands(&registry, "f5")
+        .iter()
+        .any(|i| registry[*i].name == BuiltinCommand::Skills.name()));
+}
+
 #[tokio::test]
 async fn argument_choice_requires_a_fresh_visible_row_same_draft_and_owner() {
     let provider = MockAnthropic::start().await;

@@ -1,4 +1,5 @@
 import type { AsidePreview, AsideTarget } from '../contract';
+import { formatTokenRate } from './format';
 import type { WorkbenchState } from './workbench';
 
 export interface SideQuestion {
@@ -57,7 +58,7 @@ export function reviewRates(rates: Rates): string {
       (input === 0 && output === 0 && (pricing_unknown !== false || rates.provider !== 'openrouter'))) {
     return 'Catalog pricing is unavailable. Provider charges or plan limits may apply.';
   }
-  return `Catalog rates per million tokens · $${input} input · $${output} output. Provider charges may vary.`;
+  return `Catalog rates per million tokens · ${formatTokenRate(input)} input · ${formatTokenRate(output)} output. Provider charges may vary.`;
 }
 
 /** Display the exact native body. Reject incomplete, malformed or off-owner

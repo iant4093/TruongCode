@@ -273,11 +273,14 @@ impl Table {
     }
 }
 
-/// Rebuild only a visible preview containing generated table rows. Plain
+/// Rebuild only a visible preview containing generated tables or fences. Plain
 /// previews continue through the existing line-oriented path.
 pub(in crate::tui) fn preview(lines: &[Line<'_>], theme: &Theme) -> Option<String> {
     let border = decoration(theme);
-    if !lines.iter().any(|line| tagged(line, 0, border)) {
+    if !lines
+        .iter()
+        .any(|line| tagged(line, 0, border) || tagged(line, 0, theme.border_style()))
+    {
         return None;
     }
     let mut text = String::new();
@@ -312,6 +315,12 @@ pub(in crate::tui) fn visit(
     let mut row = 0;
     while row < lines.len() {
         let line = &lines[row];
+        // Fence headers use an explicit left alignment and a plain border.
+        // Table decorations use a dim border. Neither depends on the text.
+        if tagged(line, prefix, theme.border_style()) {
+            row += 1;
+            continue;
+        }
         if !grid(line) {
             let decorated = tagged(line, prefix, border);
             for (i, span) in line.spans.iter().enumerate().skip(prefix) {

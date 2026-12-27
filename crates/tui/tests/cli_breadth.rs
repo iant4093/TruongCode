@@ -35,9 +35,14 @@ use opencode_tui::cli::{
 };
 use opencode_tui::runtime::canonicalize_workspace;
 
+#[path = "cli_breadth/doctor.rs"]
+mod doctor;
 #[path = "local_context/turns.rs"]
 mod local_context;
 mod support;
+
+#[path = "cli_breadth/inspection.rs"]
+mod inspection;
 
 const TEST_MODEL: &str = "test-model";
 const EXPORTED_MODEL: &str = "test-exported";
@@ -303,7 +308,11 @@ output_cost_per_mtok = 0.0
     }
 
     fn command(&self, args: &[&str]) -> TokioCommand {
-        let mut command = TokioCommand::new(env!("CARGO_BIN_EXE_opencode-rs"));
+        self.fixture_program(env!("CARGO_BIN_EXE_opencode-rs"), args)
+    }
+
+    fn fixture_program(&self, binary: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> TokioCommand {
+        let mut command = TokioCommand::new(binary);
         command
             .args(args)
             .current_dir(&self.workspace)
@@ -975,6 +984,73 @@ async fn agents_and_commands_list_builtins_custom_scopes_templates_and_notices()
 // 4. Durable undo/redo history
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn history_closed_receipts_report_one_applied_step_without_replaying_or_leaking() {
+    let env = CliEnv::new();
+    let session = env.seed_session("private history title", TEST_MODEL);
+    let path = "private-history.txt";
+    env.write_workspace_file(path, "first");
+    let first = env.seed_snapshot(session.id, &[path]).await;
+    env.write_workspace_file(path, "second");
+    let second = env.seed_snapshot(session.id, &[path]).await;
+    env.write_workspace_file(path, "latest");
+    let id = session.id.to_string();
+
+    for (step, (action, json, expected)) in [
+        ("undo", false, "second"),
+        ("undo", true, "first"),
+        ("redo", true, "second"),
+        ("redo", false, "latest"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let args = if json {
+            vec![action, "--session", &id, "--json"]
+        } else {
+            vec![action]
+        };
+        let result = output_without_reader(&env, &args).await;
+        assert_eq!(env.read_workspace_file(path), expected, "{args:?}");
+        let state: Value =
+            serde_json::from_slice(&std::fs::read(env.sidecar_path()).unwrap()).unwrap();
+        assert_eq!(state["next_seq"], step + 1, "one durable step per command");
+        assert_clean_failure(&result, action, "was applied but printing failed");
+        let applied = if action == "undo" { "Undo" } else { "Redo" };
+        assert_eq!(
+            stderr_of(&result).trim_end(),
+            format!("error: {applied} was applied but printing failed. Check the workspace before retrying.")
+        );
+    }
+
+    let nothing = output_without_reader(&env, &["redo", "--json"]).await;
+    assert_clean_failure(&nothing, "redo with an empty stack", "nothing to redo");
+    assert!(!stderr_of(&nothing).contains("was applied"));
+    assert_eq!(env.read_workspace_file(path), "latest");
+
+    // Fresh readers see both original snapshots and the exact inverse chain.
+    for (snapshot, text, remaining) in [(second.id, "second", 1), (first.id, "first", 0)] {
+        let receipt = env.run_json(&["undo", "--json"], &[]).await;
+        assert_eq!(receipt["snapshot_id"], json!(snapshot));
+        assert_eq!(receipt["undo_available"], remaining);
+        assert_eq!(receipt["redo_available"], 2 - remaining);
+        assert_eq!(env.read_workspace_file(path), text);
+    }
+    for (text, remaining) in [("second", 1), ("latest", 0)] {
+        let receipt = env.run_json(&["redo", "--json"], &[]).await;
+        assert_eq!(receipt["redo_available"], remaining);
+        assert_eq!(receipt["undo_available"], 2 - remaining);
+        assert_eq!(env.read_workspace_file(path), text);
+    }
+    assert_eq!(
+        env.open_repository()
+            .list_snapshots(session.id)
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undo_redo_are_durable_across_processes_and_clear_on_new_edit() {
     let env = CliEnv::new();
@@ -1188,6 +1264,369 @@ async fn undo_redo_session_selection_and_clean_errors() {
         "undo unknown session while others exist",
         "was not found",
     );
+}
+
+async fn other_workspace_snapshot(env: &CliEnv) -> (SessionRecord, SnapshotRecord) {
+    let other = env.root.path().join("other-workspace");
+    std::fs::create_dir(&other).unwrap();
+    let other = canonicalize_workspace(&other).unwrap();
+    let session = env.seed_session_in("foreign-private-title", TEST_MODEL, &normalize_path(&other));
+    std::fs::write(other.join("note.txt"), "before\n").unwrap();
+    let snapshot = GitSnapshotManager::new(other, env.state_home.clone(), env.db_path())
+        .unwrap()
+        .snapshot(session.id, Uuid::new_v4(), &[PathBuf::from("note.txt")])
+        .await
+        .unwrap();
+    (session, snapshot)
+}
+
+#[tokio::test]
+async fn undo_redo_reject_foreign_sessions_even_with_an_identical_local_tree() {
+    let env = CliEnv::new();
+    env.write_workspace_file("note.txt", "before\n");
+    let local = env.seed_session("local", TEST_MODEL);
+    let saved = env.seed_snapshot(local.id, &["note.txt"]).await;
+    let (foreign, foreign_snapshot) = other_workspace_snapshot(&env).await;
+    // Absence of an object in this workspace's hidden Git store cannot
+    // protect the file. Both sessions really can resolve this tree.
+    assert_eq!(saved.git_tree_oid, foreign_snapshot.git_tree_oid);
+    env.write_workspace_file("note.txt", "after\n");
+
+    for action in ["undo", "redo"] {
+        let output = env
+            .run(
+                &[action, "--session", &foreign.id.to_string(), "--json"],
+                &[],
+            )
+            .await;
+        assert_clean_failure(&output, "foreign session", "was not found");
+        assert!(!stderr_of(&output).contains("foreign-private-title"));
+        assert!(!stderr_of(&output).contains("note.txt"));
+        assert_eq!(env.read_workspace_file("note.txt"), "after\n");
+        assert!(!env.sidecar_path().exists());
+    }
+
+    let undo = env.run_json(&["undo", "--json"], &[]).await;
+    assert_eq!(undo["session_id"], json!(local.id));
+    assert_eq!(undo["snapshot_id"], json!(saved.id));
+    assert_eq!(env.read_workspace_file("note.txt"), "before\n");
+    let sidecar = env.sidecar_path();
+    let own = std::fs::read(&sidecar).unwrap();
+    assert_clean_failure(
+        &env.run(&["redo", "--session", &foreign.id.to_string()], &[])
+            .await,
+        "foreign redo",
+        "was not found",
+    );
+    assert_eq!(std::fs::read(&sidecar).unwrap(), own);
+    let redo = env.run_json(&["redo", "--json"], &[]).await;
+    assert_eq!(redo["session_id"], json!(local.id));
+    assert_eq!(env.read_workspace_file("note.txt"), "after\n");
+    assert!(!std::fs::read_to_string(&sidecar)
+        .unwrap()
+        .contains(&foreign.id.to_string()));
+    assert_eq!(
+        env.open_repository().list_snapshots(foreign.id).unwrap(),
+        [foreign_snapshot]
+    );
+    assert_eq!(
+        env.open_repository().list_snapshots(local.id).unwrap(),
+        [saved]
+    );
+}
+
+#[tokio::test]
+async fn undo_redo_leave_no_history_or_logs_when_absent_unrelated_or_only_foreign() {
+    let env = CliEnv::new();
+    let id = Uuid::new_v4().to_string();
+    for (action, expected) in [("undo", "no snapshots"), ("redo", "nothing to redo")] {
+        assert_clean_failure(&env.run(&[action], &[]).await, action, expected);
+        assert_clean_failure(
+            &env.run(&[action, "--session", &id], &[]).await,
+            action,
+            "was not found",
+        );
+        assert!(!env.data_home.join("opencode-rs").exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
+    }
+
+    let database = env.db_path();
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch("CREATE TABLE private_other_store(note TEXT);")
+        .unwrap();
+    let before = std::fs::read(&database).unwrap();
+    for action in ["undo", "redo"] {
+        let output = env.run(&[action], &[]).await;
+        assert_clean_failure(&output, action, "cannot open local session history");
+        assert!(!stderr_of(&output).contains("private_other_store"));
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+        assert!(!env.state_home.join("opencode-rs").exists());
+    }
+    std::fs::remove_file(&database).unwrap();
+    let detached = database.with_file_name("opencode.db-wal");
+    std::fs::write(&detached, b"detached").unwrap();
+    for action in ["undo", "redo"] {
+        assert_clean_failure(
+            &env.run(&[action], &[]).await,
+            action,
+            "cannot open local session history",
+        );
+        assert_eq!(std::fs::read(&detached).unwrap(), b"detached");
+        assert!(!database.exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
+    }
+    std::fs::remove_file(&detached).unwrap();
+    let (other, _) = other_workspace_snapshot(&env).await;
+    for (action, expected) in [("undo", "no snapshots"), ("redo", "nothing to redo")] {
+        let output = env.run(&[action], &[]).await;
+        assert_clean_failure(&output, action, expected);
+        assert!(!stderr_of(&output).contains(&other.id.to_string()));
+        assert!(!env.snapshot_manager().git_dir().exists());
+        assert!(!env.sidecar_path().exists());
+    }
+    let log = env.state_home.join("opencode-rs/debug.log");
+    assert!(!log.exists());
+    let explicit = env.run(&["--log-level", "debug", "undo"], &[]).await;
+    assert_clean_failure(&explicit, "undo with logging", "no snapshots");
+    assert!(log.is_file());
+}
+
+#[tokio::test]
+async fn implicit_redo_ignores_a_newer_foreign_stack_even_when_both_trees_are_present() {
+    let mut env = CliEnv::new();
+    let local = env.seed_session("local", TEST_MODEL);
+    env.write_workspace_file("note.txt", "before\n");
+    env.seed_snapshot(local.id, &["note.txt"]).await;
+    env.write_workspace_file("note.txt", "after\n");
+    let (foreign, _) = other_workspace_snapshot(&env).await;
+    let mut other = canonicalize_workspace(&env.root.path().join("other-workspace")).unwrap();
+    for session in [local.id, foreign.id] {
+        if session == foreign.id {
+            std::mem::swap(&mut env.workspace, &mut other);
+            env.write_workspace_file("note.txt", "after\n");
+        }
+        let undo = env.run_json(&["undo", "--json"], &[]).await;
+        assert_eq!(undo["session_id"], json!(session));
+    }
+    let original = std::fs::read(env.sidecar_path()).unwrap();
+    let mut older_cli: Value = serde_json::from_slice(&original).unwrap();
+    std::mem::swap(&mut env.workspace, &mut other);
+    let sidecar = env.sidecar_path();
+    let mut mixed: Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    let other_id = foreign.id.to_string();
+    let other_stack = &mut older_cli["sessions"][&other_id];
+    assert_eq!(
+        other_stack["redo"][0]["snapshot"]["git_tree_oid"],
+        mixed["sessions"][local.id.to_string()]["redo"][0]["snapshot"]["git_tree_oid"]
+    );
+    other_stack["touched"] = json!(100);
+    mixed["sessions"][&other_id] = other_stack.take();
+    std::fs::write(&sidecar, serde_json::to_vec(&mixed).unwrap()).unwrap();
+    let redo = env.run_json(&["redo", "--json"], &[]).await;
+    assert_eq!(redo["session_id"], json!(local.id));
+    assert_eq!(env.read_workspace_file("note.txt"), "after\n");
+    let unchanged = std::fs::read(&sidecar).unwrap();
+    assert_clean_failure(
+        &env.run(&["redo"], &[]).await,
+        "only foreign point",
+        "nothing to redo",
+    );
+    assert_eq!(std::fs::read(&sidecar).unwrap(), unchanged);
+    env.workspace = other;
+    assert_eq!(env.read_workspace_file("note.txt"), "before\n");
+    assert_eq!(std::fs::read(env.sidecar_path()).unwrap(), original);
+}
+
+#[tokio::test]
+async fn undo_redo_refuse_relinked_history_without_touching_a_session() {
+    let env = CliEnv::new();
+    let local = env.seed_session("local", TEST_MODEL);
+    env.write_workspace_file("note.txt", "before\n");
+    env.seed_snapshot(local.id, &["note.txt"]).await;
+    env.write_workspace_file("note.txt", "after\n");
+    let database = env.db_path();
+    let linked = env.root.path().join("other.db");
+    std::fs::hard_link(&database, &linked).unwrap();
+    let bytes = std::fs::read(&linked).unwrap();
+    for action in ["undo", "redo"] {
+        let result = env
+            .run(&[action, "--session", &local.id.to_string()], &[])
+            .await;
+        assert_clean_failure(&result, action, "cannot open local session history");
+        assert_eq!(std::fs::read(&database).unwrap(), bytes);
+        assert_eq!(env.read_workspace_file("note.txt"), "after\n");
+        assert!(!env.sidecar_path().exists());
+    }
+}
+
+#[tokio::test]
+async fn redo_requires_its_own_session_snapshot_message_scope_and_unused_id() {
+    let env = CliEnv::new();
+    let local = env.seed_session("local", TEST_MODEL);
+    env.write_workspace_file("note.txt", "before\n");
+    let saved = env.seed_snapshot(local.id, &["note.txt"]).await;
+    env.write_workspace_file("note.txt", "after\n");
+    let (foreign, other) = other_workspace_snapshot(&env).await;
+    let id = local.id.to_string();
+    env.run_json(&["undo", "--session", &id, "--json"], &[])
+        .await;
+    env.write_workspace_file("private-file", "protected\n");
+    let sidecar = env.sidecar_path();
+    let valid: Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    for (key, value) in [
+        ("session_id", json!(foreign.id)),
+        ("message_id", json!(Uuid::new_v4())),
+        ("files", json!(["private-file"])),
+        ("files", json!(["note.txt", "note.txt"])),
+        ("id", json!(other.id)),
+        ("id", json!(saved.id)),
+        ("undo_snapshot_id", json!(other.id)),
+        ("origin", Value::Null),
+        ("origin", json!({"tree": saved.git_tree_oid})),
+        (
+            "origin",
+            json!({"tree": saved.git_tree_oid, "session_created_at": local.created_at + 1, "snapshot_created_at": saved.created_at}),
+        ),
+    ] {
+        let mut corrupt = valid.clone();
+        let point = &mut corrupt["sessions"][&id]["redo"][0];
+        if matches!(key, "undo_snapshot_id" | "origin") {
+            point[key] = value;
+        } else {
+            point["snapshot"][key] = value;
+        }
+        let invalid = serde_json::to_vec(&corrupt).unwrap();
+        std::fs::write(&sidecar, &invalid).unwrap();
+        for args in [&["redo", "--session", &id][..], &["redo"][..]] {
+            let output = env.run(args, &[]).await;
+            assert_clean_failure(&output, key, "nothing to redo");
+            assert!(!stderr_of(&output).contains("private-file"));
+            assert_eq!(env.read_workspace_file("note.txt"), "before\n");
+            assert_eq!(env.read_workspace_file("private-file"), "protected\n");
+            assert_eq!(std::fs::read(&sidecar).unwrap(), invalid);
+            assert_eq!(
+                env.open_repository().list_snapshots(foreign.id).unwrap(),
+                std::slice::from_ref(&other)
+            );
+            assert_eq!(
+                env.open_repository().list_snapshots(local.id).unwrap(),
+                std::slice::from_ref(&saved)
+            );
+        }
+    }
+    std::fs::write(&sidecar, serde_json::to_vec(&valid).unwrap()).unwrap();
+    let repo = env.open_repository();
+    let mut replaced = saved.clone();
+    replaced.created_at += 1;
+    assert!(repo.delete_snapshot(saved.id).unwrap());
+    repo.insert_snapshot(&replaced).unwrap();
+    let output = env.run(&["redo"], &[]).await;
+    assert_clean_failure(&output, "replaced original", "nothing to redo");
+    assert_eq!(env.read_workspace_file("note.txt"), "before\n");
+    assert!(repo.delete_snapshot(saved.id).unwrap());
+    repo.insert_snapshot(&saved).unwrap();
+    let mut legacy = valid;
+    legacy["sessions"][&id]["redo"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("origin");
+    std::fs::write(&sidecar, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_success(&env.run(&["redo"], &[]).await, "original v1 redo");
+    assert_eq!(env.read_workspace_file("note.txt"), "after\n");
+}
+
+#[tokio::test]
+async fn runtime_undo_uses_existing_history_and_only_the_current_workspace() {
+    use opencode_tui::runtime::{self, RuntimeError};
+
+    // Isolate runtime::undo's environment from other tests, even when run
+    // in parallel. The child sees only the synthetic profile created here.
+    const ROOT: &str = "TRUONGCODE_TEST_RUNTIME_UNDO_ROOT";
+    let Some(root) = std::env::var_os(ROOT) else {
+        let env = CliEnv::new();
+        let mut command = env.fixture_program(
+            std::env::current_exe().unwrap(),
+            &[
+                "--exact",
+                "runtime_undo_uses_existing_history_and_only_the_current_workspace",
+            ],
+        );
+        let output = command.env(ROOT, &env.workspace).output().await.unwrap();
+        assert_success(&output, "runtime undo child");
+        assert!(stdout_of(&output).contains("1 passed"));
+        return;
+    };
+    let root = PathBuf::from(root);
+    assert_eq!(canonicalize_workspace(Path::new(".")).unwrap(), root);
+    let paths = runtime::config_paths(&root).unwrap();
+    let db = runtime::database_path(&paths);
+    assert!(!paths.data_dir.exists());
+    let unknown = Uuid::new_v4();
+    assert!(matches!(
+        runtime::undo(&root, None).await,
+        Err(RuntimeError::NoSnapshots)
+    ));
+    assert!(
+        matches!(runtime::undo(&root, Some(unknown)).await, Err(RuntimeError::SessionNotFound(id)) if id == unknown)
+    );
+    assert!(!paths.data_dir.exists());
+    std::fs::create_dir(&paths.data_dir).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE other_app_private_store(x);")
+        .unwrap();
+    let before = std::fs::read(&db).unwrap();
+    let error = runtime::undo(&root, None).await.unwrap_err().to_string();
+    assert!(!error.contains("other_app_private_store"));
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    std::fs::remove_file(&db).unwrap();
+
+    let repository = SqliteRepository::open(&db).unwrap();
+    let file = root.join("note.txt");
+    let mut records = Vec::new();
+    for directory in [&root, &root.with_file_name("other-workspace")] {
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::write(directory.join("note.txt"), "before\n").unwrap();
+        let session = repository
+            .create_session(&NewSession::new(normalize_path(directory), TEST_MODEL))
+            .unwrap();
+        let manager =
+            GitSnapshotManager::with_default_state_dir(directory.clone(), db.clone()).unwrap();
+        records.push(
+            manager
+                .snapshot(session.id, Uuid::new_v4(), &[PathBuf::from("note.txt")])
+                .await
+                .unwrap(),
+        );
+    }
+    let local = &records[0];
+    let foreign = &records[1];
+    assert_eq!(local.git_tree_oid, foreign.git_tree_oid);
+    std::fs::write(&file, "after\n").unwrap();
+    assert!(
+        matches!(runtime::undo(&root, Some(foreign.session_id)).await,
+        Err(RuntimeError::SessionNotFound(id)) if id == foreign.session_id)
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+    for requested in [None, Some(local.session_id)] {
+        std::fs::write(&file, "after\n").unwrap();
+        let restored = runtime::undo(&root, requested).await.unwrap();
+        assert_eq!(&restored.snapshot, local);
+        assert_eq!(restored.restored_files, ["note.txt"]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+    }
+    assert!(repository.delete_snapshot(local.id).unwrap());
+    std::fs::write(&file, "after\n").unwrap();
+    assert!(matches!(
+        runtime::undo(&root, None).await,
+        Err(RuntimeError::NoSnapshots)
+    ));
+    assert!(
+        matches!(runtime::undo(&root, Some(local.session_id)).await, Err(RuntimeError::NoSnapshot(id)) if id == local.session_id)
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

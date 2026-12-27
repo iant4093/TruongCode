@@ -419,6 +419,40 @@ it('never backfills a first-send retry from before the host confirmed chat owner
   expect(dialog().textContent).not.toMatch(/PRIVATE|429|503|Rate limit/);
 });
 
+it('keeps the visible footer and recording on the active step while a tool is preparing or running', async () => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  await mount(true);
+  await start();
+  const emit = (payload: AgentEvent) => act(async () => host.receive!({ payload }));
+  const retry = {
+    type: 'provider_retry', session_id: SESSION_ID, message_id: MESSAGE_ID_2,
+    attempt: 2, delay_ms: 250, status: 429,
+  } as const;
+  const other = { ...retry, message_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', status: 500 };
+  const status = () => one('.composer-status').textContent;
+  await emit({ ...retry, message_id: '00000000-0000-0000-0000-000000000000' });
+  await emit({ ...retry, message_id: MESSAGE_ID });
+  expect(status()).not.toContain('Retry');
+  await emit(retry);
+  await emit(other);
+  await emit({ ...retry, attempt: 1, status: 503 });
+  expect(status()).toContain('Retry 2 after 250 ms · HTTP 429');
+  await emit({ type: 'tool_input_progress', session_id: SESSION_ID, message_id: MESSAGE_ID_2,
+    pending_calls: 1, argument_bytes: 45 });
+  await emit(other);
+  expect(status()).toContain('Preparing tool call · 45 B');
+  await emit({ type: 'tool_call_started', session_id: SESSION_ID, message_id: MESSAGE_ID_2,
+    call_id: 'PRIVATE', name: 'read', arguments: {} });
+  await emit(retry);
+  await emit(other);
+  expect(status()).toContain('Running read…');
+  await click('Review', indicator());
+  const list = one('#recorded-retry-list');
+  expect(list.querySelectorAll('li')).toHaveLength(1);
+  expect(list.textContent).toContain('Rate limit');
+  expect(dialog().textContent).not.toMatch(/PRIVATE|429|503|Server error/);
+});
+
 it('retains only accepted visible live retries before the first chunk and pauses for private prompts', async () => {
   vi.spyOn(document, 'hasFocus').mockReturnValue(true);
   await mount(true);

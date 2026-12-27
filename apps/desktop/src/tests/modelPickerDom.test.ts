@@ -489,6 +489,30 @@ it('skips disabled presets, compares their real routes and restores the model se
   expect(host.querySelector('.model-picker-empty')).not.toBeNull();
 });
 
+it('shows exact rates and refuses malformed numbers and pricing flags in the model details', () => {
+  const rates = () => Array.from(details().querySelectorAll('[aria-label="Price per million tokens"] dd'),
+    (price) => price.textContent);
+  show({ models: [{ ...alias, input_cost_per_mtok: 1e-12, output_cost_per_mtok: 0.1234567890123456 }] });
+  expect(rates()).toEqual(['$0.000000000001', '$0.1234567890123456']);
+  expect(host.querySelector('[data-free]')).toBeNull();
+  show({ models: [{ ...alias, input_cost_per_mtok: 0, output_cost_per_mtok: Number.MIN_VALUE }] });
+  expect(rates()).toEqual(['$0', '$5e-324']);
+  expect(host.querySelector('[data-free]')).toBeNull();
+  for (const invalid of [
+    { input_cost_per_mtok: NaN }, { output_cost_per_mtok: -0.00001 }, { output_cost_per_mtok: Infinity },
+    { pricing_unknown: true }, { pricing_unknown: null }, { pricing_unknown: 0 },
+    { pricing_unknown: null, input_cost_per_mtok: 0, output_cost_per_mtok: 0 },
+  ]) {
+    show({ models: [{ ...alias, ...invalid } as typeof alias] });
+    expect(rates()).toEqual([]);
+    expect(details().textContent).toContain('PricingUnknown');
+    expect(host.querySelector('[data-free]')).toBeNull();
+  }
+  show({ models: [{ ...alias, input_cost_per_mtok: 0, output_cost_per_mtok: 0 }] });
+  expect(rates()).toEqual(['$0', '$0']);
+  expect(host.querySelector('[data-free]')).toBeTruthy();
+});
+
 it('describes chat-only aliases without pricing claims or lost media labels', () => {
   const gateway = { ...alias, supports_tools: false, pricing_unknown: true,
     input_cost_per_mtok: 0, output_cost_per_mtok: 0 };
@@ -803,4 +827,138 @@ it('keeps the active model name short and exposes route, state and capability de
   expect(detail).toContain('200k context');
   expect(detail).toContain(option.querySelector('.model-media-label')!.textContent);
   expect(detail).not.toContain('Remove');
+});
+
+const effort = (id: string) => button('.model-details-effort [data-effort="' + id + '"]');
+
+it('chooses the highlighted route and effort together without taking edits, IME or ordinary Enter', () => {
+  show();
+  type(exact.id);
+  search().setSelectionRange(0, 2, 'backward');
+  expect(key('ArrowRight').defaultPrevented).toBe(false);
+  search().setSelectionRange(exact.id.length, exact.id.length);
+  expect(key('ArrowRight', { ctrlKey: true }).defaultPrevented).toBe(false);
+  expect(key('ArrowRight', { isComposing: true }).defaultPrevented).toBe(false);
+  key('ArrowRight', { repeat: true });
+  expect(document.activeElement).toBe(search());
+  expect(key('ArrowRight').defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(effort('default'));
+  expect(key('Enter', { isComposing: true }).defaultPrevented).toBe(true);
+  expect(key('Enter', { repeat: true }).defaultPrevented).toBe(true);
+  expect(key(' ', { altKey: true }).defaultPrevented).toBe(true);
+  key('ArrowDown');
+  expect(document.activeElement).toBe(effort('low'));
+  key('End');
+  expect(document.activeElement).toBe(effort('max'));
+  key('ArrowRight');
+  expect(document.activeElement).toBe(effort('default'));
+  key('Escape');
+  expect(document.activeElement).toBe(search());
+  expect(dismiss).not.toHaveBeenCalled();
+  expect(select).not.toHaveBeenCalled();
+  type(exact.id);
+  act(() => button('.model-picker-effort').click());
+  hover('[data-model-id="' + alias.id + '"]', 98);
+  expect(active()).toBe(exact.id);
+  const route = { id: exact.id, provider: exact.provider };
+  act(() => effort('high').click());
+  expect(select).toHaveBeenCalledExactlyOnceWith(exact.id,
+    { query: exact.id, providerFilter: null, cursor: route, collapsed: new Set() },
+    { modelId: exact.id, provider: exact.provider, effort: 'high' });
+  expect(star).not.toHaveBeenCalled();
+  expect(apply).not.toHaveBeenCalled();
+});
+
+it('shows only a current-model marker, supports Default and keeps preset previews read-only', () => {
+  show();
+  key('ArrowRight');
+  expect(document.activeElement).toBe(effort('high'));
+  expect(effort('high').getAttribute('aria-current')).toBe('true');
+  expect(effort('default').getAttribute('aria-label')).toContain(alias.id);
+  act(() => effort('default').click());
+  expect(select).toHaveBeenCalledExactlyOnceWith(alias.id, expect.anything(),
+    { provider: alias.provider, modelId: alias.id, effort: null });
+  act(() => button('.model-picker-action').click());
+  expect(effort('high')).toBeNull();
+  expect(details().querySelector('li[aria-current]')?.textContent).toBe('Low');
+});
+
+it('offers only the advertised Default and never manufactures a missing variant', () => {
+  const only = { ...exact, reasoning_variants: [exact.reasoning_variants[0]] };
+  show({ models: [only], favouriteIds: [] });
+  key('ArrowRight');
+  expect(document.activeElement).toBe(effort('default'));
+  expect(effort('low')).toBeNull();
+  act(() => effort('default').click());
+  expect(select).toHaveBeenCalledExactlyOnceWith(exact.id, expect.anything(),
+    { provider: exact.provider, modelId: exact.id, effort: null });
+  show({ models: [{ ...only, reasoning_variants: [] }], favouriteIds: [] });
+  expect(effort('default')).toBeNull();
+  expect(button('.model-picker-effort')).toBeNull();
+});
+
+it('preserves the highlighted route while crossing rows toward effort, but honours a deliberate pause', () => {
+  show();
+  const menu = details();
+  const origin = option(alias.id);
+  const next = option(exact.id);
+  const move = (el: Element, x: number, y: number) => act(() => {
+    el.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: x, clientY: y }));
+  });
+  vi.spyOn(menu, 'getBoundingClientRect').mockReturnValue(new DOMRect(440, 0, 260, 480));
+  const original = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => next });
+  vi.useFakeTimers();
+  try {
+    move(origin, 20, 40);
+    move(next, 345, 120);
+    expect(active()).toBe(alias.id);
+    move(menu, 471, 150);
+    act(() => { vi.advanceTimersByTime(450); });
+    expect(active()).toBe(alias.id);
+    move(origin, 100, 40);
+    move(next, 330, 125);
+    act(() => { vi.advanceTimersByTime(100); });
+    expect(active()).toBe(alias.id);
+    act(() => { vi.advanceTimersByTime(250); });
+    expect(active()).toBe(exact.id);
+    expect(select).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    if (original) Object.defineProperty(document, 'elementFromPoint', original);
+    else Reflect.deleteProperty(document, 'elementFromPoint');
+  }
+});
+
+it.each([24, 1200])('does not choose an effort for a stale or scrolled route among %i models', count => {
+  const all = bigCatalog(count);
+  const props = { models: all, currentModelId: all[0].id, favouriteIds: [] };
+  show(props);
+  const high = effort('high');
+  act(() => high.focus());
+  vi.spyOn(option(all[0].id), 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -9, 190, 44));
+  act(() => high.click());
+  expect(select).not.toHaveBeenCalled();
+  expect(active()).toBeUndefined();
+  expect(document.activeElement).toBe(search());
+  type(all[1].id);
+  const old = effort('low');
+  expect(old).toBeTruthy();
+  show({ ...props, models: [all[0], { ...all[1], provider: 'replacement' }] });
+  expect(old.isConnected).toBe(false);
+  act(() => old.click());
+  expect(effort('low')).toBeNull();
+  show({ ...props, models: [...all, { ...all[1], provider: 'replacement' }] });
+  expect(effort('low')).toBeNull();
+  show(props);
+  const hidden = effort('high');
+  act(() => hidden.focus());
+  vi.spyOn(hidden, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -2, 50, 27));
+  expect(key('Enter').defaultPrevented).toBe(true);
+  act(() => hidden.click());
+  expect(select).not.toHaveBeenCalled();
+  show({ ...props, hiddenModelIds: [all[1].id] });
+  expect(hidden.isConnected).toBe(false);
+  act(() => hidden.click());
+  expect(select).not.toHaveBeenCalled();
 });

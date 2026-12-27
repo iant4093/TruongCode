@@ -189,7 +189,7 @@ impl GitSnapshotManager {
 }
 
 impl Inner {
-    fn verify_root(&self) -> io::Result<()> {
+    pub(super) fn verify_root(&self) -> io::Result<()> {
         let root = &self.canonical_workspace_root;
         if fs::canonicalize(&self.workspace_root)? != *root
             || Some(Directory::at(root)?.identity()?) != self.rewind_root
@@ -203,8 +203,16 @@ impl Inner {
     /// Stage all blobs before moving any live file and use the same
     /// compensating swaps as a transcript rewind, without modifying SQLite.
     pub(super) fn restore_batch(&self, targets: Vec<RestoreTarget>) -> Result<(), SnapshotError> {
+        self.restore_batch_checked(targets, |install| install())
+    }
+
+    pub(super) fn restore_batch_checked(
+        &self,
+        targets: Vec<RestoreTarget>,
+        authorize: impl FnOnce(&mut super::Install<'_>) -> Result<(), SnapshotError>,
+    ) -> Result<(), SnapshotError> {
         if targets.is_empty() {
-            return Ok(());
+            return authorize(&mut || Ok(()));
         }
         self.verify_root().map_err(io_error)?;
         let root = &self.canonical_workspace_root;
@@ -233,8 +241,13 @@ impl Inner {
             files.prepare_item(self, target, Leaf::ReplaceLink)?;
         }
         self.verify_root().map_err(io_error)?;
-        if let Err(error) = files.install().and_then(|_| self.verify_root()) {
-            return Err(files.compensate(io_error(error)));
+        if let Err(error) = authorize(&mut || {
+            files
+                .install()
+                .and_then(|_| self.verify_root())
+                .map_err(io_error)
+        }) {
+            return Err(files.compensate(error));
         }
         files.committed = true;
         Ok(())

@@ -8,14 +8,14 @@
 // model change (`set_model`); this component is a thin, controlled view.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { ArrowLeft, Boxes, Check, ChevronDown, Clock3, ListOrdered, ListX, Plug, Search, Star, X } from 'lucide-react';
+import { ArrowLeft, Boxes, Check, ChevronDown, ChevronRight, Clock3, ListOrdered, ListX, Plug, Search, Star, X } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
 import type { EffectiveKeymap } from '../lib/keymap';
 import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
 import { optionInView, visibleOptionAtEdge } from '../lib/optionVisibility';
-import { incompatiblePreset, MODEL_SLOTS, type ModelPresetChoice, type ModelSlot } from '../lib/modelPresets';
+import { incompatiblePreset, MODEL_SLOTS, offersEffort, type ModelEffort, type ModelPresetChoice, type ModelSlot } from '../lib/modelPresets';
 import type { RecentModel } from '../lib/modelRecents';
-import type { ModelDto, ReasoningEffort } from '../contract';
+import type { ModelDto, ReasoningEffort, ReasoningVariantId } from '../contract';
 import { truncate } from '../lib/format';
 import { providerLabel } from '../lib/view';
 import { ModelSetup, useModelCheck } from './ModelSetup';
@@ -40,13 +40,34 @@ function optionDomId(index: number): string {
   return `model-picker-option-${index}`;
 }
 
+interface Point { x: number; y: number }
+
+// Preserve a model while travelling diagonally from its row to Details.
+// The near edge is to the right in a wide picker and below in a narrow one.
+function towardDetails(from: Point, to: Point, box: DOMRect | undefined): boolean {
+  if (!box?.width || !box.height) return false;
+  if (from.x < to.x && to.x < box.left) {
+    const y = from.y + (to.y - from.y) * (box.left - from.x) / (to.x - from.x);
+    return y >= box.top - 4 && y <= box.bottom + 4;
+  }
+  if (from.y < to.y && to.y < box.top) {
+    const x = from.x + (to.x - from.x) * (box.top - from.y) / (to.y - from.y);
+    return x >= box.left - 4 && x <= box.right + 4;
+  }
+  return false;
+}
+
 function focusableIn(root: HTMLElement): HTMLElement[] {
   return Array.from(
     root.querySelectorAll<HTMLElement>(
       'input:enabled, select:enabled, button:enabled, [href], [tabindex]:not([tabindex="-1"])',
     ),
-  ).filter((element) => element.tabIndex >= 0 && element.getAttribute('aria-hidden') !== 'true' &&
-    !element.matches(':disabled') && getComputedStyle(element).display !== 'none');
+  ).filter((element) => {
+    const pane = element.closest('.model-details-content');
+    return element.tabIndex >= 0 && element.getAttribute('aria-hidden') !== 'true' &&
+      !element.matches(':disabled') && getComputedStyle(element).display !== 'none' &&
+      (!pane || getComputedStyle(pane).display !== 'none');
+  });
 }
 
 export function ModelPickerDialog({
@@ -83,7 +104,7 @@ export function ModelPickerDialog({
   onClearRecent?: () => void;
   hiddenModelIds: readonly string[];
   /** Choose a model: App calls `set_model` and closes the dialog. */
-  onSelect: (modelId: string, search?: PickerSearch) => void;
+  onSelect: (modelId: string, search?: PickerSearch, choice?: ModelEffort) => void;
   /** Toggle a model's persisted star (stopPropagation: never selects the row). */
   onToggleFavourite: (modelId: string) => void;
   /** Footer: close + open Settings → Models. */
@@ -103,6 +124,9 @@ export function ModelPickerDialog({
   };
 }) {
   const [showPresets, setShowPresets] = useState(false);
+  const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const [revealEffort, setRevealEffort] = useState<ModelDto | null>(null);
+  const focusedEffort = useRef<HTMLElement | null>(null);
   const presetBack = useRef<HTMLButtonElement>(null);
   const [query, setQuery] = useState(restore?.query ?? '');
   const [providerFilter, setProviderFilter] = useState<string | null>(restore?.providerFilter ?? null);
@@ -121,7 +145,9 @@ export function ModelPickerDialog({
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => restore?.collapsed ?? new Set());
   const [groupFocus, setGroupFocus] = useState<string | null>(null);
   const [presetSlot, setPresetSlot] = useState<ModelSlot | null>(null);
-  const pointer = useRef<{ x: number; y: number } | null>(null);
+  const pointer = useRef<Point | null>(null);
+  const approach = useRef<{ row: ModelPickerRow; from: Point } | null>(null);
+  const hoverTimer = useRef<number | undefined>(undefined);
   const hovered = useRef<typeof cursor>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
@@ -179,7 +205,16 @@ export function ModelPickerDialog({
   }, [activeRow, cursor]);
   const activeModel = activeRow && models.find((model) =>
     model.id === activeRow.id && model.provider === activeRow.provider);
+  const route = activeRow && checked?.routes.get(activeRow.id);
+  const canChooseEffort = !!activeModel && !(route?.required && route.source === 'missing') &&
+    offersEffort(models, activeModel.id, activeModel.provider, 'default');
   const currentModel = models.find((model) => model.id === currentModelId);
+  useLayoutEffect(() => {
+    if (focusedEffort.current && !focusedEffort.current.isConnected) {
+      focusedEffort.current = null;
+      if (document.activeElement === document.body) inputRef.current?.focus({ preventScroll: true });
+    }
+  }, [activeModel, canChooseEffort, currentEffort]);
   // A wheel or a move over a gap can be the first event inside the dialog.
   // Observe the whole panel after its rows handle motion, so a row arriving
   // under a stationary pointer never changes the keyboard selection.
@@ -189,6 +224,36 @@ export function ModelPickerDialog({
   }
   function rememberPoint(event: React.MouseEvent) {
     if (changedPoint(event)) pointer.current = { x: event.clientX, y: event.clientY };
+  }
+  function cancelApproach() {
+    approach.current = null;
+    window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = undefined;
+  }
+  useLayoutEffect(() => cancelApproach, [rows, showPresets, reviewing, canChooseEffort]);
+
+  function hoverRow(event: React.MouseEvent<HTMLDivElement>, row: ModelPickerRow, index: number) {
+    if (event.buttons || !changedPoint(event) || document.activeElement?.hasAttribute('data-effort')) return;
+    const element = event.currentTarget;
+    const point = { x: event.clientX, y: event.clientY };
+    const previous = approach.current;
+    if (row !== activeRow && canChooseEffort && previous?.row === activeRow &&
+        towardDetails(previous.from, point,
+          panelRef.current?.querySelector('.model-details-content')?.getBoundingClientRect())) {
+      // A deliberate pause inside the triangle still selects the hovered
+      // model. Never activate anything or follow a recycled virtual row.
+      hoverTimer.current = window.setTimeout(() => {
+        hoverTimer.current = undefined;
+        if (approach.current !== previous || !optionInView(element) || !visibleChoice() ||
+            !element.contains(document.elementFromPoint(point.x, point.y)) ||
+            document.activeElement?.hasAttribute('data-effort')) return;
+        approach.current = { row, from: point };
+        focusRow(index, true);
+      }, 300);
+      return;
+    }
+    approach.current = { row, from: point };
+    if (row !== activeRow) focusRow(index, true);
   }
   const activeOptionId = activeIndex >= 0 ? optionDomId(activeIndex) : undefined;
   // A virtual list can keep the old option mounted thousands of pixels
@@ -235,7 +300,21 @@ export function ModelPickerDialog({
     const element = listRef.current?.querySelector('#' + activeOptionId);
     element?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     picker.measure?.();
-  }, [activeOptionId, providerFilter, query, favouriteSignature, recentModels, showPresets, reviewing, eligible, windowed]);
+  }, [activeOptionId, providerFilter, query, favouriteSignature, recentModels, showPresets, reviewing,
+    eligible, windowed, detailsExpanded]);
+
+  // On a narrow screen, opening Details shrinks the model list. Reveal
+  // the selected row first, then focus the matching effort without applying it.
+  useLayoutEffect(() => {
+    if (!revealEffort) return;
+    setRevealEffort(null);
+    if (revealEffort !== activeModel || !canChooseEffort || !checkChoice()) return;
+    const root = panelRef.current;
+    const choice = root?.querySelector<HTMLButtonElement>('button[data-effort][aria-current]') ??
+      root?.querySelector<HTMLButtonElement>('button[data-effort]');
+    choice?.focus({ preventScroll: true });
+    choice?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [revealEffort]);
 
   useEffect(() => {
     if (showPresets) presetBack.current?.focus();
@@ -257,6 +336,20 @@ export function ModelPickerDialog({
     if (!row) return;
     if (setup) onSelect(row.id, searchFor(row));
     else onSelect(row.id);
+  }
+
+  function enterEfforts() {
+    if (!canChooseEffort || !checkChoice()) return;
+    setDetailsExpanded(true);
+    setRevealEffort(activeModel);
+  }
+
+  function selectEffort(id: ReasoningVariantId) {
+    if (!canChooseEffort || !checkChoice() || (setup && !setup.current()) ||
+        hiddenModelIds.includes(activeRow.id) || !offersEffort(models, activeRow.id, activeRow.provider, id)) return;
+    onSelect(activeRow.id, searchFor(activeRow), {
+      modelId: activeRow.id, provider: activeRow.provider, effort: id === 'default' ? null : id,
+    });
   }
 
   function filter(text: string, provider: string | null) {
@@ -336,6 +429,7 @@ export function ModelPickerDialog({
   }
 
   function handlePanelKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    cancelApproach();
     const target = event.target as HTMLElement;
     const isInput = target === inputRef.current || target.tagName === 'INPUT';
     const onButton = target.tagName === 'BUTTON';
@@ -345,7 +439,8 @@ export function ModelPickerDialog({
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      if (reviewing) setReviewing(null);
+      if (target.hasAttribute('data-effort')) inputRef.current?.focus({ preventScroll: true });
+      else if (reviewing) setReviewing(null);
       else onDismiss();
       return;
     }
@@ -392,6 +487,13 @@ export function ModelPickerDialog({
     // movement inside the search field keeps normal behaviour).
     const plain =
       !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
+    const input = inputRef.current;
+    if (plain && event.key === 'ArrowRight' && input && target === input && canChooseEffort &&
+        input.selectionStart === input.value.length && input.selectionEnd === input.value.length) {
+      event.preventDefault();
+      if (!event.repeat) enterEfforts();
+      return;
+    }
     if (target instanceof HTMLButtonElement && target.hasAttribute('data-model-fold')) {
       if (plain) handleGroupKey(event, target);
       return;
@@ -549,6 +651,7 @@ export function ModelPickerDialog({
               })}
             </div>
             <ModelDetails model={model} effort={saved ? saved.effort : currentEffort} staged={staged}
+              expanded={detailsExpanded} onToggle={() => setDetailsExpanded(!detailsExpanded)}
               unavailable={chosen?.reason ?? (!model ? 'No current model available' : undefined)} />
           </div>
         </div>
@@ -571,9 +674,19 @@ export function ModelPickerDialog({
         aria-modal="true"
         aria-label="Model picker"
         data-testid="model-picker-dialog"
+        onFocusCapture={(event) => {
+          const target = event.target;
+          focusedEffort.current = target.matches('[data-effort],.model-picker-effort') ? target : null;
+        }}
+        onMouseMoveCapture={(event) => {
+          if (!changedPoint(event)) return;
+          window.clearTimeout(hoverTimer.current);
+          if (!(event.target as Element).closest('.model-picker-list')) approach.current = null;
+        }}
         onMouseMove={rememberPoint}
-        onWheelCapture={rememberPoint}
-        onMouseDown={(event) => event.stopPropagation()}
+        onMouseLeave={cancelApproach}
+        onWheelCapture={(event) => { cancelApproach(); rememberPoint(event); }}
+        onMouseDown={(event) => { cancelApproach(); event.stopPropagation(); }}
         onKeyDown={handlePanelKeyDown}
       >
         <div className="model-picker-search" onMouseDown={focusFilterField}>
@@ -584,6 +697,7 @@ export function ModelPickerDialog({
             className="model-picker-search-input"
             role="combobox"
             aria-label="Search models"
+            aria-description={canChooseEffort ? 'At the end of the search, press Right to choose reasoning effort.' : undefined}
             aria-keyshortcuts={rows.length ? pickerAliases(pickerKeymap) : undefined}
             onCompositionStart={() => { composing.current = true; }}
             onCompositionEnd={() => { composing.current = false; }}
@@ -710,7 +824,7 @@ export function ModelPickerDialog({
           <div
             ref={listRef}
             data-windowed={windowed || undefined}
-            onScroll={() => { picker.measure?.(); checkChoice(); }}
+            onScroll={() => { cancelApproach(); picker.measure?.(); checkChoice(); }}
             className="model-picker-list"
             id={MODEL_PICKER_LIST_ID}
             role="listbox"
@@ -842,9 +956,7 @@ export function ModelPickerDialog({
                             data-model-id={row.id}
                             data-choice-index={index}
                             title={providerLabel(row.provider) + ' / ' + (row.release ? name : row.id)}
-                            onMouseMove={(event) => {
-                              if (!active && !event.buttons && changedPoint(event)) focusRow(index, true);
-                            }}
+                            onMouseMove={(event) => hoverRow(event, row, index)}
                             onClick={() => selectRow(row)}
                           >
                             <span className="model-picker-row-main">
@@ -873,6 +985,14 @@ export function ModelPickerDialog({
                                   <Check size={14} strokeWidth={2.2} aria-hidden="true" />
                                   <span className="sr-only">Current model</span>
                                 </span>
+                              )}
+                              {active && canChooseEffort && (
+                                <button type="button" className="model-picker-effort"
+                                  aria-label={'Choose reasoning effort for ' + row.id} aria-keyshortcuts="ArrowRight"
+                                  title="Choose reasoning effort (→)"
+                                  onClick={(event) => { event.stopPropagation(); enterEfforts(); }}>
+                                  <ChevronRight size={14} aria-hidden="true" />
+                                </button>
                               )}
                               {setup && route && (!row.current || setup.target.agent !== 'build') && (
                                 <button type="button" className="button button-quiet model-picker-setup"
@@ -934,6 +1054,8 @@ export function ModelPickerDialog({
           </div>
 
           {!noRows && <ModelDetails model={activeModel} staged={staged}
+            expanded={detailsExpanded} onToggle={() => setDetailsExpanded(!detailsExpanded)}
+            onChoose={canChooseEffort ? selectEffort : undefined}
             effort={activeRow?.current ? currentEffort : undefined}
             unavailable={activeRow ? undefined : scrolledAway ? 'Use the arrow keys or click a model.'
               : foldedChoice ? 'Expand a provider to browse its models.'

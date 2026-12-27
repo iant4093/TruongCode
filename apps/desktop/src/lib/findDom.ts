@@ -45,7 +45,39 @@ export const FIND_PREVIEW_LIMIT = 7;
 export const FIND_HIGHLIGHT_LIMIT = 512;
 
 const SKIP_SELECTOR =
-  'button, input, textarea, select, script, style, [hidden], [aria-hidden="true"], .sr-only, .find-overlay';
+  'button, input, textarea, select, script, style, [hidden], [aria-hidden="true"], .sr-only, .find-overlay, ' +
+  // A code fence adds a language badge even for an unlabelled block (TEXT).
+  // Leave the actual first code line, live raw text and UI mockup caption intact.
+  '.md-code[data-lang]:not(.md-ui) > .md-code-head > .md-code-lang';
+
+const REPLY_LINK = 'button.md-reply-link:is([data-reply-link], [data-reply-folder])';
+const replyLinks = new WeakMap<HTMLButtonElement, {
+  body: HTMLElement; feed: Element; parent: Element | null; caption: string;
+}>();
+
+// The Markdown renderer deliberately uses buttons to route links through
+// the desktop review flow. Only register the displayed prose, never the URL,
+// tooltip, image description or accessible name.
+export function bindFindReplyLinks(body: HTMLElement) {
+  const feed = body.closest('.turn-feed');
+  if (!feed) return;
+  const buttons = body.querySelectorAll<HTMLButtonElement>(REPLY_LINK);
+  if (!buttons.length) return;
+  for (const button of buttons) {
+    replyLinks.set(button, { body, feed, parent: button.parentElement, caption: button.textContent ?? '' });
+  }
+  return () => { for (const button of buttons) replyLinks.delete(button); };
+}
+
+function replyCaption(button: HTMLButtonElement): boolean {
+  const label = replyLinks.get(button);
+  return !!label && button.isConnected && button.matches(REPLY_LINK) &&
+    button.parentElement === label.parent && button.closest('.md-body') === label.body &&
+    label.body.closest('.turn-feed') === label.feed && button.textContent === label.caption &&
+    !button.closest(':disabled, [hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], .sr-only, [data-md-mermaid]') &&
+    !button.querySelector('[inert]') && displayed(button) &&
+    Array.from(button.querySelectorAll<HTMLElement>('[style]')).every(displayed);
+}
 
 function sourceFor(node: Text): FindPreview['source'] {
   const parent = node.parentElement;
@@ -55,7 +87,7 @@ function sourceFor(node: Text): FindPreview['source'] {
 }
 
 // Consecutive inline fragments belong to the same displayed phrase. Never
-// synthesize matches across paragraphs, hidden regions or interactive controls.
+// synthesize matches across paragraphs, hidden regions or action controls.
 const INLINE = new Set([
   'A', 'ABBR', 'B', 'BDI', 'BDO', 'CITE', 'CODE', 'DEL', 'EM', 'I', 'INS', 'KBD', 'MARK',
   'Q', 'S', 'SAMP', 'SMALL', 'SPAN', 'STRONG', 'SUB', 'SUP', 'TIME', 'U', 'VAR', 'WBR',
@@ -92,7 +124,9 @@ function walkRuns(root: HTMLElement, visit: (pieces: Piece[], text: string, chip
     if (node.nodeType !== Node.ELEMENT_NODE) continue;
     const element = node as HTMLElement;
     if (element !== root) {
-      if (element.matches(SKIP_SELECTOR) || element.style?.display === 'none' || element.style?.visibility === 'hidden') {
+      const caption = element instanceof HTMLButtonElement && replyCaption(element);
+      if ((!caption && element.matches(SKIP_SELECTOR)) ||
+          element.style?.display === 'none' || element.style?.visibility === 'hidden') {
         flush();
         // One renderer-owned text run. Never descend into controls or
         // join a title to the prose on either side of the token.
@@ -102,7 +136,7 @@ function walkRuns(root: HTMLElement, visit: (pieces: Piece[], text: string, chip
         }
         continue;
       }
-      if (!INLINE.has(element.tagName)) {
+      if (!caption && !INLINE.has(element.tagName)) {
         flush();
         stack.push(null);
       }
@@ -117,18 +151,20 @@ function walkRuns(root: HTMLElement, visit: (pieces: Piece[], text: string, chip
   flush();
 }
 
+function displayed(element: HTMLElement) {
+  if (element.checkVisibility) return element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+  for (let el: HTMLElement | null = element; el; el = el.parentElement) {
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+  }
+  return true;
+}
+
 // Only measure chips matching this query. A transcript can be offscreen
 // and still searchable, but a concealed or clipped title must not surface.
 function visibleTitle(node: Text) {
   const span = node.parentElement!;
-  if (span.checkVisibility) {
-    if (!span.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
-  } else {
-    for (let el: HTMLElement | null = span; el; el = el.parentElement) {
-      const style = getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-    }
-  }
+  if (!displayed(span)) return false;
   const box = span.getBoundingClientRect();
   if (!box.width || !box.height) return false;
   const range = node.ownerDocument.createRange();

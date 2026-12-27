@@ -2101,6 +2101,101 @@ describe('browser address and focus', () => {
     expect(field().value).toBe(second.url);
   });
 
+  async function clippedSuggestions() {
+    const tabs = Array.from({ length: 5 }, (_, index) => ({
+      ...two.tabs[1], id: 'site_' + index, url: 'https://example' + index + '.org/private',
+    }));
+    const page = { ...initial, tabs: [...initial.tabs, ...tabs] };
+    await renderPanel(page);
+    typeAddress('exam');
+    const list = q('[data-browser-suggestions]')!;
+    const rows = qa('[data-browser-suggestion]');
+    expect(rows).toHaveLength(5);
+    const view = { offset: 0, height: 58 };
+    vi.spyOn(list, 'getBoundingClientRect').mockImplementation(() => new DOMRect(5, 80, 180, view.height));
+    for (const [i, row] of rows.entries()) {
+      vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => new DOMRect(6, 80 + i * 29 - view.offset, 178, 28));
+    }
+    return { page, tabs, list, rows, view };
+  }
+
+  it.each(['wheel', 'resize', 'same task'])('requires a fresh visible choice after %s clips the held browser tab', async how => {
+    const { page, tabs, list, rows, view } = await clippedSuggestions();
+    const resize = how === 'resize';
+    if (resize) view.height = 152;
+    press(field(), resize ? 'ArrowUp' : 'ArrowDown');
+    expect(field().getAttribute('aria-activedescendant')).toBe(rows[resize ? 4 : 0].id);
+    view.height = 58;
+    if (!resize) view.offset = 87;
+    if (resize) act(() => { window.dispatchEvent(new Event('resize')); });
+    if (how === 'wheel') act(() => { list.dispatchEvent(new Event('scroll')); });
+    if (how !== 'same task') expect(field().hasAttribute('aria-activedescendant')).toBe(false);
+    for (const repeat of [false, true, false]) {
+      const key = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter', repeat });
+      act(() => { field().dispatchEvent(key); });
+      expect(key.defaultPrevented).toBe(true);
+    }
+    expect(field().getAttribute('aria-activedescendant')).toBeNull();
+    expect(q('[data-browser-suggestion][aria-selected="true"]')).toBeNull();
+    expect(q('[data-browser-suggestions]')).toBe(list);
+    expect(document.activeElement).toBe(field());
+    expect(field().value).toBe('exam');
+    expect(focusBrowserTab).not.toHaveBeenCalled();
+    expect(navigateBrowser).not.toHaveBeenCalled();
+    act(() => lastStateHandler?.({ ...page, sequence: 11 }));
+    press(field(), 'Enter');
+    expect(focusBrowserTab).not.toHaveBeenCalled();
+    const next = resize ? 1 : 3;
+    press(field(), resize ? 'ArrowUp' : 'ArrowDown');
+    expect(field().getAttribute('aria-activedescendant')).toBe(rows[next].id);
+    const tab = tabs[next];
+    vi.mocked(focusBrowserTab).mockResolvedValueOnce({ ...stateFor(tab.id, tab.url, tab.title), sequence: 12, navigation: 8 });
+    press(field(), 'Enter');
+    await settle();
+    expect(focusBrowserTab).toHaveBeenCalledExactlyOnceWith(tab.id, expect.objectContaining({ sequence: 11 }), 11);
+    expect(navigateBrowser).not.toHaveBeenCalled();
+  });
+
+  it('rejects a browser suggestion that moved under a held pointer and preserves explicit Go', async () => {
+    const { view, rows } = await clippedSuggestions();
+    const mouse = (type: string) => act(() => {
+      rows[0].dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, detail: 1, button: 0, clientX: 12, clientY: 88 }));
+    });
+    mouse('mousedown');
+    view.offset = 87;
+    mouse('click');
+    click(rows[0]);
+    expect(focusBrowserTab).not.toHaveBeenCalled();
+    expect(field().value).toBe('exam');
+    expect(navigateBrowser).not.toHaveBeenCalled();
+    typeAddress('example.org');
+    vi.mocked(navigateBrowser).mockResolvedValueOnce({ ...two, navigation: 8, sequence: 11, url: 'https://example.org/' });
+    click(go());
+    await settle();
+    expect(navigateBrowser).toHaveBeenCalledExactlyOnceWith('https://example.org/', expect.objectContaining({ tab_id: TAB_ONE }));
+  });
+
+  it('does not re-arm the same suggestion by scrolling it back but unlocks the address after editing', async () => {
+    const { view, list } = await clippedSuggestions();
+    press(field(), 'ArrowDown');
+    for (const offset of [50, 0]) {
+      view.offset = offset;
+      act(() => { list.dispatchEvent(new Event('scroll')); });
+    }
+    for (const modifiers of [{}, { shiftKey: true }, { altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
+      const key = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter', ...modifiers });
+      act(() => { field().dispatchEvent(key); });
+      expect(key.defaultPrevented).toBe(true);
+    }
+    expect(field().getAttribute('aria-activedescendant')).toBeNull();
+    expect(focusBrowserTab).not.toHaveBeenCalled();
+    typeAddress('example0.org');
+    const enter = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter' });
+    act(() => { field().dispatchEvent(enter); });
+    expect(enter.defaultPrevented).toBe(false);
+    expect(focusBrowserTab).not.toHaveBeenCalled();
+  });
+
   it('does not fall back to Go on a vanished selection and preserves the draft on native rejection', async () => {
     await renderPanel(two);
     typeAddress('example');

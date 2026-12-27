@@ -104,6 +104,94 @@ fn leader_and_user_tab_keys_preserve_the_focused_draft_and_legacy_controls() {
 }
 
 #[test]
+fn session_alias_keys_never_revive_displaced_defaults_or_edit_the_draft() {
+    let shifted = CTRL | Mods::SHIFT;
+    for profile in [
+        r#"{"session.list":"none","session.new":"none"}"#,
+        r#"{"session.list":"f3","session.new":"f4"}"#,
+    ] {
+        let mut s = state(profile);
+        s.composer.set_text("Keep café 中");
+        s.composer.move_left();
+        let cursor = s.composer.cursor();
+        assert!(!s.keymap.retain_help("Ctrl+L / Ctrl+R"));
+        assert!(!s.keymap.retain_help("Ctrl+N"));
+        let mut unexpected = Vec::new();
+        for ch in ['l', 'R', 'n'] {
+            for mods in [CTRL, shifted] {
+                let effects = press(&mut s, KeyCode::Char(ch), mods);
+                if !effects.is_empty() {
+                    unexpected.push((ch, mods, effects));
+                }
+            }
+        }
+        assert!(unexpected.is_empty(), "{profile} {unexpected:?}");
+        assert_eq!(s.composer.text(), "Keep café 中");
+        assert_eq!(s.composer.cursor(), cursor);
+        assert!(s.overlay.is_none());
+    }
+}
+
+#[test]
+fn session_alias_keys_preserve_other_owners_and_independent_defaults() {
+    let shifted = CTRL | Mods::SHIFT;
+    let mut s = state(r#"{"settings.open":"ctrl+r"}"#);
+    assert!(press(&mut s, KeyCode::Char('r'), shifted).is_empty());
+    for mods in [CTRL, shifted] {
+        assert_eq!(
+            press(&mut s, KeyCode::Char('L'), mods),
+            vec![Effect::OpenSessions]
+        );
+        assert_eq!(
+            press(&mut s, KeyCode::Char('n'), mods),
+            vec![Effect::NewSession]
+        );
+    }
+    assert!(press(&mut s, KeyCode::Char('r'), CTRL).is_empty());
+    assert!(matches!(s.overlay, Overlay::Transcript { .. }));
+
+    let mut custom = state(
+        r#"{"session.new":"ctrl+shift+r","session.list":"ctrl+shift+n","input.delete":"ctrl+shift+l"}"#,
+    );
+    custom.composer.set_text("draft!");
+    custom.composer.move_left();
+    assert!(press(&mut custom, KeyCode::Char('l'), shifted).is_empty());
+    assert_eq!(custom.composer.text(), "draft");
+    assert_eq!(
+        press(&mut custom, KeyCode::Char('n'), shifted),
+        vec![Effect::OpenSessions]
+    );
+    assert_eq!(
+        press(&mut custom, KeyCode::Char('r'), shifted),
+        vec![Effect::NewSession]
+    );
+    custom.open_help();
+    assert!(press(&mut custom, KeyCode::Char('n'), shifted).is_empty());
+    assert!(matches!(custom.overlay, Overlay::Help));
+    assert_eq!(custom.composer.text(), "draft");
+}
+
+#[test]
+fn session_alias_keys_ignore_repeats_and_cancelled_or_unpainted_owners() {
+    for ch in ['n', 'l', 'r'] {
+        let code = KeyCode::Char(ch);
+        for mods in [CTRL, CTRL | Mods::SHIFT] {
+            let mut s = state("{}");
+            let repeat = KeyEvent::new_with_kind(code, mods, KeyEventKind::Repeat);
+            assert!(s.handle_key(repeat, Instant::now()).is_empty());
+            s.picker_barrier = true;
+            assert!(press(&mut s, code, mods).is_empty());
+            s.picker_barrier = false;
+            s.clipboard_barrier = true;
+            assert!(press(&mut s, code, mods).is_empty());
+            s.clipboard_barrier = false;
+            s.cancelling = true;
+            assert!(press(&mut s, code, mods).is_empty());
+        }
+    }
+}
+
+#[test]
 fn focused_prompt_key_precedes_session_key_and_unbind_closes_the_old_route() {
     let mut state = state(
         r#"{"session.list":"f7","input.buffer.end":"f7","input.buffer.home":"ctrl+home","input.line.home":"home","input.line.end":"end"}"#,
@@ -218,6 +306,94 @@ fn bad_or_hostile_shortcut_maps_are_rejected_as_one_update() {
     fs::remove_file(&file).unwrap();
     fs::hard_link(root.join(FILE), &file).unwrap();
     assert!(Keymap::read(&dir, &root).is_none());
+}
+
+fn plain_find_open(s: &AppState) -> bool {
+    matches!(&s.overlay, Overlay::Navigation { owner, prompts_only: false, query, .. }
+        if *owner == (s.session_id, s.transcript_epoch) && query.is_empty())
+}
+
+#[test]
+fn enhanced_find_follows_the_effective_default_pair_and_never_edits_a_draft() {
+    for (profile, expected) in [
+        ("{}", true),
+        (r#"{"settings.open":"f10"}"#, true),
+        (r#"{"session.find":"none"}"#, false),
+        (r#"{"session.find":"f4"}"#, false),
+        (r#"{"settings.open":"ctrl+f"}"#, false),
+    ] {
+        for (code, mods) in [
+            (KeyCode::Char('f'), Mods::SUPER),
+            (KeyCode::Char('F'), CTRL | Mods::SHIFT),
+        ] {
+            let mut s = state(profile);
+            assert_eq!(
+                s.keymap.retain_help("Ctrl+F / Super+F"),
+                expected,
+                "{profile}"
+            );
+            s.composer.set_text("Keep café 隐");
+            s.composer.move_left();
+            let cursor = s.composer.cursor();
+            assert!(press(&mut s, code, mods).is_empty());
+            assert_eq!(plain_find_open(&s), expected, "{profile} {mods:?}");
+            if expected {
+                assert!(press(&mut s, KeyCode::Esc, NONE).is_empty());
+            }
+            assert!(s.overlay.is_none());
+            assert_eq!(s.composer.text(), "Keep café 隐");
+            assert_eq!(s.composer.cursor(), cursor);
+        }
+    }
+}
+
+#[test]
+fn enhanced_find_keeps_other_owners_and_real_remaps_ahead_of_the_alias() {
+    let mut custom = state(r#"{"session.find":"f4","settings.open":"ctrl+f"}"#);
+    custom.composer.set_text("Keep this draft");
+    assert!(press(&mut custom, KeyCode::Char('f'), CTRL).is_empty());
+    assert!(matches!(custom.overlay, Overlay::Transcript { .. }));
+    assert!(press(&mut custom, KeyCode::Esc, NONE).is_empty());
+    assert!(press(&mut custom, KeyCode::F(4), NONE).is_empty());
+    assert!(plain_find_open(&custom));
+    assert!(press(&mut custom, KeyCode::Esc, NONE).is_empty());
+    assert_eq!(custom.composer.text(), "Keep this draft");
+
+    let mut alternate = state(r#"{"session.find":"ctrl+shift+f"}"#);
+    assert!(press(&mut alternate, KeyCode::Char('F'), CTRL | Mods::SHIFT).is_empty());
+    assert!(plain_find_open(&alternate));
+
+    let mut chord = state(r#"{"session.find":"<leader>f"}"#);
+    chord.composer.set_text("Draft only");
+    assert!(press(&mut chord, KeyCode::Char('x'), CTRL).is_empty());
+    assert!(chord.leader_pending());
+    assert!(press(&mut chord, KeyCode::Char('f'), NONE).is_empty());
+    assert!(plain_find_open(&chord));
+    assert_eq!(chord.composer.text(), "Draft only");
+
+    let mut guarded = state("{}");
+    guarded.composer.set_text("Keep this draft");
+    guarded.cancelling = true;
+    for mods in [CTRL, Mods::SUPER] {
+        assert!(press(&mut guarded, KeyCode::Char('f'), mods).is_empty());
+        assert!(guarded.overlay.is_none());
+    }
+    guarded.cancelling = false;
+    guarded.picker_barrier = true;
+    assert!(press(&mut guarded, KeyCode::Char('f'), Mods::SUPER).is_empty());
+    assert!(guarded.overlay.is_none());
+    guarded.picker_barrier = false;
+    guarded.clipboard_barrier = true;
+    assert!(press(&mut guarded, KeyCode::Char('f'), CTRL).is_empty());
+    assert!(guarded.overlay.is_none());
+    guarded.clipboard_barrier = false;
+    guarded.busy = true;
+    let repeat = KeyEvent::new_with_kind(KeyCode::Char('f'), Mods::SUPER, KeyEventKind::Repeat);
+    assert!(guarded.handle_key(repeat, Instant::now()).is_empty());
+    assert!(guarded.overlay.is_none());
+    assert!(press(&mut guarded, KeyCode::Char('f'), Mods::SUPER).is_empty());
+    assert!(plain_find_open(&guarded));
+    assert_eq!(guarded.composer.text(), "Keep this draft");
 }
 
 #[test]

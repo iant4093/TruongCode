@@ -34,6 +34,7 @@ enum Action {
     LastDiff,
     Custom(usize),
     Setting(usize),
+    Themes,
     Editor(super::editor_context::Action, Uuid),
     Debug(&'static str),
     Locate(Uuid),
@@ -330,6 +331,9 @@ impl Row {
         }
         // Only complete native IDs receive this priority. A project alias
         // must not redirect an explicit system action. Filtering is inert.
+        if self.action == Action::Themes && (query == "theme.switch" || state.theme_alias(query)) {
+            return Some(10_100);
+        }
         if self.binding_id() == Some(query) {
             return Some(10_100);
         }
@@ -386,6 +390,14 @@ impl Row {
             Action::Native(Find) => &["find in session", "search messages"],
             Action::Native(Timeline) => &["session timeline"],
             Action::Native(View) => &["opencode.settings"],
+            Action::Themes => &[
+                "theme list",
+                "list available themes",
+                "themes",
+                "theme",
+                "terminal theme",
+                "theme_list",
+            ],
             Action::Native(Reload) => &["config.reload"],
             Action::Native(Help) => &["help.show"],
             Action::ClearPrompt => &["prompt.clear", "input_clear", "clear input"],
@@ -489,6 +501,7 @@ impl Row {
             && !matches!(
                 self.action,
                 Action::Setting(_)
+                    | Action::Themes
                     | Action::Debug(_)
                     | Action::Overview
                     | Action::Native(
@@ -517,6 +530,7 @@ impl Row {
             && !matches!(
                 self.action,
                 Action::Setting(_)
+                    | Action::Themes
                     | Action::Debug(_)
                     | Action::Unread
                     | Action::Reopen
@@ -625,6 +639,7 @@ impl Row {
             Action::ClearPrompt => "Move the entire draft and staged files to memory. Restore from stashed drafts.",
             Action::RestorePrompt => "Move the latest stash to the empty composer for editing.",
             Action::Setting(_) => "Open the setting without changing it.",
+            Action::Themes => "Search and preview terminal colors. Enter saves a theme. Esc cancels.",
             Action::Locate(_) => "Find this exact session ID in the current workspace.",
             Action::Overview => "Inspect session usage, tasks and MCP connections without changing your layout.",
             Action::OpenChats => "Search recent primary chats by title, ID or folder.",
@@ -1009,6 +1024,7 @@ impl AppState {
         {
             add(Row::new(Action::Debug(""), "View debug info", "System", ""));
         }
+        add(Row::new(Action::Themes, "Switch theme", "System", ""));
         add(Row::new(
             Action::Debug("panel"),
             "Toggle debug panel",
@@ -1540,6 +1556,7 @@ impl AppState {
             }
             Action::Debug(target) => return self.open_debug(target, false),
             Action::Setting(selected) => self.overlay = Overlay::Transcript { selected },
+            Action::Themes => self.open_themes(""),
             Action::Locate(id) if literal.is_some() => {
                 return vec![Effect::FindMention { session, id }]
             }

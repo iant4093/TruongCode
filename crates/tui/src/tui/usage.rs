@@ -113,6 +113,9 @@ enum Latest {
 pub(super) struct Usage {
     clock: Option<rate::Clock>,
     routes: HashMap<String, Profile>,
+    // Zeroes alone cannot establish a free route. Keep only the public
+    // identities validated against the current catalog and provider.
+    pub(super) free_routes: HashMap<String, String>,
     pub(super) providers: usize,
     current: Option<Route>,
     reports: HashMap<Uuid, Report>,
@@ -137,6 +140,16 @@ impl fmt::Debug for Usage {
 impl Usage {
     pub(super) fn catalog(&mut self, catalog: &ModelCatalog) {
         self.providers = catalog.providers.len();
+        self.free_routes = catalog
+            .models
+            .iter()
+            .filter(|model| {
+                model.input_cost_per_mtok == 0.0
+                    && model.output_cost_per_mtok == 0.0
+                    && opencode_integrations::config::model_pricing_known(catalog, model)
+            })
+            .map(|model| (model.id.clone(), model.provider.clone()))
+            .collect();
         self.routes = catalog
             .models
             .iter()
@@ -153,6 +166,7 @@ impl Usage {
     pub(super) fn reset(&mut self) {
         *self = Self {
             routes: std::mem::take(&mut self.routes),
+            free_routes: std::mem::take(&mut self.free_routes),
             providers: self.providers,
             ..Self::default()
         };
@@ -198,6 +212,12 @@ impl Usage {
 
     pub(super) fn has_report(&self, id: Uuid) -> bool {
         self.reports.contains_key(&id)
+    }
+
+    // The runner publishes an estimate only after saving the assistant
+    // message and immediately before the completed step's usage receipt.
+    pub(super) fn awaiting_step_receipt(&self) -> bool {
+        self.pending_estimate.is_some()
     }
 }
 
@@ -312,7 +332,28 @@ impl AppState {
         }
     }
 
+    // A known completion may arrive again while another request is live.
+    // A new or unidentified completion still ends any provisional state.
+    pub(super) fn duplicate_for_other_step(&self, id: Uuid, active: Uuid) -> bool {
+        self.busy
+            && !self.cancelling
+            && self.session_id.is_some()
+            && !id.is_nil()
+            && !active.is_nil()
+            && id != active
+            && self.usage.has_report(id)
+            && !self.usage.has_report(active)
+    }
+
     pub(super) fn live_usage_step(&mut self, id: Uuid, model: &str, usage: TokenUsage, cost: f64) {
+        if let Some((owner, active, _)) = self.usage.pending_estimate.as_ref() {
+            if self.session_id == Some(*owner)
+                && self.worker_parent.is_none()
+                && self.duplicate_for_other_step(id, *active)
+            {
+                return;
+            }
+        }
         let pending = self.usage.pending_estimate.take();
         if self.usage.has_report(id) {
             return;
@@ -627,6 +668,27 @@ impl AppState {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn picker_free_price_is_evidence_from_the_loaded_provider_not_the_model_name() {
+        let mut catalog = opencode_integrations::config::load_model_catalog(None).unwrap();
+        let mut state = AppState::new("project");
+        let free = catalog.model("openrouter/free").unwrap().clone();
+        state.usage.catalog(&catalog);
+        state.usage.reset();
+        assert_eq!(state.usage.free_routes.get(&free.id), Some(&free.provider));
+        state = state.with_catalog(vec![free.clone()]);
+        assert!(state.usage.free_routes.is_empty());
+        state.usage.catalog(&catalog);
+        catalog
+            .providers
+            .iter_mut()
+            .find(|p| p.id == free.provider)
+            .unwrap()
+            .base_url = "https://example.invalid".into();
+        state.usage.catalog(&catalog);
+        assert!(!state.usage.free_routes.contains_key(&free.id));
+    }
 
     pub(in crate::tui) fn bound() -> AppState {
         let mut state = AppState::new("project").with_model("metered");

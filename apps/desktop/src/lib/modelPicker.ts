@@ -87,7 +87,7 @@ export function isFreeModel(
     pricing_unknown?: boolean;
   },
 ): boolean {
-  return !model.pricing_unknown && model.provider !== 'opencode' &&
+  return (model.pricing_unknown === undefined || model.pricing_unknown === false) && model.provider !== 'opencode' &&
     model.input_cost_per_mtok === 0 && model.output_cost_per_mtok === 0;
 }
 
@@ -99,7 +99,8 @@ export function modelCost(model: Pick<ModelDto,
   'provider' | 'pricing_unknown' | 'input_cost_per_mtok' | 'output_cost_per_mtok'>): ModelCost {
   if (isFreeModel(model)) return 'free';
   const rates = [model.input_cost_per_mtok, model.output_cost_per_mtok];
-  return !model.pricing_unknown && rates.every((rate) => Number.isFinite(rate) && rate >= 0) &&
+  return (model.pricing_unknown === undefined || model.pricing_unknown === false) &&
+    rates.every((rate) => Number.isFinite(rate) && rate >= 0) &&
     rates.some((rate) => rate > 0) ? 'priced' : 'unknown';
 }
 

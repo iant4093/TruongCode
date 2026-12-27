@@ -46,6 +46,29 @@ struct Search {
     limit: Option<usize>,
 }
 
+/// Published USD per million tokens. A fixed two-digit precision would
+/// round some ordinary rates down to zero. Keep the shortest round-trip
+/// decimal, padded to cents for conventional rates. Exponents bound the
+/// output even for an extremely small or large custom rate.
+pub(crate) fn catalog_rate(value: f64) -> String {
+    if !value.is_finite() || value < 0.0 {
+        return "unknown".to_owned();
+    }
+    if value == 0.0 {
+        return "0.00".to_owned();
+    }
+    if !(1e-8..1e16).contains(&value) {
+        return format!("{value:e}");
+    }
+    let mut text = value.to_string();
+    match text.split_once('.').map(|(_, fraction)| fraction.len()) {
+        None => text.push_str(".00"),
+        Some(1) => text.push('0'),
+        _ => {}
+    }
+    text
+}
+
 // Match the bundled provider labels used by desktop onboarding and the
 // picker. Custom catalog keys remain literal, including punctuation.
 pub(crate) fn provider_name(provider: &str) -> &str {
@@ -358,3 +381,39 @@ impl Tool for Directory {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod rates {
+    use super::catalog_rate;
+
+    #[test]
+    fn catalog_rates_keep_precision_and_bound_extreme_custom_values() {
+        for (rate, expected) in [
+            (0.0, "0.00"),
+            (-0.0, "0.00"),
+            (10.0, "10.00"),
+            (1.5, "1.50"),
+            (0.024, "0.024"),
+            (0.144, "0.144"),
+            (0.001, "0.001"),
+            (0.00000001, "0.00000001"),
+            (1e-20, "1e-20"),
+        ] {
+            assert_eq!(catalog_rate(rate), expected);
+        }
+        for rate in [
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            1.2345678912345678e-8,
+            1e16,
+            f64::MAX,
+        ] {
+            let formatted = catalog_rate(rate);
+            assert!(formatted.len() <= 26, "{formatted}");
+            assert_eq!(formatted.parse::<f64>().unwrap(), rate);
+        }
+        for rate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0001] {
+            assert_eq!(catalog_rate(rate), "unknown");
+        }
+    }
+}

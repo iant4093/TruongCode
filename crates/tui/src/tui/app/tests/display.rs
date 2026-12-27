@@ -659,6 +659,64 @@ async fn remapped_visibility_labels_and_exact_search_ids_only_navigate() {
 }
 
 #[test]
+fn builtin_help_shortcut_search_matches_only_current_native_descriptions() {
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.composer.set_text("keep this draft");
+    state.keymap = serde_json::from_str(
+        r#"{"leader":"f11","prompt.skills":"<leader>z","session.find":"f4","settings.open":"none","diagnostics.list":"none","model.list":"<leader>e"}"#
+    ).unwrap();
+    assert!(press_key(&mut state, KeyCode::F(1)).is_empty());
+    assert!(press_key(&mut state, KeyCode::Char('/')).is_empty());
+    let mut search = |query: &str| {
+        assert!(state
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                Instant::now()
+            )
+            .is_empty());
+        type_into(&mut state, query);
+        rendered_screen(&state)
+    };
+    for (query, current) in [
+        ("F11 Z", "Insert a skill mention · F11 Z or /skills filter"),
+        ("F4 or", "Find messages in this chat · F4 or /find text"),
+        ("/view", "Display and input · /settings [filter]"),
+        (
+            "language-server",
+            "Search language-server issues · /problems",
+        ),
+        ("worktrees", "Browse Git worktrees · F11 W"),
+        ("save visible", "Save visible prompts and replies · F11 X"),
+        ("browse attachments", "Browse attachments · F11 I"),
+        ("edit a draft", "Edit a draft in VISUAL or EDITOR"),
+        ("/agent", "Switch the active primary agent"),
+    ] {
+        let page = search(query);
+        assert!(page.contains(current), "{query}: {page}");
+        assert!(
+            !page.contains("EDITOR ·") && !page.contains("(T98)"),
+            "{page}"
+        );
+    }
+    for stale in [
+        "F5 or /skills",
+        "Ctrl+F or /find",
+        "F3 or /settings",
+        "Ctrl+X L or /problems",
+        "Ctrl+X E",
+        "(T98)",
+    ] {
+        let page = search(stale);
+        assert!(page.contains("No matches"), "{stale}: {page}");
+    }
+    assert!(press_key(&mut state, KeyCode::Esc).is_empty());
+    assert!(press_key(&mut state, KeyCode::Esc).is_empty());
+    assert!(state.overlay.is_none());
+    assert_eq!(state.composer.text(), "keep this draft");
+}
+
+#[test]
 fn remapped_visibility_never_offers_partial_or_displaced_keys() {
     let mut state = AppState::new(".");
     state.view.hide_thinking = true;

@@ -133,7 +133,7 @@ pub(crate) use live_provider::offline_catalog;
 pub(crate) mod model_choice;
 mod model_directory;
 pub use model_choice::NewChatModel;
-pub(crate) use model_directory::provider_name;
+pub(crate) use model_directory::{catalog_rate, provider_name};
 mod outputs;
 mod saved_changes;
 pub mod user_shell;
@@ -1034,7 +1034,7 @@ impl Runtime {
                 let db_path = database_path(&loaded.paths);
                 let repository = match options.repository.clone() {
                     Some(repository) => repository,
-                    None => SqliteRepository::open(&db_path)?,
+                    None => SqliteRepository::open_history(&db_path).map_err(history_open_error)?,
                 };
                 let snapshot_manager = match options.snapshot_manager.clone() {
                     Some(snapshot_manager) => snapshot_manager,
@@ -2892,6 +2892,17 @@ pub fn database_path(paths: &ConfigPaths) -> PathBuf {
     paths.data_dir.join(DB_FILENAME)
 }
 
+/// Keep storage errors typed for callers and machine output. Filesystem
+/// and SQLite messages can contain paths and data from unrelated stores.
+pub(crate) fn history_open_error(error: StorageError) -> StorageError {
+    match error {
+        StorageError::UnsupportedSchema { .. } => error,
+        _ => StorageError::Io(std::io::Error::other(
+            "The local session database is unavailable or incomplete.",
+        )),
+    }
+}
+
 /// Compose the effective system prompt from an (optionally model-optimized)
 /// prompt and layered `AGENTS.md` instruction text.
 ///
@@ -2982,7 +2993,7 @@ pub struct UndoReport {
 ///
 /// With `session_id = Some(id)`, the latest snapshot of that session is
 /// restored. With `None`, the most recently updated session that has a
-/// snapshot is chosen from `SqliteRepository::list_sessions`.
+/// snapshot in the current canonical workspace is chosen.
 ///
 /// This is the pre-T58 direct restore retained as a public helper. The CLI
 /// `undo`/`redo` commands use the durable T58-style history in
@@ -2996,35 +3007,7 @@ pub async fn undo(
     workspace_root: &Path,
     session_id: Option<Uuid>,
 ) -> Result<UndoReport, RuntimeError> {
-    let workspace_root = canonicalize_workspace(workspace_root)?;
-    let paths = config_paths(&workspace_root)?;
-    let db_path = database_path(&paths);
-    let repository = SqliteRepository::open(&db_path)?;
-    let manager =
-        GitSnapshotManager::with_default_state_dir(workspace_root.clone(), db_path.clone())?;
-
-    let snapshot = match session_id {
-        Some(id) => {
-            if repository.get_session(id)?.is_none() {
-                return Err(RuntimeError::SessionNotFound(id));
-            }
-            repository
-                .latest_snapshot(id)?
-                .ok_or(RuntimeError::NoSnapshot(id))?
-        }
-        None => {
-            let mut chosen: Option<SnapshotRecord> = None;
-            for session in repository.list_sessions()? {
-                if let Some(snapshot) = repository.latest_snapshot(session.id)? {
-                    chosen = Some(snapshot);
-                    break;
-                }
-            }
-            chosen.ok_or(RuntimeError::NoSnapshots)?
-        }
-    };
-
-    manager.restore(snapshot.id).await?;
+    let snapshot = crate::cli::history::restore_latest(workspace_root, session_id).await?;
     let restored_files = snapshot.files.clone();
     let session_id = snapshot.session_id;
     Ok(UndoReport {

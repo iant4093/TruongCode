@@ -956,6 +956,17 @@ fn rank_files(matches: &mut Vec<FileMatch>, limit: usize) {
 /// palette order; a non-empty query fuzzy-matches the command name (and falls
 /// back to a case-insensitive description substring match) sorted by quality.
 pub fn filter_slash_commands(commands: &[SlashCommand], query: &str) -> Vec<usize> {
+    filter_slash_by(commands, query, |command| {
+        std::borrow::Cow::Borrowed(&command.description)
+    })
+}
+
+/// Keep the matching order shared even when a terminal is using a local keymap.
+pub(super) fn filter_slash_by<'a>(
+    commands: &'a [SlashCommand],
+    query: &str,
+    description: impl Fn(&'a SlashCommand) -> std::borrow::Cow<'a, str>,
+) -> Vec<usize> {
     if query.is_empty() {
         return (0..commands.len()).collect();
     }
@@ -968,7 +979,7 @@ pub fn filter_slash_commands(commands: &[SlashCommand], query: &str) -> Vec<usiz
             ranked.push((index, i64::MAX));
         } else if let Some(matched) = fuzzy_match(query, &command.name) {
             ranked.push((index, matched.score));
-        } else if command.description.to_ascii_lowercase().contains(&needle) {
+        } else if description(command).to_ascii_lowercase().contains(&needle) {
             ranked.push((index, 0));
         }
     }

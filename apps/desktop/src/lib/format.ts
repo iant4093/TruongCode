@@ -51,6 +51,19 @@ export function formatTokens(count: number): string {
   return `${m >= 100 ? Math.round(m) : trimZero(m.toFixed(1))}M`;
 }
 
+const catalogDecimal = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 17 });
+
+/** Published USD rate, distinct from an estimated charge. Keep every
+ * significant digit of the host number. Use compact scientific notation
+ * for extreme values instead of rounding a low rate down to zero. */
+export function formatTokenRate(rate: number): string {
+  if (!Number.isFinite(rate) || rate < 0) return '—';
+  if (rate === 0) return '$0';
+  const decimal = catalogDecimal.format(rate);
+  return '$' + (decimal.length <= 22 && Number(decimal.replaceAll(',', '')) === rate
+    ? decimal : rate.toExponential());
+}
+
 /** USD cost, ledger-precise below a dollar and rounded above it. */
 export function formatCost(usd: number): string {
   if (!Number.isFinite(usd) || usd <= 0) {

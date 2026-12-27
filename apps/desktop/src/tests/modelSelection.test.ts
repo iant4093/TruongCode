@@ -92,6 +92,31 @@ describe('model and primary selection', () => {
     expect(ownsSelection({ ...active, sessions: unrelated, runningSessionIds: [nested.id] }, choice)).toBe(true);
   });
 
+  it('requires a unique supported model and effort before and after a one-time picker change', () => {
+    const preset = { modelId: 'override', provider: 'anthropic', effort: 'high' as const };
+    const pending: ModelSelection = { ...choice,
+      request: { kind: 'model', model: preset.modelId, provider: preset.provider, preset } };
+    const high = { ...changed, reasoning_effort: preset.effort };
+    const selected = changed.models[1];
+    const variants = selected.reasoning_variants;
+    expect(ownsSelection(board, pending)).toBe(true);
+    expect(applySelection(board, pending, high).reasoningEffort).toBe('high');
+    expect(applySelection(board, pending, changed)).toBe(board);
+    for (const models of [
+      [selected, { ...selected, provider: 'other' }], [selected, selected],
+      [{ ...selected, reasoning_variants: variants.filter((entry) => entry.id !== 'high') }],
+      [{ ...selected, reasoning_variants: [variants[0], variants[0], ...variants] }],
+      [{ ...selected, reasoning_variants: variants.slice(1) }],
+      [{ ...selected, reasoning_variants: [variants[0], { id: 'high' as const, label: 'Low' }] }],
+    ]) {
+      expect(ownsSelection({ ...board, models }, pending)).toBe(false);
+      expect(applySelection(board, pending, { ...high, models })).toBe(board);
+    }
+    expect(applySelection(board, pending, { ...high, reasoning_variants: variants.slice(0, 2) })).toBe(board);
+    expect(ownsSelection(board, { ...pending, request: { kind: 'model', model: 'override', preset,
+      provider: 'other' } })).toBe(false);
+  });
+
   it('checks the result of a preset and the effective model of an automatic or overridden agent', () => {
     const preset: ModelSelection = {
       ...choice, request: { kind: 'model', model: 'override',

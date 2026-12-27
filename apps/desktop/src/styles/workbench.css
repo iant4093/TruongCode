@@ -573,15 +573,6 @@
   opacity: 0.6;
 }
 
-.workspace-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 1px;
-  margin-left: 2px;
-  padding-left: 6px;
-  border-left: 1px solid var(--border-subtle);
-}
-
 .topbar-action {
   position: relative;
   width: 28px;
@@ -4995,7 +4986,9 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
 }
 
 .workspace-dialog {
-  width: min(520px, calc(100vw - 32px));
+  width: min(520px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  overflow: auto;
   padding: 20px;
 }
 
@@ -5036,6 +5029,15 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
 .workspace-dialog .workspace-browse {
   flex: none;
   min-height: 33px;
+}
+
+.confirm-actions.workspace-actions {
+  flex-wrap: wrap;
+}
+
+.workspace-actions .button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .workspace-dialog .workspace-actions {
@@ -7386,6 +7388,9 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
 /* --------------------------------------------------------- rename dialog -- */
 .rename-dialog {
   width: min(480px, calc(100vw - 32px));
+  max-height: calc(100% - 32px);
+  overflow: auto;
+  overflow-wrap: anywhere;
   padding: 20px;
 }
 
@@ -7395,6 +7400,21 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
 
 .rename-dialog .text-input {
   min-height: 36px;
+}
+
+.rename-generator {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 12px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.rename-generator span {
+  flex: 1 1 170px;
+  min-width: 0;
 }
 
 .rename-meta {
@@ -7428,7 +7448,8 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
   font-size: 12px;
 }
 
-.rename-dialog .workspace-actions {
+.rename-dialog .confirm-actions {
+  flex-wrap: wrap;
   margin-top: 14px;
 }
 
@@ -7780,7 +7801,10 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
 
 /* ----------------------------------------------- delete confirmation -- */
 .delete-dialog {
-  width: min(460px, calc(100vw - 32px));
+  width: min(460px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  overflow: auto;
+  overflow-wrap: anywhere;
   padding: 20px;
 }
 
@@ -7878,14 +7902,6 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.rewind-dialog .workspace-actions {
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-left: 0;
-  padding-left: 0;
-  border-left: 0;
-}
-
 @media (max-width: 460px) {
   .confirm-dialog.rewind-dialog { padding: 14px; }
   .rewind-files li { grid-template-columns: minmax(0, 1fr); gap: 1px; }
@@ -16064,6 +16080,15 @@ html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
   margin-top: 6px;
 }
 
+.model-details-content .model-details-rates > div {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+.model-details-content .model-details-rates dd {
+  margin-inline-start: auto;
+}
+
 .model-details-content dt {
   flex: none;
 }
@@ -16107,6 +16132,48 @@ html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
   font-weight: 600;
   background: color-mix(in srgb, var(--info-text) 12%, transparent);
   border-color: var(--info-text);
+}
+
+.model-details-effort li:has(button) {
+  padding: 0;
+  border-color: var(--border-strong);
+}
+
+.model-details-effort button,
+.model-picker-effort {
+  border: 0;
+  border-radius: 4px;
+  background: var(--surface-input);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.model-details-effort button {
+  min-height: 25px;
+  padding: 3px 7px;
+  font: inherit;
+}
+
+.model-details-effort li:has(button[aria-current]) {
+  border-color: var(--info-text);
+}
+
+.model-details-effort button[aria-current] {
+  background: transparent;
+}
+
+.model-picker-effort {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+}
+
+.model-details-effort button:is(:hover,:focus-visible),
+.model-picker-effort:is(:hover,:focus-visible) {
+  background: color-mix(in srgb, var(--info-text) 15%, transparent);
+  outline: 1px solid var(--info-text);
 }
 
 .model-picker-provider {
@@ -32038,6 +32105,8 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
 .commands-select {
   width: 100%;
   min-width: 0;
+  /* A long native option can otherwise scroll WebKit's entire dialog sideways. */
+  overflow: hidden;
   text-overflow: ellipsis;
 }
 

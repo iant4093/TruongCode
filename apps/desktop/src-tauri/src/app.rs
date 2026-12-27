@@ -7215,12 +7215,12 @@ impl AppRuntime {
             }
             // Reload a stale runtime even if an external edit already saved
             // the requested value. Do not surface config text in IPC errors.
-            self.rebuild_with_config(
+            Box::pin(self.rebuild_with_config(
                 &runtime,
                 previous.as_deref(),
                 next.as_deref(),
                 "local preference",
-            )
+            ))
             .await
             .map_err(|_| FAILED.to_owned())
         }
@@ -7355,12 +7355,12 @@ impl AppRuntime {
                 return Ok(());
             }
             let serialized = serialize_global_config(&raw)?;
-            self.rebuild_with_config(
+            Box::pin(self.rebuild_with_config(
                 &runtime,
                 previous_text.as_deref(),
                 Some(&serialized),
                 change_label,
-            )
+            ))
             .await
         }
         .await;
@@ -7369,6 +7369,11 @@ impl AppRuntime {
         self.settings_overview().await
     }
 
+    /// Keep this future boxed at the two commit sites. Runtime startup
+    /// holds the provider and tools across awaits. Inlining that state in
+    /// every settings command exhausted the Windows stack during repeated
+    /// live changes. No-op and refused changes should not allocate it.
+    ///
     /// Called with the idle transition held. Preserve the selected chat,
     /// model and agent, and restore the previous config if startup fails.
     async fn rebuild_with_config(

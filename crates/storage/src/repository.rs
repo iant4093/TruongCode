@@ -43,6 +43,7 @@ pub(crate) mod approvals;
 mod chat_image;
 pub use chat_image::ChatImageSource;
 mod chat_window;
+mod diagnostics;
 pub(crate) use chat_window::revision::{current as current_revision, review as pin_revision};
 mod export_pick;
 mod export_shape;
@@ -631,6 +632,31 @@ impl SqliteRepository {
             .into_iter()
             .filter_map(|value| value.lines().next().map(str::to_owned))
             .collect())
+    }
+
+    /// Inspect a single saved owner without initializing, migrating or
+    /// repairing a history file. Do not load any conversation content.
+    pub fn inspect_session(path: &Path, id: Uuid) -> Result<Option<SessionRecord>, StorageError> {
+        let Some((snapshot, db)) = Self::history_reader(path)? else {
+            return Ok(None);
+        };
+        let row = select_session(&db, id).map_err(|_| invalid_history())?;
+        snapshot.verify(&db)?;
+        Ok(row)
+    }
+
+    /// A short, query-only read of native history. Verify the same file
+    /// identities again before using a result, then drop the reader.
+    pub(crate) fn history_reader(
+        path: &Path,
+    ) -> Result<Option<(crate::stats::snapshot::Snapshot, Connection)>, StorageError> {
+        let Some((snapshot, db)) = crate::stats::snapshot::Snapshot::open(path)? else {
+            return Ok(None);
+        };
+        db.execute_batch("BEGIN DEFERRED")?;
+        validate_history(&db)?;
+        snapshot.verify(&db)?;
+        Ok(Some((snapshot, db)))
     }
 
     /// Fetch a session by id, or `Ok(None)` when it does not exist.

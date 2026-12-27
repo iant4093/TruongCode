@@ -61,6 +61,9 @@ pub(super) struct Review {
     pub workspace: WorkspaceDirectory,
     pub route: Route,
     pub model: ModelSpec,
+    // The same two zeroes may identify a published free route or a
+    // gateway without rates. Keep that distinction in the approved value.
+    pub pricing_known: bool,
     pub body: Zeroizing<String>,
     pub entries: usize,
     pub limit: u32,

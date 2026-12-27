@@ -647,6 +647,60 @@ impl Host {
         })
     }
 
+    /// A provider can reject a request after saving its prompt, before
+    /// producing any assistant row. Keep that exact prompt in the retained
+    /// prefix only. It must never become a live undo or fork target.
+    pub(super) fn retain_failed_prompt(&mut self, job: u64) {
+        let Some(receipt) = self.live_prompt.take() else {
+            return;
+        };
+        if receipt.job != job
+            || receipt.epoch != self.state.transcript_epoch
+            || receipt.session != self.session_id
+            || self.lagged_turn == Some((receipt.session, job, receipt.epoch))
+            || self.runner.is_cancelled()
+            || !self.state.turn_finished_seen
+            || self.state.last_stop != Some(TurnStopReason::Error)
+            || self.state.rewind_window != receipt.prefix
+            || self.state.partial_prompts.contains(&receipt.index)
+            || self.state.prompt_rows.contains_key(&receipt.index)
+            || !self.can_repair_replay()
+        {
+            return;
+        }
+        let Some(saved) = Arc::try_unwrap(receipt.progress)
+            .ok()
+            .and_then(|progress| progress.into_inner().ok())
+        else {
+            return;
+        };
+        let Some((id, time, first)) = saved.first else {
+            return;
+        };
+        let Some(TranscriptEntry::User { text }) = self.state.transcript.get(receipt.index) else {
+            return;
+        };
+        if saved.steps != 0
+            || saved.window.message_count() != receipt.prefix.message_count().saturating_add(1)
+            || first != prompt_stamp(receipt.session, text, id, time)
+        {
+            return;
+        }
+        // Interrupted output, even a billing-only assistant row, may have
+        // been persisted separately from the observation above.
+        let Ok(rows) = self
+            .runtime
+            .repository
+            .load_replay_messages(receipt.session, 1)
+        else {
+            return;
+        };
+        let [row] = rows.as_slice() else { return };
+        if row.id == id && row.created_at == time {
+            self.state.retain_rewind_row(row, Some(receipt.index));
+        }
+    }
+
     pub(super) fn settle_live_prompt(&mut self, job: u64, outcome: Option<&TurnOutcome>) {
         self.state.completed_reply = None;
         let Some(receipt) = self.live_prompt.take() else {

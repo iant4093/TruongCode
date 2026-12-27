@@ -1,6 +1,8 @@
 //! Resolve color once per launch plus the editable local display setting.
 //! The final frame pass handles overlays, highlighted code and individual
 //! widget overrides without changing text, cursor positions or hit targets.
+mod contrast;
+
 use super::Theme;
 use crate::tui::state::AppState;
 use ratatui::{
@@ -21,14 +23,30 @@ pub enum ColorMode {
     Always,
     /// Use the terminal's own colors, with contrast and text styling.
     Never,
+    /// Use Copper Tide with brighter labels, syntax and accents on darker backgrounds.
+    Contrast,
 }
 
 impl ColorMode {
+    pub(in crate::tui) const THEMES: [Self; 4] =
+        [Self::Auto, Self::Always, Self::Contrast, Self::Never];
+
+    pub(in crate::tui) fn matches(self, query: &str) -> bool {
+        let names = match self {
+            Self::Auto => "auto default system terminal no_color no-color",
+            Self::Always => "copper tide always",
+            Self::Never => "monochrome mono never no color",
+            Self::Contrast => "high contrast bright",
+        };
+        query.split_whitespace().all(|word| names.contains(word))
+    }
+
     pub(in crate::tui) fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
             Self::Always => "Copper Tide",
             Self::Never => "Monochrome",
+            Self::Contrast => "High contrast",
         }
     }
 }
@@ -64,13 +82,38 @@ impl LaunchColors {
     pub(in crate::tui) fn monochrome(self, saved: ColorMode) -> bool {
         match self.choice.unwrap_or(saved) {
             ColorMode::Auto => self.no_color,
-            ColorMode::Always => false,
+            ColorMode::Always | ColorMode::Contrast => false,
             ColorMode::Never => true,
+        }
+    }
+
+    pub(in crate::tui) fn finish(self, frame: &mut Frame, saved: ColorMode) {
+        if self.monochrome(saved) {
+            monochrome(frame);
+        } else if self.choice.unwrap_or(saved) == ColorMode::Contrast {
+            contrast::finish(frame);
         }
     }
 }
 
 impl AppState {
+    /// A picker preview is temporary. Never write it into preferences or
+    /// change layout, keyboard mode or the saved draft while filtering.
+    pub(in crate::tui) fn frame_colors(&self) -> ColorMode {
+        if let crate::tui::state::Overlay::Settings(menu) = &self.overlay {
+            if self.prompt_available() && !self.selection.active() {
+                if let Some(preview) = menu.theme_choice() {
+                    return preview;
+                }
+            }
+        }
+        self.view.colors
+    }
+
+    pub(in crate::tui) fn finish_colors(&self, frame: &mut Frame) {
+        self.colors.finish(frame, self.frame_colors());
+    }
+
     /// Only an explicit Mono choice requests Mini's text-only controls.
     /// NO_COLOR alone still preserves the normal shape and key labels.
     pub(in crate::tui) fn ascii_mini(&self) -> bool {
@@ -94,7 +137,10 @@ pub(in crate::tui) struct ColorOverride {
 
 impl ColorOverride {
     pub(in crate::tui) fn apply(&mut self, launch: LaunchColors, saved: ColorMode) {
-        if launch.choice.unwrap_or(saved) != ColorMode::Always {
+        if !matches!(
+            launch.choice.unwrap_or(saved),
+            ColorMode::Always | ColorMode::Contrast
+        ) {
             self.restore();
         } else if !self.forced && crossterm::style::Colored::ansi_color_disabled_memoized() {
             crossterm::style::force_color_output(true);
@@ -115,10 +161,7 @@ impl Drop for ColorOverride {
     }
 }
 
-pub(in crate::tui) fn finish(frame: &mut Frame, mono: bool) {
-    if !mono {
-        return;
-    }
+fn monochrome(frame: &mut Frame) {
     let theme = Theme::default();
     for cell in &mut frame.buffer_mut().content {
         let mut emphasis = cell.modifier;

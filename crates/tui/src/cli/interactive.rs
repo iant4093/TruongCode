@@ -173,7 +173,7 @@ impl MiniLayout {
 
 impl InteractiveArgs {
     pub(super) fn defer_logging(&self, level: Option<LogLevel>) -> bool {
-        self.agent.is_some() || (level.is_none() && (self.session.is_some() || self.resume))
+        self.agent.is_some() || level.is_none()
     }
 }
 
@@ -244,12 +244,7 @@ async fn launch_with_layout(
             args.resume,
             args.fork,
         )
-    }
-    .map_err(|error| match error {
-        // Storage errors can include the raw contents of a damaged row.
-        CliError::Storage(_) => super::session::history_unavailable(),
-        other => other,
-    })?;
+    }?;
     let review_draft = allow_draft && existing.is_none();
     let mode = args
         .mode
@@ -326,8 +321,13 @@ async fn launch_with_layout(
         }
         primary_agent(loaded.custom_agents.values(), requested)?;
     }
-    if deferred_log {
+    if deferred_log && log_level.is_some() {
         logging::init(log_level);
+    }
+    if args.agent.is_some() && args.session.is_none() && !args.resume {
+        // A fresh explicit agent skipped the earlier history check.
+        // Refuse an unsafe store before offering setup or starting MCP.
+        runtime_options.repository = super::session::existing_repository(&loaded.paths)?;
     }
     let launch = tui::onboarding::Launch {
         colors: options.colors,
@@ -341,6 +341,9 @@ async fn launch_with_layout(
     let Some(mut ready) = Box::pin(tui::onboarding::prepare(&loaded, id, launch)).await? else {
         return Ok(runtime::EXIT_CANCELLED);
     };
+    if log_level.is_none() {
+        logging::init(None);
+    }
     // Offer an unsent editor only on an ordinary new chat. Never queue
     // keys for a saved chat, a setup form or an automatic launch prompt.
     let compose = ready.terminal.is_none()

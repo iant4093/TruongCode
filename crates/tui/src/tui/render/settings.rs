@@ -93,6 +93,53 @@ fn content(area: Rect, menu: &Menu, view: TranscriptDisplay, theme: &Theme) -> V
         ));
         return lines;
     }
+    if let Some(choices) = menu.themes {
+        use crate::tui::theme::ColorMode;
+        if menu.matches.is_empty() {
+            lines.extend(render_text_block(
+                "No matching themes. Ctrl+U clears the search.",
+                width,
+                theme.muted_style(),
+                &[],
+            ));
+            return lines;
+        }
+        for (index, &item) in menu.matches.iter().enumerate() {
+            let Some(&mode) = ColorMode::THEMES.get(item) else {
+                continue;
+            };
+            let selected = index == menu.selected;
+            let marker = if selected { "› " } else { "  " };
+            let style = if selected {
+                theme.base().bg(theme.selection_bg)
+            } else {
+                theme.base()
+            };
+            let saved = if mode == view.colors {
+                "  · saved"
+            } else {
+                ""
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker, style.fg(theme.accent)),
+                Span::styled(mode.label(), style),
+                Span::styled(saved, style.fg(theme.secondary)),
+            ]));
+        }
+        let hint = if let Some(mode) = choices.launch {
+            format!(
+                "Launch override · {} stays active until you quit.",
+                mode.label()
+            )
+        } else if menu.theme_choice() == Some(ColorMode::Auto) {
+            format!("Auto follows NO_COLOR · {}", choices.automatic.label())
+        } else {
+            "Preview · Enter saves this theme. Esc cancels.".to_owned()
+        };
+        lines.push(Line::default());
+        lines.extend(render_text_block(&hint, width, theme.muted_style(), &[]));
+        return lines;
+    }
     let Some(choice) = menu.choice() else {
         lines.extend(render_text_block(
             "No matching settings. Ctrl+U clears the search.",
@@ -156,7 +203,9 @@ pub(super) fn draw(
         area.width.saturating_sub(2).min(68),
         (lines.len() as u16 + 2).min(area.height),
     );
-    let title = if menu.shortcuts.is_some() {
+    let title = if menu.themes.is_some() {
+        "Search themes".to_owned()
+    } else if menu.shortcuts.is_some() {
         "Keyboard shortcuts".to_owned()
     } else if menu.review.is_some() {
         "Reset one setting".to_owned()

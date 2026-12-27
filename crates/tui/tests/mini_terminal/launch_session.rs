@@ -220,3 +220,68 @@ args = ["-c", 'printf started > "$1"', "probe", {}]
         assert!(!root.path().join("state").exists());
     }
 }
+
+#[test]
+fn terminal_unreadable_assistant_content_is_private_during_open_and_fork() {
+    for mode in ["tui", "mini"] {
+        for fork in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (mut cmd, db, old) = saved(root, mode);
+            let sessions = db.list_sessions().unwrap();
+            let before = db.load_messages(old).unwrap();
+            let last = before.last().unwrap();
+            assert_eq!(last.role, Role::Assistant);
+            let paths = ConfigPaths::from_roots(
+                root.join("config"),
+                root.join("data"),
+                root.join("project"),
+            );
+            let conn = rusqlite::Connection::open(database_path(&paths)).unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE messages SET role='PRIVATE_ROLE' WHERE id=?1",
+                    [last.id.to_string()]
+                )
+                .unwrap(),
+                1
+            );
+            if mode == "mini" {
+                cmd.arg("--replay");
+            }
+            if fork {
+                cmd.args(["-s", &old.to_string(), "--fork"]);
+            } else {
+                cmd.arg("--continue");
+            }
+            let mut term = Pty::attach(cmd, false);
+            wait_for_export_exit(&mut term, 1);
+            let output = String::from_utf8_lossy(&term.bytes);
+            assert!(
+                Pty::primary(&term.bytes).contains("Cannot open local session history"),
+                "{output}"
+            );
+            for private in [
+                "PRIVATE_ROLE",
+                "messages.role",
+                "private_question",
+                "private_title",
+                "RECENT_REPLY",
+                &old.to_string(),
+                &*root.to_string_lossy(),
+            ] {
+                assert!(!output.contains(private), "{output}");
+            }
+            assert_eq!(db.list_sessions().unwrap(), sessions);
+            assert_eq!(
+                conn.execute(
+                    "UPDATE messages SET role='assistant' WHERE role='PRIVATE_ROLE'",
+                    []
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(db.load_messages(old).unwrap(), before);
+        }
+    }
+}

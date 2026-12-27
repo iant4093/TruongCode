@@ -587,6 +587,76 @@ fn motion_action_id_and_shortcut_navigate_the_private_transcript_in_both_layouts
 }
 
 #[test]
+fn builtin_help_shortcut_f1_search_uses_current_labels_without_editing_or_running_anything() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, id) = Pty::session_fixture(
+            dir,
+            "http://127.0.0.1:1",
+            &[mode],
+            Some("1"),
+            None,
+            None,
+            None,
+        );
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let profile = r#"{"prompt.skills":"f4","settings.open":"none","session.find":"none"}"#;
+        fs::write(&keys, profile).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"KEEP_HELP_DRAFT\x1bOP");
+        screen.wait(&mut term, &["keymap & commands"]);
+        term.send(b"/F5 or /skills");
+        screen.check(
+            &mut term,
+            &["Find help · F5 or /skills", "No matches"],
+            &["Insert a skill mention"],
+        );
+        term.send(b"\x15F4 or");
+        screen.check(
+            &mut term,
+            &[
+                "Find help · F4 or",
+                "Insert a skill mention · F4 or /skills filter",
+            ],
+            &["No matches", "F5 or /skills"],
+        );
+        term.send(b"\x15/find text");
+        screen.check(
+            &mut term,
+            &["Find messages in this chat · /find text"],
+            &["Ctrl+F or /find text"],
+        );
+        term.send(b"\x15/view");
+        screen.check(
+            &mut term,
+            &["Display and input · /settings [filter]"],
+            &["F3 or /settings"],
+        );
+        term.send(b"\x15/agent");
+        screen.check(&mut term, &["Switch the active primary agent"], &["(T98)"]);
+        term.send(b"\x1b");
+        screen.wait(&mut term, &["keymap & commands"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["KEEP_HELP_DRAFT"], &["keymap & commands"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        let primary = Pty::primary(&term.bytes);
+        for hidden in ["KEEP_HELP_DRAFT", "Find help", "Insert a skill mention"] {
+            assert!(!primary.contains(hidden));
+        }
+    }
+}
+
+#[test]
 fn hidden_diff_shortcut_guides_only_to_the_current_prompt_setting_in_both_layouts() {
     for mode in ["tui", "mini"] {
         for (profile, expected) in [

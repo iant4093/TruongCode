@@ -321,7 +321,7 @@ impl AppState {
             "queued-prompts" => "queue",
             "images" => "media",
             "problems" => "diagnostics",
-            "settings" => "view",
+            "settings" | "theme" | "themes" => "view",
             "thinking" | "effort" => "variants",
             "usage" => "status",
             "docs" => "help",
@@ -365,6 +365,11 @@ impl AppState {
         !value.is_empty() && path == Some(value)
     }
 
+    pub(super) fn theme_alias(&self, name: &str) -> bool {
+        (name.eq_ignore_ascii_case("theme") || name.eq_ignore_ascii_case("themes"))
+            && self.local_alias(name) == Some("view")
+    }
+
     pub(super) fn typed_navigation(&mut self) -> Option<Vec<Effect>> {
         let draft = self.composer.text();
         let body = draft.strip_prefix('/')?;
@@ -374,8 +379,12 @@ impl AppState {
         if body == name && self.overlay.is_completion() {
             return None;
         }
-        // Only the settings alias accepts a filter. The /view command and
-        // project-defined commands keep their existing argument semantics.
+        // These aliases accept a filter. Keep /view and project-defined
+        // commands on their own argument paths.
+        if self.theme_alias(name) {
+            self.typed_themes(args);
+            return Some(Vec::new());
+        }
         if name.eq_ignore_ascii_case("settings")
             && self.local_alias(name) == Some("view")
             && !args.trim().is_empty()

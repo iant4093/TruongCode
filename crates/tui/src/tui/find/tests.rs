@@ -359,6 +359,87 @@ fn count_occurrences_without_a_hit_allocation_per_character_or_timeline_duplicat
 }
 
 #[test]
+fn fence_heading_skips_the_language_before_prose_and_the_first_literal_code_token() {
+    for mini in [false, true] {
+        for wrap in [
+            crate::tui::display::DiffWrap::Column,
+            crate::tui::display::DiffWrap::Off,
+        ] {
+            let mut state = state();
+            state.mini_replay = mini.then_some(20);
+            state.view.diff_wrap = wrap;
+            let text =
+                "~~~typescript private.invalid\nconst x = 1\n~~~\n\nWe use typescript, **foo**bar.";
+            state.transcript.push(TranscriptEntry::Assistant {
+                message_id: Uuid::new_v4(),
+                text: text.into(),
+            });
+            assert_eq!(search(&state, false, "typescript", 70)[0].count, 1);
+            assert_eq!(search(&state, false, "foobar", 70)[0].count, 1);
+            assert!(search(&state, false, "private.invalid", 70).is_empty());
+            assert_eq!(
+                markdown::search_text(text, false)
+                    .matches("typescript")
+                    .count(),
+                2
+            );
+            state.view.markdown_source = true;
+            assert_eq!(search(&state, false, "typescript", 70)[0].count, 2);
+            assert_eq!(search(&state, false, "private.invalid", 70)[0].count, 1);
+            state.view.markdown_source = false;
+            state.transcript[0] = TranscriptEntry::Assistant {
+                message_id: Uuid::new_v4(),
+                text: "~~~typescript\ntypescript row\n~~~\n╭─ typescript".into(),
+            };
+            state.open_navigation(false, "typescript");
+            for width in [70, 30, 52] {
+                let frame = draw(&mut state, width, 24);
+                let visible = screen(&frame);
+                assert!(visible.contains("1/2"), "{visible}");
+                assert_eq!(marked(&frame, 3), "typescript");
+                let row = visible
+                    .lines()
+                    .position(|line| line.contains("typescript row"))
+                    .unwrap();
+                let highlighted: String = frame
+                    .content()
+                    .chunks(usize::from(width))
+                    .nth(row)
+                    .unwrap()
+                    .iter()
+                    .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
+                    .map(|cell| cell.symbol())
+                    .collect();
+                assert_eq!(highlighted, "typescript", "{visible}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fence_heading_never_reappears_in_clipped_summaries_or_unnamed_code() {
+    let mut state = state();
+    state.transcript.push(TranscriptEntry::Compaction {
+        summary: format!(
+            "~~~rust\nlet visible = 1;\n~~~\n~~~\nhello\n~~~\n{}PRIVATE_TAIL",
+            "context\n".repeat(16)
+        ),
+    });
+    draw(&mut state, 80, 25);
+    assert!(state.summary_preview(0));
+    for hidden in ["rust", "code", "PRIVATE_TAIL"] {
+        state.open_navigation(false, hidden);
+        let frame = draw(&mut state, 80, 25);
+        assert!(entries(&state).is_empty(), "{hidden}");
+        assert!(marked(&frame, 3).is_empty());
+    }
+    state.open_navigation(false, "visible");
+    let frame = draw(&mut state, 80, 25);
+    assert_eq!(marked(&frame, 3), "visible");
+    assert!(!screen(&frame).contains("PRIVATE_TAIL"));
+}
+
+#[test]
 fn styled_phrases_span_inline_styles_but_hidden_fence_metadata_stays_out_of_find() {
     let mut state = state();
     let filler = "prefix text\n".repeat(30);

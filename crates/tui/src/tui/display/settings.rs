@@ -4,7 +4,7 @@ use std::fmt;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::{AppState, Overlay, Setting, TranscriptDisplay};
+use super::{AppState, ColorMode, Overlay, Setting, TranscriptDisplay};
 use crate::tui::{
     keymap::{editor::Editor, Action},
     palette::unsafe_character,
@@ -252,6 +252,7 @@ impl TranscriptDisplay {
 
 #[derive(Clone, PartialEq)]
 pub struct Menu {
+    pub(in crate::tui) themes: Option<Themes>,
     anchor: usize,
     search: bool,
     pub(in crate::tui) labels: Labels,
@@ -263,6 +264,12 @@ pub struct Menu {
     pub(in crate::tui) shortcuts: Option<Box<Editor>>,
     pub(in crate::tui) key_screen: Option<Size>,
     pub(in crate::tui) review: Option<(Setting, TranscriptDisplay)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct Themes {
+    pub(in crate::tui) launch: Option<ColorMode>,
+    pub(in crate::tui) automatic: ColorMode,
 }
 
 impl fmt::Debug for Menu {
@@ -282,6 +289,7 @@ impl Menu {
         Self {
             anchor,
             search,
+            themes: None,
             labels: Labels::new(state),
             query: String::new(),
             matches: (0..Setting::ALL.len()).collect(),
@@ -295,6 +303,10 @@ impl Menu {
     }
 
     pub(in crate::tui) fn interrupt_keys(&mut self) {
+        if self.themes.is_some() {
+            self.key_screen = None;
+            self.visible = false;
+        }
         if let Some(editor) = &mut self.shortcuts {
             editor.interrupt();
             self.key_screen = None;
@@ -308,8 +320,19 @@ impl Menu {
         }
     }
 
+    pub(in crate::tui) fn theme_choice(&self) -> Option<ColorMode> {
+        self.themes?;
+        if self.invalid {
+            return None;
+        }
+        self.matches
+            .get(self.selected)
+            .and_then(|&index| ColorMode::THEMES.get(index))
+            .copied()
+    }
+
     pub(in crate::tui) fn choice(&self) -> Option<Setting> {
-        if self.invalid || self.shortcuts.is_some() {
+        if self.themes.is_some() || self.invalid || self.shortcuts.is_some() {
             return None;
         }
         self.matches
@@ -348,7 +371,7 @@ impl Menu {
     }
 
     pub(in crate::tui) fn refresh(&mut self, labels: Labels) {
-        if self.labels != labels {
+        if self.themes.is_none() && self.labels != labels {
             self.labels = labels;
             if self.review.is_none() && self.shortcuts.is_none() && !self.invalid {
                 let choice = self.choice();
@@ -366,6 +389,15 @@ impl Menu {
 
     fn rank(&mut self) {
         let query = self.query.trim().to_lowercase();
+        if self.themes.is_some() {
+            self.matches = ColorMode::THEMES
+                .iter()
+                .enumerate()
+                .filter_map(|(index, c)| c.matches(&query).then_some(index))
+                .collect();
+            self.selected = if query.is_empty() { self.anchor } else { 0 };
+            return;
+        }
         let mut ranked: Vec<_> = Setting::ALL
             .iter()
             .enumerate()
@@ -382,6 +414,48 @@ impl Menu {
 }
 
 impl AppState {
+    pub(in crate::tui) fn open_themes(&mut self, query: &str) {
+        self.reset_interrupt();
+        let selected = ColorMode::THEMES
+            .iter()
+            .position(|&c| c == self.view.colors)
+            .unwrap_or_default();
+        let mut menu = Menu::new(selected, true, self);
+        let mut automatic = self.colors;
+        automatic.choice = None;
+        menu.themes = Some(Themes {
+            launch: self.colors.choice,
+            automatic: if automatic.monochrome(ColorMode::Auto) {
+                ColorMode::Never
+            } else {
+                ColorMode::Always
+            },
+        });
+        menu.edit(Some(query.trim()));
+        self.overlay = Overlay::Settings(Box::new(menu));
+        self.suppress_repeat = true;
+    }
+
+    pub(in crate::tui) fn typed_themes(&mut self, query: &str) {
+        self.suppress_repeat = true;
+        if !valid(query)
+            || self.composer.has_recall_draft()
+            || self.composer.cursor() != self.composer.chars().len()
+            || self.composer.selection().is_some()
+            || self.has_files()
+            || self.composer.chars().iter().any(|c| c.is_control())
+        {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Draft kept. Use Switch theme in Commands.",
+            );
+            self.refresh_completion_overlay();
+            return;
+        }
+        self.composer.clear();
+        self.open_themes(query);
+    }
+
     pub(in crate::tui) fn typed_settings(&mut self, query: &str) {
         self.suppress_repeat = true;
         if !valid(query)
@@ -411,6 +485,7 @@ impl AppState {
     }
 
     pub(in crate::tui) fn settings_key(&mut self, key: KeyEvent) -> bool {
+        let available = self.prompt_available() && !self.selection.active();
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
         let plain = key.modifiers.is_empty();
         let press = key.kind == KeyEventKind::Press;
@@ -458,7 +533,7 @@ impl AppState {
         if menu.shortcuts.is_some() {
             return true;
         }
-        if shortcuts && menu.review.is_none() {
+        if shortcuts && menu.review.is_none() && menu.themes.is_none() {
             menu.shortcuts = Some(Box::new(Editor::new(
                 &self.keymap,
                 self.view,
@@ -476,7 +551,17 @@ impl AppState {
         }
         let escape = press && plain && key.code == KeyCode::Esc;
         let enter = press && plain && key.code == KeyCode::Enter;
-        if let Some((setting, before)) = menu.review {
+        if menu.themes.is_some() && (escape || enter) {
+            self.suppress_repeat = true;
+            if escape {
+                self.close_overlay();
+            } else if available && menu.visible && menu.key_screen.is_some() {
+                if let Some(color) = menu.theme_choice() {
+                    self.view.colors = color;
+                    self.close_overlay();
+                }
+            }
+        } else if let Some((setting, before)) = menu.review {
             let confirm =
                 enter && menu.visible && before == self.view && menu.choice() == Some(setting);
             if escape || confirm {
@@ -514,11 +599,13 @@ impl AppState {
             && menu.visible
             && matches!(key.code, KeyCode::Left | KeyCode::Right)
         {
-            if let Some(setting) = menu.choice() {
+            if menu.themes.is_some() {
+                menu.navigate(if key.code == KeyCode::Left { -1 } else { 1 });
+            } else if let Some(setting) = menu.choice() {
                 menu.visible = false;
                 self.change_view(setting, key.code == KeyCode::Left);
             }
-        } else if reset && press && menu.visible {
+        } else if reset && press && menu.visible && menu.themes.is_none() {
             menu.review = menu.choice().map(|choice| (choice, self.view));
             menu.visible = false;
         } else if ctrl && matches!(key.code, KeyCode::Char('u' | 'U')) {

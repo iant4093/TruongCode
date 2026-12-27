@@ -27,6 +27,8 @@
 
 #[path = "cli_continue/foreground_wait.rs"]
 mod foreground_wait;
+#[path = "cli_continue/history.rs"]
+mod history;
 #[cfg(unix)]
 #[path = "cli_continue/interrupt_ownership.rs"]
 mod interrupt_ownership;
@@ -1978,6 +1980,54 @@ async fn run_selection_rejects_bad_models_and_missing_sources_without_creating_a
     assert!(!log.contains(TEST_API_KEY));
     assert!(!env.data_home.join("opencode-rs").exists());
     assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn fresh_run_refuses_a_linked_profile_before_provider_or_tool_startup() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "linked", "unused")).await;
+    env.write_models(server.base_url());
+    #[cfg(unix)]
+    let marker = install_startup_marker(&env);
+    let db = env.db_path();
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let source = env.root.path().join("private-source.db");
+    SqliteRepository::open(&source).unwrap();
+    std::fs::hard_link(&source, &db).unwrap();
+    let contents = std::fs::read(&source).unwrap();
+    for options in [&[][..], &["--agent", "build"]] {
+        for format in ["text", "opencode"] {
+            let args = [&["run", "private-prompt", "--format", format][..], options].concat();
+            let output = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+            assert_exit(&output, 1, "linked local history");
+            let detail = match format {
+                "opencode" => {
+                    assert!(output.stderr.is_empty());
+                    let event: Value = serde_json::from_slice(&output.stdout).unwrap();
+                    assert_eq!(
+                        event["error"]["message"],
+                        "The local session database is unavailable."
+                    );
+                    assert_eq!(event["sessionID"], "");
+                    stdout_of(&output)
+                }
+                _ => {
+                    assert!(output.stdout.is_empty());
+                    stderr_of(&output)
+                }
+            };
+            for private in ["private", TEST_API_KEY, &*env.root.path().to_string_lossy()] {
+                assert!(!detail.contains(private), "{detail}");
+            }
+            assert_eq!(server.request_count(), 0);
+            #[cfg(unix)]
+            assert!(!marker.exists());
+            assert!(!env.state_home.join("opencode-rs").exists());
+            assert_eq!(std::fs::read(&source).unwrap(), contents);
+        }
+    }
     server.shutdown().await;
 }
 

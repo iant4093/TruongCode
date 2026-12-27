@@ -130,6 +130,8 @@ mod support;
 mod tab_activity;
 #[path = "mini_terminal/table_gap.rs"]
 mod table_gap;
+#[path = "mini_terminal/themes.rs"]
+mod themes;
 #[path = "mini_terminal/tool_replay.rs"]
 mod tool_replay;
 #[path = "mini_terminal/ttfd.rs"]
@@ -5293,6 +5295,19 @@ fn terminal_color_policy_applies_to_real_fullscreen_and_native_frames() {
     for (mut flags, env, saved, expected) in [
         (vec!["tui"], Some("1"), None, false),
         (vec!["tui", "--color"], Some("1"), Some("never"), true),
+        (
+            vec!["tui", "--color=contrast"],
+            Some("1"),
+            Some("never"),
+            true,
+        ),
+        (vec!["mini"], Some("1"), Some("contrast"), true),
+        (
+            vec!["mini", "--color=auto"],
+            Some("1"),
+            Some("contrast"),
+            false,
+        ),
         (vec!["--no-color"], None, Some("always"), false),
         (vec!["mini"], None, Some("never"), false),
         (vec!["mini", "--scrollback", "--mono"], None, None, false),

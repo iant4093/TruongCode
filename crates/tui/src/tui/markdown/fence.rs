@@ -27,7 +27,9 @@ pub(super) fn render(
             Style::new().fg(theme.secondary),
         ));
     }
-    let mut out = vec![Line::from(header)];
+    // Tag this decoration for Find just as tables tag their own borders.
+    // The same label in the first code row must remain a distinct hit.
+    let mut out = vec![Line::from(header).left_aligned()];
     let gutter = Span::styled(bar, theme.muted_style());
     let available = width - gutter.width();
     for line in highlight_code_lines(code, language, theme) {

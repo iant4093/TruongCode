@@ -1447,6 +1447,87 @@ describe('provider retry progress', () => {
   const retry = { type: 'provider_retry', session_id: SESSION_ID, message_id: MESSAGE_ID,
     attempt: 2, delay_ms: 2300, status: 429 } as const;
 
+  it('does not attach retries to drafts, replacement sessions, workers, malformed ids or retired runs', () => {
+    const active = beginOptimisticTurn(baseState(), 'please help', NOW);
+    const nil = '00000000-0000-0000-0000-000000000000';
+    const draft = beginOptimisticTurn(stateFromSnapshot(snapshot({ session: null })), 'Draft', NOW);
+    expect(apply(draft, retry)).toBe(draft);
+    expect(draft.activeSessionId).toBeNull();
+    for (const board of [
+      { ...active, workspacePath: '' },
+      { ...active, activeSession: null },
+      { ...active, activeSession: session({ parent_id: SESSION_ID_2 }) },
+      { ...active, activeSession: session({ id: SESSION_ID_2 }) },
+      { ...active, sessions: [session({ created_at: NOW })] },
+      { ...active, activeSessionId: nil, activeSession: session({ id: nil }), runningSessionIds: [nil] },
+      { ...active, runningSessionIds: [SESSION_ID_2] },
+    ]) {
+      expect(apply(board, { ...retry, session_id: board.activeSessionId! })).toBe(board);
+    }
+    for (const invalid of [
+      ...[nil, '', MESSAGE_ID.toUpperCase(), 'private'].map(message_id => ({ ...retry, message_id })),
+      ...[0, -1, 0.2, 2 ** 32, NaN, Infinity].map(attempt => ({ ...retry, attempt })),
+      ...[-1, Number.MAX_SAFE_INTEGER + 1, NaN].map(delay_ms => ({ ...retry, delay_ms })),
+      ...[0, 99, 500.5, 600].map(status => ({ ...retry, status })),
+    ]) expect(apply(active, invalid)).toBe(active);
+  });
+
+  it('rejects committed output, running tools, saved requests and steps including old non-tail receipts', () => {
+    const active = beginOptimisticTurn(baseState(), 'request', NOW);
+    const running = apply(active, started('call', 'read', {}));
+    const completedTool = apply(running, completed('call', 'read', 'private'));
+    const first = apply(active, stepFinished(1));
+    const second = apply(first, stepFinished(2, USAGE, 0.1, MESSAGE_ID_2));
+    const saved = stateFromSnapshot(snapshot({
+      busy: true, running_session_id: SESSION_ID, messages: [
+        userMessage(MESSAGE_ID, 'Private prompt'),
+        assistantMessage(MESSAGE_ID_2, [textPart('Private reply')]),
+      ],
+    }));
+    const restored = { ...active, contextHistory: { ...active.contextHistory, restored: new Set([MESSAGE_ID]) } };
+    for (const board of [
+      apply(active, textDelta('visible')), apply(active, reasoningDelta('thinking')), running,
+      completedTool, first, second, saved, restored,
+    ]) expect(apply(board, retry)).toBe(board);
+    for (const board of [saved, running]) {
+      expect(apply(board, { ...retry, message_id: MESSAGE_ID_2 })).toBe(board);
+    }
+    expect(streamingLabel(running)).toBe('Running read…');
+    expect(apply(first, { ...retry, message_id: MESSAGE_ID_2 }).retryStatus).toContain('Retry 2');
+  });
+
+  it('binds retry and tool-input transitions to the same live step without rolling back the attempt', () => {
+    const active = beginOptimisticTurn(baseState(), 'run', NOW);
+    const tick = { type: 'tool_input_progress', session_id: SESSION_ID, message_id: MESSAGE_ID,
+      pending_calls: 1, argument_bytes: 27 } as const;
+    const shown = apply(active, retry);
+    expect(apply(shown, { ...retry, attempt: 1 })).toBe(shown);
+    expect(apply(shown, { ...retry, message_id: MESSAGE_ID_2 })).toBe(shown);
+    expect(apply(shown, { ...tick, message_id: MESSAGE_ID_2 })).toBe(shown);
+    const next = apply(shown, { ...retry, attempt: 3, status: 503 });
+    expect(next.retryStatus).toContain('Retry 3');
+    const preparing = apply(next, tick);
+    expect(preparing.retryOwner).toBeUndefined();
+    expect(apply(preparing, { ...retry, message_id: MESSAGE_ID_2 })).toBe(preparing);
+    expect(streamingLabel(preparing)).toBe('Preparing tool call · 27 B');
+    const resumed = apply(preparing, { ...retry, attempt: 4 });
+    expect(resumed.retryStatus).toContain('Retry 4');
+    expect(resumed.toolInput).toBeNull();
+    const settled = apply(resumed, stepFinished(1));
+    expect(settled.retryOwner).toBeUndefined();
+    const further = apply(settled, { ...retry, message_id: MESSAGE_ID_2, attempt: 1 });
+    expect(further.retryStatus).toContain('Retry 1');
+    expect(apply(further, stepFinished(1))).toBe(further);
+    expect(apply(further, retry)).toBe(further);
+    const background = { ...further, runningSessionIds: [SESSION_ID, SESSION_ID_2] };
+    const othersFinished = apply(background, {
+      type: 'turn_finished', session_id: SESSION_ID_2, steps: 1, reason: 'completed',
+    });
+    expect(othersFinished.retryOwner).toBe(further.retryOwner);
+    expect(othersFinished.retryStatus).toBe(further.retryStatus);
+    expect(apply(othersFinished, finished('completed')).retryOwner).toBeUndefined();
+  });
+
   it('shows a scoped wait with no fabricated transcript entry and clears it on response', () => {
     const idle = baseState();
     expect(apply(idle, retry)).toBe(idle);

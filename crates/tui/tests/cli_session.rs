@@ -1158,6 +1158,130 @@ fn new_id(result: Output, json: bool) -> Uuid {
     id
 }
 
+fn refuse_session_creation(lab: &Lab) {
+    for args in [
+        &["session", "new", "--title", "private title"][..],
+        &["session", "create", "--json"],
+    ] {
+        let output = lab.offline(args);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(text.contains("Cannot open local session history"), "{text}");
+        assert!(!text.contains("private") && !text.contains(&*lab.root.path().to_string_lossy()));
+        assert!(!lab.root.path().join("state").exists());
+    }
+}
+
+#[test]
+fn session_new_preserves_unrelated_linked_malformed_and_detached_history() {
+    for kind in ["foreign", "linked", "damaged", "-wal", "-shm", "-journal"] {
+        let lab = Lab::new();
+        std::fs::write(
+            &lab.paths.project_config,
+            "default_model = \"claude-sonnet-5-5\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&lab.paths.data_dir).unwrap();
+        let path = database_path(&lab.paths);
+        let file = match kind {
+            "foreign" => {
+                rusqlite::Connection::open(&path).unwrap().execute_batch(
+                    "CREATE TABLE private_data(content TEXT); INSERT INTO private_data VALUES ('private text');"
+                ).unwrap();
+                path
+            }
+            "linked" => {
+                let original = lab.root.path().join("private.db");
+                SqliteRepository::open(&original).unwrap();
+                std::fs::hard_link(&original, &path).unwrap();
+                path
+            }
+            _ => {
+                let file = if kind == "damaged" {
+                    path
+                } else {
+                    path.with_file_name(format!("opencode.db{kind}"))
+                };
+                std::fs::write(&file, b"private data").unwrap();
+                file
+            }
+        };
+        let before = std::fs::read(&file).unwrap();
+        refuse_session_creation(&lab);
+        assert_eq!(std::fs::read(&file).unwrap(), before, "{kind}");
+        assert_eq!(std::fs::read_dir(&lab.paths.data_dir).unwrap().count(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_new_rejects_a_redirected_profile_even_when_the_database_is_absent() {
+    let lab = Lab::new();
+    std::fs::write(
+        &lab.paths.project_config,
+        "default_model = \"claude-sonnet-5-5\"\n",
+    )
+    .unwrap();
+    let destination = lab.root.path().join("private directory");
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::create_dir_all(lab.paths.data_dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&destination, &lab.paths.data_dir).unwrap();
+    refuse_session_creation(&lab);
+    assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
+}
+
+#[test]
+fn session_new_recognizes_the_original_native_schema_without_runtime_tables() {
+    let lab = Lab::new();
+    std::fs::write(&lab.paths.project_config, "").unwrap();
+    std::fs::create_dir_all(&lab.paths.data_dir).unwrap();
+    let db = database_path(&lab.paths);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(opencode_storage::migrations::MIGRATION_001_INIT.sql)
+        .unwrap();
+    let id = new_id(
+        lab.offline(&["session", "create", "-m", "gpt-6.2-sol#high"]),
+        false,
+    );
+    let repo = SqliteRepository::open_existing(&db).unwrap().unwrap();
+    let row = repo.get_session(id).unwrap().unwrap();
+    assert_eq!(row.model_id, "gpt-6.2-sol");
+    assert_eq!(
+        repo.session_effort(&row, "build", &row.model_id).unwrap(),
+        Some(Some(opencode_core::provider::ReasoningEffort::High))
+    );
+}
+
+#[test]
+fn session_new_sees_live_wal_and_keeps_the_existing_chat() {
+    let lab = Lab::new();
+    std::fs::write(
+        &lab.paths.project_config,
+        "default_model = \"claude-sonnet-5-5\"\n",
+    )
+    .unwrap();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let original = seed(&repo, &normalize_path(&lab.paths.workspace_root), None);
+    let before = repo.get_session(original).unwrap().unwrap();
+    assert!(
+        std::fs::metadata(lab.paths.data_dir.join("opencode.db-wal"))
+            .unwrap()
+            .len()
+            > 32
+    );
+    let created = new_id(lab.offline(&["session", "new", "--json"]), true);
+    assert_ne!(created, original);
+    assert_eq!(repo.get_session(original).unwrap(), Some(before));
+    assert_eq!(
+        repo.get_session(created).unwrap().unwrap().title,
+        "New session"
+    );
+    assert_eq!(repo.list_sessions().unwrap().len(), 2);
+    assert!(!lab.root.path().join("state").exists());
+}
+
 #[test]
 fn session_new_creates_only_fresh_visible_primary_ids_and_survives_empty_chat_cleanup() {
     use opencode_core::AgentMode;

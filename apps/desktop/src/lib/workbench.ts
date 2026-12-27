@@ -96,6 +96,7 @@ export interface WorkbenchState extends TodoView {
   cancelling: boolean;
   /** Pre-stream backoff for the displayed session, never a transcript entry. */
   retryStatus: string | null;
+  retryOwner?: { messageId: string; attempt: number };
   /** Transient preparation only. Never append provisional calls to the ledger. */
   toolInput?: { messageId: string; label: string } | null;
   /**
@@ -217,7 +218,7 @@ export function initialState(): WorkbenchState {
     reasoningVariants: [],
     busy: false,
     cancelling: false,
-    retryStatus: null,
+    retryStatus: null, retryOwner: undefined,
     toolInput: null,
     runningSessionId: null,
     runningSessionIds: [],
@@ -331,7 +332,7 @@ function ensureStreamingTurn(
       busy: true,
       steering: state.steering === undefined || state.busy ? state.steering : { kind: 'recover' },
       cancelling: false,
-      retryStatus: null,
+      retryStatus: null, retryOwner: undefined,
       toolInput: null,
     },
     turnId,
@@ -668,7 +669,7 @@ function beginRequest(
     pendingEstimate: undefined,
     steering: state.steering === undefined ? undefined : { kind: origin === 'optimistic' ? 'sending' : 'recover' },
     cancelling: false,
-    retryStatus: null,
+    retryStatus: null, retryOwner: undefined,
     toolInput: null,
     runningSessionIds,
     runningSessionId: state.activeSessionId ?? legacyRunningId(runningSessionIds, null, false),
@@ -692,7 +693,7 @@ export function rollbackOptimisticTurn(state: WorkbenchState, turnId: string): W
     pendingEstimate: undefined,
     steering: state.steering === undefined ? undefined : null,
     cancelling: false,
-    retryStatus: null,
+    retryStatus: null, retryOwner: undefined,
     toolInput: null,
     runningSessionIds,
     runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, false),
@@ -1017,7 +1018,7 @@ export function stateFromSnapshot(
     reasoningVariants: snapshot.reasoning_variants ?? [],
     busy: snapshot.busy,
     cancelling: false,
-    retryStatus: null,
+    retryStatus: null, retryOwner: undefined,
     toolInput: null,
     runningSessionId,
     runningSessionIds,
@@ -1122,7 +1123,7 @@ export function stateFromSessionDetail(
     reasoningVariants: detail.reasoning_variants ?? [],
     busy,
     cancelling: false,
-    retryStatus: null,
+    retryStatus: null, retryOwner: undefined,
     toolInput: null,
     runningSessionId,
     runningSessionIds,
@@ -1344,7 +1345,7 @@ function applyErrorEvent(
   next = addNotice(next, activeTurnId(next), kind, event.message, { alert: event.fatal });
   return {
     ...next,
-    retryStatus: null,
+    retryStatus: null, retryOwner: undefined,
     toolInput: null,
     announcement: `${event.fatal ? 'Error' : 'Warning'}: ${event.message}`,
   };
@@ -1375,7 +1376,7 @@ function applyTurnFinished(
     busy: false,
     steering: state.steering === undefined ? undefined : null,
     cancelling: false,
-    retryStatus: null,
+    retryStatus: null, retryOwner: undefined,
     toolInput: null,
     runningSessionIds,
     runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, false),
@@ -1446,6 +1447,7 @@ function applyBackgroundTurnFinished(
     busy: activeStillRunning,
     cancelling: activeStillRunning ? state.cancelling : false,
     retryStatus: activeStillRunning ? state.retryStatus : null,
+    retryOwner: activeStillRunning ? state.retryOwner : undefined,
     toolInput: activeStillRunning ? state.toolInput : null,
     runningSessionIds,
     runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, activeStillRunning),
@@ -1522,7 +1524,7 @@ function applySteerInjected(
   };
 }
 
-function acceptsEstimate(state: WorkbenchState, session: string, message: string) {
+function openPrimaryStep(state: WorkbenchState, session: string, message: string) {
   const owner = state.activeSession;
   const { restored, recent, entries } = state.contextHistory;
   return state.busy && !state.cancelling && !!state.workspacePath && owner?.id === session &&
@@ -1531,6 +1533,27 @@ function acceptsEstimate(state: WorkbenchState, session: string, message: string
     !state.sessions.some((row) => row.id === session && (row.parent_id !== null || row.created_at !== owner.created_at)) &&
     !restored?.has(message) && recent?.message !== message &&
     !entries.some((entry) => entry.estimate?.message === message || (entry.kind === 'step' && entry.message === message));
+}
+
+function progressId(id: string): boolean {
+  return typeof id === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id) &&
+    id !== '00000000-0000-0000-0000-000000000000';
+}
+
+// A provider can retry only before its first generated chunk. A restored
+// turn can have text or tools even if it has no usage or step metadata.
+function acceptsRetry(state: WorkbenchState, event: Extract<AgentEvent, { type: 'provider_retry' }>) {
+  const { session_id: session, message_id: id, attempt, delay_ms: delay, status } = event;
+  if (!progressId(session) || !progressId(id) || !Number.isSafeInteger(attempt) || attempt < 1 ||
+      attempt > 0xffff_ffff || !Number.isSafeInteger(delay) || delay < 0 ||
+      (status !== null && (!Number.isInteger(status) || status < 100 || status > 599)) ||
+      (state.toolInput && state.toolInput.messageId !== id) ||
+      (state.retryOwner && (state.retryOwner.messageId !== id || attempt < state.retryOwner.attempt)) ||
+      !openPrimaryStep(state, session, id)) return false;
+  return !state.turns.some(turn => turn.request?.id === id ||
+    turn.blocks.some(block => block.kind !== 'compaction' && block.messageId === id) ||
+    turn.tools.some(tool => tool.messageId === id ||
+      (turn.id === state.streamingTurnId && tool.status === 'running')));
 }
 
 /** The app can hold a count-only event until its neighbouring step without
@@ -1575,7 +1598,7 @@ export function applyAgentEvent(
     case 'context_estimated': {
       const safe = checkedEstimate(event);
       if (!safe || pending?.event.message_id === safe.message_id ||
-          !acceptsEstimate(state, safe.session_id, safe.message_id)) return state;
+          !openPrimaryStep(state, safe.session_id, safe.message_id)) return state;
       return { ...state, pendingEstimate: {
         event: safe, workspace: state.workspacePath, created: state.activeSession!.created_at,
         turn: state.streamingTurnId,
@@ -1623,8 +1646,7 @@ export function applyAgentEvent(
     // A count can never attach an empty draft to a thread or revive a
     // persisted response. A late clear belongs to its own message only.
     if (state.activeSessionId !== sessionId || !state.busy ||
-        typeof id !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id) ||
-        id === '00000000-0000-0000-0000-000000000000' ||
+        !progressId(id) || (state.retryOwner && state.retryOwner.messageId !== id) ||
         !Number.isSafeInteger(calls) || calls < 0 || calls > 0xffff_ffff ||
         !Number.isSafeInteger(bytes) || bytes < 0 || (calls === 0 && bytes !== 0) ||
         (state.toolInput && state.toolInput.messageId !== id)) return state;
@@ -1635,27 +1657,25 @@ export function applyAgentEvent(
     const label = action + size;
     if (state.toolInput?.label === label) return state;
     return {
-      ...state, toolInput: { messageId: id, label }, retryStatus: null,
+      ...state, toolInput: { messageId: id, label }, retryStatus: null, retryOwner: undefined,
       announcement: state.announcement === state.retryStatus ? '' : state.announcement,
     };
   }
   if (event.type === 'provider_retry') {
-    if (!state.busy || state.cancelling || !Number.isSafeInteger(event.attempt) || event.attempt < 1 ||
-        !Number.isSafeInteger(event.delay_ms) || event.delay_ms < 0 ||
-        (event.status !== null && (!Number.isInteger(event.status) || event.status < 100 || event.status > 599))) {
-      return state;
-    }
+    if (!acceptsRetry(state, event)) return state;
     const delay = event.delay_ms;
     const wait = delay >= 1000 ? ' after ' + (delay / 1000).toFixed(1) + ' s'
       : delay > 0 ? ' after ' + delay + ' ms' : '';
     const reason = event.status === null ? 'network' : 'HTTP ' + event.status;
     const label = 'Retry ' + event.attempt + wait + ' · ' + reason;
-    return { ...scoped, retryStatus: label, toolInput: null, announcement: label };
+    const retryOwner = { messageId: event.message_id, attempt: event.attempt };
+    return { ...state, retryStatus: label, retryOwner, toolInput: null, announcement: label };
   }
+  if (event.type === 'step_finished' && reportedStep(scoped.contextHistory, event.message_id, event.step)) return scoped;
   if ((scoped.retryStatus || scoped.toolInput) &&
       (event.type === 'text_delta' || event.type === 'reasoning_delta' || event.type === 'tool_call_started' ||
        event.type === 'step_finished' || event.type === 'context_compacted' || event.type === 'steer_injected')) {
-    scoped = { ...scoped, retryStatus: null, toolInput: null,
+    scoped = { ...scoped, retryStatus: null, retryOwner: undefined, toolInput: null,
       announcement: scoped.announcement === scoped.retryStatus ? '' : scoped.announcement };
   }
 
@@ -1735,10 +1755,9 @@ export function applyAgentEvent(
       if (!acceptsStreamingEvents(scoped)) {
         return scoped;
       }
-      if (reportedStep(scoped.contextHistory, event.message_id, event.step)) return scoped;
       const estimate = pending && pending.workspace === scoped.workspacePath &&
         pending.created === scoped.activeSession?.created_at && (!pending.turn || pending.turn === scoped.streamingTurnId) &&
-        acceptsEstimate(scoped, event.session_id, event.message_id) ? matchedEstimate(pending, event) : undefined;
+        openPrimaryStep(scoped, event.session_id, event.message_id) ? matchedEstimate(pending, event) : undefined;
       const ensured = ensureStreamingTurn({
         ...scoped,
         contextHistory: {

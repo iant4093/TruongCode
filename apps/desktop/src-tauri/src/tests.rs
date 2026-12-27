@@ -7633,6 +7633,30 @@ fn mcp_header(raw: &toml::Table, server: &str, header: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[test]
+fn settings_commands_do_not_embed_runtime_startup_in_every_mcp_future() {
+    // Inspect the actual async entry points without starting any services.
+    fn bytes<F: std::future::Future>(_: impl FnOnce(&'static AppRuntime) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+    let sizes = [
+        (
+            "add",
+            bytes(|app| {
+                app.upsert_mcp_server(mcp_http_input("local", "http://127.0.0.1", &[], None, true))
+            }),
+        ),
+        ("delete", bytes(|app| app.delete_mcp_server("local"))),
+        (
+            "toggle",
+            bytes(|app| app.set_mcp_server_enabled("local", false)),
+        ),
+    ];
+    for (name, size) in sizes {
+        assert!(size < 8192, "MCP {name} future is {size} bytes: {sizes:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_server_management_persists_secrets_preserves_state_and_applies_live() {
     let provider = MockProvider::start(vec![ScriptedTurn::delayed(

@@ -57,6 +57,7 @@ use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
+mod inspection;
 mod rewind;
 pub use rewind::{turn_undo_too_large, RewindAction, RewindPreview, TurnRedo};
 mod rewind_io;
@@ -79,13 +80,15 @@ struct Inner {
     workspace_root: PathBuf,
     /// Canonical workspace root used for containment checks and Git commands.
     canonical_workspace_root: PathBuf,
-    /// Identity used only by checked multi-record rewinds.
+    /// Directory identity used by checked restores and multi-record rewinds.
     rewind_root: Option<rewind_io::Identity>,
     /// Workspace root handed to Git (`canonical_workspace_root` without a
     /// Windows verbatim `\\?\` prefix, which external Git builds reject).
     git_work_tree: PathBuf,
     /// SQLite database holding snapshot rows.
     db_path: PathBuf,
+    /// Pin the native file if it exists. A manager may predate its profile.
+    history_file: std::sync::OnceLock<(u64, u64)>,
     /// Bare Git directory hidden under the injected state root.
     git_dir: PathBuf,
     /// Serializes Git invocations and database access within this manager.
@@ -165,6 +168,16 @@ struct RestoreTarget {
     entry: Option<TreeEntry>,
 }
 
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    crate::repository::approvals::readonly::entry(path, false)
+        .ok()
+        .flatten()
+        .map(|(id, _)| id)
+}
+
+// A live undo installs staged files only while its owner is still current.
+pub(crate) type Install<'a> = dyn FnMut() -> Result<(), SnapshotError> + 'a;
+
 impl GitSnapshotManager {
     /// Create a manager for `workspace_root` using explicit state and database
     /// paths (intended for dependency injection in tests and embedding).
@@ -199,6 +212,10 @@ impl GitSnapshotManager {
             .join("snapshots")
             .join(workspace_hash(&canonical_workspace_root));
         let git_work_tree = strip_verbatim_prefix(&canonical_workspace_root);
+        let history_file = std::sync::OnceLock::new();
+        if let Some(id) = file_identity(&db_path) {
+            let _ = history_file.set(id);
+        }
         Ok(Self {
             inner: Arc::new(Inner {
                 workspace_root,
@@ -207,6 +224,7 @@ impl GitSnapshotManager {
                     .ok(),
                 canonical_workspace_root,
                 git_work_tree,
+                history_file,
                 db_path,
                 git_dir,
                 git_lock: Mutex::new(()),
@@ -245,20 +263,38 @@ impl GitSnapshotManager {
         &self.inner.db_path
     }
 
-    /// T30: bounded, read-only session review.
-    ///
-    /// Compares the session's earliest snapshot tree (its pre-first-edit
-    /// baseline) with the current workspace for the union of every path the
-    /// session's snapshots recorded. Runs on a blocking worker and serializes
-    /// on the same lock as snapshots/restores so a review never races a
-    /// snapshot write; it never writes the workspace, the hidden index or the
-    /// user's `.git` (only a temporary index file is created and removed).
-    pub async fn review_session(
-        &self,
-        session_id: Uuid,
-    ) -> Result<crate::review::SessionReview, SnapshotError> {
-        let manager = self.clone();
-        run_blocking(move || manager.inner.review_blocking(session_id)).await
+    /// The live history must still point at the manager's original file,
+    /// even when a replacement has the same basename and session UUIDs.
+    pub(crate) fn history_attached(&self, db: &Connection) -> bool {
+        let Some(id) = file_identity(&self.inner.db_path) else {
+            return false;
+        };
+        self.inner.verify_root().is_ok()
+            && db.path().and_then(|path| file_identity(Path::new(path))) == Some(id)
+            && *self.inner.history_file.get_or_init(|| id) == id
+    }
+
+    pub(crate) fn owns_history(&self, workspace: &str) -> bool {
+        // Older callers stored the injected native path, including macOS
+        // temporary-directory aliases and Windows path separators. Accept
+        // only spellings of these known roots, never resolve an arbitrary row.
+        [
+            &self.inner.workspace_root,
+            &self.inner.git_work_tree,
+            &self.inner.canonical_workspace_root,
+        ]
+        .into_iter()
+        .any(|root| {
+            root.to_str() == Some(workspace)
+                || (Path::new(workspace) == root && normalize_path(root) == workspace)
+        })
+    }
+
+    pub(crate) fn holds_point(&self, record: &SnapshotRecord) -> bool {
+        self.inner
+            .ephemeral
+            .lock()
+            .is_ok_and(|rows| rows.get(&record.id) == Some(record))
     }
 
     /// T58: capture the current workspace state as an in-memory (ephemeral)
@@ -283,6 +319,36 @@ impl GitSnapshotManager {
             manager
                 .inner
                 .ephemeral_blocking(session_id, message_id, &paths)
+        })
+        .await
+    }
+
+    /// Restore exactly this reviewed record without opening SQLite, looking
+    /// up the id again or publishing a temporary row. The caller must verify
+    /// the current workspace and session, the persisted snapshot and, for a
+    /// durable redo, the inverse's binding to that snapshot before calling.
+    /// This uses the same hidden Git lock and checked file swaps as restore.
+    pub async fn restore_record(&self, record: &SnapshotRecord) -> Result<(), SnapshotError> {
+        self.restore_record_checked(record, |install| install())
+            .await
+    }
+
+    pub(crate) async fn restore_record_checked(
+        &self,
+        record: &SnapshotRecord,
+        authorize: impl FnOnce(&mut Install<'_>) -> Result<(), SnapshotError> + Send + 'static,
+    ) -> Result<(), SnapshotError> {
+        if !crate::git_review::is_hex_oid(&record.git_tree_oid)
+            || record.git_tree_oid.bytes().all(|byte| byte == b'0')
+        {
+            return Err(SnapshotError::Git("invalid snapshot tree id".to_owned()));
+        }
+        let manager = self.clone();
+        let record = record.clone();
+        run_blocking(move || {
+            let _guard = manager.inner.acquire_lock()?;
+            let plan = manager.inner.restore_targets(&record)?;
+            manager.inner.restore_batch_checked(plan, authorize)
         })
         .await
     }
@@ -578,7 +644,11 @@ impl Inner {
                 }
             }
         };
-        let plan = self.restore_targets(&record)?;
+        self.restore_record_locked(&record)
+    }
+
+    fn restore_record_locked(&self, record: &SnapshotRecord) -> Result<(), SnapshotError> {
+        let plan = self.restore_targets(record)?;
         self.restore_batch(plan)
     }
 
@@ -703,24 +773,6 @@ impl Inner {
                 })
             })
             .collect()
-    }
-
-    /// T30: build a bounded session review (earliest tree → worktree) under the
-    /// snapshot lock. Read-only: only a temporary index file in the OS temp
-    /// directory is created and removed before returning.
-    fn review_blocking(
-        &self,
-        session_id: Uuid,
-    ) -> Result<crate::review::SessionReview, SnapshotError> {
-        let _guard = self.acquire_lock()?;
-        let connection = self.open_database()?;
-        crate::review::review_session(
-            &self.git_dir,
-            &self.git_work_tree,
-            &self.canonical_workspace_root,
-            &connection,
-            session_id,
-        )
     }
 
     fn latest_blocking(&self, session_id: Uuid) -> Result<Option<SnapshotRecord>, SnapshotError> {
@@ -1595,6 +1647,36 @@ fn write_tree_id(
 #[cfg(test)]
 mod platform_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restore_record_preserves_batch_checks_without_reopening_detached_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let db = root.path().join("absent/history.db");
+        let manager =
+            GitSnapshotManager::new(workspace.clone(), root.path().join("state"), db.clone())
+                .unwrap();
+        let note = workspace.join("note.txt");
+        std::fs::write(&note, "saved").unwrap();
+        let record = manager
+            .snapshot_ephemeral(Uuid::new_v4(), Uuid::new_v4(), &[PathBuf::from("note.txt")])
+            .await
+            .unwrap();
+        manager.forget_ephemeral(record.id);
+        std::fs::write(&note, "new").unwrap();
+        let mut unsafe_record = record.clone();
+        unsafe_record.files.push("../outside".to_owned());
+        assert!(manager.restore_record(&unsafe_record).await.is_err());
+        unsafe_record = record.clone();
+        unsafe_record.git_tree_oid = "--invalid".to_owned();
+        assert!(manager.restore_record(&unsafe_record).await.is_err());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "new");
+        assert!(!root.path().join("outside").exists());
+        manager.restore_record(&record).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "saved");
+        assert!(!db.parent().unwrap().exists());
+    }
 
     #[test]
     fn tree_id_retries_only_empty_success_and_rejects_malformed_output() {

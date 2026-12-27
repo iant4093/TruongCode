@@ -54,6 +54,9 @@ fn explicit_color_overrides_saved_modes_and_auto_observes_nonempty_no_color() {
         assert_eq!(colors.monochrome(Auto), expected);
         assert!(colors.monochrome(Never));
         assert!(!colors.monochrome(Always));
+        assert!(!colors.monochrome(Contrast));
+        colors.choice = Some(Contrast);
+        assert!(!colors.monochrome(Never));
         colors.choice = Some(Auto);
         assert_eq!(colors.monochrome(Never), expected);
         colors.choice = Some(Always);
@@ -264,4 +267,117 @@ fn automatic_mono_reflows_prompts_only_in_the_live_terminal() {
     assert!(!colors.compact_chrome(Always));
     colors.choice = Some(Always);
     assert!(!colors.compact_chrome(Never));
+}
+
+#[test]
+fn contrast_improves_the_ink_muted_code_diff_and_selection_pairs() {
+    fn luminance(color: Color) -> f64 {
+        let Color::Rgb(r, g, b) = color else {
+            panic!("expected RGB")
+        };
+        let linear = |c: u8| {
+            let x = f64::from(c) / 255.;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+    let ratio = |a, b| {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    let t = Theme::default();
+    let pairs = [
+        (t.text, t.ink),
+        (t.muted, t.surface),
+        (t.border, t.ink),
+        (t.accent, t.surface_alt),
+        (t.text, t.selection_bg),
+        (t.muted, t.selection_bg),
+        (t.ink, t.accent),
+        (t.ink, t.explore),
+        (t.reasoning, t.ink),
+        (t.user, t.ink),
+        (t.code_fg, t.inline_code_bg),
+        (Color::Rgb(101, 115, 126), t.code_bg),
+        (t.warning, t.surface),
+        (t.error, t.surface),
+        (t.diff_add, t.diff_add_bg),
+        (t.diff_remove, t.diff_remove_bg),
+        (t.diff_hunk, t.diff_hunk_bg),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(pairs.len() as u16, 1)).unwrap();
+    terminal
+        .draw(|frame| {
+            for (c, (a, b)) in frame.buffer_mut().content.iter_mut().zip(pairs) {
+                c.set_symbol("a").set_style(
+                    Style::new()
+                        .fg(a)
+                        .bg(b)
+                        .add_modifier(Modifier::DIM | Modifier::UNDERLINED),
+                );
+            }
+            contrast::finish(frame);
+            let first = frame.buffer_mut().clone();
+            contrast::finish(frame);
+            assert_eq!(frame.buffer_mut(), &first);
+        })
+        .unwrap();
+    for ((a, b), cell) in pairs.into_iter().zip(terminal.backend().buffer().content()) {
+        let current = ratio(cell.fg, cell.bg);
+        assert!(
+            current > ratio(a, b) && current >= 7.,
+            "{a:?} on {b:?} changed to {cell:?} ratio {current}"
+        );
+        assert_eq!(cell.modifier, Modifier::UNDERLINED);
+    }
+}
+
+#[test]
+fn contrast_changes_cached_code_and_menu_colors_without_moving_text_cursor_or_changing_a_draft() {
+    use crate::tui::display::Setting;
+    let mut state = AppState::new(".");
+    state.composer.set_text("draft with 文");
+    let cursor = state.composer.cursor();
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: "__Keep this__\n\n```rust\nlet answer = 42; // note\n```\n".into(),
+    });
+    for interactive in [false, true] {
+        state.view.colors = ColorMode::Always;
+        let before = draw(&mut state, interactive);
+        state.change_view(Setting::Colors, true);
+        assert_eq!(state.view.colors, ColorMode::Contrast);
+        let after = draw(&mut state, interactive);
+        let mut tokens = std::collections::HashSet::new();
+        for (a, b) in before.content().iter().zip(after.content()) {
+            assert_eq!(a.symbol(), b.symbol());
+            if a.bg == Theme::default().code_bg && !a.symbol().trim().is_empty() {
+                assert_ne!(a.fg, b.fg);
+                assert_ne!(a.bg, b.bg);
+                tokens.insert(b.fg);
+            }
+        }
+        assert!(tokens.len() >= 3, "syntax {tokens:?}");
+        state.change_view(Setting::Colors, false);
+        assert_eq!(draw(&mut state, interactive), before);
+    }
+    state.overlay = Overlay::Transcript { selected: 0 };
+    let original = draw(&mut state, true);
+    state.colors.choice = Some(ColorMode::Contrast);
+    let contrast = draw(&mut state, true);
+    let mut selection = 0;
+    for (a, b) in original.content().iter().zip(contrast.content()) {
+        assert_eq!(a.symbol(), b.symbol());
+        if a.bg == Theme::default().selection_bg {
+            assert_ne!(a.bg, b.bg);
+            selection += 1;
+        }
+    }
+    assert!(selection > 0);
+    assert_eq!(state.composer.cursor(), cursor);
+    assert_eq!(state.composer.text(), "draft with 文");
 }

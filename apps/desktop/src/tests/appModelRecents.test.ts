@@ -199,6 +199,77 @@ describe('desktop picker setup', () => {
     cancel.mockReset().mockResolvedValue(undefined);
   });
 
+  it('commits the reviewed route and effort in one switch without saving a shortcut or calling setup', async () => {
+    native.change.mockResolvedValueOnce({ ...accepted, reasoning_effort: 'high' });
+    await filtered();
+    await click('.model-picker-effort');
+    expect(native.change).not.toHaveBeenCalled();
+    await click('.model-details-effort [data-effort="high"]');
+    const target = { session_id: owner.id, workspace: initial.workspace_path };
+    expect(native.change).toHaveBeenCalledExactlyOnceWith({
+      modelId: selection.id, target: { ...target, model: owner.model_id, agent: 'build' },
+      preset: { ...target, provider: selection.provider, effort: 'high' },
+    });
+    expect(loadRecentModels()).toEqual([selection]);
+    expect(get('.toast-stack').textContent).toContain('high');
+    expect(get('.toast-stack').textContent).not.toContain('Preset');
+    await open();
+    expect(get('.model-details-effort [aria-current]').textContent).toBe('High');
+    await click('.model-details-effort [data-effort="default"]');
+    expect(native.change).toHaveBeenCalledTimes(2);
+    expect(native.change).toHaveBeenLastCalledWith({
+      modelId: selection.id, target: { ...target, model: selection.id, agent: 'build' },
+      preset: { ...target, provider: selection.provider, effort: 'default' },
+    });
+    expect(native.invoke.mock.calls.map(([name]) => name)).not.toContain('set_reasoning_effort');
+    expect(prepare).not.toHaveBeenCalled();
+    expect(inspect).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+    await open();
+    expect(get('.model-details-effort [aria-current]').textContent).toBe('Default');
+    expect(get('.model-picker-star[aria-pressed=true]')).toBeNull();
+    await click('.model-picker-action');
+    expect(get('.preset-use:enabled')).toBeNull();
+  });
+
+  it('retains the failed route for manual retry, and never publishes a mismatched effort or owner', async () => {
+    native.change.mockRejectedValueOnce(new Error('Try again'))
+      .mockResolvedValueOnce(accepted)
+      .mockResolvedValueOnce({ ...accepted, session: { ...owner, model_id: selection.id, created_at: 42 },
+        reasoning_effort: 'low' })
+      .mockResolvedValueOnce({ ...accepted, reasoning_effort: 'low' });
+    await filtered();
+    for (let i = 1; i <= 3; i++) {
+      await click('.model-details-effort [data-effort="low"]');
+      expect(native.change).toHaveBeenCalledTimes(i);
+      expect(search()).toBeNull();
+      expect(get('.toast-stack').textContent).toContain('Could not switch model');
+      expect(loadRecentModels()).toEqual([]);
+      await open();
+      expect(search().value).toBe('6.3 sol');
+      expect(provider().value).toBe(selection.provider);
+      expect(get('.model-picker-row.is-active').dataset.modelId).toBe(selection.id);
+    }
+    await click('.model-details-effort [data-effort="low"]');
+    expect(native.change).toHaveBeenCalledTimes(4);
+    expect(loadRecentModels()).toEqual([selection]);
+  });
+
+  it('does not bypass a detected missing provider key or activate a retired control', async () => {
+    await filtered();
+    const old = get('.model-details-effort [data-effort="high"]');
+    expect(old).toBeTruthy();
+    await click(check);
+    expect(get('.model-picker-effort')).toBeNull();
+    expect(get('.model-details-effort button')).toBeNull();
+    expect(old.isConnected).toBe(false);
+    act(() => old.click());
+    await click(setupRow);
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(native.change).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+  });
+
   it('restores failed search and provider on one manual reopen only, never persisting the query', async () => {
     native.change.mockRejectedValueOnce(new Error('Unavailable'));
     await filtered();

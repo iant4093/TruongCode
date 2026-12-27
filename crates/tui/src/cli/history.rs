@@ -15,20 +15,16 @@
 //!   The capture's metadata (tree id, files, ids) is written to a small sidecar
 //!   file under `${XDG_STATE_HOME}/opencode-rs/cli-history/<workspace-hash>.json`;
 //!   file contents never leave the hidden Git directory.
-//! * **Redo** restores the newest redo point through the real
-//!   [`GitSnapshotManager::restore`] path. Because `restore` resolves persisted
-//!   rows or the in-process ephemeral table, the sidecar record is inserted as
-//!   a temporary `snapshots` row for the duration of the restore and deleted
-//!   again immediately afterwards (normally leaving exactly the original rows).
-//!   The paired persisted snapshot is pushed back onto the undo stack so
-//!   undo → redo → undo cycles keep working.
+//! * **Redo** restores a verified inverse with the same checked file swaps
+//!   as ordinary restore. It never inserts a temporary database row. The
+//!   matching local snapshot rejoins undo so repeated cycles keep working.
 //! * **Bounds / invalidation** — at most [`MAX_REDO_POINTS`] redo points are
 //!   kept per session. A new persisted snapshot row (a new agent edit/turn)
 //!   clears the redo stack and is appended to the current undo branch; deleted
 //!   rows (rewind/delete) rebuild the undo stack from the database. This is the
 //!   persisted counterpart of the T58 in-memory rules.
 //! * **Session choice** — `--session <uuid>` selects one session. Without it,
-//!   `undo` picks the most recently updated session that has a snapshot (the
+//!   `undo` picks the most recently updated local session that has a snapshot (the
 //!   pre-T58 CLI rule, preserved), and `redo` picks the session whose redo stack
 //!   was touched most recently.
 //!
@@ -48,12 +44,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
+use opencode_core::snapshot::{SnapshotError, SnapshotRecord};
 use opencode_integrations::config::ConfigError;
 use opencode_storage::repository::{SessionRecord, SqliteRepository, StorageError};
 use opencode_storage::snapshots::{workspace_hash, GitSnapshotManager};
 
-use crate::runtime::{canonicalize_workspace, config_paths, database_path, RuntimeError};
+use crate::local_context::file;
+use crate::runtime::{canonicalize_workspace, config_paths, RuntimeError, DB_FILENAME};
 
 /// Version of the CLI history sidecar format. Files with another version are
 /// treated as empty (the redo stack is in-memory elsewhere, so nothing durable
@@ -102,6 +99,9 @@ pub enum HistoryError {
 impl From<RuntimeError> for HistoryError {
     fn from(error: RuntimeError) -> Self {
         match error {
+            RuntimeError::SessionNotFound(id) => HistoryError::SessionNotFound(id),
+            RuntimeError::NoSnapshot(id) => HistoryError::NoSnapshot(id),
+            RuntimeError::NoSnapshots => HistoryError::NoSnapshots,
             RuntimeError::Config(error) => HistoryError::Config(error),
             RuntimeError::Storage(error) => HistoryError::Storage(error),
             RuntimeError::Snapshot(error) => HistoryError::Snapshot(error),
@@ -177,6 +177,36 @@ struct SessionState {
 struct RedoPoint {
     snapshot: SnapshotRecord,
     undo_snapshot_id: Uuid,
+    // Original v1 files lack this field. If present it must be complete,
+    // even when the JSON value is null.
+    #[serde(
+        default,
+        deserialize_with = "read_origin",
+        skip_serializing_if = "Option::is_none"
+    )]
+    origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Origin {
+    session_created_at: i64,
+    snapshot_created_at: i64,
+    tree: String,
+}
+
+impl Origin {
+    fn new(session: &SessionRecord, snapshot: &SnapshotRecord) -> Self {
+        Self {
+            session_created_at: session.created_at,
+            snapshot_created_at: snapshot.created_at,
+            tree: snapshot.git_tree_oid.clone(),
+        }
+    }
+}
+
+fn read_origin<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Origin>, D::Error> {
+    Origin::deserialize(input).map(Some)
 }
 
 // ---------------------------------------------------------------------------
@@ -191,40 +221,33 @@ pub async fn undo(
     workspace_root: &Path,
     requested: Option<Uuid>,
 ) -> Result<HistoryOutcome, HistoryError> {
-    let mut scope = Scope::open(workspace_root)?;
-    let session = resolve_session_for_undo(&scope, requested)?;
-    let snapshots = snapshots_oldest_first(&scope.repository, session.id)?;
-    if snapshots.is_empty() {
-        return Err(match requested {
-            Some(id) => HistoryError::NoSnapshot(id),
-            None => HistoryError::NoSnapshots,
-        });
+    let (scope, session, latest) = Scope::for_undo(workspace_root, requested)?;
+    let snapshots = scope.snapshots(&session)?;
+    if snapshots.last() != Some(&latest) {
+        return Err(unavailable().into());
     }
-    let by_id: BTreeMap<Uuid, SnapshotRecord> = snapshots
-        .iter()
-        .cloned()
-        .map(|snapshot| (snapshot.id, snapshot))
-        .collect();
+    let state_path = history_path(&scope.manager)?;
+    let mut history = load_history(&state_path);
+    let lookup = |id| snapshots.iter().find(|snapshot| snapshot.id == id);
 
     let key = session.id.to_string();
-    let state = scope.history.sessions.entry(key).or_default();
+    let state = history.sessions.entry(key).or_default();
     sync_state(state, &snapshots);
 
     let outcome = if let Some(target) = state.undo.last().copied() {
-        let target = by_id
-            .get(&target)
-            .cloned()
-            .ok_or(HistoryError::NoSnapshot(session.id))?;
+        let target = lookup(target).ok_or(HistoryError::NoSnapshot(session.id))?;
         // Capture the pre-undo workspace state for the restored snapshot's
         // file scope as a real hidden-Git tree. It is registered in the
         // manager's in-process ephemeral table only to obtain its record; the
         // durable copy lives in the sidecar below.
         let paths: Vec<PathBuf> = target.files.iter().map(PathBuf::from).collect();
+        scope.verify_snapshots(&session, &snapshots)?;
         let point = scope
             .manager
             .snapshot_ephemeral(session.id, target.message_id, &paths)
             .await?;
-        if let Err(error) = scope.manager.restore(target.id).await {
+        scope.verify_snapshots(&session, &snapshots)?;
+        if let Err(error) = scope.manager.restore_record(target).await {
             scope.manager.forget_ephemeral(point.id);
             return Err(error.into());
         }
@@ -232,6 +255,7 @@ pub async fn undo(
         state.redo.push(RedoPoint {
             snapshot: point,
             undo_snapshot_id: target.id,
+            origin: Some(Origin::new(&session, target)),
         });
         while state.redo.len() > MAX_REDO_POINTS {
             let evicted = state.redo.remove(0);
@@ -241,22 +265,19 @@ pub async fn undo(
         HistoryOutcome {
             session_id: session.id,
             snapshot_id: target.id,
-            restored_files: target.files,
+            restored_files: target.files.clone(),
             undo_available: state.undo.len(),
             redo_available: state.redo.len(),
         }
-    } else if let Some(last) = state.last_undone.filter(|last| by_id.contains_key(last)) {
+    } else if let Some(last) = state.last_undone.and_then(lookup) {
         // Bottom of the stack: re-restore the snapshot that produced the
         // current oldest state (T58 idempotent repeat-undo behavior).
-        let last = by_id
-            .get(&last)
-            .cloned()
-            .ok_or(HistoryError::NoSnapshot(session.id))?;
-        scope.manager.restore(last.id).await?;
+        scope.verify_snapshots(&session, &snapshots)?;
+        scope.manager.restore_record(last).await?;
         HistoryOutcome {
             session_id: session.id,
             snapshot_id: last.id,
-            restored_files: last.files,
+            restored_files: last.files.clone(),
             undo_available: state.undo.len(),
             redo_available: state.redo.len(),
         }
@@ -267,72 +288,88 @@ pub async fn undo(
         });
     };
 
-    scope.touch(session.id)?;
-    scope.save()?;
+    scope.verify_owner(&session)?;
+    history.touch(session.id);
+    save_history(&state_path, &history)?;
     Ok(outcome)
 }
 
-/// Redo the newest redo point of a session.
-///
-/// With `requested = None`, picks the session whose redo stack was touched most
-/// recently (after reconciling every session against the persisted rows).
+/// Redo the newest matching redo point of a local session. Only reconcile
+/// stacks already present in this workspace's sidecar.
 pub async fn redo(
     workspace_root: &Path,
     requested: Option<Uuid>,
 ) -> Result<HistoryOutcome, HistoryError> {
-    let mut scope = Scope::open(workspace_root)?;
-
-    let session = match requested {
-        Some(id) => {
-            let session = scope
-                .repository
-                .get_session(id)?
-                .ok_or(HistoryError::SessionNotFound(id))?;
-            let snapshots = snapshots_oldest_first(&scope.repository, session.id)?;
-            let state = scope
-                .history
-                .sessions
-                .entry(session.id.to_string())
-                .or_default();
-            sync_state(state, &snapshots);
-            if state.redo.is_empty() {
-                scope.save()?;
-                return Err(HistoryError::NothingToRedoFor(id));
-            }
-            session
-        }
-        None => match choose_redo_session(&mut scope) {
-            Ok(session) => session,
-            Err(error) => {
-                // Persist any stale redo stacks that the reconciliation cleared.
-                scope.save()?;
-                return Err(error);
-            }
-        },
+    let Some(scope) = Scope::open(workspace_root)? else {
+        return Err(requested.map_or(HistoryError::NothingToRedo, HistoryError::SessionNotFound));
     };
-
-    let snapshots = snapshots_oldest_first(&scope.repository, session.id)?;
-    let state = scope
-        .history
+    let sessions = match requested {
+        Some(id) => vec![scope.session(id)?],
+        None => scope.sessions()?,
+    };
+    if sessions.is_empty() {
+        return Err(HistoryError::NothingToRedo);
+    }
+    let state_path = history_path(&scope.manager)?;
+    let mut history = load_history(&state_path);
+    let mut eligible = Vec::new();
+    let mut cleared = Vec::new();
+    for session in sessions {
+        let Some(state) = history.sessions.get_mut(&session.id.to_string()) else {
+            continue;
+        };
+        if state.redo.is_empty() {
+            continue;
+        }
+        let snapshots = scope.snapshots(&session)?;
+        sync_state(state, &snapshots);
+        match state.redo.last() {
+            None => cleared.push(session),
+            Some(point) if point.matches(&scope, &session, &snapshots)? => {
+                eligible.push((state.touched, session));
+            }
+            _ => {}
+        }
+    }
+    let selected = eligible.into_iter().max_by_key(|(touched, row)| {
+        (
+            *touched,
+            row.updated_at,
+            row.created_at,
+            std::cmp::Reverse(row.id),
+        )
+    });
+    let missing = || requested.map_or(HistoryError::NothingToRedo, HistoryError::NothingToRedoFor);
+    for session in &cleared {
+        scope.verify_owner(session)?;
+    }
+    let Some((_, session)) = selected else {
+        // An actual change to local snapshots clears stale redo. A failed
+        // lookup, unknown owner or malformed inverse never writes a sidecar.
+        if !cleared.is_empty() {
+            save_history(&state_path, &history)?;
+        }
+        return Err(missing());
+    };
+    let snapshots = scope.snapshots(&session)?;
+    let state = history
         .sessions
-        .entry(session.id.to_string())
-        .or_default();
-    sync_state(state, &snapshots);
-    let point = state
-        .redo
-        .last()
-        .cloned()
-        .ok_or(HistoryError::NothingToRedo)?;
+        .get_mut(&session.id.to_string())
+        .ok_or_else(missing)?;
+    let point = state.redo.last().ok_or_else(missing)?;
+    if snapshots
+        .iter()
+        .map(|snapshot| snapshot.id)
+        .collect::<BTreeSet<_>>()
+        != state.known
+        || !point.matches(&scope, &session, &snapshots)?
+    {
+        return Err(missing());
+    }
+    scope.verify_snapshots(&session, &snapshots)?;
+    scope.manager.restore_record(&point.snapshot).await?;
 
-    restore_redo_point(&scope.repository, &scope.manager, &point.snapshot).await?;
-
-    // Only mutate the persisted stack after a successful restore.
-    let state = scope
-        .history
-        .sessions
-        .entry(session.id.to_string())
-        .or_default();
-    state.redo.pop();
+    let point = state.redo.pop().ok_or_else(missing)?;
     if !state.undo.contains(&point.undo_snapshot_id) {
         state.undo.push(point.undo_snapshot_id);
     }
@@ -340,58 +377,198 @@ pub async fn redo(
     let outcome = HistoryOutcome {
         session_id: session.id,
         snapshot_id: point.snapshot.id,
-        restored_files: point.snapshot.files.clone(),
+        restored_files: point.snapshot.files,
         undo_available: state.undo.len(),
         redo_available: state.redo.len(),
     };
-    scope.touch(session.id)?;
-    scope.save()?;
+    scope.verify_owner(&session)?;
+    history.touch(session.id);
+    save_history(&state_path, &history)?;
     Ok(outcome)
 }
 
-// ---------------------------------------------------------------------------
-// Internals
-// ---------------------------------------------------------------------------
+impl RedoPoint {
+    fn matches(
+        &self,
+        scope: &Scope,
+        session: &SessionRecord,
+        snapshots: &[SnapshotRecord],
+    ) -> Result<bool, RuntimeError> {
+        let Some(source) = snapshots.iter().find(|row| row.id == self.undo_snapshot_id) else {
+            return Ok(false);
+        };
+        let point = &self.snapshot;
+        let paths = source.files.iter().collect::<BTreeSet<_>>();
+        Ok(source.session_id == session.id
+            && point.session_id == session.id
+            && point.message_id == source.message_id
+            && point.files.len() == source.files.len()
+            && paths.len() == source.files.len()
+            && paths == point.files.iter().collect()
+            && self
+                .origin
+                .as_ref()
+                .is_none_or(|origin| *origin == Origin::new(session, source))
+            && scope
+                .repository
+                .get_snapshot(point.id)
+                .map_err(|_| unavailable())?
+                .is_none())
+    }
+}
 
+/// CLI and the legacy direct undo must admit the same database and owner.
+/// The manager only uses its path to exclude storage from file swaps.
 struct Scope {
     repository: SqliteRepository,
     manager: GitSnapshotManager,
-    history: HistoryFile,
-    state_path: PathBuf,
+    workspace: String,
+    root: file::Stamp,
+    database: file::Stamp,
+}
+
+fn unavailable() -> RuntimeError {
+    StorageError::Io(std::io::Error::other(
+        super::session::history_unavailable().to_string(),
+    ))
+    .into()
 }
 
 impl Scope {
-    fn open(workspace_root: &Path) -> Result<Self, HistoryError> {
-        let workspace_root = canonicalize_workspace(workspace_root)?;
-        let paths = config_paths(&workspace_root)?;
-        let db_path = database_path(&paths);
-        let repository = SqliteRepository::open(&db_path)?;
-        let manager =
-            GitSnapshotManager::with_default_state_dir(workspace_root.clone(), db_path.clone())?;
-        let state_path = history_path(&manager)?;
-        let history = load_history(&state_path);
-        Ok(Self {
+    fn open(workspace_root: &Path) -> Result<Option<Self>, RuntimeError> {
+        let root = canonicalize_workspace(workspace_root)?;
+        let workspace = opencode_core::normalize_path(&root);
+        // A lossy conversion or a literal Unix backslash could otherwise
+        // authorize a different directory with the same normalized key.
+        if Path::new(&workspace) != root {
+            return Err(unavailable());
+        }
+        let paths = config_paths(&root)?;
+        let db = super::session::history_directory(&paths)
+            .map_err(|_| unavailable())?
+            .join(DB_FILENAME);
+        let before = file::stamp(&db, false).ok();
+        let Some(repository) = SqliteRepository::open_existing(&db).map_err(|_| unavailable())?
+        else {
+            return Ok(None);
+        };
+        let root_identity = file::stamp(&root, true).map_err(|_| unavailable())?;
+        let scope = Self {
             repository,
-            manager,
-            history,
-            state_path,
-        })
+            manager: GitSnapshotManager::with_default_state_dir(root, db)?,
+            workspace,
+            root: root_identity,
+            database: before.ok_or_else(unavailable)?,
+        };
+        scope.verify_paths()?;
+        Ok(Some(scope))
     }
 
-    fn touch(&mut self, session_id: Uuid) -> Result<(), HistoryError> {
-        self.history.next_seq = self.history.next_seq.saturating_add(1);
-        let touched = self.history.next_seq;
-        let state = self
-            .history
-            .sessions
-            .entry(session_id.to_string())
-            .or_default();
-        state.touched = touched;
+    fn verify_paths(&self) -> Result<(), RuntimeError> {
+        let root = self.manager.canonical_workspace_root();
+        if opencode_core::normalize_path(&canonicalize_workspace(root)?) != self.workspace
+            || !file::stamp(root, true).is_ok_and(|stamp| stamp.same_object(self.root))
+            || !file::stamp(self.manager.db_path(), false)
+                .is_ok_and(|stamp| stamp.same_object(self.database))
+        {
+            return Err(unavailable());
+        }
         Ok(())
     }
 
-    fn save(&self) -> Result<(), HistoryError> {
-        save_history(&self.state_path, &self.history)
+    fn session(&self, id: Uuid) -> Result<SessionRecord, RuntimeError> {
+        self.repository
+            .get_session(id)
+            .map_err(|_| unavailable())?
+            .filter(|row| row.id == id && row.workspace_path == self.workspace)
+            .ok_or(RuntimeError::SessionNotFound(id))
+    }
+
+    fn sessions(&self) -> Result<Vec<SessionRecord>, RuntimeError> {
+        self.repository
+            .list_sessions_for_workspace(&self.workspace, None)
+            .map_err(|_| unavailable())
+    }
+
+    fn verify_owner(&self, expected: &SessionRecord) -> Result<(), RuntimeError> {
+        self.verify_paths()?;
+        if self.session(expected.id)?.created_at != expected.created_at {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    fn latest(&self, session: &SessionRecord) -> Result<Option<SnapshotRecord>, RuntimeError> {
+        self.repository
+            .latest_snapshot(session.id)
+            .map_err(|_| unavailable())
+    }
+
+    fn for_undo(
+        root: &Path,
+        requested: Option<Uuid>,
+    ) -> Result<(Self, SessionRecord, SnapshotRecord), RuntimeError> {
+        let scope = Self::open(root)?.ok_or_else(|| {
+            requested.map_or(RuntimeError::NoSnapshots, RuntimeError::SessionNotFound)
+        })?;
+        if let Some(id) = requested {
+            let session = scope.session(id)?;
+            let latest = scope
+                .latest(&session)?
+                .ok_or(RuntimeError::NoSnapshot(id))?;
+            return Ok((scope, session, latest));
+        }
+        for session in scope.sessions()? {
+            if let Some(latest) = scope.latest(&session)? {
+                return Ok((scope, session, latest));
+            }
+        }
+        Err(RuntimeError::NoSnapshots)
+    }
+
+    fn snapshots(&self, session: &SessionRecord) -> Result<Vec<SnapshotRecord>, RuntimeError> {
+        self.verify_owner(session)?;
+        let mut snapshots = self
+            .repository
+            .list_snapshots(session.id)
+            .map_err(|_| unavailable())?;
+        snapshots.reverse();
+        Ok(snapshots)
+    }
+
+    fn verify_snapshots(
+        &self,
+        session: &SessionRecord,
+        expected: &[SnapshotRecord],
+    ) -> Result<(), RuntimeError> {
+        if self.snapshots(session)? != expected {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn restore_latest(
+    root: &Path,
+    requested: Option<Uuid>,
+) -> Result<SnapshotRecord, RuntimeError> {
+    let (scope, session, snapshot) = Scope::for_undo(root, requested)?;
+    scope.verify_owner(&session)?;
+    if scope.latest(&session)?.as_ref() != Some(&snapshot) {
+        return Err(unavailable());
+    }
+    scope.manager.restore_record(&snapshot).await?;
+    scope.verify_owner(&session)?;
+    Ok(snapshot)
+}
+
+impl HistoryFile {
+    fn touch(&mut self, session_id: Uuid) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.sessions
+            .entry(session_id.to_string())
+            .or_default()
+            .touched = self.next_seq;
     }
 }
 
@@ -460,15 +637,6 @@ fn save_history(path: &Path, history: &HistoryFile) -> Result<(), HistoryError> 
     Ok(())
 }
 
-fn snapshots_oldest_first(
-    repository: &SqliteRepository,
-    session_id: Uuid,
-) -> Result<Vec<SnapshotRecord>, StorageError> {
-    let mut snapshots = repository.list_snapshots(session_id)?;
-    snapshots.reverse();
-    Ok(snapshots)
-}
-
 /// Reconcile one session's persisted stack with the current snapshot rows.
 ///
 /// Mirrors the T58 in-memory rules: first use seeds the undo stack with every
@@ -501,96 +669,4 @@ fn sync_state(state: &mut SessionState, snapshots: &[SnapshotRecord]) {
         }
     }
     state.known = db_ids;
-}
-
-fn resolve_session_for_undo(
-    scope: &Scope,
-    requested: Option<Uuid>,
-) -> Result<SessionRecord, HistoryError> {
-    match requested {
-        Some(id) => scope
-            .repository
-            .get_session(id)?
-            .ok_or(HistoryError::SessionNotFound(id)),
-        None => {
-            for session in scope.repository.list_sessions()? {
-                if scope.repository.latest_snapshot(session.id)?.is_some() {
-                    return Ok(session);
-                }
-            }
-            Err(HistoryError::NoSnapshots)
-        }
-    }
-}
-
-/// Pick the session whose redo stack was touched most recently, reconciling
-/// every session against the persisted rows first (so stale redo stacks are
-/// cleared and saved).
-fn choose_redo_session(scope: &mut Scope) -> Result<SessionRecord, HistoryError> {
-    let sessions = scope.repository.list_sessions()?;
-    let mut candidates: Vec<(u64, i64, i64, Uuid, SessionRecord)> = Vec::new();
-    for session in &sessions {
-        let snapshots = snapshots_oldest_first(&scope.repository, session.id)?;
-        let state = scope
-            .history
-            .sessions
-            .entry(session.id.to_string())
-            .or_default();
-        sync_state(state, &snapshots);
-        if !state.redo.is_empty() {
-            candidates.push((
-                state.touched,
-                session.updated_at,
-                session.created_at,
-                session.id,
-                session.clone(),
-            ));
-        }
-    }
-    candidates.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| right.1.cmp(&left.1))
-            .then_with(|| right.2.cmp(&left.2))
-            .then_with(|| left.3.cmp(&right.3))
-    });
-    candidates
-        .into_iter()
-        .next()
-        .map(|(_, _, _, _, session)| session)
-        .ok_or(HistoryError::NothingToRedo)
-}
-
-/// Restore a hidden-Git redo point through the real snapshot restore path.
-///
-/// `GitSnapshotManager::restore` resolves persisted rows or the in-process
-/// ephemeral table. A fresh CLI process has neither for an on-disk redo point,
-/// so the record is inserted as a temporary `snapshots` row, restored, and
-/// deleted again immediately. The row never remains after a successful redo;
-/// the check-before-insert also makes a retry after a partial failure safe.
-async fn restore_redo_point(
-    repository: &SqliteRepository,
-    manager: &GitSnapshotManager,
-    record: &SnapshotRecord,
-) -> Result<(), HistoryError> {
-    let inserted = if repository.get_snapshot(record.id)?.is_none() {
-        repository.insert_snapshot(record)?;
-        true
-    } else {
-        false
-    };
-    let restore_result = manager.restore(record.id).await;
-    let delete_result = if inserted {
-        repository.delete_snapshot(record.id)
-    } else {
-        Ok(false)
-    };
-    match (restore_result, delete_result) {
-        (Ok(()), Ok(_)) => Ok(()),
-        (Err(error), _) => Err(error.into()),
-        (Ok(()), Err(error)) => Err(HistoryError::HistoryFile(std::io::Error::other(format!(
-            "the workspace was redone, but the temporary snapshot record could not be removed: {error}"
-        )))),
-    }
 }

@@ -1075,10 +1075,20 @@ fn document(text: &str, source: bool, live: bool) -> (std::borrow::Cow<'_, str>,
 /// parsing for inline styles, link labels and fenced blocks. Fence
 /// metadata is never rendered except for the displayed language.
 pub(super) fn search_text(text: &str, source: bool) -> std::borrow::Cow<'_, str> {
-    search_projection(text, source, false)
+    // Clipboard checks must still see every displayed language label.
+    visible_text(text, source, false, true)
 }
 
 pub(super) fn search_projection(text: &str, source: bool, live: bool) -> std::borrow::Cow<'_, str> {
+    visible_text(text, source, live, false)
+}
+
+fn visible_text(
+    text: &str,
+    source: bool,
+    live: bool,
+    include_languages: bool,
+) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     let (clean, preview) = document(text, source, live);
     let inline = |text: &str| {
@@ -1123,7 +1133,9 @@ pub(super) fn search_projection(text: &str, source: bool, live: bool) -> std::bo
         }
         if let Some((marker, language)) = fence_open(trimmed) {
             fence = Some(marker);
-            if let Some(lang) = language.filter(|lang| !matches!(lang.as_str(), "diff" | "patch")) {
+            if let Some(lang) = language
+                .filter(|lang| include_languages && !matches!(lang.as_str(), "diff" | "patch"))
+            {
                 shown.push_str(&lang);
             }
             continue;

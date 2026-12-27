@@ -246,15 +246,18 @@ pub(crate) fn review_session(
     connection: &Connection,
     session_id: Uuid,
 ) -> Result<SessionReview, SnapshotError> {
-    let mut review =
-        review_session_inner(git_dir, work_tree, workspace_root, connection, session_id)?;
+    let review = review_session_inner(git_dir, work_tree, workspace_root, connection, session_id)?;
+    Ok(with_metadata(review, workspace_root))
+}
+
+pub(crate) fn with_metadata(mut review: SessionReview, workspace_root: &Path) -> SessionReview {
     let metadata = crate::git_review::review_git_metadata(workspace_root);
     review.source = ReviewSource::Session;
     review.label = Some("Session".to_owned());
     review.is_git = metadata.is_git;
     review.current_branch = metadata.current_branch;
     review.bases = metadata.bases;
-    Ok(review)
+    review
 }
 
 /// Original T30 snapshot-review implementation; `review_session` above folds in
@@ -1348,6 +1351,146 @@ mod tests {
         assert_eq!(paths, vec!["notes/a[1].txt"], "glob leaked into scope");
         assert!(review.files[0].diff.contains("+after"));
         assert!(!review.files[0].diff.contains("changed elsewhere"));
+    }
+
+    #[tokio::test]
+    async fn review_readers_reject_an_identical_replacement_until_the_original_is_back() {
+        let fixture = Fixture::new().await;
+        let id = fixture.session_id;
+        let manager = &fixture.manager;
+        let workspace = opencode_core::normalize_path(manager.canonical_workspace_root());
+        let owner = workspace.strip_prefix("//?/").unwrap_or(&workspace);
+        rusqlite::Connection::open(&fixture.db_path)
+            .unwrap()
+            .execute("UPDATE sessions SET workspace_path=?1", [owner])
+            .unwrap();
+        fixture.write("project.txt", "old\n");
+        fixture.snapshot(id, &["project.txt"]).await;
+        fixture.write("project.txt", "current\n");
+        assert_eq!(
+            manager
+                .review_displayed_session(id, 1)
+                .await
+                .unwrap()
+                .files
+                .len(),
+            1
+        );
+
+        // These are closed files. Preserve the original inode so a copy
+        // with the same session ID, timestamp and even tree cannot take over.
+        let original = fixture.db_path.with_extension("original");
+        std::fs::rename(&fixture.db_path, &original).unwrap();
+        std::fs::copy(&original, &fixture.db_path).unwrap();
+        let before = std::fs::read(&fixture.db_path).unwrap();
+        assert!(manager.review_displayed_session(id, 1).await.is_err());
+        assert!(manager.review_local_session(Some(id)).await.is_err());
+        assert!(manager.review_local_session(None).await.is_err());
+        assert!(manager.review_session(id).await.is_err());
+        assert_eq!(std::fs::read(&fixture.db_path).unwrap(), before);
+        assert!(!fixture.db_path.with_extension("db-shm").exists());
+        assert!(!fixture.db_path.with_extension("db-wal").exists());
+
+        std::fs::remove_file(&fixture.db_path).unwrap();
+        std::fs::rename(&original, &fixture.db_path).unwrap();
+        for review in [
+            manager.review_displayed_session(id, 1).await.unwrap(),
+            manager.review_local_session(None).await.unwrap().unwrap(),
+            manager.review_session(id).await.unwrap(),
+        ] {
+            assert_eq!(review.files.len(), 1);
+            assert!(review.files[0].diff.contains("+current"));
+        }
+    }
+
+    #[tokio::test]
+    async fn review_native_api_preserves_empty_results_without_creating_a_store_or_accepting_other_projects(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("root");
+        let db = root.path().join("profile/db");
+        std::fs::create_dir(&workspace).unwrap();
+        let manager =
+            GitSnapshotManager::new(workspace, root.path().join("state"), db.clone()).unwrap();
+        let id = Uuid::new_v4();
+        let empty = manager.review_session(id).await.unwrap();
+        assert_eq!(empty.session_id, id);
+        assert_eq!(empty.label.as_deref(), Some("Session"));
+        assert!(empty.baseline.is_none() && empty.files.is_empty());
+        assert!(!db.parent().unwrap().exists());
+        assert!(!manager.git_dir().exists());
+
+        let fixture = Fixture::new().await;
+        let id = fixture.session_id;
+        fixture.write("project.txt", "old\n");
+        fixture.snapshot(id, &["project.txt"]).await;
+        fixture.write("project.txt", "current\n");
+        assert_eq!(fixture.review(id).await.files.len(), 1);
+        rusqlite::Connection::open(&fixture.db_path)
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET workspace_path='PRIVATE_OTHER_PROJECT'",
+                [],
+            )
+            .unwrap();
+        let failure = fixture
+            .manager
+            .review_session(id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(failure.contains("different workspace"));
+        assert!(!failure.contains("PRIVATE_OTHER_PROJECT"));
+    }
+
+    #[tokio::test]
+    async fn displayed_review_requires_the_same_chat_and_never_creates_or_converts_history() {
+        let fixture = Fixture::new().await;
+        let id = fixture.session_id;
+        let manager = &fixture.manager;
+        let other = Uuid::new_v4();
+        let owner = opencode_core::normalize_path(manager.canonical_workspace_root());
+        let owner = owner.strip_prefix("//?/").unwrap_or(&owner);
+        {
+            let db = rusqlite::Connection::open(&fixture.db_path).unwrap();
+            db.execute("UPDATE sessions SET workspace_path=?1", [owner])
+                .unwrap();
+        }
+        let initial = manager.review_displayed_session(id, 1).await.unwrap();
+        assert_eq!(initial.session_id, id);
+        assert!(initial.files.is_empty());
+        assert!(manager.review_displayed_session(other, 1).await.is_err());
+        fixture.write("visible.txt", "old\n");
+        fixture.snapshot(id, &["visible.txt"]).await;
+        fixture.write("visible.txt", "new\n");
+        {
+            let db = rusqlite::Connection::open(&fixture.db_path).unwrap();
+            db.execute("UPDATE sessions SET created_at=2", []).unwrap();
+            assert!(manager.review_displayed_session(id, 1).await.is_err());
+            let live = manager.review_displayed_session(id, 2).await.unwrap();
+            assert_eq!(live.files.len(), 1);
+            assert_eq!(live.files[0].path, "visible.txt");
+            db.execute(
+                "UPDATE sessions SET workspace_path='OTHER_PRIVATE_PROJECT'",
+                [],
+            )
+            .unwrap();
+            let error = manager.review_displayed_session(id, 2).await.unwrap_err();
+            assert!(!error.to_string().contains("OTHER_PRIVATE_PROJECT"));
+        }
+        std::fs::remove_file(&fixture.db_path).unwrap();
+        assert!(manager.review_displayed_session(id, 2).await.is_err());
+        assert!(!fixture.db_path.exists());
+        {
+            let db = rusqlite::Connection::open(&fixture.db_path).unwrap();
+            db.execute("CREATE TABLE unrelated(private_value TEXT)", [])
+                .unwrap();
+        }
+        let before = std::fs::read(&fixture.db_path).unwrap();
+        assert!(manager.review_displayed_session(id, 2).await.is_err());
+        assert_eq!(std::fs::read(&fixture.db_path).unwrap(), before);
+        assert!(!fixture.db_path.with_extension("db-wal").exists());
+        assert!(!fixture.db_path.with_extension("db-shm").exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -3,6 +3,7 @@
 // and keyboard index helpers.
 import { describe, expect, it } from 'vitest';
 import { model } from './fixtures';
+import { formatTokenRate } from '../lib/format';
 import { changePreset, incompatiblePreset, normalizePresets, slotForAction } from '../lib/modelPresets';
 import { parsePreferences } from '../lib/preferences';
 import {
@@ -15,6 +16,22 @@ import {
   modelSearchTokens,
   moveModelPickerIndex,
 } from '../lib/modelPicker';
+
+it('retains published rates without confusing a small positive price with zero or an estimate', () => {
+  expect(formatTokenRate(0)).toBe('$0');
+  expect(formatTokenRate(-0)).toBe('$0');
+  expect(formatTokenRate(1e-12)).toBe('$0.000000000001');
+  expect(formatTokenRate(1234.5)).toBe('$1,234.5');
+  expect(formatTokenRate(0.1234567890123456)).toBe('$0.1234567890123456');
+  for (const value of [Number.MIN_VALUE, 2e-40, 9.999999999999998e-8, 3.25e-6, 0.00000000010,
+    0.00012, 0.30000000000000004, 222.22222222222223, Number.MAX_SAFE_INTEGER, 1e32, Number.MAX_VALUE]) {
+    const label = formatTokenRate(value);
+    expect(label).toMatch(/^\$[\d,.]+(?:e[+-]?\d+)?$/);
+    expect(label.length).toBeLessThanOrEqual(25);
+    expect(Number(label.slice(1).replaceAll(',', ''))).toBe(value);
+  }
+  for (const invalid of [-1, NaN, Infinity, -Infinity]) expect(formatTokenRate(invalid)).toBe('—');
+});
 
 const MODELS = [
   model({ id: 'claude-sonnet-4-5', provider: 'anthropic', context_window: 200_000 }),

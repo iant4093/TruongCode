@@ -185,7 +185,7 @@ impl Setup {
                     .map(|target| (target.path(), target.enabled)),
             },
         );
-        super::theme::colors::finish(frame, self.launch.colors.monochrome(self.saved_color));
+        self.launch.colors.finish(frame, self.saved_color);
     }
 
     fn input(&mut self, event: Event) -> Step {

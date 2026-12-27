@@ -263,7 +263,12 @@ pub fn build_report(workspace_root: &Path, paths: &ConfigPaths) -> DoctorReport 
             Some(config)
         }
         Err(error) => {
-            check(&mut report, "config", CheckLevel::Error, error.to_string());
+            check(
+                &mut report,
+                "config",
+                CheckLevel::Error,
+                super::debug::config_error(paths, &error).to_string(),
+            );
             None
         }
     };
@@ -293,7 +298,12 @@ pub fn build_report(workspace_root: &Path, paths: &ConfigPaths) -> DoctorReport 
             Some(catalog)
         }
         Err(error) => {
-            check(&mut report, "catalog", CheckLevel::Error, error.to_string());
+            check(
+                &mut report,
+                "catalog",
+                CheckLevel::Error,
+                super::debug::config_error(paths, &error).to_string(),
+            );
             None
         }
     };
@@ -324,70 +334,20 @@ pub fn build_report(workspace_root: &Path, paths: &ConfigPaths) -> DoctorReport 
     }
 
     // --- database / sessions / snapshots ------------------------------------
-    match SqliteRepository::open(&db_path) {
-        Ok(repository) => {
-            let session_count = repository.list_sessions().map(|sessions| sessions.len());
-            match &session_count {
-                Ok(count) => {
-                    report.counts.sessions = Some(*count);
-                }
-                Err(error) => {
-                    check(
-                        &mut report,
-                        "database",
-                        CheckLevel::Error,
-                        format!("could not list sessions: {error}"),
-                    );
-                }
-            }
-            if let Ok(sessions) = repository.list_sessions() {
-                let mut snapshot_total = 0usize;
-                let mut snapshots_ok = true;
-                for session in &sessions {
-                    match repository.list_snapshots(session.id) {
-                        Ok(snapshots) => {
-                            snapshot_total = snapshot_total.saturating_add(snapshots.len())
-                        }
-                        Err(error) => {
-                            snapshots_ok = false;
-                            check(
-                                &mut report,
-                                "snapshots",
-                                CheckLevel::Error,
-                                format!(
-                                    "could not read snapshots for session `{}`: {error}",
-                                    session.id
-                                ),
-                            );
-                            break;
-                        }
-                    }
-                }
-                if snapshots_ok {
-                    report.counts.snapshots = Some(snapshot_total);
-                    check(
-                        &mut report,
-                        "database",
-                        CheckLevel::Ok,
-                        format!(
-                            "{} session{}, {} snapshot row{}",
-                            sessions.len(),
-                            if sessions.len() == 1 { "" } else { "s" },
-                            snapshot_total,
-                            if snapshot_total == 1 { "" } else { "s" }
-                        ),
-                    );
-                }
-            }
+    match SqliteRepository::diagnostic_history_counts(&db_path) {
+        Ok(counts)=>{
+            let (sessions,snapshots)=counts.unwrap_or_default();
+            report.counts.sessions=Some(sessions);
+            report.counts.snapshots=Some(snapshots);
+            let detail=if counts.is_none() {
+                "No local history yet.".to_owned()
+            }else{
+                format!("{} session{}, {} snapshot row{}",sessions,if sessions==1 {""} else {"s"},snapshots,if snapshots==1 {""}else{"s"})
+            };
+            check(&mut report,"database",CheckLevel::Ok,detail);
         }
-        Err(error) => {
-            check(
-                &mut report,
-                "database",
-                CheckLevel::Error,
-                format!("could not open {}: {error}", db_path.display()),
-            );
-        }
+        Err(_)=>check(&mut report,"database",CheckLevel::Error,
+            "Could not verify local history. Check the database and its SQLite sidecars, then retry."),
     }
 
     // --- model / provider ---------------------------------------------------
@@ -522,20 +482,22 @@ pub fn build_report(workspace_root: &Path, paths: &ConfigPaths) -> DoctorReport 
                     "agents",
                     CheckLevel::Warning,
                     format!(
-                        "{} custom agent definition{}; {} loader notice{}",
+                        "{} custom agent definition{}, {} loader notice{}. Check your global and project agent files.",
                         loaded.agents.len(),
                         if loaded.agents.len() == 1 { "" } else { "s" },
                         loaded.notices.len(),
                         if loaded.notices.len() == 1 { "" } else { "s" }
                     ),
                 );
-                for notice in &loaded.notices {
-                    check(&mut report, "agents", CheckLevel::Warning, notice.clone());
-                }
             }
         }
         Err(error) => {
-            check(&mut report, "agents", CheckLevel::Error, error.to_string());
+            check(
+                &mut report,
+                "agents",
+                CheckLevel::Error,
+                super::debug::config_error(paths, &error).to_string(),
+            );
         }
     }
     match load_custom_commands(paths) {
@@ -558,16 +520,13 @@ pub fn build_report(workspace_root: &Path, paths: &ConfigPaths) -> DoctorReport 
                     "commands",
                     CheckLevel::Warning,
                     format!(
-                        "{} custom command file{}; {} loader notice{}",
+                        "{} custom command file{}, {} loader notice{}. Check your global and project command files.",
                         loaded.entries.len(),
                         if loaded.entries.len() == 1 { "" } else { "s" },
                         loaded.notices.len(),
                         if loaded.notices.len() == 1 { "" } else { "s" }
                     ),
                 );
-                for notice in &loaded.notices {
-                    check(&mut report, "commands", CheckLevel::Warning, notice.clone());
-                }
             }
         }
         Err(error) => {
@@ -575,7 +534,7 @@ pub fn build_report(workspace_root: &Path, paths: &ConfigPaths) -> DoctorReport 
                 &mut report,
                 "commands",
                 CheckLevel::Error,
-                error.to_string(),
+                super::debug::config_error(paths, &error).to_string(),
             );
         }
     }

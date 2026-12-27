@@ -255,7 +255,7 @@ impl Plan {
             let row = runtime
                 .repository
                 .get_session(id)
-                .map_err(|err| format!("failed to load session `{id}`: {err}"))?
+                .map_err(|_| CHANGED)?
                 .ok_or_else(|| format!("session `{id}` was not found"))?;
             if source == ReviewSource::Session && row.workspace_path != workspace {
                 return Err(format!("session `{id}` belongs to a different workspace"));
@@ -394,11 +394,12 @@ impl Plan {
         self.valid_display(app, &*app.inner.lock().await)?;
         let id = self.target.map_or_else(Uuid::nil, |chat| chat.0);
         let review = if self.source == ReviewSource::Session {
+            let (session, created_at) = self.target.ok_or(CHANGED)?;
             runtime
                 .snapshot_manager
-                .review_session(id)
+                .review_displayed_session(session, created_at)
                 .await
-                .map_err(|error| format!("failed to review session changes: {error}"))
+                .map_err(|_| CHANGED.to_owned())
         } else if let Some(comparison) = self.comparison.clone() {
             let policies = self.policies(&runtime)?;
             let compare = if self.source == ReviewSource::Branch {

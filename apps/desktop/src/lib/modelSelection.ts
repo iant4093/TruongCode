@@ -1,5 +1,5 @@
 import type { AgentMode, EffortTarget, NewThreadSelection, SessionDto, WorkspaceSnapshot } from '../contract';
-import type { ModelPreset } from './modelPresets';
+import { offersEffort, selectableVariants, type ModelEffort, type ModelPreset } from './modelPresets';
 import { sessionDescendants } from './sessionTree';
 import type { WorkbenchState } from './workbench';
 import type { DraftChoice } from './workspaceDrafts';
@@ -45,7 +45,7 @@ export function matchesReply(snapshot: WorkspaceSnapshot, target: EffortTarget, 
 }
 
 export type SelectionRequest =
-  | { kind: 'model'; model: string; provider?: string; preset?: ModelPreset }
+  | { kind: 'model'; model: string; provider?: string; preset?: ModelPreset | ModelEffort }
   | { kind: 'agent'; agent: string }
   | { kind: 'restore'; selection: NewThreadSelection };
 
@@ -111,6 +111,8 @@ export function ownsSelection(board: WorkbenchState, pending: ModelSelection): b
   // Picking the shown model explicitly resets a custom primary to Build.
   if (board.agent === 'build' && board.modelId === model &&
       (!preset || board.reasoningEffort === preset.effort)) return false;
+  if (preset && !preset.slot && (request.provider !== preset.provider ||
+      !offersEffort(board.models, model, preset.provider, preset.effort ?? 'default'))) return false;
   const row = board.models.find((entry) => entry.id === model);
   return !!row && (request.provider === undefined || row.provider === request.provider) &&
     (!preset || (preset.modelId === model && row.provider === preset.provider));
@@ -142,6 +144,9 @@ export function applySelection(
     const { effort, provider } = request.preset;
     if (snapshot.reasoning_effort !== effort ||
         !snapshot.models.some((row) => row.id === base && row.provider === provider)) return board;
+    if (!request.preset.slot && (!offersEffort(snapshot.models, base, provider, effort ?? 'default') ||
+        !selectableVariants(snapshot.reasoning_variants) ||
+        !snapshot.reasoning_variants.some((v) => v.id === (effort ?? 'default')))) return board;
   }
 
   const original = board.activeSession;

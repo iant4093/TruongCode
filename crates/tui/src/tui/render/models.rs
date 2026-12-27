@@ -104,6 +104,10 @@ pub(super) fn render_picker(
             .iter()
             .any(|model| Span::raw(&model.id).width() > name_width);
     let extra = u16::from(show_release) + u16::from(show_route);
+    // Allow one complete price line on smaller terminals. Never present
+    // a prefix of a number as the quoted rate.
+    let separate_rates = width < 90 && area.height >= 9 + extra;
+    let extra = extra + u16::from(separate_rates);
     let height = u16::try_from(models.len().max(1))
         .unwrap_or(u16::MAX)
         .saturating_add(5 + extra)
@@ -244,16 +248,51 @@ pub(super) fn render_picker(
         if model.supports_tools == Some(false) {
             detail.insert_str(0, "Chat only · ");
         }
-        if model.input_cost_per_mtok > 0.0 || model.output_cost_per_mtok > 0.0 {
-            detail.push_str(&format!(
-                " · ${:.2} in / ${:.2} out per 1M tokens",
-                model.input_cost_per_mtok, model.output_cost_per_mtok
+        let input = model.input_cost_per_mtok;
+        let output = model.output_cost_per_mtok;
+        let rates = if input == 0.0
+            && output == 0.0
+            && state.usage.free_routes.get(&model.id) == Some(&model.provider)
+        {
+            "Free".to_owned()
+        } else if ![input, output].iter().all(|v| v.is_finite() && *v >= 0.0)
+            || (input == 0.0 && output == 0.0)
+        {
+            "Pricing unavailable".to_owned()
+        } else {
+            let input = crate::runtime::catalog_rate(input);
+            let output = crate::runtime::catalog_rate(output);
+            let long = format!("${input} in / ${output} out per 1M tokens");
+            let short = format!("${input} in / ${output} out per 1M");
+            if long.len() <= width {
+                long
+            } else if short.len() <= width {
+                short
+            } else {
+                "Widen for prices".to_owned()
+            }
+        };
+        if separate_rates {
+            lines.push(Line::styled(
+                truncate_display(&detail, width),
+                theme.muted_style(),
+            ));
+            lines.push(Line::styled(
+                truncate_display(&rates, width),
+                theme.muted_style(),
+            ));
+        } else {
+            let budget = width.saturating_sub(rates.len() + 3);
+            if budget >= 12 {
+                detail = truncate_display(&detail, budget);
+                detail.push_str(" · ");
+                detail.push_str(&rates);
+            }
+            lines.push(Line::styled(
+                truncate_display(&detail, width),
+                theme.muted_style(),
             ));
         }
-        lines.push(Line::styled(
-            truncate_display(&detail, width),
-            theme.muted_style(),
-        ));
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }

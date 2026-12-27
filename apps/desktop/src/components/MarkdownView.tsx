@@ -32,6 +32,7 @@ import { formulaPlan } from '../lib/mathFormula';
 import { observeFormulas } from '../lib/mathLoader';
 import { markdownSyntaxBudget, whenMarkdownIdle } from '../lib/markdownSyntax';
 import { replyTarget, type FileNavigation } from '../lib/fileNavigation';
+import { bindFindReplyLinks } from '../lib/findDom';
 import { bindInlineFiles, guardPreviewCode } from '../lib/inlineFile';
 import { replyImagePlan } from '../lib/replyImage';
 import { splitMermaidFences } from '../lib/mermaidFences';
@@ -92,7 +93,23 @@ const MarkdownViewImpl: FC<{
   useLayoutEffect(() => () => {
     waiting.current?.();
     waiting.current = undefined;
-  }, [text, mermaid, navigation?.workspace]);
+  }, [text, mermaid, uiPreviews, math, findMessageId, navigation?.workspace, navigation?.sessionId]);
+
+  // A refreshed chat can replace the link callbacks while a grammar or
+  // palette repaint is waiting for selection/focus to clear. Rebuild those
+  // links immediately, but keep the same inline colors until the idle tick.
+  // The syntax budget limits this to 16 snippets / 4 Ki UTF-16 units.
+  const inlineSyntax = useMemo(() => {
+    let paints: Map<string, string | null | undefined> | undefined;
+    return (code: string, language: string) => {
+      paints ??= new Map();
+      const key = language + '\n' + code;
+      if (!paints.has(key)) {
+        paints.set(key, isHighlighterReady(language) ? highlightCode(code, language) : undefined);
+      }
+      return paints.get(key);
+    };
+  }, [text, mermaid, uiPreviews, math, findMessageId, navigation?.workspace, navigation?.sessionId, appearanceTick]);
 
   useEffect(() => {
     const pending = timers.current;
@@ -198,11 +215,9 @@ const MarkdownViewImpl: FC<{
             '<span class="md-code-page">' + escapeHtml(part) + '</span>').join('\n') + '</code></pre>';
         }
         hasSyntax = true;
-        if (!isHighlighterReady(lang)) {
-          missing.add(language);
-          return null;
-        }
-        return highlightCode(code, lang);
+        const painted = inlineSyntax(code, lang);
+        if (painted === undefined) missing.add(language);
+        return painted ?? null;
       },
     });
     const segments = mermaid && splitMermaidFences(text, { requireClosed: mermaid === 'closed' });
@@ -220,7 +235,7 @@ const MarkdownViewImpl: FC<{
     // button even when its id, path and visible title did not change.
     const siblingKey = owners.length ? JSON.stringify([navigation?.workspace, navigation?.sessionId, owners]) : undefined;
     return { rendered, hasSyntax, paged, chips, siblingKey, formulas, pictures, imageMentions, clips, pending: [...missing].sort().join(' ') };
-  }, [text, renderOptions, mermaid, uiPreviews, appearanceTick, previewCode, math, imageDocument, navigation?.pictures,
+  }, [text, renderOptions, mermaid, uiPreviews, inlineSyntax, previewCode, math, imageDocument, navigation?.pictures,
     links, siblingSource, navigation?.workspace, navigation?.sessionId]);
 
   useLayoutEffect(() => {
@@ -239,6 +254,13 @@ const MarkdownViewImpl: FC<{
       if (anchor.hasAttribute('data-inline-file') || (href.endsWith('/') && !href.includes(':'))) guardPreviewCode(anchor);
     }
   }, [rendered, previewTab]);
+
+  useLayoutEffect(() => {
+    if (!root.current || !renderOptions.workspace || previewLinks) return;
+    const linked = rendered.kind === 'single' ? rendered.html.includes('md-reply-link')
+      : rendered.segments.some(part => part.kind === 'markdown' && part.html.includes('md-reply-link'));
+    if (linked) return bindFindReplyLinks(root.current);
+  }, [rendered, renderOptions.workspace, previewLinks]);
 
   useLayoutEffect(() => {
     const mention = renderOptions.sessionMention;
