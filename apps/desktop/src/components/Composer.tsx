@@ -105,6 +105,7 @@ import {
 import { composerKey, composerKeyHints, defaultComposerKeys, type DirectSubmit, type QueueIntent } from '../lib/composerKeys';
 import { matchesFixedStopTurn, resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { pickerAliases, pickerFieldStep } from '../lib/pickerNavigation';
+import { optionInView, visibleOptionAtEdge } from '../lib/optionVisibility';
 import { AttachmentHistory, type MediaSelection } from '../lib/attachmentHistory';
 import { canReadTextDrop, contextPickError, CONTEXT_ERRORS, MAX_CONTEXT_BYTES } from '../lib/localContext';
 import { AttachmentContext } from './AttachmentContext';
@@ -277,8 +278,9 @@ interface PopupChoice {
   start: number;
   end: number;
   retiredSession?: string;
-  /** Null after a refresh invalidates this choice, until a fresh gesture. */
+  /** Null after a refresh or manual scroll, until a fresh gesture. */
   item: PopupItem | null;
+  scrolled?: 'choice' | 'preview';
 }
 
 type RevealQuote = (quote: MessageQuote, anchor: HTMLButtonElement) => void;
@@ -1166,6 +1168,7 @@ function ComposerImpl({
     ? popupChoice.item ? reviewedChoiceIndex(items, popupChoice.item) : -1
     : 0;
   const changedChoice = active === -1;
+  const scrolled = changedChoice && !!popupChoice?.scrolled;
   const checkingChoice = changedChoice && popupChoice?.item?.kind === 'file' && fileSearch.pending;
   if (popupChoice) {
     // Composition can temporarily replace the token and then cancel. Compare
@@ -1217,6 +1220,23 @@ function ComposerImpl({
       kind: trigger.kind, start: trigger.start, end: trigger.end,
     });
   }
+  // A wheel can move the list before React receives the scroll event. Check
+  // again at the point of use, including keyboard review of workspace files.
+  function visibleChoice() {
+    const row = popupRef.current?.querySelector('[aria-selected="true"]');
+    return row?.id === `${listId}-option-${active}` && optionInView(row, true);
+  }
+  function checkChoice() {
+    if (!trigger || changedChoice || !items.length) return false;
+    if (visibleChoice()) return true;
+    if (document.activeElement === reviewButton.current) textareaRef.current?.focus({ preventScroll: true });
+    reviewPress.current = null;
+    setPopupChoice({
+      owner: pasteOwner, historySignal, value, item: null, scrolled: reviewPath ? 'preview' : 'choice',
+      kind: trigger.kind, start: trigger.start, end: trigger.end,
+    });
+    return false;
+  }
   // A mention query that matches nothing shows a non-selectable empty state
   // instead of silently vanishing; slash commands keep their old behavior.
   const invalidRange = mentioning && !items.length && hash > 0 && contextEnabled && isTauri() &&
@@ -1236,7 +1256,7 @@ function ComposerImpl({
     !attachments.some(file => file.mentions?.some(mark => mark.start === trigger.start))
     ? choice.path : null;
   const reviewShortcut = !!reviewPath && !Object.keys(keymap.byChord).some(chord => chord === 'F4' || chord.startsWith('F4 '));
-  const changeHint = changedChoice && !checkingChoice
+  const changeHint = changedChoice && !checkingChoice && !scrolled
     ? items.length ? 'Suggestions changed. Choose again or press Esc to dismiss.'
       : 'Suggestion unavailable. Edit the prompt or press Esc to dismiss.'
     : missingSession ? 'Session unavailable. Press Esc to keep the token as text.'
@@ -1306,9 +1326,10 @@ function ComposerImpl({
       popupPointer.current = null;
       return;
     }
+    if (scrolled) return;
     if (changedChoice) popup.scrollTop = 0;
     else revealInComposer(popup, popup.querySelector('[aria-selected="true"]'));
-  }, [popupOpen, active, changedChoice, changeHint, triggerKind, trigger?.query, items.length, popupMaxHeight]);
+  }, [popupOpen, active, changedChoice, scrolled, changeHint, triggerKind, trigger?.query, items.length, popupMaxHeight]);
 
   // The workspace file list is live: refresh it when a popup opens.
   useEffect(() => {
@@ -1752,7 +1773,7 @@ function ComposerImpl({
       editablePrompt(field) && !field.dataset.composing && !field.closest('[hidden]') &&
       field.value === value && attachmentsRef.current === attachments;
     const exact = () => sameField() && field.selectionStart === trigger.end && field.selectionEnd === trigger.end;
-    if (!exact() || field.closest('[inert]')) return;
+    if (!exact() || field.closest('[inert]') || !checkChoice()) return;
     const owner = onBeginWorkspaceContext?.();
     if (!owner) return;
     // A permission prompt temporarily inerts the frame. Keep the owner,
@@ -2600,12 +2621,17 @@ function ComposerImpl({
       if (step) {
         event.preventDefault();
         const down = step === 'next';
-        highlight(changedChoice ? down ? 0 : items.length - 1 : stepMentionIndex(active, down ? 1 : -1, items.length));
+        const direction = down ? 1 : -1;
+        const edge = scrolled || (!changedChoice && !visibleChoice())
+          ? visibleOptionAtEdge(popupRef.current, direction) : -1;
+        if (edge >= 0) highlight(edge);
+        else if (!scrolled) highlight(changedChoice ? down ? 0 : items.length - 1
+          : stepMentionIndex(active, direction, items.length));
         return;
       }
       if (event.key === 'Tab' && !event.shiftKey) {
         event.preventDefault();
-        if (!event.repeat) selectItem(active);
+        if (!event.repeat && checkChoice()) selectItem(active);
         return;
       }
       // Directory suggestions complete on Tab or click. Enter always uses
@@ -2613,7 +2639,7 @@ function ComposerImpl({
       if (event.key === 'Enter' && !completingDirectory && !event.shiftKey) {
         // Menu navigation owns Enter even after the submit key changes.
         event.preventDefault();
-        if (!event.repeat) selectItem(active);
+        if (!event.repeat && checkChoice()) selectItem(active);
         return;
       }
       if (!completingDirectory && binding && binding !== 'composerNewline') {
@@ -2767,6 +2793,7 @@ function ComposerImpl({
     const selected = index === active;
     const option = {
       id: `${listId}-option-${index}`, role: 'option', 'aria-selected': selected,
+      'data-choice-index': index,
       'aria-posinset': position, 'aria-setsize': size,
       // Layout changes under a stationary pointer do not count as a new
       // choice. Revalidate a press that spans a refresh before clicking.
@@ -2940,6 +2967,8 @@ function ComposerImpl({
       {popupOpen && (
         <div
           ref={popupRef}
+          onScroll={checkChoice}
+          onWheel={(event) => { popupPointer.current = { x: event.clientX, y: event.clientY }; }}
           id={listId}
           className="composer-popup"
           style={{ maxHeight: popupMaxHeight }}
@@ -3278,6 +3307,15 @@ function ComposerImpl({
               textareaRef.current?.focus({ preventScroll: true });
             }} />}
         </div>
+        {/* Keep the list still under the pointer when a fresh hover restores
+            file review. A retired choice has no path or actionable shortcut. */}
+        {popupOpen && popupChoice?.scrolled === 'preview' && fileSearch.review &&
+          items.some(item => item.kind === 'file') && <div className="composer-workspace-review">
+            <bdi>Choose a file to review</bdi>
+            <button type="button" className="button button-quiet" disabled>
+              {fileSearch.lines ? 'Review lines' : 'Review file'}
+            </button>
+          </div>}
         {reviewPath && <div className="composer-workspace-review">
           <bdi className="mono" title={workspaceMentionLabel(reviewPath, fileSearch.lines)}>
             {workspaceMentionLabel(reviewPath, fileSearch.lines)}

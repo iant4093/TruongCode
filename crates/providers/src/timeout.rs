@@ -129,22 +129,33 @@ pub(crate) fn upgrade_client(
     build_http_client(roots, true)
 }
 
+// Long reasoning turns can be quiet. Check only active connections for
+// liveness. A transport PING never renews the decoded progress budget.
+fn client_builder(upgrade: bool, interval: Duration, grace: Duration) -> reqwest::ClientBuilder {
+    // A 307/308 would otherwise forward the serialized conversation and
+    // potentially custom auth headers to a server-selected endpoint.
+    let builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(8);
+    if upgrade {
+        return builder.http1_only();
+    }
+    // Leave ALPN and HTTP/1 fallback to the normal reqwest TLS backend.
+    builder
+        .http2_keep_alive_interval(interval)
+        .http2_keep_alive_timeout(grace)
+        .http2_keep_alive_while_idle(false)
+}
+
+#[cfg(test)]
+mod transport;
+
 fn build_http_client(
     roots: Vec<reqwest::Certificate>,
     upgrade: bool,
 ) -> Result<reqwest::Client, ProviderError> {
-    // A 307/308 would otherwise forward the serialized conversation and
-    // potentially custom auth headers to a server-selected endpoint.
-    let client = || {
-        let builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(30));
-        if upgrade {
-            builder.http1_only()
-        } else {
-            builder
-        }
-    };
+    let client = || client_builder(upgrade, Duration::from_secs(30), Duration::from_secs(10));
     // A bad launch-time certificate can only fall back to normal
     // platform validation. No request has been sent at this point.
     if roots.is_empty() {

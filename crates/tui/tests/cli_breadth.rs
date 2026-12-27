@@ -4820,3 +4820,110 @@ mod committed_review {
         );
     }
 }
+
+#[tokio::test]
+async fn import_distinguishes_lost_receipts_from_skips_and_read_errors_without_duplication() {
+    for extra in [&[][..], &["--json"]] {
+        let env = CliEnv::new();
+        let source = env.seed_session("Original", TEST_MODEL);
+        env.seed_message(
+            source.id,
+            Role::User,
+            vec![MessagePart::text("private body")],
+            1_700_000_000_001,
+        );
+        let mut payload = env.run_json(&["export", &source.id.to_string()], &[]).await;
+        payload["session"]["title"] = json!("private imported title");
+        env.write_workspace_file("copy.json", &payload.to_string());
+        let repo = env.open_repository();
+        let before = repo.list_sessions().unwrap();
+        let missing = output_without_reader(&env, &["session", "import", "missing.json"]).await;
+        assert_clean_failure(&missing, "precommit read failure", "was not found");
+        assert!(!stderr_of(&missing).contains("printing failed"));
+        assert_eq!(repo.list_sessions().unwrap(), before);
+
+        let args = [
+            &["session", "import", "copy.json", "--skip-existing"][..],
+            extra,
+        ]
+        .concat();
+        let result = output_without_reader(&env, &args).await;
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert_eq!(stderr_of(&result).trim(),
+            "error: The chat was imported but printing failed. Check session list --full before retrying.");
+        let after = repo.list_sessions().unwrap();
+        assert_eq!(after.len(), 2);
+        let saved = after.iter().find(|row| row.id != source.id).unwrap();
+        assert_eq!(saved.title, "private imported title");
+        let messages = repo.load_messages(saved.id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].parts, [MessagePart::text("private body")]);
+
+        let duplicate =
+            output_without_reader(&env, &["import", "copy.json", "--skip-existing", "--json"])
+                .await;
+        assert_eq!(duplicate.status.code(), Some(1));
+        assert!(duplicate.stdout.is_empty());
+        assert_eq!(
+            stderr_of(&duplicate).trim(),
+            "error: An identical chat already exists. Import was skipped but printing failed."
+        );
+        let human = output_without_reader(&env, &["import", "copy.json", "--skip-existing"]).await;
+        assert_success(&human, "human skip goes to stderr");
+        assert_eq!(
+            stderr_of(&human).trim(),
+            "Session already exists. Skipped an identical conversation in this workspace."
+        );
+        assert_eq!(repo.list_sessions().unwrap(), after);
+        assert_eq!(repo.load_messages(saved.id).unwrap(), messages);
+
+        // Omitting --skip-existing still deliberately imports another copy.
+        let receipt = env.run_json(&["import", "copy.json", "--json"], &[]).await;
+        assert_ne!(receipt["session_id"], json!(saved.id));
+        assert_ne!(receipt["session_id"], json!(source.id));
+        assert_eq!(repo.list_sessions().unwrap().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn lost_archive_restore_and_delete_receipts_identify_the_committed_action_privately() {
+    for extra in [&[][..], &["--json"]] {
+        let env = CliEnv::new();
+        let parent = env.seed_session("private chat", TEST_MODEL);
+        let other = env.seed_session("untouched", TEST_MODEL);
+        let repo = env.open_repository();
+        let child = repo
+            .create_session(
+                &NewSession::new(&parent.workspace_path, TEST_MODEL)
+                    .with_parent_id(parent.id)
+                    .with_title("private worker"),
+            )
+            .unwrap();
+        let id = parent.id.to_string();
+        for (action, archived, hint) in [
+            ("archive", true, "The chat was archived but printing failed. Check session list --archived --full before retrying."),
+            ("unarchive", false, "The chat was unarchived but printing failed. Check session list --full before retrying."),
+        ] {
+            let args = [&["session", action, &id][..], extra].concat();
+            let result = output_without_reader(&env, &args).await;
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            assert_eq!(stderr_of(&result).trim(), format!("error: {hint}"));
+            assert_eq!(repo.session_archives().unwrap().get(&parent.id), Some(&archived));
+            assert_eq!(repo.list_sessions().unwrap().len(), 3);
+        }
+        let args = [&["session", "delete", &id, "--yes"][..], extra].concat();
+        let result = output_without_reader(&env, &args).await;
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert_eq!(stderr_of(&result).trim(),
+            "error: The conversation was deleted but printing failed. Check session list --full before retrying.");
+        assert!(repo.get_session(child.id).unwrap().is_none());
+        assert_eq!(repo.list_sessions().unwrap(), [other]);
+        let retry = output_without_reader(&env, &args).await;
+        assert_clean_failure(&retry, "already deleted", "Cannot delete session");
+        assert!(!stderr_of(&retry).contains("printing failed"));
+        assert_eq!(repo.list_sessions().unwrap().len(), 1);
+    }
+}

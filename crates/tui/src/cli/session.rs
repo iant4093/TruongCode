@@ -12,8 +12,8 @@ use crate::worktrees::WorkspaceDirectory;
 mod create;
 
 use super::{
-    export_command, import_command, runtime, sessions_command, CliError, ExportArgs, ImportArgs,
-    SessionInventory, SessionsArgs, EXIT_SUCCESS,
+    export_command, import_command, runtime, sessions_command, write_session_receipt, CliError,
+    ExportArgs, ImportArgs, SessionInventory, SessionsArgs, EXIT_SUCCESS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -46,7 +46,7 @@ impl SessionArgs {
     pub(super) fn explicit_log_only(&self) -> bool {
         matches!(
             self.operation,
-            Operation::List(_) | Operation::Rename { .. }
+            Operation::List(_) | Operation::Export(_) | Operation::Rename { .. }
         )
     }
 
@@ -122,19 +122,26 @@ enum Operation {
     },
 }
 
+fn history_unavailable() -> CliError {
+    CliError::Message(
+        "Cannot open local session history. Check the database and its SQLite files.".into(),
+    )
+}
+
+pub(super) fn history_directory(
+    paths: &opencode_integrations::config::ConfigPaths,
+) -> Result<std::path::PathBuf, CliError> {
+    crate::worktrees::checked_user_directory(
+        &std::path::absolute(&paths.data_dir).map_err(|_| history_unavailable())?,
+    )
+    .map_err(|_| history_unavailable())
+}
+
 pub(super) fn existing_repository(
     paths: &opencode_integrations::config::ConfigPaths,
 ) -> Result<Option<SqliteRepository>, CliError> {
-    let unavailable = || {
-        CliError::Message(
-            "Cannot open local session history. Check the database and its SQLite files.".into(),
-        )
-    };
-    let data = crate::worktrees::checked_user_directory(
-        &std::path::absolute(&paths.data_dir).map_err(|_| unavailable())?,
-    )
-    .map_err(|_| unavailable())?;
-    SqliteRepository::open_existing(data.join(runtime::DB_FILENAME)).map_err(|_| unavailable())
+    SqliteRepository::open_existing(history_directory(paths)?.join(runtime::DB_FILENAME))
+        .map_err(|_| history_unavailable())
 }
 
 pub(super) async fn command(args: SessionArgs) -> Result<i32, CliError> {
@@ -168,29 +175,27 @@ pub(super) async fn command(args: SessionArgs) -> Result<i32, CliError> {
         ));
     }
     let workspace = runtime::current_workspace_root()?;
-    let path = runtime::database_path(&runtime::config_paths(&workspace)?);
     let unavailable = || {
         CliError::Message(format!(
             "Cannot delete session {id}. Choose a top-level session whose entire conversation belongs to this workspace."
         ))
     };
-    if !path.is_file() {
-        return Err(unavailable());
-    }
-    let deleted = SqliteRepository::open(path)?
+    let deleted = existing_repository(&runtime::config_paths(&workspace)?)?
+        .ok_or_else(unavailable)?
         .delete_workspace_session_tree(id, &normalize_path(&workspace))?
         .ok_or_else(unavailable)?;
-    if json {
-        println!(
-            "{}",
-            json!({"deleted": true, "session_id": id, "deleted_sessions": deleted})
-        );
+    let receipt = if json {
+        json!({"deleted": true, "session_id": id, "deleted_sessions": deleted}).to_string()
     } else if deleted == 1 {
-        println!("Deleted local session {id}.");
+        format!("Deleted local session {id}.")
     } else {
-        println!("Deleted local conversation {id} ({deleted} sessions including children).");
-    }
-    Ok(EXIT_SUCCESS)
+        format!("Deleted local conversation {id} ({deleted} sessions including children).")
+    };
+    write_session_receipt(
+        std::io::stdout().lock(),
+        receipt,
+        "The conversation was deleted but printing failed. Check session list --full before retrying.",
+    )
 }
 
 fn rename_unavailable() -> CliError {
@@ -270,19 +275,21 @@ fn apply_rename(
 
 fn archive_command(args: ArchiveArgs, archived: bool) -> Result<i32, CliError> {
     let workspace = runtime::current_workspace_root()?;
-    let path = runtime::database_path(&runtime::config_paths(&workspace)?);
-    if !path.is_file() {
-        return Err(unavailable(args.id));
-    }
-    let repo = SqliteRepository::open(path)?;
+    let repo = existing_repository(&runtime::config_paths(&workspace)?)?
+        .ok_or_else(|| unavailable(args.id))?;
     set_archived(&repo, args.id, &normalize_path(&workspace), archived)?;
-    if args.json {
-        println!("{}", json!({"session_id": args.id, "archived": archived}));
+    let receipt = if args.json {
+        json!({"session_id": args.id, "archived": archived}).to_string()
     } else {
         let action = if archived { "Archived" } else { "Unarchived" };
-        println!("{action} local session {}.", args.id);
-    }
-    Ok(EXIT_SUCCESS)
+        format!("{action} local session {}.", args.id)
+    };
+    let failed = if archived {
+        "The chat was archived but printing failed. Check session list --archived --full before retrying."
+    } else {
+        "The chat was unarchived but printing failed. Check session list --full before retrying."
+    };
+    write_session_receipt(std::io::stdout().lock(), receipt, failed)
 }
 
 fn unavailable(id: Uuid) -> CliError {

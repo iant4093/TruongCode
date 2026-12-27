@@ -3,6 +3,7 @@ import { GitFork, Search, X } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
 import type { EffectiveKeymap } from '../lib/keymap';
 import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
+import { optionInView, SCROLLED_AWAY, visibleOptionAtEdge } from '../lib/optionVisibility';
 import { formatRelativeTime } from '../lib/format';
 import { preparePromptSearch, type PromptRow, type PromptMatch } from '../lib/messageNav';
 import {
@@ -53,22 +54,24 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
   const composing = useRef(false);
   const close = useRef<HTMLButtonElement>(null);
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<string | null>(null);
+  // Null chooses the initial result (Full session when forking). Losing the
+  // selection while browsing must never bring that default action back.
+  const [selected, setSelected] = useState<string | null | typeof SCROLLED_AWAY>(null);
   const search = useMemo(() => preparePromptSearch(rows), [rows]);
   const matches = useMemo(() => search(query), [search, query]);
   const full = !!fork && !query.trim();
   const offset = full ? 1 : 0;
   const count = matches.length + offset;
-  const position = selected === null ? -1 : matches.findIndex(({ row }) => row.turnId === selected);
-  const index = position < 0 ? 0 : position + offset;
+  const position = typeof selected === 'string' ? matches.findIndex(({ row }) => row.turnId === selected) : -1;
+  const index = selected === null ? 0 : position < 0 ? -1 : position + offset;
   const current = matches[index - offset]?.row;
   const reviewing = fork?.reviewing === true;
   // Anchor even the default selection. A freshly delivered steer can
   // prepend a row between typing a search and pressing Enter.
   useLayoutEffect(() => {
-    const id = current?.turnId ?? null;
+    const id = index < 0 ? SCROLLED_AWAY : current?.turnId ?? null;
     if (id !== selected) setSelected(id);
-  }, [current?.turnId, selected]);
+  }, [current?.turnId, selected, index]);
   useEffect(() => { if (!reviewing) input.current?.focus(); }, [reviewing]);
 
   const list = useRef<HTMLDivElement>(null);
@@ -90,7 +93,7 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
     const active = current?.turnId;
     previous.current = windowed && !reviewing ? { matches, query, active } : null;
     if (reviewing || !el) return;
-    if (windowed && prior && prior.active === active && prior.query === query) {
+    if (windowed && prior && (prior.active === active || index < 0) && prior.query === query) {
       // A live prompt can arrive while browsing away from the active
       // option. Keep the same row at the top of the viewport.
       const top = promptTop(el.scrollTop);
@@ -99,7 +102,7 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
         const next = matches.findIndex(item => item.row.turnId === anchor);
         if (next !== -1) el.scrollTop += (next + offset - top) * PROMPT_HEIGHT;
       }
-    } else {
+    } else if (index >= 0) {
       document.getElementById(`${id}-${index}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     }
     measure();
@@ -113,10 +116,29 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
     return () => { mounted = false; observer.disconnect(); };
   }, [windowed, reviewing, measure]);
 
+  function visibleChoice() {
+    const row = list.current?.querySelector('[aria-selected="true"]');
+    return index >= 0 && row?.id === `${id}-${index}` && optionInView(row, true);
+  }
+
+  function navigate(direction: 1 | -1, page = false) {
+    const edge = page ? direction === 1 ? -1 : 1 : direction;
+    const next = !visibleChoice() ? visibleOptionAtEdge(list.current, edge)
+      : page ? promptPage(index, count, list.current?.clientHeight ?? 0, direction)
+        : (index + direction + count) % count;
+    if (next < 0 || next >= count) setSelected(SCROLLED_AWAY);
+    else if (next === index) {
+      document.getElementById(`${id}-${index}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    } else {
+      setSelected(matches[next - offset]?.row.turnId ?? null);
+    }
+  }
+
   const options = promptIndices(count, index, windowed ? viewport : null).map(i => {
     const props = {
       id: `${id}-${i}`,
       role: 'option',
+      'data-choice-index': i,
       'aria-selected': i === index,
       'aria-posinset': windowed ? i + 1 : undefined,
       'aria-setsize': windowed ? count : undefined,
@@ -174,23 +196,17 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
             if (e.key === 'Enter') {
               e.preventDefault();
               if (e.repeat || ((fork || loaded) && !plain)) return;
-              if (current) onPick(current.turnId);
+              // Recheck geometry in case the scroll event has not arrived.
+              if (!visibleChoice()) setSelected(SCROLLED_AWAY);
+              else if (current) onPick(current.turnId);
               else if (full) fork.onFull();
             } else if (plain && (e.key === 'PageDown' || e.key === 'PageUp')) {
               e.preventDefault();
-              const next = promptPage(index, count, list.current?.clientHeight ?? 0, e.key === 'PageDown' ? 1 : -1);
-              if (next === index) {
-                // The pinned option can be offscreen after a wheel gesture.
-                document.getElementById(`${id}-${index}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-              } else {
-                setSelected(matches[next - offset]?.row.turnId ?? null);
-              }
+              navigate(e.key === 'PageDown' ? 1 : -1, true);
             } else if (alias || (plain && (e.key === 'ArrowUp' || e.key === 'ArrowDown'))) {
               e.preventDefault();
               if (alias) e.stopPropagation();
-              const step = alias === 'next' || e.key === 'ArrowDown' ? 1 : -1;
-              const next = (index + step + count) % count;
-              setSelected(matches[next - offset]?.row.turnId ?? null);
+              navigate(alias === 'next' || e.key === 'ArrowDown' ? 1 : -1);
             }
           }
         }}>
@@ -210,7 +226,7 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
             onCompositionStart={() => { composing.current = true; }}
             onCompositionEnd={() => { composing.current = false; }}
             onBlur={() => { composing.current = false; }}
-            aria-activedescendant={count ? `${id}-${index}` : undefined}
+            aria-activedescendant={count && index >= 0 ? `${id}-${index}` : undefined}
             ref={input} className="palette-search-input" placeholder={fork ? 'Search prompts…' : 'Jump to message…'}
             value={query} onChange={(e) => { setQuery(e.target.value); setSelected(null); }} />
           <button type="button" className="palette-clear" aria-label="Close message picker" ref={close} onClick={onDismiss}>
@@ -218,7 +234,10 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
           </button>
         </div>
         <div className="palette-list" id={id} role="listbox" aria-label={fork ? 'Fork options' : 'User messages'}
-          ref={list} onScroll={windowed ? measure : undefined}>
+          ref={list} onScroll={() => {
+            if (!reviewing && count && index >= 0 && !visibleChoice()) setSelected(SCROLLED_AWAY);
+            measure();
+          }}>
           {windowed ? (
             <div className="message-window" role="presentation" style={{ height: count * PROMPT_HEIGHT }}>
               {options}

@@ -3,7 +3,8 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { QueuedFollowUps, type QueuedFollowUpsProps } from '../components/QueuedFollowUps';
-import { enqueuePrompt } from '../lib/followups';
+import { enqueuePrompt, parseQueueStore, queueForSession } from '../lib/followups';
+import { queueEditContent, QueueEdits, type QueueEditor } from '../lib/queueEdits';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -146,6 +147,78 @@ it('keeps a file comment and count beside the question, with all original contex
   expect(editor().value).toBe(result.item.text);
   expect(editor().value).toBe('Quoted context:\n> [File comment · src/main.ts:2-9] ' +
     comment.text.replace('\n', '\n> ') + '\n\n> [Browser · site] Browser note\n\nWhere should I begin?');
+});
+
+it.each(['live', 'reloaded', 'unbound'])('edits %s quoted rows without inferring or discarding comments', mode => {
+  short = false;
+  const owner = { kind: 'chat', workspace: '/a', sessionId: 'one', createdAt: 21 } as const;
+  const result = enqueuePrompt({}, 'one', 'Original', {
+    target: mode === 'unbound' ? undefined : owner,
+    quotes: [{ id: 'quote', role: 'review-comment', text: 'Line content', detail: 'src/資料.ts:2-9',
+      turnId: '', messageId: null, comment: 'Review note' }],
+  });
+  if (!result.ok) throw Error('Expected a queued prompt');
+  const items = queueForSession(mode === 'reloaded'
+    ? parseQueueStore({ version: 1, queues: result.store }) : result.store, 'one');
+  const edits = new QueueEdits();
+  let stale = false;
+  const controller: QueueEditor = {
+    get resume() { return edits.editing(items); },
+    start: item => edits.start(item, owner),
+    remember(edit, draft) {
+      if (stale || !edits.matches(edit, items, owner)) return false;
+      edit.draft = draft;
+      return true;
+    },
+    cancel(edit) { edits.finish(edit); return true; },
+  };
+  const change = (value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor(), value);
+    editor().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  render({ items, editor: controller });
+  click('edit');
+  const question = editor();
+  const expand = () => host.querySelector<HTMLButtonElement>('.followup-queue-edit-context button');
+  if (mode !== 'live') {
+    expect(question.value).toBe(result.item.text);
+    expect(expand()).toBeNull();
+    return;
+  }
+  expect(question.value).toBe('Original');
+  expect(document.getElementById(question.getAttribute('aria-describedby')!)?.textContent).toBe('1 quote kept');
+  expect(host.textContent).not.toContain('Line content');
+  change('   ');
+  expect(button('edit-save').disabled).toBe(true);
+  key('Enter');
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('empty');
+  change('Replacement');
+  key('Enter', { isComposing: true });
+  expect(props.onEdit).not.toHaveBeenCalled();
+  const prefix = result.item.text.slice(0, -'Original'.length);
+  expect(queueEditContent(controller.resume!)?.text).toBe(prefix + 'Replacement');
+  act(() => {
+    question.setSelectionRange(2, 6, 'backward');
+    question.dispatchEvent(new Event('select'));
+  });
+  stale = true;
+  act(() => expand()!.click());
+  expect(editor()).toBe(question);
+  stale = false;
+  act(() => expand()!.click());
+  expect(question.isConnected).toBe(false);
+  expect(document.activeElement).toBe(editor());
+  expect(editor().value).toBe(prefix + 'Replacement');
+  expect([editor().selectionStart, editor().selectionEnd, editor().selectionDirection])
+    .toEqual([prefix.length + 2, prefix.length + 6, 'backward']);
+  expect(expand()).toBeNull();
+  resize(true);
+  expect(editor().value).toBe(prefix + 'Replacement');
+  change('Question only');
+  key('Enter');
+  expect(props.onEdit).toHaveBeenCalledExactlyOnceWith(result.item.id, 'Question only', controller.resume);
+  expect(queueEditContent(controller.resume!)?.text).toBe('Question only');
+  expect(props.onSendNext).not.toHaveBeenCalled();
 });
 
 it('does not project hidden prompt bodies or rescan other rows on parent and editor changes', () => {

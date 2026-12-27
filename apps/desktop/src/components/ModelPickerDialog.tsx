@@ -12,6 +12,7 @@ import { ArrowLeft, Boxes, Check, ChevronDown, Clock3, ListOrdered, ListX, Plug,
 import { focusFilterField } from '../lib/filterField';
 import type { EffectiveKeymap } from '../lib/keymap';
 import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
+import { optionInView, visibleOptionAtEdge } from '../lib/optionVisibility';
 import { incompatiblePreset, MODEL_SLOTS, type ModelPresetChoice, type ModelSlot } from '../lib/modelPresets';
 import type { RecentModel } from '../lib/modelRecents';
 import type { ModelDto, ReasoningEffort } from '../contract';
@@ -106,6 +107,7 @@ export function ModelPickerDialog({
   const [query, setQuery] = useState(restore?.query ?? '');
   const [providerFilter, setProviderFilter] = useState<string | null>(restore?.providerFilter ?? null);
   const [cursor, setCursor] = useState<Pick<ModelPickerRow, 'id' | 'provider'> | null>(restore?.cursor ?? null);
+  const [scrolledAway, setScrolledAway] = useState(false);
   const [reviewing, setReviewing] = useState<CheckedModel | null>(null);
   const [filterKeys, setFilterKeys] = useState(false);
   const { inspect, status } = useModelCheck(setup, models);
@@ -158,7 +160,7 @@ export function ModelPickerDialog({
     const index = rowIndexById.get(route.id);
     return index !== undefined && rows[index].provider === route.provider ? index : -1;
   }
-  const activeIndex = cursor ? routeIndex(cursor)
+  const activeIndex = scrolledAway ? -1 : cursor ? routeIndex(cursor)
     : (initial ? rowIndexById.get(initial) : undefined) ?? (rows.length ? 0 : -1);
   const [focusedStar, setFocusedStar] = useState<typeof cursor>(null);
   const focusedIndex = focusedStar ? routeIndex(focusedStar) : -1;
@@ -189,6 +191,19 @@ export function ModelPickerDialog({
     if (changedPoint(event)) pointer.current = { x: event.clientX, y: event.clientY };
   }
   const activeOptionId = activeIndex >= 0 ? optionDomId(activeIndex) : undefined;
+  // A virtual list can keep the old option mounted thousands of pixels
+  // outside the viewport. Check again before acting, even if the keyboard
+  // event beats the scroll event to the input.
+  function visibleChoice() {
+    const row = activeOptionId && listRef.current?.querySelector<HTMLElement>('#' + activeOptionId);
+    return !!row && row.dataset.modelId === activeRow?.id && optionInView(row, true);
+  }
+  function checkChoice() {
+    if (!activeRow) return false;
+    if (visibleChoice()) return true;
+    setScrolledAway(true);
+    return false;
+  }
   const countLabel = modelPickerCountLabel(result);
   const favouriteSignature = favouriteIds.join('\u0000');
 
@@ -233,6 +248,7 @@ export function ModelPickerDialog({
 
   function toggleKeys() {
     setFilterKeys(!filterKeys);
+    setScrolledAway(false);
     setCursor(null);
     inputRef.current?.focus({ preventScroll: true });
   }
@@ -248,6 +264,7 @@ export function ModelPickerDialog({
     const returning = !text.trim() && provider === null;
     if (browsing && !returning) browseCursor.current = cursor;
     setQuery(text);
+    setScrolledAway(false);
     setProviderFilter(provider);
     setCursor(returning ? (browsing ? cursor : browseCursor.current) : null);
   }
@@ -272,6 +289,7 @@ export function ModelPickerDialog({
     const { id, provider } = rows[index];
     const target = { id, provider };
     hovered.current = hover ? target : null;
+    setScrolledAway(false);
     setCursor(target);
   }
 
@@ -357,6 +375,16 @@ export function ModelPickerDialog({
 
     if (reviewing || target.closest('.model-key-check')) return;
 
+    // A focused star can be pinned separately from the active descendant.
+    if (onButton && (event.key === 'Enter' || event.key === ' ')) {
+      const row = target.closest('[role="option"]');
+      if (row && !optionInView(row)) {
+        event.preventDefault();
+        inputRef.current?.focus({ preventScroll: true });
+        return;
+      }
+    }
+
     // The native provider menu owns its arrows, typing and confirmation.
     // None of these keys should pick a model or toggle a favourite.
     if (target instanceof HTMLSelectElement || target.closest('.model-details')) return;
@@ -384,13 +412,18 @@ export function ModelPickerDialog({
     if (event.key.toLowerCase() === 'f' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
-      if (activeRow) onToggleFavourite(activeRow.id);
+      if (!event.repeat && checkChoice()) onToggleFavourite(activeRow.id);
       inputRef.current?.focus();
       return;
     }
     if (plain && (event.key === 'PageDown' || event.key === 'PageUp') && rows.length) {
       event.preventDefault();
       const direction = event.key === 'PageDown' ? 1 : -1;
+      if (scrolledAway || (activeRow && !visibleChoice())) {
+        focusRow(visibleOptionAtEdge(listRef.current, direction === 1 ? -1 : 1));
+        inputRef.current?.focus();
+        return;
+      }
       const next = picker.page(activeIndex, direction);
       if (next !== undefined) focusRow(next);
       else {
@@ -407,7 +440,9 @@ export function ModelPickerDialog({
       event.preventDefault();
       if (alias) event.stopPropagation();
       const step = alias === 'next' || event.key === 'ArrowDown' ? 1 : -1;
-      focusRow(moveModelPickerIndex(activeIndex, rows.length, step));
+      focusRow(scrolledAway || (activeRow && !visibleChoice())
+        ? visibleOptionAtEdge(listRef.current, step)
+        : moveModelPickerIndex(activeIndex, rows.length, step));
       if (!isInput) inputRef.current?.focus();
       return;
     }
@@ -423,7 +458,7 @@ export function ModelPickerDialog({
       // actions); Enter anywhere else selects the highlighted model.
       if (onButton || !plain) return;
       event.preventDefault();
-      selectRow(activeRow);
+      if (!event.repeat && checkChoice()) selectRow(activeRow);
     }
   }
 
@@ -675,7 +710,7 @@ export function ModelPickerDialog({
           <div
             ref={listRef}
             data-windowed={windowed || undefined}
-            onScroll={picker.measure}
+            onScroll={() => { picker.measure?.(); checkChoice(); }}
             className="model-picker-list"
             id={MODEL_PICKER_LIST_ID}
             role="listbox"
@@ -805,6 +840,7 @@ export function ModelPickerDialog({
                               row.current ? ' is-current' : ''
                             }`}
                             data-model-id={row.id}
+                            data-choice-index={index}
                             title={providerLabel(row.provider) + ' / ' + (row.release ? name : row.id)}
                             onMouseMove={(event) => {
                               if (!active && !event.buttons && changedPoint(event)) focusRow(index, true);
@@ -899,7 +935,8 @@ export function ModelPickerDialog({
 
           {!noRows && <ModelDetails model={activeModel} staged={staged}
             effort={activeRow?.current ? currentEffort : undefined}
-            unavailable={activeRow ? undefined : foldedChoice ? 'Expand a provider to browse its models.'
+            unavailable={activeRow ? undefined : scrolledAway ? 'Use the arrow keys or click a model.'
+              : foldedChoice ? 'Expand a provider to browse its models.'
               : 'This model changed. Choose another result.'} />}
         </div>
 

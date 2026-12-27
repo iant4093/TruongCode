@@ -1,6 +1,65 @@
 use super::*;
 
 #[test]
+fn clear_prompt_and_restore_keep_files_in_memory_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let cmd = Pty::fixture_command(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let profile = r#"{"keybinds":{"input_clear":"f5","prompt.stash.pop":"f6"}}"#;
+        fs::write(&keys, profile).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(session).unwrap();
+        let path = paths.workspace_root.join("img.png");
+        image::RgbaImage::new(3, 2).save(&path).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/attach img.png\r");
+        screen.wait(&mut term, &["1 staged", "1 img.png"]);
+        fs::remove_file(path).unwrap();
+        term.send(b"look at this");
+        screen.wait(&mut term, &["[Image 1]look at this"]);
+        term.send(b"\x1b[15~");
+        screen.check(
+            &mut term,
+            &["F6 to restore"],
+            &["[Image 1]", "look at this", "1 staged"],
+        );
+        term.send(b"\x1b[17~");
+        screen.wait(&mut term, &["[Image 1]look at this"]);
+        term.send(b"\x10clear prompt");
+        screen.wait(&mut term, &["Clear prompt", "F5", "staged files"]);
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["F6 to restore"],
+            &["[Image 1]", "look at this", "Clear prompt"],
+        );
+        term.send(b"\x1b[17~");
+        screen.wait(&mut term, &["[Image 1]look at this"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(session).unwrap(), before);
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        assert!(fs::read_dir(&paths.data_dir).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("tui-drafts-")));
+        let primary = Pty::primary(&term.bytes);
+        for private in ["look at this", "img.png", "[Image 1]"] {
+            assert!(!primary.contains(private), "{mode}: {private}");
+        }
+        let raw = String::from_utf8_lossy(&term.bytes);
+        assert!(!raw.contains("iVBOR") && !raw.contains("\x1b]52;"));
+    }
+}
+
+#[test]
 fn reviewed_paste_after_instructions_keeps_the_prompt_and_stages_only_the_file() {
     for mode in ["mini", "tui"] {
         let root = tempfile::tempdir().unwrap();
@@ -566,5 +625,132 @@ fn attachment_marks_are_inline_for_direct_drafts_in_both_private_layouts() {
         }
         let raw = String::from_utf8_lossy(&term.bytes);
         assert!(!raw.contains("iVBOR") && !raw.contains("JVBER"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pasted_image_review_shows_a_private_thumbnail_and_sends_the_approved_bytes_once() {
+    for (mode, previews) in [
+        ("mini", true),
+        ("mini", false),
+        ("tui", true),
+        ("tui", false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cassette = root.join("one-turn.jsonl");
+        let answer = include_str!("../../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{answer}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let command = Pty::fixture_command(
+            root,
+            server.base_url(),
+            &[mode, "--color=always"],
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            serde_json::json!({"image_previews":previews}).to_string(),
+        )
+        .unwrap();
+        let file = paths.workspace_root.join("scene-one.png");
+        image::RgbaImage::from_pixel(7, 6, image::Rgba([122, 30, 80, 255]))
+            .save(&file)
+            .unwrap();
+        let expected = opencode_core::encode_base64(&fs::read(&file).unwrap());
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"identify it \x1b[200~scene-one.png\x1b[201~");
+        screen.check(
+            &mut term,
+            &["identify it scene-one.png"],
+            &["▀", "[Image 1]"],
+        );
+        term.send(b"\x18-");
+        screen.check(
+            &mut term,
+            &["Review attachment", "scene-one.png", "Ctrl+Y Read"],
+            &["▀"],
+        );
+        assert_eq!(server.request_count(), 0);
+        term.send(b"\x19");
+        // Inline marks and the named thumbnail tray are alternative
+        // projections. Both must bind the same bytes and draft.
+        if previews {
+            screen.check(
+                &mut term,
+                &["identify it", "1 scene-one.png", "1 staged", "▀"],
+                &["Review attachment", "[Image 1]"],
+            );
+        } else {
+            screen.check(
+                &mut term,
+                &["identify it [Image 1]"],
+                &["Review attachment", "scene-one.png", "▀"],
+            );
+        }
+        assert_eq!(server.request_count(), 0);
+        fs::remove_file(&file).unwrap();
+        term.send(b"please");
+        if previews {
+            screen.check(
+                &mut term,
+                &["identify it please", "1 scene-one.png", "1 staged", "▀"],
+                &["[Image 1]"],
+            );
+        } else {
+            screen.check(
+                &mut term,
+                &["identify it [Image 1]please"],
+                &["scene-one.png", "▀"],
+            );
+        }
+        term.send(b"\r");
+        screen.wait(
+            &mut term,
+            &[
+                "All done",
+                if mode == "mini" {
+                    "Done ·"
+                } else {
+                    "Turn complete"
+                },
+            ],
+        );
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        let request = requests[0].json();
+        let last = request["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        let content = last["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["text"], "identify it please");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        assert_eq!(content[1]["source"]["data"], expected);
+        assert!(!requests[0].body.contains("scene-one.png"));
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "▀",
+            "[Image 1]",
+            "Review attachment",
+            "scene-one.png",
+            "identify it",
+            "iVBOR",
+        ] {
+            assert!(!public.contains(private), "{mode} {private}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("iVBOR"));
+        server.shutdown().await;
     }
 }

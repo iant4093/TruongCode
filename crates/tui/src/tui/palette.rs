@@ -12,10 +12,10 @@ use uuid::Uuid;
 use super::{
     completions::{fuzzy_match, BuiltinCommand as Builtin, SlashCommandKind},
     display::Setting,
-    input::TranscriptMotion,
+    input::{PromptGuard, TranscriptMotion},
     keymap::Action as Edit,
     queue::QueueAction,
-    state::{AppState, Effect, Overlay, RelativeSession, TabAction},
+    state::{AppState, Effect, NoticeKind, Overlay, RelativeSession, TabAction},
     terminal_commands::{Control, Request as TerminalRequest},
     workspace::WorkspaceList,
 };
@@ -42,6 +42,7 @@ enum Action {
     UndoTurn,
     RedoTurn(Option<Uuid>),
     Stash,
+    ClearPrompt,
     StashPrompt,
     RestorePrompt,
     Output,
@@ -211,7 +212,9 @@ impl Row {
             Action::History(false) => "session.tab.history.back",
             Action::History(true) => "session.tab.history.forward",
             Action::Stash => "prompt.stash.list",
-            Action::StashPrompt if !state.keymap.stash_on_f9() => return "".into(),
+            Action::ClearPrompt => "prompt.clear",
+            Action::StashPrompt => "prompt.stash",
+            Action::RestorePrompt => "prompt.stash.pop",
             Action::Unread => "session.tab.next_unread",
             Action::Reopen => "session.tab.reopen",
             Action::Debug("panel") => "app.debug",
@@ -274,6 +277,7 @@ impl Row {
         // Palette search terms are not slash commands.
         let aliases: &[&str] = match self.action {
             Action::Native(Workers) => &["view subagents"],
+            Action::ClearPrompt => &["prompt.clear", "input_clear", "clear input"],
             Action::CycleVariant => &["variant cycle", "cycle variant", "variant.cycle"],
             _ => &[],
         };
@@ -285,9 +289,16 @@ impl Row {
         }
         if matches!(
             (self.action, query),
-            (Action::StashPrompt, "prompt.stash" | "stash save")
-                | (Action::RestorePrompt, "prompt.stash.pop" | "stash pop")
-                | (Action::Stash, "prompt.stash.list" | "stash list")
+            (
+                Action::StashPrompt,
+                "prompt.stash" | "prompt_stash" | "stash save"
+            ) | (
+                Action::RestorePrompt,
+                "prompt.stash.pop" | "prompt_stash_pop" | "stash pop"
+            ) | (
+                Action::Stash,
+                "prompt.stash.list" | "prompt_stash_list" | "stash list"
+            )
         ) {
             return Some(9_000);
         }
@@ -436,6 +447,7 @@ impl Row {
             Action::RedoTurn(id) if id.is_none() || id != state.turn_redo => {
                 return Some("No undone turn available in this chat.");
             }
+            Action::ClearPrompt => return state.clear_blocked(),
             Action::StashPrompt => return state.stash_size().err().map(|(_, reason)| reason),
             Action::RestorePrompt if state.stash_len() == 0 => {
                 return Some("No stashed drafts. Browse drafts for saved copies.");
@@ -488,6 +500,7 @@ impl Row {
             Action::RedoTurn(_) => "Review the last undone turn before restoring its chat and file changes.",
             Action::Output => "Page through the visible tool result. Press / to find text.",
             Action::StashPrompt => "Keep this prompt and staged files in memory for this workspace.",
+            Action::ClearPrompt => "Move the entire draft and staged files to memory. Restore from stashed drafts.",
             Action::RestorePrompt => "Move the latest stash to the empty composer for editing.",
             Action::Setting(_) => "Open the setting without changing it.",
             Action::Locate(_) => "Find this exact session ID in the current workspace.",
@@ -610,6 +623,72 @@ pub(super) fn unsafe_character(c: char) -> bool {
 }
 
 impl AppState {
+    fn clear_blocked(&self) -> Option<&'static str> {
+        if self.session_id.is_none()
+            || !self.tab_idle()
+            || !self.stash_available()
+            || self.directory_blurred
+            || self.terminals.focused()
+            || self.debug.panel
+            || self.selection.active()
+            || self.picker_barrier
+            || self.clipboard_barrier
+            || self.history_barrier
+            || !self.composer.can_clear_prompt()
+        {
+            return Some("Clear an editable draft from an idle chat.");
+        }
+        self.stash_size().err().map(|(_, reason)| reason)
+    }
+
+    /// An explicit alternative to F9. Recheck credentials when the user
+    /// chooses Clear, never while filtering the palette or painting hints.
+    pub(super) fn clear_prompt(&mut self, protect: PromptGuard<'_>) {
+        if let Some(reason) = self.clear_blocked() {
+            self.push_notice(NoticeKind::Warning, reason);
+            return;
+        }
+        let safe = self.overlay.is_none()
+            && protect().is_ok_and(|protected| {
+                let redactor = protected.output_redactor();
+                let allowed = |value: &str| {
+                    !value.chars().any(|ch| {
+                        ch != '\n'
+                            && (unsafe_character(ch)
+                                || matches!(ch, '\u{200b}' | '\u{2060}' | '\u{feff}'))
+                    }) && !value.lines().any(|line| {
+                        line.trim_start().starts_with(['/', '!'])
+                            || super::editor::sensitive_line(line)
+                    }) && !opencode_core::agent::contains_background_result(value)
+                        && !value.contains("(untrusted reference data only)")
+                        && !protected.contains_diff_value(value)
+                        && (!redactor.is_active() || redactor.redact(value) == value)
+                };
+                allowed(&zeroize::Zeroizing::new(self.composer.text()))
+                    && self.file_labels().all(|(_, name)| allowed(name))
+            });
+        if !safe {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Could not verify this draft is safe to stash. Draft kept.",
+            );
+            return;
+        }
+        self.stash_draft();
+        self.suppress_repeat = true;
+        self.picker_barrier = true;
+        let key = self.key_hint("prompt.stash.pop", "Shift+F9");
+        let key = if key.is_empty() {
+            "Ctrl+P · Restore latest stashed prompt"
+        } else {
+            key.as_ref()
+        };
+        self.push_notice(
+            NoticeKind::Info,
+            format!("Draft cleared · {key} to restore"),
+        );
+    }
+
     pub(super) fn open_palette(&mut self) {
         let Some(session) = self.session_id else {
             return;
@@ -833,6 +912,7 @@ impl AppState {
             "/redo turn",
         ));
         for (action, title, key) in [
+            (Action::ClearPrompt, "Clear prompt", ""),
             (Action::StashPrompt, "Stash prompt", "F9"),
             (
                 Action::RestorePrompt,
@@ -1005,7 +1085,11 @@ impl AppState {
         }
     }
 
-    pub(super) fn handle_palette_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+    pub(super) fn handle_palette_key(
+        &mut self,
+        key: KeyEvent,
+        protect: PromptGuard<'_>,
+    ) -> Vec<Effect> {
         let binding = self.palette_binding(key);
         let Overlay::Palette(menu) = &mut self.overlay else {
             return Vec::new();
@@ -1043,14 +1127,14 @@ impl AppState {
                         self.filter_palette();
                     }
                 }
-                _ => return self.palette_results_key(key),
+                _ => return self.palette_results_key(key, protect),
             }
             return Vec::new();
         }
-        self.palette_results_key(key)
+        self.palette_results_key(key, protect)
     }
 
-    fn palette_results_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+    fn palette_results_key(&mut self, key: KeyEvent, protect: PromptGuard<'_>) -> Vec<Effect> {
         let Overlay::Palette(menu) = &mut self.overlay else {
             return Vec::new();
         };
@@ -1067,7 +1151,7 @@ impl AppState {
                 KeyCode::PageDown => {
                     menu.selected = menu.selected.saturating_add(menu.page).min(last)
                 }
-                KeyCode::Enter if press => return self.accept_palette(),
+                KeyCode::Enter if press => return self.accept_palette_checked(protect),
                 KeyCode::Char(c) if !c.is_control() => {
                     self.edit_palette_query(Some(&c.to_string()))
                 }
@@ -1171,6 +1255,10 @@ impl AppState {
     }
 
     pub(super) fn accept_palette(&mut self) -> Vec<Effect> {
+        self.accept_palette_checked(&mut || Err("Physical key required."))
+    }
+
+    fn accept_palette_checked(&mut self, protect: PromptGuard<'_>) -> Vec<Effect> {
         use Builtin::*;
         let Overlay::Palette(menu) = &self.overlay else {
             return Vec::new();
@@ -1189,6 +1277,7 @@ impl AppState {
         if matches!(
             row.action,
             Action::Stash
+                | Action::ClearPrompt
                 | Action::StashPrompt
                 | Action::RestorePrompt
                 | Action::Native(Init | Review | PasteImage)
@@ -1279,6 +1368,7 @@ impl AppState {
             Action::UndoTurn => self.open_navigation(true, ""),
             Action::RedoTurn(Some(id)) => return vec![Effect::ReviewTurnRedo(id)],
             Action::RedoTurn(None) => return Vec::new(),
+            Action::ClearPrompt => self.clear_prompt(protect),
             Action::StashPrompt => self.stash_draft(),
             Action::RestorePrompt => self.restore_stash(0),
             Action::Stash => self.open_stash(),

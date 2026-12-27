@@ -818,6 +818,162 @@ fn workspace_reload_key_reuses_idle_checks_and_releases_the_old_leader_binding()
 }
 
 #[test]
+fn clear_prompt_leaves_altgr_and_priority_inputs_to_their_original_owner() {
+    let mut s = state(r#"{"prompt.clear":"alt+a,f6"}"#);
+    s.composer.set_text("typing ");
+    let altgr = KeyEvent::new(KeyCode::Char('€'), CTRL | Mods::ALT);
+    assert!(s
+        .handle_platform_key(altgr, Instant::now(), true, || panic!(
+            "AltGr never asks for credentials"
+        ))
+        .is_empty());
+    assert_eq!(s.composer.text(), "typing €");
+    let key = KeyCode::F(6);
+    for guard in [
+        "busy",
+        "blur",
+        "worker",
+        "clipboard",
+        "history",
+        "review",
+        "shell",
+    ] {
+        s.busy = guard == "busy";
+        s.directory_blurred = guard == "blur";
+        s.worker_parent = (guard == "worker").then(Uuid::new_v4);
+        s.clipboard_barrier = guard == "clipboard";
+        s.history_barrier = guard == "history";
+        s.picker_barrier = guard == "review";
+        s.user_shell = if guard == "shell" {
+            UserShell::Editing
+        } else {
+            UserShell::Off
+        };
+        assert!(press(&mut s, key, NONE).is_empty(), "{guard}");
+        assert_eq!(s.composer.text(), "typing €", "{guard}");
+        assert_eq!(s.stash_len(), 0, "{guard}");
+    }
+}
+
+#[test]
+fn prompt_clear_is_opt_in_keeps_interrupts_and_only_checks_credentials_on_use() {
+    let mut s = state(r#"{"input_clear":"f5","prompt.stash.pop":"f6"}"#);
+    s.composer.set_text("keep these words");
+    s.composer.select_drag(3..9, true);
+    let now = Instant::now();
+    assert!(s
+        .handle_key(KeyEvent::new(KeyCode::F(5), NONE), now)
+        .is_empty());
+    assert_eq!(s.composer.text(), "keep these words");
+    assert_eq!(s.stash_len(), 0);
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        let event = KeyEvent::new_with_kind(KeyCode::F(5), NONE, kind);
+        assert!(s
+            .handle_key_with_recall(event, now, || panic!("inert key read credentials"))
+            .is_empty());
+    }
+    assert!(s
+        .handle_key_with_recall(KeyEvent::new(KeyCode::F(5), NONE), now, || Err("offline"))
+        .is_empty());
+    assert_eq!(s.composer.text(), "keep these words");
+    assert_eq!(s.stash_len(), 0);
+    let mut checks = 0;
+    assert!(s
+        .handle_key_with_recall(KeyEvent::new(KeyCode::F(5), NONE), now, || {
+            checks += 1;
+            Ok(Default::default())
+        })
+        .is_empty());
+    assert_eq!(checks, 1);
+    assert!(s.composer.is_empty() && s.stash_len() == 1);
+    assert!(s.picker_barrier);
+    assert!(press(&mut s, KeyCode::Enter, NONE).is_empty());
+    visible_hint_frame(&mut s);
+    assert!(!s.picker_barrier);
+    assert!(press(&mut s, KeyCode::F(6), NONE).is_empty());
+    assert_eq!(s.composer.text(), "keep these words");
+    assert_eq!(s.composer.selection(), Some(3..9));
+    assert!(s.composer.history().is_empty());
+    s.composer.deselect();
+    assert!(press(&mut s, KeyCode::Char('c'), CTRL).is_empty());
+    assert!(s.quit_armed);
+    assert_eq!(s.composer.text(), "keep these words");
+    assert_eq!(press(&mut s, KeyCode::Char('c'), CTRL), vec![Effect::Quit]);
+    s.busy = true;
+    assert_eq!(
+        press(&mut s, KeyCode::Char('c'), CTRL),
+        vec![Effect::CancelTurn]
+    );
+    assert_eq!(s.stash_len(), 0);
+}
+
+#[test]
+fn stash_shortcuts_follow_remaps_disable_and_restore_the_exact_local_draft() {
+    let mut s =
+        state(r#"{"prompt.stash":"f5","prompt.stash.pop":"<leader>r","prompt.stash.list":"none"}"#);
+    let draft = "review 界 later";
+    s.composer.set_text(draft);
+    s.composer.move_left();
+    let cursor = s.composer.cursor();
+    for key in [KeyCode::F(9), KeyCode::F(10)] {
+        assert!(press(&mut s, key, NONE).is_empty());
+        assert!(s.overlay.is_none() && s.stash_len() == 0);
+        assert_eq!(s.composer.text(), draft);
+    }
+    assert!(press(&mut s, KeyCode::F(5), NONE).is_empty());
+    assert!(s.composer.is_empty() && s.stash_len() == 1);
+    assert!(press(&mut s, KeyCode::F(9), Mods::SHIFT).is_empty());
+    assert!(s.composer.is_empty() && s.stash_len() == 1);
+    assert!(press(&mut s, KeyCode::Char('x'), CTRL).is_empty());
+    assert!(press(&mut s, KeyCode::Char('r'), NONE).is_empty());
+    assert_eq!(s.composer.text(), draft);
+    assert_eq!(s.composer.cursor(), cursor);
+    assert!(s.stash_len() == 0 && s.composer.history().is_empty());
+    assert!(!s.keymap.stash_on_f9());
+    assert_eq!(s.key_hint("prompt.stash", "F9"), "F5");
+    assert_eq!(s.key_hint("prompt.stash.pop", "Shift+F9"), "Ctrl+X R");
+    assert!(s.key_hint("prompt.stash.list", "F10").is_empty());
+    let rows = s.keymap.rows(s.view, false);
+    assert!(rows.contains(&("F5".into(), "Stash prompt")));
+    assert!(rows.contains(&("Ctrl+X R".into(), "Restore latest stashed prompt")));
+    assert!(!s.keymap.retain_help("F9 / Shift+F9 / F10"));
+}
+
+#[test]
+fn disabled_stash_strokes_and_private_states_cannot_consume_drafts() {
+    let mut s = state(r#"{"keybinds":{"prompt.stash":false,"prompt_stash_pop":"none"}}"#);
+    s.composer.set_text("unsent");
+    assert!(press(&mut s, KeyCode::F(9), NONE).is_empty());
+    assert_eq!(s.composer.text(), "unsent");
+    assert_eq!(s.stash_len(), 0);
+    s.stash_draft();
+    assert!(press(&mut s, KeyCode::F(9), Mods::SHIFT).is_empty());
+    assert!(s.composer.is_empty() && s.stash_len() == 1);
+    s.keymap = serde_json::from_str(r#"{"prompt.stash":"f5","prompt.stash.pop":"f6"}"#).unwrap();
+    for guard in ["picker", "clipboard", "shell", "worker"] {
+        s.picker_barrier = guard == "picker";
+        s.clipboard_barrier = guard == "clipboard";
+        s.user_shell = if guard == "shell" {
+            UserShell::Editing
+        } else {
+            UserShell::Off
+        };
+        s.worker_parent = (guard == "worker").then(Uuid::new_v4);
+        assert!(press(&mut s, KeyCode::F(6), NONE).is_empty());
+        assert!(s.composer.is_empty() && s.stash_len() == 1, "{guard}");
+        s.composer.set_text("do not stash");
+        assert!(press(&mut s, KeyCode::F(5), NONE).is_empty());
+        assert_eq!(s.composer.text(), "do not stash", "{guard}");
+        assert_eq!(s.stash_len(), 1);
+        s.composer.clear();
+    }
+    s.worker_parent = None;
+    assert!(press(&mut s, KeyCode::F(6), NONE).is_empty());
+    assert_eq!(s.composer.text(), "unsent");
+    assert_eq!(s.stash_len(), 0);
+}
+
+#[test]
 fn function_key_toggles_leave_queue_stash_restore_and_other_modifiers_protected() {
     let mut s = state(
         r#"{"app.toggle.paste_summary":"f8","terminal.title.toggle":"f9","opencode.settings":"f10"}"#,

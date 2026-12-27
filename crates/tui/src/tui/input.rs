@@ -66,6 +66,10 @@ use crate::tui::state::{
 mod edit;
 mod shortcuts;
 
+/// Lazily consult the host for the one focused action that needs it.
+pub(super) type PromptGuard<'a> =
+    &'a mut dyn FnMut() -> Result<super::editor::ProtectedValues, &'static str>;
+
 /// Additional draft shortcuts in the help overlay.
 pub(super) const EDIT_BINDINGS: &[(&str, &str)] = &[
     (
@@ -398,11 +402,12 @@ impl AppState {
     /// protocol) are ignored. The clock controls both the Ctrl+X shortcut
     /// timeout and the idle double-tap quit window.
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Vec<Effect> {
-        self.handle_key_with_recall(key, now, || Ok(Default::default()))
+        self.route_platform_key(key, now, cfg!(windows), None::<fn() -> _>)
     }
 
     /// The host checks the active credential stores lazily. A cursor move,
     /// modal key or tool-card selection must not read a credential file.
+    #[cfg(test)]
     pub(super) fn handle_key_with_recall(
         &mut self,
         key: KeyEvent,
@@ -454,6 +459,16 @@ impl AppState {
         now: Instant,
         windows: bool,
         protect: impl FnOnce() -> Result<super::editor::ProtectedValues, &'static str>,
+    ) -> Vec<Effect> {
+        self.route_platform_key(key, now, windows, Some(protect))
+    }
+
+    fn route_platform_key(
+        &mut self,
+        key: KeyEvent,
+        now: Instant,
+        windows: bool,
+        mut guard: Option<impl FnOnce() -> Result<super::editor::ProtectedValues, &'static str>>,
     ) -> Vec<Effect> {
         self.tab_pointer.button_press = None;
         if matches!(
@@ -626,8 +641,13 @@ impl AppState {
         if self.saved_search.is_some() && self.prompt_available() {
             return self.saved_search_key(key);
         }
+        // Only a live host can attest that Clear will keep no sensitive text.
+        let mut protect = || match guard.take() {
+            Some(read) => read(),
+            None => Err("Draft check unavailable."),
+        };
         if leader {
-            if let Some(effects) = self.mapped_key(key, true) {
+            if let Some(effects) = self.mapped_key(key, true, &mut protect) {
                 return effects;
             }
             return self.leader_key(key);
@@ -660,7 +680,7 @@ impl AppState {
 
         // 3. Modal overlays (model picker, session switcher, help) consume keys.
         if self.overlay.is_modal() {
-            return self.handle_overlay_key(key);
+            return self.handle_overlay_key(key, &mut protect);
         }
 
         if key.kind == KeyEventKind::Press && self.keymap.is_leader(self.view, key) {
@@ -675,9 +695,11 @@ impl AppState {
             return Vec::new();
         }
 
-        if let Some(effects) = self.mapped_key(key, false) {
+        if let Some(effects) = self.mapped_key(key, false, &mut protect) {
             return effects;
         }
+        // Preserve the standalone editor's in-memory recall behavior.
+        let protect = || guard.map_or_else(|| Ok(Default::default()), |read| read());
 
         if key.modifiers.is_empty()
             && matches!(key.code, KeyCode::Esc | KeyCode::Enter)
@@ -821,15 +843,15 @@ impl AppState {
                     self.change_view(Setting::Tools, false);
                     return Vec::new();
                 }
-                KeyCode::F(9) | KeyCode::F(10) => {
+                KeyCode::F(9) => {
+                    self.draft_shortcut(shift);
+                    return Vec::new();
+                }
+                KeyCode::F(10) => {
                     if self.worker_parent.is_some() {
                         self.worker_notice();
-                    } else if key.code == KeyCode::F(10) {
-                        self.open_stash();
-                    } else if shift {
-                        self.restore_stash(0);
                     } else {
-                        self.stash_draft();
+                        self.open_stash();
                     }
                     return Vec::new();
                 }
@@ -1884,6 +1906,16 @@ impl AppState {
         Vec::new()
     }
 
+    pub(super) fn draft_shortcut(&mut self, restore: bool) {
+        if self.worker_parent.is_some() {
+            self.worker_notice();
+        } else if restore {
+            self.restore_stash(0);
+        } else {
+            self.stash_draft();
+        }
+    }
+
     fn interrupt(&mut self, now: Instant) -> Vec<Effect> {
         if self.busy {
             self.cancelling = true;
@@ -2425,7 +2457,7 @@ impl AppState {
         true
     }
 
-    fn handle_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+    fn handle_overlay_key(&mut self, key: KeyEvent, protect: PromptGuard<'_>) -> Vec<Effect> {
         self.reset_interrupt();
         if self.draft_picker_blurred()
             && key.code != KeyCode::Esc
@@ -2469,7 +2501,7 @@ impl AppState {
             return self.fork_key(key);
         }
         if matches!(self.overlay, Overlay::Palette(_)) {
-            return self.handle_palette_key(key);
+            return self.handle_palette_key(key, protect);
         }
         if matches!(self.overlay, Overlay::McpPrompt(_)) {
             return self.mcp_prompt_key(key);

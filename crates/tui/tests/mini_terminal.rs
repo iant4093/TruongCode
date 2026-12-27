@@ -55,6 +55,8 @@ mod launch_chat;
 #[path = "mini_terminal/launch_session.rs"]
 mod launch_session;
 
+#[path = "mini_terminal/failures.rs"]
+mod failures;
 #[path = "mini_terminal/leader_editor.rs"]
 mod leader_editor;
 #[path = "mini_terminal/link_references.rs"]
@@ -73,6 +75,8 @@ mod mcp_form;
 mod mcp_list;
 #[path = "support/mention_skills.rs"]
 mod mention_skills;
+#[path = "mini_terminal/mono_replay.rs"]
+mod mono_replay;
 #[path = "mini_terminal/overview.rs"]
 mod overview;
 #[path = "mini_terminal/permission_choices.rs"]

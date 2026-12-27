@@ -194,6 +194,15 @@ struct TurnReply {
     sender: Option<mpsc::UnboundedSender<Background>>,
 }
 
+// The provider's Error event carries the inner diagnostic, whereas
+// failures from the runner itself carry the complete AgentError.
+fn failure_detail(error: &AgentError) -> String {
+    match error {
+        AgentError::Provider(provider) => provider.to_string(),
+        _ => error.to_string(),
+    }
+}
+
 impl TurnReply {
     fn send(mut self, result: Result<TurnOutcome, AgentError>) {
         if let Some(sender) = self.sender.take() {
@@ -4924,6 +4933,7 @@ impl Host {
     }
 
     fn turn_reply(&mut self, job: u64) -> TurnReply {
+        self.state.fatal_notice = None;
         self.pending_turn = Some(PendingTurn {
             job,
             session: self.session_id,
@@ -6896,6 +6906,19 @@ impl Host {
                         Err(_) => reason == TurnStopReason::Error,
                     };
                     if matches {
+                        if let Err(error) = &result {
+                            let message = failure_detail(error);
+                            // Lag may drop the diagnostic while preserving
+                            // TurnFinished. Restore that precise failure
+                            // before its summary, even after another notice.
+                            if !self.state.failure_matches(&message) {
+                                self.state.apply_event(&AgentEvent::Error {
+                                    session_id: Some(self.session_id),
+                                    message,
+                                    fatal: true,
+                                });
+                            }
+                        }
                         self.state.apply_event(&AgentEvent::TurnFinished {
                             session_id: self.session_id,
                             steps,
@@ -6952,7 +6975,7 @@ impl Host {
                     Err(error) => {
                         self.state.last_exit_code = EXIT_ERROR;
                         if !self.state.turn_finished_seen {
-                            self.state.finish_turn_with_error(&error.to_string());
+                            self.state.finish_turn_with_error(&failure_detail(&error));
                         }
                         self.state.finish_mini_turn(job_id, None);
                         self.rebuild_runner();

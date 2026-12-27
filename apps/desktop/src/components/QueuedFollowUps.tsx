@@ -26,7 +26,7 @@ import {
 import { commandOverrideSummary } from '../lib/commands';
 import type { ActiveSteer } from '../lib/steering';
 import type { QueueSteer, Withdrawal } from '../lib/queueSteer';
-import type { QueueEdit, QueueEditor } from '../lib/queueEdits';
+import { queueEditContent, type QueueEdit, type QueueEditor } from '../lib/queueEdits';
 import { useQueueDrag } from './QueueDrag';
 import { WithdrawSteer } from './PendingSteers';
 
@@ -128,6 +128,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   // ID cannot inherit an editor opened for a previous immutable item.
   const [localItem, setLocalItem] = useState<QueuedPrompt | null>(null);
   const edit = editor?.resume;
+  const full = edit?.draft.full;
+  const questionOnly = edit?.questionStart !== undefined && !full;
   const editingItem = editor ? edit?.item ?? null : localItem;
   const editingId = editingItem && items.includes(editingItem) ? editingItem.id : null;
   const [draft, setDraft] = useState<{ item: QueuedPrompt; text: string }>();
@@ -183,19 +185,22 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
     }
     const textarea = editRef.current;
     if (textarea === null) return;
-    if (focusEdit.current === editingItem) {
+    const opened = focusEdit.current === editingItem;
+    if (opened) {
       focusEdit.current = null;
       textarea.focus();
-      const end = textarea.value.length;
-      textarea.setSelectionRange(end, end);
-    } else if (edit) {
+    }
+    if (edit) {
       // When returning to a parked draft, restore the selection without
       // stealing focus from the tab, composer or a blocking dialog.
       const { start, end, direction, top } = edit.draft;
       textarea.setSelectionRange(start, end, direction);
-      textarea.scrollTop = top;
+      if (!opened) textarea.scrollTop = top;
+    } else if (opened) {
+      const end = textarea.value.length;
+      textarea.setSelectionRange(end, end);
     }
-  }, [editingId, editingItem, edit]);
+  }, [editingId, editingItem, edit, full]);
 
   // Chromium and WebKit can dispatch select on the field without React's
   // document selectionchange handler (e.g. a range set by assistive input).
@@ -205,7 +210,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
     const saveRange = () => remember(field);
     field.addEventListener('select', saveRange);
     return () => field.removeEventListener('select', saveRange);
-  }, [edit, editor]);
+  }, [edit, editor, full]);
 
   // Restore in the same commit so the next Escape still belongs to the
   // queue. A removed item cannot transfer focus to a different prompt.
@@ -218,19 +223,36 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   }, [editingId]);
 
   function beginEdit(item: QueuedPrompt) {
-    if (editor && !editor.start(item)) return;
+    const opened = editor?.start(item);
+    if (editor && !opened) return;
     focusEdit.current = item;
     setExpanded(true);
     if (!editor) setLocalItem(item);
-    setDraft({ item, text: item.text });
+    setDraft({ item, text: opened?.draft.text ?? item.text });
     setEditError(null);
   }
 
   function remember(field: HTMLTextAreaElement) {
-    if (edit) editor?.remember(edit, {
+    if (edit && field === editRef.current && edit.draft.full === full) editor?.remember(edit, {
       text: field.value, start: field.selectionStart, end: field.selectionEnd,
-      direction: field.selectionDirection, top: field.scrollTop,
+      direction: field.selectionDirection, top: field.scrollTop, full,
     });
+  }
+
+  function editFullText() {
+    if (!editor || !edit || locked || edit.draft.full || edit.draft.text !== editText ||
+        edit.questionStart === undefined) return;
+    const content = queueEditContent(edit);
+    if (!content) return;
+    const { start, end, direction } = edit.draft;
+    const next = {
+      text: content.text, full: true as const, direction, top: 0,
+      start: start + edit.questionStart, end: end + edit.questionStart,
+    };
+    if (!editor.remember(edit, next)) return;
+    focusEdit.current = edit.item;
+    setDraft({ item: edit.item, text: next.text });
+    setEditError(null);
   }
 
   function closeEdit(id: string, saved = false) {
@@ -421,9 +443,11 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                 data-queue-item={item.id}
               >
                 <textarea
+                  key={full ? 'full' : 'prompt'}
                   ref={editRef}
                   className="followup-queue-edit-input"
                   aria-label={`Edit queued prompt ${position}`}
+                  aria-describedby={questionOnly ? listId + '-context' : undefined}
                   value={editText}
                   rows={2}
                   spellCheck={false}
@@ -438,6 +462,17 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                   onKeyDown={(event) => handleEditKeyDown(event, item.id)}
                 />
                 <div className="followup-queue-edit-actions">
+                  {questionOnly && item.quotePreview && (
+                    <div className="followup-queue-edit-context">
+                      <span id={listId + '-context'} title={item.quotePreview.source}>
+                        {item.quotePreview.count === 1 ? '1 quote kept' : item.quotePreview.count + ' quotes kept'}
+                      </span>
+                      <button type="button" className="button button-quiet" disabled={locked}
+                        title="Include the quotes and comments in the editor" onClick={editFullText}>
+                        Edit full text
+                      </button>
+                    </div>
+                  )}
                   {editError !== null && (
                     <span className="followup-queue-error" role="alert">
                       {editError}

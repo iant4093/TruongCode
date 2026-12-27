@@ -216,6 +216,33 @@ it('keeps a selected sample through ranking and does not fall back to a removed 
   expect(calls('send_prompt')).toEqual([]);
 });
 
+it('retires a scrolled file review and accepts only a fresh visible path on a new filter', async () => {
+  await type('Look @Report');
+  await advance();
+  await finish(0, 'Report-one.md', 'Report-two.md');
+  expect(selected()).toBe('Report-one.md');
+  const list = popup()!;
+  const button = () => host.querySelector<HTMLButtonElement>('.composer-workspace-review button');
+  expect(button()?.disabled).toBe(false);
+  const first = list.querySelector<HTMLElement>('[aria-selected="true"]')!;
+  vi.spyOn(first, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -10, 80, 10));
+  await key('F4');
+  expect(button()?.disabled).toBe(true);
+  expect(selected()).toBeUndefined();
+  await key('Tab');
+  await key('Enter');
+  expect(calls('preview_workspace_context')).toEqual([]);
+  expect(calls('attach_workspace_context')).toEqual([]);
+  expect(field().value).toBe('Look @Report');
+  await type('Look @Report-t');
+  await advance();
+  await finish(1, 'Report-two.md');
+  expect(selected()).toBe('Report-two.md');
+  await key('Tab');
+  expect(field().value).toBe('Look @Report-two.md ');
+  expect(calls('send_prompt')).toEqual([]);
+});
+
 it('cancels on a different chat even when the next query is identical', async () => {
   await type('@Missing');
   await advance();

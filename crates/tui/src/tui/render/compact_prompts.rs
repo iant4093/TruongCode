@@ -6,7 +6,21 @@ use ratatui::symbols::border;
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Chrome(bool);
 
+pub(super) const ASCII_BORDER: border::Set = border::Set {
+    top_left: "+",
+    top_right: "+",
+    bottom_left: "+",
+    bottom_right: "+",
+    vertical_left: "|",
+    vertical_right: "|",
+    horizontal_top: "-",
+    horizontal_bottom: "-",
+};
+
 impl Chrome {
+    pub(super) fn mini(state: &AppState) -> Self {
+        Self(state.ascii_mini())
+    }
     pub(super) fn new(state: &AppState, area: Rect) -> Self {
         Self(
             state.colors.compact_chrome(state.view.colors)
@@ -56,16 +70,7 @@ impl Chrome {
             return modal_block(title, color, theme);
         }
         Block::bordered()
-            .border_set(border::Set {
-                top_left: "+",
-                top_right: "+",
-                bottom_left: "+",
-                bottom_right: "+",
-                vertical_left: "|",
-                vertical_right: "|",
-                horizontal_top: "-",
-                horizontal_bottom: "-",
-            })
+            .border_set(ASCII_BORDER)
             .border_style(Style::new().fg(color))
             .style(Style::new().bg(theme.surface).fg(theme.text))
             .title(format!(" {} ", self.label(&title)))

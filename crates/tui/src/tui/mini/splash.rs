@@ -123,10 +123,15 @@ impl Splash {
         if !std::mem::take(&mut self.pending) {
             return String::new();
         }
+        let (brand, separator) = if state.ascii_mini() {
+            ("[T] TruongCode Mini", " - ")
+        } else {
+            (BRAND, " · ")
+        };
         if self.owner.is_some() {
             if let Some(reviewed) = review() {
                 if self.command(state, &reviewed).is_some() {
-                    let header = format!("{BRAND} · {}", state.session_title);
+                    let header = format!("{brand}{separator}{}", state.session_title);
                     if fits(&header, size) && reviewed.1.automatic(&header) {
                         return format!("{header}\r\n");
                     }
@@ -134,7 +139,7 @@ impl Splash {
             }
             self.owner = None;
         }
-        format!("{BRAND}\r\n")
+        format!("{brand}\r\n")
     }
 }
 
@@ -222,7 +227,8 @@ impl Surface {
         if !fits(&command, size) {
             return Ok(());
         }
-        let titled = format!("{} · {}", state.session_title, command.as_str());
+        let separator = if state.ascii_mini() { " - " } else { " · " };
+        let titled = format!("{}{separator}{}", state.session_title, command.as_str());
         let line = if fits(&titled, size) && review.1.automatic(&titled) {
             titled.as_str()
         } else {

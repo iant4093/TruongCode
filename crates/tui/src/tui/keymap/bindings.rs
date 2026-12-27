@@ -87,9 +87,11 @@ impl Stroke {
             }
             _ => {
                 let n = key.strip_prefix('f')?.parse::<u8>().ok()?;
-                // Keep Help, Mini's private screen and Shift+F9 (restore).
+                // Keep Help and Mini's private screen. Shift+F9 is
+                // reserved for restoring a stash in accepted_by below.
                 if !(2..=11).contains(&n)
-                    || matches!(n, 8 | 9) && !mods.is_empty()
+                    || n == 8 && !mods.is_empty()
+                    || n == 9 && !matches!(mods, Mods::NONE | Mods::SHIFT)
                     || format!("f{n}") != key
                 {
                     return None;
@@ -164,6 +166,14 @@ impl Stroke {
         // view preference may displace either. Ctrl+Q and the prompt
         // palette remain available for queueing and stashing.
         if matches!(self.code, KeyCode::F(8 | 9)) {
+            if self.code == KeyCode::F(9) && !self.leader {
+                if self.mods == Mods::SHIFT {
+                    return action == Action::RestorePrompt;
+                }
+                if self.mods.is_empty() && action == Action::StashPrompt {
+                    return true;
+                }
+            }
             return self.mods.is_empty()
                 && !self.leader
                 && matches!(

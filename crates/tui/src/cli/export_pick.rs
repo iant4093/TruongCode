@@ -1,4 +1,4 @@
-//! Interactive selection only. All UI goes to the alternate screen on
+//! Active workspace selection. All interactive UI goes to the alternate screen on
 //! stderr. A choice is a candidate for revalidation, never an export grant.
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use opencode_core::agent::TaskTextCheck;
@@ -49,6 +49,64 @@ fn safe(text: &str, check: &TaskTextCheck) -> bool {
         && check(text)
 }
 
+// Retain the directory, never a database transaction, across a user's
+// choice. Both metadata and payload use read-only, migration-free snapshots.
+struct Candidates {
+    directory: crate::worktrees::WorkspaceDirectory,
+    path: std::path::PathBuf,
+    rows: Vec<SessionRecord>,
+}
+
+impl Candidates {
+    fn read(paths: &ConfigPaths, workspace: &str, empty: &str) -> Result<Self, CliError> {
+        let unavailable = || CliError::Message(UNAVAILABLE.into());
+        let data = super::session::history_directory(paths)?;
+        if !data.try_exists().map_err(|_| unavailable())? {
+            return Err(CliError::Message(empty.into()));
+        }
+        let directory =
+            crate::worktrees::WorkspaceDirectory::open(&data).map_err(|_| unavailable())?;
+        let path = data.join(runtime::DB_FILENAME);
+        let rows =
+            SqliteRepository::export_candidates(&path, workspace).map_err(|_| unavailable())?;
+        if !directory.is_current() {
+            return Err(unavailable());
+        }
+        if rows.is_empty() {
+            return Err(CliError::Message(empty.into()));
+        }
+        Ok(Self {
+            directory,
+            path,
+            rows,
+        })
+    }
+
+    fn reviewed(&self, workspace: &str, selected: &SessionRecord) -> Option<SqliteRepository> {
+        if !self.directory.is_current() {
+            return None;
+        }
+        let snapshot =
+            SqliteRepository::reviewed_export(&self.path, workspace, selected).ok()??;
+        self.directory.is_current().then_some(snapshot)
+    }
+}
+
+pub(super) fn latest(
+    paths: &ConfigPaths,
+    workspace: &str,
+) -> Result<(SqliteRepository, SessionRecord), CliError> {
+    const EMPTY: &str = "no sessions in this workspace available for export. Pass a session ID or start an active chat.";
+    let choices = Candidates::read(paths, workspace, EMPTY)?;
+    let changed = || CliError::Message("The chat or workspace changed. Run export again.".into());
+    let selected = choices.rows.first().ok_or_else(changed)?;
+    if runtime::current_workspace_root()? != paths.workspace_root {
+        return Err(changed());
+    }
+    let repository = choices.reviewed(workspace, selected).ok_or_else(changed)?;
+    Ok((repository, selected.clone()))
+}
+
 pub(super) fn choose(
     paths: &ConfigPaths,
     workspace: &str,
@@ -64,17 +122,14 @@ pub(super) fn choose(
         ));
     }
 
-    let path = runtime::database_path(paths);
-    let rows = SqliteRepository::export_candidates(&path, workspace)
-        .map_err(|_| CliError::Message(UNAVAILABLE.into()))?;
-    if rows.is_empty() {
-        return Err(CliError::Message(
-            "No active chats available to export in this workspace.".into(),
-        ));
-    }
+    let choices = Candidates::read(
+        paths,
+        workspace,
+        "No active chats available to export in this workspace.",
+    )?;
     let check = runtime::reference_text_check(paths)
         .ok_or_else(|| CliError::Message(UNAVAILABLE.into()))?;
-    let mut picker = Picker::new(&rows, check, args.sanitize, args.output.is_some());
+    let mut picker = Picker::new(&choices.rows, check, args.sanitize, args.output.is_some());
     picker.recordings = args.include_recordings;
     let Some(index) =
         wizard::screen::interact(&mut picker, draw, Picker::handle).map_err(|_| {
@@ -85,7 +140,7 @@ pub(super) fn choose(
     };
 
     let changed = || CliError::Message(STALE.into());
-    let selected = rows.get(index).ok_or_else(changed)?;
+    let selected = choices.rows.get(index).ok_or_else(changed)?;
     let fresh = runtime::reference_text_check(paths).ok_or_else(changed)?;
     if runtime::current_workspace_root().map_err(|_| changed())? != paths.workspace_root
         || checked_title(&selected.title, &fresh) != picker.labels[index]
@@ -101,9 +156,7 @@ pub(super) fn choose(
             "Private title. Choose --sanitize or export to a local file with -o.".into(),
         ));
     }
-    let reviewed = SqliteRepository::reviewed_export(&path, workspace, selected)
-        .map_err(|_| changed())?
-        .ok_or_else(changed)?;
+    let reviewed = choices.reviewed(workspace, selected).ok_or_else(changed)?;
     Ok(Some((reviewed, selected.clone())))
 }
 
@@ -375,6 +428,30 @@ mod tests {
     use crossterm::event::KeyEvent;
     use opencode_storage::repository::NewSession;
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[cfg(unix)]
+    #[test]
+    fn identical_rows_in_a_replaced_history_directory_do_not_inherit_export_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("cfg"),
+            root.path().join("data"),
+            root.path(),
+        );
+        let path = runtime::database_path(&paths);
+        let db = SqliteRepository::open(&path).unwrap();
+        let selected = db.create_session(&NewSession::new("here", "test")).unwrap();
+        drop(db);
+        let choices = Candidates::read(&paths, "here", "empty").unwrap();
+        assert_eq!(choices.rows.as_slice(), std::slice::from_ref(&selected));
+        let old = root.path().join("old");
+        std::fs::rename(&paths.data_dir, &old).unwrap();
+        std::fs::create_dir(&paths.data_dir).unwrap();
+        std::fs::copy(old.join(runtime::DB_FILENAME), &path).unwrap();
+        assert!(choices.reviewed("here", &selected).is_none());
+        let current = Candidates::read(&paths, "here", "empty").unwrap();
+        assert!(current.reviewed("here", &selected).is_some());
+    }
 
     fn rows(names: &[&str]) -> Vec<SessionRecord> {
         let db = SqliteRepository::open_in_memory().unwrap();

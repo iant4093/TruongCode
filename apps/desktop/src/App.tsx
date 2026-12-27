@@ -880,7 +880,7 @@ import {
   type QueueStore,
   type QueuedPrompt,
 } from './lib/followups';
-import { QueueEdits, type QueueEdit } from './lib/queueEdits';
+import { queueEditContent, QueueEdits, type QueueEdit } from './lib/queueEdits';
 import { QUEUE_UNDO_MS, removeForUndo } from './lib/queueUndo';
 import { ArchiveSync, mergeSessionArchives } from './lib/archive';
 import {
@@ -5591,12 +5591,16 @@ export function App() {
   }
 
   /** Inline edit save; returns a user-facing error or null on success. */
-  function handleEditQueued(edit: QueueEdit, text: string): string | null {
+  function handleEditQueued(edit: QueueEdit): string | null {
     const id = edit.item.id;
-    if (isPrivateCommand(text) || desktopAction(text)) return 'Run this local command directly in the composer.';
-    if (directoryArgument(text) !== undefined) return 'Run /cd directly in an idle chat.';
+    const content = queueEditContent(edit);
+    if (!content) return 'This queue changed. Review the prompt again.';
+    const { text, question } = content;
+    if (!question.trim()) return 'Prompt cannot be empty.';
+    if (isPrivateCommand(question) || desktopAction(question)) return 'Run this local command directly in the composer.';
+    if (directoryArgument(question) !== undefined) return 'Run /cd directly in an idle chat.';
     const sessionId = ref.current.board.activeSessionId;
-    const result = updateQueuedPrompt(queuesRef.current, sessionId, id, text);
+    const result = updateQueuedPrompt(queuesRef.current, sessionId, id, text, edit.owner);
     if (!result.ok) {
       if (result.reason === 'empty') return 'Prompt cannot be empty.';
       if (result.reason === 'too-long') return 'Prompt is too long to queue.';
@@ -21204,10 +21208,13 @@ export function App() {
         },
         remember(edit: QueueEdit, draft: QueueEdit['draft']) {
           const cur = ref.current;
+          if (draft.full && !edit.draft.full && (!current(true) || getContextMenuRequest())) return false;
           if (cur.composerOwner === queueOwner && cur.preferences.activeTabId === queueTab &&
               queueEdits.matches(edit, queueForSession(queuesRef.current, queueSession), displayedQueueTarget(cur.board))) {
             edit.draft = draft;
+            return true;
           }
+          return false;
         },
         cancel(edit: QueueEdit) {
           if (!current(true) || !queueEdits.matches(edit, activeQueue, displayedQueueTarget(ref.current.board))) return false;
@@ -21241,7 +21248,7 @@ export function App() {
       onEdit(id: string, text: string, edit?: QueueEdit) {
         return edit && edit.item.id === id && edit.draft.text === text && current(true) &&
           queueEdits.matches(edit, activeQueue, displayedQueueTarget(ref.current.board))
-          ? handleEditQueued(edit, text) : 'This queue changed. Review the prompt again.';
+          ? handleEditQueued(edit) : 'This queue changed. Review the prompt again.';
       },
       onClear(keyboard?: boolean) { if (current()) handleRemoveQueued(undefined, keyboard); },
       onSendNext() { if (current()) handleSendNext(); },

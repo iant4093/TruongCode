@@ -737,6 +737,113 @@ fn custom_choices_are_bounded_and_can_never_resolve_to_a_replaced_entry() {
 }
 
 #[tokio::test]
+async fn clear_prompt_uses_the_checked_live_palette_and_preserves_the_entire_selection() {
+    let provider = MockAnthropic::start().await;
+    for mini in [None, Some(10)] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini;
+        host.state.keymap =
+            serde_json::from_str(r#"{"prompt.clear":"<leader>j","prompt.stash.pop":"f5"}"#)
+                .unwrap();
+        let draft = "the whole café draft";
+        host.state.composer.set_text(draft);
+        host.state.composer.select_drag(2..9, false);
+        for term in ["clear prompt", "prompt.clear", "input_clear", "clear input"] {
+            search(&mut host, term).await;
+            let row = &menu(&host).rows[0];
+            assert_eq!(row.title, "Clear prompt", "{term}");
+            assert_eq!(row.shortcut_hint(&host.state), "Ctrl+X J");
+            assert!(row.blocked(&host.state).is_none());
+            assert!(row.hint().contains("memory"));
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.state.composer.selection(), Some(2..9));
+            assert_eq!(host.state.stash_len(), 0);
+        }
+        search(&mut host, "clear prompt").await;
+        host.state.composer.insert_str("changed");
+        let changed = host.state.composer.text();
+        host.handle_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))
+        .await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), changed);
+        assert_eq!(host.state.stash_len(), 0);
+        host.state.composer.undo_edit(false);
+        assert_eq!(host.state.composer.text(), draft);
+        search(&mut host, "clear prompt").await;
+        host.handle_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))
+        .await;
+        assert!(host.state.overlay.is_none() && host.state.composer.is_empty());
+        assert_eq!(host.state.stash_len(), 1);
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(!host.state.busy);
+        let frame = fork_picker::draw(&mut host, 100, 25);
+        assert!(frame.contains("F5 to restore"), "{frame}");
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        assert_eq!(host.state.composer.text(), draft);
+        assert_eq!(host.state.composer.selection(), Some(2..9));
+        assert_eq!(host.state.composer.cursor(), 2);
+        assert!(host.state.composer.history().is_empty());
+        assert_eq!(host.state.stash_len(), 0);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn palette_draft_rows_report_effective_keys_and_legacy_names_after_remaps() {
+    let f = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&f).await;
+    host.state.composer.set_text("instruction");
+    for mini in [Some(10), None] {
+        host.state.mini_replay = mini;
+        host.state.keymap = serde_json::from_str(r#"{"keybinds":{"leader":"f11","prompt_stash":"f4","prompt_stash_pop":"<leader>j","prompt_stash_list":false}}"#).unwrap();
+        for (query, title, hint) in [
+            ("stash save", "Stash prompt", "F4"),
+            ("prompt_stash", "Stash prompt", "F4"),
+            ("prompt.stash.pop", "Restore latest stashed prompt", "F11 J"),
+            ("prompt_stash_pop", "Restore latest stashed prompt", "F11 J"),
+            (
+                "prompt_stash_list",
+                "Browse stashed drafts and saved copies",
+                "",
+            ),
+        ] {
+            search(&mut host, query).await;
+            let row = &menu(&host).rows[0];
+            assert_eq!(row.title, title, "{query}");
+            assert_eq!(row.shortcut_hint(&host.state), hint, "{query}");
+            let screen = rendered_screen(&host.state);
+            assert!(
+                !screen.contains("Shift+F9") && !screen.contains(" F10"),
+                "{screen}"
+            );
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            assert!(host.state.overlay.is_none());
+        }
+        host.state.keymap =
+            serde_json::from_str(r#"{"prompt.stash":"none","prompt.stash.pop":"none"}"#).unwrap();
+        search(&mut host, "prompt.stash").await;
+        let row = &menu(&host).rows[0];
+        assert!(row.shortcut_hint(&host.state).is_empty());
+        assert!(row.blocked(&host.state).is_none());
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        search(&mut host, "stash pop").await;
+        assert!(menu(&host).rows[0].shortcut_hint(&host.state).is_empty());
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "instruction");
+        assert!(host.state.stash_len() == 0 && host.state.composer.history().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn palette_stashes_and_restores_an_exact_unsent_draft_in_both_layouts() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

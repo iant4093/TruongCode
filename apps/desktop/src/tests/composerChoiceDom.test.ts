@@ -69,6 +69,39 @@ function mount(initial: Partial<Props> = {}) {
   return { host, input, field, focusEnd, refresh, key, selected, unchanged, ...actions };
 }
 
+it.each(['Enter', 'Tab'])('cannot run /compact using %s after scrolling its option away', action => {
+  const menu = buildDesktopCommands(null);
+  const { host, key, selected, input, unchanged, onCommand } = mount({ value: '/', commands: menu });
+  const list = host.querySelector<HTMLElement>('.composer-popup')!;
+  const rows = [...list.querySelectorAll<HTMLElement>('[role="option"]')];
+  expect(selected()?.getAttribute('aria-label')).toBe('/compact');
+  vi.spyOn(list, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 70, 240, 60));
+  rows.forEach((row, i) => vi.spyOn(row, 'getBoundingClientRect').mockImplementation(
+    () => new DOMRect(0, 70 + i * 30 - list.scrollTop, 240, 30)));
+  const point = { bubbles: true, clientX: 125, clientY: 73 };
+  act(() => { list.dispatchEvent(new WheelEvent('wheel', { ...point, deltaY: 60 })); });
+  list.scrollTop = 60;
+  // Enter may arrive before the browser's scroll event. Exercise both orders.
+  if (action === 'Tab') act(() => { list.dispatchEvent(new Event('scroll')); });
+  expect(key(action)).toBe(true);
+  act(() => { rows[2].dispatchEvent(new MouseEvent('mousemove', point)); });
+  expect(selected()).toBeNull();
+  expect(input.hasAttribute('aria-activedescendant')).toBe(false);
+  expect(input.value).toBe('/');
+  expect(list.scrollTop).toBe(60);
+  key('ArrowDown', { isComposing: true });
+  key('ArrowDown', { repeat: true });
+  expect(key('Enter')).toBe(true);
+  unchanged();
+  const down = action === 'Tab';
+  key(down ? 'ArrowDown' : 'ArrowUp');
+  const index = down ? 2 : 3;
+  expect(selected()).toBe(rows[index]);
+  expect(input.getAttribute('aria-activedescendant')).toBe(rows[index].id);
+  expect(key(action)).toBe(true);
+  expect(onCommand).toHaveBeenCalledExactlyOnceWith(menu[index]);
+});
+
 it('tracks a reviewed file across another group arriving and updates the active descendant', () => {
   const { key, selected, input, refresh, onChange } = mount();
   key('ArrowDown');

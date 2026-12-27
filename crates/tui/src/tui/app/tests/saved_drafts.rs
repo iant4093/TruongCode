@@ -62,6 +62,132 @@ async fn type_filter(host: &mut Host, text: &str) {
 }
 
 #[tokio::test]
+async fn clear_prompt_rejects_protected_drafts_and_recovers_prior_text_and_files_in_order() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    host.state.keymap = serde_json::from_str(r#"{"input_clear":"f6"}"#).unwrap();
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "DRAFT_VALUE",
+            "project-marker",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    host.state.composer.set_text("previous unsent draft");
+    host_key_plain(&mut host, KeyCode::F(9)).await;
+    for draft in [
+        "Authorization code",
+        "tui-test-key",
+        "project-marker",
+        "cHJvamVjdC1tYXJrZXI=",
+        "draft\n  !echo",
+        "text\n  /move",
+        "line\u{202e}two",
+    ] {
+        host.state.composer.set_text(draft);
+        terminal_key(&mut host, KeyCode::F(6)).await;
+        assert_eq!(host.state.composer.text(), draft);
+        assert_eq!(host.state.stash_len(), 1);
+    }
+    host.state.composer.set_text("protected excerpt");
+    host.state.composer.note_file(0, "protected", true);
+    terminal_key(&mut host, KeyCode::F(6)).await;
+    assert_eq!(host.state.stash_len(), 1);
+    assert_eq!(host.state.composer.text(), "protected excerpt");
+    host.state.composer.clear();
+    f.write_workspace_file("report.pdf", "%PDF-1.7\n");
+    submit_draft(&mut host, "/attach report.pdf").await;
+    let batch = host.state.pending_files.batch_id();
+    std::fs::remove_file(f.workspace.join("report.pdf")).unwrap();
+    type_into(&mut host.state, "look at this");
+    terminal_key(&mut host, KeyCode::F(6)).await;
+    assert_eq!(host.state.stash_len(), 2);
+    assert!(host.state.composer.is_empty() && !host.state.has_files());
+    draw(&mut host);
+    host_key(&mut host, KeyCode::F(9), KeyModifiers::SHIFT).await;
+    assert_eq!(host.state.composer.text(), "look at this");
+    assert_eq!(host.state.pending_files.batch_id(), batch);
+    assert_eq!(host.state.stash_len(), 1);
+    assert!(host.state.pending_files.remove(0));
+    host.state.composer.clear();
+    host_key(&mut host, KeyCode::F(9), KeyModifiers::SHIFT).await;
+    assert_eq!(host.state.composer.text(), "previous unsent draft");
+    assert!(host.state.composer.history().is_empty());
+    assert!(!store_path(&host).exists());
+    assert!(host
+        .runtime
+        .repository
+        .load_messages(host.session_id)
+        .unwrap()
+        .is_empty());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn custom_stash_keys_keep_live_attachment_bytes_and_respect_the_focused_editor() {
+    let provider = MockAnthropic::start().await;
+    for mini in [None, Some(10)] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini;
+        host.state.keymap =
+            serde_json::from_str(r#"{"prompt.stash":"f4","prompt.stash.pop":"f6"}"#).unwrap();
+        f.write_workspace_file("prior.pdf", "%PDF-1.7\noriginal\n");
+        submit_draft(&mut host, "/attach prior.pdf").await;
+        std::fs::remove_file(f.workspace.join("prior.pdf")).unwrap();
+        let batch = host.state.pending_files.batch_id();
+        let text = "keep café";
+        type_into(&mut host.state, text);
+        host.state.composer.select_drag(2..6, true);
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::F(4),
+                KeyModifiers::NONE,
+                kind,
+            )))
+            .await;
+        }
+        assert_eq!(host.state.stash_len(), 0);
+        assert_eq!(host.state.composer.selection(), Some(2..6));
+        host_key_plain(&mut host, KeyCode::F(4)).await;
+        assert!(host.state.composer.is_empty() && !host.state.has_files());
+        assert_eq!(host.state.stash_len(), 1);
+        type_into(&mut host.state, "new");
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        assert_eq!(host.state.composer.text(), "new");
+        assert_eq!(host.state.stash_len(), 1);
+        host.state.composer.clear();
+        submit_draft(&mut host, "/secret").await;
+        assert!(matches!(host.state.overlay, Overlay::Credentials(_)));
+        host.state.handle_paste("TEST_NAME");
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        host_key_plain(&mut host, KeyCode::F(4)).await;
+        assert!(matches!(host.state.overlay, Overlay::Credentials(_)));
+        assert_eq!(host.state.stash_len(), 1);
+        host_key(&mut host, KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+        draw(&mut host);
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        assert_eq!(host.state.stash_len(), 0);
+        assert_eq!(host.state.composer.text(), text);
+        assert_eq!(host.state.composer.selection(), Some(2..6));
+        assert_eq!(host.state.pending_files.batch_id(), batch);
+        assert!(host.state.composer.history().is_empty());
+        assert!(!store_path(&host).exists());
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn stash_filter_projects_only_the_visible_preview_and_rechecks_the_selected_memory_row() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);

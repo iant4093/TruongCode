@@ -1766,3 +1766,257 @@ fn explicit_session_counts_validate_without_state_and_preserve_redirected_tables
         assert_eq!(result.stdout, table.stdout);
     }
 }
+
+#[test]
+fn missing_export_ids_and_detached_pickers_never_start_history_or_implicit_logs() {
+    let lab = Lab::new();
+    let id = Uuid::new_v4().to_string();
+    for command in [&["export"][..], &["session", "export"]] {
+        for (options, reason) in [
+            (&[id.as_str(), "-o", "missing.json"][..], "was not found"),
+            (&["--session", &id, "--sanitize"], "was not found"),
+            (&[], "no sessions in this workspace"),
+            (&["--pick"], "interactive stdin and stderr"),
+        ] {
+            let result = lab.offline(&[command, options].concat());
+            assert_eq!(result.status.code(), Some(1), "{result:?}");
+            assert!(result.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&result.stderr).contains(reason));
+            assert!(!lab.paths.workspace_root.join("missing.json").exists());
+            for name in ["cfg", "data", "state"] {
+                assert!(!lab.root.path().join(name).exists(), "{name}");
+            }
+        }
+    }
+    let result = lab.offline(&["--log-level", "debug", "session", "export", &id]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert!(
+        std::fs::read_to_string(lab.root.path().join("state/opencode-rs/debug.log"))
+            .unwrap()
+            .contains("Local CLI diagnostics enabled")
+    );
+    assert!(!lab.root.path().join("data").exists());
+}
+
+fn reject_unsafe_history(lab: &Lab, id: Uuid) {
+    let id = id.to_string();
+    for args in [
+        &["export"][..],
+        &["export", "--session", &id, "-o", "never.json"],
+        &["session", "export", &id, "--sanitize"],
+        &["session", "export"],
+        &["session", "archive", &id],
+        &["session", "unarchive", &id],
+        &["session", "delete", &id, "--yes", "--json"],
+    ] {
+        let result = lab.offline(args);
+        assert_eq!(result.status.code(), Some(1), "{args:?} {result:?}");
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(!error.is_empty());
+        assert!(!error.contains("private") && !error.contains(&*lab.root.path().to_string_lossy()));
+        assert!(!lab.paths.workspace_root.join("never.json").exists());
+    }
+}
+
+#[test]
+fn exports_and_session_mutations_never_initialize_unrelated_sqlite_files() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(&lab.paths.data_dir).unwrap();
+    let path = database_path(&lab.paths);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE private_data(value TEXT);
+        INSERT INTO private_data VALUES ('private');",
+    )
+    .unwrap();
+    drop(db);
+    let bytes = std::fs::read(&path).unwrap();
+    reject_unsafe_history(&lab, Uuid::new_v4());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(std::fs::read_dir(&lab.paths.data_dir).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn exports_and_session_mutations_reject_redirected_history_and_keep_the_real_chat() {
+    use std::os::unix::fs::symlink;
+    for parent in [true, false] {
+        let lab = Lab::new();
+        let target = lab.root.path().join("private");
+        let source = target.join("opencode.db");
+        let repo = SqliteRepository::open(&source).unwrap();
+        let id = seed(&repo, &normalize_path(&lab.paths.workspace_root), None);
+        let before = repo.list_sessions().unwrap();
+        drop(repo);
+        let path = database_path(&lab.paths);
+        if parent {
+            std::fs::create_dir_all(lab.paths.data_dir.parent().unwrap()).unwrap();
+            symlink(&target, &lab.paths.data_dir).unwrap();
+        } else {
+            std::fs::create_dir_all(&lab.paths.data_dir).unwrap();
+            symlink(&source, path).unwrap();
+        }
+        let bytes = std::fs::read(&source).unwrap();
+        reject_unsafe_history(&lab, id);
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        let repo = SqliteRepository::open(&source).unwrap();
+        assert_eq!(repo.list_sessions().unwrap(), before);
+        assert!(repo.session_archives().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn implicit_exports_read_wal_and_closed_chats_without_migrations_or_logging() {
+    let lab = Lab::new();
+    let path = database_path(&lab.paths);
+    let repo = SqliteRepository::open(&path).unwrap();
+    let id = seed(&repo, &normalize_path(&lab.paths.workspace_root), None);
+    let export = |args: &[&str]| {
+        let result = lab.offline(args);
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        assert!(!lab.root.path().join("state").exists());
+        let value: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(value["session"]["id"], json!(id));
+        assert_eq!(value["messages"].as_array().unwrap().len(), 1);
+        result.stdout
+    };
+    let active = export(&["export"]);
+    assert_eq!(
+        export(&["session", "export", "--session", &id.to_string()]),
+        active
+    );
+    drop(repo);
+    // Simulate a native store predating an optional index. A normal
+    // read/write open would silently recreate the index.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP INDEX idx_sessions_primary_updated;")
+        .unwrap();
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(export(&["session", "export"]), active);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn opencode_import_resolves_relative_directory_and_skips_only_the_same_local_data() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let workspace = &lab.paths.workspace_root;
+    std::fs::create_dir(workspace.join("sub")).unwrap();
+    let file = workspace.join("conversation.json");
+    let mut content = json!({
+        "info": {
+            "id": "ses_dddddddd0004", "title": "Imported", "projectID": "proj_other",
+            "cost": 42, "tokens": {"input": 100, "output": 123, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            "time": {"created": 1, "updated": 2},
+            "location": {"directory": "/elsewhere"},
+            "permissions": [{"action":"edit", "effect":"allow"}]
+        },
+        "location": {"directory": "/elsewhere"},
+        "messages": [
+            {"id":"msg_a", "type":"user", "text":"Private question", "time":{"created":1}},
+            {"id":"msg_b", "type":"assistant", "content":[
+                {"type":"text", "text":"Private reply"}, {"type":"tool","name":"bash","input":"never"}
+            ], "time":{"created":2}}
+        ]
+    });
+    std::fs::write(&file, content.to_string()).unwrap();
+    let args = [
+        "session",
+        "import",
+        "conversation.json",
+        "--from-opencode",
+        "--directory",
+        "sub/..",
+        "--skip-existing",
+        "--json",
+    ];
+    let import = || {
+        let result = lab.offline(&args);
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("Private"));
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let receipt = import();
+    assert_eq!(receipt["skipped"], false);
+    assert_eq!(receipt["workspace_path"], normalize_path(workspace));
+    assert_eq!(receipt["messages"], 2);
+    assert_eq!(receipt["parts"], 2);
+    let id = Uuid::parse_str(receipt["session_id"].as_str().unwrap()).unwrap();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let rows = repo.list_sessions().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].workspace_path, normalize_path(workspace));
+    assert!(rows[0].parent_id.is_none());
+    let messages = repo.load_messages(id).unwrap();
+    assert_eq!(messages[1].parts, [MessagePart::text("Private reply")]);
+    assert_eq!(messages[0].parts, [MessagePart::text("Private question")]);
+    assert!(repo
+        .list_approvals(&normalize_path(workspace))
+        .unwrap()
+        .is_empty());
+
+    assert_eq!(import(), json!({"skipped":true}));
+    content["info"]["id"] = json!("ses_new_origin");
+    std::fs::write(&file, content.to_string()).unwrap();
+    assert_eq!(import(), json!({"skipped":true}));
+    assert_eq!(repo.list_sessions().unwrap(), rows);
+    content["messages"][0]["text"] = json!("Different question");
+    std::fs::write(&file, content.to_string()).unwrap();
+    let next = import();
+    assert_eq!(next["skipped"], false);
+    assert_ne!(next["session_id"], receipt["session_id"]);
+    assert_eq!(repo.list_sessions().unwrap().len(), 2);
+    assert_eq!(repo.load_messages(id).unwrap(), messages);
+}
+
+#[test]
+fn terminal_row_privacy_does_not_change_piped_tables_search_queries_or_json() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let title = "synthetic-credential-marker";
+    let id = repo
+        .create_session(
+            &NewSession::new(normalize_path(&lab.paths.workspace_root), "model").with_title(title),
+        )
+        .unwrap()
+        .id;
+    for command in [&["session", "list"][..], &["sessions"]] {
+        for options in [
+            &["--full"][..],
+            &["--no-pager"],
+            &["--search", "marker"],
+            &["--search", "marker", "--json"],
+            &["--search", "missing synthetic-credential-marker"],
+            &["--json"],
+        ] {
+            let args = [command, options].concat();
+            let baseline = lab.offline(&args);
+            let guarded = lab
+                .command(&args)
+                .env("SESSION_TEST_API_KEY", title)
+                .env("OPENCODE_RS_MODELS", "missing.toml")
+                .output()
+                .unwrap();
+            assert!(baseline.status.success() && guarded.status.success());
+            assert_eq!(baseline.stdout, guarded.stdout);
+            assert_eq!(baseline.stderr, guarded.stderr);
+            let text = String::from_utf8(guarded.stdout).unwrap();
+            assert!(text.contains(title));
+            if options.contains(&"--json") {
+                let rows: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(rows[0]["id"], id.to_string());
+            }
+        }
+    }
+    assert!(!lab.root.path().join("state").exists());
+}

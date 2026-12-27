@@ -561,6 +561,61 @@ const scrollModels = (top: number) => act(() => {
   modelList().dispatchEvent(new Event('scroll'));
 });
 
+it.each([24, 1200])('requires a visible choice after scrolling a %i-model list', count => {
+  const all = bigCatalog(count);
+  show({ models: all, currentModelId: all[0].id, favouriteIds: [], pickerKeymap: effectiveKeymap({}, true) });
+  const list = modelList();
+  Object.defineProperty(list, 'clientHeight', { value: 208 });
+  vi.spyOn(list, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 100, 300, 208));
+  const first = count === 24 ? 10 : 1000;
+  const point = { bubbles: true, clientX: 45 };
+  act(() => { list.dispatchEvent(new WheelEvent('wheel', point)); });
+  scrollModels(first * 52);
+  expect(active()).toBeUndefined();
+  expect(search().hasAttribute('aria-activedescendant')).toBe(false);
+  for (let i = first; i < first + 4; i++) {
+    const y = (i - first) * 52;
+    vi.spyOn(option(all[i].id), 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 100 + y, 300, 52));
+  }
+  hover('[data-model-id="' + all[first].id + '"]', point.clientX);
+  expect(key('Enter').defaultPrevented).toBe(true);
+  expect(key('f', { metaKey: true }).defaultPrevented).toBe(true);
+  expect(select).not.toHaveBeenCalled();
+  expect(star).not.toHaveBeenCalled();
+  expect(active()).toBeUndefined();
+  key('ArrowDown', { isComposing: true });
+  expect(active()).toBeUndefined();
+  const next = count === 24 ? first : first + 3;
+  if (count === 24) key('ArrowDown');
+  else key('p', { ctrlKey: true });
+  expect(active()).toBe(all[next].id);
+  expect(search().getAttribute('aria-activedescendant')).toBe(option(all[next].id).id);
+  key('Enter', { repeat: true });
+  expect(select).not.toHaveBeenCalled();
+  key('Enter');
+  expect(select).toHaveBeenCalledExactlyOnceWith(all[next].id);
+});
+
+it('rechecks a clipped favourite before scroll delivery and starts fresh on filtering', () => {
+  show({ recentModels: [exact] });
+  const selected = option(alias.id);
+  vi.spyOn(selected, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -12, 180, 44));
+  act(() => button('[data-favourite-for="' + alias.id + '"]').focus());
+  expect(key(' ').defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(search());
+  expect(key('Enter').defaultPrevented).toBe(true);
+  show({ recentModels: [other, exact] });
+  key('f', { ctrlKey: true });
+  key('Enter');
+  expect(active()).toBeUndefined();
+  expect(select).not.toHaveBeenCalled();
+  expect(star).not.toHaveBeenCalled();
+  type(exact.id);
+  expect(active()).toBe(exact.id);
+  key('Enter');
+  expect(select).toHaveBeenCalledExactlyOnceWith(exact.id);
+});
+
 it('mounts a bounded large list and keeps the active descendant through scroll, filter, End and Home', () => {
   const all = bigCatalog();
   show({ models: all, currentModelId: all[0].id, favouriteIds: [] });

@@ -353,3 +353,64 @@ async fn project_slash_choice_only_prepares_the_template_and_exact_typed_argumen
             .await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_cannot_replace_or_join_a_live_queue_after_dismissing_the_command_list() {
+    for mini in [true, false] {
+        let (_root, server, mut term, release) =
+            held_queue_turn(mini, "no-queued-command.jsonl").await;
+        let mut screen = WorkbenchScreen::new();
+        // Mini returns to scrollback on an empty composer. A fresh typed
+        // prefix brings the private queue preview back into view.
+        term.send(b"ONLY_PENDING_ITEM\x18\r/comp");
+        screen.wait(&mut term, &["/compact", "1 queued", "ONLY_PENDING_ITEM"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["/comp", "1 queued"], &["/compact"]);
+        term.send(b"act \x18\r");
+        screen.check(
+            &mut term,
+            &[
+                "Commands and completions cannot be queued",
+                "/compact",
+                "1 queued",
+                "ONLY_PENDING_ITEM",
+            ],
+            &["2 queued"],
+        );
+        term.send(b"\x18q");
+        screen.wait(
+            &mut term,
+            &["Queued prompts", "ONLY_PENDING_ITEM", "Ctrl+S Review steer"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["1 paused", "/compact", "ONLY_PENDING_ITEM"],
+            &["Queued prompts", "2 paused"],
+        );
+        assert_eq!(server.request_count(), 1);
+        release.send(()).unwrap();
+        screen.wait(
+            &mut term,
+            &[
+                "1 paused",
+                "/compact",
+                if mini { "1 step" } else { "Turn complete" },
+            ],
+        );
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "ONLY_PENDING_ITEM",
+            "/compact",
+            "Commands and completions cannot be queued",
+            "Queued prompts",
+        ] {
+            assert!(!requests[0].body.contains(hidden));
+            assert!(!public.contains(hidden), "{hidden}");
+        }
+        server.shutdown().await;
+    }
+}

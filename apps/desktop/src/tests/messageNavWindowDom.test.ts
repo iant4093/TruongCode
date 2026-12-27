@@ -86,6 +86,66 @@ it('retains the flat list for assistive navigation and small result sets', () =>
   expect(selected()?.textContent).toContain('Request ' + PROMPT_WINDOW_THRESHOLD);
 });
 
+it.each([
+  { count: 20, fork: false }, { count: 300, fork: false },
+  { count: 20, fork: true }, { count: 300, fork: true },
+])('re-enters visible prompts after manual scrolling ($count prompts, fork $fork)', ({ count, fork }) => {
+  height = PROMPT_HEIGHT * 3;
+  show(count, { fork });
+  expect(selected()?.textContent).toContain(fork ? 'Full session' : 'Prompt ' + count);
+  const first = count === 20 ? 10 : 110;
+  const top = PROMPT_HEIGHT * first + 6;
+  vi.spyOn(list(), 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 140, 400, height));
+  scroll(top);
+  expect(list().scrollTop).toBe(top);
+  expect(field().hasAttribute('aria-activedescendant')).toBe(false);
+  expect(options().some(row => row.getAttribute('aria-selected') === 'true')).toBe(false);
+  expect(key('Enter')).toBe(true);
+  expect(key('ArrowUp', { isComposing: true })).toBe(false);
+  expect(onPick).not.toHaveBeenCalled();
+  expect(onFull).not.toHaveBeenCalled();
+  const number = count - first + (fork ? 1 : 0);
+  const targets = Array.from({ length: 3 }, (_, i) => {
+    const row = options().find(row => row.querySelector('.message-number')?.textContent === '#' + (number - i))!;
+    vi.spyOn(row, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 140 + PROMPT_HEIGHT * i, 400, PROMPT_HEIGHT));
+    return row;
+  });
+  key(fork ? 'ArrowDown' : 'PageDown');
+  const index = fork ? 0 : 2;
+  expect(selected()).toBe(targets[index]);
+  key('Enter');
+  expect(onPick).toHaveBeenCalledExactlyOnceWith('row-' + (number - index));
+  expect(onFull).not.toHaveBeenCalled();
+});
+
+it('refuses a clipped Full session before scroll delivery, then permits an explicit filter', () => {
+  show(145, { fork: true });
+  vi.spyOn(selected()!, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -8, 400, PROMPT_HEIGHT));
+  key('Enter');
+  expect(selected()).toBeNull();
+  expect(onFull).not.toHaveBeenCalled();
+  query('#12');
+  expect(selected()?.textContent).toContain('Prompt 12 of 145');
+  key('Enter');
+  expect(onPick).toHaveBeenCalledExactlyOnceWith('row-12');
+  expect(onFull).not.toHaveBeenCalled();
+});
+
+it('does not turn a disappeared fork boundary into Full session on refresh', () => {
+  show(30, { fork: true });
+  key('ArrowDown');
+  expect(selected()?.textContent).toContain('Prompt 30 of 30');
+  show(29, { fork: true });
+  key('Enter');
+  show(30, { fork: true });
+  key('Enter');
+  expect(selected()).toBeNull();
+  expect(onFull).not.toHaveBeenCalled();
+  expect(onPick).not.toHaveBeenCalled();
+  act(() => options()[2].click());
+  expect(onPick).toHaveBeenCalledExactlyOnceWith('row-29');
+});
+
 it('spends excerpt work only on mounted rows, including after filtering and changing the selection', () => {
   const format = vi.spyOn(find, 'findSnippet');
   show(510);

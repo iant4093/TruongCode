@@ -149,6 +149,61 @@ it('dismisses results before the source dialog consumes Escape and keeps modifie
   expect(cancel).toHaveBeenCalledTimes(1);
 });
 
+it.each(['Enter', 'Tab'])('blocks %s on a scrolled path and skips rows under the key hints', async action => {
+  await render();
+  await type('See @src');
+  await advance();
+  const names = Array.from({ length: 6 }, (_, i) => 'src/file-' + i + '.ts');
+  await finish(0, ...names);
+  const popup = list()!;
+  const rows = options();
+  vi.spyOn(popup, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 100, 300, 120));
+  vi.spyOn(popup.querySelector('.comment-files-help')!, 'getBoundingClientRect')
+    .mockReturnValue(new DOMRect(0, 190, 300, 30));
+  rows.forEach((row, i) => vi.spyOn(row, 'getBoundingClientRect').mockImplementation(
+    () => new DOMRect(0, 100 + i * 30 - popup.scrollTop, 300, 30)));
+  const point = { bubbles: true, clientX: 32, clientY: 122 };
+  await act(async () => {
+    popup.dispatchEvent(new WheelEvent('wheel', { ...point, deltaY: 60 }));
+    popup.scrollTop = 60;
+    // The keyboard event can arrive before the scroll event.
+    if (action === 'Tab') popup.dispatchEvent(new Event('scroll'));
+  });
+  expect(await key(action)).toBe(true);
+  await act(async () => { rows[2].dispatchEvent(new MouseEvent('mousemove', point)); });
+  expect(editor().hasAttribute('aria-activedescendant')).toBe(false);
+  expect(editor().value).toBe('See @src');
+  expect(await key('Enter', { repeat: true })).toBe(true);
+  expect(await key('ArrowDown', { isComposing: true })).toBe(false);
+  expect(await key(action === 'Enter' ? 'ArrowUp' : 'ArrowDown')).toBe(true);
+  const target = action === 'Enter' ? 4 : 2;
+  expect(editor().getAttribute('aria-activedescendant')).toBe(rows[target].id);
+  expect(await key(action)).toBe(true);
+  expect(editor().value).toBe('See @' + names[target] + ' ');
+  expect(document.activeElement).toBe(editor());
+  expect(args(search)).toHaveLength(1);
+  expect(saved).not.toHaveBeenCalled();
+});
+
+it('rejects a press spanning a scroll and leaves a new click on the visible path available', async () => {
+  await render();
+  await type('@src');
+  await advance();
+  await finish(0, 'src/a.ts', 'src/b.ts');
+  const row = options()[1];
+  const press = () => row.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+  const click = () => row.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, detail: 1 }));
+  await act(async () => {
+    press();
+    list()!.scrollTop = 8;
+    click();
+  });
+  expect(editor().value).toBe('@src');
+  await act(async () => { press(); click(); });
+  expect(editor().value).toBe('@src/b.ts ');
+  expect(saved).not.toHaveBeenCalled();
+});
+
 it('requires a matching click on the same result and refuses changed, moved or stale rows', async () => {
   await render();
   await type('@src');

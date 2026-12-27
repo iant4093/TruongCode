@@ -3886,6 +3886,20 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
   font-size: 11px;
 }
 
+.followup-queue-edit-context {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: auto;
+  color: var(--text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.followup-queue-edit-actions:has(.followup-queue-edit-context) {
+  flex-wrap: wrap;
+}
+
 .followup-queue-error {
   margin-right: auto;
   color: var(--danger-text);

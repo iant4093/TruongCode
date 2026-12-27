@@ -31,6 +31,79 @@ fn profile_supports_names_alternates_disabling_and_legacy_identifiers() {
 }
 
 #[test]
+fn clear_prompt_aliases_cannot_override_protected_or_stash_shortcuts() {
+    let name = Action::from_id("prompt.clear").unwrap();
+    assert!(Keymap::default().active(name).is_empty());
+    let profile: Keymap =
+        serde_json::from_str(r#"{"keybinds":{"input_clear":{"name":"f7"}}}"#).unwrap();
+    assert_eq!(profile.label_for(name, "F11"), "F7");
+    let disabled = profile.revised(name, Some(&[])).unwrap();
+    assert!(disabled.active(name).is_empty());
+    for bad in [
+        r#"{"prompt.clear":"f9"}"#,
+        r#"{"prompt.clear":"shift+f9"}"#,
+        r#"{"prompt.clear":"ctrl+c"}"#,
+        r#"{"prompt.clear":"ctrl+v"}"#,
+        r#"{"prompt.clear":"ctrl+alt+a"}"#,
+        r#"{"prompt.clear":"enter"}"#,
+        r#"{"input_clear":"a"}"#,
+        r#"{"input_clear":"none","prompt.clear":"f3"}"#,
+        r#"{"prompt.clear":"f5","prompt.stash":"f5"}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn stash_profile_preserves_legacy_names_and_protected_f9_strokes() {
+    let raw = r#"{"keybinds":{"prompt_stash":["f9","<leader>o"],"prompt_stash_pop":{"name":"f9","shift":true},"prompt_stash_list":false}}"#;
+    let map: Keymap = serde_json::from_str(raw).unwrap();
+    assert!(map.stash_on_f9());
+    for (name, token) in [
+        ("prompt.stash", "f9"),
+        ("prompt_stash", "<leader>o"),
+        ("prompt.stash.pop", "shift+f9"),
+    ] {
+        assert_eq!(
+            map.bound(Stroke::parse(token).unwrap()),
+            Action::from_id(name)
+        );
+    }
+    assert!(map.active(Action::StashList).is_empty());
+    let profile = map.1.as_ref().unwrap();
+    let bytes = profile
+        .encoded(Some((
+            Action::RestorePrompt,
+            Some(&[Stroke::parse("f6").unwrap()]),
+        )))
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["keybinds"]["prompt_stash_pop"], "f6");
+    assert!(json["keybinds"].get("prompt.stash.pop").is_none());
+    assert_eq!(json["keybinds"]["prompt_stash_list"], false);
+    let updated: Keymap = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(updated.label_for(Action::RestorePrompt, "F11"), "F6");
+    assert!(updated.replaced(Stroke::parse("shift+f9").unwrap()));
+    for bad in [
+        r#"{"prompt.stash":"shift+f9"}"#,
+        r#"{"prompt.stash.pop":"f9"}"#,
+        r#"{"prompt.stash":"f8"}"#,
+        r#"{"session.new":"shift+f9"}"#,
+        r#"{"prompt.stash":"f9","terminal.title.toggle":"f9"}"#,
+        r#"{"prompt.stash":"f5","prompt.stash.pop":"f5"}"#,
+        r#"{"prompt.stash":"<leader>?"}"#,
+        r#"{"prompt.stash":"ctrl+c"}"#,
+        r#"{"prompt.stash.pop":"ctrl+v"}"#,
+        r#"{"prompt.stash":"ctrl+p"}"#,
+        r#"{"prompt_stash":"none","prompt.stash":"f5"}"#,
+        r#"{"keybinds":{"prompt_stash_pop":false,"prompt.stash.pop":"none"}}"#,
+        r#"{"prompt.stash.list":"f10","prompt_stash_list":"none"}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn unsafe_or_ambiguous_profile_rejects_the_entire_change() {
     for item in [
         r#"true"#,

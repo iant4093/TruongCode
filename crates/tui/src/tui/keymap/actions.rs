@@ -2,7 +2,7 @@ use super::{Action, Stroke};
 use crate::tui::{
     completions::BuiltinCommand as B,
     display::Setting,
-    input::TranscriptMotion,
+    input::{PromptGuard, TranscriptMotion},
     state::RelativeSession,
     state::{AppState, Effect, NoticeKind, TabAction},
     terminal_commands::{Control, Request as TerminalRequest},
@@ -17,6 +17,7 @@ impl AppState {
         &mut self,
         key: KeyEvent,
         leader: bool,
+        protect: PromptGuard<'_>,
     ) -> Option<Vec<Effect>> {
         if self.keymap.0.is_empty() || self.overlay.is_modal() || !self.prompt_available() {
             return None;
@@ -53,7 +54,7 @@ impl AppState {
         }
         self.reset_interrupt();
         self.suppress_repeat = !repeatable;
-        Some(self.run_binding(action))
+        Some(self.run_binding(action, protect))
     }
 
     pub(in crate::tui) fn cycle_recent_request(&mut self, reverse: bool) -> Vec<Effect> {
@@ -76,7 +77,7 @@ impl AppState {
         self.adjacent_prompt(false);
     }
 
-    fn run_binding(&mut self, action: Action) -> Vec<Effect> {
+    fn run_binding(&mut self, action: Action, protect: PromptGuard<'_>) -> Vec<Effect> {
         use Action::*;
         match action {
             Leader => {} // handled by the timed leader state before routing
@@ -204,6 +205,8 @@ impl AppState {
             DebugPanel => return self.open_debug("panel", false),
             Console => return self.open_debug("console", false),
             Fork => return self.fork_picker(false),
+            ClearPrompt => self.clear_prompt(protect),
+            StashPrompt | RestorePrompt => self.draft_shortcut(action == RestorePrompt),
             StashList if self.worker_parent.is_some() => self.worker_notice(),
             StashList => self.open_stash(),
             Recent | RecentReverse => return self.cycle_recent_request(action == RecentReverse),

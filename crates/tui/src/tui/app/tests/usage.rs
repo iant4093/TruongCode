@@ -713,3 +713,6 @@ async fn detailed_mini_output_rate_fits_as_one_field_and_expires_on_replay_or_ag
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[path = "usage/mini_failure.rs"]
+mod mini_failure;

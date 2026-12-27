@@ -1,11 +1,13 @@
 import type { QueueTarget } from '../contract';
-import { sameQueueTarget, type QueuedPrompt } from './followups';
+import { queuedQuestionStart, sameQueueTarget, type QueuedPrompt } from './followups';
 
 export interface QueueEdit {
   readonly item: QueuedPrompt;
   readonly owner: QueueTarget;
+  readonly questionStart?: number;
   draft: {
     text: string;
+    full?: true;
     start: number;
     end: number;
     direction: 'none' | 'forward' | 'backward';
@@ -16,11 +18,23 @@ export interface QueueEdit {
 export interface QueueEditor {
   resume: QueueEdit | undefined;
   start(item: QueuedPrompt): QueueEdit | undefined;
-  remember(edit: QueueEdit, draft: QueueEdit['draft']): void;
+  remember(edit: QueueEdit, draft: QueueEdit['draft']): boolean;
   cancel(edit: QueueEdit): boolean;
 }
 
 type Rows = readonly QueuedPrompt[];
+
+/** Expand only the original witnessed prefix. An explicit full-text edit can
+ * remove or replace it, in which case the new prompt is just literal text. */
+export function queueEditContent(edit: QueueEdit) {
+  const { item, owner, questionStart, draft } = edit;
+  if (questionStart !== queuedQuestionStart(item, owner)) return;
+  const prefix = item.text.slice(0, questionStart ?? 0);
+  const text = draft.full ? draft.text.trimStart() : prefix + draft.text;
+  const question = text.startsWith(prefix) ? text.slice(prefix.length)
+    : text.trimEnd() === prefix.trimEnd() ? '' : text;
+  return { text, question };
+}
 
 // Window-local only. Row IDs are bucket-local and can be reused. Neither a
 // reconstructed queue nor a different chat can adopt an unfinished edit.
@@ -34,9 +48,11 @@ export class QueueEdits {
   }
 
   start(item: QueuedPrompt, owner: QueueTarget) {
-    const end = item.text.length;
+    const questionStart = queuedQuestionStart(item, owner);
+    const text = item.text.slice(questionStart ?? 0);
+    const end = text.length;
     const edit: QueueEdit = {
-      item, owner, draft: { text: item.text, start: end, end, direction: 'none', top: 0 },
+      item, owner: { ...owner }, questionStart, draft: { text, start: end, end, direction: 'none', top: 0 },
     };
     this.active.set(item, edit);
     return edit;
@@ -83,8 +99,10 @@ export class QueueEdits {
       if (!edit) continue;
       this.active.delete(item);
       if (destination?.kind === 'chat' && edit.owner.kind === 'draft' &&
-          edit.owner.workspace === destination.workspace && (!next.target || sameQueueTarget(destination, next.target))) {
-        this.active.set(next, { ...edit, item: next, owner: destination });
+          edit.owner.workspace === destination.workspace && (!next.target || sameQueueTarget(destination, next.target)) &&
+          edit.questionStart === queuedQuestionStart(item, edit.owner) &&
+          edit.questionStart === queuedQuestionStart(next, destination)) {
+        this.active.set(next, { ...edit, item: next, owner: { ...destination } });
       } else {
         this.missed.add(next);
       }

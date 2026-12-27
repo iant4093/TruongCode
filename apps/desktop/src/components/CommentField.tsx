@@ -5,6 +5,7 @@ import {
   commentCompletions, commentFileQuery, typedCommentToken, type CommentProject, type CommentToken,
 } from '../lib/commentFiles';
 import { insertFieldText } from '../lib/fieldEdit';
+import { optionInView, visibleOptionAtEdge } from '../lib/optionVisibility';
 import { isTauri } from '../lib/tauri';
 import { useWindowVisible, windowVisible } from '../lib/visibility';
 import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
@@ -68,7 +69,8 @@ export function CommentField({ ref, project, commentKey, limit, value, ...props 
   const typed = useRef<Request | null>(null);
   const composing = useRef(false);
   const startKey = useRef(false);
-  const press = useRef<{ request: Request; path: string } | null>(null);
+  const press = useRef<{ request: Request; path: string; top: number } | null>(null);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
   const [token, setToken] = useState<Request | null>(null);
   const [paths, setPaths] = useState<string[]>([]);
   const [index, setIndex] = useState(0);
@@ -141,8 +143,24 @@ export function CommentField({ ref, project, commentKey, limit, value, ...props 
     popup.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' });
   }, [paths, index]);
 
-  function accept(path: string) {
-    if (!field.current || !active || !current(active) || !paths.includes(path)) return clear();
+  // The sticky key hints can cover a row even when it fits inside the list.
+  function footerTop() {
+    const help = popup.current?.querySelector('.comment-files-help')?.getBoundingClientRect();
+    return help?.height ? help.top : undefined;
+  }
+
+  function visiblePath(i: number, selected: boolean) {
+    const row = popup.current?.children[i];
+    return row?.id === id + '-' + i && optionInView(row, selected, undefined, footerTop());
+  }
+
+  function accept(i: number, selected: boolean) {
+    if (!field.current || !active || !current(active)) return clear();
+    const path = paths[i];
+    if (!path || !visiblePath(i, selected)) {
+      setIndex(-1);
+      return;
+    }
     const element = field.current;
     clear();
     insertFieldText(element, active, '@' + path + ' ');
@@ -155,7 +173,7 @@ export function CommentField({ ref, project, commentKey, limit, value, ...props 
       aria-description={active ? 'Arrow keys choose a file. Enter or Tab inserts its path. Escape dismisses suggestions.' :
         props['aria-description']}
       aria-controls={active ? id : undefined}
-      aria-activedescendant={active && paths.length ? id + '-' + index : undefined}
+      aria-activedescendant={active && paths[index] ? id + '-' + index : undefined}
       onClick={event => { clear(); props.onClick?.(event); }}
       onBlur={event => { composing.current = false; startKey.current = false; clear(); props.onBlur?.(event); }}
       onCompositionStart={event => { composing.current = true; startKey.current = false; clear(); props.onCompositionStart?.(event); }}
@@ -198,8 +216,10 @@ export function CommentField({ ref, project, commentKey, limit, value, ...props 
             event.preventDefault();
             event.stopPropagation();
             if (event.key === 'Escape' || !current(active)) clear();
-            else if (step) setIndex(i => (i + step + paths.length) % paths.length);
-            else if (!event.repeat && paths[index]) accept(paths[index]);
+            else if (step) setIndex(visiblePath(index, true)
+              ? (index + step + paths.length) % paths.length
+              : visibleOptionAtEdge(popup.current, step, footerTop()));
+            else if (!event.repeat && paths.length) accept(index, true);
             return;
           }
         }
@@ -208,25 +228,34 @@ export function CommentField({ ref, project, commentKey, limit, value, ...props 
     {active && createPortal(
       <div ref={popup} className="composer-popup comment-files" id={id} role={paths.length ? 'listbox' : 'status'}
         aria-label="Workspace paths for comment" aria-busy={!paths.length}
+        onWheelCapture={event => { pointer.current = { x: event.clientX, y: event.clientY }; }}
+        onScroll={() => {
+          if (paths.length && index >= 0 && !visiblePath(index, true)) setIndex(-1);
+        }}
         onMouseDown={event => event.preventDefault()}>
         {!paths.length && <span className="composer-popup-empty">
           Searching workspace files…
         </span>}
         {paths.map((path, i) => <div className={'composer-popup-row' + (index === i ? ' is-active' : '')}
-          key={path} role="option" id={id + '-' + i} aria-selected={index === i} title={path}
+          key={path} role="option" id={id + '-' + i} aria-selected={index === i} title={path} data-choice-index={i}
           onPointerDown={event => {
             press.current = event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
-              ? { request: active, path } : null;
+              ? { request: active, path, top: popup.current?.scrollTop ?? 0 } : null;
           }}
           onPointerCancel={() => { press.current = null; }}
-          onMouseMove={() => setIndex(i)}
+          onMouseMove={event => {
+            const previous = pointer.current;
+            pointer.current = { x: event.clientX, y: event.clientY };
+            if (!event.buttons && (previous?.x !== event.clientX || previous.y !== event.clientY)) setIndex(i);
+          }}
           onClick={event => {
             event.preventDefault();
             event.stopPropagation();
             const down = press.current;
             press.current = null;
             if (event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
-                (!event.detail || (down?.request === active && down.path === path))) accept(path);
+                (!event.detail || (down?.request === active && down.path === path &&
+                  down.top === popup.current?.scrollTop))) accept(i, false);
           }}>
           <FileText size={14} className="composer-popup-icon" aria-hidden="true" />
           <bdi className="mono composer-popup-path">{path}</bdi>

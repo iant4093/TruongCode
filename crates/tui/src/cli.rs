@@ -1053,8 +1053,10 @@ pub async fn run(cli: Cli) -> i32 {
             Command::Mini(args) => args.interactive.agent.is_some(),
             _ => false,
         };
-        let explicit_log_only = matches!(&command, Command::Stats(_) | Command::Sessions(_))
-            || matches!(&command, Command::Review(args) if !matches!(args.source, CliReviewSource::Session))
+        let explicit_log_only = matches!(
+            &command,
+            Command::Stats(_) | Command::Sessions(_) | Command::Export(_)
+        ) || matches!(&command, Command::Review(args) if !matches!(args.source, CliReviewSource::Session))
             || matches!(&command, Command::Session(args) if args.explicit_log_only());
         if !check_agent
             && !matches!(&command, Command::Run(args) if args.ephemeral)
@@ -2419,6 +2421,20 @@ fn print_json_listing(value: &impl Serialize) -> Result<i32, CliError> {
     print_listing(|out| writeln!(out, "{json}"))
 }
 
+// Session changes are committed before announcing their outcome. A closed
+// pipe must never imply that retrying the action is safe. Keep the actual
+// receipt and the underlying writer error out of the diagnostic.
+fn write_session_receipt(
+    mut out: impl Write,
+    receipt: impl std::fmt::Display,
+    failed: &'static str,
+) -> Result<i32, CliError> {
+    writeln!(out, "{receipt}")
+        .and_then(|()| out.flush())
+        .map_err(|_| CliError::Message(failed.into()))?;
+    Ok(EXIT_SUCCESS)
+}
+
 enum SessionInventory {
     Global,
     Workspace,
@@ -2448,6 +2464,9 @@ async fn sessions_command(
         Some(repository) => repository,
         None => SqliteRepository::open_in_memory()?,
     };
+    // The destination controls privacy independently of whether a pager can
+    // run. A redirected input or dumb terminal can still have visible stdout.
+    let terminal = io::stdout().is_terminal();
     let workspace_only = !matches!(inventory, SessionInventory::Global);
     let archive = (args.archived || workspace_only).then_some(args.archived);
     let mut sessions = if args.search.is_some() && bounded {
@@ -2513,6 +2532,12 @@ async fn sessions_command(
             if offset > 0 || page.next_offset.is_some() || page.budget_exhausted {
                 return print_listing(|out| writeln!(out, "No matches in this search batch."));
             }
+            if terminal {
+                let allowed = session_pager::row_check(&paths);
+                if !allowed(query) || !allowed(&normalized) {
+                    return print_listing(|out| writeln!(out, "No sessions matched this search."));
+                }
+            }
             return print_listing(|out| {
                 writeln!(
                     out,
@@ -2521,8 +2546,13 @@ async fn sessions_command(
                 )
             });
         }
-        let table = format_search_hits(&page.hits, args.full);
-        if session_pager::enabled(&args) {
+        let paged = session_pager::enabled(&args);
+        let table = format_search_hits(
+            &page.hits,
+            args.full,
+            (terminal && !paged).then_some(&paths),
+        );
+        if paged {
             drop(repository);
             return session_pager::show(&paths, table.lines().map(str::to_owned));
         }
@@ -2561,16 +2591,14 @@ async fn sessions_command(
             }
         });
     }
-    let direct =
-        matches!(inventory, SessionInventory::CountedWorkspace) && io::stdout().is_terminal();
-    if !direct && session_pager::enabled(&args) {
+    if !matches!(inventory, SessionInventory::CountedWorkspace) && session_pager::enabled(&args) {
         drop(repository);
         return session_pager::show(
             &paths,
             sessions.iter().map(|s| session_pager::row(s, args.full)),
         );
     }
-    let table = format_sessions_table(&sessions, args.full, direct.then_some(&paths));
+    let table = format_sessions_table(&sessions, args.full, terminal.then_some(&paths));
     print_listing(|out| out.write_all(table.as_bytes()))
 }
 
@@ -2647,7 +2675,7 @@ fn format_sessions_table(
             if check.as_ref().is_some_and(|allowed| {
                 !allowed(&session_pager::row(session, full)) || !allowed(&session.title)
             }) {
-                return vec!["(private row)".to_owned()];
+                return vec![session_pager::PRIVATE_ROW.to_owned()];
             }
             vec![
                 display_session_id(session.id, full),
@@ -2667,24 +2695,38 @@ fn format_sessions_table(
 
 /// Human-readable search result blocks: one header line, a metadata line and
 /// up to two indented snippets per hit.
-fn format_search_hits(hits: &[search::SessionSearchHit], full: bool) -> String {
+fn format_search_hits(
+    hits: &[search::SessionSearchHit],
+    full: bool,
+    protected: Option<&ConfigPaths>,
+) -> String {
+    let check = protected.map(session_pager::row_check);
+    let allowed = |text: &str| check.as_ref().is_none_or(|safe| safe(text));
     let mut output = String::new();
+    let mut line = |text: String| {
+        if allowed(&text) {
+            output.push_str(&display::label(&text));
+        } else {
+            output.push_str(session_pager::PRIVATE_ROW);
+        }
+        output.push('\n');
+    };
     for (index, hit) in hits.iter().enumerate() {
         if index > 0 {
-            output.push('\n');
+            line(String::new());
         }
         let title = if hit.session.title.trim().is_empty() {
-            "(untitled)".to_owned()
+            "(untitled)"
         } else {
-            display::label(&hit.session.title).into_owned()
+            &hit.session.title
         };
-        output.push_str(&format!(
-            "{}  {}\n",
+        line(format!(
+            "{}  {}",
             display_session_id(hit.session.id, full),
             title
         ));
-        output.push_str(&format!(
-            "  {} · {} · {} match{} ({} title, {} message, {} tool) · {}\n",
+        line(format!(
+            "  {} · {} · {} match{} ({} title, {} message, {} tool) · {}",
             hit.session.mode.as_str(),
             format_utc_millis(hit.session.updated_at),
             hit.match_count,
@@ -2692,14 +2734,16 @@ fn format_search_hits(hits: &[search::SessionSearchHit], full: bool) -> String {
             hit.title_matches,
             hit.message_matches,
             hit.tool_matches,
-            display::label(&hit.session.workspace_path),
+            hit.session.workspace_path,
         ));
         for snippet in &hit.snippets {
-            output.push_str(&format!(
-                "  [{}] {}\n",
-                snippet.source.as_str(),
-                display::label(&snippet.text)
-            ));
+            // A clipped title snippet may no longer contain the full protected
+            // value. Check the source before publishing even a partial title.
+            if snippet.source == search::SearchSource::Title && !allowed(title) {
+                line(session_pager::PRIVATE_ROW.to_owned());
+            } else {
+                line(format!("  [{}] {}", snippet.source.as_str(), snippet.text));
+            }
         }
     }
     output
@@ -3034,28 +3078,14 @@ fn explicit_or_latest_export(
     paths: &ConfigPaths,
     workspace_key: &str,
 ) -> Result<(SqliteRepository, SessionRecord), CliError> {
-    let path = runtime::database_path(paths);
-    if let Some(id) = args.session.or(args.session_flag) {
-        let repository = SqliteRepository::open(path)?;
-        let session = repository
-            .get_session(id)?
-            .ok_or_else(|| CliError::Message(format!("session `{id}` was not found")))?;
-        return Ok((repository, session));
-    }
-    // Use the same eligible rows as --pick. Revalidate the exact selection
-    // in the snapshot used for both the summary and the full export.
-    let session = SqliteRepository::export_candidates(&path, workspace_key)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| CliError::Message(
-            "no sessions in this workspace available for export. Pass a session ID or start an active chat.".into(),
-        ))?;
-    let changed = || CliError::Message("The chat or workspace changed. Run export again.".into());
-    if runtime::current_workspace_root()? != paths.workspace_root {
-        return Err(changed());
-    }
-    let repository =
-        SqliteRepository::reviewed_export(&path, workspace_key, &session)?.ok_or_else(changed)?;
+    let Some(id) = args.session.or(args.session_flag) else {
+        return export_pick::latest(paths, workspace_key);
+    };
+    // An explicit ID can also refer to archived chats, workers and other
+    // workspaces. It must never initialize a database just to look up a row.
+    let missing = || CliError::Message(format!("session `{id}` was not found"));
+    let repository = session::existing_repository(paths)?.ok_or_else(missing)?;
+    let session = repository.get_session(id)?.ok_or_else(missing)?;
     Ok((repository, session))
 }
 
@@ -3206,20 +3236,27 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
     let outcome = input.commit(&repository, &workspace_key, &loaded, args.skip_existing)?;
     let (result, incomplete) = match outcome {
         transfer::ImportOutcome::Skipped => {
-            if args.json {
-                println!("{}", serde_json::json!({"skipped":true}));
+            const FAILED: &str =
+                "An identical chat already exists. Import was skipped but printing failed.";
+            return if args.json {
+                write_session_receipt(
+                    io::stdout().lock(),
+                    serde_json::json!({"skipped":true}),
+                    FAILED,
+                )
             } else {
-                eprintln!(
-                    "Session already exists. Skipped an identical conversation in this workspace."
-                );
-            }
-            return Ok(EXIT_SUCCESS);
+                write_session_receipt(
+                    io::stderr().lock(),
+                    "Session already exists. Skipped an identical conversation in this workspace.",
+                    FAILED,
+                )
+            };
         }
         transfer::ImportOutcome::Created { result, incomplete } => (result, incomplete),
     };
     let warning = incomplete
         .then_some("Could not fully compare this conversation. Imported a fresh session.");
-    if args.json {
+    let receipt = if args.json {
         let payload = ImportJson {
             skipped: args.skip_existing.then_some(false),
             warning,
@@ -3236,29 +3273,33 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
             messages: result.message_count,
             parts: result.part_count,
         };
-        println!("{}", serde_json::to_string(&payload)?);
+        serde_json::to_string(&payload)?
     } else {
         if let Some(warning) = warning {
-            eprintln!("warning: {warning}");
+            let _ = writeln!(io::stderr().lock(), "warning: {warning}");
         }
-        if args.include_media {
-            println!("Imported visible OpenCode text and any embedded user images, PDFs and recordings. Links, tools, reasoning and settings were omitted.");
+        let note = if args.include_media {
+            "Imported visible OpenCode text and any embedded user images, PDFs and recordings. Links, tools, reasoning and settings were omitted.\n"
         } else if args.from_opencode {
-            println!("Imported visible OpenCode conversation text only. Files, tools, reasoning and settings were omitted.");
-        }
-        println!("Imported session {}", result.session.id);
-        println!("  title: {}", display::label(&result.session.title));
-        println!(
-            "  messages: {} ({} parts)",
-            result.message_count, result.part_count
-        );
-        println!(
-            "  mode: {} · model: {}",
+            "Imported visible OpenCode conversation text only. Files, tools, reasoning and settings were omitted.\n"
+        } else {
+            ""
+        };
+        format!(
+            "{note}Imported session {}\n  title: {}\n  messages: {} ({} parts)\n  mode: {} · model: {}",
+            result.session.id,
+            display::label(&result.session.title),
+            result.message_count,
+            result.part_count,
             result.session.mode.as_str(),
             result.session.model_id
-        );
-    }
-    Ok(EXIT_SUCCESS)
+        )
+    };
+    write_session_receipt(
+        io::stdout().lock(),
+        receipt,
+        "The chat was imported but printing failed. Check session list --full before retrying.",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3975,6 +4016,42 @@ mod event_tests {
             EXIT_SUCCESS
         );
         assert_eq!(bytes, "a β\nb 東京\n".as_bytes());
+    }
+
+    #[test]
+    fn session_receipts_report_write_partial_and_flush_failures_without_replaying_or_leaking() {
+        struct InterruptedReceipt {
+            capacity: usize,
+            bytes: Vec<u8>,
+        }
+        impl Write for InterruptedReceipt {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let count = data.len().min(self.capacity - self.bytes.len());
+                if count == 0 {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "private writer"));
+                }
+                self.bytes.extend_from_slice(&data[..count]);
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("private device"))
+            }
+        }
+
+        for capacity in [0, 3, usize::MAX] {
+            let mut out = InterruptedReceipt {
+                capacity,
+                bytes: Vec::new(),
+            };
+            let result =
+                write_session_receipt(&mut out, "private title", "saved but printing failed");
+            assert!(
+                matches!(result, Err(CliError::Message(message)) if message == "saved but printing failed")
+            );
+            let expected = b"private title\n";
+            assert_eq!(out.bytes, &expected[..capacity.min(expected.len())]);
+        }
     }
 
     #[test]

@@ -197,3 +197,77 @@ fn wizard_declining_machine_output_leaves_both_primary_streams_clean() {
     assert!(Pty::primary(&term.bytes).trim().is_empty());
     assert!(!database_path(&paths).exists());
 }
+
+#[test]
+fn wizard_replaces_a_partial_title_with_line_shortcuts_before_deliberate_review() {
+    for approve in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let command = export_command(
+            root.path(),
+            &paths.workspace_root,
+            &[
+                "session",
+                "new",
+                "--model",
+                "gpt-6.2-sol",
+                "--json",
+                "--wizard",
+            ],
+        );
+        let mut term = Pty::attach(command, true);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["Command wizard", "› --title", "F10 Review"]);
+        term.send(b"\r");
+        screen.wait(
+            &mut term,
+            &["Edit --title", "Ctrl+K Delete to end", "Ctrl+W Delete word"],
+        );
+
+        // OpenCode's C.p/text sequence replaces the whole value after a
+        // mid-line edit. Check the cursor on the composed terminal surface.
+        term.send(b"Grace");
+        screen.wait(&mut term, &["Grace▏"]);
+        term.send(b"\x7f\x7fx");
+        screen.wait(&mut term, &["Grax▏"]);
+        term.send(b"\x1b[D\x1b[Dz");
+        screen.wait(&mut term, &["Grz▏ax"]);
+        term.send(b"\x01\x0bHopper");
+        screen.check(&mut term, &["Hopper▏"], &["Grz", "ax▏"]);
+        term.send(b"\x02");
+        screen.wait(&mut term, &["Hoppe▏r"]);
+        term.send(b"\x06 discard\x17");
+        screen.check(&mut term, &["Hopper ▏"], &["discard"]);
+        term.send(b"\x7f\x01");
+        screen.wait(&mut term, &["▏Hopper"]);
+        term.send(b"\x05");
+        screen.wait(&mut term, &["Hopper▏"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["F10 Review", "\"Hopper\""]);
+        assert!(!database_path(&paths).exists());
+        term.send(b"\x1b[21~");
+        screen.check(
+            &mut term,
+            &["Run this command", "--title  \"Hopper\"", "--json", "Y Run"],
+            &["Grace", "discard"],
+        );
+        assert!(!database_path(&paths).exists());
+        term.send(if approve { b"y" } else { b"n" });
+        let output = finish_export(&mut term, 0);
+        assert!(Pty::primary(&term.bytes).trim().is_empty());
+        if approve {
+            let receipt: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            let db = SqliteRepository::open_existing(database_path(&paths))
+                .unwrap()
+                .unwrap();
+            let rows = db.list_sessions().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].title, "Hopper");
+            assert_eq!(receipt["session_id"], rows[0].id.to_string());
+            assert!(db.load_messages(rows[0].id).unwrap().is_empty());
+        } else {
+            assert!(output.is_empty());
+            assert!(!database_path(&paths).exists());
+        }
+    }
+}

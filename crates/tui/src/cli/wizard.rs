@@ -113,6 +113,20 @@ impl Editor {
                 .next()
                 .map_or(0, char::len_utf8)
     }
+
+    fn delete_word_left(&mut self) {
+        // Match readline: include trailing space, then one run of ASCII
+        // word characters or one run of other non-space characters.
+        let before = self.value[..self.cursor].trim_end();
+        let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+        let start = before.chars().next_back().map_or(0, |last| {
+            before
+                .trim_end_matches(|ch: char| !ch.is_whitespace() && word(ch) == word(last))
+                .len()
+        });
+        self.value.drain(start..self.cursor);
+        self.cursor = start;
+    }
 }
 
 enum Step {
@@ -369,9 +383,20 @@ impl<'a> Wizard<'a> {
             KeyCode::Delete if edit.cursor < edit.value.len() => {
                 edit.value.remove(edit.cursor);
             }
-            KeyCode::Char('u' | 'U') if key.modifiers == KeyModifiers::CONTROL => {
-                edit.value.clear();
-                edit.cursor = 0;
+            KeyCode::Char(ch) if key.modifiers == KeyModifiers::CONTROL => {
+                match ch.to_ascii_lowercase() {
+                    'a' => edit.cursor = 0,
+                    'e' => edit.cursor = edit.value.len(),
+                    'b' => edit.cursor = edit.left(),
+                    'f' => edit.cursor = edit.right(),
+                    'k' => edit.value.truncate(edit.cursor),
+                    'w' => edit.delete_word_left(),
+                    'u' => {
+                        edit.value.clear();
+                        edit.cursor = 0;
+                    }
+                    _ => {}
+                }
             }
             KeyCode::Char(ch) if printable(key) => {
                 if !edit.insert(&ch.to_string()) {

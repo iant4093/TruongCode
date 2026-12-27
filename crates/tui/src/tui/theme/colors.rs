@@ -71,6 +71,13 @@ impl LaunchColors {
 }
 
 impl AppState {
+    /// Only an explicit Mono choice requests Mini's text-only controls.
+    /// NO_COLOR alone still preserves the normal shape and key labels.
+    pub(in crate::tui) fn ascii_mini(&self) -> bool {
+        self.mini_replay.is_some()
+            && self.colors.choice.unwrap_or(self.view.colors) == ColorMode::Never
+    }
+
     pub(in crate::tui) fn monochrome(&self) -> bool {
         self.colors.monochrome(self.view.colors)
     }

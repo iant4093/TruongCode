@@ -1338,6 +1338,8 @@ fn render_status(
         return StatusTargets::default();
     }
     let badge = theme.mode_badge(state.mode);
+    let chrome = compact_prompts::Chrome::mini(state);
+    let dot = chrome.choose(" · ", " - ");
     let separator = Style::new().fg(theme.border).bg(theme.surface);
     let workspace_style = Style::new().fg(theme.muted).bg(theme.surface);
     let title = if state.session_title.trim().is_empty() {
@@ -1347,7 +1349,7 @@ fn render_status(
     };
     let mut left: Vec<Span<'static>> = vec![
         Span::styled(
-            " ◆ ",
+            chrome.choose(" ◆ ", "[T] "),
             Style::new()
                 .fg(theme.accent)
                 .bg(theme.surface)
@@ -1355,9 +1357,9 @@ fn render_status(
         ),
         Span::styled(
             if state.quiet_mini() {
-                "mini quiet · F12 all"
+                chrome.choose("mini quiet · F12 all", "mini quiet - F12 all")
             } else if state.mini_inspect && state.mini_quiet {
-                "mini all · F12 quiet"
+                chrome.choose("mini all · F12 quiet", "mini all - F12 quiet")
             } else if state.mini_replay.is_some() {
                 "mini"
             } else {
@@ -1389,7 +1391,7 @@ fn render_status(
         if effective == state.model_id {
             state.model_id.clone()
         } else {
-            format!("{effective} · base {}", state.model_id)
+            format!("{effective}{dot}base {}", state.model_id)
         },
         Style::new()
             .fg(theme.accent_soft)
@@ -1415,9 +1417,9 @@ fn render_status(
     let usage_end = left.len();
     let mut workspace_at = usage_end + 1;
     left.extend([
-        Span::styled("  │  ", separator),
+        Span::styled(chrome.choose("  │  ", "  |  "), separator),
         Span::styled(workspace_label(&state.workspace_name), workspace_style),
-        Span::styled(" · ", separator),
+        Span::styled(dot, separator),
         Span::styled(
             title,
             Style::new()
@@ -1434,7 +1436,8 @@ fn render_status(
             .count();
         left.push(Span::styled(
             format!(
-                "   ☑ {done}/{}{}",
+                "   {} {done}/{}{}",
+                chrome.choose("☑", "#"),
                 tasks.len(),
                 if state.todos_limited() { "+" } else { "" }
             ),
@@ -1447,7 +1450,8 @@ fn render_status(
             left.push(Span::styled(
                 if area.width >= 100 {
                     format!(
-                        "   ⚠ {total} · {}",
+                        "   {} {total}{dot}{}",
+                        chrome.choose("⚠", "!"),
                         state.short_hint("diagnostics.list", "Ctrl+X L", "/problems")
                     )
                 } else {
@@ -1477,7 +1481,7 @@ fn render_status(
                 if key.is_empty() {
                     format!("{count} stashed  ")
                 } else {
-                    format!("{key} · {count} stashed  ")
+                    format!("{key}{dot}{count} stashed  ")
                 }
             },
             Style::new().fg(theme.secondary).bg(theme.surface),
@@ -1504,10 +1508,18 @@ fn render_status(
     let room = usize::from(area.width).saturating_sub(used + 2);
     let mouse = away && state.view.mouse_capture;
     let choices = [
-        ("Jump to latest ↓", mouse, true),
-        ("Latest ↓", mouse, true),
+        (
+            chrome.choose("Jump to latest ↓", "Jump to latest v"),
+            mouse,
+            true,
+        ),
+        (chrome.choose("Latest ↓", "Latest v"), mouse, true),
         ("Ctrl+End latest", away && !mouse, false),
-        ("▲ scrolled", !state.follow_latest, false),
+        (
+            chrome.choose("▲ scrolled", "^ scrolled"),
+            !state.follow_latest,
+            false,
+        ),
     ];
     let mut hit = None;
     if let Some((label, _, clickable)) = choices
@@ -1576,7 +1588,7 @@ fn render_status(
         let mut label = format!("   ctx {}", meter.context);
         if label.len() <= available {
             if let Some(cache) = meter.cache {
-                let extra = format!(" · {cache} cached");
+                let extra = format!("{dot}{cache} cached");
                 let totals = left[meter_at..usage_end]
                     .iter()
                     .map(Span::width)
@@ -1660,6 +1672,14 @@ fn render_status(
 }
 
 fn activity_glyph(state: &AppState) -> &'static str {
+    if state.ascii_mini() {
+        const ASCII: [&str; 4] = ["|", "/", "-", r"\"];
+        return if state.view.animations {
+            ASCII[(state.tick % 4) as usize]
+        } else {
+            "*"
+        };
+    }
     if state.view.animations {
         SPINNER[(state.tick % SPINNER.len() as u64) as usize]
     } else {
@@ -1668,6 +1688,7 @@ fn activity_glyph(state: &AppState) -> &'static str {
 }
 
 fn status_glyph(state: &AppState, theme: &Theme) -> (String, String, Style) {
+    let chrome = compact_prompts::Chrome::mini(state);
     if state.busy {
         let glyph = activity_glyph(state);
         if state.cancelling {
@@ -1702,19 +1723,19 @@ fn status_glyph(state: &AppState, theme: &Theme) -> (String, String, Style) {
         }
     } else if state.last_stop == Some(TurnStopReason::Error) {
         (
-            "✗".to_owned(),
+            chrome.choose("✗", "x").to_owned(),
             "error".to_owned(),
             Style::new().fg(theme.error).add_modifier(Modifier::BOLD),
         )
     } else if state.last_stop == Some(TurnStopReason::Cancelled) {
         (
-            "–".to_owned(),
+            chrome.choose("–", "-").to_owned(),
             "cancelled".to_owned(),
             Style::new().fg(theme.warning),
         )
     } else {
         (
-            "●".to_owned(),
+            chrome.choose("●", "*").to_owned(),
             "ready".to_owned(),
             Style::new().fg(theme.success),
         )
@@ -2309,12 +2330,19 @@ fn transcript_layout(
     outputs: &mut OutputRows,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let width = width.max(1);
+    let chrome = compact_prompts::Chrome::mini(state);
     if state.transcript.is_empty() {
         if let Some(limit) = state.mini_replay {
             let hint = if limit == 0 {
-                "Replay off · Ctrl+R sessions"
+                chrome.choose(
+                    "Replay off · Ctrl+R sessions",
+                    "Replay off - Ctrl+R sessions",
+                )
             } else {
-                "/ commands · @ files · ! shell"
+                chrome.choose(
+                    "/ commands · @ files · ! shell",
+                    "/ commands - @ files - ! shell",
+                )
             };
             return (
                 vec![Line::from(Span::styled(hint, theme.muted_style()))],
@@ -2422,7 +2450,11 @@ fn transcript_layout(
                 ));
             }
             TranscriptEntry::User { text } if state.prompt_folded(entry_index) => {
-                let prefix = if compact { "› " } else { "▌ you · " };
+                let prefix = if compact {
+                    chrome.choose("› ", "> ")
+                } else {
+                    "▌ you · "
+                };
                 let hint = format!(
                     "{prefix}{}",
                     super::display::folded_prompt_label(text.len())
@@ -2444,7 +2476,11 @@ fn transcript_layout(
                     line.spans.insert(
                         0,
                         Span::styled(
-                            if index == 0 { "◆ " } else { "  " },
+                            if index == 0 {
+                                chrome.choose("◆ ", "* ")
+                            } else {
+                                "  "
+                            },
                             Style::new().fg(theme.accent),
                         ),
                     );
@@ -2466,7 +2502,10 @@ fn transcript_layout(
                         text,
                         width,
                         theme.base(),
-                        &[Span::styled("› ", Style::new().fg(theme.user))],
+                        &[Span::styled(
+                            chrome.choose("› ", "> "),
+                            Style::new().fg(theme.user),
+                        )],
                     ));
                     continue;
                 }
@@ -3093,6 +3132,7 @@ fn render_composer(
         return None;
     }
     let compact = compact_prompt(state);
+    let chrome = compact_prompts::Chrome::mini(state);
     let focused = (!state.busy || !state.composer.is_empty())
         && !state.terminals.focused()
         && state.overlay.is_none()
@@ -3183,12 +3223,24 @@ fn render_composer(
         .border_style(border_style)
         .style(Style::new().bg(theme.ink))
         .title(Line::from(vec![
-            Span::styled("◆", Style::new().fg(accent).add_modifier(Modifier::BOLD)),
             Span::styled(
-                title,
+                chrome.choose("◆", "*"),
+                Style::new().fg(accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if chrome.compact() {
+                    chrome.label(&title)
+                } else {
+                    title
+                },
                 Style::new().fg(if shell { accent } else { theme.accent_soft }),
             ),
         ]));
+    let block = if chrome.compact() {
+        block.border_set(compact_prompts::ASCII_BORDER)
+    } else {
+        block
+    };
     let block = if let Some(label) = state.context_hint() {
         block.title_bottom(Line::styled(
             truncate_display(&label, usize::from(area.width.saturating_sub(2))),
@@ -3199,7 +3251,7 @@ fn render_composer(
     };
     let mut inner = if compact {
         let glyph = if state.user_shell == UserShell::Off {
-            "› "
+            chrome.choose("› ", "> ")
         } else {
             "! "
         };
@@ -4434,6 +4486,19 @@ fn footer_with_hint(
                 }
                 add_binding(&mut spans, "settings.open", "F3", "view");
             }
+        }
+    }
+    // Only generated key-hint tokens. Never rewrite titles, tool text,
+    // custom prompts or user content. All replacements occupy the same cells.
+    if state.ascii_mini() {
+        for span in &mut spans {
+            let token = match span.content.as_ref() {
+                " · " => " - ",
+                " Esc ×2 " => " Esc x2 ",
+                " ↑ ↓ " => " ^ v ",
+                _ => continue,
+            };
+            span.content = token.into();
         }
     }
     Line::from(spans)

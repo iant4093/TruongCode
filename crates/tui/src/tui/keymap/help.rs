@@ -7,7 +7,7 @@ impl Keymap {
     }
 
     pub(in crate::tui) fn stash_on_f9(&self) -> bool {
-        self.function_key_free(9)
+        Stroke::parse("f9").is_some_and(|key| self.active(Action::StashPrompt).contains(&key))
     }
 
     fn function_key_free(&self, number: u8) -> bool {
@@ -48,7 +48,7 @@ impl Keymap {
 
     /// Some help lines pair opposite commands and abbreviate their shared
     /// modifiers. Replace the whole pair if either half was reassigned.
-    fn paired(key: &str) -> &'static [Action] {
+    fn paired(&self, key: &str) -> &'static [Action] {
         use Action::*;
         match key {
             "Ctrl+Tab / Ctrl+Shift+Tab" | "Ctrl+X [ / ]" => &[NextTab, PreviousTab],
@@ -62,6 +62,11 @@ impl Keymap {
             "Ctrl+Home / End" => &[First, Latest],
             "Ctrl+F / Super+F" => &[Find],
             "F2 / Shift+F2" => &[Recent, RecentReverse],
+            // Single view overrides still use the compact group below.
+            // A remapped restore removes the group's only fixed key.
+            "F9 / Shift+F9 / F10" if self.changed(RestorePrompt) => {
+                &[StashPrompt, RestorePrompt, StashList]
+            }
             "Ctrl+X . or Ctrl+F2" => &[Favorite],
             "Ctrl+X , or Ctrl+Shift+F2" => &[FavoriteReverse],
             "Shift+Tab / F4" => &[Agent, PreviousAgent],
@@ -101,7 +106,7 @@ impl Keymap {
         if self.0.is_empty() {
             return true;
         }
-        if self.split_group(key) || Self::paired(key).iter().any(|a| self.changed(*a)) {
+        if self.split_group(key) || self.paired(key).iter().any(|a| self.changed(*a)) {
             return false;
         }
         // Suppress an original single-action hint (for example F5 or
@@ -185,9 +190,7 @@ impl Keymap {
                     || crate::tui::input::EDIT_BINDINGS
                         .iter()
                         .chain(crate::tui::input::KEY_BINDINGS)
-                        .any(|(key, _)| {
-                            Self::paired(key).contains(action) && !self.retain_help(key)
-                        })
+                        .any(|(key, _)| self.paired(key).contains(action) && !self.retain_help(key))
             })
             .map(|a| (self.label_for(a, &prefix), a.label()))
             .collect();

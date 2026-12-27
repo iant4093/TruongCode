@@ -252,7 +252,11 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
                 row(body, 1, body.height - 1),
             );
         }
-        hint = "Enter Save   Esc Back   Ctrl+U Clear   Ctrl+C Cancel";
+        hint = if area.width >= 78 {
+            "Enter Save   Esc Back   Ctrl+U Clear   Ctrl+C Cancel\nCtrl+A/E Start/end   Ctrl+B/F Move   Ctrl+K Delete to end   Ctrl+W Delete word"
+        } else {
+            "Enter Save   Esc Back   Ctrl+U Clear   Ctrl+C Cancel"
+        };
     } else {
         let mut list = Vec::new();
         let selected = wizard.selected;

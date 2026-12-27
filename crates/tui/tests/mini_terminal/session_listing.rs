@@ -103,3 +103,132 @@ fn counted_search_and_ordinary_limit_still_open_the_session_pager() {
         assert!(!Pty::primary(&term.bytes).contains("visible"));
     }
 }
+
+fn direct_table(root: &Path, project: &Path, args: &[&str], mode: &str) -> String {
+    let mut cmd = export_command(root, project, args);
+    match mode {
+        "dumb" => {
+            cmd.env("TERM", "dumb");
+        }
+        "pipe-in" => {}
+        "catalog-error" => {
+            cmd.arg("--no-pager")
+                .env("OPENCODE_RS_MODELS", root.join("missing.toml"));
+        }
+        "plain" => {
+            cmd.arg("--no-pager");
+        }
+        _ => panic!("unknown terminal mode"),
+    }
+    let mut term = Pty::attach_input(cmd, false, geometry(30, 120), mode == "pipe-in");
+    drop(term.child.stdin.take());
+    wait_for_export_exit(&mut term, 0);
+    let text = std::str::from_utf8(&term.bytes).unwrap();
+    assert!(!text.contains('\x1b'));
+    text.replace("\r\n", "\n")
+}
+
+#[test]
+fn direct_terminal_tables_hide_whole_private_rows_before_sizing_columns() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let repo = SqliteRepository::open(database_path(&paths)).unwrap();
+    let workspace = normalize_path(&paths.workspace_root);
+    let public = repo
+        .create_session(&NewSession::new(&workspace, "test").with_title("public 東京"))
+        .unwrap();
+    let hidden = repo
+        .create_session(&NewSession::new(&workspace, "wide".repeat(140)).with_title(KEY))
+        .unwrap();
+    for mode in ["plain", "dumb", "pipe-in"] {
+        for command in [&["session", "list", "--full"][..], &["sessions", "--full"]] {
+            let text = direct_table(root.path(), &paths.workspace_root, command, mode);
+            assert_eq!(text.lines().count(), 3);
+            assert!(text.contains("public 東京") && text.contains(&public.id.to_string()));
+            assert_eq!(text.matches("(private row)").count(), 1);
+            assert!(!text.contains(KEY) && !text.contains(&hidden.id.to_string()));
+            assert!(!text.contains("wide"));
+            assert!(text.lines().all(|line| line.chars().count() < 100));
+        }
+    }
+    // An explicit machine format keeps exact data even when stdout is a tty.
+    let raw = direct_table(
+        root.path(),
+        &paths.workspace_root,
+        &["session", "list", "--json"],
+        "plain",
+    );
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(json
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["title"] == KEY));
+    assert!(!root.path().join("state").exists());
+}
+
+#[test]
+fn direct_terminal_search_protects_titles_snippets_workspace_and_unmatched_queries() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let repo = SqliteRepository::open(database_path(&paths)).unwrap();
+    let workspace = normalize_path(&paths.workspace_root);
+    let create = |workspace: &str, title: &str| {
+        repo.create_session(&NewSession::new(workspace, "test").with_title(title))
+            .unwrap()
+            .id
+    };
+    let hidden = create(
+        &workspace,
+        &format!("needle hidden prefix {} {KEY}", "x".repeat(260)),
+    );
+    create(&workspace, "needle public 東京");
+    create(
+        &format!("hidden-directory/{KEY}"),
+        "needle visible external",
+    );
+    let message = create(&workspace, "Visible conversation");
+    repo.append_message(&Message::text(
+        message,
+        Role::User,
+        format!("needle hidden snippet {KEY}"),
+        opencode_core::now_millis(),
+    ))
+    .unwrap();
+    let args = ["sessions", "--full", "--search", "needle"];
+    for mode in ["plain", "dumb", "pipe-in"] {
+        let text = direct_table(root.path(), &paths.workspace_root, &args, mode);
+        assert!(text.contains("needle public 東京") && text.contains("needle visible external"));
+        assert!(
+            text.contains("Visible conversation") && text.contains("[title] needle public 東京")
+        );
+        assert!(text.matches("(private row)").count() >= 4);
+        assert!(
+            !text.contains(KEY) && !text.contains("hidden") && !text.contains(&hidden.to_string())
+        );
+        let query = format!("absent {KEY}");
+        let empty = direct_table(
+            root.path(),
+            &paths.workspace_root,
+            &["sessions", "--search", &query],
+            mode,
+        );
+        assert_eq!(empty, "No sessions matched this search.\n");
+    }
+    let blocked = direct_table(
+        root.path(),
+        &paths.workspace_root,
+        &["session", "list", "--search", "needle", "-n", "1"],
+        "catalog-error",
+    );
+    // This PTY observes stderr as well as the protected stdout table.
+    let blocked = blocked.strip_prefix(
+        "For more matches in this batch, repeat the search with --search-offset 0 --match-offset 1.\n",
+    ).unwrap();
+    assert_eq!(blocked.lines().count(), 3);
+    assert!(blocked.contains("(private row)"));
+    assert!(blocked
+        .lines()
+        .all(|line| line.is_empty() || line == "(private row)"));
+    assert!(!root.path().join("state").exists());
+}

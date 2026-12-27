@@ -111,6 +111,9 @@ actions! {
     BrowseKeys => ("which-key.toggle","Browse shortcuts by group","none"),
     DebugPanel => ("app.debug","Debug panel","none"),
     Console => ("app.console","Debug console","none"),
+    ClearPrompt => ("prompt.clear","Clear prompt","none"),
+    StashPrompt => ("prompt.stash","Stash prompt","f9"),
+    RestorePrompt => ("prompt.stash.pop","Restore latest stashed prompt","shift+f9"),
     StashList => ("prompt.stash.list","Browse drafts","f10,shift+f10"),
     Fork => ("session.fork","Review a fork point","<leader>b"),
     Recent => ("model.cycle_recent","Next recent model","f2"),
@@ -210,6 +213,10 @@ impl Action {
         let canonical = match name {
             "opencode.settings" => "settings.open",
             "session.toggle.thinking" => "session.thinking.toggle",
+            "prompt_stash" => "prompt.stash",
+            "input_clear" => "prompt.clear",
+            "prompt_stash_pop" => "prompt.stash.pop",
+            "prompt_stash_list" => "prompt.stash.list",
             other => other,
         };
         Self::ALL.iter().copied().find(|a| a.id() == canonical)

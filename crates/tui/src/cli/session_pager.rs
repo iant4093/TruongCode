@@ -19,6 +19,8 @@ use std::{
     ops::ControlFlow,
 };
 
+pub(super) const PRIVATE_ROW: &str = "(private row)";
+
 pub(super) fn enabled(args: &SessionsArgs) -> bool {
     !args.json
         && !args.no_pager
@@ -65,7 +67,7 @@ pub(super) fn show(
             if allowed(&line) {
                 display::label(&line).into_owned()
             } else {
-                "(private row)".to_owned()
+                PRIVATE_ROW.to_owned()
             }
         })
         .collect();

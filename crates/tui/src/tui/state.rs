@@ -1185,6 +1185,18 @@ impl Composer {
         self.history_pos.is_some() && self.parked.as_ref().is_some_and(|draft| !draft.is_empty())
     }
 
+    /// Clear prompt moves the whole editable draft, including a text
+    /// selection. Externally restored or private content must stay put.
+    pub(super) fn can_clear_prompt(&self) -> bool {
+        self.reference_origin()
+            && self.restored_steer.is_none()
+            && !self.edit.private
+            && !self.edit.external_input
+            && !self.marks.memory_only
+            && !self.marks.native_command
+            && self.edit.selected_file.is_none()
+    }
+
     /// An ordinary paste, recalled path or reviewed Timeline draft is
     /// untrusted text. No command authority transfers with this selection.
     pub(super) fn attachment_draft(
@@ -2487,6 +2499,10 @@ pub struct AppState {
     pub last_exit_code: i32,
     /// Last error message shown inline, if any.
     pub last_error: Option<String>,
+    // A foreground fatal notice is also reported by the task result.
+    // Retain a row identity only, scoped to this session and transcript.
+    // Unrelated notices or an older turn cannot satisfy a missing receipt.
+    pub(super) fatal_notice: Option<(Uuid, u64, usize)>,
     /// Ephemeral, local to a private terminal. Only an actual turn settlement
     /// can issue a failure notice, never replayed history.
     pub(super) failure: Option<Box<super::render::failure::Banner>>,
@@ -2845,6 +2861,7 @@ impl AppState {
             tick: 0,
             last_exit_code: 0,
             last_error: None,
+            fatal_notice: None,
             failure: None,
             last_stop: None,
             turn_finished_seen: true,
@@ -3307,6 +3324,7 @@ impl AppState {
         self.retrying = None;
         self.busy = false;
         self.cancelling = false;
+        self.fatal_notice = None;
         self.last_error = None;
         self.failure = None;
         self.last_stop = None;
@@ -4024,6 +4042,9 @@ impl AppState {
                     // from its authoritative task result after a lag.
                     return;
                 }
+                let cancelled_here = self.cancelling;
+                let reported = self.reported_failure().is_some();
+                self.fatal_notice = None;
                 self.close_unreported_tools();
                 self.finish_file_reports();
                 if let Some(turn) = &mut self.mini_turn {
@@ -4068,7 +4089,11 @@ impl AppState {
                     TurnStopReason::Cancelled => {
                         self.push_notice(
                             NoticeKind::Warning,
-                            "Turn cancelled — partial transcript kept",
+                            if !cancelled_here && *steps == 0 {
+                                "Turn interrupted — cancelled before a step finished"
+                            } else {
+                                "Turn cancelled — partial transcript kept"
+                            },
                         );
                     }
                     TurnStopReason::Error => {
@@ -4079,7 +4104,7 @@ impl AppState {
                                 ..
                             })
                         );
-                        if !already_reported {
+                        if !reported && !already_reported {
                             self.push_notice(
                                 NoticeKind::Error,
                                 "Turn ended with an error — see the transcript above",
@@ -4088,7 +4113,20 @@ impl AppState {
                     }
                 }
             }
-            AgentEvent::Error { message, fatal, .. } => {
+            AgentEvent::Error {
+                session_id,
+                message,
+                fatal,
+            } => {
+                if *fatal && self.busy && !self.turn_finished_seen {
+                    if let Some(session) = session_id.filter(|id| Some(*id) == self.session_id) {
+                        if self.failure_matches(message) {
+                            return;
+                        }
+                        self.fatal_notice =
+                            Some((session, self.transcript_epoch, self.transcript.len()));
+                    }
+                }
                 self.last_error = Some(message.clone());
                 let text = if *fatal {
                     format!("Error: {message}")
@@ -4177,6 +4215,25 @@ impl AppState {
         self.apply_event(&event);
     }
 
+    fn reported_failure(&self) -> Option<&str> {
+        let (owner, epoch, row) = self.fatal_notice?;
+        if Some(owner) != self.session_id || self.transcript_epoch != epoch {
+            return None;
+        }
+        match self.transcript.get(row)? {
+            TranscriptEntry::Notice {
+                kind: NoticeKind::Error,
+                text,
+            } => Some(text),
+            _ => None,
+        }
+    }
+
+    pub(super) fn failure_matches(&self, message: &str) -> bool {
+        self.reported_failure()
+            .is_some_and(|line| line.strip_prefix("Error: ") == Some(message))
+    }
+
     /// Finish the active turn after a fatal `AgentError` that came back from
     /// the runner without a `TurnFinished` event.
     pub fn finish_turn_with_error(&mut self, message: &str) {
@@ -4198,7 +4255,10 @@ impl AppState {
         self.last_stop = Some(TurnStopReason::Error);
         self.completed_reply = None;
         self.last_error = Some(message.to_owned());
-        self.push_notice(NoticeKind::Error, format!("Turn failed: {message}"));
+        if !self.failure_matches(message) {
+            self.push_notice(NoticeKind::Error, format!("Turn failed: {message}"));
+        }
+        self.fatal_notice = None;
     }
 
     fn close_unreported_tools(&mut self) {
@@ -5560,6 +5620,7 @@ impl AppState {
         self.retrying = None;
         self.busy = true;
         self.cancelling = false;
+        self.fatal_notice = None;
         self.last_error = None;
         self.failure = None;
         self.last_stop = None;

@@ -496,3 +496,133 @@ fn wizard_cancel_feedback_respects_committed_machine_and_quiet_choices() {
     key(&mut wizard, KeyCode::Enter);
     assert!(!wizard.quiet_output());
 }
+
+fn ctrl(wizard: &mut Wizard<'_>, ch: char) -> Step {
+    wizard.handle(Event::Key(KeyEvent::new(
+        KeyCode::Char(ch),
+        KeyModifiers::CONTROL,
+    )))
+}
+
+#[test]
+fn wizard_line_edits_keep_utf8_boundaries_and_delete_only_before_the_cursor() {
+    let root = root();
+    let mut wizard = Wizard::new(&root, &words(&["run"])).unwrap();
+    key(&mut wizard, KeyCode::Enter);
+    type_text(&mut wizard, "fix_2::東京  🦀");
+    for (ch, prefix, suffix) in [
+        ('b', "fix_2::東京  ", "🦀"),
+        ('w', "fix_2", "🦀"),
+        ('W', "", "🦀"),
+        ('w', "", "🦀"),
+        ('f', "🦀", ""),
+        ('f', "🦀", ""),
+        ('a', "", "🦀"),
+        ('b', "", "🦀"),
+        ('e', "🦀", ""),
+    ] {
+        assert!(matches!(ctrl(&mut wizard, ch), Step::Stay));
+        let editor = wizard.editor.as_ref().unwrap();
+        assert_eq!(editor.value.split_at(editor.cursor), (prefix, suffix));
+    }
+    type_text(&mut wizard, " ab_cd  !?  ");
+    for expected in ["🦀 ab_cd  ", "🦀 "] {
+        ctrl(&mut wizard, 'w');
+        assert_eq!(wizard.editor.as_ref().unwrap().value, expected);
+    }
+    type_text(&mut wizard, "test");
+    ctrl(&mut wizard, 'b');
+    ctrl(&mut wizard, 'k');
+    assert_eq!(wizard.editor.as_ref().unwrap().value, "🦀 tes");
+    ctrl(&mut wizard, 'a');
+    ctrl(&mut wizard, 'u');
+    assert!(wizard.editor.as_ref().unwrap().value.is_empty());
+    type_text(&mut wizard, "final 🦀");
+    key(&mut wizard, KeyCode::Enter);
+    let cli = confirm(&mut wizard);
+    assert_eq!(cli, Cli::try_parse_from(["tc", "run", "final 🦀"]).unwrap());
+}
+
+#[test]
+fn wizard_control_edits_never_submit_or_skip_count_validation_or_reveal_masked_values() {
+    let root = root();
+    let mut count = Wizard::new(&root, &words(&["session", "list", "-n", "4294967296"])).unwrap();
+    key(&mut count, KeyCode::F(10));
+    key(&mut count, KeyCode::Enter);
+    ctrl(&mut count, 'a');
+    ctrl(&mut count, 'k');
+    type_text(&mut count, "0");
+    key(&mut count, KeyCode::Enter);
+    assert_eq!(count.error.as_deref(), Some(form::COUNT_ERROR));
+    ctrl(&mut count, 'w');
+    type_text(&mut count, "2");
+    count.handle(Event::Paste("\x01\x0b99".into()));
+    assert_eq!(count.editor.as_ref().unwrap().value, "2");
+    assert!(count.approved.is_none());
+    key(&mut count, KeyCode::Enter);
+    assert_eq!(
+        confirm(&mut count),
+        Cli::try_parse_from(["tc", "session", "list", "-n", "2"]).unwrap()
+    );
+
+    let mut masked = Wizard::new(
+        &root,
+        &words(&[
+            "mcp",
+            "add",
+            "docs",
+            "--global",
+            "--env",
+            "A=private-initial",
+            "--",
+            "example",
+        ]),
+    )
+    .unwrap();
+    masked.selected = masked
+        .fields
+        .as_ref()
+        .unwrap()
+        .iter()
+        .position(|field| field.label == "--env")
+        .unwrap();
+    key(&mut masked, KeyCode::Enter);
+    for ch in ['b', 'f', 'e', 'w', 'a', 'k'] {
+        ctrl(&mut masked, ch);
+        assert!(!screen::paint(&mut masked, 100, 21).contains("private"));
+    }
+    type_text(&mut masked, "B=private-replacement");
+    let shown = screen::paint(&mut masked, 100, 21);
+    assert!(shown.contains("••••") && !shown.contains("private"));
+    key(&mut masked, KeyCode::Enter);
+    key(&mut masked, KeyCode::F(10));
+    let review = screen::paint(&mut masked, 100, 21);
+    assert!(review.contains("Y Run") && !review.contains("private"));
+    assert!(matches!(key(&mut masked, KeyCode::Char('n')), Step::Cancel));
+}
+
+#[test]
+fn wizard_line_shortcuts_are_local_to_the_editor_and_escape_discards_edits() {
+    let root = root();
+    let mut wizard = Wizard::new(&root, &words(&["run", "old"])).unwrap();
+    for ch in ['a', 'k', 'b', 'f', 'w', 'e'] {
+        assert!(matches!(ctrl(&mut wizard, ch), Step::Stay));
+    }
+    key(&mut wizard, KeyCode::Enter);
+    ctrl(&mut wizard, 'a');
+    ctrl(&mut wizard, 'k');
+    type_text(&mut wizard, "new");
+    key(&mut wizard, KeyCode::Esc);
+    assert_eq!(
+        confirm(&mut wizard),
+        Cli::try_parse_from(["tc", "run", "old"]).unwrap()
+    );
+
+    for ch in ['c', 'd'] {
+        let mut editor = Wizard::new(&root, &words(&["run"])).unwrap();
+        key(&mut editor, KeyCode::Enter);
+        type_text(&mut editor, "pending");
+        assert!(matches!(ctrl(&mut editor, ch), Step::Cancel));
+        assert!(editor.approved.is_none());
+    }
+}
