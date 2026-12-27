@@ -161,6 +161,7 @@ pub(super) struct TranscriptDisplay {
     pub diff_source: ReviewSource,
     pub diff_layout: DiffLayout,
     pub diff_tree: bool,
+    pub diff_chat: bool,
     pub diff_continuous: bool,
     pub review_wrap: bool,
     pub keep_position: bool,
@@ -216,6 +217,7 @@ impl Default for TranscriptDisplay {
             diff_source: ReviewSource::Session,
             diff_layout: DiffLayout::default(),
             diff_tree: true,
+            diff_chat: false,
             diff_continuous: false,
             review_wrap: false,
             keep_position: false,
@@ -290,6 +292,7 @@ pub(super) enum Setting {
     Colors,
     DiffLayout,
     DiffSource,
+    DiffChat,
     DiffTree,
     DiffContinuous,
     ReviewWrap,
@@ -302,7 +305,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 49] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -349,6 +352,7 @@ impl Setting {
         Self::DesktopAlerts,
         Self::CompactTabPreview,
         Self::DiffSource,
+        Self::DiffChat,
         // Keep the original Mini controls anchored to End and End, Up.
         Self::TurnSummary,
         Self::Colors,
@@ -367,6 +371,7 @@ impl Setting {
             Self::DiffLayout => "Diff layout",
             Self::DiffSource => "Default diff source",
             Self::DiffTree => "Diff file tree",
+            Self::DiffChat => "Diff chat pane",
             Self::DiffContinuous => "Continuous diff",
             Self::ReviewWrap => "Review wrap",
             Self::OnSend => "Scroll on send",
@@ -426,6 +431,7 @@ impl Setting {
             Self::Markdown => "Switch replies between rendered Markdown and source.",
             Self::Diffs => "Wrap inline tool diffs at words or columns, or clip lines with an ellipsis.",
             Self::ReviewWrap => "Wrap long lines in /diff. Press w in a review to toggle wrapping for that review.",
+            Self::DiffChat => "Show recent chat beside /diff on wide screens. Toggle full screen in the review to hide it.",
             Self::DiffSource => match view.diff_source {
                 ReviewSource::Session => "Type /diff to see this chat’s edits. Choose a Git source to compare local files or commits.",
                 ReviewSource::Uncommitted => "Type /diff to review staged, unstaged and untracked files. /diff session shows chat edits.",
@@ -547,6 +553,9 @@ impl TranscriptDisplay {
         // Omit legacy defaults only after merging, so changing an unrelated
         // setting cannot lose another terminal's explicit choice or reset.
         if let Some(values) = next.as_object_mut() {
+            if values.get("diff_chat").and_then(|v| v.as_bool()) == Some(false) {
+                values.remove("diff_chat");
+            }
             if values.get("diff_tree").and_then(|v| v.as_bool()) == Some(true) {
                 values.remove("diff_tree");
             }
@@ -677,6 +686,7 @@ impl TranscriptDisplay {
                 DiffLayout::Split => "Split",
             },
             Setting::DiffTree => toggle(self.diff_tree),
+            Setting::DiffChat => toggle(self.diff_chat),
             Setting::DiffSource => match self.diff_source {
                 ReviewSource::Session => "Session",
                 ReviewSource::Uncommitted => "Worktree",
@@ -848,6 +858,7 @@ impl TranscriptDisplay {
                 reverse,
             ),
             Setting::DiffTree => self.diff_tree = !self.diff_tree,
+            Setting::DiffChat => self.diff_chat = !self.diff_chat,
             Setting::DiffSource => cycle(
                 &mut self.diff_source,
                 super::state::diff::Menu::SOURCES,

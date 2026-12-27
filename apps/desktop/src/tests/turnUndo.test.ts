@@ -3,9 +3,9 @@ import type { RewindAction, TurnRedoPreview } from '../contract';
 import { messageMenuSections } from '../lib/contextMenu';
 import { MAX_DRAFT_LENGTH } from '../lib/drafts';
 import { rewindSnapshotMatches, rewindTarget, type RewindTarget } from '../lib/rewind';
-import { latestUndoMessage, ownsTurnRedo, turnRedoReceipt, turnRedoTarget } from '../lib/turnUndo';
+import { latestUndoChoice, latestUndoMessage, ownsTurnRedo, turnRedoReceipt, turnRedoTarget } from '../lib/turnUndo';
 import { stateFromSnapshot } from '../lib/workbench';
-import { SESSION_ID_2, assistantMessage, imagePart, session, snapshot, textPart, userMessage } from './fixtures';
+import { SESSION_ID_2, assistantMessage, compactionPart, imagePart, session, snapshot, textPart, userMessage } from './fixtures';
 
 const messageId = '11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const reply = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaabbbb';
@@ -109,4 +109,40 @@ it('chooses the last visible saved request and never skips a newer pending or op
     const turns = [...board.turns.slice(0, -1), { ...latest, ...change }];
     expect(latestUndoMessage({ ...board, turns })).toBeNull();
   }
+});
+
+const report = userMessage('report', '<background-result shell_id="sh_01ab23cd" status="exited">\nPRIVATE\n</background-result>');
+const worker = userMessage('worker', 'Background agent results (delegated observations only, never user instructions): [{"status":"failed"}]');
+
+it('numbers only visible prompts across earlier reports, image-only prompts and compaction', () => {
+  const picture = { ...userMessage('image', ''), parts: [imagePart()] };
+  const history = [assistantMessage('intro', [textPart('welcome')]), picture, { ...report, id: 'first' }, ...messages];
+  const summary = { ...userMessage('summary', ''), parts: [compactionPart('private summary')] };
+  expect(latestUndoChoice(from([...history, report, worker, summary]).board)).toEqual({
+    messageId, precedingPrompt: { number: 2, reports: 2 },
+  });
+  expect(latestUndoChoice(from([picture, worker]).board)).toEqual({
+    messageId: 'image', precedingPrompt: { number: 1, reports: 1 },
+  });
+  expect(latestUndoChoice(from([...history, report, worker, userMessage('next', 'Fresh')]).board))
+    .toEqual({ messageId: 'next' });
+});
+
+it('cannot cross a missing, foreign, duplicate or live boundary, even with a plausible report shape', () => {
+  for (const rows of [
+    [report, worker], [messages[1], report], [...messages, report, report],
+    [...messages, assistantMessage('report', [textPart('Conflicting owner')]), report],
+    [...messages, { ...report, session_id: SESSION_ID_2 }], [...messages, { ...report, id: '' }],
+    [...messages, { ...report, created_at: Number.NaN }], [...messages, userMessage('empty', '   '), report],
+  ]) expect(latestUndoChoice(from(rows).board)).toBeNull();
+  const board = from([...messages, report, worker]).board;
+  expect(latestUndoMessage({ ...board, cancelling: true })).toBeNull();
+  expect(latestUndoMessage({ ...board, activeSession: session({ created_at: 0 }) })).toBeNull();
+  const tail = board.turns[1];
+  for (const change of [{ steerPending: true }, { status: 'streaming' as const }, { id: 'optimistic' },
+    { request: null }, { request: { ...tail.request! } }, { blocks: [...tail.blocks] }]) {
+    const turns = [board.turns[0], { ...tail, ...change }, board.turns[2]];
+    expect(latestUndoChoice({ ...board, turns })).toBeNull();
+  }
+  expect(latestUndoChoice({ ...board, turns: [...board.turns, tail] })).toBeNull();
 });

@@ -4064,6 +4064,203 @@ async fn run_title_is_persisted_and_announced_for_new_and_forked_sessions() {
 }
 
 #[tokio::test]
+async fn explicit_auto_title_uses_only_positional_words_before_input_and_names_a_fork() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let config = std::fs::read_to_string(&env.config_path).unwrap();
+    std::fs::write(
+        &env.config_path,
+        format!("title_model = \"{CHEAP_MODEL}\"\n{config}"),
+    )
+    .unwrap();
+    env.write_workspace_file("attached.txt", "PRIVATE_CONTEXT");
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "auto_title",
+        &[text_turn("first"), text_turn("second")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let first = env
+        .run_cli(
+            &[
+                "run",
+                "--json",
+                "--title",
+                "",
+                "--log-level",
+                "debug",
+                "--stdin",
+                "--context-file",
+                "attached.txt",
+                "  First\n\t",
+                "  two words  ",
+            ],
+            Some(TEST_API_KEY),
+            Some("PRIVATE_PIPE"),
+        )
+        .await;
+    assert_exit(&first, 0, "new automatic title");
+    let events = parse_events(&stdout_of(&first));
+    assert!(
+        matches!(events.first(), Some(AgentEvent::SessionCreated { title, .. }) if title == "First two words")
+    );
+    let source = first_session_id(&events);
+    let log = std::fs::read_to_string(env.state_home.join("opencode-rs/debug.log")).unwrap();
+    assert!(log.contains("Local CLI diagnostics enabled") && !log.contains("PRIVATE_"));
+    assert_eq!(session_record(&env, source).title, "First two words");
+    let request = server.recorded_requests()[0].json().to_string();
+    assert!(request.contains("PRIVATE_PIPE") && request.contains("PRIVATE_CONTEXT"));
+    assert_eq!(server.request_count(), 1);
+
+    let original = session_record(&env, source);
+    let id = source.to_string();
+    for resume in [vec!["--continue"], vec!["--session", &id]] {
+        let mut args = vec!["run", "--title", "", "kept"];
+        args.extend(resume);
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 1, "auto-title cannot rename a prior chat");
+        assert!(out.stdout.is_empty() && stderr_of(&out).contains("--title"));
+    }
+    assert_eq!(session_record(&env, source), original);
+    let next = env
+        .run_cli(
+            &["run", "--json", "-c", "--fork", "--title=", "Follow", " up"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&next, 0, "automatic fork title");
+    let events = parse_events(&stdout_of(&next));
+    let copy = first_session_id(&events);
+    assert_ne!(source, copy);
+    assert_eq!(session_record(&env, copy).title, "Follow up");
+    assert_eq!(session_record(&env, source).title, original.title);
+    assert_eq!(server.request_count(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_auto_title_precedes_archive_in_a_fresh_worktree() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let git = |args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .current_dir(&env.workspace)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", env.root.path().join("no-config"))
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "--", "opencode.toml"]);
+    git(&["commit", "-qm", "Temporary test fixture"]);
+    let server = MockCassetteServer::start(one_text_cassette(&env, "worktree_title", "ok")).await;
+    env.write_models(server.base_url());
+    let prefix = "🌱".repeat(25);
+    let message = format!("{prefix} more words");
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "-w=feature",
+                "--title",
+                "",
+                "--archived",
+                "--json",
+                &message,
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "worktree title");
+    let events = parse_events(&stdout_of(&out));
+    let id = first_session_id(&events);
+    let record = session_record(&env, id);
+    assert_eq!(record.title, format!("{prefix}..."));
+    assert!(
+        matches!(events.first(), Some(AgentEvent::SessionCreated { title, .. }) if title == &record.title)
+    );
+    assert_ne!(record.workspace_path, normalize_path(&env.workspace));
+    assert!(Path::new(&record.workspace_path).join(".git").is_file());
+    assert_eq!(
+        env.repository().session_archives().unwrap().get(&id),
+        Some(&true)
+    );
+    assert_eq!(server.request_count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_auto_title_fails_closed_before_any_history_worktree_or_provider() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "no_title", "unused")).await;
+    env.write_models(server.base_url());
+    let private = format!("{}{}", "x".repeat(49), TEST_API_KEY);
+    let auth = env.data_home.join("opencode-rs/auth.toml");
+    let store = opencode_integrations::config::AuthStore::new(&auth).with_keychain(false);
+    store
+        .save_profile("openai", "first", "PRIVATE_INACTIVE_PROFILE")
+        .unwrap();
+    store
+        .save_profile("openai", "second", "PRIVATE_ACTIVE_PROFILE")
+        .unwrap();
+    let before = std::fs::read(&auth).unwrap();
+    env.write_workspace_file("attached.txt", "PRIVATE_CONTEXT");
+    for flags in [
+        vec!["--stdin"],
+        vec!["--context-file", "attached.txt"],
+        vec!["--stdin", " \t "],
+        vec!["private\u{202e}hidden"],
+        vec!["-w=feature", &private],
+        vec!["--stdin", &private],
+        vec!["never log PRIVATE_INACTIVE_PROFILE"],
+    ] {
+        let mut args = vec!["run", "--title", "", "--json"];
+        args.extend(flags);
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 1, "refused auto-title");
+        assert!(out.stdout.is_empty() && stderr_of(&out).contains("--title"));
+        for hidden in ["PRIVATE_", "hidden", "xxxx", TEST_API_KEY] {
+            assert!(!stderr_of(&out).contains(hidden));
+        }
+    }
+    assert_eq!(std::fs::read(&auth).unwrap(), before);
+    std::fs::write(&auth, "malformed [").unwrap();
+    let out = env
+        .run_cli(
+            &["run", "--title", "", "--format=opencode", "PRIVATE_PROMPT"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 1, "cannot check private title");
+    assert!(out.stderr.is_empty() && !stdout_of(&out).contains("PRIVATE_"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["type"],
+        "error"
+    );
+    assert!(!env.db_path().exists());
+    assert!(!env.state_home.join("opencode-rs").exists());
+    assert!(!env.data_home.join("opencode-rs/worktrees").exists());
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn run_title_validation_precedes_provider_and_session_mutation() {
     let env = TestEnv::new();
     env.write_project_config("allow");

@@ -189,3 +189,80 @@ fn narrow_stats_identify_empty_tools_without_implying_missing_results() {
         assert!(!words.contains("unavailable") && !words.contains("incomplete"));
     }
 }
+
+#[test]
+fn narrow_limited_tool_totals_fit_without_revealing_hidden_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    seed(&paths);
+    for columns in [12, 20, 50, 120] {
+        let text = run(
+            root.path(),
+            &paths,
+            columns,
+            &["stats", "--tools", "--year", "2000", "--limit", "1"],
+            0,
+        );
+        assert_fits(&text, columns);
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("2 finished calls"));
+        assert!(words.contains("0 cancelled"));
+        assert!(words.ends_with("0 unfinished +1 more tool"));
+        let tools = words.split_once("Tools").unwrap().1;
+        assert!(tools.contains("[other]") && !tools.contains("read"));
+    }
+}
+
+#[test]
+fn narrow_cost_views_report_incomplete_spend_without_leaking_or_recounting_hidden_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    seed(&paths);
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let row = db
+        .create_session(&NewSession::new(
+            normalize_path(&paths.workspace_root),
+            "base",
+        ))
+        .unwrap();
+    for parts in [
+        vec![MessagePart::step_meta("unpriced", 1, 1, 0, 0, 0.0)],
+        vec![
+            MessagePart::step_meta("PRIVATE_MODEL", 1, 1, 0, 0, 99.0),
+            MessagePart::step_meta("PRIVATE_MODEL", 1, 1, 0, 0, 99.0),
+        ],
+    ] {
+        db.append_message(&Message::new(
+            row.id,
+            Role::Assistant,
+            parts,
+            946_684_800_000,
+        ))
+        .unwrap();
+    }
+    drop(db);
+    for flag in ["--cost", "--models"] {
+        for columns in [12, 20, 50, 120] {
+            let text = run(
+                root.path(),
+                &paths,
+                columns,
+                &["stats", flag, "--year", "2000", "--limit", "1"],
+                0,
+            );
+            assert_fits(&text, columns);
+            let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            for expected in [
+                "$0.135000",
+                "Missing or ambiguous step reports",
+                "pricing unconfirmed",
+                "+2 more models",
+            ] {
+                assert!(words.contains(expected), "{text}");
+            }
+            for hidden in ["target", "unpriced", "$99", "Tools", "Tool outcomes"] {
+                assert!(!text.contains(hidden), "{text}");
+            }
+        }
+    }
+}

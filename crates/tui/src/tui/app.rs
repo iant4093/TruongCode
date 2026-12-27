@@ -3606,6 +3606,17 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        if let Effect::Steer { session, ticket } = effect {
+            // Consume even a rejected receipt. It cannot become valid
+            // later when a modal closes or the original chat returns.
+            if !self.state.consume_steer(session, ticket)
+                || self.active_clipboard.is_some()
+                || self.active_excerpt.is_some()
+                || self.session_id != session
+            {
+                return;
+            }
+        }
         self.state.close_pip();
         if matches!(self.state.overlay, Overlay::SavedDrafts(_))
             && !matches!(
@@ -4057,7 +4068,7 @@ impl Host {
                     );
                 }
             }
-            Effect::Steer { session } => self.steer_turn(session),
+            Effect::Steer { session, .. } => self.steer_turn(session),
             Effect::RestoreSteer { session, receipt } => {
                 self.restore_direct_steer(session, receipt)
             }

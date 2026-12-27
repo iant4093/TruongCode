@@ -31,6 +31,7 @@ impl Setting {
                 "git changes /diff session working tree worktree uncommitted branch committed base"
             }
             Self::DiffTree => "diffs files list panel navigator",
+            Self::DiffChat => "review docked recent messages side panel full screen fullscreen",
             Self::ReviewWrap => "diff review wrap long lines word horizontal pan",
             Self::DiffContinuous => "diffs continuous scroll single patch all changes",
             Self::OnSend => "follow latest jump keep position",
@@ -126,6 +127,7 @@ impl TranscriptDisplay {
             Setting::Diffs => self.diff_wrap = initial.diff_wrap,
             Setting::DiffLayout => self.diff_layout = initial.diff_layout,
             Setting::DiffSource => self.diff_source = initial.diff_source,
+            Setting::DiffChat => self.diff_chat = initial.diff_chat,
             Setting::DiffTree => self.diff_tree = initial.diff_tree,
             Setting::ReviewWrap => self.review_wrap = initial.review_wrap,
             Setting::DiffContinuous => self.diff_continuous = initial.diff_continuous,

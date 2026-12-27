@@ -31,6 +31,77 @@ fn profile_supports_names_alternates_disabling_and_legacy_identifiers() {
 }
 
 #[test]
+fn queued_prompt_profile_scopes_shortcuts_to_the_picker_and_keeps_legacy_names() {
+    let raw = r#"{"keybinds":{
+        "queued_prompt.undo":[{"name":"f5"},"alt+j"],
+        "queued_prompt_delete":{"name":"e","ctrl":true},
+        "session.list":"f5","diff.mark_reviewed":"f5"
+    }}"#;
+    let map: Keymap = serde_json::from_str(raw).unwrap();
+    let undo = Action::from_id("queued_prompt.undo").unwrap();
+    let remove = Action::from_id("queued_prompt.delete").unwrap();
+    assert_eq!(Action::from_id("queued_prompt_delete"), Some(remove));
+    assert_eq!(map.label_for(undo, ""), "F5 / Alt+J");
+    assert_eq!(map.label_for(remove, ""), "Ctrl+E");
+    let f5 = Stroke::parse("f5").unwrap();
+    assert_eq!(map.bound(f5), Some(Action::Sessions));
+    assert_eq!(
+        map.review_key(KeyEvent::from(crossterm::event::KeyCode::F(5))),
+        Action::from_id("diff.mark_reviewed")
+    );
+    let saved = map
+        .1
+        .as_ref()
+        .unwrap()
+        .encoded(Some((remove, Some(&[]))))
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(doc["keybinds"]["queued_prompt_delete"], "none");
+    assert!(doc["keybinds"].get("queued_prompt.delete").is_none());
+    let map: Keymap = serde_json::from_slice(&saved).unwrap();
+    assert!(map.active(remove).is_empty());
+    assert_eq!(map.label_for(undo, ""), "F5 / Alt+J");
+    for token in [
+        "j",
+        "shift+j",
+        "1",
+        "enter",
+        "ctrl+enter",
+        "delete",
+        "tab",
+        "up",
+        "alt+down",
+        "shift+up",
+        "backspace",
+        "ctrl+c",
+        "ctrl+q",
+        "ctrl+s",
+        "ctrl+v",
+        "ctrl+x",
+        "ctrl+l",
+        "ctrl+alt+j",
+        "<leader>j",
+        "f8",
+        "f9",
+        "f12",
+    ] {
+        for name in [undo.id(), remove.id()] {
+            let text = format!(r#"{{"{name}":"{token}"}}"#);
+            assert!(serde_json::from_str::<Keymap>(&text).is_err(), "{text}");
+        }
+    }
+    for bad in [
+        r#"{"queued_prompt.undo":"f6","queued_prompt.delete":"f6"}"#,
+        r#"{"queued_prompt.delete":"ctrl+u","queued_prompt.undo":"ctrl+u"}"#,
+        r#"{"queued_prompt.delete":"f5","queued_prompt_delete":"none"}"#,
+        r#"{"leader":"f6","queued_prompt.undo":"f6"}"#,
+        r#"{"queued_prompt.delete":"alt+k","leader":"alt+k"}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn prompt_queue_profile_reserves_leader_return_for_one_action() {
     let raw = r#"{"keybinds":{"prompt_queue":["<leader>return","f6"],"session.list":"f4"}}"#;
     let map: Keymap = serde_json::from_str(raw).unwrap();

@@ -97,7 +97,12 @@ pub(super) fn draw(
     let hint = if pane.max > 0 {
         format!("Alt+PgUp/PgDn · {position}")
     } else {
-        "f Full screen".to_owned()
+        let key = state.short_hint("diff.toggle_fullscreen", "f", "");
+        if key.is_empty() {
+            "Recent messages".to_owned()
+        } else {
+            format!("{key} Full screen")
+        }
     };
     frame.render_widget(Paragraph::new(hint).style(theme.muted_style()), footer);
     let review = Rect {

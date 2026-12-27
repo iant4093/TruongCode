@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use clap::Args;
 use opencode_core::{normalize_path, now_millis};
 use opencode_storage::repository::StorageError;
-use opencode_storage::stats::{Stats, StatsScan, SystemCalendar, ToolCounts};
+use opencode_storage::stats::{Stats, StatsScan, SystemCalendar, ToolCounts, UsageChecks};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -65,6 +65,7 @@ pub struct StatsArgs {
     #[arg(long)]
     tools: bool,
     /// Show recorded costs, highest first. Equal costs keep the usual model order.
+    /// All reports exclude ambiguous steps and unconfirmed charges from totals.
     #[arg(long)]
     cost: bool,
     /// Compare recorded costs with a local USD target. Advisory only.
@@ -75,7 +76,7 @@ pub struct StatsArgs {
     /// Counts cache tokens separately only when a request has zero input.
     #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u64).range(1..=9_007_199_254_740_991))]
     token_target: Option<u64>,
-    /// Show model, tool and cost breakdowns together.
+    /// Show model, tool and checked cost breakdowns together.
     #[arg(long)]
     full: bool,
     /// Maximum rows per detail section in text output.
@@ -132,6 +133,22 @@ struct Report {
     stats: Stats,
     #[serde(skip_serializing_if = "Option::is_none")]
     targets: Option<targets::Targets>,
+    #[serde(skip)]
+    cost_checks: Option<UsageChecks>,
+}
+
+impl Report {
+    fn amount(&self, usd: f64) -> String {
+        // Preserve ordinary six-place amounts and empty reports. Positive
+        // sub-millionth charges must not appear as a measured zero.
+        if self.targets.is_some()
+            || (self.cost_checks.is_some() && !(0.000001..1e15).contains(&usd))
+        {
+            targets::amount(usd)
+        } else {
+            format!("${usd:.6}")
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -247,25 +264,24 @@ pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
         "current workspace"
     };
     let project = (!args.all_projects).then_some(key.as_str());
-    let (stats, targets) = if args.cost_target.is_some() || args.token_target.is_some() {
-        scan.read_checked(&path, project, args.session, from, to)
-            .map(|(stats, checks)| {
-                let targets = targets::Targets::new(&args, &stats, checks);
-                (stats, Some(targets))
-            })
-    } else if let Some(id) = args.session {
-        scan.read_session(&path, &key, id, from, to)
-            .map(|stats| (stats, None))
+    let compare = args.cost_target.is_some() || args.token_target.is_some();
+    let (stats, checks) = scan
+        .read_checked(&path, project, args.session, from, to)
+        .map_err(|err| match err {
+            StorageError::SessionNotFound(_) => {
+                CliError::Message("No matching primary session in the selected workspace.".into())
+            }
+            err => err.into(),
+        })?;
+    let (targets, cost_checks) = if compare {
+        (Some(targets::Targets::new(&args, &stats, checks)), None)
+    } else if stats.assistant_messages > 0 || !stats.models.is_empty() {
+        // A missing step can be the only sign that a request took place.
+        // Auxiliary-only reports, conversely, may have no assistant message.
+        (None, Some(checks))
     } else {
-        scan.read_with_activity(&path, project, from, to)
-            .map(|stats| (stats, None))
-    }
-    .map_err(|err| match err {
-        StorageError::SessionNotFound(_) => {
-            CliError::Message("No matching primary session in the selected workspace.".into())
-        }
-        err => err.into(),
-    })?;
+        (None, None)
+    };
     let mut report = Report {
         scope,
         local,
@@ -273,6 +289,7 @@ pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
         to_ms_exclusive: to,
         stats,
         targets,
+        cost_checks,
     };
     if args.cost {
         report
@@ -331,8 +348,17 @@ pub(crate) fn tool_line(name: &str, calls: u64, counts: ToolCounts) -> String {
     format!("{name} · {}", tool_detail(calls, counts))
 }
 
+// Check totals without saturating an inconsistent inventory into a match.
+fn covers(calls: u64, counts: ToolCounts) -> bool {
+    u128::from(calls)
+        == u128::from(counts.succeeded)
+            + u128::from(counts.failed)
+            + u128::from(counts.cancelled)
+            + u128::from(counts.unfinished)
+}
+
 fn tool_detail(calls: u64, counts: ToolCounts) -> String {
-    if calls == 0 || counts.calls() != calls {
+    if calls == 0 || !covers(calls, counts) {
         return calls.to_string();
     }
     format!("{calls} · {}", outcome_text(counts))
@@ -346,18 +372,23 @@ fn tool_notice(stats: &Stats) -> Option<&'static str> {
         return Some("No tool calls recorded.");
     }
     let mut covered = 0_u128;
-    let mut incomplete = false;
+    let mut incomplete = stats.tools.len() != stats.tool_outcomes.by_tool.len();
+    let mut totals = ToolCounts::default();
     for tool in &stats.tools {
         match stats.tool_outcomes.by_tool.get(&tool.name) {
-            Some(counts) if tool.calls > 0 && counts.calls() == tool.calls => {
+            Some(counts) if tool.calls > 0 && covers(tool.calls, *counts) => {
                 covered += u128::from(tool.calls);
+                totals.include(*counts);
             }
             _ => incomplete = true,
         }
     }
     if covered == 0 {
         Some("Tool details unavailable.")
-    } else if incomplete || covered != u128::from(stats.tool_calls) {
+    } else if incomplete
+        || covered != u128::from(stats.tool_calls)
+        || totals != stats.tool_outcomes.totals
+    {
         Some("Tool details incomplete.")
     } else {
         None
@@ -415,7 +446,7 @@ fn summary(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Resul
     )?;
     if stats.tool_calls > 0 && !args.models_only() {
         let counts = stats.tool_outcomes.totals;
-        if counts.calls() == stats.tool_calls {
+        if covers(stats.tool_calls, counts) {
             writeln!(out, "Tool outcomes · {}", outcome_text(counts))?;
         } else {
             writeln!(out, "Tool outcomes unavailable.")?;
@@ -440,15 +471,15 @@ fn summary(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Resul
         stats.usage.cache_read_tokens,
         stats.usage.cache_write_tokens
     )?;
+    writeln!(
+        out,
+        "Recorded cost · {}",
+        report.amount(stats.usage.cost_usd)
+    )?;
     if let Some(targets) = &report.targets {
-        writeln!(
-            out,
-            "Recorded cost · {}",
-            targets::amount(stats.usage.cost_usd)
-        )?;
         targets.write(out)?;
-    } else {
-        writeln!(out, "Recorded cost · ${:.6}", stats.usage.cost_usd)?;
+    } else if let Some(checks) = &report.cost_checks {
+        targets::write_cost_notes(out, checks.missing_steps, checks.unconfirmed_costs)?;
     }
     Ok(())
 }
@@ -525,13 +556,8 @@ fn render(
                 ));
             }
             if args.cost || args.full {
-                let amount = if report.targets.is_some() {
-                    targets::amount(usage.cost_usd)
-                } else {
-                    format!("${:.6}", usage.cost_usd)
-                };
                 detail.push_str(" · ");
-                detail.push_str(&amount);
+                detail.push_str(&report.amount(usage.cost_usd));
             }
             layout::item(out, columns, &model.model_id, &detail)?;
         }
@@ -548,7 +574,8 @@ fn render(
         } else {
             layout::section(out, columns, "Tools", limit, stats.tools.len())?;
         }
-        if let Some(notice) = tool_notice(stats) {
+        let notice = tool_notice(stats);
+        if let Some(notice) = notice {
             layout::line(out, width, &format!("  {notice}"))?;
         }
         for tool in stats.tools.iter().take(limit) {
@@ -559,6 +586,24 @@ fn render(
                 .copied()
                 .unwrap_or_default();
             layout::item(out, columns, &tool.name, &tool_detail(tool.calls, counts))?;
+        }
+        let more = stats.tools.len().saturating_sub(limit);
+        if more > 0 {
+            if notice.is_none() {
+                let counts = stats.tool_outcomes.totals;
+                let finished = counts.succeeded + counts.failed;
+                let noun = if finished == 1 { "call" } else { "calls" };
+                layout::line(
+                    out,
+                    width,
+                    &format!(
+                        "  {finished} finished {noun} · {} cancelled · {} unfinished",
+                        counts.cancelled, counts.unfinished
+                    ),
+                )?;
+            }
+            let noun = if more == 1 { "tool" } else { "tools" };
+            layout::line(out, width, &format!("  +{more} more {noun}"))?;
         }
     }
     Ok(())
@@ -608,6 +653,7 @@ mod tests {
             scope: "project",
             local: None,
             targets: None,
+            cost_checks: None,
             from_ms: 0,
             to_ms_exclusive: 701 * DAY,
             stats: Stats {
@@ -647,6 +693,7 @@ mod tests {
             scope: "project",
             local: None,
             targets: None,
+            cost_checks: None,
             from_ms: 0,
             to_ms_exclusive: DAY,
             stats,
@@ -758,6 +805,74 @@ mod tests {
     }
 
     #[test]
+    fn clipped_tool_footers_require_consistent_results_even_in_the_hidden_rows() {
+        use opencode_storage::stats::ToolUsage;
+        let report = |hidden: ToolCounts, totals: ToolCounts| {
+            let mut stats = Stats {
+                tool_calls: 3,
+                ..Stats::default()
+            };
+            for (name, calls, counts) in [
+                (
+                    "read",
+                    2,
+                    ToolCounts {
+                        succeeded: 2,
+                        ..ToolCounts::default()
+                    },
+                ),
+                ("PRIVATE_TOOL", 1, hidden),
+            ] {
+                stats.tools.push(ToolUsage {
+                    name: name.into(),
+                    calls,
+                });
+                stats.tool_outcomes.by_tool.insert(name.into(), counts);
+            }
+            stats.tool_outcomes.totals = totals;
+            tool_report(stats, None, &["--tools", "--limit", "1"])
+        };
+        let failed = ToolCounts {
+            failed: 1,
+            ..ToolCounts::default()
+        };
+        let totals = ToolCounts {
+            succeeded: 2,
+            ..failed
+        };
+        for (hidden, totals) in [
+            (ToolCounts::default(), totals),
+            (
+                failed,
+                ToolCounts {
+                    succeeded: 3,
+                    ..ToolCounts::default()
+                },
+            ),
+            (
+                failed,
+                ToolCounts {
+                    failed: 2,
+                    ..totals
+                },
+            ),
+        ] {
+            let text = report(hidden, totals);
+            assert!(text.contains("Tool details incomplete."));
+            assert!(text.contains("  read · 2 · 2 succeeded"));
+            assert!(text.ends_with("  +1 more tool\n"));
+            assert!(!text.contains("finished call") && !text.contains("PRIVATE_TOOL"));
+        }
+        assert!(!covers(
+            u64::MAX,
+            ToolCounts {
+                succeeded: u64::MAX,
+                ..failed
+            }
+        ));
+    }
+
+    #[test]
     fn cancelled_tools_count_as_calls_but_have_no_success_rate() {
         let mut counts = ToolCounts {
             cancelled: 2,
@@ -815,6 +930,7 @@ mod tests {
             scope: "project",
             local: None,
             targets: None,
+            cost_checks: None,
             from_ms: 0,
             to_ms_exclusive: DAY,
             stats: Stats {

@@ -1,25 +1,53 @@
 import type { RewindAction, TurnRedoPreview } from '../contract';
 import { MAX_DRAFT_LENGTH } from './drafts';
 import { plainSteerText } from './followups';
+import { savedTurnRequest } from './ledger';
 import { REWIND_BUSY_MESSAGE, REWIND_WORKSPACE_BUSY_MESSAGE } from './messageHistory';
 import { draftTarget } from './requestDraft';
 import { rewindPreview, type RewindDisplay, type RewindTarget } from './rewind';
 import { isPrivateCommand, isPrivatePrefix } from './secretCommands';
 import type { WorkbenchState } from './workbench';
 
-/** Unlike a context menu choice, a command must never fall back to an
- * older prompt just because the newest one is still being saved. */
-export function latestUndoMessage(board: WorkbenchState): string | null {
-  if (!board.activeSession || board.activeSession.parent_id !== null ||
-      board.activeSession.id !== board.activeSessionId || board.busy || board.cancelling) return null;
+/** Match the visible prompt navigator. Observations are display rows,
+ * never anchors or inputs. Only cross a contiguous, verified saved tail
+ * and tell the user exactly which prompt their confirmation will remove. */
+export function latestUndoChoice(board: WorkbenchState): Pick<RewindTarget, 'messageId' | 'precedingPrompt'> | null {
+  const chat = board.activeSession;
+  if (!chat?.id || chat.parent_id !== null || chat.id !== board.activeSessionId || board.busy ||
+      board.cancelling || !Number.isSafeInteger(chat.created_at) ||
+      board.sessions.some(row => row.id === chat.id &&
+        (row.parent_id !== null || row.created_at !== chat.created_at))) return null;
+  let reports: Set<string> | undefined;
   for (let i = board.turns.length - 1; i >= 0; i--) {
     const row = board.turns[i];
     if (row.steerPending || row.status === 'streaming') return null;
-    if (!row.request) continue;
-    const { id, createdAt } = row.request;
-    return id && id.trim() === id && Number.isSafeInteger(createdAt) ? id : null;
+    const request = savedTurnRequest(row, chat.id);
+    const id = request?.id;
+    if (!id || id.trim() !== id || reports?.has(id)) return null;
+    if (request.report) {
+      (reports ??= new Set()).add(id);
+      continue;
+    }
+    if (!request.images?.length && !request.attachments?.length &&
+        (typeof request.text !== 'string' || !/[^\s\u0085]/.test(request.text))) return null;
+    if (!reports) return { messageId: id };
+    // Count just the rows numbered by promptRows, without materializing
+    // their labels or retaining any prompt, file or observation text.
+    let number = 1;
+    for (let j = 0; j < i; j++) {
+      const earlier = board.turns[j];
+      if (earlier.steerPending || earlier.status === 'streaming') return null;
+      if (!earlier.request) continue;
+      if (!earlier.request.id || earlier.request.id === id || reports.has(earlier.request.id)) return null;
+      if (!earlier.request.report) number++;
+    }
+    return { messageId: id, precedingPrompt: { number, reports: reports.size } };
   }
   return null;
+}
+
+export function latestUndoMessage(board: WorkbenchState): string | null {
+  return latestUndoChoice(board)?.messageId ?? null;
 }
 
 /** Keep the inverse projection and the owner, never the removed turns,

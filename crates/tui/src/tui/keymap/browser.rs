@@ -31,7 +31,7 @@ impl Group {
 
     fn category(action: Action) -> Self {
         match action.id().split('.').next() {
-            Some("input" | "prompt") => Self::Draft,
+            Some("input" | "prompt" | "queued_prompt") => Self::Draft,
             Some("model" | "agent" | "variant" | "provider") => Self::Model,
             _ if action.review() => Self::Review,
             Some("session") => Self::Session,

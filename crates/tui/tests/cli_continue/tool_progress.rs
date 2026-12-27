@@ -196,3 +196,149 @@ async fn shell_invocation_failure_stays_private_and_never_invents_an_exit_code()
     server.shutdown().await;
     no_run_scratch(&env);
 }
+
+#[tokio::test]
+async fn public_progress_never_prints_write_payloads_or_a_denied_target() {
+    let path = "PRIVATE_TARGET.txt";
+    let body = "PRIVATE_BODY https://example.invalid/path?query=PRIVATE_QUERY\n".repeat(2048);
+    let input = json!({"path":path,"content":body});
+    for (effect, format) in [
+        ("allow", "--format=default"),
+        ("deny", "--format=default"),
+        ("allow", "--format=text"),
+        ("deny", "--format=text"),
+        ("allow", "--json"),
+        ("deny", "--format=opencode"),
+    ] {
+        let env = TestEnv::new();
+        env.write_project_config(effect);
+        let lines = [
+            tool_use_turn("save", "write", &input),
+            text_turn("Reviewed."),
+        ];
+        let server = MockCassetteServer::start(write_cassette(&env, "progress", &lines)).await;
+        env.write_models(server.base_url());
+        // The machine streams intentionally include more than a pipeful of
+        // arguments. Drain both channels while the process is still running.
+        let mut command = env.command_in(
+            &env.workspace,
+            &["run", "--yes", "--title", "Reviewed", format, "do it"],
+        );
+        command.env("ANTHROPIC_API_KEY", TEST_API_KEY);
+        let out = tokio::time::timeout(Duration::from_secs(30), command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let allowed = effect == "allow";
+        assert_exit(&out, if allowed { 0 } else { 2 }, format);
+        if allowed {
+            assert_eq!(env.read_workspace_file(path), body);
+        } else {
+            assert!(!env.workspace.join(path).exists());
+        }
+        assert_eq!(server.request_count(), 2);
+        let stderr = stderr_of(&out);
+        assert!(stderr.len() < 1024);
+        for private in [
+            "PRIVATE_",
+            "example.invalid",
+            "content",
+            "query=",
+            "https://",
+        ] {
+            assert!(!stderr.contains(private));
+        }
+        let stdout = stdout_of(&out);
+        match format {
+            "--json" => {
+                let events = parse_events(&stdout);
+                assert!(events.iter().any(|event| matches!(event,
+                    AgentEvent::ToolCallStarted { name, arguments, .. }
+                    if name == "write" && arguments == &input
+                )));
+                assert!(events.iter().any(|event| matches!(event,
+                    AgentEvent::ToolCallCompleted { name, is_error: false, .. } if name == "write"
+                )));
+            }
+            "--format=opencode" => {
+                let receipt = stdout
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .find(|row| row["type"] == "tool_use")
+                    .unwrap();
+                assert_eq!(receipt["part"]["state"]["input"], input);
+                assert_eq!(receipt["part"]["state"]["status"], "error");
+            }
+            _ => {
+                assert!(stdout.starts_with("Reviewed.\n"));
+                assert!(!stdout.contains("PRIVATE_"));
+                let completed = if allowed {
+                    "tool write ok"
+                } else {
+                    "tool write failed"
+                };
+                let progress: Vec<_> = stderr
+                    .lines()
+                    .filter(|line| line.starts_with("tool "))
+                    .collect();
+                assert_eq!(progress, ["tool write started", completed]);
+                assert_eq!(stderr.contains("permission denied"), !allowed);
+            }
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn human_progress_redacts_private_names_and_keeps_a_safe_mcp_identifier() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let names = [
+        "docs-mcp_lookup_v2",
+        "https://PRIVATE_HOST.invalid",
+        TEST_API_KEY,
+    ];
+    let mut turns: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            tool_use_turn(
+                &format!("call_{i}"),
+                name,
+                &json!({"args":"PRIVATE_ARGUMENT"}),
+            )
+        })
+        .collect();
+    turns.push(text_turn("Done."));
+    let server = MockCassetteServer::start(write_cassette(&env, "private-names", &turns)).await;
+    env.write_models(server.base_url());
+    let out = env
+        .run_cli(
+            &["run", "--title", "Progress", "inspect"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "unknown tools");
+    let stderr = stderr_of(&out);
+    let progress: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("tool "))
+        .collect();
+    assert_eq!(
+        progress,
+        [
+            "tool docs-mcp_lookup_v2 started",
+            "tool docs-mcp_lookup_v2 failed",
+            "tool [other] started",
+            "tool [other] failed",
+            "tool [other] started",
+            "tool [other] failed",
+        ]
+    );
+    for hidden in ["PRIVATE_", TEST_API_KEY, "https://"] {
+        assert!(!stderr.contains(hidden) && !stdout_of(&out).contains(hidden));
+    }
+    assert_eq!(server.request_count(), 4);
+    server.shutdown().await;
+}

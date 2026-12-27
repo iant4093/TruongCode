@@ -1550,3 +1550,276 @@ async fn diff_shortcuts_apply_only_to_the_loaded_view_and_keep_nested_reviews_in
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn replayed_multi_file_patch_reviews_all_changed_paths_and_honors_revoked_access() {
+    const PATCH_BODY: &str = "*** Begin Patch\n*** Update File: change.txt\n@@\n--- a/fake.txt\n+++ b/fake.txt\n*** Delete File: past.txt\n*** Add File: present.txt\n+current value\n*** End Patch";
+    let provider = MockAnthropic::start_scripted(vec![
+        tool_use_sse("patch-call", "apply_patch", &json!({"patch":PATCH_BODY})),
+        text_sse("Done"),
+    ])
+    .await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(
+        "[permissions]\nread = \"allow\"\nedit = \"allow\"\nglob = \"allow\"\n",
+    );
+    fixture.write_workspace_file("change.txt", "-- a/fake.txt\n");
+    fixture.write_workspace_file("past.txt", "historical value\n");
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    submit_draft(&mut host, "Change three files").await;
+    next_turn(&mut host).await;
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("change.txt")).unwrap(),
+        "++ b/fake.txt\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("present.txt")).unwrap(),
+        "current value\n"
+    );
+    assert!(!fixture.workspace.join("past.txt").exists());
+    submit_draft(&mut host, "/diff").await;
+    assert_eq!(panel(&host).files.len(), 3, "{}", screen(&mut host));
+    assert!(panel(&host).files.iter().all(|f| f.source == "apply_patch"));
+    drop(host);
+    for (limit, visible) in [(Some(1), false), (Some(2), true), (None, true)] {
+        let mut options = fixture.options();
+        options.mini_replay = limit;
+        let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+        let owner = runtime.repository.get_session(id).unwrap().unwrap();
+        let mut host = Host::open(runtime, options, Some(owner), None).unwrap();
+        let transcript = screen(&mut host);
+        assert!(!transcript.contains("historical value"));
+        assert!(!transcript.contains("fake.txt"));
+        submit_draft(&mut host, "/diff").await;
+        let view = screen(&mut host);
+        let files = &panel(&host).files;
+        if !visible {
+            assert!(files.is_empty(), "{view}");
+            continue;
+        }
+        assert_eq!(
+            files
+                .iter()
+                .map(|f| (f.path.as_str(), f.operation, f.source))
+                .collect::<Vec<_>>(),
+            [
+                ("change.txt", "modified", "saved apply_patch"),
+                ("past.txt", "deleted", "saved apply_patch"),
+                ("present.txt", "created", "saved apply_patch")
+            ],
+            "{view}"
+        );
+        if limit.is_none() {
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            host.runtime
+                .repository
+                .upsert_approval(
+                    &host.runtime.workspace_key,
+                    PermissionAction::Read,
+                    "past.txt",
+                    opencode_core::PermissionEffect::Deny,
+                )
+                .unwrap();
+            submit_draft(&mut host, "/diff").await;
+            assert!(panel(&host).files.is_empty());
+            assert!(!screen(&mut host).contains("historical value"));
+        }
+    }
+    assert_eq!(provider.turn_requests().len(), 2);
+    provider.shutdown();
+}
+
+fn visible_patch_headers(host: &mut Host, width: u16) -> String {
+    for entry in &mut host.state.transcript {
+        if let crate::tui::state::TranscriptEntry::Tool(card) = entry {
+            card.expanded = false;
+        }
+    }
+    screen_at(host, width, 28)
+        .lines()
+        .filter(|row| row.contains("apply_patch"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn checked_live_patch_headings_keep_complete_names_or_just_an_accurate_file_count() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    change(&mut host, "apply_patch", PATCH);
+    let wide = visible_patch_headers(&mut host, 156);
+    assert!(
+        wide.contains("updated src/café.rs · added empty.txt · deleted removed.txt"),
+        "{wide}"
+    );
+    assert!(!wide.contains("lookalike") && !wide.contains("private"));
+    let small = visible_patch_headers(&mut host, 56);
+    assert!(
+        small.contains("3 files") && !small.contains("café"),
+        "{small}"
+    );
+    host.state.view.hide_tool_details = true;
+    let hidden = visible_patch_headers(&mut host, 156);
+    assert!(!hidden.contains("café") && !hidden.contains("files"));
+    host.state.view.hide_tool_details = false;
+    let original = host.state.workspace_root.clone();
+    host.state.workspace_root = fixture.state_root.clone();
+    assert!(!visible_patch_headers(&mut host, 156).contains("café"));
+    host.state.workspace_root = original;
+    host.state.paired_outputs.clear();
+    assert!(!visible_patch_headers(&mut host, 156).contains("café"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn untrusted_or_incomplete_changes_do_not_authorize_partial_patch_headings() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for path in [
+        ".env",
+        "nested/.config",
+        "auth.json",
+        "tui-test-key",
+        "a?x=1",
+        "a\u{2066}b",
+        "../elsewhere",
+        "client.pem",
+        "a/API_KEY",
+    ] {
+        let mut host = test_host(&fixture).await;
+        change(
+            &mut host,
+            "apply_patch",
+            &PATCH.replace("removed.txt", path),
+        );
+        let header = visible_patch_headers(&mut host, 156);
+        assert!(
+            header.contains("apply_patch")
+                && !header.contains("updated")
+                && !header.contains("files")
+                && !header.contains(path),
+            "{header}"
+        );
+    }
+    for body in [
+        PATCH.trim_end().to_owned(),
+        PATCH.replace("@@ -1,3", "@@ -1,2"),
+        format!("{PATCH}{PATCH}"),
+    ] {
+        let mut host = test_host(&fixture).await;
+        change(&mut host, "apply_patch", &body);
+        let header = visible_patch_headers(&mut host, 156);
+        assert!(
+            header.contains("apply_patch")
+                && !header.contains("updated")
+                && !header.contains("files"),
+            "{header}"
+        );
+    }
+    for case in [
+        "missing",
+        "duplicate",
+        "wrong owner",
+        "failed",
+        "truncated",
+        "hidden",
+        "missing guard",
+    ] {
+        let mut host = test_host(&fixture).await;
+        let (start, mut finish) = events(host.session_id, "apply_patch", PATCH);
+        if case != "missing" {
+            host.handle_agent_event(start.clone());
+        }
+        if case == "duplicate" {
+            host.handle_agent_event(start);
+        }
+        if let AgentEvent::ToolCallCompleted {
+            is_error,
+            truncated,
+            message_id,
+            ..
+        } = &mut finish
+        {
+            *is_error = case == "failed";
+            *truncated = case == "truncated";
+            if case == "wrong owner" {
+                *message_id = Uuid::new_v4();
+            }
+        }
+        if case == "missing guard" {
+            std::fs::write(&fixture.paths.auth_file, "not toml").unwrap();
+        }
+        host.state.view.hide_tool_details = case == "hidden";
+        host.handle_agent_event(finish);
+        host.state.view.hide_tool_details = false;
+        let header = visible_patch_headers(&mut host, 156);
+        assert!(
+            !header.contains("updated") && !header.contains("deleted") && !header.contains("files"),
+            "{case}: {header}"
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn default_diff_chat_requires_current_local_and_owned_settings_and_obeys_local_keys() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    host.state.transcript.push(TranscriptEntry::User {
+        text: "private prompt".into(),
+    });
+    change(&mut host, "edit", EDIT);
+    let file = f.paths.data_dir.join("tui-view.json");
+    let dock = r#"{"diff_chat":true}"#;
+    for (local, stored) in [
+        (false, dock),
+        (true, "{}"),
+        (true, "{"),
+        (true, r#"{"diff_chat":"true"}"#),
+    ] {
+        std::fs::write(&file, stored).unwrap();
+        host.state.view.diff_chat = local;
+        submit_draft(&mut host, "/diff").await;
+        let screen = screen(&mut host);
+        assert!(
+            screen.contains("file.rs")
+                && !screen.contains("Recent chat")
+                && !screen.contains("private prompt"),
+            "{screen}"
+        );
+        key(&mut host, 'q').await;
+    }
+    std::fs::write(&file, dock).unwrap();
+    host.state.view.diff_chat = true;
+    host.state.keymap =
+        serde_json::from_str(r#"{"keybinds":{"diff.toggle_fullscreen":"z"}}"#).unwrap();
+    submit_draft(&mut host, "/diff").await;
+    let first = screen(&mut host);
+    assert!(
+        first.contains("Recent chat")
+            && first.contains("private prompt")
+            && first.contains("z Full screen"),
+        "{first}"
+    );
+    key(&mut host, 'f').await;
+    assert!(screen(&mut host).contains("Recent chat"));
+    key(&mut host, 'z').await;
+    assert!(!screen(&mut host).contains("Recent chat"));
+    key(&mut host, 'q').await;
+    host.state.keymap =
+        serde_json::from_str(r#"{"keybinds":{"diff.toggle_fullscreen":"none"}}"#).unwrap();
+    submit_draft(&mut host, "/diff turn").await;
+    let page = screen(&mut host);
+    assert!(
+        page.contains("Recent chat") && !page.contains("f Full screen"),
+        "{page}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), dock);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

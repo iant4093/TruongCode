@@ -163,6 +163,19 @@ impl Stroke {
     // Permit plain editing keys only within the editor. They must never
     // switch chats, move focus out of the prompt or become a prefix.
     pub(super) fn accepted_by(self, action: Action) -> bool {
+        if action.scope() == super::Scope::Queue {
+            // Preserve filter text, motion and the fixed review controls.
+            // Ctrl+X and F11 are the two built-in prefix keys.
+            return !self.leader
+                && match self.code {
+                    KeyCode::F(2..=7 | 10) => self.mods.is_empty(),
+                    KeyCode::Char('b' | 'j' | 'x') if self.mods == Mods::CONTROL => false,
+                    KeyCode::Char(c) => {
+                        c.is_ascii_alphanumeric() && matches!(self.mods, Mods::CONTROL | Mods::ALT)
+                    }
+                    _ => false,
+                };
+        }
         // F8 queues text and F9 stashes it by default. Only an explicit
         // view preference may displace either. Ctrl+Q and the prompt
         // palette remain available for queueing and stashing.

@@ -44,8 +44,25 @@ export const SESSION_SHORT_ID_LENGTH = 8;
 export const MAX_MENTION_SESSIONS = 200;
 
 /** Canonical hyphenated UUID (any version; TruongCode session ids are UUIDs). */
-const SESSION_ID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SESSION_ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const SESSION_ID_PATTERN = new RegExp('^' + SESSION_ID.source + '$', 'i');
+
+export function mayContainSessionId(text: string) {
+  return text.length >= 36 && text.includes('-') && SESSION_ID.test(text);
+}
+
+/** Only a canonical UUID, or one complete inline code span enclosing a
+ * single UUID or explicit token. Keep the literal spelling for copying. */
+export function siblingSessionId(raw: string) {
+  if (SESSION_ID_PATTERN.test(raw)) return raw.toLowerCase();
+  if (raw.length > 80) return null;
+  const inside = /^(\x60{1,8})[ \t]*([@:\w-]+)[ \t]*\1$/.exec(raw)?.[2];
+  return inside ? normalizeSessionId(inside) ?? parseSessionMention(inside) : null;
+}
+
+export function sessionIdCandidates(text: string) {
+  return text.matchAll(new RegExp(SESSION_ID.source, 'gi'));
+}
 
 /**
  * Full-token pattern, mirroring OpenCode's session-mention boundaries
@@ -296,7 +313,14 @@ export function buildSessionLinkIndex(
   return index;
 }
 
-export type SessionLinkLookup = Pick<ReadonlyMap<string, SessionLinkTarget>, 'get'>;
+export type SessionLinkLookup = Pick<ReadonlyMap<string, SessionLinkTarget>, 'get'> & {
+  /** A plain label map cannot vouch for a sibling's ownership. */
+  sibling?: (id: string, source: string, workspace: string) => number | undefined;
+};
+export interface SiblingSource {
+  owner: (id: string) => number | undefined;
+  current: (anchor: HTMLElement) => boolean;
+}
 type MentionRow = SessionDto & { workspace_path?: string };
 
 // Keep only the rows we can display. Input order breaks exact ties.
@@ -346,6 +370,7 @@ export function sessionMentionDirectory(
   pending: readonly string[],
 ) {
   let index: Map<string, MentionRow | null> | undefined;
+  let repeated: Set<string> | undefined;
   const local = board.workspacePath;
   function inventory() {
     if (index) return index;
@@ -369,7 +394,12 @@ export function sessionMentionDirectory(
         rows.set(id, null);
       } else mergeMention(rows, id, row, local);
     }
-    for (const row of board.sessions) add(row, false);
+    for (const row of board.sessions) {
+      // The active row and Home overview can legitimately corroborate a
+      // local owner. A second local row with that ID is ambiguous.
+      if (rows.get(row.id)) (repeated ??= new Set()).add(row.id);
+      add(row, false);
+    }
     if (board.activeSession) add(board.activeSession, false);
     for (const row of current?.sessions ?? []) add(row, true);
     index = rows;
@@ -391,6 +421,16 @@ export function sessionMentionDirectory(
     owner(id: string) {
       const row = inventory().get(id);
       return row && { workspace: row.workspace_path ?? local, createdAt: row.created_at };
+    },
+    sibling(id: string, source: string, workspace: string) {
+      if (workspace !== local || source !== active || source !== board.activeSession?.id || source === id) return;
+      const rows = inventory();
+      const from = rows.get(source);
+      const to = rows.get(id);
+      if (!from || !to || repeated?.has(source) || repeated?.has(id) ||
+          (from.workspace_path ?? local) !== local || (to.workspace_path ?? local) !== local ||
+          from.created_at !== board.activeSession.created_at) return;
+      return to.created_at;
     },
     suggestions() {
       if (suggestions) return suggestions;

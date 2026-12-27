@@ -94,6 +94,26 @@ it('distinguishes unknown, child, removed, hidden, archived, pending, moved and 
   expect(selectMentionSessions(conflicting, { hidden: [], archived: [] })).toEqual([]);
 });
 
+it('requires an unambiguous sibling of the active visible workspace root', () => {
+  const directory = sessionMentionDirectory(board, overview, first.id, [], [], []);
+  const peer = (d = directory) => d.sibling(latest.id, first.id, local);
+  expect(peer()).toBe(latest.created_at);
+  expect(directory.sibling(first.id, first.id, local)).toBeUndefined();
+  expect(directory.sibling(remote.id, first.id, local)).toBeUndefined();
+  expect(directory.sibling(latest.id, first.id, other)).toBeUndefined();
+  expect(directory.sibling(latest.id, remote.id, local)).toBeUndefined();
+  expect(peer(sessionMentionDirectory({ ...board, activeSession: null }, overview, first.id, [], [], []))).toBeUndefined();
+  for (const id of [first.id, latest.id]) {
+    for (const [hidden, archived, pending] of [[[id], [], []], [[], [id], []], [[], [], [id]]]) {
+      expect(peer(sessionMentionDirectory(board, overview, first.id, hidden, archived, pending))).toBeUndefined();
+    }
+  }
+  for (const sessions of [[first], [first, latest, latest], [first, first, latest],
+    [first, { ...latest, parent_id: first.id }], [first, { ...latest, created_at: latest.created_at + 1 }]]) {
+    expect(peer(sessionMentionDirectory({ ...board, sessions }, overview, first.id, [], [], []))).toBeUndefined();
+  }
+});
+
 it('ranks exact IDs and titles before prefixes, choosing newest ties without reordering caller data', () => {
   const rows = Array.from({ length: 300 }, (_, i) => ({
     ...remote,

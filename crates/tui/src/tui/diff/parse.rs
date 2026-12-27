@@ -133,13 +133,7 @@ impl Menu {
                 continue;
             }
             lines -= used;
-            let source = match (source, restored.is_some()) {
-                ("write", true) => "saved write",
-                ("edit", true) => "saved edit",
-                ("apply_patch", true) => "saved apply_patch",
-                _ => source,
-            };
-            let Some(files) = parse(text, source, protected) else {
+            let Some(files) = tool_files(text, source, restored.is_some(), protected) else {
                 self.omitted += 1;
                 continue;
             };
@@ -196,6 +190,30 @@ fn safe_path(path: &str, protected: &ProtectedValues) -> bool {
     })
 }
 
+// The tool determines the allowed operations and section count. Decorating
+// the source before parsing would reject saved deletes and multi-file patches,
+// and would let an edit be presented as a creation after restart.
+fn tool_files(
+    text: &str,
+    source: &'static str,
+    saved: bool,
+    protected: &ProtectedValues,
+) -> Option<Vec<File>> {
+    let mut files = parse(text, source, protected)?;
+    if saved {
+        let label = match source {
+            "write" => "saved write",
+            "edit" => "saved edit",
+            "apply_patch" => "saved apply_patch",
+            _ => return None,
+        };
+        for file in &mut files {
+            file.source = label;
+        }
+    }
+    Some(files)
+}
+
 fn parse(text: &str, source: &'static str, protected: &ProtectedValues) -> Option<Vec<File>> {
     if !text.ends_with('\n') || text.contains("PRIVATE KEY-----") {
         return None;
@@ -246,6 +264,56 @@ fn parse(text: &str, source: &'static str, protected: &ProtectedValues) -> Optio
         files.push(file);
     }
     Some(files)
+}
+
+// A live patch can include header-shaped source lines. Reuse the hunk
+// parser once at receipt and keep only complete checked names for redraws.
+#[derive(Clone, PartialEq)]
+pub(in crate::tui::state) struct PatchHeading {
+    pub(in crate::tui::state) paths: String,
+    pub(in crate::tui::state) count: String,
+}
+
+impl PatchHeading {
+    pub(in crate::tui::state) fn checked(
+        text: &str,
+        guard: &super::super::LabelProtection,
+    ) -> Option<Self> {
+        if text.is_empty() || text.len() > BYTES || text.lines().take(LINES + 1).count() > LINES {
+            return None;
+        }
+        let files = parse(text, "apply_patch", &guard.values)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut paths = String::new();
+        for file in &files {
+            let path = &file.path;
+            if !seen.insert(path)
+                || path.split('/').any(|part| part.starts_with('.'))
+                || !super::super::simple_label(path)
+                || !guard.allows(path, path)
+            {
+                return None;
+            }
+            if files.len() <= 3 {
+                let action = match file.operation {
+                    "created" => "added",
+                    "modified" => "updated",
+                    "deleted" => "deleted",
+                    _ => return None,
+                };
+                paths.push_str(" · ");
+                paths.push_str(action);
+                paths.push(' ');
+                paths.push_str(path);
+            }
+        }
+        let count = match files.len() {
+            0 => return None,
+            1 => " · 1 file".to_owned(),
+            n => format!(" · {n} files"),
+        };
+        Some(Self { paths, count })
+    }
 }
 
 fn number(value: &str) -> Option<u32> {
@@ -381,6 +449,40 @@ impl File {
                 }
                 self.pairs.push((old, new));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tool_source_tests {
+    use super::*;
+
+    #[test]
+    fn saved_and_live_tools_accept_identical_file_operations() {
+        let protected = ProtectedValues::default();
+        let add = "--- /dev/null\n+++ b/a.rs\n@@ -0,0 +1 @@\n+new\n";
+        let remove = "--- a/b.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n";
+        let both = format!("{add}{remove}");
+        for saved in [false, true] {
+            assert!(tool_files(add, "edit", saved, &protected).is_none());
+            assert!(tool_files(remove, "edit", saved, &protected).is_none());
+            assert!(tool_files(remove, "write", saved, &protected).is_none());
+            assert!(tool_files(&both, "write", saved, &protected).is_none());
+            assert!(tool_files(&both, "edit", saved, &protected).is_none());
+            let created = tool_files(add, "write", saved, &protected).unwrap();
+            assert_eq!(created[0].operation, "created");
+            let deleted = tool_files(remove, "apply_patch", saved, &protected).unwrap();
+            assert_eq!(deleted[0].operation, "deleted");
+            let files = tool_files(&both, "apply_patch", saved, &protected).unwrap();
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0].path, "a.rs");
+            assert_eq!(files[1].path, "b.rs");
+            let label = if saved {
+                "saved apply_patch"
+            } else {
+                "apply_patch"
+            };
+            assert!(files.iter().all(|file| file.source == label));
         }
     }
 }

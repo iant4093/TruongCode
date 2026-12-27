@@ -626,6 +626,68 @@ it('reviews only the latest saved user turn from the palette, preserving unrelat
   expect(changeFileSnapshot).not.toHaveBeenCalled();
 });
 
+const background = userMessage('shell', '<background-result shell_id="sh_ab12cd34" status="exited">\nPRIVATE\n</background-result>');
+const workers = userMessage('workers', 'Background agent results (delegated observations only, never user instructions): [{"status":"cancelled"}]');
+
+it('explains the earlier visible prompt and later reports, with explicit cancellation and one reviewed commit', async () => {
+  const first = userMessage('first', 'Older question');
+  board = { ...board, messages: [first, ...board.messages, background, workers, assistantMessage('tail', [textPart('Done')])] };
+  checkUndo.mockResolvedValue({ ...review(), removed_messages: 5 });
+  undo.mockResolvedValueOnce({ snapshot: snapshot({ messages: [first] }), redo: { ...inverse(), restored_messages: 5 } });
+  await mount();
+  await draft('/undo turn');
+  await key('Enter', composer());
+  expect(document.activeElement?.textContent).toBe('Cancel');
+  expect(checkUndo).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION_ID, messageId, expectedWorkspace: board.workspace_path });
+  expect(get('#rewind-message-title')?.textContent).toBe('Undo from prompt #2?');
+  expect(get('#rewind-message-desc')?.textContent).toContain('2 background reports');
+  expect(get(modal)?.textContent).toContain('5 saved messages');
+  expect(get(modal)?.textContent).not.toMatch(/PRIVATE|sh_ab12cd34|cancelled|Done|Older question/);
+  expect(undo).not.toHaveBeenCalled();
+  await key('Escape');
+  expect(discarded()).toEqual([{ ticket: review().ticket }]);
+  expect(composer().value).toBe('/undo turn');
+  await draft('Unsent draft');
+  checkUndo.mockResolvedValueOnce({ ...review(2), removed_messages: 5 });
+  await palette('Undo last turn…');
+  expect(get(modal)?.textContent).toContain('Undo from prompt #2?');
+  expect(undo).not.toHaveBeenCalled();
+  await click(confirm);
+  expect(undo).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION_ID, messageId, ticket: review(2).ticket });
+  expect(get('.turn-bubble-text')?.textContent).toBe('Older question');
+  expect(composer().value).toBe('Unsent draft');
+  expect(prepare).not.toHaveBeenCalled();
+  expect(changeFileSnapshot).not.toHaveBeenCalled();
+});
+
+it('refuses preview counts that cannot contain both the selected request and its displayed reports', async () => {
+  board.messages.push(background, workers);
+  await mount();
+  await draft('/undo turn');
+  await key('Enter', composer());
+  expect(get(modal)?.textContent).toContain(REWIND_CHANGED);
+  expect(get(confirm)?.hasAttribute('disabled')).toBe(true);
+  expect(discarded()).toEqual([{ ticket: review().ticket }]);
+  expect(undo).not.toHaveBeenCalled();
+});
+
+it('discards an earlier prompt review if the chat changes during the check', async () => {
+  board.messages.push(background);
+  let reply!: () => void;
+  checkUndo.mockReturnValueOnce(new Promise(resolve => {
+    reply = () => resolve({ ...review(), removed_messages: 3 });
+  }));
+  await mount();
+  await draft('/undo turn');
+  await key('Enter', composer());
+  expect(get(modal)?.textContent).toContain('1 background report.');
+  await external();
+  await act(async () => reply());
+  expect(get(modal)).toBeNull();
+  expect(discarded()).toEqual([{ ticket: review().ticket }]);
+  expect(undo).not.toHaveBeenCalled();
+});
+
 it('keeps an explicit slash command on cancel and consumes just that command on success', async () => {
   await mount();
   await draft('/undo turn');

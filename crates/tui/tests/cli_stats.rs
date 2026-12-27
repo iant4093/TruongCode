@@ -552,6 +552,7 @@ fn stats_utc_year_boundaries_and_text_detail_limits_are_deterministic() {
     assert!(text.contains("Models · showing 1 of 2"));
     assert!(text.contains("Tools · showing 1 of 2"));
     assert!(text.contains("read · 2"));
+    assert!(text.ends_with("  3 finished calls · 0 cancelled · 0 unfinished\n  +1 more tool\n"));
     assert!(!text.contains("grep"));
     assert!(!text.contains("private-"));
 }
@@ -823,6 +824,73 @@ fn stats_session_rejects_unknown_foreign_and_worker_roots_the_same_way() {
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
     }
+}
+
+#[test]
+fn limited_tool_reports_count_hidden_failures_cancellations_and_missing_results_once() {
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let row = db
+        .create_session(&NewSession::new(
+            normalize_path(&lab.paths.workspace_root),
+            "base",
+        ))
+        .unwrap();
+    let time = 946_684_800_000;
+    let calls = [
+        ("a", "read"),
+        ("b", "read"),
+        ("c", "edit"),
+        ("d", "grep"),
+        ("e", "list"),
+    ]
+    .map(|(id, name)| MessagePart::tool_call(id, name, json!({"q":"PRIVATE_INPUT"})));
+    db.append_message(&Message::new(row.id, Role::Assistant, calls.into(), time))
+        .unwrap();
+    db.append_message(&Message::new(
+        row.id,
+        Role::Tool,
+        vec![
+            MessagePart::tool_result("a", "read", "PRIVATE_RESULT", false, false),
+            MessagePart::tool_result("b", "read", "PRIVATE_RESULT", false, false),
+            MessagePart::tool_result("c", "edit", "PRIVATE_FAILURE", true, false),
+            MessagePart::cancelled_tool_result("d", "grep", "PRIVATE_CANCELLED"),
+        ],
+        time,
+    ))
+    .unwrap();
+    drop(db);
+    let args = ["--year", "2000", "--limit", "1"];
+    for flag in ["--tools", "--full"] {
+        let output = lab.run(&[&args[..], &[flag]].concat());
+        assert!(output.status.success() && output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains(
+            "Tool outcomes · 2 succeeded · 1 failed · 1 cancelled · 1 unfinished · 66.7% success"
+        ));
+        assert!(
+            text.ends_with(concat!(
+                "Tools · showing 1 of 4\n",
+                "  read · 2 · 2 succeeded · 0 failed · 0 unfinished · 100.0% success\n",
+                "  3 finished calls · 1 cancelled · 1 unfinished\n",
+                "  +3 more tools\n",
+            )),
+            "{text}"
+        );
+        for hidden in ["edit", "grep", "list", "PRIVATE_"] {
+            assert!(!text.contains(hidden));
+        }
+    }
+    let report = lab.json(&[&args[..], &["--tools"]].concat());
+    assert_eq!(report, lab.json(&["--year", "2000"]));
+    assert_eq!(report["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        report["tool_outcomes"]["totals"],
+        json!({
+            "succeeded":2,"failed":1,"cancelled":1,"unfinished":1
+        })
+    );
+    assert!(!report.to_string().contains("PRIVATE_"));
 }
 
 #[test]
@@ -1205,6 +1273,13 @@ fn stats_targets_compare_exact_totals_across_dates_scopes_and_worker_receipts() 
     let text = String::from_utf8(tiny.stdout).unwrap();
     assert!(text.contains("Recorded cost · <$0.000001"));
     assert!(text.contains("Cost target · $0.000001 · below target"));
+    for flag in ["--cost", "--full"] {
+        let tiny = lab.run(&["--year", "1999", "--session", &id, flag]);
+        assert!(tiny.status.success() && tiny.stderr.is_empty());
+        let shown = String::from_utf8(tiny.stdout).unwrap();
+        assert_eq!(shown.matches("<$0.000001").count(), 2);
+        assert!(!shown.contains("target") && !shown.contains("unconfirmed"));
+    }
 }
 
 #[test]
@@ -1257,6 +1332,38 @@ fn stats_targets_disclose_unpriced_steps_missing_counts_and_ambiguous_cache_tota
     let report = lab.json(&args);
     assert!(!report.to_string().contains("private-"));
     let targets = &report["targets"];
+    // The extra $50 receipt belongs to a step with two incompatible
+    // records. Every report must measure the same steps as targets.
+    let mut expected = report.clone();
+    expected.as_object_mut().unwrap().remove("targets");
+    assert_eq!(expected["usage"]["steps"], 4);
+    assert_eq!(expected["usage"]["cost_usd"], 0.25);
+    assert_eq!(expected["usage"]["input_tokens"], 100);
+    assert_eq!(expected["usage"]["output_tokens"], 6);
+    for extra in [
+        &[][..],
+        &["--tools"],
+        &["--models"],
+        &["--cost"],
+        &["--full"],
+    ] {
+        let detail = [&["--year", "2000"][..], extra].concat();
+        assert_eq!(lab.json(&detail), expected);
+        let output = lab.run(&detail);
+        assert!(output.status.success() && output.stderr.is_empty());
+        let shown = String::from_utf8(output.stdout).unwrap();
+        assert!(shown.contains("Recorded cost · $0.250000"));
+        assert!(shown.contains("Missing or ambiguous step reports · 2"));
+        assert!(shown.contains("Requests with zero or unreported cost · 2 · pricing unconfirmed"));
+        assert!(shown.contains("Tokens · 100 input · 6 output · 127 cache read · 13 cache write"));
+        assert_eq!(
+            shown.contains("removed-model · 4 steps"),
+            matches!(extra, ["--models" | "--cost" | "--full"])
+        );
+        for hidden in ["target", "private-", "$50", "uncertain cache overlap"] {
+            assert!(!shown.contains(hidden));
+        }
+    }
     assert_eq!(targets["missing_step_reports"], 2);
     assert_eq!(targets["unconfirmed_costs"], 2);
     assert_eq!(targets["missing_token_reports"], 2);
@@ -1309,6 +1416,90 @@ fn stats_targets_disclose_unpriced_steps_missing_counts_and_ambiguous_cache_tota
     let text = String::from_utf8(lab.run(&unknown).stdout).unwrap();
     assert!(text.contains("Recorded cost · unreported"));
     assert!(!text.contains("$0.000000"));
+    for flag in ["--cost", "--full"] {
+        let output = lab.run(&["--year", "1999", flag]);
+        assert!(output.status.success() && output.stderr.is_empty());
+        let shown = String::from_utf8(output.stdout).unwrap();
+        assert!(shown.contains("Recorded cost · unreported"));
+        assert!(shown.contains("pricing unconfirmed"));
+        assert!(shown
+            .lines()
+            .any(|line| line.contains("removed-model") && line.ends_with("· unreported")));
+        assert!(!shown.contains("$0.000000") && !shown.contains("target"));
+    }
+}
+
+#[test]
+fn cost_views_distinguish_no_data_from_a_missing_receipt_and_keep_tool_scope() {
+    let lab = Lab::new();
+    let report = |args: &[&str]| {
+        let out = lab.run(args);
+        assert!(out.status.success() && out.stderr.is_empty());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for extra in [
+        &[][..],
+        &["--models"],
+        &["--tools"],
+        &["--cost"],
+        &["--full"],
+    ] {
+        let text = report(&[&["--year", "2000"][..], extra].concat());
+        assert!(text.contains("Recorded cost · $0.000000"));
+        for wrong in ["unreported", "target", "ambiguous", "unconfirmed"] {
+            assert!(!text.contains(wrong));
+        }
+    }
+    assert!(!lab.root.path().join("state").exists() && !database_path(&lab.paths).exists());
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let row = db
+        .create_session(&NewSession::new(
+            normalize_path(&lab.paths.workspace_root),
+            "base",
+        ))
+        .unwrap();
+    let id = row.id.to_string();
+    db.append_message(&Message::new(
+        row.id,
+        Role::Assistant,
+        vec![
+            MessagePart::text("PRIVATE_REPLY"),
+            MessagePart::tool_call("PRIVATE_ID", "read", json!({"path":"PRIVATE_TARGET"})),
+        ],
+        946_684_800_000,
+    ))
+    .unwrap();
+    drop(db);
+    let scope = ["--session", &id, "--year", "2000"];
+    let original = lab.json(&scope);
+    assert_eq!(original["tool_calls"], 1);
+    for extra in [
+        &[][..],
+        &["--models"],
+        &["--tools"],
+        &["--cost"],
+        &["--full"],
+    ] {
+        let args = [&scope[..], extra].concat();
+        assert_eq!(lab.json(&args), original);
+        let shown = report(&args);
+        assert!(shown.contains("Tool calls 1"));
+        assert!(shown.contains("Recorded cost · unreported"));
+        assert!(shown.contains("Missing or ambiguous step reports · 1"));
+        assert!(!shown.contains("target") && !shown.contains("PRIVATE_"));
+        assert!(!shown.contains("pricing unconfirmed"));
+        assert_eq!(
+            shown.contains("read · 1 · 1 unfinished"),
+            matches!(extra, ["--full" | "--tools"])
+        );
+        assert_eq!(
+            shown.contains("Tool outcomes"),
+            !matches!(extra, ["--models" | "--cost"])
+        );
+    }
+    let tools = report(&[&scope[..], &["--cost", "--tools"]].concat());
+    assert!(tools.contains("read · 1 · 1 unfinished"));
+    assert!(!lab.root.path().join("state").exists());
 }
 
 #[test]

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { beforeAll, describe, expect, it } from 'vitest';
 import { ensureHighlighter, highlightCode, isHighlighterReady, normalizeLanguage } from '../lib/highlight';
+import { MAX_SESSION_MENTIONS_PER_TEXT } from '../lib/sessionMentions';
 import {
   escapeHtml,
   renderCodeBlock,
@@ -246,6 +247,55 @@ describe('session mention links (T44)', () => {
   function buttonCount(html: string): number {
     return (html.match(/data-session-id=/g) ?? []).length;
   }
+
+  it('recognizes verified sibling IDs and complete single-token spans only when explicitly enabled', () => {
+    const tokens: [string, string, number | undefined][] = [];
+    const sessionMention = {
+      ...mentionOptions({ [A]: '<i>Review</i>' }).sessionMention,
+      sibling: (id: string) => id === A ? 321 : undefined,
+      rendered: (id: string, raw: string, created?: number) => { tokens.push([id, raw, created]); },
+    };
+    const code = '\x60' + A.toUpperCase() + '\x60';
+    const typed = '\x60\x60 @session:' + A + ' \x60\x60';
+    const text = 'See (' + A + '), **' + A + '** and ' + code + ' or ' + typed + '.\n\n' +
+      '- ' + A + '\n- ' + B + ' and \x60@session:' + B + '\x60\n\nExplicit @session:' + B;
+    const html = renderMarkdown(text, { sessionMention });
+    expect(tokens).toEqual([
+      [A, A, 321], [A, A, 321], [A, code, 321], [A, typed, 321], [A, A, 321], [B, '@session:' + B, undefined],
+    ]);
+    expect(buttonCount(html)).toBe(6);
+    expect(html).toContain('&lt;i&gt;Review&lt;/i&gt;');
+    expect(html).toContain('<code>@session:' + B + '</code>');
+    expect(html).toContain('data-session-raw="' + typed + '"');
+    expect(buttonCount(renderMarkdown(text, mentionOptions()))).toBe(1);
+    expect(buttonCount(renderMarkdown(text, { previewLinks: true, sessionMention }))).toBe(1);
+  });
+
+  it('keeps paths, commands, URLs, links, escapes, blocks and malformed sibling references literal', () => {
+    const lookedUp: string[] = [];
+    const sessionMention = { ...mentionOptions().sessionMention, sibling: (id: string) => { lookedUp.push(id); return 321; } };
+    for (const value of [
+      A + '/foo', './' + A, A + '.tsx', A + ':40', A + '?x', A + '@site.local', 'x-' + A, 'dir\\' + A,
+      'https://example.test/' + A, '[' + A + '](file.ts)', '![icon ' + A + '](pic.png)',
+      '[\x60' + A + '\x60](url)', '[**' + A + '**](foo)', '[' + A + '][name]\n\n[name]: file',
+      '\x60echo ' + A + '\x60', '\x60' + A + ' ' + A + '\x60', '\x60' + A + '\n\x60',
+      '/path/\x60' + A + '\x60', '\x60' + A + '\x60.txt', 'file://' + A, A + '\\test',
+      '    ' + A + '\n', '\x60\x60\x60\n' + A + '\n\x60\x60\x60', '~~~\n' + A + '\n~~~',
+      '<span> ' + A + ' </span>', 'test' + A, A + '_suffix', '汉' + A, A + '文', '\\' + A,
+    ]) expect(buttonCount(renderMarkdown(value, { sessionMention })), value).toBe(0);
+    expect(lookedUp).toEqual([]);
+  });
+
+  it('bounds verified references across long paragraphs without discarding any later source', () => {
+    let lookups = 0;
+    const sessionMention = { ...mentionOptions().sessionMention, sibling: () => ++lookups };
+    const text = (A + ' ').repeat(2_000) + '\n\n' + B + ' tail';
+    const html = renderMarkdown(text, { sessionMention });
+    expect(buttonCount(html)).toBe(MAX_SESSION_MENTIONS_PER_TEXT);
+    expect(lookups).toBe(MAX_SESSION_MENTIONS_PER_TEXT);
+    expect(html).toContain(A + ' ' + A);
+    expect(html).toContain(B + ' tail');
+  });
 
   it('renders @session tokens as clickable chips carrying the id, raw token and escaped label', () => {
     const html = renderMarkdown(`See @session:${A}, then @session:${B}.`, {

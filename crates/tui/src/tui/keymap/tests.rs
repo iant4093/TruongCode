@@ -818,6 +818,57 @@ fn workspace_reload_key_reuses_idle_checks_and_releases_the_old_leader_binding()
 }
 
 #[test]
+fn queued_prompt_bindings_leave_editor_and_diff_defaults_alone_and_explain_the_scope() {
+    use editor::{Decision, Editor, Page};
+    let mut s = state(r#"{"queued_prompt.undo":"f5","queued_prompt.delete":"f6"}"#);
+    assert!(s.keymap.retain_help("Ctrl+U"));
+    assert!(s.keymap.retain_help("Ctrl+D"));
+    assert_eq!(
+        s.keymap
+            .help_group("Enter or Ctrl+U in /queue", "Restore draft")
+            .0,
+        "Enter in /queue"
+    );
+    s.composer.set_text("ab");
+    s.composer.move_left();
+    assert!(press(&mut s, KeyCode::Char('d'), CTRL).is_empty());
+    assert_eq!(s.composer.text(), "a");
+    assert!(matches!(
+        press(&mut s, KeyCode::F(5), NONE).as_slice(),
+        [Effect::OpenSkills(_)]
+    ));
+    let s = state(r#"{"input.delete":"ctrl+u","session.new":"ctrl+d"}"#);
+    assert_eq!(s.key_hint("queued_prompt.undo", "Ctrl+U"), "Ctrl+U");
+    assert_eq!(s.key_hint("queued_prompt.delete", "Ctrl+D"), "Ctrl+D");
+    for (id, explanation) in [
+        ("queued_prompt.undo", "append"),
+        ("queued_prompt.delete", "again after review"),
+    ] {
+        let mut edit = Editor::new(&s.keymap, s.view, s.session_id);
+        for letter in id.chars() {
+            edit.input(KeyEvent::from(KeyCode::Char(letter)), true);
+        }
+        let enter = KeyEvent::from(KeyCode::Enter);
+        edit.input(enter, true);
+        assert!(matches!(edit.page(),Page::Record{ref prefix,..} if prefix.is_empty()));
+        edit.input(KeyEvent::from(KeyCode::F(5)), false);
+        assert!(matches!(edit.page(), Page::Record { .. }));
+        edit.input(KeyEvent::from(KeyCode::F(5)), true);
+        let Page::Review { lines, .. } = edit.page() else {
+            panic!("missing queue review")
+        };
+        let body = lines.join(" ");
+        assert!(
+            body.contains("Queue only") && body.contains(explanation) && body.contains("F5"),
+            "{body}"
+        );
+        assert!(!body.contains("priority over") && !body.contains("Skills"));
+        assert!(matches!(edit.input(enter, false), Decision::Stay));
+        assert!(matches!(edit.input(enter, true), Decision::Save));
+    }
+}
+
+#[test]
 fn custom_queue_chords_obey_help_replacement_and_protected_draft_guards() {
     let profile = r#"{"leader":"f11","prompt.queue":"f5,<leader>j"}"#;
     let mut s = state(profile);

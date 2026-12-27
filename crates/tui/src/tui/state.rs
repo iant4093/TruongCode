@@ -269,7 +269,7 @@ pub enum Effect {
     RunShell { session: Uuid },
     /// Request admission of the displayed draft to the active parent turn.
     /// The host clears the draft only after the runner accepts it.
-    Steer { session: Uuid },
+    Steer { session: Uuid, ticket: Uuid },
     /// A receipt or single-use withdrawal ticket from a physical key.
     PendingSteer(Uuid),
     /// Review a locally interrupted direct prompt. No prompt text is carried.
@@ -569,6 +569,70 @@ impl ToolStatus {
     }
 }
 
+// Only the connection-bound MCP progress adapter sends these three forms.
+// Check each append separately: arbitrary text or fragments in the expanded
+// details must never become a number on a collapsed row.
+#[derive(Clone, PartialEq)]
+struct LiveProgress {
+    session: Uuid,
+    message: Uuid,
+    rounds: u8,
+    reports: u8,
+    reading: Option<Box<str>>,
+}
+
+impl LiveProgress {
+    fn sample<'a>(&mut self, delta: &'a str) -> Option<&'a str> {
+        // Keep the bounds of integrations/mcp/{progress,tool}.rs. A first
+        // measurement can arrive during an elicitation continuation.
+        let value = if self.rounds == 0 {
+            self.rounds = if delta.starts_with('\n') { 2 } else { 1 };
+            delta
+                .strip_prefix('\n')
+                .unwrap_or(delta)
+                .strip_prefix("MCP progress · ")?
+        } else if self.reading.is_none() {
+            return None;
+        } else if let Some(value) = delta.strip_prefix("\nMCP progress · ") {
+            if self.rounds >= 4 {
+                return None;
+            }
+            self.rounds += 1;
+            self.reports = 0;
+            value
+        } else {
+            delta.strip_prefix(" → ")?
+        };
+        if self.reports >= 10 || value.is_empty() || value.len() > 16 {
+            return None;
+        }
+        self.reports += 1;
+        if let Some(percent) = value.strip_suffix('%') {
+            let n = percent.parse::<u8>().ok()?;
+            return (n <= 100 && n.to_string() == percent).then_some(value);
+        }
+        let (whole, fraction) = value
+            .split_once('.')
+            .map_or((value, None), |(n, f)| (n, Some(f)));
+        if !whole.bytes().all(|b| b.is_ascii_digit()) || whole.len() > 1 && whole.starts_with('0') {
+            return None;
+        }
+        let n = whole.parse::<u64>().ok()?;
+        const LIMIT: u64 = 1_000_000_000_000;
+        if n > LIMIT
+            || fraction.is_some_and(|f| {
+                n == LIMIT
+                    || !(1..=2).contains(&f.len())
+                    || f.ends_with('0')
+                    || !f.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            return None;
+        }
+        Some(value)
+    }
+}
+
 /// One collapsible tool-call card.
 #[derive(Clone, PartialEq)]
 pub struct ToolCard {
@@ -587,6 +651,7 @@ pub struct ToolCard {
     pub(super) exit_code: Option<u32>,
     /// Latest `ToolCallProgress` text (cleared on completion).
     pub progress: String,
+    live_progress: Option<Box<LiveProgress>>,
     /// Final tool output (or partial progress text when running).
     pub output: String,
     /// Optional unified diff emitted by mutating tools.
@@ -596,6 +661,7 @@ pub struct ToolCard {
     // Replay retains only a compact binding. Never populate diff from
     // saved rows or let a replay authorize a matching late live event.
     saved_change: Option<Box<opencode_storage::repository::SavedChangeKey>>,
+    patch_heading: Option<Box<diff::PatchHeading>>,
     /// Whether the tool reported an error.
     pub is_error: bool,
     /// Whether the tool output was truncated by the runtime.
@@ -649,6 +715,15 @@ impl LabelProtection {
     }
 }
 
+fn simple_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 512
+        && !s.contains([
+            '\\', ':', '@', '?', '#', '%', '=', '$', '`', '<', '>', '"', '|',
+        ])
+        && !crate::questions::has_forbidden_control(s, false)
+}
+
 // Resolve a fixed set of scalar fields. Never descend into tool data or
 // serialize an object, even when it contains extra flattened options.
 fn argument_label<'a>(
@@ -694,30 +769,21 @@ fn argument_label<'a>(
     // Reject the complete field before potentially reading the profile.
     // A prefix check could expose part of a credential crossing the bound.
     let mut approved = None;
-    let target = target
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 512
-                && !s.contains([
-                    '\\', ':', '@', '?', '#', '%', '=', '$', '`', '<', '>', '"', '|',
-                ])
-                && !crate::questions::has_forbidden_control(s, false)
-        })
-        .filter(|s| {
-            // Avoid treating a standalone card's own public tool name as a
-            // credential marker. Always check the whole value against the store.
-            let relative = s.strip_prefix("./").unwrap_or(s);
-            let inspected = if standalone {
-                relative
-                    .strip_prefix(name)
-                    .filter(|tail| tail.starts_with(['-', '_']))
-                    .unwrap_or(relative)
-            } else {
-                relative
-            };
-            approved = protect().filter(|guard| guard.allows(s, inspected));
-            approved.is_some()
-        });
+    let target = target.filter(|s| simple_label(s)).filter(|s| {
+        // Avoid treating a standalone card's own public tool name as a
+        // credential marker. Always check the whole value against the store.
+        let relative = s.strip_prefix("./").unwrap_or(s);
+        let inspected = if standalone {
+            relative
+                .strip_prefix(name)
+                .filter(|tail| tail.starts_with(['-', '_']))
+                .unwrap_or(relative)
+        } else {
+            relative
+        };
+        approved = protect().filter(|guard| guard.allows(s, inspected));
+        approved.is_some()
+    });
     // Offset can be negative and directory pagination uses the same
     // fields. Describe the request, never an inferred returned line range.
     let size = if !standalone
@@ -759,6 +825,25 @@ fn argument_label<'a>(
 }
 
 impl ToolCard {
+    pub(super) fn patch_labels(&self, state: &AppState, entry: usize) -> Option<(&str, &str)> {
+        let heading = self.patch_heading.as_deref()?;
+        if state.quiet_mini()
+            || state.view.hide_tool_details
+            || self.status != ToolStatus::Completed
+            || self.is_error
+            || self.truncated
+            || self.name != "apply_patch"
+            || self.diff.is_none()
+            || self
+                .message_id
+                .is_none_or(|id| state.paired_outputs.get(&entry) != Some(&id))
+            || !self.diff_origin.as_ref()?.current(state)
+        {
+            return None;
+        }
+        Some((&heading.paths, &heading.count))
+    }
+
     /// Build a standalone card from caller-provided metadata. Event and
     /// replay cards go through the host's checked profile instead.
     pub fn new(call_id: impl Into<String>, name: impl Into<String>, arguments: Value) -> Self {
@@ -783,10 +868,12 @@ impl ToolCard {
             status: ToolStatus::Running,
             exit_code: None,
             progress: String::new(),
+            live_progress: None,
             output: String::new(),
             diff: None,
             diff_origin: None,
             saved_change: None,
+            patch_heading: None,
             is_error: false,
             truncated: false,
             images: Vec::new(),
@@ -842,6 +929,7 @@ impl ToolCard {
         // explicit inspection without echoing the same status on another line.
         self.expanded = status == ToolStatus::Error || diff.is_some() || !images.is_empty();
         self.progress.clear();
+        self.live_progress = None;
         self.duration_ms = duration_ms;
         self.started_at = None;
     }
@@ -3894,18 +3982,57 @@ impl AppState {
                 card.started_at = Some(Instant::now());
                 card.diff_origin = diff::Origin::start(self, *session_id, name);
                 self.begin_file_report(&card, guard);
+                // Progress carries no assistant ID. A second outstanding call
+                // with the same ID makes either possible owner ambiguous.
+                if let Some(previous) = self.live_progress_card_mut(call_id) {
+                    previous.live_progress = None;
+                } else if self.session_id == Some(*session_id)
+                    && !session_id.is_nil()
+                    && !message_id.is_nil()
+                    && !call_id.trim().is_empty()
+                    && name != "todowrite"
+                {
+                    card.live_progress = Some(Box::new(LiveProgress {
+                        session: *session_id,
+                        message: *message_id,
+                        rounds: 0,
+                        reports: 0,
+                        reading: None,
+                    }));
+                }
                 self.first_live_tool.get_or_insert(self.transcript.len());
                 self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
             }
-            AgentEvent::ToolCallProgress { call_id, delta, .. } => {
-                if let Some(card) = self.tool_card_mut(call_id) {
-                    if card.name != "todowrite"
-                        && card.status == ToolStatus::Running
-                        && card.started_at.is_some()
-                    {
-                        card.progress.push_str(delta);
-                    }
+            AgentEvent::ToolCallProgress {
+                session_id,
+                call_id,
+                delta,
+            } => {
+                let active = self.busy && !self.cancelling;
+                let Some(card) = self.live_progress_card_mut(call_id) else {
+                    return;
+                };
+                let Some(progress) = card.live_progress.as_mut() else {
+                    return;
+                };
+                if progress.session != *session_id || card.message_id != Some(progress.message) {
+                    return;
                 }
+                // MCP tool names always have two non-empty components
+                // joined by an underscore. Do not label a shell as MCP.
+                if active
+                    && card
+                        .name
+                        .as_bytes()
+                        .get(1..card.name.len().saturating_sub(1))
+                        .is_some_and(|inner| inner.contains(&b'_'))
+                    && (card.progress.is_empty() || progress.reading.is_some())
+                {
+                    progress.reading = progress.sample(delta).map(Into::into);
+                } else {
+                    progress.reading = None;
+                }
+                card.progress.push_str(delta);
             }
             AgentEvent::ToolCallCompleted {
                 session_id,
@@ -3930,6 +4057,7 @@ impl AppState {
                 else {
                     return;
                 };
+                let heading = self.checked_patch_heading(index, event, protect);
                 let process_status = exit_code.filter(|_| {
                     name == "bash" && !self.transcript[..index].iter().rev().any(|entry| {
                         matches!(entry, TranscriptEntry::Tool(earlier)
@@ -3965,6 +4093,7 @@ impl AppState {
                             diff.as_deref(),
                             duration,
                         );
+                        card.patch_heading = heading;
                         if let Some(code) = process_status
                             .filter(|_| self.paired_outputs.get(&index) == Some(message_id))
                         {
@@ -4271,6 +4400,7 @@ impl AppState {
                     card.status = ToolStatus::Unknown;
                     card.started_at = None;
                     card.progress.clear();
+                    card.live_progress = None;
                     card.diff_origin = None;
                 }
             }
@@ -4367,6 +4497,53 @@ impl AppState {
             })
     }
 
+    // Live file headings are more restrictive than legacy output pairing.
+    fn checked_patch_heading(
+        &self,
+        index: usize,
+        event: &AgentEvent,
+        protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
+    ) -> Option<Box<diff::PatchHeading>> {
+        let AgentEvent::ToolCallCompleted {
+            name,
+            message_id,
+            call_id,
+            diff: Some(body),
+            truncated: false,
+            is_error: false,
+            cancelled: false,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        if name != "apply_patch"
+            || self.quiet_mini()
+            || self.view.hide_tool_details
+            || message_id.is_nil()
+            || call_id.is_empty()
+            || call_id.len() > 256
+        {
+            return None;
+        }
+        let TranscriptEntry::Tool(card) = self.transcript.get(index)? else {
+            return None;
+        };
+        if card.status != ToolStatus::Running
+            || card.started_at.is_none()
+            || card.message_id != Some(*message_id)
+            || card.name != *name
+            || !card.diff_origin.as_ref()?.current(self)
+            || self.transcript[..index].iter().any(|entry| {
+                matches!(entry, TranscriptEntry::Tool(prior)
+                    if prior.message_id == Some(*message_id) && prior.call_id == *call_id)
+            })
+        {
+            return None;
+        }
+        diff::PatchHeading::checked(body, &LabelProtection::new(protect()?)).map(Box::new)
+    }
+
     /// Prefer the exact assistant owner. A legacy event may have been
     /// rekeyed, but a bare ID is usable only for one unambiguous live card.
     fn completion_card(
@@ -4417,6 +4594,47 @@ impl AppState {
         card.message_id = Some(owner);
         self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
         Some(index)
+    }
+
+    fn live_progress_card_mut(&mut self, call_id: &str) -> Option<&mut ToolCard> {
+        self.transcript
+            .get_mut(self.first_live_tool?..)?
+            .iter_mut()
+            .rev()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Tool(card)
+                    if card.call_id == call_id
+                        && card.status == ToolStatus::Running
+                        && card.started_at.is_some() =>
+                {
+                    Some(card.as_mut())
+                }
+                _ => None,
+            })
+    }
+
+    pub(super) fn mcp_reading(&self, entry: usize) -> Option<&str> {
+        if !self.busy
+            || self.cancelling
+            || self.view.hide_tool_details
+            || self.quiet_mini()
+            || entry < self.first_live_tool?
+        {
+            return None;
+        }
+        let TranscriptEntry::Tool(card) = self.transcript.get(entry)? else {
+            return None;
+        };
+        let progress = card.live_progress.as_ref()?;
+        if card.status != ToolStatus::Running
+            || card.expanded
+            || card.started_at.is_none()
+            || self.session_id != Some(progress.session)
+            || card.message_id != Some(progress.message)
+        {
+            return None;
+        }
+        progress.reading.as_deref()
     }
 
     fn tool_card_mut(&mut self, call_id: &str) -> Option<&mut ToolCard> {

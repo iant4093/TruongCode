@@ -38,10 +38,12 @@ import { splitMermaidFences } from '../lib/mermaidFences';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
 import { bindSessionChip, sessionChipToken, type ChipToken } from '../lib/sessionChip';
 import {
+  MAX_SESSION_MENTIONS_PER_TEXT,
   sessionLinkLabel,
   sessionLinkTitle,
   SESSION_MENTION_PREFIX,
   type SessionLinkLookup,
+  type SiblingSource,
 } from '../lib/sessionMentions';
 import { MermaidDiagram } from './MermaidDiagram';
 import { MarkdownImages } from './MarkdownImage';
@@ -53,6 +55,7 @@ const MarkdownViewImpl: FC<{
   findMessageId?: string;
   /** T44: known session titles/workspaces for `@session:` chip labels. */
   sessionLinks?: SessionLinkLookup;
+  siblingSource?: SiblingSource;
   /** T44: open a session chip target (stable callback); enables session chips. */
   onOpenSessionLink?: (sessionId: string) => void;
   navigation?: FileNavigation;
@@ -72,7 +75,7 @@ const MarkdownViewImpl: FC<{
    */
   mermaid?: boolean | 'closed';
   uiPreviews?: boolean;
-}> = ({ text, findMessageId, sessionLinks, onOpenSessionLink, navigation, previewTab, previewCode,
+}> = ({ text, findMessageId, sessionLinks, siblingSource, onOpenSessionLink, navigation, previewTab, previewCode,
   mermaid = false, uiPreviews = false, math = false, imageDocument, completeTables = true }) => {
   const [appearanceTick, setAppearanceTick] = useState(0);
   const [pageTick, setPageTick] = useState(0);
@@ -102,7 +105,8 @@ const MarkdownViewImpl: FC<{
   }, []);
 
   // Renames should refresh chips without reparsing every other reply.
-  const mentions = useMemo(() => text.includes(SESSION_MENTION_PREFIX), [text]) && !!onOpenSessionLink;
+  const explicit = useMemo(() => text.includes(SESSION_MENTION_PREFIX), [text]);
+  const mentions = (explicit || !!siblingSource) && !!onOpenSessionLink;
   const links = mentions ? sessionLinks : undefined;
   const previewLinks = !!previewTab;
   // The same completed text block owns inline files, media and folder
@@ -135,7 +139,7 @@ const MarkdownViewImpl: FC<{
   // T104: with `mermaid` enabled, split fences before rendering so only the
   // non-Mermaid Markdown goes through marked → DOMPurify. With no fences the
   // output is the exact single-container HTML as before.
-  const { rendered, pending, hasSyntax, paged, chips, formulas, pictures, imageMentions, clips } = useMemo(() => {
+  const { rendered, pending, hasSyntax, paged, chips, siblingKey, formulas, pictures, imageMentions, clips } = useMemo(() => {
     // Let the Markdown renderer identify actual code. Inline examples, raw
     // HTML, diagrams and unfenced prose must not start grammar downloads.
     const missing = new Set<string>();
@@ -143,9 +147,23 @@ const MarkdownViewImpl: FC<{
     let hasSyntax = false;
     let paged = false;
     const chips: ChipToken[] = [];
+    const owners: [string, number][] = [];
     const sessionMention = renderOptions.sessionMention && {
       ...renderOptions.sessionMention,
-      rendered: (id: string, raw: string) => { chips.push({ id, raw }); },
+      sibling: siblingSource && !renderOptions.previewLinks ? (id: string) => {
+        if (owners.length < MAX_SESSION_MENTIONS_PER_TEXT) return siblingSource.owner(id);
+      } : undefined,
+      rendered: (id: string, raw: string, created?: number) => {
+        const token: ChipToken = { id, raw };
+        if (created !== undefined) {
+          owners.push([id, created]);
+          const title = links?.get(id)?.title;
+          token.sibling = button => !!siblingSource && !!root.current?.contains(button) && siblingSource.owner(id) === created &&
+            links?.get(id)?.title === title && button.textContent === sessionLinkLabel(id, title) &&
+            button.title === sessionLinkTitle(id, links?.get(id)) && siblingSource.current(button);
+        }
+        chips.push(token);
+      },
     };
     const inlineFiles = inlineFileBudget();
     const formulas = math ? formulaPlan() : undefined;
@@ -198,8 +216,12 @@ const MarkdownViewImpl: FC<{
           ),
         }
       : { kind: 'single' as const, html: render(text) };
-    return { rendered, hasSyntax, paged, chips, formulas, pictures, imageMentions, clips, pending: [...missing].sort().join(' ') };
-  }, [text, renderOptions, mermaid, uiPreviews, appearanceTick, previewCode, math, imageDocument, navigation?.pictures]);
+    // Identical HTML can describe a re-created target. Retire the old
+    // button even when its id, path and visible title did not change.
+    const siblingKey = owners.length ? JSON.stringify([navigation?.workspace, navigation?.sessionId, owners]) : undefined;
+    return { rendered, hasSyntax, paged, chips, siblingKey, formulas, pictures, imageMentions, clips, pending: [...missing].sort().join(' ') };
+  }, [text, renderOptions, mermaid, uiPreviews, appearanceTick, previewCode, math, imageDocument, navigation?.pictures,
+    links, siblingSource, navigation?.workspace, navigation?.sessionId]);
 
   useLayoutEffect(() => {
     if (root.current && formulas?.entries.length) return observeFormulas(root.current, formulas.entries);
@@ -354,7 +376,7 @@ const MarkdownViewImpl: FC<{
   // its own component from the exact source string (its SVG is sanitized
   // separately in `lib/mermaid.ts`).
   const body = rendered.kind === 'mixed' ? (
-      <div ref={root} className="md-body" data-find-message-id={findMessageId}
+      <div key={siblingKey} ref={root} className="md-body" data-find-message-id={findMessageId}
         onClick={handleClick} onAuxClick={handleClick}>
         {rendered.segments.map((segment, index) =>
           segment.kind === 'markdown' ? (
@@ -375,6 +397,7 @@ const MarkdownViewImpl: FC<{
       </div>
   ) : (
     <div
+      key={siblingKey}
       ref={root}
       className="md-body"
       data-find-message-id={findMessageId}

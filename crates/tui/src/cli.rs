@@ -140,6 +140,7 @@ use opencode_json::RunStage;
 mod output_schema;
 mod progress;
 mod references;
+mod run_title;
 mod session_pager;
 pub use interactive::{InteractiveArgs, MiniArgs};
 pub mod doctor;
@@ -377,6 +378,10 @@ pub struct RunArgs {
     #[arg(long, requires = "run_source")]
     pub fork: bool,
     /// Give a new or forked session a title (one line, up to 120 characters).
+    ///
+    /// Pass --title "" for a short title from the positional prompt alone.
+    /// Uses up to 50 UTF-16 units plus ... if shortened, without including
+    /// redirected input or file contents. The title is saved in history.
     #[arg(long, value_name = "TEXT")]
     pub title: Option<String>,
     /// Archive the new session or fork before sending the prompt.
@@ -1049,10 +1054,10 @@ pub async fn run(cli: Cli) -> i32 {
         )
     {
         opencode_integrations::config::provider_roots::capture();
-        // An explicit agent is checked against the launch snapshot before
-        // creating either the diagnostic log or a new session database.
-        let check_agent = match &command {
-            Command::Run(args) => args.agent.is_some(),
+        // Check explicit agents and prompt-derived titles before creating
+        // either the diagnostic log or a new session database.
+        let check_launch = match &command {
+            Command::Run(args) => args.agent.is_some() || args.title.as_deref() == Some(""),
             Command::Tui(args) => args.agent.is_some(),
             Command::Mini(args) => args.interactive.agent.is_some(),
             _ => false,
@@ -1062,7 +1067,7 @@ pub async fn run(cli: Cli) -> i32 {
             Command::Stats(_) | Command::Sessions(_) | Command::Export(_)
         ) || matches!(&command, Command::Review(args) if !matches!(args.source, CliReviewSource::Session))
             || matches!(&command, Command::Session(args) if args.explicit_log_only());
-        if !check_agent
+        if !check_launch
             && !matches!(&command, Command::Run(args) if args.ephemeral)
             && !matches!(&command, Command::Session(args) if args.creates_session())
             && login.is_none_or(|args| args.answer.is_empty())
@@ -1184,6 +1189,7 @@ async fn run_command(
             "--archived only applies to new sessions and forks. Use session archive <UUID> for an existing session.".into(),
         ));
     }
+    let mut title_prompt = None;
     if let Some(title) = args.title.as_deref() {
         if !args.fork && (args.continue_session || args.session.is_some()) {
             return Err(CliError::Message(
@@ -1195,10 +1201,16 @@ async fn run_command(
                 "--title must be a single line without control characters.".into(),
             ));
         }
-        args.title = Some(
+        args.title = Some(if title.is_empty() {
+            let source = runtime::config_paths(&runtime::current_workspace_root()?)?;
+            let prompt = args.prompt.join(" ");
+            let title = run_title::derive(&source, &prompt)?;
+            title_prompt = Some(prompt);
+            title
+        } else {
             tui::sessions::validate_session_title(title)
-                .map_err(|error| CliError::Message(format!("invalid --title: {error}")))?,
-        );
+                .map_err(|error| CliError::Message(format!("invalid --title: {error}")))?
+        });
     }
     *stage = RunStage::Output;
     let output = final_output::RunOutput::load(&args)?;
@@ -1251,6 +1263,17 @@ async fn run_command(
     let workspace_root = worktree::resolve(runtime::current_workspace_root()?, &args).await?;
     let workspace_key = normalize_path(&workspace_root);
     let paths = runtime::config_paths(&workspace_root)?;
+    if let Some(prompt) = title_prompt {
+        // A new checkout has its own project values. Also refresh after a
+        // possible wait on stdin, always using just the original arguments.
+        if args.worktree.is_some() || args.stdin {
+            *stage = RunStage::Options;
+            args.title = Some(run_title::derive(&paths, &prompt)?);
+        }
+        if args.agent.is_none() {
+            logging::init(log_level);
+        }
+    }
     let mut options = RuntimeOptions::new(workspace_root);
     options.headless_output = true;
     let existing = if args.ephemeral {
@@ -1801,6 +1824,11 @@ async fn execute_run(
     let turn_done = Arc::new(Notify::new());
     let mut renderer = EventRenderer::new(json);
     renderer.thinking = args.thinking;
+    if !json {
+        // One local privacy check per invocation. Never open stores on the
+        // event-draining path, especially during large tool batches.
+        renderer.tool_names = runtime::reference_text_check(&runtime.loaded.paths);
+    }
     if args.format == Some(RunFormat::Text) {
         renderer.text = Some(TextStream::default());
     }
@@ -2111,6 +2139,7 @@ struct EventRenderer {
     opencode: Option<opencode_json::Stream>,
     thinking: bool,
     reasoning: ReasoningOutput,
+    tool_names: Option<opencode_core::agent::TaskTextCheck>,
     waiting: Option<progress::Line>,
     structured: bool,
     text: Option<TextStream>,
@@ -2128,6 +2157,7 @@ impl EventRenderer {
             opencode: None,
             thinking: false,
             reasoning: ReasoningOutput::default(),
+            tool_names: None,
             waiting: None,
             structured: false,
             text: None,
@@ -2256,29 +2286,19 @@ impl EventRenderer {
                 self.streamed_text = true;
                 self.text_ends_with_newline = delta.ends_with('\n');
             }
-            AgentEvent::ToolCallStarted {
-                name, arguments, ..
-            } => {
-                if self.text.is_some() || name == "bash" {
-                    eprintln!("tool {} started", display::label(name));
-                } else {
-                    eprintln!(
-                        "tool {} {}",
-                        display::label(name),
-                        display::label(&arguments.to_string())
-                    );
-                }
+            AgentEvent::ToolCallStarted { name, .. } => {
+                let shown = tool_progress::name(name, self.tool_names.as_ref());
+                eprintln!("tool {shown} started");
             }
             AgentEvent::ToolCallCompleted {
                 name,
                 is_error,
                 cancelled,
                 exit_code,
-                output,
                 ..
             } => {
-                let status =
-                    tool_progress::completion(name, *is_error, *cancelled, *exit_code, output);
+                let shown = tool_progress::name(name, self.tool_names.as_ref());
+                let status = tool_progress::receipt(name, shown, *is_error, *cancelled, *exit_code);
                 eprintln!("{status}");
             }
             AgentEvent::BackgroundWait {

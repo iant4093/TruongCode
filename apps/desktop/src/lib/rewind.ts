@@ -22,6 +22,8 @@ export type RewindTarget = {
   owner: number;
   revision: number;
   turns: readonly TurnView[];
+  /** Last visible prompt and the saved observations following it. */
+  precedingPrompt?: { number: number; reports: number };
   preparing?: boolean;
   preview?: SessionRewindPreview;
   expires?: number;

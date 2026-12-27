@@ -21,14 +21,14 @@ impl Keymap {
                 .keys
                 .iter()
                 .copied()
-                .filter(|s| self.bound_in(*s, action.review()) == Some(action))
+                .filter(|s| self.bound_in(*s, action.scope()) == Some(action))
                 .collect();
         }
         action
             .parse(action.defaults())
             .unwrap_or_default()
             .into_iter()
-            .filter(|key| self.bound_in(*key, action.review()).is_none())
+            .filter(|key| self.bound_in(*key, action.scope()).is_none())
             .collect()
     }
 
@@ -98,7 +98,7 @@ impl Keymap {
         self.get(action).is_some()
             || action.parse(action.defaults()).is_some_and(|keys| {
                 keys.iter()
-                    .any(|s| self.bound_in(*s, action.review()).is_some())
+                    .any(|s| self.bound_in(*s, action.scope()).is_some())
             })
     }
 
@@ -126,6 +126,9 @@ impl Keymap {
     ) -> (&'a str, &'static str) {
         if !self.0.is_empty() {
             match key {
+                "Enter or Ctrl+U in /queue" if self.changed(Action::QueueUndo) => {
+                    return ("Enter in /queue", action)
+                }
                 "F3 then Ctrl+K" if self.changed(Action::Settings) => {
                     return ("Settings · Ctrl+K", action)
                 }
@@ -238,7 +241,7 @@ impl AppState {
         }
         let prefix = self.leader_label();
         if let Some(action) = Action::from_id(id) {
-            if self.keymap.changed(action) {
+            if self.keymap.changed(action) || action.scope() == super::Scope::Queue {
                 let key = self.keymap.label_for(action, &prefix);
                 return Cow::Owned(if key == "Unbound" { String::new() } else { key });
             }

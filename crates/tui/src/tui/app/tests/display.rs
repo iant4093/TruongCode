@@ -65,7 +65,8 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     assert_eq!(preferences.value(Setting::Leader), "2250 ms");
     assert_eq!(preferences.value(Setting::Acceleration), "On");
     assert_eq!(preferences.value(Setting::Tabs), "Always");
-    assert_eq!(Setting::ALL.len(), 48);
+    assert_eq!(Setting::ALL.len(), 49);
+    assert_eq!(Setting::ALL[46], Setting::DiffChat);
     press(&mut host, KeyCode::Home).await;
     assert!(matches!(
         host.state.overlay,
@@ -74,16 +75,17 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 47 }
+        Overlay::Transcript { selected: 48 }
     ));
-    assert_eq!(Setting::ALL[47], Setting::Colors);
+    assert_eq!(Setting::ALL[48], Setting::Colors);
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 46 }
+        Overlay::Transcript { selected: 47 }
     ));
-    assert_eq!(Setting::ALL[46], Setting::TurnSummary);
+    assert_eq!(Setting::ALL[47], Setting::TurnSummary);
     for (index, expected) in [
+        (46, Setting::DiffChat),
         (45, Setting::DiffSource),
         (44, Setting::CompactTabPreview),
         (43, Setting::DesktopAlerts),
@@ -183,6 +185,7 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
             Setting::DiffSource,
             "Default diff source",
         ),
+        (KeyCode::Down, 46, Setting::DiffChat, "Diff chat pane"),
     ] {
         press(&mut host, key).await;
         let Overlay::Transcript { selected } = host.state.overlay else {
@@ -196,15 +199,15 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 46 }
+        Overlay::Transcript { selected: 47 }
     ));
-    assert_eq!(Setting::ALL[46], Setting::TurnSummary);
+    assert_eq!(Setting::ALL[47], Setting::TurnSummary);
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 47 }
+        Overlay::Transcript { selected: 48 }
     ));
-    assert_eq!(Setting::ALL[47], Setting::Colors);
+    assert_eq!(Setting::ALL[48], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -274,6 +277,7 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::PasteSummary,
         Setting::DiffLayout,
         Setting::DiffSource,
+        Setting::DiffChat,
         Setting::DiffTree,
         Setting::DiffContinuous,
         Setting::ReviewWrap,

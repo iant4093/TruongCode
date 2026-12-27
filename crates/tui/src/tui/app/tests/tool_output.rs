@@ -1033,6 +1033,271 @@ async fn live_and_replayed_argument_checks_are_lazy_bounded_and_closed_without_a
     assert!(provider.turn_requests().is_empty());
 }
 
+fn progress_call(name: &str) -> (AppState, Uuid, Uuid) {
+    let mut state = AppState::new(".");
+    let session = Uuid::new_v4();
+    let message = Uuid::new_v4();
+    state.session_id = Some(session);
+    state.busy = true;
+    start_progress(&mut state, session, message, name);
+    (state, session, message)
+}
+
+fn start_progress(state: &mut AppState, session: Uuid, message: Uuid, name: &str) {
+    state.apply_event(&AgentEvent::ToolCallStarted {
+        session_id: session,
+        message_id: message,
+        name: name.into(),
+        call_id: "measure".into(),
+        arguments: json!({"unreviewed":"PRIVATE_ARGUMENT"}),
+    });
+}
+
+fn update_progress(state: &mut AppState, session: Uuid, delta: &str) {
+    state.apply_event(&AgentEvent::ToolCallProgress {
+        session_id: session,
+        call_id: "measure".into(),
+        delta: delta.into(),
+    });
+}
+
+fn progress_header(state: &AppState, width: usize) -> String {
+    use crate::tui::{render::transcript_lines, theme::Theme};
+    transcript_lines(state, width, &Theme::default())
+        .0
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn collapsed_mcp_progress_tracks_only_the_latest_whole_live_sample() {
+    for mini in [false, true] {
+        let (mut state, session, _) = progress_call("fixture_scan");
+        state.mini_replay = mini.then_some(20);
+        update_progress(&mut state, session, "MCP progress · 25%");
+        let first = progress_header(&state, 90);
+        assert!(
+            first.contains("fixture_scan · running ") && first.contains("s · MCP 25%"),
+            "{first}"
+        );
+        assert!(!first.contains("PRIVATE_ARGUMENT"));
+        assert!(!state.tool_card(0).unwrap().expanded);
+        update_progress(&mut state, session, " → 100%");
+        let next = progress_header(&state, 90);
+        assert!(next.contains("MCP 100%") && next.contains("running") && !next.contains("25%"));
+        update_progress(&mut state, session, "\nMCP progress · 0.05");
+        let count = progress_header(&state, 90);
+        assert!(
+            count.contains("MCP 0.05") && !count.contains('%'),
+            "{count}"
+        );
+        update_progress(&mut state, session, " → 1000000000000");
+        assert!(progress_header(&state, 90).contains("MCP 1000000000000"));
+        let narrow = progress_header(&state, 34);
+        assert!(narrow.contains("running ") && narrow.contains('s') && !narrow.contains("MCP"));
+        assert!(narrow
+            .lines()
+            .all(|row| ratatui::text::Line::raw(row).width() <= 34));
+        state.view.hide_tool_details = true;
+        assert!(!progress_header(&state, 90).contains("MCP"));
+        state.view.hide_tool_details = false;
+        state.mini_quiet = mini;
+        assert_eq!(progress_header(&state, 90).contains("MCP"), !mini);
+        state.mini_quiet = false;
+        state.toggle_latest_tool();
+        let expanded = progress_header(&state, 90);
+        assert!(expanded.contains("MCP progress · 25% → 100%"));
+        assert!(!expanded.contains(" · MCP 1000000000000"));
+        let actual = state.tool_card(0).unwrap();
+        assert_eq!(
+            actual.progress,
+            "MCP progress · 25% → 100%\nMCP progress · 0.05 → 1000000000000"
+        );
+    }
+}
+
+#[test]
+fn collapsed_mcp_progress_refuses_spoofed_unbounded_or_fragmented_reports() {
+    for bad in [
+        "0% PRIVATE_MESSAGE",
+        "100%\u{1b}[0m",
+        "25%\nPRIVATE_MESSAGE",
+        "101%",
+        "-1%",
+        "1.1%",
+        "07%",
+        "+1",
+        "-0",
+        "1.00",
+        ".1",
+        "1.",
+        "00",
+        "1.201",
+        "1.2.3",
+        "1e-1",
+        "1e7",
+        "1000000000000.01",
+        "1000000000001",
+        "１２",
+        "1 → 25%",
+        "1\nMCP progress · 25%",
+    ] {
+        let (mut state, session, _) = progress_call("fixture_scan");
+        update_progress(&mut state, session, &format!("MCP progress · {bad}"));
+        let row = progress_header(&state, 90);
+        assert!(
+            !row.contains("MCP") && !row.contains("PRIVATE_MESSAGE"),
+            "{bad:?} {row}"
+        );
+        update_progress(&mut state, session, " → 50%");
+        assert!(!progress_header(&state, 90).contains("MCP"));
+    }
+    for (name, deltas) in [
+        ("bash", vec!["MCP progress · 45%"]),
+        ("_bad", vec!["MCP progress · 45%"]),
+        ("bad_", vec!["MCP progress · 45%"]),
+        ("bad_\u{1b}", vec!["MCP progress · 45%"]),
+        ("fixture_scan", vec![" → 45%"]),
+        ("fixture_scan", vec!["", " → 45%"]),
+        ("fixture_scan", vec!["MCP progress · 1", "00%"]),
+        (
+            "fixture_scan",
+            vec!["MCP progress · 25%", "PRIVATE_MESSAGE"],
+        ),
+        (
+            "fixture_scan",
+            vec!["MCP progress · 25%", "MCP progress · 50%"],
+        ),
+    ] {
+        let (mut state, session, _) = progress_call(name);
+        for delta in deltas {
+            update_progress(&mut state, session, delta);
+        }
+        let row = progress_header(&state, 90);
+        assert!(
+            !row.contains("MCP") && !row.contains("PRIVATE_MESSAGE"),
+            "{row}"
+        );
+    }
+    let (mut state, session, _) = progress_call("fixture_scan");
+    update_progress(&mut state, session, "\nMCP progress · 0");
+    for count in 1..10 {
+        update_progress(&mut state, session, &format!(" → {count}"));
+    }
+    assert!(progress_header(&state, 90).contains("MCP 9"));
+    update_progress(&mut state, session, " → 10");
+    assert!(!progress_header(&state, 90).contains("MCP"));
+    let (mut state, session, _) = progress_call("fixture_scan");
+    update_progress(&mut state, session, "MCP progress · 1");
+    for round in 2..=4 {
+        update_progress(&mut state, session, &format!("\nMCP progress · {round}"));
+        assert!(progress_header(&state, 90).contains(&format!("MCP {round}")));
+    }
+    update_progress(&mut state, session, "\nMCP progress · 5");
+    assert!(!progress_header(&state, 90).contains("MCP"));
+}
+
+#[test]
+fn collapsed_mcp_progress_needs_one_live_owner_and_ends_with_that_call() {
+    let (mut state, session, message) = progress_call("fixture_scan");
+    let other = Uuid::new_v4();
+    update_progress(&mut state, other, "MCP progress · 3%");
+    assert!(state.tool_card(0).unwrap().progress.is_empty());
+    update_progress(&mut state, session, "MCP progress · 40%");
+    assert!(progress_header(&state, 90).contains("MCP 40%"));
+    state.session_id = Some(other);
+    assert!(!progress_header(&state, 90).contains("MCP"));
+    update_progress(&mut state, other, " → 55%");
+    assert_eq!(state.tool_card(0).unwrap().progress, "MCP progress · 40%");
+    state.session_id = Some(session);
+    state.cancelling = true;
+    assert!(!progress_header(&state, 90).contains("MCP"));
+    state.cancelling = false;
+    state.busy = false;
+    assert!(!progress_header(&state, 90).contains("MCP"));
+    state.busy = true;
+    state.apply_event(&AgentEvent::ToolCallCompleted {
+        session_id: session,
+        message_id: message,
+        call_id: "measure".into(),
+        name: "fixture_scan".into(),
+        output: "ok".into(),
+        is_error: false,
+        cancelled: false,
+        exit_code: None,
+        truncated: false,
+        diff: None,
+        images: vec![],
+    });
+    update_progress(&mut state, session, "MCP progress · 50%");
+    assert!(state.tool_card(0).unwrap().progress.is_empty());
+    assert!(!progress_header(&state, 90).contains("MCP"));
+
+    let (mut state, session, _) = progress_call("fixture_scan");
+    update_progress(&mut state, session, "MCP progress · 30%");
+    start_progress(&mut state, session, Uuid::new_v4(), "other_tool");
+    assert!(!progress_header(&state, 90).contains("MCP"));
+    update_progress(&mut state, session, "MCP progress · 72%");
+    assert!(state.tool_card(1).unwrap().progress.is_empty());
+    assert!(!progress_header(&state, 90).contains("MCP"));
+    state.finish_turn_with_error("stopped");
+    update_progress(&mut state, session, "MCP progress · 88%");
+    for card in 0..2 {
+        assert!(state.tool_card(card).unwrap().progress.is_empty());
+    }
+    assert!(!progress_header(&state, 90).contains("MCP"));
+}
+
+#[tokio::test]
+async fn collapsed_mcp_progress_follows_its_own_live_tab_until_interruption() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let row = host
+        .runtime
+        .repository
+        .get_session(session)
+        .unwrap()
+        .unwrap();
+    host.job_seq = 1;
+    host.active_job = Some(1);
+    host.turn_runner = Some(host.runner.clone());
+    host.state.live_tab_job = Some(1);
+    host.state.busy = true;
+    host.state.turn_finished_seen = false;
+    start_progress(&mut host.state, session, Uuid::new_v4(), "fixture_scan");
+    update_progress(&mut host.state, session, "MCP progress · 10%");
+    assert!(progress_header(&host.state, 90).contains("MCP 10%"));
+
+    host.change_live_tab(None).unwrap();
+    let visible = host.session_id;
+    assert_ne!(session, visible);
+    let hidden = host.live_tabs.get_mut(&session).unwrap();
+    hidden.handle_agent_event(AgentEvent::ToolCallProgress {
+        session_id: session,
+        call_id: "measure".into(),
+        delta: " → 82%".into(),
+    });
+    assert!(progress_header(&hidden.state, 90).contains("MCP 82%"));
+    assert!(!progress_header(&host.state, 90).contains("MCP"));
+    host.change_live_tab(Some(&row)).unwrap();
+    let restored = progress_header(&host.state, 90);
+    assert!(restored.contains("MCP 82%") && !restored.contains("10%"));
+    host.handle_agent_event(AgentEvent::TurnFinished {
+        session_id: session,
+        steps: 1,
+        reason: TurnStopReason::Cancelled,
+    });
+    let stopped = progress_header(&host.state, 90);
+    assert!(stopped.contains("Outcome unknown") && !stopped.contains("MCP"));
+    assert!(host.state.tool_card(0).unwrap().progress.is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
 #[test]
 fn tool_headings_keep_registered_names_but_never_copy_untrusted_controls_or_long_inputs() {
     use crate::tui::{

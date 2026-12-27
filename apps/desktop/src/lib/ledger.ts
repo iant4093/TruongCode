@@ -635,13 +635,24 @@ function upsertToolResultDraft(
 // One small provenance record per saved request, never one per token or
 // block. Streaming replaces the block array and cannot inherit its proof.
 const proseOwners = new WeakMap<readonly LedgerBlock[], {
-  session: string; request: string; assistantAt?: number;
+  session: string; request: string; original: TurnRequest; createdAt: number | null;
+  report: boolean; quoteInvalid?: boolean; assistantAt?: number;
 }>();
 
 export function savedQuoteTime(turn: TurnView, session: string, role: 'user' | 'assistant') {
   const origin = proseOwners.get(turn.blocks);
-  if (!origin || origin.session !== session || origin.request !== turn.request?.id) return null;
+  if (!origin || origin.quoteInvalid || origin.session !== session || origin.request !== turn.request?.id) return null;
   return role === 'user' ? turn.request.createdAt : origin.assistantAt ?? null;
+}
+
+/** A merged assistant block invalidates source quotations but leaves the
+ * original user boundary intact. Only the very same saved request owns it. */
+export function savedTurnRequest(turn: TurnView, session: string): TurnRequest | null {
+  const origin = proseOwners.get(turn.blocks);
+  const row = turn.request;
+  return origin && row && origin.session === session && origin.original === row &&
+    origin.request === row.id && origin.report === !!row.report && turn.id === 'turn-' + row.id &&
+    origin.createdAt === row.createdAt && Number.isSafeInteger(row.createdAt) ? row : null;
 }
 
 /**
@@ -762,7 +773,9 @@ export function buildTurnsFromMessages(
     const turn = createTurn(id, request, startedAt);
     turn.status = 'completed';
     if (unambiguous && session && request?.id) {
-      proseOwners.set(turn.blocks, { session, request: request.id });
+      proseOwners.set(turn.blocks, {
+        session, request: request.id, original: request, createdAt: request.createdAt, report: !!request.report,
+      });
     }
     turns.push(turn);
     current = turn;
@@ -842,7 +855,7 @@ export function buildTurnsFromMessages(
               const origin = proseOwners.get(turn.blocks);
               if (origin) {
                 if (turn.blocks.length === count || !Number.isSafeInteger(message.created_at)) {
-                  proseOwners.delete(turn.blocks);
+                  origin.quoteInvalid = true;
                 } else origin.assistantAt = message.created_at;
               }
             }

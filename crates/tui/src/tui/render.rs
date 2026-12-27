@@ -1616,6 +1616,20 @@ fn render_status(
             );
         }
     }
+    // Only the private Mini rail can display catalog labels. Keep the
+    // effective route, base, meter and the full folder target first.
+    if state.mini_replay.is_some() && hovered.is_none() {
+        let occupied = left[..=workspace_at].iter().map(Span::width).sum::<usize>();
+        let spare = usize::from(left_width).saturating_sub(occupied);
+        if let Some(identity) = models::status_identity(state, dot, spare) {
+            left[meter_at - 1].content = if effective == state.model_id {
+                format!("{effective}{identity}")
+            } else {
+                format!("{effective}{identity}{dot}base {}", state.model_id)
+            }
+            .into();
+        }
+    }
     // Borrow only the left status cells. The prompt, transcript, approval
     // state, activity and jump target never reflow or move under the mouse.
     if let Some((number, title)) = hovered {
@@ -2812,9 +2826,25 @@ fn render_tool_card(
         Span::styled(format!("{glyph} "), glyph_style),
     ];
     let prefix = spans.iter().map(Span::width).sum::<usize>();
+    let heading = tool_heading(&card.name);
     let status_text = match card.status {
         ToolStatus::Running => match card.elapsed_ms(now) {
-            Some(ms) => format!(" · running {:.1}s", ms as f64 / 1000.0),
+            Some(ms) => {
+                let mut label = format!(" · running {:.1}s", ms as f64 / 1000.0);
+                if let Some(reading) = state.mcp_reading(entry) {
+                    let sample = format!(" · MCP {reading}");
+                    if heading == card.name
+                        && prefix
+                            + heading.len().max(4)
+                            + Span::raw(label.as_str()).width()
+                            + Span::raw(sample.as_str()).width()
+                            <= width
+                    {
+                        label.push_str(&sample);
+                    }
+                }
+                label
+            }
             None => " · running".to_owned(),
         },
         ToolStatus::Unknown => " · Outcome unknown".to_owned(),
@@ -2869,7 +2899,6 @@ fn render_tool_card(
         },
     };
     let fixed = prefix + Span::raw(status_text.as_str()).width();
-    let heading = tool_heading(&card.name);
     spans.push(Span::styled(
         truncate_display(heading, width.saturating_sub(fixed).max(4)),
         Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
@@ -2908,6 +2937,17 @@ fn render_tool_card(
     ));
     if state.view.hide_tool_details {
         spans.push(Span::styled(" · details hidden · F7", theme.muted_style()));
+    }
+    if let Some((paths, count)) = card.patch_labels(state, entry) {
+        let remaining = width.saturating_sub(spans.iter().map(Span::width).sum::<usize>());
+        // A clipped path could look like another file. Prefer an accurate
+        // count on narrow layouts, keeping the status and payload size.
+        if let Some(label) = [paths, count]
+            .into_iter()
+            .find(|s| !s.is_empty() && Span::raw(*s).width() <= remaining)
+        {
+            spans.push(Span::styled(label.to_owned(), theme.muted_style()));
+        }
     }
     let mut header = Line::from(spans);
     if selected {
@@ -4102,21 +4142,33 @@ fn footer_with_hint(
             }
         }
         Overlay::Queue(menu) => {
+            let remove = state.key_hint("queued_prompt.delete", "Ctrl+D");
+            let remove = if remove.is_empty() {
+                "Del".to_owned()
+            } else {
+                format!("Del / {remove}")
+            };
             if menu.filter_rejected {
                 add_key_hint(&mut spans, "Backspace", "previous filter", theme);
                 add_key_hint(&mut spans, "Esc", "close", theme);
             } else if menu.deleting {
-                add_key_hint(&mut spans, "Del / Ctrl+D", "confirm removal", theme);
+                add_key_hint(&mut spans, &remove, "confirm removal", theme);
                 add_key_hint(&mut spans, "Esc", "keep", theme);
             } else {
                 if state.composer.is_empty() {
-                    add_key_hint(&mut spans, "Enter", "restore", theme);
+                    let undo = state.key_hint("queued_prompt.undo", "Ctrl+U");
+                    let restore = if undo.is_empty() {
+                        "Enter".to_owned()
+                    } else {
+                        format!("Enter / {undo}")
+                    };
+                    add_key_hint(&mut spans, &restore, "restore", theme);
                 }
                 add_key_hint(&mut spans, "Shift+↑↓", "move", theme);
                 if state.queue_source().is_some() {
                     add_key_hint(&mut spans, "Ctrl+S", "review steer", theme);
                 }
-                add_key_hint(&mut spans, "Del", "remove", theme);
+                add_key_hint(&mut spans, &remove, "remove", theme);
                 add_key_hint(&mut spans, "PgUp/Dn", "read", theme);
                 add_key_hint(&mut spans, "Esc", "close", theme);
             }
@@ -7047,6 +7099,8 @@ fn render_queue(
         let row = format!("{marker} {}  {short}", index + 1);
         lines.push(Line::styled(truncate_display(&row, width), style));
     }
+    let undo = state.key_hint("queued_prompt.undo", "Ctrl+U");
+    let detail;
     let (hint, color) = if menu.filter_rejected {
         ("Use a single line of up to 256 characters.", theme.warning)
     } else if menu.click_wait && (rect.width < 38 || rect.height < 7 || preview == 0) {
@@ -7054,16 +7108,25 @@ fn render_queue(
     } else if menu.deleting && (rect.width < 38 || rect.height < 7) {
         ("Enlarge to confirm removal", theme.warning)
     } else if menu.deleting {
-        ("Del again to remove · Esc to keep", theme.warning)
+        let remove = state.key_hint("queued_prompt.delete", "Ctrl+D");
+        detail = if remove.is_empty() {
+            "Del again to remove · Esc to keep".to_owned()
+        } else {
+            format!("Del again to remove · {remove} also confirms · Esc to keep")
+        };
+        (detail.as_str(), theme.warning)
     } else if let Some(warning) = menu.warning {
         (warning, theme.warning)
     } else if state.queue_merge_available() && rect.width >= 38 && rect.height >= 7 && preview != 0
     {
-        if state.queue_source().is_some() {
-            ("Ctrl+S Review steer · Ctrl+U Append", theme.secondary)
+        detail = if state.queue_source().is_some() {
+            format!("Ctrl+S Review steer · {undo} Append")
         } else {
-            ("Ctrl+U Append to draft · Esc back", theme.secondary)
-        }
+            format!("{undo} Append to draft · Esc back")
+        };
+        (detail.as_str(), theme.secondary)
+    } else if state.queue_source().is_some() && !state.composer.is_empty() {
+        ("Ctrl+S Review steer · Esc keeps paused", theme.secondary)
     } else if state.queue_source().is_some() {
         (
             "Ctrl+S Review steer · Enter Restore · Closing keeps the queue paused",
@@ -7074,11 +7137,14 @@ fn render_queue(
             "Empty the draft before restoring · Esc keeps paused",
             theme.warning,
         )
-    } else {
+    } else if undo.is_empty() {
         (
-            "Enter or Ctrl+U restores a draft · Closing keeps the queue paused",
+            "Enter restores a draft · Closing keeps the queue paused",
             theme.secondary,
         )
+    } else {
+        detail = format!("Enter or {undo} restores a draft · Closing keeps the queue paused");
+        (detail.as_str(), theme.secondary)
     };
     lines.push(Line::styled(
         truncate_display(hint, width),

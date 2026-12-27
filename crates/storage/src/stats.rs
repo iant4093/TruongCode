@@ -214,9 +214,8 @@ impl StatsScan {
         )
     }
 
-    /// Read the same activity report with stricter receipt checks for local
-    /// usage comparisons. Exclude ambiguous steps from the measurements and
-    /// report gaps alongside them, without a second pass or model lookup.
+    /// Read the activity report and count gaps in usage coverage alongside
+    /// the same verified measurements, without a second pass or model lookup.
     pub fn read_checked(
         &self,
         path: &Path,
@@ -430,13 +429,29 @@ fn read(
     };
     // Only assistant step metadata carries usage inside the transcript.
     // Tool results can contain large attachments and untrusted metadata.
-    // Ordinarily retain the original aggregation. Target comparisons must
-    // not count two conflicting receipts on one message, negative costs or
-    // malformed imports as spend. Count gaps per request, before grouping:
-    // a positive model total can hide a second unmetered call.
-    let (verified, cost, checks) = if matches!(detail, Detail::Checked(_)) {
-        (
-            "AND NOT EXISTS (
+    // Every surface counts the same measurements. One assistant message
+    // must have exactly one valid step receipt to contribute tokens or cost.
+    // Only coverage needs per-request gap counts before grouping by model.
+    let checks = if matches!(detail, Detail::Checked(_)) {
+        ",count(*)-count(CASE WHEN cost>0 AND cost<=1.7976931348623157e308 THEN 1 END),
+          sum(input=0 AND output=0 AND reads=0 AND writes=0),
+          sum(input>0 AND (reads>0 OR writes>0))"
+    } else {
+        ""
+    };
+    let mut query = tx.prepare(&format!(
+        "WITH RECURSIVE {scope}, requests(model,kind,input,output,reads,writes,cost) AS (
+             SELECT json_extract(p.payload_json,'$.model_id'),'step',
+                    coalesce(json_extract(p.payload_json,'$.input_tokens'),0),
+                    coalesce(json_extract(p.payload_json,'$.output_tokens'),0),
+                    coalesce(json_extract(p.payload_json,'$.cache_read_tokens'),0),
+                    coalesce(json_extract(p.payload_json,'$.cache_write_tokens'),0),
+                    json_extract(p.payload_json,'$.cost_usd')
+             FROM scope s {join} messages m ON s.id=m.session_id
+             {join} message_parts p ON p.message_id=m.id
+             WHERE m.created_at>=?2 AND m.created_at<?3
+             AND m.role='assistant' AND p.kind='step_meta' {original}
+             AND NOT EXISTS (
                 SELECT 1 FROM message_parts other
                 WHERE other.message_id=m.id AND other.kind='step_meta' AND other.id<>p.id
              )
@@ -450,30 +465,11 @@ fn read(
                             AND (type<>'integer' OR value NOT BETWEEN 0 AND 4294967295))
                         OR (key='cost_usd' AND type NOT IN ('integer','real','null'))
                  )
-             END",
-            "total(CASE WHEN cost>0 AND cost<=1.7976931348623157e308 THEN cost END)",
-            ",count(*)-count(CASE WHEN cost>0 AND cost<=1.7976931348623157e308 THEN 1 END),
-              sum(input=0 AND output=0 AND reads=0 AND writes=0),
-              sum(input>0 AND (reads>0 OR writes>0))",
-        )
-    } else {
-        ("", "total(cost)", "")
-    };
-    let mut query = tx.prepare(&format!(
-        "WITH RECURSIVE {scope}, requests(model,kind,input,output,reads,writes,cost) AS (
-             SELECT json_extract(p.payload_json,'$.model_id'),'step',
-                    coalesce(json_extract(p.payload_json,'$.input_tokens'),0),
-                    coalesce(json_extract(p.payload_json,'$.output_tokens'),0),
-                    coalesce(json_extract(p.payload_json,'$.cache_read_tokens'),0),
-                    coalesce(json_extract(p.payload_json,'$.cache_write_tokens'),0),
-                    json_extract(p.payload_json,'$.cost_usd')
-             FROM scope s {join} messages m ON s.id=m.session_id
-             {join} message_parts p ON p.message_id=m.id
-             WHERE m.created_at>=?2 AND m.created_at<?3
-             AND m.role='assistant' AND p.kind='step_meta' {original} {verified}
+             END
              {auxiliary}
          )
-         SELECT model,sum(kind='step'),sum(input),sum(output),sum(reads),sum(writes),{cost},
+         SELECT model,sum(kind='step'),sum(input),sum(output),sum(reads),sum(writes),
+                total(CASE WHEN cost>0 AND cost<=1.7976931348623157e308 THEN cost END),
                 sum(CASE WHEN input=0 THEN reads+writes ELSE 0 END),
                 sum(kind='title'),sum(kind='compaction'),sum(kind='aside'),sum(kind='goal') {checks}
          FROM requests GROUP BY model ORDER BY count(*) DESC,model"
@@ -585,7 +581,34 @@ mod tests {
         assert_eq!(checks.missing_tokens, 1);
         assert_eq!(checks.mixed_cache, 3);
         let plain = read_stats(&path, Some("/scope"), 0, 50).unwrap();
-        assert_eq!(plain.usage.steps, 6);
+        assert!(plain.activity.is_empty());
+        let workspace = StatsScan::default()
+            .read_workspace(&path, "/scope", 0, 50)
+            .unwrap();
+        let all = StatsScan::default()
+            .read_with_activity(&path, None, 0, 50)
+            .unwrap();
+        let session = StatsScan::default()
+            .read_session(&path, "/scope", id, 0, 50)
+            .unwrap();
+        let fast = StatsScan::default()
+            .without_tool_outcomes()
+            .read_workspace(&path, "/scope", 0, 50)
+            .unwrap();
+        for other in [&workspace, &all, &session, &fast] {
+            assert_eq!(other.activity, vec![(0, 6)]);
+        }
+        for other in [&plain, &workspace, &all, &session, &fast] {
+            assert_eq!((other.assistant_messages, other.usage.steps), (6, 4));
+            assert_eq!(
+                (other.usage.input_tokens, other.usage.cost_usd),
+                (36, 0.375)
+            );
+            assert_eq!(
+                serde_json::to_value(other).unwrap(),
+                serde_json::to_value(&stats).unwrap()
+            );
+        }
         assert!(StatsScan::default()
             .read_checked(&path, None, Some(id), 0, 50)
             .is_err());
@@ -628,6 +651,20 @@ mod tests {
         assert_eq!((stats.usage.steps, stats.usage.input_tokens), (1, 2));
         assert_eq!(stats.usage.cost_usd, 0.0);
         assert_eq!((checks.missing_steps, checks.unconfirmed_costs), (4, 1));
+        for other in [
+            read_stats(&path, None, 0, 50).unwrap(),
+            StatsScan::default()
+                .read_workspace(&path, "/scope", 0, 50)
+                .unwrap(),
+            StatsScan::default()
+                .read_session(&path, "/scope", id, 0, 50)
+                .unwrap(),
+        ] {
+            assert_eq!(
+                serde_json::to_value(other).unwrap(),
+                serde_json::to_value(&stats).unwrap()
+            );
+        }
     }
 
     #[test]

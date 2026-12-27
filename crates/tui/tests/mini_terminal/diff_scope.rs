@@ -8,7 +8,13 @@ fn location(screen: &WorkbenchScreen) -> String {
         .contents()
         .lines()
         .find(|row| row.contains("0 reviewed"))
-        .and_then(|row| row.split(" · ").find(|part| part.contains('/')))
+        .and_then(|row| {
+            row.split(" · ").find(|part| {
+                part.split_once('/').is_some_and(|(at, total)| {
+                    at.parse::<usize>().is_ok() && total.parse::<usize>().is_ok()
+                })
+            })
+        })
         .map(str::to_owned)
         .expect("review row and position")
 }
@@ -93,6 +99,185 @@ fn physical_diff_hunk_wheel_mark_and_interrupt_return_to_the_same_prompt() {
             "Last turn changes",
         ] {
             assert!(!public.contains(hidden), "{hidden}");
+        }
+        assert_eq!(fs::read_to_string(&target).unwrap(), updated);
+    }
+}
+
+#[test]
+fn private_diff_routes_open_docked_or_full_and_keep_marks_through_navigation_and_resize() {
+    for mode in ["mini", "tui"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cmd = Pty::fixture_command(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let source = (0..64)
+            .map(|i| format!("line {i:02}\n"))
+            .collect::<String>();
+        let target = root.join("project/greeting.txt");
+        fs::write(&target, &source).unwrap();
+        let project = review_repository(root);
+        let updated = source
+            .replace("line 04", "FIRST_EDIT")
+            .replace("line 44", "SECOND_EDIT");
+        fs::write(&target, &updated).unwrap();
+        fs::write(project.join("util.rs"), "pub mod extra;\n").unwrap();
+        let prefs = ConfigPaths::from_roots(root.join("config"), root.join("data"), project)
+            .data_dir
+            .join("tui-view.json");
+        fs::write(
+            &prefs,
+            r#"{"diff_layout":"auto","diff_source":"uncommitted","diff_continuous":true}"#,
+        )
+        .unwrap();
+        let mut term = Pty::attach_with_size(cmd, false, geometry(40, 140));
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(40.try_into().unwrap(), 140.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        let saved =
+            || serde_json::from_slice::<serde_json::Value>(&fs::read(&prefs).unwrap()).unwrap();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/settings diff chat pane\r");
+        screen.wait(&mut term, &["› Diff chat pane", "Default · Off"]);
+        term.send(b"\x1b[C");
+        screen.wait(&mut term, &["› Diff chat pane", "On", "Show recent chat"]);
+        assert_eq!(saved()["diff_chat"], true);
+        term.send(b"\x1bOR");
+        screen.check(&mut term, &["RECENT_REPLY"], &["Diff chat pane"]);
+        term.send(b"/diff\r");
+        let title = "Git worktree changes";
+        screen.wait(
+            &mut term,
+            &[
+                title,
+                "Recent chat",
+                "private_question",
+                "Unified",
+                "All files · 1/2",
+                "FIRST_EDIT",
+                "0 reviewed",
+            ],
+        );
+        let first = location(&screen);
+        term.send(b"]");
+        screen.check(
+            &mut term,
+            &["SECOND_EDIT", "0 reviewed"],
+            &[&format!(" · {first} · ")],
+        );
+        let second = location(&screen);
+        assert_ne!(first, second);
+        term.send(b"n");
+        screen.wait(&mut term, &["2/2 [ ] Git  util.rs", "pub mod extra;"]);
+        term.send(b"m");
+        screen.wait(&mut term, &["2/2 [x] Git  util.rs", "1 reviewed", "f Full"]);
+        term.resize(20, 92);
+        screen
+            .parser
+            .set_size(20.try_into().unwrap(), 92.try_into().unwrap());
+        screen.check(
+            &mut term,
+            &["1 reviewed", "util.rs"],
+            &["Recent chat", "private_question"],
+        );
+        term.resize(40, 140);
+        screen
+            .parser
+            .set_size(40.try_into().unwrap(), 140.try_into().unwrap());
+        screen.wait(
+            &mut term,
+            &["Recent chat", "1 reviewed", "2/2 [x] Git  util.rs"],
+        );
+        term.send(b"f");
+        screen.check(
+            &mut term,
+            &["Split · before / after", "›[x] util.rs"],
+            &["Recent chat", "private_question"],
+        );
+        term.send(b"v");
+        screen.check(&mut term, &["Unified", "›[x] util.rs"], &["Split · before"]);
+        term.send(b"s");
+        screen.check(
+            &mut term,
+            &["2/2 [x] Git  util.rs", "1 reviewed"],
+            &["All files ·", "FIRST_EDIT"],
+        );
+        term.send(b"b");
+        screen.check(
+            &mut term,
+            &["pub mod extra;", "1 reviewed"],
+            &["›[x] util.rs", "greeting.txt"],
+        );
+        term.send(b"q");
+        screen.check(&mut term, &["RECENT_REPLY"], &[title]);
+        assert_eq!(saved()["diff_chat"], true);
+        term.send(b"/settings diff chat pane\r");
+        screen.wait(&mut term, &["› Diff chat pane", "On"]);
+        term.send(b"\x12");
+        screen.wait(&mut term, &["Enter Reset this setting", "Default · Off"]);
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["› Diff chat pane", "Default · Off"],
+            &["Enter Reset this setting"],
+        );
+        assert!(saved().get("diff_chat").is_none());
+        term.send(b"\x1bOR");
+        screen.check(&mut term, &["RECENT_REPLY"], &["Diff chat pane"]);
+        term.send(b"/diff\r");
+        screen.check(
+            &mut term,
+            &[
+                title,
+                "All files · 1/2",
+                "0 reviewed",
+                "FIRST_EDIT",
+                "f Chat",
+            ],
+            &["Recent chat", "private_question"],
+        );
+        let at = location(&screen);
+        term.send(b"]");
+        screen.check(
+            &mut term,
+            &["SECOND_EDIT", "0 reviewed"],
+            &[&format!(" · {at} · ")],
+        );
+        let at_second = location(&screen);
+        term.send(b"]");
+        screen.wait(&mut term, &["2/2 [ ] Git  util.rs", "pub mod extra;"]);
+        term.send(b"[");
+        screen.wait(
+            &mut term,
+            &["1/2 [ ] Git  greeting.txt", &format!(" · {at_second} · ")],
+        );
+        term.send(b"s");
+        screen.check(
+            &mut term,
+            &["1/2 [ ] Git  greeting.txt"],
+            &["All files ·", "pub mod extra;"],
+        );
+        term.send(b"m");
+        screen.wait(&mut term, &["1/2 [x] Git  greeting.txt", "1 reviewed"]);
+        term.send(b"s");
+        screen.wait(
+            &mut term,
+            &["All files · 1/2 [x] Git  greeting.txt", "1 reviewed"],
+        );
+        term.send(b"q");
+        screen.check(&mut term, &["RECENT_REPLY"], &[title]);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            title,
+            "FIRST_EDIT",
+            "SECOND_EDIT",
+            "Recent chat",
+            "private_question",
+            "RECENT_REPLY",
+            "util.rs",
+        ] {
+            assert!(!public.contains(private), "{private}");
         }
         assert_eq!(fs::read_to_string(&target).unwrap(), updated);
     }

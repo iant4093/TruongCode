@@ -98,8 +98,22 @@ impl Drafts {
     }
 }
 
+/// Single use and local to this editor. No prompt contents, credentials
+/// or file payloads are retained while the key is routed to the host.
+struct SteerIntent {
+    ticket: Uuid,
+    session: Uuid,
+    epoch: u64,
+    revision: Uuid,
+    files: Uuid,
+    draft: std::sync::Weak<()>,
+    cursor: usize,
+    selection: Option<std::ops::Range<usize>>,
+}
+
 #[derive(Default)]
 pub(super) struct Followups {
+    intent: Option<SteerIntent>,
     direct: VecDeque<Direct>,
     steerable: Option<(Uuid, u64)>,
     delivery: Option<PendingDelivery>,
@@ -119,6 +133,7 @@ impl fmt::Debug for Followups {
 
 impl Followups {
     pub(super) fn begin(&mut self, session: Uuid, job: u64, from_queue: bool) {
+        self.intent = None;
         self.revision = Uuid::new_v4();
         self.steerable = None;
         // A normal Enter never re-arms a paused queue.
@@ -482,12 +497,57 @@ impl Followups {
     }
 }
 
-fn plain_prompt(draft: &str) -> bool {
+pub(super) fn plain_prompt(draft: &str) -> bool {
     let text = draft.trim_start();
     !text.is_empty() && !text.starts_with(['/', '!'])
 }
 
 impl AppState {
+    pub(super) fn issue_steer(&mut self, session: Uuid) -> Uuid {
+        let ticket = Uuid::new_v4();
+        self.followups.intent = Some(SteerIntent {
+            ticket,
+            session,
+            epoch: self.transcript_epoch,
+            revision: self.followups.revision(),
+            files: self.pending_files.batch_id(),
+            draft: self.composer.projection_revision(),
+            cursor: self.composer.cursor(),
+            selection: self.composer.selection(),
+        });
+        ticket
+    }
+
+    pub(super) fn consume_steer(&mut self, session: Uuid, ticket: Uuid) -> bool {
+        // A stale effect must neither spend nor discard a newer request.
+        let Some(intent) = self.followups.intent.take_if(|i| i.ticket == ticket) else {
+            return false;
+        };
+        self.session_id == Some(session)
+            && intent.session == session
+            && intent.epoch == self.transcript_epoch
+            && intent.revision == self.followups.revision()
+            && intent.files == self.pending_files.batch_id()
+            && intent.draft.ptr_eq(&self.composer.projection_revision())
+            && intent.cursor == self.composer.cursor()
+            && intent.selection == self.composer.selection()
+            && self.busy
+            && self.worker_parent.is_none()
+            && self.prompt_available()
+            && self.overlay.is_none()
+            && !self.has_files()
+            && !self.directory_blurred
+            && !self.picker_barrier
+            && !self.clipboard_barrier
+            && !self.context_paint_pending()
+            && !(self.history_barrier && self.find_focus.is_some())
+            && self
+                .composer
+                .restored_steer
+                .is_none_or(|review| review.painted)
+            && plain_prompt(&self.composer.text())
+    }
+
     pub(super) fn recoverable_steer(&self) -> Option<&Direct> {
         if !self.tab_idle()
             || !self.overlay.is_none()

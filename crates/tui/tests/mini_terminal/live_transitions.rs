@@ -25,6 +25,10 @@ struct Chat {
 
 impl Chat {
     async fn start(root: &Path, mode: &str, verbosity: &str) -> Self {
+        Self::with_permissions(root, mode, verbosity, "edit=\"ask\"").await
+    }
+
+    async fn with_permissions(root: &Path, mode: &str, verbosity: &str, policy: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (mut cmd, owner) = Pty::session_fixture(root, &url, &[mode], None, None, None, None);
@@ -37,7 +41,7 @@ impl Chat {
         fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
         fs::write(
             &paths.global_config,
-            "[permissions]\nshell=\"allow\"\nread=\"allow\"\nedit=\"ask\"\n",
+            format!("[permissions]\nshell=\"allow\"\nread=\"allow\"\n{policy}\n"),
         )
         .unwrap();
         fs::write(&paths.project_config, "default_model=\"fixture\"\n").unwrap();
@@ -481,6 +485,104 @@ async fn one_live_turn_keeps_failed_shell_ranged_read_and_approved_patch_on_sepa
                 "apply_patch" => assert!(output.contains("Applied patch to 1 file"), "{output}"),
                 _ => unreachable!(),
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_patch_rows_keep_real_changes_separate_from_errors_shell_and_search() {
+    for mode in ["mini", "tui"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = Chat::with_permissions(
+            dir.path(),
+            mode,
+            "high",
+            "edit=\"allow\"\nglob=\"allow\"\ngrep=\"allow\"",
+        )
+        .await;
+        chat.term.resize(64, 120);
+        chat.screen
+            .parser
+            .set_size(64.try_into().unwrap(), 120.try_into().unwrap());
+        let project = chat.paths.workspace_root.clone();
+        fs::create_dir(project.join("src")).unwrap();
+        fs::write(
+            project.join("src/lexer.rs"),
+            "fn peek() {}\n-- a/lookalike.rs\n",
+        )
+        .unwrap();
+        fs::write(project.join("src/old.rs"), "fn old() {}\n").unwrap();
+        fs::write(project.join("src/keep.rs"), "fn keep() {}\n").unwrap();
+        let patch="*** Begin Patch\n*** Update File: src/lexer.rs\n@@\n fn peek() {}\n--- a/lookalike.rs\n+++ b/lookalike.rs\n*** Delete File: src/old.rs\n*** End Patch";
+        let added = "*** Begin Patch\n*** Add File: docs/lexer.md\n+# Lexer\n*** End Patch";
+        let invalid="*** Begin Patch\n*** Update File: src/keep.rs\n@@\n-fn missing() {}\n+fn found() {}\n*** End Patch";
+        let calls = [
+            ("apply_patch", json!({"patchText":patch})),
+            ("apply_patch", json!({"patch":added})),
+            ("apply_patch", json!({"patchText":invalid})),
+            ("bash", json!({"command":"exit 37"})),
+            ("glob", json!({"pattern":"src/*.rs"})),
+            ("grep", json!({"pattern":"fn peek"})),
+        ];
+        chat.tools(&calls, false).await;
+        let answer = "Patch check finished.";
+        chat.reply(
+            answer,
+            &["call_0", "call_1", "call_2", "call_3", "call_4", "call_5"],
+        )
+        .await;
+        let done = chat.check(
+            &[
+                "updated src/lexer.rs · deleted src/old.rs",
+                "added docs/lexer.md",
+                "bash · failed · exit 37",
+                "glob src/*.rs",
+                "grep fn peek",
+                answer,
+            ],
+            &[
+                "updated src/keep.rs",
+                "updated lookalike.rs",
+                "added lookalike.rs",
+                "deleted lookalike.rs",
+            ],
+        );
+        let patches = done
+            .lines()
+            .filter(|line| line.contains("apply_patch "))
+            .collect::<Vec<_>>();
+        assert_eq!(patches.len(), 3, "{done}");
+        assert!(patches[0].contains("updated src/lexer.rs") && !patches[0].contains("lookalike"));
+        assert!(patches[1].contains("added docs/lexer.md"));
+        assert!(patches[2].contains(" · failed") && !patches[2].contains("src/keep.rs"));
+        assert_eq!(
+            fs::read_to_string(project.join("src/lexer.rs")).unwrap(),
+            "fn peek() {}\n++ b/lookalike.rs\n"
+        );
+        assert!(!project.join("src/old.rs").exists());
+        assert_eq!(
+            fs::read_to_string(project.join("src/keep.rs")).unwrap(),
+            "fn keep() {}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("docs/lexer.md")).unwrap(),
+            "# Lexer\n"
+        );
+        let saved = chat.finish(answer);
+        assert_eq!(saved[6].parts.len(), 6);
+        for (index, part) in saved[6].parts.iter().enumerate() {
+            let MessagePart::ToolResult {
+                is_error,
+                exit_code,
+                cancelled,
+                ..
+            } = part
+            else {
+                panic!("Missing result at {index}");
+            };
+            assert!(!cancelled);
+            assert_eq!(*is_error, index == 2);
+            assert_eq!(*exit_code, (index == 3).then_some(37));
         }
     }
 }

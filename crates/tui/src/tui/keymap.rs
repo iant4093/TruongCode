@@ -135,6 +135,8 @@ actions! {
     Diff => ("diff.open","Review session edits","none"),
     Aside => ("session.aside","Review a side question","none"),
     Queue => ("session.queued_prompts","Inspect queued prompts","<leader>q"),
+    QueueUndo => ("queued_prompt.undo","Queue · Restore or append to draft","ctrl+u"),
+    QueueDelete => ("queued_prompt.delete","Queue · Review removal","ctrl+d"),
     Models => ("model.list","Choose model","<leader>m"),
     Agents => ("agent.list","Choose agent","none"),
     Variants => ("variant.list","Choose reasoning effort","none"),
@@ -209,7 +211,28 @@ actions! {
     DeleteWord => ("input.delete.word.forward","Delete next word","ctrl+delete,alt+delete,alt+d"),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Prompt,
+    Diff,
+    Queue,
+}
+
 impl Action {
+    fn scope(self) -> Scope {
+        match self {
+            Self::QueueUndo | Self::QueueDelete => Scope::Queue,
+            _ if self.review() => Scope::Diff,
+            _ => Scope::Prompt,
+        }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.scope() == other.scope()
+            || self == Self::Leader && other.scope() == Scope::Queue
+            || other == Self::Leader && self.scope() == Scope::Queue
+    }
+
     fn from_id(name: &str) -> Option<Self> {
         let canonical = match name {
             "opencode.settings" => "settings.open",
@@ -217,6 +240,7 @@ impl Action {
             "prompt_stash" => "prompt.stash",
             "input_clear" => "prompt.clear",
             "prompt_queue" => "prompt.queue",
+            "queued_prompt_delete" => "queued_prompt.delete",
             "prompt_stash_pop" => "prompt.stash.pop",
             "prompt_stash_list" => "prompt.stash.list",
             other => other,
@@ -298,7 +322,7 @@ impl Keymap {
     }
 
     fn bound(&self, stroke: Stroke) -> Option<Action> {
-        self.bound_in(stroke, false)
+        self.bound_in(stroke, Scope::Prompt)
     }
 
     pub(super) fn unassigned(&self, key: KeyEvent) -> bool {
@@ -306,17 +330,39 @@ impl Keymap {
         self.bound(stroke).is_none() && !self.replaced(stroke)
     }
 
-    fn bound_in(&self, stroke: Stroke, review: bool) -> Option<Action> {
+    fn bound_in(&self, stroke: Stroke, scope: Scope) -> Option<Action> {
         self.0
             .iter()
-            .find(|b| b.action.review() == review && b.keys.iter().any(|key| key.matches(stroke)))
+            .find(|b| b.action.scope() == scope && b.keys.iter().any(|key| key.matches(stroke)))
             .map(|b| b.action)
     }
 
+    /// The Queue overlay owns these keys. Neither disabling nor replacing
+    /// a picker binding can consume an unrelated editor or review shortcut.
+    pub(super) fn queued_action(&self, key: KeyEvent) -> Option<Action> {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        if let Some(action) = self.bound_in(Stroke::pressed(key, false), Scope::Queue) {
+            return Some(action);
+        }
+        if key.modifiers != KeyModifiers::CONTROL {
+            return None;
+        }
+        let action = match key.code {
+            KeyCode::Char('u' | 'U') => Action::QueueUndo,
+            KeyCode::Char('d' | 'D') => Action::QueueDelete,
+            _ => return None,
+        };
+        self.get(action).is_none().then_some(action)
+    }
+
+    pub(super) fn queue_undo_enabled(&self) -> bool {
+        self.0.is_empty() || !self.active(Action::QueueUndo).is_empty()
+    }
+
     fn replaced(&self, stroke: Stroke) -> bool {
-        self.0
-            .iter()
-            .any(|b| !b.action.review() && b.previous.iter().any(|key| key.matches(stroke)))
+        self.0.iter().any(|b| {
+            b.action.scope() == Scope::Prompt && b.previous.iter().any(|key| key.matches(stroke))
+        })
     }
 
     pub(super) fn editor_key(&self, key: KeyEvent, leader: bool) -> bool {
@@ -395,7 +441,7 @@ impl<'de> Deserialize<'de> for Keymap {
                             // modes always retain their leader help chord.
                             key.reserved()
                                 || map.0.iter().any(|b| {
-                                    b.action.review() == action.review()
+                                    b.action.overlaps(action)
                                         && (b.action == Action::Leader
                                             || action == Action::Leader
                                             || b.action.editor() == action.editor())

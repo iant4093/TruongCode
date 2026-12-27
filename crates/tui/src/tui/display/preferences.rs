@@ -690,3 +690,36 @@ fn invalid_mini_startup_preferences_never_enable_persistent_replay() {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
     }
 }
+
+#[test]
+fn recent_chat_in_reviews_is_opt_in_mergeable_and_omitted_after_reset() {
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path();
+    let path = dir.join(SETTINGS);
+    let before = TranscriptDisplay::load(dir);
+    assert_eq!(before.value(Setting::DiffChat), "Off");
+    let mut dock = before;
+    dock.change(Setting::DiffChat, false);
+    assert_eq!(dock.value(Setting::DiffChat), "On");
+    dock.save(dir, Some(before)).unwrap();
+    let mut other = before;
+    other.change(Setting::DiffTree, true);
+    other.save(dir, Some(before)).unwrap();
+    let current = TranscriptDisplay::load(dir);
+    assert!(current.diff_chat && !current.diff_tree);
+    before.save(dir, Some(dock)).unwrap();
+    assert_eq!(TranscriptDisplay::load(dir), other);
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("diff_chat"));
+    for invalid in [
+        r#"{"diff_chat":"yes"}"#,
+        r#"{"diff_chat":1}"#,
+        r#"{"diff_chat":false,"diff_chat":true}"#,
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        assert!(!TranscriptDisplay::load(dir).diff_chat);
+        assert!(dock.save(dir, Some(before)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+    }
+}

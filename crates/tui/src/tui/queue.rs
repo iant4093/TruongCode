@@ -4,6 +4,7 @@
 pub(super) mod withdraw;
 
 use super::find::timeline::Page;
+use super::keymap::Action;
 use opencode_core::model::ModelSpec;
 use opencode_storage::repository::SessionRecord;
 use std::{collections::VecDeque, fmt, sync::Arc};
@@ -433,11 +434,9 @@ impl AppState {
         {
             return self.queue_steer_key(key);
         }
-        if !menu.deleting
-            && ctrl
-            && matches!(key.code, KeyCode::Char('u' | 'U'))
-            && (!self.composer.is_empty() || menu.merge.is_some())
-        {
+        let shortcut = self.keymap.queued_action(key);
+        let undo = shortcut == Some(Action::QueueUndo);
+        if !menu.deleting && undo && (!self.composer.is_empty() || menu.merge.is_some()) {
             if press {
                 if let Some(merge) = menu.merge.as_mut().filter(|m| m.ticket.is_none()) {
                     let id = Uuid::new_v4();
@@ -449,8 +448,8 @@ impl AppState {
             return Vec::new();
         }
         menu.merge = None;
-        let delete = (plain && key.code == KeyCode::Delete)
-            || (ctrl && matches!(key.code, KeyCode::Char('d' | 'D')));
+        let delete =
+            (plain && key.code == KeyCode::Delete) || shortcut == Some(Action::QueueDelete);
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
             self.close_queue();
         } else if delete {
@@ -467,10 +466,7 @@ impl AppState {
             self.suppress_repeat = true;
         } else if plain && key.code == KeyCode::Esc {
             self.close_queue();
-        } else if press
-            && ((plain && key.code == KeyCode::Enter)
-                || (ctrl && matches!(key.code, KeyCode::Char('u' | 'U'))))
-        {
+        } else if press && ((plain && key.code == KeyCode::Enter) || undo) {
             return self.accept_overlay_selection();
         } else if matches!(key.code, KeyCode::Up | KeyCode::Down) {
             let earlier = key.code == KeyCode::Up;
@@ -546,6 +542,7 @@ impl AppState {
             && draft.iter().map(|c| c.len_utf8()).sum::<usize>() + row.len() + 2
                 <= super::followups::MAX_BYTES
             && self.composer.plain_queue_input()
+            && self.keymap.queue_undo_enabled()
             && !self.has_files()
             && !self.clipboard_barrier
             && self.worker_parent.is_none()

@@ -29,7 +29,7 @@ impl Keymap {
     pub(in crate::tui) fn review_key(&self, key: KeyEvent) -> Option<Action> {
         static DEFAULTS: OnceLock<Vec<(Stroke, Action)>> = OnceLock::new();
         let stroke = Stroke::review(key);
-        if let Some(action) = self.bound_in(stroke, true) {
+        if let Some(action) = self.bound_in(stroke, super::Scope::Diff) {
             return Some(action);
         }
         let defaults = DEFAULTS.get_or_init(|| {

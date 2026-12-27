@@ -9,6 +9,47 @@ pub(super) fn fits(area: Rect) -> bool {
     area.width >= 12 && area.height >= 6
 }
 
+/// A release name is a label, never a route. Keep the exact ID ahead
+/// of the optional suffix, even when two catalog entries share a name.
+pub(super) fn status_identity(state: &AppState, sep: &str, room: usize) -> Option<String> {
+    if room < 4 {
+        return None;
+    }
+    let effective = state.displayed_model();
+    let mut routes = state
+        .catalog_models
+        .iter()
+        .filter(|model| model.id == effective);
+    let model = routes.next()?;
+    if model.retired_replacement.is_some() || routes.next().is_some() {
+        return None;
+    }
+    let release = &model.release.as_ref()?.name;
+    let provider = crate::runtime::provider_name(&model.provider);
+    let label = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s == s.trim()
+            && s.chars()
+                .all(|c| c.is_alphanumeric() || " -_.+()".contains(c))
+    };
+    if !label(provider) || !label(release) {
+        return None;
+    }
+    let provider = format!("{sep}{provider}");
+    if release != effective {
+        let name = format!("{sep}{release}");
+        let both = format!("{name}{provider}");
+        if Span::raw(&both).width() <= room {
+            return Some(both);
+        }
+        if Span::raw(&name).width() <= room {
+            return Some(name);
+        }
+    }
+    (Span::raw(&provider).width() <= room).then_some(provider)
+}
+
 fn route_width(width: usize) -> usize {
     if width >= 55 {
         width - 33

@@ -17,7 +17,10 @@ import type { Token, TokenizerAndRendererExtension, Tokens, TokensList } from 'm
 import DOMPurify, { type Config } from 'dompurify';
 import { maxOutlineBytes } from './uiOutline';
 import { isPlainLanguage, normalizeLanguage } from './highlight';
-import { SESSION_MENTION_PREFIX, matchSessionMentionAtStart } from './sessionMentions';
+import {
+  MAX_SESSION_MENTIONS_PER_TEXT, SESSION_MENTION_PREFIX, matchSessionMentionAtStart,
+  mayContainSessionId, sessionIdCandidates, siblingSessionId,
+} from './sessionMentions';
 import { fileTargetLabel, replyFolder, replyTarget } from './fileNavigation';
 import { inlineFile } from './inlineFile';
 import { formulaBlock, formulaExtension, type Formula, type FormulaPlan } from './mathFormula';
@@ -65,8 +68,10 @@ export function inlineFileBudget() {
 
 /** Label/tooltip providers for the Markdown session-link extension (T44). */
 export interface SessionMentionRenderOptions {
-  /** Actual rendered tokens in document order, excluding code and link text. */
-  rendered?: (id: string, raw: string) => void;
+  /** Actual rendered tokens in document order, excluding nested links. */
+  rendered?: (id: string, raw: string, siblingCreatedAt?: number) => void;
+  /** Only a completed reply can resolve a plain reference in the active project. */
+  sibling?: (id: string) => number | undefined;
   /** Chip text for a session id (title or short-id fallback). */
   label: (id: string) => string;
   /** Optional hover/accessible description; defaults to `Open session: <label>`. */
@@ -157,18 +162,18 @@ const SANITIZE_CONFIG: Config = {
 
 /**
  * T44 Marked inline extension: `@session:<uuid>` → a real `<button>` chip with
- * the same `.session-link` styling as the user-bubble chips. Inline code, code
- * fences and links are never converted (the lexer consumes code spans/fences
- * before the extension sees their contents, and link children are neutralized
- * back to plain text after lexing — `addSessionMentionExtension` docs below).
+ * the same styling as prompt chips. The optional sibling pass runs after
+ * lexing so it can recognize whole code spans without guessing boundaries.
  */
 function sessionMentionExtension(
   options: SessionMentionRenderOptions,
+  explicit: boolean,
 ): TokenizerAndRendererExtension {
   return {
     name: 'sessionMention',
     level: 'inline',
     start(src: string) {
+      if (!explicit) return undefined;
       const at = src.indexOf(SESSION_MENTION_PREFIX);
       return at < 0 ? undefined : at;
     },
@@ -188,7 +193,8 @@ function sessionMentionExtension(
     renderer(token) {
       const id = String(token.id ?? '');
       const raw = typeof token.raw === 'string' ? token.raw : '';
-      options.rendered?.(id, raw);
+      if (typeof token.sibling === 'number') options.rendered?.(id, raw, token.sibling);
+      else options.rendered?.(id, raw);
       const label = options.label(id);
       const title = options.title ? options.title(id) : `Open session: ${label}`;
       const aria = `Open session: ${label}`;
@@ -222,6 +228,73 @@ function neutralizeLinkMentions(tokens: Token[]): Token[] {
     }
     return token;
   });
+}
+
+// Only consume a complete prose token. A dot or question mark followed by
+// more text could be an extension or URL, and backslashes can be escapes.
+function separateSession(text: string, start: number, end: number) {
+  const before = text[start - 1];
+  if (before && !/[ \t\n("'“‘]/.test(before)) return false;
+  const after = text[end];
+  if (!after || /[ \t\n]/.test(after)) return true;
+  return /[.,!?;)"'”’]/.test(after) && (!text[end + 1] || /[ \t\n.,!?;)"'”’]/.test(text[end + 1]));
+}
+
+/** Inspect the lexer's literal inline tokens, so fenced/indented code,
+ * links, image captions, HTML and larger commands stay untouched. Work
+ * forward once through each paragraph, including list item paragraphs. */
+function siblingProse(owner: (id: string) => number | undefined) {
+  let remaining = MAX_SESSION_MENTIONS_PER_TEXT;
+  function reference(id: string | null, raw: string): Token | undefined {
+    if (!id || !remaining) return;
+    const sibling = owner(id);
+    if (!sibling) return;
+    remaining--;
+    return { type: 'sessionMention', id, raw, sibling };
+  }
+  function inline(text: string, tokens: Token[], depth = 0) {
+    if (!remaining || !mayContainSessionId(text) || tokens.some(t => t.type === 'html')) return tokens;
+    const out: Token[] = [];
+    let end = 0;
+    for (const token of tokens) {
+      const { raw } = token;
+      const start = end;
+      if (!text.startsWith(raw, start)) return tokens;
+      end += raw.length;
+      if (remaining && raw.length >= 36 && token.type === 'text' && !token.tokens && raw === token.text && !token.escaped) {
+        let from = 0;
+        for (const match of sessionIdCandidates(raw)) {
+          const at = match.index;
+          const through = at + match[0].length;
+          if (!separateSession(text, start + at, start + through)) continue;
+          const chip = reference(match[0].toLowerCase(), match[0]);
+          if (!chip) continue;
+          if (from < at) out.push({ type: 'text', text: raw.slice(from, at), raw: raw.slice(from, at) });
+          out.push(chip);
+          from = through;
+          if (!remaining) break;
+        }
+        if (from) {
+          if (from < raw.length) out.push({ type: 'text', text: raw.slice(from), raw: raw.slice(from) });
+          continue;
+        }
+      } else if (remaining && token.type === 'codespan' && separateSession(text, start, end)) {
+        out.push(reference(siblingSessionId(raw), raw) ?? token);
+        continue;
+      } else if (depth < 3 && (token.type === 'strong' || token.type === 'em') && token.tokens &&
+                 separateSession(text, start, end)) {
+        out.push({ ...token, tokens: inline(token.text, token.tokens, depth + 1) });
+        continue;
+      }
+      out.push(token);
+    }
+    return out;
+  }
+  return (token: Token) => {
+    if ((token.type === 'paragraph' || token.type === 'text') && token.tokens) {
+      token.tokens = inline(token.text, token.tokens);
+    }
+  };
 }
 
 let hooksInstalled = false;
@@ -387,7 +460,7 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
   let linkDepth = 0;
   const inlineFiles = options.inlineFiles ?? inlineFileBudget();
   const extensions: TokenizerAndRendererExtension[] = [];
-  if (sessionMention) extensions.push(sessionMentionExtension(sessionMention));
+  if (sessionMention) extensions.push(sessionMentionExtension(sessionMention, source.includes(SESSION_MENTION_PREFIX)));
   const formulas = options.formulas;
   function formula(item: Formula) {
     const index = !linkDepth && formulas ? formulas.add(item) : null;
@@ -505,6 +578,9 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
           if (token.type === 'def' && token.raw.includes('\\')) escaped.add(token.href);
         });
         mediaLinks = standaloneLinks(tokens, escaped);
+      }
+      if (sessionMention?.sibling && !options.previewLinks) {
+        marked.walkTokens(tokens, siblingProse(sessionMention.sibling));
       }
       // Links keep their own destination; mentions inside link text stay raw.
       if (sessionMention) marked.walkTokens(tokens, (token) => {

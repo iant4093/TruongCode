@@ -29,6 +29,7 @@ pub(in crate::tui) mod review;
 #[path = "diff/wrap.rs"]
 pub(in crate::tui) mod wrap;
 pub(in crate::tui) use parse::git::{git_path, GitChanges};
+pub(super) use parse::PatchHeading;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Origin {
@@ -46,6 +47,12 @@ fn builtin(name: &str) -> Option<&'static str> {
 }
 
 impl Origin {
+    pub(super) fn current(&self, state: &AppState) -> bool {
+        state.worker_parent.is_none()
+            && state.session_id == Some(self.session)
+            && state.workspace_root == self.workspace
+    }
+
     pub(super) fn start(state: &AppState, session: Uuid, name: &str) -> Option<Self> {
         builtin(name)?;
         (state.session_id == Some(session) && state.worker_parent.is_none()).then(|| Self {
@@ -139,6 +146,7 @@ pub struct Menu {
     pub(in crate::tui) layout: DiffLayout,
     pub(in crate::tui) tree: bool,
     pub(in crate::tui) chat: chat::Pane,
+    pub(in crate::tui) prefer_chat: bool,
     pub(in crate::tui) continuous: bool,
     pub(in crate::tui) wrap: bool,
     pub(in crate::tui) flow: wrap::Flow,
@@ -608,6 +616,7 @@ impl AppState {
             layout: self.view.diff_layout,
             tree: self.view.diff_tree,
             chat: Default::default(),
+            prefer_chat: self.view.diff_chat,
             continuous: self.view.diff_continuous,
             wrap: self.view.review_wrap,
             flow: Default::default(),

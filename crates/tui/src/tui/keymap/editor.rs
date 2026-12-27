@@ -150,7 +150,7 @@ impl Editor {
                 name: action.label(),
                 operation: operation.title(),
                 chord: *chord,
-                prefix: if action == Action::Leader {
+                prefix: if action == Action::Leader || action.scope() == super::Scope::Queue {
                     String::new()
                 } else {
                     self.base.prefix(self.view)
@@ -182,7 +182,11 @@ impl Editor {
                         ));
                     }
                 }
-                if matches!(operation, Operation::Replace | Operation::Add) {
+                if action == Action::QueueUndo {
+                    lines.push("Queue only. Restore the selection or append it to a draft. Enter still restores to an empty draft.".to_owned());
+                } else if action == Action::QueueDelete {
+                    lines.push("Queue only. Press again after review to remove the selection. Del remains available.".to_owned());
+                } else if matches!(operation, Operation::Replace | Operation::Add) {
                     lines.push(if action.review() {
                         "Only while reading changes. Find and review prompts keep their own keys."
                     } else {
@@ -230,7 +234,7 @@ impl Editor {
             }
             if let Some(binding) = self.base.0.iter().find(|b| {
                 b.action != action
-                    && b.action.review() == action.review()
+                    && b.action.overlaps(action)
                     && b.keys.iter().any(|k| k.matches(key) || key.matches(*k))
             }) {
                 self.note = Some(format!(
@@ -308,7 +312,7 @@ impl Editor {
         if let Phase::Record { operation, chord } = self.phase {
             if let Some(action) = picked.filter(|_| painted) {
                 if action != Action::Leader
-                    && !action.review()
+                    && action.scope() == super::Scope::Prompt
                     && !chord
                     && self.base.is_leader(self.view, key)
                 {

@@ -540,7 +540,7 @@ import {
   ownsRewind, rewindPreview, rewindSnapshotMatches, rewindTarget, validRewindTicket, type RewindTarget,
 } from './lib/rewind';
 import {
-  latestUndoMessage, ownsTurnRedo, turnRedoReceipt, turnRedoTarget, turnRetryAllowed, type TurnRedo,
+  latestUndoChoice, latestUndoMessage, ownsTurnRedo, turnRedoReceipt, turnRedoTarget, turnRetryAllowed, type TurnRedo,
 } from './lib/turnUndo';
 import {
   QUOTE_DUPLICATE_TOAST,
@@ -11607,12 +11607,14 @@ export function App() {
     const blocked = turnCommandBlocked(idle, mode, true);
     if (blocked) return pushToast('info', blocked);
     if (!typed) closePalette(false);
-    const messageId = latestUndoMessage(cur.board);
-    if (mode === 'undo' && messageId) handleRewindToMessage(messageId, 'undo', typed);
-    else if (mode === 'redo' && cur.turnRedo) handleTurnRedo(cur.turnRedo, 'review', typed);
+    if (mode === 'undo') {
+      const choice = latestUndoChoice(cur.board);
+      if (choice) handleRewindToMessage(choice.messageId, 'undo', typed, choice.precedingPrompt);
+    } else if (cur.turnRedo) handleTurnRedo(cur.turnRedo, 'review', typed);
   }
 
-  function handleRewindToMessage(messageId: string, mode?: 'undo', typedCommand = false) {
+  function handleRewindToMessage(messageId: string, mode?: 'undo', typedCommand = false,
+    precedingPrompt?: RewindTarget['precedingPrompt']) {
     const cur = ref.current;
     if (cur.rewindTarget || cur.rewinding || !rewindAvailable(cur)) return;
     const anchor = rewindTarget(cur, messageId);
@@ -11620,7 +11622,7 @@ export function App() {
       pushToast('info', 'Choose a saved message in the current primary chat.');
       return;
     }
-    const target = { ...anchor, mode, typedCommand };
+    const target = { ...anchor, mode, typedCommand, precedingPrompt };
     update(s => ({ ...s, rewindTarget: target, rewindError: null }));
     void reviewRewind(target);
   }
@@ -11701,7 +11703,8 @@ export function App() {
       if (!rewindMounted.current || now.rewindTarget !== checking) return discardRewind(reply?.ticket);
       const preview = rewindPreview(reply, target.workspace);
       const blocked = rewindBlock(now, true);
-      if (!preview || blocked || !ownsRewind(now, checking) || Date.now() >= checking.expires) {
+      if (!preview || blocked || !ownsRewind(now, checking) || Date.now() >= checking.expires ||
+          (checking.precedingPrompt && preview.removed_messages <= checking.precedingPrompt.reports)) {
         discardRewind(reply?.ticket);
         failRewind(checking, blocked ?? REWIND_CHANGED);
         return;
@@ -25471,6 +25474,7 @@ export function App() {
         <RewindConfirmModal
           key={`${rewind.sessionId}:${rewind.messageId}`}
           mode={rewind.mode}
+          precedingPrompt={rewind.precedingPrompt}
           replacesRedo={!!turnRedo}
           busy={state.rewinding}
           preparing={!!rewind.preparing}

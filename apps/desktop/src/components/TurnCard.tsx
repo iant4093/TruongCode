@@ -73,9 +73,11 @@ import type { DraftAction } from '../lib/requestDraft';
 import { turnCopyText, turnFeed } from '../lib/ledger';
 import { COMPACT, presentTimeline, type TimelineDetail } from '../lib/timelineDetail';
 import {
+  mayContainSessionId,
   sessionLinkLabel,
   sessionLinkTitle,
   type SessionLinkLookup,
+  type SiblingSource,
 } from '../lib/sessionMentions';
 import { emitToast } from '../lib/toastBus';
 import { showContextMenu, toContextSections, type ContextMenuIcon } from './ContextMenu';
@@ -513,6 +515,27 @@ function TurnCardImpl({
     streaming && lastFeedItem?.kind === 'block' && lastFeedItem.block.kind === 'text'
       ? lastFeedItem.block.id
       : null;
+  // The same primary transcript guard used by inline media checks the
+  // displayed turn and block identities again at the moment of activation.
+  const siblings = useMemo(() => {
+    const lookup = sessionLinks.sibling;
+    const scope = navigation?.pictures;
+    const source = navigation?.sessionId;
+    const workspace = navigation?.workspace;
+    if (!lookup || !scope || !source || !workspace || turn.status !== 'completed' ||
+        !turn.request?.id || turn.request.report) return;
+    const sources = new Map<TextBlock, SiblingSource>();
+    for (const block of turn.blocks) {
+      if (block.kind !== 'text' || !block.messageId || !mayContainSessionId(block.text)) continue;
+      const { text, messageId } = block;
+      sources.set(block, {
+        owner: id => lookup(id, source, workspace),
+        current: anchor => block.text === text && block.messageId === messageId &&
+          scope.current(turn, block, anchor),
+      });
+    }
+    return sources;
+  }, [turn, navigation, sessionLinks]);
   // Reply paths, including those in imported history, are untrusted hints
   // relative to the currently displayed workspace. Never infer an origin
   // from the contents of the prompt, a tool result or a local file URL.
@@ -931,6 +954,7 @@ function TurnCardImpl({
                     <StreamingText
                       key={item.block.id}
                       streaming={item.block.id === streamingTailId}
+                      siblingSource={siblings?.get(item.block)}
                       imageDocument={pictures?.documents.get(item.block)}
                       completeTables={turn.status === 'completed'}
                       math={turn.status === 'completed'}

@@ -921,6 +921,9 @@ impl AppState {
             }
         }
         if !alt && (queue_key || (ctrl && matches!(key.code, KeyCode::Char('s' | 'S')))) {
+            if key.kind != KeyEventKind::Press || (ctrl && key.modifiers != KeyModifiers::CONTROL) {
+                return Vec::new();
+            }
             return self.deliver_followup(queue_key);
         }
 
@@ -1453,16 +1456,14 @@ impl AppState {
             "No active turn. Your draft was kept."
         } else if self.has_files() {
             "Detach staged files or wait for the next prompt. This shortcut accepts text only."
-        } else if draft.trim().is_empty()
-            || draft.trim_start().starts_with('/')
-            || self.overlay.is_completion()
-        {
+        } else if !super::followups::plain_prompt(&draft) || self.overlay.is_completion() {
             "Enter plain text. Commands and completions cannot be queued or steered."
         } else if let Some(session) = self.session_id {
             if queue_key {
                 return self.queue_request(QueueAction::Add);
             }
-            return vec![Effect::Steer { session }];
+            let ticket = self.issue_steer(session);
+            return vec![Effect::Steer { session, ticket }];
         } else {
             "No active session. Your draft was kept."
         };

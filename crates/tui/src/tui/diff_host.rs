@@ -31,12 +31,19 @@ impl Host {
             return;
         };
         if let Overlay::Diff(menu) = &mut self.state.overlay {
-            if menu.preferred {
-                let saved = crate::tui::display::live::saved_diff_source(
+            if menu.preferred || menu.prefer_chat {
+                let (saved, chat) = crate::tui::display::live::saved_diff_preferences(
                     &self.runtime.loaded.paths.data_dir,
                     &self.runtime.workspace_root,
                 );
-                menu.check_preference(self.state.view.diff_source, saved);
+                if menu.preferred {
+                    menu.check_preference(self.state.view.diff_source, saved);
+                }
+                // Apply once. Changing sources or refreshing the last turn
+                // must not reopen a pane the user just closed.
+                if std::mem::take(&mut menu.prefer_chat) {
+                    menu.chat.enabled = chat && self.state.view.diff_chat;
+                }
             }
         }
         if let Some(source) = self

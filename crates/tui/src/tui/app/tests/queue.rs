@@ -625,6 +625,106 @@ async fn automatic_drain_stops_on_mode_change_or_external_session_edits() {
 }
 
 #[tokio::test]
+async fn disabled_queued_prompt_shortcuts_leave_no_append_ticket_or_stale_confirm() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.keymap = serde_json::from_str(
+        r#"{"keybinds":{"queued_prompt.undo":false,"queued_prompt.delete":[]}}"#,
+    )
+    .unwrap();
+    prepare_queue_job(&mut host);
+    queue_text(&mut host, "first").await;
+    queue_text(&mut host, "second").await;
+    host.state.composer.set_text("untouched");
+    workspace_shortcut(&mut host, 'q').await;
+    let screen = display(&mut host, 110, 24);
+    assert!(!screen.contains("Ctrl+U") && !screen.contains("Ctrl+D") && !screen.contains("Append"));
+    assert!(!host.state.queue_merge_available());
+    ctrl_key(&mut host, 'u').await;
+    assert_eq!(host.state.composer.text(), "untouched");
+    host_key_plain(&mut host, KeyCode::Delete).await;
+    assert!(display(&mut host, 110, 24).contains("Del again"));
+    ctrl_key(&mut host, 'd').await;
+    assert!(matches!(&host.state.overlay,Overlay::Queue(menu) if !menu.deleting));
+    assert_eq!(waiting(&host), ["first", "second"]);
+    host_key_plain(&mut host, KeyCode::Delete).await;
+    assert!(display(&mut host, 110, 24).contains("Del again"));
+    host_key_plain(&mut host, KeyCode::Delete).await;
+    assert_eq!(waiting(&host), ["second"]);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.state.composer.clear();
+    workspace_shortcut(&mut host, 'q').await;
+    let screen = display(&mut host, 110, 24);
+    assert!(screen.contains("Enter restores a draft") && !screen.contains("Ctrl+U"));
+    ctrl_key(&mut host, 'u').await;
+    assert_eq!(waiting(&host), ["second"]);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "second");
+    assert!(waiting(&host).is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn queued_prompt_shortcuts_only_affect_the_painted_picker_and_keep_recovery_guards() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.keymap =
+        serde_json::from_str(r#"{"queued_prompt.undo":"f5","queued_prompt_delete":"ctrl+e"}"#)
+            .unwrap();
+    prepare_steer_job(&mut host);
+    for row in ["first", "second", "third"] {
+        queue_text(&mut host, row).await;
+    }
+    host.state.composer.set_text("original");
+    workspace_shortcut(&mut host, 'q').await;
+    let screen = display(&mut host, 108, 25);
+    assert!(screen.contains("F5 Append") && !screen.contains("Ctrl+U Append"));
+    ctrl_key(&mut host, 'u').await;
+    ctrl_key(&mut host, 'd').await;
+    assert!(matches!(&host.state.overlay,Overlay::Queue(menu) if !menu.deleting));
+    host_key_plain(&mut host, KeyCode::Down).await;
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert_eq!(host.state.composer.text(), "original");
+    assert!(display(&mut host, 108, 25).contains("F5 Append"));
+    repeat(&mut host, KeyCode::F(5));
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert_eq!(host.state.composer.text(), "original\n\nsecond");
+    assert_eq!(waiting(&host), ["first", "third"]);
+    display(&mut host, 108, 25);
+    host.state.composer.clear();
+    workspace_shortcut(&mut host, 'q').await;
+    display(&mut host, 108, 25);
+    ctrl_key(&mut host, 'e').await;
+    ctrl_key(&mut host, 'e').await;
+    assert_eq!(waiting(&host), ["first", "third"]);
+    let small = display(&mut host, 24, 6);
+    assert!(!small.contains("Del again"));
+    ctrl_key(&mut host, 'e').await;
+    assert_eq!(waiting(&host), ["first", "third"]);
+    let review = display(&mut host, 108, 25);
+    assert!(review.contains("Ctrl+E") && review.contains("remove") && !review.contains("Ctrl+D"));
+    let held = KeyEvent::new_with_kind(
+        KeyCode::Char('e'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Repeat,
+    );
+    assert!(host.state.handle_key(held, Instant::now()).is_empty());
+    ctrl_key(&mut host, 'e').await;
+    assert_eq!(waiting(&host), ["third"]);
+    display(&mut host, 108, 25);
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert_eq!(host.state.composer.text(), "third");
+    ctrl_key(&mut host, 'q').await;
+    assert!(waiting(&host).is_empty());
+    assert_eq!(host.state.composer.text(), "third");
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
 async fn queue_filter_rejects_a_long_slash_search_without_truncating_or_consuming_the_prompt() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);
@@ -1324,6 +1424,135 @@ async fn queue_steer_keeps_sensitive_delegated_or_trimmed_text_paused() {
         assert_eq!(host.runner.pending_steers(), 0);
     }
     assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn direct_steer_rejects_shell_drafts_repeated_shortcuts_and_modified_keys() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    prepare_steer_job(&mut host);
+    let mut key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    for text in [
+        "!LOCAL_ONLY",
+        " \t!LOCAL_ONLY",
+        " \n!LOCAL_ONLY",
+        "  /attach file.txt",
+    ] {
+        host.state.composer.clear();
+        host.state.handle_paste(text);
+        let before = host.state.composer.text();
+        assert!(before.contains("LOCAL_ONLY") || before.contains("/attach"));
+        host.state.close_overlay();
+        assert!(host.state.handle_key(key, Instant::now()).is_empty());
+        assert_eq!(host.state.composer.text(), before);
+        assert!(host.state.composer.history().is_empty());
+    }
+    host.state.composer.set_text("keep in composer");
+    for ch in ['q', 's'] {
+        key.code = KeyCode::Char(ch);
+        for (mods, kind) in [
+            (KeyModifiers::CONTROL, KeyEventKind::Repeat),
+            (KeyModifiers::CONTROL, KeyEventKind::Release),
+            (
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                KeyEventKind::Press,
+            ),
+        ] {
+            key.kind = kind;
+            key.modifiers = mods;
+            assert!(
+                host.state.handle_key(key, Instant::now()).is_empty(),
+                "{ch} {mods:?} {kind:?}"
+            );
+        }
+    }
+    repeat(&mut host, KeyCode::F(8));
+    assert_eq!(host.state.composer.text(), "keep in composer");
+    assert!(waiting(&host).is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn direct_steer_receipt_cannot_retarget_after_draft_ownership_or_authority_changes() {
+    let (arrived, ready) = tokio::sync::oneshot::channel();
+    let (_release, held) = tokio::sync::oneshot::channel();
+    let endpoint =
+        MockAnthropic::start_with_gate(vec![text_sse("unused")], Some((arrived, held))).await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.rename_session(host.session_id, "Bound steer".into());
+    submit_draft(&mut host, "first turn").await;
+    tokio::time::timeout(Duration::from_secs(10), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    let text = "PRIVATE_ISSUE";
+    let key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    for stale in [
+        "replacement",
+        "same",
+        "cursor",
+        "selection",
+        "overlay",
+        "barrier",
+        "file",
+        "owner",
+        "revision",
+    ] {
+        host.state.composer.set_text(text);
+        let mut actions = host.state.handle_key(key, Instant::now());
+        assert!(
+            matches!(actions.as_slice(), [Effect::Steer { .. }]),
+            "{stale}"
+        );
+        let action = actions.remove(0);
+        assert!(!format!("{action:?}").contains(text));
+        match stale {
+            "replacement" => host.state.composer.set_text("PRIVATE_REPLACEMENT"),
+            "same" => host.state.composer.set_text(text),
+            "cursor" => host.state.composer.move_left(),
+            "selection" => host_key(&mut host, KeyCode::Left, KeyModifiers::SHIFT).await,
+            "overlay" => host.state.overlay = Overlay::Help,
+            "barrier" => host.state.picker_barrier = true,
+            "file" => {
+                fixture.write_workspace_file("pending.pdf", "%PDF-1.7\nreview\n%%EOF");
+                host.state
+                    .pending_files
+                    .append(&fixture.workspace.join("pending.pdf"))
+                    .unwrap();
+            }
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "revision" => host.state.followups.pause(),
+            _ => unreachable!(),
+        }
+        let current = host.state.composer.text();
+        host.execute_effect(action.clone()).await;
+        assert_eq!(host.runner.pending_steers(), 0, "{stale}");
+        assert_eq!(host.state.composer.text(), current);
+        host.state.session_id = Some(host.session_id);
+        host.state.overlay = Overlay::None;
+        host.state.picker_barrier = false;
+        host.state.pending_files = Default::default();
+        host.execute_effect(action).await;
+        assert_eq!(host.runner.pending_steers(), 0, "retry {stale}");
+    }
+    let before = host.state.handle_key(key, Instant::now()).remove(0);
+    let latest = host.state.handle_key(key, Instant::now()).remove(0);
+    host.execute_effect(before).await;
+    assert_eq!(host.runner.pending_steers(), 0);
+    host.execute_effect(latest.clone()).await;
+    assert_eq!(host.runner.pending_steers(), 1);
+    assert!(host.state.composer.is_empty());
+    host.state.composer.set_text(text);
+    host.execute_effect(latest).await;
+    assert_eq!(host.runner.pending_steers(), 1);
+    assert_eq!(host.state.composer.text(), text);
+    host.runner.cancel();
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+    assert_eq!(endpoint.turn_requests().len(), 1);
     endpoint.shutdown();
 }
 

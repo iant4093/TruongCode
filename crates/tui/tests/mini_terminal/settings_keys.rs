@@ -1,5 +1,131 @@
 use super::*;
 
+struct QueueFixture {
+    _root: tempfile::TempDir,
+    server: MockCassetteServer,
+    release: tokio::sync::oneshot::Sender<()>,
+    keys: std::path::PathBuf,
+    term: Pty,
+    screen: WorkbenchScreen,
+}
+
+async fn held_queue_with_profile(mode: &str, profile: &str) -> QueueFixture {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let cassette = dir.join("queue-binding.jsonl");
+    let answer = include_str!("../../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+        .lines()
+        .nth(3)
+        .unwrap();
+    fs::write(&cassette, format!("{answer}\n{answer}\n")).unwrap();
+    let (arrived, ready) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    let server = MockCassetteServer::start_with_gate(cassette, Some((arrived, held))).await;
+    let cmd = Pty::fixture_command(dir, server.base_url(), &[mode], None, None, None, None);
+    let paths = ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+    let keys = paths.data_dir.join("tui-keys.json");
+    fs::write(&keys, profile).unwrap();
+    let mut term = Pty::attach(cmd, false);
+    let mut screen = WorkbenchScreen::new();
+    screen.wait(&mut term, &["RECENT_REPLY"]);
+    term.send(b"hold this response\r");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.request_count() == 0 {
+        term.pump();
+        assert!(Instant::now() < deadline && term.child.try_wait().unwrap().is_none());
+    }
+    tokio::time::timeout(Duration::from_secs(10), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    QueueFixture {
+        _root: root,
+        server,
+        release,
+        keys,
+        term,
+        screen,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_picker_respects_modal_shortcuts_and_disable_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        for (profile, undo, remove) in [
+            (
+                r#"{"keybinds":{"queued_prompt.undo":"f5","queued_prompt_delete":"ctrl+e"}}"#,
+                b"\x1b[15~".as_slice(),
+                b"\x05".as_slice(),
+            ),
+            (
+                r#"{"keybinds":{"queued_prompt.undo":false,"queued_prompt.delete":[]}}"#,
+                b"\r".as_slice(),
+                b"\x1b[3~".as_slice(),
+            ),
+        ] {
+            let QueueFixture {
+                _root,
+                server,
+                release,
+                keys,
+                mut term,
+                mut screen,
+            } = held_queue_with_profile(mode, profile).await;
+            term.send(b"PRIVATE_A\x11PRIVATE_B\x11\x18q");
+            screen.wait(
+                &mut term,
+                &["Queued prompts", "2 paused", "PRIVATE_A", "PRIVATE_B"],
+            );
+            // Old Ctrl+U / Ctrl+D must not act or open a confirmation.
+            term.send(b"\x15\x04\x04B");
+            screen.check(
+                &mut term,
+                &["Queued prompts", "2 paused", "› B", "PRIVATE_B"],
+                &["Del again"],
+            );
+            // A repeated removal in the first packet is never a review.
+            term.send(&remove.repeat(2));
+            screen.check(&mut term, &["2 paused", "Del again to remove"], &["Ctrl+D"]);
+            if remove == b"\x05" {
+                screen.wait(&mut term, &["Ctrl+E", "Del again to remove"]);
+            }
+            term.send(remove);
+            screen.wait(
+                &mut term,
+                &["Queued prompts", "1 paused", "No matching prompts"],
+            );
+            term.send(b"\x7f");
+            screen.wait(
+                &mut term,
+                &["Queued prompts", "Type to filter", "PRIVATE_A"],
+            );
+            term.send(undo);
+            screen.check(&mut term, &["PRIVATE_A"], &["Queued prompts", "1 paused"]);
+            term.send(b"_edited");
+            screen.wait(&mut term, &["PRIVATE_A_edited"]);
+            release.send(()).unwrap();
+            screen.wait(
+                &mut term,
+                &[
+                    if mode == "mini" {
+                        "1 step"
+                    } else {
+                        "Turn complete"
+                    },
+                    "PRIVATE_A_edited",
+                ],
+            );
+            term.shutdown();
+            let requests = server.recorded_requests();
+            assert_eq!(requests.len(), 1);
+            assert!(!requests[0].body.contains("PRIVATE_"));
+            assert!(!Pty::primary(&term.bytes).contains("PRIVATE_"));
+            assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+            server.shutdown().await;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custom_queue_chord_controls_only_the_active_chat() {
     for mode in ["tui", "mini"] {
@@ -15,35 +141,14 @@ async fn custom_queue_chord_controls_only_the_active_chat() {
                 b"\x1b[19~".as_slice(),
             ),
         ] {
-            let root = tempfile::tempdir().unwrap();
-            let dir = root.path();
-            let cassette = dir.join("queue-binding.jsonl");
-            let answer = include_str!("../../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
-                .lines()
-                .nth(3)
-                .unwrap();
-            fs::write(&cassette, format!("{answer}\n{answer}\n")).unwrap();
-            let (arrived, ready) = tokio::sync::oneshot::channel();
-            let (release, held) = tokio::sync::oneshot::channel();
-            let server = MockCassetteServer::start_with_gate(cassette, Some((arrived, held))).await;
-            let cmd = Pty::fixture_command(dir, server.base_url(), &[mode], None, None, None, None);
-            let paths =
-                ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
-            let keys = paths.data_dir.join("tui-keys.json");
-            fs::write(&keys, profile).unwrap();
-            let mut term = Pty::attach(cmd, false);
-            let mut screen = WorkbenchScreen::new();
-            screen.wait(&mut term, &["RECENT_REPLY"]);
-            term.send(b"hold this response\r");
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while server.request_count() == 0 {
-                term.pump();
-                assert!(Instant::now() < deadline && term.child.try_wait().unwrap().is_none());
-            }
-            tokio::time::timeout(Duration::from_secs(10), ready)
-                .await
-                .unwrap()
-                .unwrap();
+            let QueueFixture {
+                _root,
+                server,
+                release,
+                keys,
+                mut term,
+                mut screen,
+            } = held_queue_with_profile(mode, profile).await;
             // A replaced leader+Return is consumed, never an ordinary Return.
             term.send(b"PRIVATE_QUEUE\x18\r_edited");
             screen.check(&mut term, &["PRIVATE_QUEUE_edited"], &["1 queued"]);

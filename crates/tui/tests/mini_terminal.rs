@@ -75,6 +75,8 @@ mod mcp_auth;
 mod mcp_form;
 #[path = "mini_terminal/mcp_list.rs"]
 mod mcp_list;
+#[path = "mini_terminal/mcp_progress.rs"]
+mod mcp_progress;
 #[path = "support/mention_skills.rs"]
 mod mention_skills;
 #[path = "mini_terminal/mono_replay.rs"]
@@ -8024,6 +8026,48 @@ async fn terminal_queue_recovery_waits_for_fresh_input_before_requeue_steer_or_s
         assert!(!requests[0].body.contains("PRIVATE_RECOVERY"));
         let public = Pty::primary(&term.bytes);
         assert!(!public.contains("PRIVATE_RECOVERY") && !public.contains("Queued prompts"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_steer_preserves_pasted_shell_drafts_in_both_layouts() {
+    for mini in [true, false] {
+        let (_root, server, mut term, release) = held_queue_turn(mini, "direct-steer.jsonl").await;
+        if mini {
+            term.wait("Working");
+            term.send(F12);
+            term.wait(ENTER);
+        }
+        let mut screen = WorkbenchScreen::new();
+        let draft = " !PRIVATE_LOCAL_ONLY";
+        term.send(format!("\x1b[200~{draft}\x1b[201~\x13\x11_kept").as_bytes());
+        screen.check(
+            &mut term,
+            &["!PRIVATE_LOCAL_ONLY_kept"],
+            &["1 queued", "Steer accepted"],
+        );
+        assert_eq!(server.request_count(), 1);
+        term.send("\x7f".repeat(draft.len() + 5).as_bytes());
+        term.send("PRIVATE_REVISION 雪".as_bytes());
+        screen.check(
+            &mut term,
+            &["PRIVATE_REVISION 雪"],
+            &["!PRIVATE_LOCAL_ONLY_kept"],
+        );
+        term.send(b"\x13");
+        screen.check(&mut term, &["Steer accepted"], &["PRIVATE_REVISION 雪"]);
+        release.send(()).unwrap();
+        screen.wait(&mut term, &["ready", "PRIVATE_REVISION 雪"]);
+        term.shutdown();
+        let sent = server.recorded_requests();
+        assert_eq!(sent.len(), 2);
+        assert!(sent
+            .iter()
+            .all(|request| !request.body.contains("PRIVATE_LOCAL_ONLY")));
+        assert_eq!(sent[1].body.matches("PRIVATE_REVISION").count(), 1);
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PRIVATE_LOCAL_ONLY") && !public.contains("PRIVATE_REVISION"));
         server.shutdown().await;
     }
 }

@@ -195,20 +195,7 @@ impl Targets {
             )?;
             writeln!(out, "  Input + output. Cache reads and writes count separately only for requests with zero input.")?;
         }
-        if self.missing_step_reports > 0 {
-            writeln!(
-                out,
-                "  Missing or ambiguous step reports · {}",
-                self.missing_step_reports
-            )?;
-        }
-        if self.unconfirmed_costs > 0 {
-            writeln!(
-                out,
-                "  Requests with zero or unreported cost · {} · pricing unconfirmed",
-                self.unconfirmed_costs
-            )?;
-        }
+        write_cost_notes(out, self.missing_step_reports, self.unconfirmed_costs)?;
         if self.missing_token_reports > 0 {
             writeln!(
                 out,
@@ -225,4 +212,26 @@ impl Targets {
         }
         Ok(())
     }
+}
+
+pub(super) fn write_cost_notes(
+    out: &mut impl Write,
+    missing_steps: u64,
+    unconfirmed_costs: u64,
+) -> io::Result<()> {
+    if missing_steps > 0 {
+        writeln!(
+            out,
+            "  Missing or ambiguous step reports · {}",
+            missing_steps
+        )?;
+    }
+    if unconfirmed_costs > 0 {
+        writeln!(
+            out,
+            "  Requests with zero or unreported cost · {} · pricing unconfirmed",
+            unconfirmed_costs
+        )?;
+    }
+    Ok(())
 }

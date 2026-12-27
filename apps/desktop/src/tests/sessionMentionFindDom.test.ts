@@ -4,9 +4,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { TurnCard } from '../components/TurnCard';
 import { createTranscriptScanner } from '../lib/findDom';
-import { buildTurnsFromMessages } from '../lib/ledger';
-import { sessionLinkLabel } from '../lib/sessionMentions';
-import { assistantMessage, MESSAGE_ID, MESSAGE_ID_2, SESSION_ID_2, userMessage } from './fixtures';
+import { buildTurnsFromMessages, turnCopyText } from '../lib/ledger';
+import { imageBudget } from '../lib/markdownImage';
+import { sessionLinkLabel, sessionMentionDirectory } from '../lib/sessionMentions';
+import { assistantMessage, MESSAGE_ID, MESSAGE_ID_2, SESSION_ID_2, session, userMessage } from './fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const id = SESSION_ID_2;
@@ -89,4 +90,87 @@ it('updates both labels on rename and never includes the clipped title tail or a
   render();
   expect(scan('replacement name').total).toBe(0);
   expect(scan(sessionLinkLabel(id)).total).toBe(0);
+});
+
+function siblingReply() {
+  const workspace = 'C:/work/Chat';
+  const current = vi.fn(() => true);
+  const file = vi.fn();
+  const chat = session();
+  const peer = session({ id, title: 'Sibling review' });
+  const board = { activeSession: chat, sessions: [chat, peer], workspacePath: workspace };
+  const text = 'Compare ' + id + ', \x60' + id + '\x60 or \x60' + token + '\x60.';
+  const reply = buildTurnsFromMessages([
+    userMessage(MESSAGE_ID, 'Literal ' + id),
+    assistantMessage(MESSAGE_ID_2, [{ type: 'text', text }]),
+  ])[0]!;
+  function show({ hidden = false, pending = false, inactive = false, other = false } = {}) {
+    const sessionLinks = sessionMentionDirectory(board, null, chat.id, hidden ? [id] : [], [], []);
+    const navigation = { workspace: other ? '/other' : workspace, sessionId: chat.id,
+      pictures: inactive ? undefined : { budget: imageBudget(), current }, open: file };
+    act(() => root.render(createElement(TurnCard, {
+      turn: pending ? { ...reply, status: 'streaming' } : reply,
+      selectedCallId: null, onSelectTool: noop, onForkHere: noop, onRewindHere: noop, onQuote: noop,
+      sessionLinks, navigation, onOpenSessionLink: open, revealPrompts: true,
+    })));
+    for (const button of buttons()) {
+      button.firstElementChild!.getBoundingClientRect = () => new DOMRect(20, 10, 200, 22);
+    }
+  }
+  show();
+  return { reply, current, file, text, peer, show };
+}
+
+it('shows sibling references in completed replies, preserves original text and finds visible titles only', () => {
+  const { reply, current, file, text, peer, show } = siblingReply();
+  const chips = buttons();
+  expect(chips.map(chip => chip.dataset.sessionRaw)).toEqual([id, '\x60' + id + '\x60', '\x60' + token + '\x60']);
+  expect(el.querySelector('.turn-bubble')?.textContent).toContain('Literal ' + id);
+  expect(scan(peer.title).previews.map(row => row.source)).toEqual(['Reply', 'Reply', 'Reply']);
+  expect(scan(token).total).toBe(0);
+  expect(turnCopyText(reply)).toBe(text);
+  expect(current).not.toHaveBeenCalled();
+  expect(open).not.toHaveBeenCalled();
+  act(() => { for (const chip of chips) chip.click(); });
+  expect(current).toHaveBeenCalledTimes(3);
+  expect(open.mock.calls).toEqual([[id], [id], [id]]);
+  expect(file).not.toHaveBeenCalled();
+  open.mockClear();
+  for (const mode of [{ hidden: true }, { pending: true }, { inactive: true }, { other: true }]) {
+    show(mode);
+    expect(buttons()).toHaveLength(0);
+    act(() => chips[0].click());
+    expect(open).not.toHaveBeenCalled();
+  }
+});
+
+it('binds each reference to the live statement and target, rejecting stale or copied markup', () => {
+  const { reply, current, file, peer, show } = siblingReply();
+  const [chip, second, third] = buttons();
+  const clone = chip.cloneNode(true) as HTMLButtonElement;
+  chip.after(clone);
+  act(() => clone.click());
+  chip.dataset.sessionRaw = token;
+  act(() => chip.click());
+  second.firstElementChild!.textContent = 'Other chat';
+  act(() => second.click());
+  current.mockReturnValue(false);
+  act(() => third.click());
+  current.mockReturnValue(true);
+  peer.created_at++;
+  act(() => third.click());
+  expect(open).not.toHaveBeenCalled();
+  show();
+  expect(third.isConnected).toBe(false);
+  act(() => third.click());
+  expect(open).not.toHaveBeenCalled();
+  act(() => buttons()[0].click());
+  expect(open.mock.calls).toEqual([[id]]);
+  open.mockClear();
+  const block = reply.blocks[0];
+  if (block.kind !== 'text') throw new Error('Expected a completed text block');
+  block.text += ' changed';
+  act(() => buttons()[0].click());
+  expect(open).not.toHaveBeenCalled();
+  expect(file).not.toHaveBeenCalled();
 });

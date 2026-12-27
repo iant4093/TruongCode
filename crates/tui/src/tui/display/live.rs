@@ -18,7 +18,7 @@ impl Setting {
         match self {
             Mouse | CopySelection | NewChatLocation | RememberTabs | Title | TerminalStatus
             | DesktopAlerts | FileContext | MiniReplay | MiniReplies | Bell | ImagePreviews
-            | SessionImages | CompactTabPreview | DiffSource => false,
+            | SessionImages | CompactTabPreview | DiffSource | DiffChat => false,
             Verbosity | Scrollbar | Exploration | Summaries | Thinking | Tools | Markdown
             | Diffs | OnSend | Animations | Hints | Tabs | OutputRate | FoldPrompts | Speed
             | Acceleration | Leader | ExtraLeader | LeaderDigits | AltArrows | TabLayout
@@ -28,11 +28,14 @@ impl Setting {
     }
 }
 
-// Unlike presentation changes, a default Git comparison must still
-// match owned settings outside the active workspace when requested.
-pub(in crate::tui) fn saved_diff_source(directory: &Path, root: &Path) -> super::ReviewSource {
+// An automatic Git comparison or chat disclosure must still match
+// owned settings outside the active workspace when requested.
+pub(in crate::tui) fn saved_diff_preferences(
+    directory: &Path,
+    root: &Path,
+) -> (super::ReviewSource, bool) {
     read(directory, root)
-        .map(|view| view.diff_source)
+        .map(|view| (view.diff_source, view.diff_chat))
         .unwrap_or_default()
 }
 
@@ -220,6 +223,7 @@ mod tests {
             vertical_tabs: true,
             compact_tab_preview: true,
             diff_source: opencode_storage::review::ReviewSource::Committed,
+            diff_chat: true,
             leader_ms: 750,
             f11_leader: true,
             mouse_capture: true,

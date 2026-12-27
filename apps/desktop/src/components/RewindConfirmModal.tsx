@@ -4,11 +4,14 @@ import { useLayoutEffect, useRef } from 'react';
 import { AlertTriangle, Redo2, RotateCcw, Undo2 } from 'lucide-react';
 import type { RewindAction, SessionRewindPreview } from '../contract';
 import { REWIND_BUSY_MESSAGE, REWIND_CONFIRM, REWIND_RECOVERY } from '../lib/messageHistory';
+import type { RewindTarget } from '../lib/rewind';
 import { Spinner } from './ui';
 
 const fileAction: Record<RewindAction, string> = {
   restore: 'Overwrite', recreate: 'Recreate', remove: 'Delete', absent: 'Keep absent',
 };
+
+const undoAdvice = 'You can redo once, until you send a message, leave this chat, change settings or reload.';
 
 const modalCopy = {
   rewind: {
@@ -17,7 +20,7 @@ const modalCopy = {
   },
   undo: {
     heading: 'Undo from this message?',
-    body: 'This turn and all later messages will be removed. You can redo once, until you send a message, leave this chat, change settings or reload.',
+    body: 'This turn and all later messages will be removed. ' + undoAdvice,
     count: 'Removes', confirm: 'Undo', working: 'Undoing…', icon: Undo2,
     title: 'Undo this turn and later messages and apply the reviewed file changes',
   },
@@ -31,9 +34,10 @@ const modalCopy = {
 
 export function RewindConfirmModal({
   mode = 'rewind', replacesRedo = false, busy, blocked, blockedMessage = REWIND_BUSY_MESSAGE, error, preview, preparing,
-  onCancel, onConfirm, onReview,
+  onCancel, onConfirm, onReview, precedingPrompt,
 }: {
   mode?: keyof typeof modalCopy;
+  precedingPrompt?: RewindTarget['precedingPrompt'];
   replacesRedo?: boolean;
   busy: boolean;
   blocked: boolean;
@@ -50,6 +54,7 @@ export function RewindConfirmModal({
   const reviewed = !preparing && !blocked && !error && preview;
   const changesFiles = reviewed && reviewed.files.some(file => file.action !== 'absent');
   const copy = modalCopy[mode];
+  const prompt = mode === 'undo' ? precedingPrompt : undefined;
   const Icon = copy.icon;
   const canReview = mode !== 'redo' && !reviewed && !preparing && !blocked && !busy && error !== REWIND_RECOVERY;
   const disabled = busy || !reviewed;
@@ -94,9 +99,12 @@ export function RewindConfirmModal({
         tabIndex={-1}>
         <div className="delete-dialog-heading">
           <span className="delete-dialog-icon" aria-hidden="true"><AlertTriangle size={16} /></span>
-          <h3 id="rewind-message-title">{copy.heading}</h3>
+          <h3 id="rewind-message-title">{prompt ? `Undo from prompt #${prompt.number}?` : copy.heading}</h3>
         </div>
-        <p id="rewind-message-desc">{copy.body}</p>
+        <p id="rewind-message-desc">
+          {prompt ? <>This removes prompt #{prompt.number} and all later messages, including {prompt.reports}{' '}
+            {prompt.reports === 1 ? 'background report' : 'background reports'}. {undoAdvice}</> : copy.body}
+        </p>
         {reviewed && (
           <>
             <p className="rewind-count" role="status" id="rewind-message-count">
