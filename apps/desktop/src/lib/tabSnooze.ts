@@ -15,6 +15,14 @@ export interface SnoozedTab extends ClosedReceipt {
   index: number;
 }
 
+/** Kept only while this window observes the original turn. Restarting or
+ * losing its owner leaves the ordinary saved one-hour return in effect. */
+export interface ReplySnooze {
+  tab: SnoozedTab;
+  workspace: string;
+  state: 'running' | 'input' | 'ready';
+}
+
 export function snoozeUntil(duration: SnoozeFor, now: number) {
   if (duration !== 'tomorrow') return now + duration * 60_000;
   // Local calendar arithmetic keeps 9 AM across daylight saving changes.
@@ -133,16 +141,45 @@ export function retainSnooze(s: Scope, tab: SnoozedTab, now: number): boolean {
     (!workspaceId || workspaceId === tab.workspaceId);
 }
 
+export function watchReplies(
+  s: Scope, previous: readonly ReplySnooze[], running: readonly string[],
+  waiting: ReadonlySet<string>, now: number,
+): readonly ReplySnooze[] {
+  const next: ReplySnooze[] = [];
+  for (const watch of previous) {
+    const { tab, workspace, state } = watch;
+    if (!s.preferences.snoozedTabs.includes(tab) || !retainSnooze(s, tab, now) ||
+        workspace !== s.board.workspacePath || closedOwner(s, tab.sessionId)?.workspace !== workspace) continue;
+    // An idle snapshot alone cannot prove which turn finished. Only a live
+    // terminal event or a verified request for input shortens a snooze.
+    const active = running.includes(tab.sessionId);
+    if (state === 'running' && !active) continue;
+    const status = state === 'ready' ? state : active && waiting.has(tab.sessionId)
+      ? 'input' : state === 'input' ? 'ready' : state;
+    next.push(status === state ? watch : { ...watch, state: status });
+  }
+  return next.length === previous.length && next.every((item, index) => item === previous[index]) ? previous : next;
+}
+
+export function finishReply(
+  previous: readonly ReplySnooze[], sessionId: string, workspace: string,
+): readonly ReplySnooze[] {
+  const matches = (row: ReplySnooze) => row.state !== 'ready' && row.tab.sessionId === sessionId &&
+    row.workspace === workspace;
+  return previous.some(matches) ? previous.map(row => matches(row) ? { ...row, state: 'ready' } : row) : previous;
+}
+
 /** Timed returns append without activating or running the LRU policy.
  * Undo restores the original slot. A full strip defers, never evicts. */
 export function reconcileSnoozes(
   s: Scope, owners: ReadonlyMap<string, VerifiedOwner>, now: number, chosen?: SnoozedTab,
+  ready?: ReadonlySet<SnoozedTab>, onlyReady = false,
 ) {
   const { openTabs, snoozedTabs } = s.preferences;
   const open = openTabs.slice();
   const waiting: SnoozedTab[] = [];
   for (const tab of snoozedTabs) {
-    if (chosen && chosen !== tab) { waiting.push(tab); continue; }
+    if ((chosen && chosen !== tab) || (onlyReady && !ready?.has(tab))) { waiting.push(tab); continue; }
     if (!retainSnooze(s, tab, now)) continue;
     const owner = owners.get(tab.sessionId);
     if (!owner || owner.createdAt !== tab.createdAt || owner.workspaceId !== tab.workspaceId) continue;
@@ -151,7 +188,7 @@ export function reconcileSnoozes(
     const listed = owner.workspace === s.board.workspacePath ? !!live :
       s.overview?.workspace_path === s.board.workspacePath &&
       s.overview.projects.some((project) => project.path === owner.workspace);
-    if (!listed || (!chosen && tab.wakeAt > now) || open.length >= HARD_MAX_OPEN_TABS) {
+    if (!listed || (!chosen && tab.wakeAt > now && !ready?.has(tab)) || open.length >= HARD_MAX_OPEN_TABS) {
       waiting.push(tab);
       continue;
     }

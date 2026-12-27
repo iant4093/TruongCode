@@ -669,6 +669,7 @@ pub struct ToolCard {
     // saved rows or let a replay authorize a matching late live event.
     saved_change: Option<Box<opencode_storage::repository::SavedChangeKey>>,
     patch_heading: Option<Box<diff::PatchHeading>>,
+    task_receipt: Option<Box<super::todos::Receipt>>,
     /// Whether the tool reported an error.
     pub is_error: bool,
     /// Whether the tool output was truncated by the runtime.
@@ -832,6 +833,22 @@ fn argument_label<'a>(
 }
 
 impl ToolCard {
+    pub(super) fn task_label(&self, state: &AppState, entry: usize, room: usize) -> Option<&str> {
+        let receipt = self.task_receipt.as_ref()?;
+        let owner = self.message_id?;
+        if self.name != "todowrite"
+            || self.status != ToolStatus::Completed
+            || self.is_error
+            || self.truncated
+            || owner.is_nil()
+            || !state.bookmark_rows_valid
+            || state.paired_outputs.get(&entry) != Some(&owner)
+        {
+            return None;
+        }
+        receipt.label(state, room)
+    }
+
     pub(super) fn patch_labels(&self, state: &AppState, entry: usize) -> Option<(&[String], &str)> {
         let heading = self.patch_heading.as_deref()?;
         if state.quiet_mini()
@@ -895,6 +912,7 @@ impl ToolCard {
             diff_origin: None,
             saved_change: None,
             patch_heading: None,
+            task_receipt: None,
             is_error: false,
             truncated: false,
             images: Vec::new(),
@@ -3531,7 +3549,7 @@ impl AppState {
             .iter()
             .map(|key| (key.call(), key))
             .collect::<HashMap<_, _>>();
-        for message in messages {
+        for (position, message) in messages.iter().enumerate() {
             let owned = self.session_id == Some(message.session_id);
             let first_seen = owned && self.restored_rows.insert(message.id);
             self.bookmark_rows_valid &= first_seen && !message.id.is_nil();
@@ -3548,18 +3566,20 @@ impl AppState {
             // with leading results. Its first new prompt or reply ends it.
             let mut leading = matches!(message.role, Role::User | Role::Assistant);
             let mut has_result = false;
-            // Only restore child status from unique, native call/result
+            // Only restore child status and task counts from unique, native call/result
             // pairs. Legacy inline, ambiguous and partial rows retain the
             // invocation status without inventing a process outcome.
             let mut identifiers = HashMap::new();
-            let has_shell = |part: &MessagePart| {
+            let has_receipt = |part: &MessagePart| {
                 matches!(
                     part,
                     MessagePart::ToolCall { name, .. }
                         | MessagePart::ToolResult { name, exit_code: Some(_), .. } if name == "bash"
-                )
+                ) || matches!(part,
+                    MessagePart::ToolCall { name, .. } | MessagePart::ToolResult { name, .. }
+                    if name == "todowrite")
             };
-            if first_seen && !message.id.is_nil() && message.parts.iter().any(has_shell) {
+            if first_seen && !message.id.is_nil() && message.parts.iter().any(has_receipt) {
                 for part in &message.parts {
                     if let MessagePart::ToolCall { call_id, .. }
                     | MessagePart::ToolResult { call_id, .. } = part
@@ -3705,7 +3725,8 @@ impl AppState {
                             exit_code,
                             truncated,
                             images,
-                            ..
+                            documents,
+                            recordings,
                         },
                     ) => {
                         has_result = true;
@@ -3740,13 +3761,49 @@ impl AppState {
                         } else {
                             continue;
                         };
+                        let paired = message.role == Role::Tool
+                            && slot.is_some_and(|(_, _, _, unique)| unique)
+                            && identifiers.get(call_id.as_str()) == Some(&true);
+                        // A native write has one immediately adjacent result batch.
+                        // Neither the latest plan nor the tool's raw reply is evidence
+                        // of how many tasks were in this particular call.
+                        let task_receipt = if name == "todowrite"
+                            && paired
+                            && status == ToolStatus::Completed
+                            && !*truncated
+                            && images.is_empty()
+                            && documents.is_empty()
+                            && recordings.is_empty()
+                            && exit_code.is_none()
+                            && messages
+                                .get(position + 1)
+                                .is_none_or(|next| next.role != Role::Tool)
+                        {
+                            slot.and_then(|(_, _, arguments, _)| {
+                                let before = messages.get(position.checked_sub(1)?)?;
+                                let TranscriptEntry::Tool(card) = self.transcript.get(index)?
+                                else {
+                                    return None;
+                                };
+                                if before.role != Role::Assistant
+                                    || card.message_id != Some(before.id)
+                                {
+                                    return None;
+                                }
+                                super::todos::Receipt::capture(
+                                    self,
+                                    message.session_id,
+                                    call_id,
+                                    arguments,
+                                )
+                            })
+                        } else {
+                            None
+                        };
                         if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
                             card.finish(output, status, *truncated, images, None, elapsed);
-                            if let Some(code) = exit_code.filter(|_| {
-                                message.role == Role::Tool
-                                    && slot.is_some_and(|(_, _, _, unique)| unique)
-                                    && identifiers.get(call_id.as_str()) == Some(&true)
-                            }) {
+                            card.task_receipt = task_receipt;
+                            if let Some(code) = exit_code.filter(|_| paired) {
                                 card.process_result(code);
                             }
                             if first_seen {
@@ -4014,6 +4071,31 @@ impl AppState {
                 });
                 card.message_id = Some(*message_id);
                 card.started_at = Some(Instant::now());
+                if name == "todowrite" && !message_id.is_nil() {
+                    // Keep counts pending until an exact successful completion.
+                    // Reusing a call ID within one batch invalidates both candidates.
+                    let first = self.first_live_tool.unwrap_or(self.transcript.len());
+                    if let Some(other) =
+                        self.transcript
+                            .iter_mut()
+                            .skip(first)
+                            .rev()
+                            .find_map(|entry| match entry {
+                                TranscriptEntry::Tool(other)
+                                    if other.message_id == Some(*message_id)
+                                        && other.call_id == *call_id =>
+                                {
+                                    Some(other)
+                                }
+                                _ => None,
+                            })
+                    {
+                        other.task_receipt = None;
+                    } else {
+                        card.task_receipt =
+                            super::todos::Receipt::capture(self, *session_id, call_id, arguments);
+                    }
+                }
                 card.diff_origin = diff::Origin::start(self, *session_id, name);
                 self.begin_file_report(&card, guard);
                 // Progress carries no assistant ID. A second outstanding call
@@ -4101,6 +4183,20 @@ impl AppState {
                     })
                 });
                 if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
+                    if card.task_receipt.is_some()
+                        && (card.status != ToolStatus::Running
+                            || card.started_at.is_none()
+                            || card.message_id != Some(*message_id)
+                            || name != "todowrite"
+                            || *is_error
+                            || *cancelled
+                            || *truncated
+                            || exit_code.is_some()
+                            || !images.is_empty()
+                            || diff.is_some())
+                    {
+                        card.task_receipt = None;
+                    }
                     if card.message_id != Some(*message_id)
                         || card.name != *name
                         || card.started_at.is_none()

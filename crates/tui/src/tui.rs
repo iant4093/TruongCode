@@ -183,6 +183,8 @@ pub struct TuiOptions {
     pub(crate) mini_scrollback: bool,
     /// Explicit command-line permission for a Mini scrollback banner.
     pub(crate) mini_splash: bool,
+    /// Launch-only permission for a resume hint after leaving a private screen.
+    pub(crate) resume_hint: bool,
     /// Show settled assistant answers without intermediate model steps.
     pub(crate) mini_quiet: bool,
     /// Explicit launch choice, never inferred from a project or a stored preference.
@@ -208,6 +210,7 @@ impl TuiOptions {
             mini_replay: None,
             mini_scrollback: false,
             mini_splash: false,
+            resume_hint: false,
             mini_quiet: false,
             kitty_graphics: false,
             colors: theme::colors::LaunchColors::detect(),

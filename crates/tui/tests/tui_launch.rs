@@ -64,6 +64,176 @@ fn startup_options_do_not_consume_subcommands_or_enable_approval() {
     assert!(matches!(parsed.command,Some(Command::Run(options)) if options.yes));
 }
 
+fn launch_command(root: &std::path::Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_opencode-rs"));
+    cmd.env("HOME", root)
+        .env("USERPROFILE", root)
+        .env("XDG_CONFIG_HOME", root.join("cfg"))
+        .env("APPDATA", root.join("cfg"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("LOCALAPPDATA", root.join("data"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env_remove("OPENCODE_RS_MODELS")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY");
+    cmd
+}
+
+fn selection_error(root: &std::path::Path, args: &[&str], code: i32) -> String {
+    let output = launch_command(root)
+        .current_dir(root)
+        .args(args)
+        .args(["-p", "PRIVATE_DRAFT"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(code), "{args:?} {output:?}");
+    assert!(output.stdout.is_empty(), "{args:?} {output:?}");
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        !text.contains("PRIVATE_DRAFT") && !text.contains('\x1b'),
+        "{text}"
+    );
+    text
+}
+
+#[test]
+fn missing_interactive_sessions_fail_before_startup_and_only_log_when_requested() {
+    let lab = tempdir().unwrap();
+    let root = lab.path();
+    std::fs::write(root.join("opencode.toml"), "invalid = [").unwrap();
+    let missing = uuid::Uuid::new_v4().to_string();
+    for args in [
+        &["--session", &missing][..],
+        &["tui", "-s", &missing, "--fork"],
+        &["mini", "--session", &missing],
+        &["-s", &missing, "--agent", "missing-agent"],
+    ] {
+        let error = selection_error(root, args, 1);
+        assert!(
+            error.contains("was not found") && error.contains(&missing),
+            "{error}"
+        );
+        assert!(!error.contains("missing-agent"));
+    }
+    for args in [
+        &["-c"][..],
+        &["tui", "--continue", "--fork"],
+        &["mini", "-c", "--fork"],
+    ] {
+        let error = selection_error(root, args, 1);
+        assert!(error.contains("no sessions to continue"), "{error}");
+    }
+    for name in ["data", "state", "cfg"] {
+        assert!(!root.join(name).exists(), "{name}");
+    }
+    let error = selection_error(root, &["--session", &missing, "--log-level", "debug"], 1);
+    assert!(error.contains("was not found"), "{error}");
+    let log = std::fs::read_to_string(root.join("state/opencode-rs/debug.log")).unwrap();
+    assert!(log.contains("Local CLI diagnostics enabled") && !log.contains("PRIVATE_DRAFT"));
+    assert!(!root.join("data").exists());
+}
+
+#[test]
+fn malformed_interactive_session_ids_keep_usage_errors_without_startup() {
+    let lab = tempdir().unwrap();
+    let root = lab.path();
+    for args in [
+        &["-s", "bad_id"][..],
+        &["tui", "--session", "bad_id", "--log-level", "debug"],
+        &["mini", "-s", "bad_id"],
+    ] {
+        let error = selection_error(root, args, 2);
+        assert!(
+            error.contains("invalid value") && error.contains("bad_id"),
+            "{error}"
+        );
+        assert!(
+            error.contains("--session") && error.contains("UUID"),
+            "{error}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
+fn interactive_selection_preserves_damaged_or_detached_history_on_lookup_failure() {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let lab = tempdir().unwrap();
+        let root = lab.path();
+        let paths = ConfigPaths::from_roots(
+            root.join("cfg"),
+            root.join("data"),
+            canonicalize_workspace(root).unwrap(),
+        );
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let broken = paths.data_dir.join(format!("opencode.db{suffix}"));
+        std::fs::write(&broken, "PRIVATE_HISTORY").unwrap();
+        let missing = uuid::Uuid::new_v4().to_string();
+        for args in [
+            &["--session", &missing][..],
+            &["tui", "-c"],
+            &["mini", "-s", &missing, "--agent", "missing-agent"],
+        ] {
+            let detail = selection_error(root, args, 1);
+            assert!(
+                detail.contains("Cannot open local session history"),
+                "{detail}"
+            );
+            assert!(
+                !detail.contains("PRIVATE_HISTORY") && !detail.contains(&*root.to_string_lossy())
+            );
+            assert_eq!(std::fs::read(&broken).unwrap(), b"PRIVATE_HISTORY");
+            assert_eq!(std::fs::read_dir(&paths.data_dir).unwrap().count(), 1);
+            assert!(!root.join("state").exists());
+        }
+    }
+}
+
+#[test]
+fn corrupt_interactive_selection_never_prints_the_stored_value_or_becomes_a_draft() {
+    let lab = tempdir().unwrap();
+    let root = lab.path();
+    let paths = ConfigPaths::from_roots(
+        root.join("cfg"),
+        root.join("data"),
+        canonicalize_workspace(root).unwrap(),
+    );
+    let path = database_path(&paths);
+    let repo = SqliteRepository::open(&path).unwrap();
+    let id = repo
+        .create_session(&NewSession::new(
+            normalize_path(&paths.workspace_root),
+            "test",
+        ))
+        .unwrap()
+        .id
+        .to_string();
+    drop(repo);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        conn.execute("UPDATE sessions SET mode='PRIVATE_MODE'", [])
+            .unwrap(),
+        1
+    );
+    for args in [
+        &["--session", &id][..],
+        &["tui", "--continue"],
+        &["mini", "-s", &id, "--fork"],
+    ] {
+        let detail = selection_error(root, args, 1);
+        assert!(
+            detail.contains("Cannot open local session history"),
+            "{detail}"
+        );
+        assert!(!detail.contains("PRIVATE_MODE") && !detail.contains("no sessions to continue"));
+    }
+    assert!(!root.join("state").exists());
+    let mode: String = conn
+        .query_row("SELECT mode FROM sessions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "PRIVATE_MODE");
+}
+
 #[test]
 fn redirected_empty_continue_remains_a_preflight_error_without_creating_a_draft() {
     let lab = tempdir().unwrap();
@@ -83,17 +253,10 @@ fn redirected_empty_continue_remains_a_preflight_error_without_creating_a_draft(
         vec!["mini", "--continue"],
         vec!["--continue", "--fork"],
     ] {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+        let output = launch_command(root)
             .current_dir(&dir)
             .args(args)
             .args(["-p", "PRIVATE_DRAFT"])
-            .env("HOME", root)
-            .env("USERPROFILE", root)
-            .env("XDG_CONFIG_HOME", root.join("cfg"))
-            .env("APPDATA", root.join("cfg"))
-            .env("XDG_DATA_HOME", root.join("data"))
-            .env("LOCALAPPDATA", root.join("data"))
-            .env("XDG_STATE_HOME", root.join("state"))
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -103,6 +266,7 @@ fn redirected_empty_continue_remains_a_preflight_error_without_creating_a_draft(
         assert!(!error.contains("PRIVATE_DRAFT"));
     }
     assert!(db.list_sessions().unwrap().is_empty());
+    assert!(!root.join("state").exists());
 }
 
 #[test]
@@ -137,27 +301,32 @@ fn interactive_rejects_foreign_and_worker_sessions_before_loading_project_config
             "top-level session",
         ),
         (vec!["-c".to_string()], "archived"),
+        (
+            vec!["-s".to_string(), uuid::Uuid::new_v4().to_string()],
+            "was not found",
+        ),
+        // A specific archived chat is still a valid selection. With
+        // redirected output it reaches the terminal check, never the fork.
+        (
+            vec!["--session".to_string(), parent.id.to_string()],
+            "requires a terminal",
+        ),
     ] {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+        let output = launch_command(root)
             .current_dir(root)
             .arg(&dir)
             .args(selection)
             .arg("--fork")
-            .env("HOME", root)
-            .env("USERPROFILE", root)
-            .env("XDG_CONFIG_HOME", root.join("cfg"))
-            .env("APPDATA", root.join("cfg"))
-            .env("XDG_DATA_HOME", root.join("data"))
-            .env("LOCALAPPDATA", root.join("data"))
-            .env("XDG_STATE_HOME", root.join("state"))
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains(reason),
             "{output:?}"
         );
     }
+    assert!(!root.join("state").exists());
     assert_eq!(db.list_sessions().unwrap().len(), 3);
 }
 

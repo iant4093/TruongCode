@@ -190,6 +190,257 @@ fn pair(session: Uuid, label: &str, error: bool) -> [Message; 2] {
     ]
 }
 
+fn receipt_args() -> Value {
+    json!({"todos":[
+        row("PRIVATE_DONE", TodoStatus::Completed),
+        row("PRIVATE_ACTIVE", TodoStatus::InProgress),
+        {"status":"pending","content":"PRIVATE_PENDING"},
+        row("PRIVATE_CANCELLED", TodoStatus::Cancelled),
+    ]})
+}
+
+fn receipt_screen(host: &Host, width: usize) -> String {
+    let (rows, _) =
+        render::transcript_lines(&host.state, width, &crate::tui::theme::Theme::default());
+    rows.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn task_receipt_counts_belong_to_each_confirmed_write_even_when_results_arrive_out_of_order()
+{
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let session = host.runtime.repository.get_session(id).unwrap().unwrap();
+    let history = [
+        Message::new(
+            id,
+            Role::Assistant,
+            vec![
+                MessagePart::tool_call("a", "todowrite", receipt_args()),
+                MessagePart::tool_call("b", "todowrite", json!({"todos":[]})),
+            ],
+            1,
+        ),
+        Message::new(
+            id,
+            Role::Tool,
+            vec![
+                MessagePart::tool_result("b", "todowrite", "PRIVATE_B", false, false),
+                MessagePart::tool_result("a", "todowrite", "PRIVATE_A", false, false),
+            ],
+            2,
+        ),
+    ];
+    for mini in [false, true] {
+        host.state.mini_replay = mini.then_some(4);
+        host.activate_session(session.clone(), &history).await;
+        let full = receipt_screen(&host, 112);
+        let first = "1/4 done, 1 active, 1 pending, 1 cancelled";
+        let rows: Vec<_> = full
+            .lines()
+            .filter(|line| line.contains("todowrite"))
+            .collect();
+        assert_eq!(rows.len(), 2, "{full}");
+        assert!(
+            rows[0].contains(first) && rows[1].contains("0 tasks"),
+            "{full}"
+        );
+        assert!(!full.contains("PRIVATE") && !full.contains("server-id"));
+        assert!(host.state.current_todos().is_empty());
+        for width in 27..87 {
+            let screen = receipt_screen(&host, width);
+            let line = screen
+                .lines()
+                .find(|line| line.contains("todowrite"))
+                .unwrap();
+            assert!(line.chars().count() <= width, "{width} · {line}");
+            assert!(!line.contains("1/") || line.contains("1/4 done"));
+            assert!(!line.contains("active") || line.contains(first));
+        }
+        let narrow = receipt_screen(&host, 41);
+        assert!(
+            narrow.contains("1/4 done") && !narrow.contains("1 active"),
+            "{narrow}"
+        );
+        host.state.view.hide_tool_details = true;
+        let hidden = receipt_screen(&host, 112);
+        assert!(!hidden.contains("1/4") && !hidden.contains("0 tasks"));
+        host.state.view.hide_tool_details = false;
+        if mini {
+            host.state.mini_quiet = true;
+            host.state.selected_tool = Some(0);
+            assert!(!receipt_screen(&host, 112).contains("1/4"));
+            host.state.mini_quiet = false;
+        }
+        host.state.workspace_root.push("elsewhere");
+        assert!(!receipt_screen(&host, 112).contains("1/4"));
+        host.state.workspace_root.pop();
+        host.state.paired_outputs.clear();
+        assert!(!receipt_screen(&host, 112).contains("1/4"));
+    }
+    host.state.mini_replay = Some(0);
+    host.activate_session(session.clone(), &history).await;
+    assert!(!receipt_screen(&host, 112).contains("1/4"));
+    let mut foreign = session;
+    foreign.workspace_path = "somewhere-else".into();
+    host.state.mini_replay = None;
+    host.state.begin_session(&foreign, &history);
+    assert!(!receipt_screen(&host, 112).contains("1/4"));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn task_receipt_never_comes_from_ambiguous_partial_or_non_native_results() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let session = host.runtime.repository.get_session(id).unwrap().unwrap();
+    for case in [
+        "verified",
+        "legacy",
+        "duplicate call",
+        "duplicate result",
+        "extra batch",
+        "unknown",
+        "cancelled",
+        "failed",
+        "wrong tool",
+        "truncated",
+        "malformed",
+        "oversize",
+        "foreign",
+        "repeated task id",
+        "nil message",
+        "extra media",
+        "process",
+        "different receipt owner",
+    ] {
+        let mut history = Vec::from(pair(id, "PRIVATE_ROW", case == "failed"));
+        let mut args = receipt_args();
+        match case {
+            "malformed" => args["todos"][2]["status"] = json!("finished"),
+            "oversize" => args["todos"][0]["content"] = json!("X".repeat(1025)),
+            "repeated task id" => args["todos"][1]["id"] = args["todos"][0]["id"].clone(),
+            _ => {}
+        }
+        let call = MessagePart::tool_call("a", "todowrite", args);
+        history[0].parts[0] = call.clone();
+        let result = history[1].parts[0].clone();
+        match case {
+            "legacy" => history[1].role = Role::User,
+            "duplicate call" => history[0].parts.push(call),
+            "duplicate result" => history[1].parts.push(result),
+            "extra batch" => history.push(Message::new(id, Role::Tool, vec![result], 3)),
+            "unknown" => history.truncate(1),
+            "cancelled" => {
+                history[1].parts[0] =
+                    MessagePart::cancelled_tool_result("a", "todowrite", "PRIVATE_RESULT")
+            }
+            "wrong tool" => {
+                history[1].parts[0] =
+                    MessagePart::tool_result("a", "read", "PRIVATE_RESULT", false, false)
+            }
+            "truncated" => {
+                history[1].parts[0] =
+                    MessagePart::tool_result("a", "todowrite", "PRIVATE_RESULT", false, true)
+            }
+            "foreign" => history[1].session_id = Uuid::new_v4(),
+            "nil message" => history[0].id = Uuid::nil(),
+            "different receipt owner" => history[1].id = history[0].id,
+            "extra media" | "process" => {
+                let MessagePart::ToolResult {
+                    images, exit_code, ..
+                } = &mut history[1].parts[0]
+                else {
+                    panic!()
+                };
+                if case == "process" {
+                    *exit_code = Some(0);
+                } else {
+                    images.push(opencode_core::ToolResultImage {
+                        media_type: "image/png".into(),
+                        data: "AA==".into(),
+                        name: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+        host.activate_session(session.clone(), &history).await;
+        let text = receipt_screen(&host, 112);
+        assert_eq!(
+            text.contains("1/4 done"),
+            case == "verified",
+            "{case} {text}"
+        );
+        assert!(
+            !text.contains("PRIVATE") && !text.contains("server-id"),
+            "{case} {text}"
+        );
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn task_receipt_live_pair_never_borrows_the_current_plan_or_replays_a_completion() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session_id = host.session_id;
+    let message_id = Uuid::new_v4();
+    let started = AgentEvent::ToolCallStarted {
+        session_id,
+        message_id,
+        call_id: "task".into(),
+        name: "todowrite".into(),
+        arguments: receipt_args(),
+    };
+    let completed = AgentEvent::ToolCallCompleted {
+        session_id,
+        message_id,
+        call_id: "task".into(),
+        name: "todowrite".into(),
+        output: "PRIVATE_RESULT".into(),
+        is_error: false,
+        cancelled: false,
+        exit_code: None,
+        truncated: false,
+        diff: None,
+        images: vec![],
+    };
+    host.state.busy = true;
+    host.handle_agent_event(started.clone());
+    update(&mut host, vec![row("OTHER_PLAN", TodoStatus::Completed)]);
+    assert!(!receipt_screen(&host, 112).contains("1/4 done"));
+    host.handle_agent_event(completed.clone());
+    let text = receipt_screen(&host, 112);
+    assert!(
+        text.contains("1/4 done") && !text.contains("1/1 done"),
+        "{text}"
+    );
+    assert!(!text.contains("PRIVATE") && !text.contains("OTHER_PLAN"));
+    assert!(host.state.tool_card(0).unwrap().arguments.is_null());
+    assert_eq!(
+        host.state.tool_card(0).unwrap().output,
+        "Task list updated."
+    );
+    host.handle_agent_event(completed.clone());
+    assert!(!receipt_screen(&host, 112).contains("1/4 done"));
+    host.handle_agent_event(started);
+    host.handle_agent_event(completed);
+    assert!(!receipt_screen(&host, 112).contains("1/4 done"));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
 #[tokio::test]
 async fn todos_restore_only_the_last_paired_success_inside_visible_history() {
     let endpoint = MockAnthropic::start().await;

@@ -1979,6 +1979,142 @@ mod pending_steers {
         endpoint.shutdown();
     }
 
+    fn paint_restored(host: &mut Host, width: u16, height: u16) {
+        let text = display(host, width, height);
+        assert!(text.contains("review before sending"), "{text}");
+        assert!(text.contains("restored text"), "{text}");
+        host.review_screen
+            .painted(ratatui::layout::Size::new(width, height), &host.state);
+    }
+
+    #[tokio::test]
+    async fn restored_steer_accepts_one_fresh_key_after_the_exact_painted_resize() {
+        for mini in [false, true] {
+            let (_fixture, mut host, endpoint, release) = held_turn().await;
+            host.state.mini_replay = mini.then_some(1);
+            direct(&mut host, "restored text").await;
+            open(&mut host).await;
+            press(&mut host, ctrl('u')).await;
+            press(&mut host, ctrl('s')).await;
+            assert_eq!(host.runner.pending_steers(), 0);
+            assert!(host.awaiting_confirmation_frame());
+            paint_restored(&mut host, 112, 31);
+            // The spinner redraw sees the changed dimensions before
+            // the input reader reports the corresponding resize.
+            paint_restored(&mut host, 108, 32);
+            paint_restored(&mut host, 108, 32);
+            let size = ratatui::layout::Size::new(108, 32);
+            host.review_screen.verify(size, &mut host.state);
+            host.handle_terminal_event(Event::Resize(108, 32)).await;
+            assert!(host.review_screen.reflow.is_none());
+            assert!(!host.awaiting_confirmation_frame());
+            host.review_screen.verify(size, &mut host.state);
+            press(&mut host, ctrl('s')).await;
+            assert_eq!(host.runner.pending_steers(), 1);
+            assert!(host.state.composer.is_empty());
+            assert!(open(&mut host).await.contains("restored text"));
+            press(&mut host, ctrl('q')).await;
+            assert_eq!(host.runner.pending_steers(), 0);
+            release.send(()).unwrap();
+            next_turn(&mut host).await;
+            assert_eq!(endpoint.turn_requests().len(), 1);
+            assert_eq!(
+                host.state.queued().unwrap().front().unwrap(),
+                "restored text"
+            );
+            endpoint.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_steer_disarms_before_repaint_and_on_stale_or_duplicate_resize() {
+        use ratatui::layout::Size;
+        for case in [
+            "before redraw",
+            "same size",
+            "duplicate",
+            "wrong size",
+            "physical resize",
+            "cursor",
+            "same text",
+            "another epoch",
+            "intervening key",
+            "focus lost",
+            "delivery state",
+        ] {
+            let (_fixture, mut host, endpoint, release) = held_turn().await;
+            direct(&mut host, "restored text").await;
+            open(&mut host).await;
+            press(&mut host, ctrl('u')).await;
+            if case != "same size" {
+                paint_restored(&mut host, 112, 31);
+            }
+            if case != "before redraw" {
+                paint_restored(&mut host, 108, 32);
+            }
+            let event = Event::Resize(108, 32);
+            match case {
+                "before redraw" => host
+                    .review_screen
+                    .verify(Size::new(108, 32), &mut host.state),
+                "wrong size" => {
+                    host.handle_terminal_event(Event::Resize(107, 32)).await;
+                }
+                "physical resize" => host.review_screen.verify(Size::new(20, 4), &mut host.state),
+                _ => {
+                    match case {
+                        "same size" => {}
+                        "duplicate" => {
+                            host.handle_terminal_event(event.clone()).await;
+                            assert!(host.state.restored_review().unwrap().painted);
+                        }
+                        "cursor" => host.state.composer.move_left(),
+                        "same text" => {
+                            let restored = host.state.composer.restored_steer;
+                            host.state.composer.set_text("restored text");
+                            host.state.composer.restored_steer = restored;
+                        }
+                        "another epoch" => {
+                            host.state.transcript_epoch =
+                                host.state.transcript_epoch.wrapping_add(1)
+                        }
+                        "intervening key" => {
+                            host.review_screen
+                                .acknowledged(&Event::Key(ctrl('s')), &host.state);
+                        }
+                        "focus lost" => {
+                            host.handle_terminal_event(Event::FocusLost).await;
+                        }
+                        "delivery state" => {
+                            host.state
+                                .composer
+                                .restored_steer
+                                .as_mut()
+                                .unwrap()
+                                .uncertain = true
+                        }
+                        _ => unreachable!(),
+                    }
+                    host.handle_terminal_event(event).await;
+                }
+            }
+            assert!(
+                !host.state.composer.restored_steer.unwrap().painted,
+                "{case}"
+            );
+            for key in [ctrl('s'), ctrl('q'), plain(KeyCode::Enter)] {
+                press(&mut host, key).await;
+            }
+            assert_eq!(host.state.composer.text(), "restored text", "{case}");
+            assert_eq!(host.runner.pending_steers(), 0, "{case}");
+            assert!(host.state.queued().is_none(), "{case}");
+            release.send(()).unwrap();
+            next_turn(&mut host).await;
+            assert_eq!(endpoint.turn_requests().len(), 1, "{case}");
+            endpoint.shutdown();
+        }
+    }
+
     #[tokio::test]
     async fn a_withdrawn_queue_receipt_stays_in_its_original_paused_slot() {
         let (_fixture, mut host, endpoint, release) = held_turn().await;

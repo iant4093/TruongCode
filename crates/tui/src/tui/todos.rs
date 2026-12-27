@@ -38,6 +38,77 @@ pub(super) fn display_summary(raw: &str) -> String {
     raw.to_owned()
 }
 
+/// A task write describes the list at that point in the conversation.
+/// Keep only generated counts. The checked task view owns the current
+/// labels and can change independently of this historical receipt.
+#[derive(Clone, PartialEq)]
+pub(super) struct Receipt {
+    session: Uuid,
+    workspace: PathBuf,
+    summary: Box<str>,
+    short: usize,
+}
+
+impl Receipt {
+    pub(super) fn capture(
+        state: &AppState,
+        session: Uuid,
+        call: &str,
+        args: &Value,
+    ) -> Option<Box<Self>> {
+        if state.session_id != Some(session)
+            || session.is_nil()
+            || state.worker_parent.is_some()
+            || call.len() > opencode_core::agent::MAX_TOOL_IDENTITY_BYTES
+            || call.trim().is_empty()
+        {
+            return None;
+        }
+        let tasks = opencode_core::agent::parse_todo_list(args).ok()?;
+        let counts = super::sidebar::TaskCounts::from_list(&tasks);
+        let mut summary = if tasks.is_empty() {
+            "0 tasks".to_owned()
+        } else {
+            format!("{}/{} done", counts.completed, tasks.len())
+        };
+        let short = summary.len();
+        for (number, label) in [
+            (counts.active, "active"),
+            (counts.pending, "pending"),
+            (counts.cancelled, "cancelled"),
+        ] {
+            if number > 0 {
+                summary.push_str(&format!(", {number} {label}"));
+            }
+        }
+        Some(Box::new(Self {
+            session,
+            workspace: state.workspace_root.clone(),
+            summary: summary.into_boxed_str(),
+            short,
+        }))
+    }
+
+    pub(super) fn label(&self, state: &AppState, room: usize) -> Option<&str> {
+        if state.session_id != Some(self.session)
+            || state.workspace_root != self.workspace
+            || state.tabs.find(self.session).is_none()
+            || state.worker_parent.is_some()
+            || state.view.hide_tool_details
+            || state.quiet_mini()
+            || room < self.short
+        {
+            return None;
+        }
+        // ASCII only. Never split a number or imply omitted statuses are zero.
+        if self.summary.len() <= room {
+            Some(&self.summary)
+        } else {
+            self.summary.get(..self.short)
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Scope {
     session: Uuid,

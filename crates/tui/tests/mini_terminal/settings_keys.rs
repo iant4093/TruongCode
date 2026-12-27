@@ -438,6 +438,59 @@ fn message_action_id_jumps_to_the_last_question_and_adjacent_answers_in_both_lay
 }
 
 #[test]
+fn inspection_shortcut_for_latest_matches_the_remapped_keyboard_action_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (mut command, session) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let profile = r#"{"keybinds":{"session.last":"f5"}}"#;
+        fs::write(&keys, profile).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            r#"{"mouse_capture":false}"#,
+        )
+        .unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let at = db.get_session(session).unwrap().unwrap().created_at + 20;
+        db.append_message(&Message::text(
+            session,
+            Role::Assistant,
+            format!("SCROLL_START\n\n{}SCROLL_END", "scroll body\n\n".repeat(45)),
+            at,
+        ))
+        .unwrap();
+        let old = db.load_messages(session).unwrap();
+        command.args(["-s", &session.to_string()]);
+        let mut term = Pty::attach(command, false);
+        let mut page = WorkbenchScreen::new();
+        page.check(&mut term, &["SCROLL_END"], &["F5 latest", "SCROLL_START"]);
+        term.send(b"hold draft\x1b[5~");
+        page.check(
+            &mut term,
+            &["hold draft", "F5 latest"],
+            &["SCROLL_END", "Ctrl+End latest", "Jump to latest"],
+        );
+        term.send(b"\x1b[15~");
+        page.check(
+            &mut term,
+            &["SCROLL_END", "hold draft"],
+            &["F5 latest", "SCROLL_START"],
+        );
+        term.shutdown();
+        assert_eq!(db.load_messages(session).unwrap(), old);
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        let primary = Pty::primary(&term.bytes);
+        for private in ["SCROLL_", "hold draft", "F5 latest"] {
+            assert!(!primary.contains(private));
+        }
+    }
+}
+
+#[test]
 fn motion_action_id_and_shortcut_navigate_the_private_transcript_in_both_layouts() {
     for mode in ["tui", "mini"] {
         let root = tempfile::tempdir().unwrap();

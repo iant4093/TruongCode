@@ -156,6 +156,172 @@ fn screen() -> WorkbenchScreen {
 }
 
 #[test]
+fn inspection_shortcut_reaches_recorded_output_via_commands_when_click_and_leader_are_off() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (mut command, session) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let profile = r#"{"keybinds":{"leader":false,"session.tool.details":"f6"}}"#;
+        fs::write(&keys, profile).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            r#"{"mouse_capture":false}"#,
+        )
+        .unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let at = db.get_session(session).unwrap().unwrap().created_at + 100;
+        for (time, role, part) in [
+            (
+                at,
+                Role::Assistant,
+                MessagePart::tool_call(
+                    "one",
+                    "bash",
+                    json!({"command":"printf PRIVATE > never.txt"}),
+                ),
+            ),
+            (
+                at + 2,
+                Role::Tool,
+                MessagePart::tool_result(
+                    "one",
+                    "bash",
+                    format!("ORIGINAL_TOP\n{}ORIGINAL_END", "reviewed row\n".repeat(52)),
+                    true,
+                    false,
+                ),
+            ),
+        ] {
+            db.append_message(&Message::new(session, role, vec![part], time))
+                .unwrap();
+        }
+        let before = db.load_messages(session).unwrap();
+        command.args(["-s", &session.to_string()]);
+        let mut term = Pty::attach_at_width(command, false, 70);
+        let mut page = screen();
+        let label = "Ctrl+P inspect tool";
+        page.check(
+            &mut term,
+            &[label, "reviewed row"],
+            &["ORIGINAL_TOP", "ORIGINAL_END", "Click inspect", "Ctrl+X O"],
+        );
+        term.send(b"my draft\x1b[17~");
+        page.check(
+            &mut term,
+            &["my draft", "details hidden", "F6"],
+            &["F7", "reviewed row", label],
+        );
+        term.send(b"\x1b[17~");
+        page.check(
+            &mut term,
+            &[label, "reviewed row", "my draft"],
+            &["details hidden"],
+        );
+        term.send(b"\x10inspect tool");
+        page.check(
+            &mut term,
+            &["Commands", "inspect tool▌", "Inspect tool output"],
+            &["Ctrl+X O"],
+        );
+        term.send(b"\r");
+        page.check(
+            &mut term,
+            &["Tool output", "ORIGINAL_TOP"],
+            &["Commands", "ORIGINAL_END"],
+        );
+        term.send(b"\x1b[F");
+        page.wait(&mut term, &["ORIGINAL_END"]);
+        term.send(b"\x1b");
+        page.check(
+            &mut term,
+            &[label, "my draft"],
+            &["ORIGINAL_TOP", "ORIGINAL_END"],
+        );
+        term.shutdown();
+        assert_eq!(db.load_messages(session).unwrap(), before);
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        assert!(!paths.workspace_root.join("never.txt").exists());
+        let primary = Pty::primary(&term.bytes);
+        for private in ["ORIGINAL_", "reviewed row", "my draft", "inspect tool"] {
+            assert!(!primary.contains(private));
+        }
+    }
+}
+
+#[test]
+fn task_receipt_projects_only_the_confirmed_counts_and_keeps_private_output_out_of_scrollback() {
+    let summary = "1/4 done, 1 active, 1 pending, 1 cancelled";
+    for args in [
+        &["tui"][..],
+        &["mini", "--mono"][..],
+        &["mini", "--quiet"][..],
+        &["mini", "--scrollback"][..],
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut command, session) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let at = db.get_session(session).unwrap().unwrap().created_at + 200;
+        let rows = ["completed","in_progress","pending","cancelled"].into_iter().enumerate().map(
+            |(n,status)| json!({"id":format!("PRIVATE_ID_{n}"),"content":format!("PRIVATE_LABEL_{n}"),"status":status})
+        ).collect::<Vec<_>>();
+        for (time, role, part) in [
+            (
+                at,
+                Role::Assistant,
+                MessagePart::tool_call("plan", "todowrite", json!({"todos":rows})),
+            ),
+            (
+                at + 1,
+                Role::Tool,
+                MessagePart::tool_result("plan", "todowrite", "PRIVATE_RESULT", false, false),
+            ),
+            (
+                at + 2,
+                Role::Assistant,
+                MessagePart::text("CHECKLIST_REPLY"),
+            ),
+        ] {
+            db.append_message(&Message::new(session, role, vec![part], time))
+                .unwrap();
+        }
+        let saved = db.load_messages(session).unwrap();
+        command.args(["-s", &session.to_string()]);
+        let mut term = Pty::attach(command, false);
+        if args.contains(&"--scrollback") {
+            term.wait("CHECKLIST_REPLY");
+            term.wait("Scrollback on");
+        } else {
+            let mut page = WorkbenchScreen::new();
+            if args.contains(&"--quiet") {
+                page.check(&mut term, &["CHECKLIST_REPLY"], &["todowrite", summary]);
+            } else {
+                page.wait(&mut term, &["CHECKLIST_REPLY", "todowrite", summary]);
+                term.send(b"keep notes\x1b[18~");
+                page.check(&mut term, &["keep notes", "details hidden"], &[summary]);
+                term.send(b"\x1b[18~");
+                page.check(&mut term, &["keep notes", summary], &["details hidden"]);
+            }
+        }
+        term.shutdown();
+        assert_eq!(db.load_messages(session).unwrap(), saved);
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("1/4 done") && !primary.contains("keep notes"));
+        let frames = String::from_utf8_lossy(&term.bytes);
+        for private in ["PRIVATE_ID_", "PRIVATE_LABEL_", "PRIVATE_RESULT"] {
+            assert!(!frames.contains(private), "{args:?}: {private}");
+        }
+    }
+}
+
+#[test]
 fn stopped_shell_replay_shows_only_the_reviewed_tail_and_the_original_full_receipt() {
     for mode in ["tui", "mini"] {
         let root = tempfile::tempdir().unwrap();

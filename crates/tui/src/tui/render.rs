@@ -1591,6 +1591,11 @@ fn render_status(
         && viewport.is_some_and(|v| v.offset > 0 || v.padding > 0)
         && state.offers_latest();
     let mouse = away && state.view.mouse_capture;
+    let latest = (away && !mouse).then(|| {
+        // Ctrl+Alt+G also follows the tail if the configurable key is off.
+        let key = transcript_shortcut(state, "session.last", "Ctrl+End", "Ctrl+Alt+G");
+        format!("{key} latest")
+    });
     let choices = [
         (
             chrome.choose("Jump to latest ↓", "Jump to latest v"),
@@ -1598,7 +1603,11 @@ fn render_status(
             true,
         ),
         (chrome.choose("Latest ↓", "Latest v"), mouse, true),
-        ("Ctrl+End latest", away && !mouse, false),
+        (
+            latest.as_deref().unwrap_or_default(),
+            latest.is_some(),
+            false,
+        ),
         (
             chrome.choose("▲ scrolled", "^ scrolled"),
             !state.follow_latest && viewport.is_none_or(|v| !v.resume_follow),
@@ -1622,7 +1631,7 @@ fn render_status(
                 1,
             ));
         }
-        right.insert(scroll_at, Span::styled(label, style));
+        right.insert(scroll_at, Span::styled(label.to_owned(), style));
         right.insert(scroll_at + 1, Span::raw("  "));
     }
     // The jump target is right-aligned. Insert before it only if the
@@ -1937,7 +1946,7 @@ impl GroupHeader {
 struct OutputRow {
     entry: usize,
     ordinal: usize,
-    inspect: Option<OutputHint>,
+    inspect: Option<OutputClip>,
 }
 
 struct SummaryControl {
@@ -1968,38 +1977,170 @@ impl OutputHint {
 }
 
 impl OutputRow {
-    fn regions(
+    fn region(&self, cells: Rect, inspect: bool) -> super::tool_output::Region {
+        super::tool_output::Region {
+            entry: self.entry,
+            cells,
+            control: super::tool_output::Control::Tool {
+                ordinal: self.ordinal,
+                inspect,
+            },
+        }
+    }
+}
+
+/// No label is assigned until the viewport has a keyboard owner. A clipped
+/// or inactive action leaves its plain line count intact.
+struct OutputClip {
+    line: usize,
+    hidden: usize,
+    direction: &'static str,
+}
+
+impl OutputClip {
+    fn paint(
         &self,
+        state: &AppState,
+        lines: &mut [Line<'_>],
         content: Rect,
         top: usize,
-        header: usize,
-        areas: &mut Vec<super::tool_output::Region>,
-    ) {
-        let mut add = |hint: &OutputHint, inspect: bool| {
-            if let Some(cells) = hint.cells(content, top) {
-                areas.push(super::tool_output::Region {
-                    entry: self.entry,
-                    cells,
-                    control: super::tool_output::Control::Tool {
-                        ordinal: self.ordinal,
-                        inspect,
-                    },
-                });
-            }
+        shortcut: &str,
+    ) -> Option<Rect> {
+        let span = lines.get_mut(self.line)?.spans.first_mut()?;
+        let (more, separator) = if state.ascii_mini() {
+            ("~", " - ")
+        } else {
+            ("…", " · ")
         };
-        if content.width >= 10 {
-            add(
-                &OutputHint {
-                    line: header,
-                    offset: 2,
-                    width: 1,
-                },
-                false,
-            ); // Exact ▸ or ▾ in the first header span.
+        let compact = content.width < 65;
+        let prefix = if compact {
+            format!("  {more} ")
+        } else {
+            format!("{}{separator}", span.content)
+        };
+        let cells = OutputHint {
+            line: self.line,
+            offset: Span::raw(prefix.as_str()).width(),
+            width: Span::raw(shortcut).width(),
         }
-        if let Some(hint) = &self.inspect {
-            add(hint, true);
+        .cells(content, top)?;
+        span.content = if compact {
+            format!(
+                "{prefix}{shortcut}{separator}{} {} output lines",
+                self.hidden, self.direction
+            )
+        } else {
+            format!("{prefix}{shortcut}")
         }
+        .into();
+        Some(cells)
+    }
+}
+
+fn transcript_shortcut(
+    state: &AppState,
+    action: &str,
+    default: &'static str,
+    fallback: &'static str,
+) -> String {
+    let hint = state.key_hint(action, default);
+    // A custom leader can have several bindings, with the suffix only on
+    // the last one. Keep one complete, usable chord even in that case.
+    let chord = hint
+        .rsplit(" / ")
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    chord.strip_prefix("Ctrl+X/").unwrap_or(chord).to_owned()
+}
+
+struct OutputControls {
+    output: Option<(usize, usize)>,
+    regions: Vec<super::tool_output::Region>,
+}
+
+impl OutputRows {
+    fn controls(
+        &self,
+        state: &AppState,
+        content: Rect,
+        top: usize,
+        pinned: bool,
+        ranges: &[(usize, usize)],
+        lines: &mut [Line<'_>],
+    ) -> OutputControls {
+        use super::tool_output::{Pointer, PointerBudget, Source};
+
+        let mut regions = Vec::new();
+        let mut output = None;
+        let pointer = Pointer::available(state) && !state.view.hide_tool_details;
+        let mut budget = PointerBudget::new();
+        // A pinned group header owns its entire row, including the arrow.
+        let cards_top = top + usize::from(pinned);
+        let bottom = top.saturating_add(usize::from(content.height));
+        for row in self.cards.iter().rev() {
+            let (start, end) = ranges[row.ordinal];
+            if end <= cards_top {
+                break;
+            }
+            if start >= bottom {
+                continue;
+            }
+            if output.is_none()
+                && state
+                    .selected_tool
+                    .is_none_or(|selected| selected == row.ordinal)
+            {
+                output = Some((row.entry, row.ordinal));
+            }
+
+            // Keep binding order identical to the final checked hit map.
+            if pointer && content.width >= 10 && start >= cards_top {
+                if let Some(after) = budget.after(state, row.entry, false) {
+                    let arrow = Rect::new(content.x + 2, content.y + (start - top) as u16, 1, 1);
+                    regions.push(row.region(arrow, false));
+                    budget = after;
+                }
+            }
+            let Some(clip) = &row.inspect else { continue };
+            if clip.line < cards_top
+                || clip.line >= bottom
+                || !state.overlay.is_none()
+                || !Source::can_offer_inspection(state, row.entry)
+            {
+                continue;
+            }
+            let after = if pointer {
+                budget.after(state, row.entry, true)
+            } else {
+                None
+            };
+            let shortcut = if output == Some((row.entry, row.ordinal)) {
+                let chord = transcript_shortcut(state, "", "Ctrl+X O", "");
+                if chord.is_empty() {
+                    if after.is_some() {
+                        "Click inspect"
+                    } else {
+                        "Ctrl+P inspect tool"
+                    }
+                    .to_owned()
+                } else {
+                    format!("{chord} inspect")
+                }
+            } else if after.is_some() {
+                "Click inspect".to_owned()
+            } else {
+                continue;
+            };
+            let Some(cells) = clip.paint(state, lines, content, top, &shortcut) else {
+                continue;
+            };
+            if let Some(after) = after {
+                regions.push(row.region(cells, true));
+                budget = after;
+            }
+        }
+        OutputControls { regions, output }
     }
 }
 
@@ -2129,6 +2270,10 @@ fn render_transcript(
         && outputs.open_group.is_some_and(|(index, end)| {
             outputs.groups[index].pin(&mut lines, top, end, content, theme, state.ascii_mini())
         });
+    let OutputControls {
+        mut regions,
+        output,
+    } = outputs.controls(state, content, top, pinned, &card_ranges, &mut lines);
     let selection = TextProjection::capture(state, content, top, &starts, &lines);
     let visible: Vec<Line<'static>> = lines.into_iter().skip(top).take(height).collect();
     frame.render_widget(
@@ -2172,30 +2317,7 @@ fn render_transcript(
         .partition_point(|&start| start <= top)
         .checked_sub(1)
         .filter(|_| top < total);
-    let mut regions = Vec::new();
-    let mut output = None;
-    let pointer = state.selectable_chat() && !state.view.hide_tool_details && !state.quiet_mini();
-    // A pinned header owns this row exclusively, including its arrow.
-    let cards_top = top + usize::from(pinned);
-    for row in outputs.cards.iter().rev() {
-        let (start, end) = card_ranges[row.ordinal];
-        if end <= cards_top {
-            break;
-        }
-        if start >= top.saturating_add(height) {
-            continue;
-        }
-        if output.is_none()
-            && state
-                .selected_tool
-                .is_none_or(|selected| selected == row.ordinal)
-        {
-            output = Some((row.entry, row.ordinal));
-        }
-        if pointer {
-            row.regions(content, top, start, &mut regions);
-        }
-    }
+
     // Commands have no pointer coordinate to resolve competing summaries.
     // Include partial neighbors in the ambiguity check, require the one
     // remaining header (not just a trailing shortcut) to fit completely.
@@ -3023,7 +3145,7 @@ fn render_tool_card(
     entry: usize,
     width: usize,
     theme: &Theme,
-) -> Option<OutputHint> {
+) -> Option<OutputClip> {
     let now = Instant::now();
     let worker = state.active_worker_at(entry);
     let ascii = state.ascii_mini();
@@ -3188,10 +3310,24 @@ fn render_tool_card(
         }),
     ));
     if state.view.hide_tool_details {
-        spans.push(Span::styled(
-            format!("{separator}details hidden{separator}F7"),
-            theme.muted_style(),
-        ));
+        let binding =
+            transcript_shortcut(state, "session.tool.details", "F7", "Ctrl+P tool details");
+        let mut label = format!("{separator}details hidden");
+        let full = format!("{label}{separator}{binding}");
+        if spans.iter().map(Span::width).sum::<usize>() + Span::raw(full.as_str()).width() <= width
+        {
+            label = full;
+        }
+        spans.push(Span::styled(label, theme.muted_style()));
+    }
+    if card.name == "todowrite" {
+        let used = spans.iter().map(Span::width).sum::<usize>() + Span::raw(separator).width();
+        if let Some(label) = card.task_label(state, entry, width.saturating_sub(used)) {
+            spans.push(Span::styled(
+                format!("{separator}{label}"),
+                theme.muted_style(),
+            ));
+        }
     }
     if let Some((paths, count)) = card.patch_labels(state, entry) {
         let remaining = width.saturating_sub(spans.iter().map(Span::width).sum::<usize>());
@@ -3345,36 +3481,13 @@ fn render_tool_card(
         };
         if hidden > 0 {
             let direction = if stopped { "earlier" } else { "more" };
+            inspect = Some(OutputClip {
+                line: out.len() + lines.len(),
+                hidden,
+                direction,
+            });
             lines.push(Line::from(Span::styled(
-                if state.tab_idle()
-                    && !state.quiet_mini()
-                    && state.worker_parent.is_none()
-                    && card
-                        .message_id
-                        .is_some_and(|id| state.paired_outputs.get(&entry) == Some(&id))
-                    && card.name != "request_secret"
-                {
-                    let shortcut = format!("{} inspect", state.short_hint("", "Ctrl+X O", "Click"));
-                    let prefix = if width < 65 {
-                        format!("  {more} ")
-                    } else {
-                        format!(
-                            "    {more} {hidden} {direction} output lines (view capped){separator}"
-                        )
-                    };
-                    inspect = Some(OutputHint {
-                        line: out.len() + lines.len(),
-                        offset: Span::raw(prefix.as_str()).width(),
-                        width: Span::raw(shortcut.as_str()).width(),
-                    });
-                    if width < 65 {
-                        format!("{prefix}{shortcut}{separator}{hidden} {direction} output lines")
-                    } else {
-                        format!("{prefix}{shortcut}")
-                    }
-                } else {
-                    format!("    {more} {hidden} {direction} output lines (view capped)")
-                },
+                format!("    {more} {hidden} {direction} output lines (view capped)"),
                 Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
             )));
         }

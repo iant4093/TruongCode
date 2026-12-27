@@ -4,7 +4,7 @@ import { closedSearchRows } from '../lib/closedTabs';
 import { loadPreferences, parsePreferences, savePreferences } from '../lib/preferences';
 import {
   MAX_SNOOZED, parseSnoozes, reconcileSnoozes, retainSnooze, sameSnoozeTarget, snoozeTarget,
-  snoozeUntil, verifySnoozeOwners, type SnoozedTab,
+  finishReply, snoozeUntil, verifySnoozeOwners, watchReplies, type ReplySnooze, type SnoozedTab,
 } from '../lib/tabSnooze';
 import { HARD_MAX_OPEN_TABS, type OpenTab } from '../lib/tabs';
 import { NOW, SESSION_ID, SESSION_ID_2, session } from './fixtures';
@@ -30,6 +30,42 @@ const scope = (openTabs: OpenTab[] = [first], snoozedTabs = [away, duplicate]) =
 afterEach(() => vi.restoreAllMocks());
 
 describe('foreground tab snoozes', () => {
+  it('requires the original timer object and continuously verified workspace and run', () => {
+    const initial: ReplySnooze[] = [{ tab: away, workspace, state: 'running' }];
+    const waiting = new Set<string>();
+    const running = [other.id];
+    expect(watchReplies(scope(), initial, running, waiting, NOW)).toBe(initial);
+    expect(finishReply(initial, primary.id, workspace)).toBe(initial);
+    expect(finishReply(initial, other.id, '/work/new')).toBe(initial);
+    expect(watchReplies(scope([first], [{ ...away }]), initial, running, waiting, NOW)).toEqual([]);
+    expect(watchReplies(scope(), initial, [], waiting, NOW)).toEqual([]);
+    const s = scope();
+    s.board.workspacePath = '/work/new';
+    expect(watchReplies(s, initial, running, waiting, NOW)).toEqual([]);
+    const ready = finishReply(initial, other.id, workspace);
+    expect(watchReplies(scope(), ready, [], waiting, NOW)).toBe(ready);
+    expect(ready[0].state).toBe('ready');
+    expect(finishReply(ready, other.id, workspace)).toBe(ready);
+    expect(reconcileSnoozes(scope(), owners, NOW).snoozedTabs).toEqual([away, duplicate]);
+  });
+
+  it('gives the first free slot to input without waking even an overdue duplicate or evicting a view', () => {
+    const watch: ReplySnooze[] = [{ tab: duplicate, workspace, state: 'running' }];
+    const full = Array.from({ length: HARD_MAX_OPEN_TABS }, (_, i) => ({ ...first, id: first.id + '~' + (i + 1) }));
+    const active = [other.id];
+    expect(watchReplies(scope(), watch, active, new Set([primary.id]), NOW)).toBe(watch);
+    const rows = watchReplies(scope(full), watch, active, new Set(active), NOW);
+    expect(rows[0].state).toBe('input');
+    const input = new Set(rows.map(row => row.tab));
+    expect(reconcileSnoozes(scope(full), owners, awake, undefined, input, true)).toEqual({
+      openTabs: full, snoozedTabs: [away, duplicate],
+    });
+    const next = reconcileSnoozes(scope(full.slice(1)), owners, awake, undefined, input, true);
+    expect(next.openTabs.at(-1)?.id).toBe(duplicate.id);
+    expect(next.snoozedTabs).toEqual([away]);
+    expect(watchReplies(scope(), rows, active, new Set(), NOW)[0].state).toBe('ready');
+  });
+
   it('uses elapsed minutes or the next calendar morning at local 9, including offset changes', () => {
     for (const duration of [30, 60, 180] as const) {
       expect(snoozeUntil(duration, NOW)).toBe(NOW + duration * 60_000);

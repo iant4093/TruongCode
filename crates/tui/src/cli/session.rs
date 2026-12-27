@@ -141,7 +141,7 @@ enum Operation {
     },
 }
 
-fn history_unavailable() -> CliError {
+pub(super) fn history_unavailable() -> CliError {
     CliError::Message(
         "Cannot open local session history. Check the database and its SQLite files.".into(),
     )

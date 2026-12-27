@@ -197,6 +197,28 @@ async fn shell_invocation_failure_stays_private_and_never_invents_an_exit_code()
     no_run_scratch(&env);
 }
 
+#[test]
+fn cassette_keeps_53_byte_writes_and_shares_one_timer_budget_across_a_gate() {
+    let mut pacing = support::SsePacing::default();
+    assert_eq!(pacing.chunks(&[]).count(), 0);
+    let first = [1; 54];
+    assert_eq!(
+        pacing.chunks(&first).collect::<Vec<_>>(),
+        [(&first[..53], true), (&first[53..], true)]
+    );
+
+    // Simulate resuming after a frame gate, including a short final write.
+    let rest = "large input\n".repeat(12_000);
+    let expected = rest
+        .as_bytes()
+        .chunks(53)
+        .enumerate()
+        .map(|(index, chunk)| (chunk, index + 2 < 64));
+    assert!(pacing.chunks(rest.as_bytes()).eq(expected));
+    let mut next = support::SsePacing::default();
+    assert_eq!(next.chunks(b"next").next(), Some((&b"next"[..], true)));
+}
+
 #[tokio::test]
 async fn public_progress_never_prints_write_payloads_or_a_denied_target() {
     let path = "PRIVATE_TARGET.txt";
@@ -227,7 +249,12 @@ async fn public_progress_never_prints_write_payloads_or_a_denied_target() {
         command.env("ANTHROPIC_API_KEY", TEST_API_KEY);
         let out = tokio::time::timeout(Duration::from_secs(30), command.output())
             .await
-            .unwrap()
+            .unwrap_or_else(|_| {
+                panic!(
+                    "write progress timed out for {effect} {format} after {} requests",
+                    server.request_count()
+                )
+            })
             .unwrap();
         let allowed = effect == "allow";
         assert_exit(&out, if allowed { 0 } else { 2 }, format);

@@ -481,8 +481,8 @@ import { KeyboardTabLoad, requestedTab, sameDestination, type TabDestination, ty
 import { renameFromTabMenu, type DismissRow, type TabRenameAction } from './lib/sessionTabs';
 import { sessionRoots } from './lib/sessionTree';
 import {
-  MAX_SNOOZED, reconcileSnoozes, retainSnooze, sameSnoozeTarget, snoozeTarget, snoozeUntil,
-  verifySnoozeOwners, type SnoozedTab, type SnoozeTarget,
+  MAX_SNOOZED, finishReply, reconcileSnoozes, retainSnooze, sameSnoozeTarget, snoozeTarget, snoozeUntil,
+  verifySnoozeOwners, watchReplies, type ReplySnooze, type SnoozedTab, type SnoozeTarget,
 } from './lib/tabSnooze';
 import type { TabSectionControls } from './components/TabSections';
 import { adjacentTabDrop, applyTabMove, planTabMove, type TabGesture } from './lib/tabDrag';
@@ -1545,7 +1545,8 @@ interface AppState {
   tabSelection: TabSelection | null;
   tabSectionDialog: TabSectionTarget | null;
   pinFolderDialog: PinDialog | null;
-  snoozeDialog: { target: SnoozeTarget | null; anchor: HTMLElement | null } | null;
+  snoozeDialog: { target: SnoozeTarget | null; anchor: HTMLElement | null; reply?: boolean } | null;
+  replySnoozes: readonly ReplySnooze[];
   navigation: NavigationHistory;
   navigating: boolean;
   mcpPickerOpen: boolean;
@@ -1844,6 +1845,18 @@ function sectionActionBlocked(state: AppState) {
     s.fileViewerOpen || s.quickOpenOpen || s.paletteOpen || s.usageSession || s.modelPickerOpen ||
     s.findOpen || s.mcpPickerOpen || s.artifactLibrary || s.messageNavSession || s.diagnostics ||
     s.renameOpen || s.deleteTarget || s.rewindTarget || s.moveTarget || s.fast?.status === 'confirming';
+}
+
+/** Only reinsert the exact waiting tab behind an existing prompt. Leave
+ * all focus and reply handling to the dock. Other overlays still defer. */
+function automaticSnoozeReturn(s: AppState) {
+  if (s.pendingDelete || !s.closedMetadataReady || !s.preferences.snoozeTabs ||
+      !s.preferences.snoozedTabs.length || s.tabSectionDialog || s.overviewLoading) return;
+  if (!sectionActionBlocked(s)) return 'normal';
+  if (!s.replySnoozes.some(row => row.state === 'input') || s.view !== 'workbench' ||
+      sectionActionBlocked({ ...s, board: { ...s.board, permissions: [] },
+        questions: { ...s.questions, pending: [] }, secretRequests: { ...s.secretRequests, pending: [] } })) return;
+  return 'input';
 }
 
 function sessionImportBlocked(s: AppState): string | undefined {
@@ -2422,6 +2435,7 @@ function initialAppState(): AppState {
     tabSectionDialog: null,
     pinFolderDialog: null,
     snoozeDialog: null,
+    replySnoozes: [],
     navigation: initialNavigation,
     navigating: false,
     mcpPickerOpen: false,
@@ -2622,6 +2636,7 @@ export function App() {
   // A blocking prompt can unmount a profile editor. Keep just one in-memory
   // edit without retaining the old DOM node or automatically reopening it.
   const projectDraft = useRef<ProjectEditDraft | null>(null);
+  const switchingSnooze = useRef<SnoozeTarget | null>(null);
   const update = useCallback((updater: (current: AppState) => AppState, adoptedDraftOwner?: number) => {
     let next = updater(ref.current);
     if (next === ref.current) return;
@@ -3318,10 +3333,34 @@ export function App() {
           next.questions.pending.length || next.secretRequests.pending.length)) {
       next = { ...next, paletteOpen: false };
     }
+    if (switchingSnooze.current && !runningReply(next, switchingSnooze.current)) switchingSnooze.current = null;
     if (next.snoozeDialog && (changedOwner || prior.view !== next.view || !next.preferences.snoozeTabs ||
         next.tabSectionDialog || sectionActionBlocked({ ...next, snoozeDialog: null }) ||
+        (next.snoozeDialog.reply && next.snoozeDialog.target && !runningReply(next, next.snoozeDialog.target)) ||
         (next.snoozeDialog.target && !sameSnoozeTarget(next, next.snoozeDialog.target)))) {
       next = { ...next, snoozeDialog: null };
+    }
+    if (next.replySnoozes.length && (next.replySnoozes !== prior.replySnoozes ||
+        next.preferences !== prior.preferences || next.sessionUi !== prior.sessionUi ||
+        next.closedWorkspaceIds !== prior.closedWorkspaceIds || next.overview !== prior.overview ||
+        next.emptySessionIds !== prior.emptySessionIds || next.pendingDelete !== prior.pendingDelete ||
+        next.phase !== prior.phase || next.board.workspacePath !== prior.board.workspacePath ||
+        next.board.activeSession !== prior.board.activeSession || next.board.sessions !== prior.board.sessions ||
+        next.board.runningSessionIds !== prior.board.runningSessionIds ||
+        next.board.runningSessionId !== prior.board.runningSessionId || next.board.busy !== prior.board.busy ||
+        next.board.permissions !== prior.board.permissions || next.questions.pending !== prior.questions.pending ||
+        next.secretRequests.pending !== prior.secretRequests.pending)) {
+      const waiting = new Set<string>();
+      for (const item of waitingSourcesFor(next)) {
+        const source = permissionScope(next.board, item.sessionId);
+        const original = waitingOwners.current?.get(item.key);
+        if (source?.workspace === next.board.workspacePath && original !== null &&
+            (!original || (original.sessionId === source.root && original.workspace === source.workspace &&
+              original.createdAt === closedOwner(next, source.root)?.createdAt))) waiting.add(source.root);
+      }
+      const replySnoozes = next.phase === 'ready'
+        ? watchReplies(next, next.replySnoozes, runningSessionIdsOf(next.board), waiting, Date.now()) : [];
+      if (next.replySnoozes !== replySnoozes) next = { ...next, replySnoozes };
     }
     if (prior.sessionUi.pinned !== next.sessionUi.pinned ||
         prior.sessionUi.pinFolders !== next.sessionUi.pinFolders ||
@@ -9261,6 +9300,9 @@ export function App() {
       event.type === 'turn_finished' &&
       runningIdsAtEvent.includes(event.session_id) &&
       event.session_id !== cur.board.activeSessionId;
+    const finishedReply = delivery === 'live' && event.type === 'turn_finished' &&
+      runningIdsAtEvent.includes(event.session_id) && cur.replySnoozes.some(row => row.tab.sessionId === event.session_id)
+      ? permissionScope(cur.board, event.session_id) : null;
 
     // Capture the verified owner before the finish releases its running
     // cache. Late duplicates, foreign workers and idle ids cannot claim it.
@@ -9339,6 +9381,8 @@ export function App() {
       // T78: a finished (or cancelled) turn is no longer "Stopping…".
       ...(event.type === 'turn_finished'
         ? {
+            replySnoozes: finishedReply?.root === event.session_id
+              ? finishReply(s.replySnoozes, event.session_id, finishedReply.workspace) : s.replySnoozes,
             stoppingSessionIds: withoutStoppingSession(
               s.stoppingSessionIds,
               event.session_id,
@@ -14171,6 +14215,18 @@ export function App() {
     update((s) => ({ ...s, snoozeDialog: { target: null, anchor } }));
   }
 
+  function runningReply(s: AppState, target: SnoozeTarget) {
+    const id = target.tab.sessionId;
+    if (s.phase !== 'ready' || target.owner.workspace !== s.board.workspacePath ||
+        !runningSessionIdsOf(s.board).includes(id) || !s.preferences.snoozeTabs ||
+        s.sessionUi.hidden.includes(id) || s.sessionUi.archived.includes(id) ||
+        s.pendingDelete?.hiddenIds.includes(id) || s.emptySessionIds.includes(id)) return false;
+    const owner = closedOwner(s, id);
+    const scope = permissionScope(s.board, id);
+    return owner?.workspace === target.owner.workspace && owner.createdAt === target.owner.createdAt &&
+      scope?.root === id && scope.workspace === owner.workspace;
+  }
+
   function openSnoozeTab(target: SnoozeTarget, anchor: HTMLElement) {
     const cur = ref.current;
     const reason = target.active && sessionCloseBlocked(cur);
@@ -14179,7 +14235,7 @@ export function App() {
         ? 'Wait for chat details to load.' : 'Return or cancel a snoozed tab first.'));
       return;
     }
-    update((s) => ({ ...s, snoozeDialog: { target, anchor } }));
+    update((s) => ({ ...s, snoozeDialog: { target, anchor, reply: runningReply(s, target) } }));
   }
 
   function dismissSnooze(dialog: AppState['snoozeDialog'], restore = true) {
@@ -14203,32 +14259,48 @@ export function App() {
       return;
     }
     const target = dialog.target;
-    if (!target || !sameSnoozeTarget(before, target)) return;
+    const reply = choice.duration === 'reply';
+    if (!target || !sameSnoozeTarget(before, target) ||
+        (reply && (!dialog.reply || !runningReply(before, target)))) return;
     const { tab, owner, active, next } = target;
+    const visible = () => {
+      const stored = readSessionState();
+      return !!stored && !stored.hidden.includes(tab.sessionId) && !stored.archived.includes(tab.sessionId);
+    };
+    if (reply && !visible()) return dismissSnooze(dialog);
     const verified = (await verifySnoozeOwners([tab], closedChatOwners))?.get(tab.sessionId);
     const checked = ref.current;
     if (checked.snoozeDialog !== dialog) return;
     dismissSnooze(dialog, false);
     if (!verified || streamDocumentHidden() || !document.hasFocus() ||
         verified.workspace !== owner.workspace || verified.createdAt !== owner.createdAt ||
-        !sameSnoozeTarget(checked, target) || (active && sessionCloseBlocked(ref.current))) {
+        !sameSnoozeTarget(checked, target) || (reply && (!visible() || !runningReply(checked, target))) ||
+        (active && sessionCloseBlocked(ref.current))) {
       pushToast('warning', 'Could not verify this chat. The tab stayed open.');
       return;
     }
     const { openTabs, snoozedTabs } = checked.preferences;
     if (active && next && next.sessionId !== tab.sessionId) {
-      await handleSelectSession(next.sessionId, { localOnly: true });
+      if (reply) switchingSnooze.current = target;
+      try {
+        await handleSelectSession(next.sessionId, { localOnly: true });
+        if (reply && switchingSnooze.current !== target) return;
+      } finally {
+        if (switchingSnooze.current === target) switchingSnooze.current = null;
+      }
     }
     const cur = ref.current;
     const current = closedOwner(cur, tab.sessionId);
     const now = Date.now();
     const receipt: SnoozedTab = {
       id: tab.id, sessionId: tab.sessionId, workspaceId: verified.workspaceId, createdAt: owner.createdAt,
-      closedAt: now, wakeAt: snoozeUntil(choice.duration, now), index: openTabs.indexOf(tab),
+      closedAt: now, wakeAt: snoozeUntil(choice.duration === 'reply' ? 60 : choice.duration, now),
+      index: openTabs.indexOf(tab),
     };
     if (sectionActionBlocked(cur) || !cur.preferences.snoozeTabs || cur.preferences.snoozedTabs !== snoozedTabs ||
         snoozedTabs.length >= MAX_SNOOZED || cur.board.workspacePath !== checked.board.workspacePath ||
         current?.workspace !== owner.workspace || current.createdAt !== owner.createdAt ||
+        (reply && (!visible() || !runningReply(cur, target) || streamDocumentHidden() || !document.hasFocus())) ||
         (active && next && cur.board.activeSessionId !== next.sessionId) ||
         cur.preferences.openTabs.length !== openTabs.length ||
         openTabs.some((entry, i) => entry.id !== cur.preferences.openTabs[i]?.id ||
@@ -14247,9 +14319,12 @@ export function App() {
       return;
     }
     checkedSnoozes.current.add(receipt);
-    update((s) => ({ ...s, closedTabs: s.closedTabs.filter((entry) => entry.id !== tab.id) }));
+    update((s) => ({ ...s, closedTabs: s.closedTabs.filter((entry) => entry.id !== tab.id),
+      replySnoozes: reply ? [...s.replySnoozes, { tab: receipt, workspace: owner.workspace, state: 'running' }]
+        : s.replySnoozes }));
     if (active && !next) showHomeAfterLastTab();
-    const toast = pushToast('info', 'Tab snoozed until ' + returnTime(receipt.wakeAt) + '.', {
+    const until = reply ? 'the reply ends, input is needed or ' : '';
+    const toast = pushToast('info', 'Tab snoozed until ' + until + returnTime(receipt.wakeAt) + '.', {
       action: { label: 'Undo snooze', onClick: () => {
         dismissToast(toast);
         void returnSnoozedTab(() => !settingsActionLocked(ref.current), receipt);
@@ -14264,20 +14339,34 @@ export function App() {
     if (before.pendingDelete || !current() || !before.preferences.snoozeTabs || !before.closedMetadataReady ||
         (chosen && !queue.includes(chosen))) return;
     const now = Date.now();
-    const candidates = (chosen ? [chosen] : queue).filter((tab) => retainSnooze(before, tab, now));
+    const route = chosen ? 'manual' : automaticSnoozeReturn(before);
+    if (!route) return;
+    const priorUi = readSessionState();
+    if (!priorUi) return;
+    const ready = new Set(before.replySnoozes.filter(row => row.state === 'input' ||
+      (route === 'normal' && row.state === 'ready')).map(row => row.tab));
+    const candidates = (chosen ? [chosen] : queue)
+      .filter(tab => (route !== 'input' || ready.has(tab)) && retainSnooze(before, tab, now) &&
+        !priorUi.hidden.includes(tab.sessionId) && !priorUi.archived.includes(tab.sessionId));
     const owners = candidates.length ? await verifySnoozeOwners(candidates, closedChatOwners) : new Map<string, never>();
     const cur = ref.current;
     // Re-read capacity and visibility. A superseded queue or a different
     // workspace invalidates the entire answer, even after switching back.
     if (!current() || !cur.preferences.snoozeTabs || cur.pendingDelete ||
-        (!chosen && (sectionActionBlocked(cur) || cur.tabSectionDialog || cur.overviewLoading)) ||
+        (!chosen && (automaticSnoozeReturn(cur) !== route || cur.replySnoozes !== before.replySnoozes)) ||
         cur.composerOwner !== before.composerOwner ||
         cur.preferences.snoozedTabs !== queue || cur.board.workspacePath !== before.board.workspacePath) return;
     if (!owners) {
       if (chosen) pushToast('warning', 'Could not verify this chat. Try again later.');
       return;
     }
-    const result = reconcileSnoozes(cur, owners, Date.now(), chosen);
+    // A hide from another window may still be waiting for its storage event.
+    const stored = readSessionState();
+    if (!stored) return;
+    for (const id of owners.keys()) {
+      if (stored.hidden.includes(id) || stored.archived.includes(id)) owners.delete(id);
+    }
+    const result = reconcileSnoozes(cur, owners, Date.now(), chosen, chosen ? undefined : ready, route === 'input');
     if (result.snoozedTabs !== queue && !updatePreferences(result, true)) {
       pushToast('warning', 'Could not save the returning tabs. Try again later.');
       return;
@@ -20863,9 +20952,7 @@ export function App() {
 
   // One deadline while the main window is in the foreground. A background
   // window neither polls nor restores tabs. Recheck on focus and relaunch.
-  const snoozeReady = state.preferences.snoozeTabs && state.preferences.snoozedTabs.length > 0 &&
-    state.closedMetadataReady && !state.pendingDelete && !state.overviewLoading &&
-    !state.tabSectionDialog && !sectionActionBlocked(state);
+  const snoozeReady = automaticSnoozeReturn(state);
   useEffect(() => {
     if (!snoozeReady) return;
     let sequence = 0;
@@ -20882,7 +20969,10 @@ export function App() {
       const cur = ref.current;
       const saved = cur.preferences.snoozedTabs;
       const now = Date.now();
-      if (saved.some((tab) => !checkedSnoozes.current.has(tab) || tab.wakeAt <= now || !retainSnooze(cur, tab, now))) {
+      const due = cur.preferences.openTabs.length < HARD_MAX_OPEN_TABS &&
+        cur.replySnoozes.some(row => row.state === 'input' || (snoozeReady === 'normal' && row.state === 'ready'));
+      if (due || (snoozeReady === 'normal' && saved.some(tab =>
+          !checkedSnoozes.current.has(tab) || tab.wakeAt <= now || !retainSnooze(cur, tab, now)))) {
         void returnSnoozedTab(current);
       }
       const deadlines = saved.flatMap((tab) => [tab.wakeAt, tab.closedAt + CLOSED_TAB_AGE + 1])
@@ -20899,7 +20989,7 @@ export function App() {
       window.removeEventListener('blur', stop);
       document.removeEventListener('visibilitychange', check);
     };
-  }, [snoozeReady, state.preferences.snoozedTabs, state.preferences.openTabs, state.composerOwner,
+  }, [snoozeReady, state.replySnoozes, state.preferences.snoozedTabs, state.preferences.openTabs, state.composerOwner,
     state.sessionUi.hidden, state.sessionUi.archived, state.pendingDelete, state.emptySessionIds,
     state.board.workspacePath, state.board.sessions, state.overview, state.closedWorkspaceIds]);
 
@@ -22305,13 +22395,18 @@ export function App() {
   // As in Inbox, approval wins over an input request. Keep the underlying
   // running flag for Stop, folded sections and tab lifetime protection.
   const waitingOwners = useRef<WaitingOwners | undefined>(undefined);
-  const waitingByTab = useMemo(
-    () => inboxWaitingSignals.length
-      ? waitingTabs(state, waitingSourcesFor(state), runningSessionIdsForTabs(board),
-        (id) => permissionScope(board, id), waitingOwners.current) : undefined,
-    [inboxWaitingSignals, board.activeSession, board.workspacePath, state.overview,
-      state.pendingDelete, state.sessionUi, state.preferences.openTabs],
-  );
+  const waitingByTab = useMemo(() => {
+    if (!inboxWaitingSignals.length) return;
+    // Capture provenance on the original arrival, before asynchronous
+    // verification can put the waiting tab back in the strip.
+    const pending = state.replySnoozes.filter(row => row.state === 'input').map(row => row.tab);
+    const scope = pending.length ? { ...state, preferences: {
+      ...state.preferences, openTabs: [...state.preferences.openTabs, ...pending],
+    } } : state;
+    return waitingTabs(scope, waitingSourcesFor(state), runningSessionIdsForTabs(board),
+      (id) => permissionScope(board, id), waitingOwners.current);
+  }, [inboxWaitingSignals, board.activeSession, board.workspacePath, state.overview, state.replySnoozes,
+    state.pendingDelete, state.sessionUi, state.preferences.openTabs]);
   useLayoutEffect(() => { waitingOwners.current = waitingByTab?.owners; }, [waitingByTab]);
   const pinControls = useMemo<PinControls | undefined>(() => {
     if (!state.sessionUi.pinned.length || state.preferences.interfaceLayout !== 'side') return;
@@ -25998,12 +26093,14 @@ export function App() {
             title: tabDetailsFor(state.snoozeDialog.target.tab.sessionId, board.activeSession).title,
             active: state.snoozeDialog.target.active,
             last: !state.snoozeDialog.target.next,
+            reply: state.snoozeDialog.reply === true,
           }}
           rows={state.preferences.snoozedTabs.map((tab) => {
             const owner = closedOwner(state, tab.sessionId);
             const known = owner && owner.createdAt === tab.createdAt &&
               state.closedWorkspaceIds.get(owner.workspace) === tab.workspaceId;
-            return { tab, title: known ? tabDetailsFor(tab.sessionId, board.activeSession).title : 'Saved chat' };
+            const reply = state.replySnoozes.find(item => item.tab === tab)?.state;
+            return { tab, reply, title: known ? tabDetailsFor(tab.sessionId, board.activeSession).title : 'Saved chat' };
           })}
           onDismiss={() => dismissSnooze(state.snoozeDialog)}
           onChoose={(choice) => chooseSnooze(state.snoozeDialog, choice)}

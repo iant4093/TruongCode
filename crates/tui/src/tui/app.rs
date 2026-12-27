@@ -302,11 +302,36 @@ enum Background {
     Subtask(Box<SubtaskOutcome>),
 }
 
+// The weak identity cannot alias another edit while this receipt exists.
+// Avoid keeping prompt text or any of its attachments alive across redraws.
+struct ReviewDraft(std::sync::Weak<()>);
+
+impl PartialEq for ReviewDraft {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for ReviewDraft {}
+
 /// Ratatui can finish a redraw at the new size before Crossterm delivers
 /// the matching resize. Retire one such event, only for the exact review.
 /// Retain no draft, shell command, permission target or secret material.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum ReviewPage {
+    Restored {
+        owner: super::tabs::Identity,
+        epoch: u64,
+        job: Option<u64>,
+        busy: bool,
+        queue: Uuid,
+        files: Uuid,
+        draft: ReviewDraft,
+        cursor: usize,
+        selection: Option<std::ops::Range<usize>>,
+        rewind: bool,
+        uncertain: bool,
+    },
     Question(super::state::QuestionPage),
     Tool(
         super::state::ToolFrame,
@@ -322,7 +347,27 @@ impl ReviewPage {
                 .filter(|page| page.shown)
                 .map(Self::Question);
         }
-        if !state.overlay.is_none() || state.directory_blurred || !state.tool_frame_current() {
+        if !state.overlay.is_none() || state.directory_blurred {
+            return None;
+        }
+        if state.pending_permission.is_none() && state.pending_secret.is_none() {
+            let restored = state.restored_review().filter(|r| r.painted)?;
+            let session = state.session_id?;
+            return Some(Self::Restored {
+                owner: state.tabs.find(session)?.identity(),
+                epoch: state.transcript_epoch,
+                job: state.followups.steer_job(session),
+                busy: state.busy,
+                queue: state.followups.revision(),
+                files: state.pending_files.batch_id(),
+                draft: ReviewDraft(state.composer.projection_revision()),
+                cursor: state.composer.cursor(),
+                selection: state.composer.selection(),
+                rewind: restored.rewind,
+                uncertain: restored.uncertain,
+            });
+        }
+        if !state.tool_frame_current() {
             return None;
         }
         let frame = state.painted_tool?;
@@ -347,6 +392,7 @@ impl ReviewScreen {
         if state.pending_question.is_none()
             && state.pending_permission.is_none()
             && state.pending_secret.is_none()
+            && state.restored_review().is_none()
         {
             *self = Self::default();
         } else if self.drawn.replace(size).is_some_and(|prior| prior != size) {
@@ -358,6 +404,7 @@ impl ReviewScreen {
 
     fn verify(&mut self, physical: ratatui::layout::Size, state: &mut AppState) {
         if self.drawn != Some(physical) {
+            state.composer.invalidate_steer();
             state.question_page = None;
             state.question_pointer.cancel();
             if state.painted_tool.is_some() {
@@ -532,6 +579,25 @@ impl Host {
             Some(Vec::new())
         } else {
             Some(self.state.inspect_clicked_prompt(index))
+        }
+    }
+}
+
+/// Private until the CLI has restored the user's terminal. No pipe,
+/// redirected input, log or alternate screen should receive this line.
+pub(crate) struct ResumeHint(zeroize::Zeroizing<String>);
+
+impl ResumeHint {
+    pub(crate) fn print(self) {
+        use std::io::{self, IsTerminal, Write};
+        if super::clipboard::reviewed_terminal(
+            io::stdin().is_terminal() && io::stdout().is_terminal(),
+            std::env::var_os("TERM").as_deref(),
+        ) {
+            let mut output = io::stdout().lock();
+            let _ = output
+                .write_all(self.0.as_bytes())
+                .and_then(|()| output.flush());
         }
     }
 }
@@ -928,7 +994,7 @@ impl Host {
             }
         });
         Ok(Self {
-            mini_splash: if options.mini_splash && options.mini_scrollback {
+            mini_splash: if options.resume_hint || options.mini_splash && options.mini_scrollback {
                 super::mini::splash::Splash::capture(&state, &session, &messages)
             } else {
                 Default::default()
@@ -1206,14 +1272,24 @@ impl Host {
     /// Run the event loop until the user quits, then shut down MCP/LSP children
     /// and return the exit code derived from the last turn.
     pub(crate) async fn run(self, terminal: TuiTerminal) -> Result<i32, TuiError> {
-        self.run_after_connect(terminal, None).await
+        self.run_after_connect(terminal, None)
+            .await
+            .map(|(code, _)| code)
     }
 
     pub(crate) async fn run_after_connect(
         mut self,
         mut terminal: TuiTerminal,
         draft: Option<super::connect_draft::Draft>,
-    ) -> Result<i32, TuiError> {
+    ) -> Result<(i32, Option<ResumeHint>), TuiError> {
+        // The event loop can replace the host. Consent belongs only to
+        // the exact starting checkout and its original session.
+        let starting_checkout = Arc::downgrade(&self.checkout_owner);
+        let mut confirmed = None;
+        let hint = self
+            .options
+            .resume_hint
+            .then(|| std::mem::take(&mut self.mini_splash));
         if self.runtime.mcp_outcomes.iter().any(|outcome| {
             matches!(
                 outcome,
@@ -1233,20 +1309,23 @@ impl Host {
         } else {
             (super::terminal::ExitSignals::listen(), None)
         };
-        let result = match signals {
-            Ok(ref signals) => {
+        let (result, signals) = match signals {
+            Ok(signals) => {
                 self.restore_open_tabs();
-                let result = self.event_loop(&mut terminal, signals, input).await;
-                if let Some(signal) = signals.received() {
+                let result = self
+                    .event_loop(&mut terminal, &signals, input, &mut confirmed)
+                    .await;
+                let code = if let Some(signal) = signals.received() {
                     self.quitting = true;
                     self.cancel_active_work();
                     self.cancel_live_tabs();
                     Ok(128 + signal)
                 } else {
                     result
-                }
+                };
+                (code, Some(signals))
             }
-            Err(error) => Err(TuiError::Io(error)),
+            Err(error) => (Err(TuiError::Io(error)), None),
         };
         if !self.state.terminals.shutdown().await {
             tracing::warn!("Terminal shutdown did not complete cleanly");
@@ -1271,7 +1350,20 @@ impl Host {
         self.runtime.shutdown().await;
         #[cfg(windows)]
         crate::cli::distribution::interactive::finish();
-        result
+        let code = result?;
+        let line = hint.and_then(|hint| {
+            let review = confirmed.as_ref()?;
+            if code != 0
+                || !starting_checkout.ptr_eq(&Arc::downgrade(&self.checkout_owner))
+                || !self.splash_current(review)
+                || signals.as_ref()?.received().is_some()
+            {
+                return None;
+            }
+            hint.exit_lines(&self.state, terminal.size().ok()?, review)
+                .map(ResumeHint)
+        });
+        Ok((code, line))
     }
 
     fn choosing_from_picker(&self, event: &Event) -> bool {
@@ -1449,6 +1541,7 @@ impl Host {
         terminal: &mut TuiTerminal,
         signals: &super::terminal::ExitSignals,
         startup_input: Option<Input>,
+        confirmed: &mut Option<super::mini::splash::Review>,
     ) -> Result<i32, TuiError> {
         use super::editor_context::connection::{launch_port, Client};
         let port = launch_port();
@@ -1526,6 +1619,7 @@ impl Host {
             let buffered = if dirty
                 && (self.awaiting_confirmation_frame()
                     || self.state.question_page.is_some()
+                    || self.state.restored_review().is_some()
                     || self.state.painted_tool.is_some())
             {
                 input.buffered().await?
@@ -2019,10 +2113,21 @@ impl Host {
                             let resume = mini.as_ref()
                                 .filter(|surface| surface.confirming_exit(&self.state, &event))
                                 .and_then(|_| self.splash_review());
+                            let private_resume = if self.options.resume_hint && !self.options.mini_scrollback
+                                && super::mini::splash::confirming_key(&self.state,&event)
+                                && self.state.composer.is_empty() && !self.state.has_files()
+                                && !self.state.quiet_mini() && self.directory_owner()
+                            {
+                                self.prompt_owner(self.session_id).zip(self.copy_guard().ok())
+                            } else {None};
                             if !self.handle_terminal_event(event).await {
                                 continue;
                             }
                             if self.quitting {
+                                if private_resume.is_some() {
+                                    *confirmed=private_resume;
+                                    break;
+                                }
                                 if let (Some(surface), Some(receipt)) = (&mut mini, resume) {
                                     if self.splash_current(&receipt) && signals.received().is_none() {
                                         let size = terminal.size()?;
@@ -2935,7 +3040,12 @@ impl Host {
             if !matches!(reflowed, Some(ReviewPage::Question(_))) {
                 self.state.question_page = None;
             }
-            self.state.composer.invalidate_steer();
+            // A spinner redraw can already have shown the restored draft
+            // at the new size. Do not discard the next deliberate key
+            // because of a single late acknowledgement of that exact frame.
+            if !matches!(reflowed, Some(ReviewPage::Restored { .. })) {
+                self.state.composer.invalidate_steer();
+            }
             if !same_tool {
                 self.state.painted_tool = None;
             }

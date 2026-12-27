@@ -371,6 +371,88 @@ fn current(host: &Host) -> &crate::tui::tool_output::Menu {
 }
 
 #[tokio::test]
+async fn inspection_shortcut_describes_real_keys_and_commands_with_mouse_off() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        setup(&mut host).await;
+        host.state.mini_replay = mini.then_some(30);
+        host.state.view.mouse_capture = false;
+        host.state.keymap =
+            serde_json::from_str(r#"{"leader":"none","session.tool.details":"none"}"#).unwrap();
+        let screen = draw(&mut host);
+        assert!(screen.contains("Ctrl+P inspect tool"), "{screen}");
+        assert!(!screen.contains("Click inspect") && !screen.contains("Ctrl+X O inspect"));
+        assert!(host.state.tool_pointer.is_none());
+        let small = fork_picker::draw(&mut host, 18, 24);
+        assert!(
+            !small.contains("Ctrl+P inspec") && !small.contains("Click"),
+            "{small}"
+        );
+        let narrow = fork_picker::draw(&mut host, 60, 24);
+        assert!(narrow.contains("Ctrl+P inspect tool"), "{narrow}");
+        palette::search_transcript(&mut host, "inspect tool").await;
+        assert!(draw(&mut host).contains("Inspect tool output"));
+        // Reflowing the transcript while Commands is open must not transfer
+        // the shortcut to the result now underneath the palette.
+        assert!(!host.state.can_inspect_output());
+        key(&mut host, KeyCode::Enter).await;
+        assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+        key(&mut host, KeyCode::Esc).await;
+        assert!(draw(&mut host).contains("Ctrl+P inspect tool"));
+        palette::search_transcript(&mut host, "inspect tool").await;
+        assert!(draw(&mut host).contains("Inspect tool output"));
+        assert!(host.state.can_inspect_output());
+        key(&mut host, KeyCode::Enter).await;
+        let page = draw(&mut host);
+        assert!(page.contains("COMPILER_START"), "{page}");
+        key(&mut host, KeyCode::Esc).await;
+        host.state.view.hide_tool_details = true;
+        let screen = draw(&mut host);
+        assert!(
+            screen.contains("details hidden · Ctrl+P tool details"),
+            "{screen}"
+        );
+        assert!(!screen.contains("F7") && !screen.contains("inspect tool"));
+        palette::search_transcript(&mut host, "tool details").await;
+        assert!(draw(&mut host).contains("Tool details"));
+        key(&mut host, KeyCode::Enter).await;
+        assert!(host.state.view.hide_tool_details);
+        assert!(draw(&mut host).contains("› Tool details"));
+        key(&mut host, KeyCode::Enter).await;
+        assert!(!host.state.view.hide_tool_details);
+        key(&mut host, KeyCode::Esc).await;
+        assert!(draw(&mut host).contains("Ctrl+P inspect tool"));
+        host.state.keymap =
+            serde_json::from_str(r#"{"leader":"f5,f6","session.tool.details":"f4"}"#).unwrap();
+        let screen = draw(&mut host);
+        assert!(
+            screen.contains("F6 O inspect") && !screen.contains("F5 inspect"),
+            "{screen}"
+        );
+        key(&mut host, KeyCode::F(4)).await;
+        let screen = draw(&mut host);
+        assert!(
+            screen.contains("details hidden · F4") && !screen.contains("F7"),
+            "{screen}"
+        );
+        key(&mut host, KeyCode::F(4)).await;
+        draw(&mut host);
+        key(&mut host, KeyCode::F(6)).await;
+        key(&mut host, KeyCode::Char('o')).await;
+        assert!(draw(&mut host).contains("COMPILER_START"));
+        key(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "Unsent, stay here");
+        host.state.bookmark_rows_valid = false;
+        assert!(!draw(&mut host).contains(" O inspect"));
+        assert!(!host.state.can_inspect_output());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn literal_find_wraps_in_both_directions_and_keeps_the_same_hit_after_reflow() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);
@@ -1870,6 +1952,87 @@ mod pointer {
     }
 
     #[tokio::test]
+    async fn inspection_shortcut_belongs_to_one_card_and_only_clickable_neighbors_mention_click() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        append(&host, "first", format!("FIRST_RECEIPT\n{}", lines()), true);
+        append(&host, "last", format!("LAST_RECEIPT\n{}", lines()), true);
+        host.load_session(host.session_id).await;
+        let size = (112, 112);
+        let latest = paint(&mut host, size, "Ctrl+X O inspect");
+        let first = paint(&mut host, size, "Click inspect");
+        assert_eq!((latest.len(), first.len()), (1, 1));
+        assert!(latest[0].1 > first[0].1);
+        click(&mut host, first[0]).await;
+        assert!(draw(&mut host).contains("FIRST_RECEIPT"));
+        key(&mut host, KeyCode::Esc).await;
+        paint(&mut host, size, "Click inspect");
+        open(&mut host).await;
+        assert!(draw(&mut host).contains("LAST_RECEIPT"));
+        key(&mut host, KeyCode::Esc).await;
+        host.state.selected_tool = Some(0);
+        assert_eq!(paint(&mut host, size, "Ctrl+X O inspect"), first);
+        assert_eq!(paint(&mut host, size, "Click inspect"), latest);
+        mouse(&mut host, DOWN, latest[0]).await;
+        host.state.selected_tool = None;
+        mouse(&mut host, UP, latest[0]).await;
+        assert!(host.state.overlay.is_none());
+        host.state.view.mouse_capture = false;
+        assert!(paint(&mut host, size, "Click inspect").is_empty());
+        assert_eq!(paint(&mut host, size, "Ctrl+X O inspect"), latest);
+        assert_eq!(paint(&mut host, size, "more output lines").len(), 2);
+        host.state.view.mouse_capture = true;
+        host.state.keymap = serde_json::from_str(r#"{"leader":"none"}"#).unwrap();
+        assert_eq!(paint(&mut host, size, "Click inspect").len(), 2);
+        assert!(paint(&mut host, size, "Ctrl+X O inspect").is_empty());
+        host.state.paired_outputs.clear();
+        assert!(paint(&mut host, size, "inspect").is_empty());
+        assert!(host.state.tool_pointer.is_none());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn inspection_shortcut_honors_the_shared_pointer_budget_and_receipt_limits() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        for i in 0..5 {
+            append(&host, &format!("large{i}"), lines(), true);
+        }
+        host.load_session(host.session_id).await;
+        host.state.keymap = serde_json::from_str(r#"{"leader":"none"}"#).unwrap();
+        for entry in &mut host.state.transcript {
+            if let TranscriptEntry::Tool(card) = entry {
+                card.output
+                    .push_str(&"a".repeat(128 * 1024 - card.output.len()));
+            }
+        }
+        // Two 128 KiB targets per card. Eight fit, including arrows.
+        let size = (99, 240);
+        let click_targets = paint(&mut host, size, "Click inspect");
+        assert_eq!(click_targets.len(), 4);
+        host.state.selected_tool = Some(0);
+        let commands = paint(&mut host, size, "Ctrl+P inspect tool");
+        assert_eq!(commands.len(), 1);
+        assert!(commands[0].1 < click_targets[0].1);
+        click(&mut host, commands[0]).await;
+        assert!(host.state.overlay.is_none());
+        if let Some(TranscriptEntry::Tool(card)) = host
+            .state
+            .transcript
+            .iter_mut()
+            .find(|row| matches!(row, TranscriptEntry::Tool(_)))
+        {
+            card.output.push('x');
+        }
+        assert!(paint(&mut host, size, "Ctrl+P inspect tool").is_empty());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
     async fn mono_tool_pointer_keeps_generated_arrows_and_inspect_at_the_same_cells() {
         use crate::tui::{display::Setting, theme::ColorMode};
         let provider = MockAnthropic::start().await;
@@ -1891,6 +2054,7 @@ mod pointer {
         click(&mut host, arrow).await;
         assert!(expanded(&host, 0));
         assert_eq!(paint(&mut host, size, "v + bash"), normal);
+        host.state.selected_tool = Some(0);
         let action = paint(&mut host, size, "Ctrl+X O inspect");
         assert_eq!(action.len(), 1);
         assert_eq!(paint(&mut host, size, "~ ").len(), 1);
@@ -1898,6 +2062,9 @@ mod pointer {
         assert_eq!(paint(&mut host, size, "Ctrl+X O inspect"), action);
         host.state.colors.choice = Some(ColorMode::Never);
         assert_eq!(paint(&mut host, size, "Ctrl+X O inspect"), action);
+        host.state.selected_tool = None;
+        assert!(paint(&mut host, size, "Ctrl+X O inspect").is_empty());
+        assert_eq!(paint(&mut host, size, "Click inspect"), action);
         click(&mut host, action[0]).await;
         assert!(draw(&mut host).contains("COMPILER_START"));
         key(&mut host, KeyCode::Esc).await;
@@ -1950,9 +2117,9 @@ mod pointer {
             mouse(&mut host, UP, p).await;
             assert!(expanded(&host, 0) && !expanded(&host, 1));
             assert_eq!(paint(&mut host, size, "▾ ✓ bash"), [p]);
-            // The visible shortcut on the first card still refers to its
-            // own output when the second card has keyboard focus.
-            host.state.selected_tool = Some(1);
+            // The first card offers its accelerator only while it owns
+            // keyboard focus. Its pointer action survives a focus change.
+            host.state.selected_tool = Some(0);
             let hint = if mini {
                 "F11 O inspect"
             } else {
@@ -1960,6 +2127,9 @@ mod pointer {
             };
             let inspect = paint(&mut host, size, hint);
             assert_eq!(inspect.len(), 1);
+            host.state.selected_tool = Some(1);
+            assert!(paint(&mut host, size, hint).is_empty());
+            assert_eq!(paint(&mut host, size, "Click inspect"), inspect);
             click(&mut host, inspect[0]).await;
             let screen = draw(&mut host);
             assert!(

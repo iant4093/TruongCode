@@ -42,6 +42,13 @@ pub struct InteractiveArgs {
     /// Open the latest unarchived top-level session, or an unsent draft if none exists.
     #[arg(short = 'c', long = "continue")]
     pub resume: bool,
+    /// Show a command to reopen the starting chat after confirming quit.
+    ///
+    /// The title and session ID may remain in terminal history. Only an
+    /// eligible saved chat with a complete initial view can show the hint.
+    /// Run the command from the same project directory.
+    #[arg(long)]
+    pub resume_hint: bool,
     /// Open a specific top-level session in this workspace.
     #[arg(short = 's', long, value_name = "UUID")]
     pub session: Option<Uuid>,
@@ -83,7 +90,7 @@ pub struct MiniArgs {
     /// view. Prompts and tool contents stay in the compact full-screen view.
     /// Type to edit there, or press F12 to switch views. Small terminals
     /// use full screen automatically. Combine with --no-replay for new replies only.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "resume_hint")]
     pub scrollback: bool,
     /// Print a Mini header and, on confirmed quit, a resume command.
     ///
@@ -164,6 +171,12 @@ impl MiniLayout {
     }
 }
 
+impl InteractiveArgs {
+    pub(super) fn defer_logging(&self, level: Option<LogLevel>) -> bool {
+        self.agent.is_some() || (level.is_none() && (self.session.is_some() || self.resume))
+    }
+}
+
 impl MiniArgs {
     /// Visible history count after applying this launch's overrides.
     pub fn effective_replay_limit(&self, saved: Option<usize>) -> usize {
@@ -204,6 +217,7 @@ async fn launch_with_layout(
     piped_bytes: usize,
     log_level: Option<LogLevel>,
 ) -> Result<i32, CliError> {
+    let deferred_log = args.defer_logging(log_level);
     let root = match args.directory {
         Some(dir) => dir,
         None => runtime::current_workspace_root()?,
@@ -218,10 +232,10 @@ async fn launch_with_layout(
     let workspace = normalize_path(&root);
     let allow_draft = interactive && args.resume && args.session.is_none() && !args.fork;
     let existing = if allow_draft {
-        match latest_continuation(repository.as_ref(), &workspace)? {
+        latest_continuation(repository.as_ref(), &workspace).map(|latest| match latest {
             Continuation::Found(row) => Some(row),
             Continuation::Archived | Continuation::Empty => None,
-        }
+        })
     } else {
         resolve_continued_session(
             repository.as_ref(),
@@ -229,8 +243,13 @@ async fn launch_with_layout(
             args.session,
             args.resume,
             args.fork,
-        )?
-    };
+        )
+    }
+    .map_err(|error| match error {
+        // Storage errors can include the raw contents of a damaged row.
+        CliError::Storage(_) => super::session::history_unavailable(),
+        other => other,
+    })?;
     let review_draft = allow_draft && existing.is_none();
     let mode = args
         .mode
@@ -260,6 +279,11 @@ async fn launch_with_layout(
     }
     options.kitty_graphics =
         args.kitty_graphics && !options.mini_scrollback && tui::terminal::graphics::supported();
+    options.resume_hint = args.resume_hint
+        && interactive
+        && !options.mini_scrollback
+        && existing.is_some()
+        && !args.fork;
     options.auto_approve = auto;
     let mut runtime_options = options.runtime_options();
     if let Some(repository) = repository {
@@ -301,6 +325,8 @@ async fn launch_with_layout(
             loaded.resolve_model(id)?;
         }
         primary_agent(loaded.custom_agents.values(), requested)?;
+    }
+    if deferred_log {
         logging::init(log_level);
     }
     let launch = tui::onboarding::Launch {
@@ -428,5 +454,9 @@ async fn launch_with_layout(
     }
     let result = Box::pin(host.run_after_connect(terminal, startup)).await;
     drop(guard);
-    Ok(result?)
+    let (code, hint) = result?;
+    if let Some(hint) = hint {
+        hint.print();
+    }
+    Ok(code)
 }

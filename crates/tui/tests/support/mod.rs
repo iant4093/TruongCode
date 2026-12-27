@@ -328,13 +328,37 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-async fn write_sse(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
-    for chunk in payload.chunks(WRITE_CHUNK_BYTES) {
-        stream.write_all(chunk).await?;
-        stream.flush().await?;
-        tokio::time::sleep(Duration::from_millis(1)).await;
+/// Keep short cassettes paced, but avoid thousands of OS timer ticks on
+/// large tool inputs. One response shares its timer budget across a gate.
+#[derive(Default)]
+pub(crate) struct SsePacing {
+    timed_writes: usize,
+}
+
+impl SsePacing {
+    pub(crate) fn chunks<'a>(
+        &'a mut self,
+        body: &'a [u8],
+    ) -> impl Iterator<Item = (&'a [u8], bool)> + 'a {
+        body.chunks(WRITE_CHUNK_BYTES).map(|chunk| {
+            let delay = self.timed_writes < 64;
+            self.timed_writes += usize::from(delay);
+            (chunk, delay)
+        })
     }
-    Ok(())
+
+    async fn write_sse(&mut self, stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
+        for (chunk, delay) in self.chunks(payload) {
+            stream.write_all(chunk).await?;
+            stream.flush().await?;
+            if delay {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(())
+    }
 }
 
 async fn write_turn(
@@ -370,6 +394,7 @@ async fn write_turn(
 
     let payload = turn.sse_frames.concat();
     if turn.status == 200 {
+        let mut pacing = SsePacing::default();
         let mut body = payload.as_bytes();
         if let Some((count, (arrived, release))) = gate {
             assert!(
@@ -378,12 +403,12 @@ async fn write_turn(
             );
             let split = turn.sse_frames[..count].iter().map(String::len).sum();
             let (first, rest) = body.split_at(split);
-            write_sse(stream, first).await?;
+            pacing.write_sse(stream, first).await?;
             let _ = arrived.send(());
             let _ = release.await;
             body = rest;
         }
-        write_sse(stream, body).await?;
+        pacing.write_sse(stream, body).await?;
     } else {
         // Non-2xx turns use `sse_frames` as raw response-body fragments.
         stream.write_all(payload.as_bytes()).await?;

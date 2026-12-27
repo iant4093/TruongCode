@@ -65,6 +65,7 @@ fn shell_scripts_cover_nested_commands_and_visible_flags_without_setup() {
             "/session/rename/",
             "--max-count",
             "--no-replay",
+            "--resume-hint",
             "--from-opencode",
             "--auto",
             "--no-session-persistence",

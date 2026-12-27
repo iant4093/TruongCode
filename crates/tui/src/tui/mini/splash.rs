@@ -1,4 +1,4 @@
-//! One explicit Mini launch owns this disclosure. Eligibility never follows
+//! One explicit terminal launch owns this disclosure. Eligibility never follows
 //! a tab, project, renamed chat or new replay after the first native frame.
 use super::{inline, AppState, Event, KeyCode, KeyEventKind, KeyModifiers, Size, Surface};
 use crate::tui::{app::Guard, clipboard, saved_search, state::CopyTarget, tabs};
@@ -13,6 +13,7 @@ const BRAND: &str = "TruongCode Mini";
 pub(in crate::tui) type Review = (SessionRecord, Guard);
 
 struct Owner {
+    replay: Option<usize>,
     id: Uuid,
     created: i64,
     epoch: u64,
@@ -74,8 +75,7 @@ impl Splash {
         row: &SessionRecord,
         messages: &[Message],
     ) -> Self {
-        let owner = state
-            .mini_replay
+        let owner = Some(state.mini_replay.unwrap_or(usize::MAX))
             .filter(|&limit| {
                 row.parent_id.is_none()
                     && state.session_id == Some(row.id)
@@ -83,6 +83,7 @@ impl Splash {
                     && title_candidate(&row.title, messages, limit)
             })
             .map(|_| Owner {
+                replay: state.mini_replay,
                 id: row.id,
                 created: row.created_at,
                 epoch: state.transcript_epoch,
@@ -101,7 +102,8 @@ impl Splash {
             || row.created_at != owner.created
             || row.parent_id.is_some()
             || state.transcript_epoch != owner.epoch
-            || state.mini_replay.is_none_or(|n| n == 0)
+            || state.mini_replay != owner.replay
+            || state.mini_replay == Some(0)
             || state.worker_parent.is_some()
             || row.title != state.session_title
             || row.title.len() > 256
@@ -112,6 +114,30 @@ impl Splash {
             return None;
         }
         clipboard::checked(state, CopyTarget::Resume, guard).ok()
+    }
+
+    pub(in crate::tui) fn exit_lines(
+        &self,
+        state: &AppState,
+        size: Size,
+        review: &Review,
+    ) -> Option<Zeroizing<String>> {
+        let command = self.command(state, review)?;
+        let brand = if state.mini_replay.is_some() {
+            BRAND
+        } else {
+            "TruongCode"
+        };
+        let title = format!("{brand} - {}", state.session_title);
+        if size.height < 3
+            || !fits(&command, size)
+            || !fits(&title, size)
+            || !review.1.automatic(&title)
+            || !review.1.automatic(&command)
+        {
+            return None;
+        }
+        Some(Zeroizing::new(format!("{title}\n{}\n", command.as_str())))
     }
 
     pub(super) fn entry(
@@ -187,6 +213,17 @@ fn mini_splash_requires_complete_plain_replay_and_rejects_prompt_derived_titles(
     assert!(!title_candidate("Résumé 中文", &attached, 10));
 }
 
+pub(in crate::tui) fn confirming_key(state: &AppState, event: &Event) -> bool {
+    let Event::Key(key) = event else {
+        return false;
+    };
+    state.quit_armed
+        && key.kind == KeyEventKind::Press
+        && ((key.code == KeyCode::Esc && key.modifiers.is_empty())
+            || (matches!(key.code, KeyCode::Char('c' | 'C'))
+                && key.modifiers == KeyModifiers::CONTROL))
+}
+
 impl Surface {
     fn showing_splash(&self, state: &AppState, size: Size) -> bool {
         !self.splash.pending
@@ -198,14 +235,7 @@ impl Surface {
     }
 
     pub(in crate::tui) fn confirming_exit(&self, state: &AppState, event: &Event) -> bool {
-        let Event::Key(key) = event else {
-            return false;
-        };
-        state.quit_armed
-            && key.kind == KeyEventKind::Press
-            && ((key.code == KeyCode::Esc && key.modifiers.is_empty())
-                || (matches!(key.code, KeyCode::Char('c' | 'C'))
-                    && key.modifiers == KeyModifiers::CONTROL))
+        confirming_key(state, event)
             && self
                 .size
                 .is_some_and(|size| self.showing_splash(state, size))

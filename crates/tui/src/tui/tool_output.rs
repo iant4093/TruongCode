@@ -50,7 +50,7 @@ impl Source {
         Self::snapshot(state, entry, ordinal)
     }
 
-    fn snapshot(state: &AppState, entry: usize, ordinal: usize) -> Option<Self> {
+    fn candidate(state: &AppState, entry: usize) -> Option<(Identity, &ToolCard, uuid::Uuid)> {
         if !state.tab_idle()
             || state.worker_parent.is_some()
             || !state.bookmark_rows_valid
@@ -73,6 +73,17 @@ impl Source {
         {
             return None;
         }
+        Some((owner, card, message))
+    }
+
+    pub(super) fn can_offer_inspection(state: &AppState, entry: usize) -> bool {
+        Self::candidate(state, entry).is_some_and(|(_, card, _)| {
+            card.output.len() <= MAX_BYTES && card.output.split('\n').nth(MAX_LINES).is_none()
+        })
+    }
+
+    fn snapshot(state: &AppState, entry: usize, ordinal: usize) -> Option<Self> {
+        let (owner, card, message) = Self::candidate(state, entry)?;
         let mut stamp = DefaultHasher::new();
         message.hash(&mut stamp);
         card.call_id.hash(&mut stamp);
@@ -740,6 +751,36 @@ pub(super) struct Pointer {
     press: Option<Press>,
 }
 
+/// The generated hint and the post-layout hit map must see the same limit
+/// in the same order, including disclosure arrows on other cards. Checking
+/// space here does not hash, retain, or authorize any output.
+#[derive(Clone, Copy)]
+pub(super) struct PointerBudget(usize);
+
+impl PointerBudget {
+    pub(super) fn new() -> Self {
+        Self(8 * MAX_BYTES)
+    }
+
+    pub(super) fn after(self, state: &AppState, entry: usize, inspect: bool) -> Option<Self> {
+        let (_, card, _) = Source::candidate(state, entry)?;
+        if card.call_id.len() > opencode_core::agent::MAX_TOOL_IDENTITY_BYTES
+            || card.name.len() > opencode_core::agent::MAX_TOOL_IDENTITY_BYTES
+            || card.output.len() > MAX_BYTES
+            || card.diff.as_ref().is_some_and(|d| d.len() > MAX_BYTES)
+            || state.active_worker_at(entry)
+            || (!inspect && !card.images.is_empty())
+        {
+            return None;
+        }
+        let size = card
+            .output
+            .len()
+            .saturating_add(card.diff.as_ref().map_or(0, String::len));
+        self.0.checked_sub(size).map(Self)
+    }
+}
+
 impl fmt::Debug for Pointer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ToolPointer").finish_non_exhaustive()
@@ -747,7 +788,7 @@ impl fmt::Debug for Pointer {
 }
 
 impl Pointer {
-    fn available(state: &AppState) -> bool {
+    pub(super) fn available(state: &AppState) -> bool {
         state.selectable_chat()
             && !state.selection.active()
             && !state.quiet_mini()
@@ -797,7 +838,7 @@ impl Pointer {
         let mut hits = Vec::new();
         // Bound fingerprinting across an entire viewport, even when a huge
         // terminal shows a long run of collapsed tool results.
-        let mut remaining = 8 * MAX_BYTES;
+        let mut remaining = PointerBudget::new();
         for region in regions {
             let (ordinal, inspect) = match region.control {
                 Control::Summary { fold } => {
@@ -806,9 +847,9 @@ impl Pointer {
                     else {
                         continue;
                     };
-                    if summary.len() <= remaining {
+                    if summary.len() <= remaining.0 {
                         if let Some(target) = Summary::capture(state, region.entry, fold) {
-                            remaining -= summary.len();
+                            remaining.0 -= summary.len();
                             hits.push(Hit {
                                 cells: region.cells,
                                 target: Target::Summary(target),
@@ -819,27 +860,13 @@ impl Pointer {
                 }
                 Control::Tool { ordinal, inspect } => (ordinal, inspect),
             };
-            let Some(TranscriptEntry::Tool(card)) = state.transcript.get(region.entry) else {
+            let Some(after) = remaining.after(state, region.entry, inspect) else {
                 continue;
             };
-            let size = card
-                .output
-                .len()
-                .saturating_add(card.diff.as_ref().map_or(0, String::len));
-            if card.call_id.len() > opencode_core::agent::MAX_TOOL_IDENTITY_BYTES
-                || card.name.len() > opencode_core::agent::MAX_TOOL_IDENTITY_BYTES
-                || size > remaining
-                || card.output.len() > MAX_BYTES
-                || card.diff.as_ref().is_some_and(|d| d.len() > MAX_BYTES)
-                || state.active_worker_at(region.entry)
-                || (!inspect && !card.images.is_empty())
-            {
-                continue;
-            }
             let Some(source) = Source::snapshot(state, region.entry, ordinal) else {
                 continue;
             };
-            remaining -= size;
+            remaining = after;
             hits.push(Hit {
                 cells: region.cells,
                 target: Target::Tool(source, inspect),

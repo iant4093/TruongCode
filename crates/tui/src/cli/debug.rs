@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use opencode_core::agent::AutoCompaction;
-use opencode_core::permission::{PermissionEffect, PermissionScope};
+use opencode_core::permission::{
+    engine::validate_permission_glob, PermissionEffect, PermissionScope,
+};
 use opencode_integrations::config::{
-    ConfigError, ConfigLoader, ConfigPaths, LoadedConfig, SystemPromptSource, APP_DIR,
+    load_config, ConfigError, ConfigLoader, ConfigPaths, LoadedConfig, SystemPromptSource, APP_DIR,
 };
 use serde_json::{json, Value};
 
@@ -40,6 +42,10 @@ pub enum DebugCommand {
     },
     /// Summarize configuration sources, trust boundaries and effective settings.
     Config {
+        /// Show only configured permission rules in evaluation order. Resource filters stay hidden.
+        /// Excludes saved approvals and agent policies. Target-specific restrictions still apply.
+        #[arg(long)]
+        permissions: bool,
         /// Print compact JSON instead of pretty-printed JSON.
         #[arg(long)]
         json: bool,
@@ -55,7 +61,14 @@ pub(super) async fn command(args: DebugCommand) -> Result<i32, CliError> {
     let (report, compact) = match args {
         DebugCommand::Paths { name, json } => return show_paths(&paths, name.as_deref(), json),
         DebugCommand::Agents { json } => (agent_report(&paths)?, json),
-        DebugCommand::Config { json } => {
+        DebugCommand::Config {
+            permissions: true,
+            json,
+        } => (permission_report(&paths)?, json),
+        DebugCommand::Config {
+            permissions: false,
+            json,
+        } => {
             let loaded = ConfigLoader::new(paths.clone())
                 .load()
                 .map_err(|err| config_error(&paths, &err))?;
@@ -176,6 +189,50 @@ fn agent_report(paths: &ConfigPaths) -> Result<Value, CliError> {
         })
         .collect();
     Ok(json!({"agents": agents, "notice_count":list.notices.len()}))
+}
+
+fn permission_report(paths: &ConfigPaths) -> Result<Value, CliError> {
+    // Use the same resolved layers as the runtime. Their order already accounts
+    // for specificity, equal-priority declarations and discarded project grants.
+    let config = load_config(paths).map_err(|err| config_error(paths, &err))?;
+    let mut rules = Vec::with_capacity(config.permission_rules().len());
+    for rule in config.permission_rules() {
+        // The engine compiles these after loading settings, and its raw error
+        // includes the pattern. Never print a partial or unusable policy.
+        validate_permission_glob(&rule.pattern).map_err(|_| {
+            let layer = match rule.scope {
+                PermissionScope::Global => "global",
+                PermissionScope::Project => "project",
+            };
+            CliError::Message(format!(
+                "Invalid {layer} permission filter for {}.",
+                rule.action
+            ))
+        })?;
+        let resource = match rule.pattern.as_str() {
+            "*" | "**" => "catch_all",
+            _ => "filtered",
+        };
+        rules.push(json!({
+            "scope": rule.scope,
+            "action": rule.action,
+            "effect": rule.effect,
+            "resource": resource,
+        }));
+    }
+    Ok(json!({
+        "redacted": true,
+        "scope": "configuration_only",
+        "precedence": {
+            "order": "global_then_project",
+            "ordinary_rules": "last_match_wins",
+            "matching_global_deny": "always_wins",
+            "no_match": PermissionEffect::Ask,
+            "project_allow": "ignored",
+            "target_specific_restrictions": "still_apply",
+        },
+        "rules": rules,
+    }))
 }
 
 fn config_report(loaded: &LoadedConfig) -> Value {

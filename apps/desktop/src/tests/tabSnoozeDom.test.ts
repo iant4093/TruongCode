@@ -11,9 +11,13 @@ import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { MESSAGE_ID, NOW, session, snapshot, userMessage } from './fixtures';
 
 const invoke = vi.hoisted(() => vi.fn());
+const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: async (name: string, fn: (event: { payload: unknown }) => void) => {
+  listeners.set(name, fn);
+  return () => listeners.delete(name);
+} }));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -44,8 +48,12 @@ let root: Root;
 let host: HTMLDivElement;
 let focused: boolean;
 let settle: () => Promise<void>;
+let running: string[];
+const worker = session({ id: '44444444-1111-4111-8111-111111111111', parent_id: second.sessionId });
 
 beforeEach(() => {
+  running = [];
+  listeners.clear();
   localStorage.clear();
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   vi.setSystemTime(NOW);
@@ -67,7 +75,8 @@ beforeEach(() => {
       case 'bootstrap':
       case 'load_session': {
         const current = sessions.find((row) => row.id === args?.sessionId) ?? sessions[0]!;
-        return snapshot({ workspace_path: workspace, session: current, sessions,
+        return snapshot({ workspace_path: workspace, session: current, sessions: running.length ? [...sessions, worker] : sessions,
+          busy: running.includes(current.id), running_session_ids: running, running_session_id: running[0] ?? null,
           messages: [userMessage(MESSAGE_ID, 'Private message', NOW, current.id)] });
       }
       case 'closed_chat_owners': return lookup(args!.sessionIds);
@@ -93,6 +102,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   expect(invoke.mock.calls.filter(([name]) => [
     'send_prompt', 'cancel_turn', 'stop_session_turn', 'delete_session', 'open_session_anywhere',
+    'answer_secret_request', 'answer_question', 'reply_permission',
   ].includes(name))).toEqual([]);
 });
 
@@ -260,6 +270,165 @@ function deferredReply() {
 }
 
 const delay = 30 * 60_000;
+
+describe('snooze until this reply', () => {
+  const option = () => dialog()?.querySelector<HTMLButtonElement>('.snooze-reply');
+  async function arm(target = second) {
+    await choose(target);
+    expect(option()?.textContent).toContain('1 hour');
+    await click(option()!);
+    await settle();
+    expect(tab(target)).toBeNull();
+    expect(saved()).toContainEqual(expect.objectContaining({ id: target.id, wakeAt: NOW + 2 * delay }));
+  }
+  const emit = (payload: unknown, channel = 'agent-event') =>
+    act(async () => listeners.get(channel)!({ payload }));
+  const finish = async (session_id = second.sessionId, reason = 'completed') => {
+    running = running.filter(id => id !== session_id);
+    await emit({ type: 'turn_finished', session_id, steps: 1, reason });
+    await settle();
+  };
+
+  it('never offers it for idle sessions or inferred worker activity', async () => {
+    running = [worker.id];
+    await mount();
+    await choose();
+    expect(option()).toBeNull();
+    await click(byText('30 minutes'));
+    await settle();
+    await finish(worker.id);
+    expect(tab(second)).toBeNull();
+    expect(saved()).toMatchObject([{ id: second.id, wakeAt: NOW + delay }]);
+  });
+
+  it.each([false, true])('returns only the matching view, preserving focus and drafts (top=%s)', async top => {
+    running = [second.sessionId, tabs[2].sessionId];
+    await mount([...tabs, duplicate], top);
+    await arm(duplicate);
+    await snooze(second);
+    await writeDraft();
+    composer().setSelectionRange(2, 7);
+    await finish(tabs[2].sessionId);
+    await finish(worker.id);
+    expect(names()).toEqual([first.id, tabs[2].id]);
+    await finish(second.sessionId, 'cancelled');
+    expect(names()).toEqual([first.id, tabs[2].id, duplicate.id]);
+    expect(saved().map(row => row.id)).toEqual([second.id]);
+    expect(document.activeElement).toBe(composer());
+    expect(composer().value).toBe('Keep my draft');
+    expect([composer().selectionStart, composer().selectionEnd]).toEqual([2, 7]);
+    expect(switchCalls()).toEqual([]);
+    await finish();
+    expect(names()).toEqual([first.id, tabs[2].id, duplicate.id]);
+  });
+
+  it('checks the active transition and never switches back on a return', async () => {
+    running = [first.sessionId];
+    await mount();
+    await arm(first);
+    expect(tab(second).getAttribute('aria-selected')).toBe('true');
+    await finish(first.sessionId);
+    expect(tab(first)).toBeTruthy();
+    expect(tab(second).getAttribute('aria-selected')).toBe('true');
+    expect(switchCalls()).toEqual([['load_session', { sessionId: second.sessionId }]]);
+  });
+
+  it.each(['approval', 'question', 'secret'])('brings back a chat needing %s without answering or stealing focus', async kind => {
+    running = [second.sessionId];
+    await mount();
+    await arm();
+    const reply = deferredReply();
+    lookup.mockImplementationOnce(() => reply.promise);
+    const request = { session_id: worker.id, id: 'owner', call_id: 'private', created_at: NOW };
+    if (kind === 'approval') {
+      await emit({ type: 'permission_requested', request: { ...request, action: 'edit', target: 'private.txt' } });
+    } else if (kind === 'question') {
+      await emit({ ...request, questions: [{ question: 'private', options: [{ label: 'private' }] }] }, 'question-asked');
+    } else {
+      await emit({ ...request, name: 'PRIVATE_KEY', reason: 'private reason', scope: 'project' }, 'secret-requested');
+    }
+    const before = document.activeElement;
+    expect(tab(second)).toBeNull();
+    await act(async () => reply.resolve(ownerRows([second.sessionId])));
+    await settle();
+    expect(tab(second)?.getAttribute('aria-label')).toBe('Local changes · Needs ' + (kind === 'approval' ? 'approval' : 'input'));
+    expect(tab(first).getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(before);
+    expect(saved()).toEqual([]);
+    expect(switchCalls()).toEqual([]);
+    expect(localStorage.getItem(PREFS_STORAGE_KEY)).not.toMatch(/private|needs|replySnoozes/i);
+  });
+
+  it('waits for foreground while retaining the original time if the window restarts', async () => {
+    running = [second.sessionId, tabs[2].sessionId];
+    await mount();
+    await arm();
+    await arm(tabs[2]);
+    const record = localStorage.getItem(PREFS_STORAGE_KEY)!;
+    expect(record).not.toMatch(/replySnoozes|private|running|reply|Local changes/);
+    await focus(false);
+    await finish();
+    expect(tab(second)).toBeNull();
+    await focus(true);
+    expect(tab(second)).toBeTruthy();
+    await restart();
+    await finish(tabs[2].sessionId);
+    expect(tab(tabs[2])).toBeNull();
+    await advance(2 * delay);
+    expect(tab(tabs[2])).toBeTruthy();
+    expect(switchCalls()).toEqual([]);
+  });
+
+  it('invalidates the pending choice on completion before native ownership arrives', async () => {
+    running = [second.sessionId];
+    await mount();
+    await choose();
+    const reply = deferredReply();
+    lookup.mockImplementationOnce(() => reply.promise);
+    await click(option()!);
+    await finish();
+    await act(async () => reply.resolve(ownerRows([second.sessionId])));
+    await settle();
+    expect(tab(second)).toBeTruthy();
+    expect(saved()).toEqual([]);
+    expect(dialog()).toBeNull();
+  });
+
+  it('honors a hide from another window before the reply lookup resolves', async () => {
+    running = [second.sessionId];
+    await mount();
+    await arm();
+    const reply = deferredReply();
+    lookup.mockImplementationOnce(() => reply.promise);
+    await emit({ type: 'permission_requested', request: {
+      session_id: worker.id, id: 'pending', action: 'edit', target: 'private.txt',
+    } });
+    expect(lookup).toHaveBeenCalledTimes(2);
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [second.sessionId] }));
+    await act(async () => reply.resolve(ownerRows([second.sessionId])));
+    await settle();
+    expect(tab(second)).toBeNull();
+    expect(saved()).toEqual([]);
+    expect(switchCalls()).toEqual([]);
+  });
+
+  it('respects undo and a later explicit close or replacement of the owner', async () => {
+    running = [second.sessionId, tabs[2].sessionId];
+    await mount();
+    await arm();
+    await click(byText('Undo snooze'));
+    await settle();
+    expect(tab(second)).toBeTruthy();
+    await act(async () => { tab(second).dispatchEvent(new MouseEvent('auxclick', { bubbles: true, button: 1 })); });
+    await finish();
+    expect(tab(second)).toBeNull();
+    await arm(tabs[2]);
+    lookup.mockImplementation(async ids => ownerRows(ids).map(row => ({ ...row, created_at: row.created_at + 1 })));
+    await finish(tabs[2].sessionId);
+    expect(tab(tabs[2])).toBeNull();
+    expect(saved()).toEqual([]);
+  });
+});
 
 describe('tab snoozes in the workbench', () => {
   it('leaves opted-out users without actions, storage work or timers', async () => {

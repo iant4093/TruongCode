@@ -1,18 +1,18 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
-import { SNOOZE_OPTIONS, type SnoozedTab, type SnoozeFor } from '../lib/tabSnooze';
+import { SNOOZE_OPTIONS, type ReplySnooze, type SnoozedTab, type SnoozeFor } from '../lib/tabSnooze';
 
 export function returnTime(at: number) {
   return new Date(at).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric',
     hour: 'numeric', minute: '2-digit' });
 }
 
-export type SnoozeChoice = { duration: SnoozeFor } | { tab: SnoozedTab; cancel: boolean };
+export type SnoozeChoice = { duration: SnoozeFor | 'reply' } | { tab: SnoozedTab; cancel: boolean };
 
 export function TabSnoozeDialog({ target, rows, full, onChoose, onDismiss }: {
   full: boolean;
-  target: { title: string; active: boolean; last: boolean } | null;
-  rows: { tab: SnoozedTab; title: string }[];
+  target: { title: string; active: boolean; last: boolean; reply?: boolean } | null;
+  rows: { tab: SnoozedTab; title: string; reply?: ReplySnooze['state'] }[];
   onChoose: (choice: SnoozeChoice) => Promise<void>;
   onDismiss: () => void;
 }) {
@@ -53,13 +53,19 @@ export function TabSnoozeDialog({ target, rows, full, onChoose, onDismiss }: {
       </p>
       {!target && full && <p role="status">The tab strip is full. Close a tab to make room.</p>}
       {target ? <div className="snooze-options">
+        {target.reply && <button type="button" className="button snooze-reply" disabled={busy}
+          onClick={() => void choose({ duration: 'reply' })}>
+          Until this reply finishes
+          <span>Also returns when input is needed or after 1 hour. After a restart, only the timer applies.</span>
+        </button>}
         {SNOOZE_OPTIONS.map(([duration, label]) => <button type="button" className="button"
           key={duration} disabled={busy} onClick={() => void choose({ duration })}>{label}</button>)}
       </div> : <ul className="snooze-list">
-        {rows.map(({ tab, title }) => <li key={tab.id}>
+        {rows.map(({ tab, title, reply }) => <li key={tab.id}>
           <div><strong><bdi>{title}</bdi></strong>
-            <span>{tab.id.includes('~') && 'View ' + tab.id.split('~')[1] + ' · '}{returnTime(tab.wakeAt)}</span>
-            {full && tab.wakeAt <= Date.now() && <span> · Waiting for space</span>}
+            <span>{tab.id.includes('~') && 'View ' + tab.id.split('~')[1] + ' · '}
+              {reply === 'running' ? 'Reply ends or ' : reply ? 'Ready · ' : ''}{returnTime(tab.wakeAt)}</span>
+            {full && (tab.wakeAt <= Date.now() || (reply && reply !== 'running')) && <span> · Waiting for space</span>}
           </div>
           <button type="button" className="button" disabled={busy || full}
             aria-label={'Return now · ' + title + ' · View ' + (tab.id.split('~')[1] ?? '1')} onClick={() => void choose({ tab, cancel: false })}>Return now</button>

@@ -202,3 +202,131 @@ fn mini_splash_never_resumes_from_a_stale_or_unreviewed_terminal() {
         assert!(!public.contains("unreviewed"));
     }
 }
+
+#[test]
+fn private_resume_hint_is_opt_in_and_reopens_only_the_primary_after_terminal_restore() {
+    for entry in ["tui", "mini", "root"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut args = Vec::new();
+        if entry != "root" {
+            args.push(entry);
+        }
+        args.push("--resume-hint");
+        let (cmd, db, id) = fixture(root.path(), &args, LABEL);
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        let layout = if entry == "mini" { "mini" } else { "tui" };
+        let command = format!("opencode-rs {layout} --session {id}");
+        assert!(!String::from_utf8_lossy(&term.bytes).contains(&command));
+        term.send(b"\x03");
+        term.wait("again to quit");
+        term.send(b"\x03");
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while term.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            term.pump();
+        }
+        while term.pump() {}
+        assert!(term.child.wait().unwrap().success());
+        assert_eq!(flags(&term.slave), term.initial);
+        let public = Pty::primary(&term.bytes);
+        assert!(
+            public.contains(&format!(
+                "TruongCode{} - {LABEL}",
+                if entry == "mini" { " Mini" } else { "" }
+            )),
+            "{entry} {public:?}"
+        );
+        assert_eq!(public.matches(&command).count(), 1, "{public:?}");
+        let raw = String::from_utf8_lossy(&term.bytes);
+        assert!(raw.rfind(LEAVE) < raw.find(&command));
+        assert!(
+            !public.contains("private_question")
+                && !public.contains("private_followup")
+                && !public.contains("RECENT_REPLY")
+        );
+        assert_eq!(db.load_messages(id).unwrap().len(), 4);
+    }
+}
+
+#[test]
+fn private_resume_hint_is_withheld_for_stale_private_or_interrupted_chats() {
+    for case in [
+        "default",
+        "default-mini",
+        "quiet",
+        "rename",
+        "archive",
+        "small",
+        "draft",
+        "unsafe",
+        "signal",
+        "partial",
+        "dumb",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut args = if case == "partial" {
+            vec!["mini", "--replay-limit", "1"]
+        } else if case == "default-mini" {
+            vec!["mini"]
+        } else if case == "quiet" {
+            vec!["mini", "--quiet"]
+        } else {
+            vec!["tui"]
+        };
+        if !case.starts_with("default") {
+            args.push("--resume-hint");
+        }
+        let title = if case == "unsafe" {
+            "private_question"
+        } else {
+            LABEL
+        };
+        let (mut cmd, db, id) = fixture(root.path(), &args, title);
+        if case == "dumb" {
+            cmd.env("TERM", "dumb");
+        }
+        let mut term = Pty::attach_with_size(
+            cmd,
+            false,
+            geometry(30, if case == "small" { 50 } else { 120 }),
+        );
+        term.wait("RECENT_REPLY");
+        match case {
+            "archive" => db.set_session_archived(id, true).unwrap(),
+            "rename" => {
+                db.update_session_title(id, "unreviewed").unwrap();
+            }
+            "draft" => {
+                term.send(b"\x1b[200~PRIVATE_DRAFT\x1b[201~");
+                term.wait_for_draft_frame("PRIVATE_DRAFT");
+            }
+            _ => {}
+        }
+        if case == "signal" {
+            term.send(b"\x03");
+            term.wait("again to quit");
+            signal_owned_terminal(&mut term, libc::SIGTERM);
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while term.child.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < deadline);
+                term.pump();
+            }
+            while term.pump() {}
+            assert_eq!(term.child.wait().unwrap().code(), Some(128 + libc::SIGTERM));
+            assert_eq!(flags(&term.slave), term.initial);
+        } else {
+            term.shutdown();
+        }
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            &id.to_string(),
+            "--session",
+            title,
+            "unreviewed",
+            "PRIVATE_DRAFT",
+        ] {
+            assert!(!public.contains(hidden), "{case} {public:?}");
+        }
+    }
+}

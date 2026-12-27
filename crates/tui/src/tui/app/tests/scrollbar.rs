@@ -641,6 +641,49 @@ mod latest {
     }
 
     #[tokio::test]
+    async fn inspection_shortcut_advertises_effective_latest_command_without_mouse() {
+        let endpoint = MockAnthropic::start().await;
+        for mini in [false, true] {
+            let fixture = TuiFixture::new(&endpoint.base_url);
+            let mut host = test_host(&fixture).await;
+            rows(&mut host, 55);
+            host.state.view.mouse_capture = false;
+            host.state.mini_replay = mini.then_some(30);
+            for (binding, hint, code, modifiers) in [
+                ("f5", "F5 latest", KeyCode::F(5), KeyModifiers::NONE),
+                (
+                    "none",
+                    "Ctrl+Alt+G latest",
+                    KeyCode::Char('g'),
+                    KeyModifiers::CONTROL | KeyModifiers::ALT,
+                ),
+            ] {
+                host.state.keymap =
+                    serde_json::from_value(serde_json::json!({"session.last":binding})).unwrap();
+                host.state.scroll_up(16);
+                let label = row(&paint(&mut host, 98, 21), 0);
+                assert!(
+                    label.contains(hint) && !label.contains("Ctrl+End"),
+                    "{label}"
+                );
+                assert!(host.state.latest_pointer.is_none());
+                host_key(&mut host, code, modifiers).await;
+                assert!(host.state.follow_latest && host.state.scroll_back == 0);
+                assert!(!row(&paint(&mut host, 98, 21), 0).contains("latest"));
+            }
+            host.state.keymap =
+                serde_json::from_str(r#"{"leader":"f5,f6","session.last":"<leader>z"}"#).unwrap();
+            host.state.scroll_up(16);
+            assert!(row(&paint(&mut host, 98, 21), 0).contains("F6 Z latest"));
+            host_key_plain(&mut host, KeyCode::F(6)).await;
+            host_key_plain(&mut host, KeyCode::Char('z')).await;
+            assert!(host.state.follow_latest && host.state.scroll_back == 0);
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
     async fn latest_cue_fits_beside_priority_badges_and_disappears_when_content_fits() {
         let endpoint = MockAnthropic::start().await;
         let fixture = TuiFixture::new(&endpoint.base_url);

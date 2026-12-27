@@ -1059,16 +1059,24 @@ pub async fn run(cli: Cli) -> i32 {
     {
         opencode_integrations::config::provider_roots::capture();
         // Check explicit agents and prompt-derived titles before creating
-        // either the diagnostic log or a new session database.
+        // a log. Opening an existing chat also defers implicit diagnostics
+        // until the interactive launch has validated the selection.
         let check_launch = match &command {
             Command::Run(args) => args.agent.is_some() || args.title.as_deref() == Some(""),
-            Command::Tui(args) => args.agent.is_some(),
-            Command::Mini(args) => args.interactive.agent.is_some(),
+            Command::Tui(args) => args.defer_logging(cli.log_level),
+            Command::Mini(args) => args.interactive.defer_logging(cli.log_level),
             _ => false,
         };
         let explicit_log_only = matches!(
             &command,
-            Command::Run(_) | Command::Stats(_) | Command::Sessions(_) | Command::Export(_)
+            Command::Run(_)
+                | Command::Stats(_)
+                | Command::Sessions(_)
+                | Command::Export(_)
+                | Command::Debug(debug::DebugCommand::Config {
+                    permissions: true,
+                    ..
+                })
         ) || matches!(&command, Command::Review(args) if !matches!(args.source, CliReviewSource::Session))
             || matches!(&command, Command::Session(args) if args.explicit_log_only());
         if !check_launch
@@ -1422,19 +1430,21 @@ enum Continuation {
     Empty,
 }
 
-// Interactive launches only open a store before agent validation when one exists
-// and a session must be resolved first. A valid launch without a
-// repository opens its persistent store during runtime construction.
+// Opening or continuing a chat is a lookup, even on a fresh profile.
+// Only a valid interactive draft may proceed without a store on that path.
+// Its runtime will open the persistent store after model and agent checks.
 fn launch_repository(
     paths: &ConfigPaths,
     check_agent: bool,
     needs_session: bool,
 ) -> Result<Option<SqliteRepository>, CliError> {
-    let path = runtime::database_path(paths);
-    if check_agent && (!needs_session || matches!(path.try_exists(), Ok(false))) {
+    if needs_session {
+        return session::existing_repository(paths);
+    }
+    if check_agent {
         return Ok(None);
     }
-    Ok(Some(SqliteRepository::open(path)?))
+    Ok(Some(SqliteRepository::open(runtime::database_path(paths))?))
 }
 
 fn latest_continuation(

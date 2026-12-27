@@ -13,7 +13,7 @@ struct Lab {
 }
 
 impl Lab {
-    fn new() -> Self {
+    fn empty() -> Self {
         let root = TempDir::new().unwrap();
         let project = root.path().join("private-workspace");
         std::fs::create_dir(&project).unwrap();
@@ -22,10 +22,15 @@ impl Lab {
             root.path().join("data"),
             canonicalize_workspace(&project).unwrap(),
         );
-        std::fs::create_dir_all(&paths.global_config_dir).unwrap();
-        std::fs::create_dir_all(&paths.data_dir).unwrap();
-        std::fs::write(&paths.auth_file, "private-unparseable-credential [").unwrap();
         Self { root, paths }
+    }
+
+    fn new() -> Self {
+        let lab = Self::empty();
+        std::fs::create_dir_all(&lab.paths.global_config_dir).unwrap();
+        std::fs::create_dir_all(&lab.paths.data_dir).unwrap();
+        std::fs::write(&lab.paths.auth_file, "private-unparseable-credential [").unwrap();
+        lab
     }
 
     fn invoke(&self, args: &[&str]) -> Output {
@@ -220,6 +225,228 @@ transport = "invalid"
     );
     assert_eq!(effective["permissions"]["global"]["deny"], 1);
     assert!(!database_path(&lab.paths).exists());
+}
+
+fn permissions(lab: &Lab) -> Value {
+    let pretty = lab.run(&["config", "--permissions"]);
+    let compact = lab.run(&["config", "--permissions", "--json"]);
+    assert!(pretty.starts_with("{\n") && pretty.ends_with("}\n"));
+    assert_eq!(compact.lines().count(), 1);
+    let value: Value = serde_json::from_str(&pretty).unwrap();
+    assert_eq!(value, serde_json::from_str::<Value>(&compact).unwrap());
+    value
+}
+
+#[test]
+fn permission_view_explains_empty_policy_without_setting_up_a_profile() {
+    let lab = Lab::empty();
+    let empty = permissions(&lab);
+    assert_eq!(
+        empty,
+        json!({
+            "redacted": true,
+            "scope": "configuration_only",
+            "precedence": {
+                "order": "global_then_project",
+                "ordinary_rules": "last_match_wins",
+                "matching_global_deny": "always_wins",
+                "no_match": "ask",
+                "project_allow": "ignored",
+                "target_specific_restrictions": "still_apply",
+            },
+            "rules": [],
+        })
+    );
+    std::fs::write(
+        &lab.paths.project_config,
+        r#"
+[permissions]
+read = "allow"
+bash = { "private-command" = "allow", "private-invalid-[" = "allow" }
+"#,
+    )
+    .unwrap();
+    // A grant dropped during resolution is neither validated nor counted.
+    assert_eq!(permissions(&lab), empty);
+    for name in ["cfg", "data", "state", "cache"] {
+        assert!(!lab.root.path().join(name).exists(), "{name}");
+    }
+    let explicit = lab.run(&["config", "--permissions", "--json", "--log-level=debug"]);
+    assert_eq!(serde_json::from_str::<Value>(&explicit).unwrap(), empty);
+    let log = std::fs::read_to_string(lab.root.path().join("state/opencode-rs/debug.log")).unwrap();
+    assert!(log.contains("Local CLI diagnostics enabled") && !log.contains("private-"));
+    assert!(!lab.paths.data_dir.exists());
+}
+
+#[test]
+fn permission_view_follows_engine_order_with_specificity_aliases_and_project_restrictions() {
+    use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
+    use opencode_core::{EventBus, PermissionAction, PermissionEffect};
+
+    let lab = Lab::new();
+    std::fs::write(
+        &lab.paths.global_config,
+        r#"
+[permissions]
+bash = { "private-zeta" = "allow", "private-*" = "deny", "private-beta" = "ask", "*" = "ask" }
+read = { "**" = "allow" }
+webfetch = { "https://private-host.example/private-token" = "ask" }
+subagent = { "private-agent" = "deny" }
+mcp = "deny"
+browser = "ask"
+[mcp.servers.private-server]
+transport = "streamable_http"
+url = "https://private-host.example/private-url"
+headers = { Authorization = "Bearer private-token", X-Custom = "private-header" }
+"#,
+    )
+    .unwrap();
+    let global = permissions(&lab);
+    assert_eq!(global["rules"].as_array().unwrap().len(), 9);
+    std::fs::write(
+        &lab.paths.project_config,
+        r#"
+[permissions]
+shell = { "private-zeta" = "ask", "*" = "allow" }
+read = { "private-denied" = "deny", "private-grant" = "allow", "*" = "ask" }
+edit = "allow"
+glob = "deny"
+grep = "ask"
+[mcp.servers.private-project]
+transport = "invalid"
+"#,
+    )
+    .unwrap();
+    let report = permissions(&lab);
+    let row = |scope, action, effect, resource| {
+        json!({
+            "scope": scope, "action": action, "effect": effect, "resource": resource,
+        })
+    };
+    let expected = [
+        row("global", "shell", "ask", "catch_all"),
+        row("global", "shell", "deny", "filtered"),
+        row("global", "shell", "allow", "filtered"),
+        row("global", "shell", "ask", "filtered"),
+        row("global", "read", "allow", "catch_all"),
+        row("global", "webfetch", "ask", "filtered"),
+        row("global", "subagent", "deny", "filtered"),
+        row("global", "mcp", "deny", "catch_all"),
+        row("global", "browser", "ask", "catch_all"),
+        row("project", "shell", "ask", "filtered"),
+        row("project", "read", "ask", "catch_all"),
+        row("project", "read", "deny", "filtered"),
+        row("project", "glob", "deny", "catch_all"),
+        row("project", "grep", "ask", "catch_all"),
+    ];
+    assert_eq!(global["rules"], json!(&expected[..9]));
+    assert_eq!(report["rules"], json!(expected));
+    // Check the precedence claims against the same engine used by a live turn.
+    let config = opencode_integrations::config::load_config(&lab.paths).unwrap();
+    let engine = PermissionEngine::new(
+        EventBus::new(8),
+        config.permissions,
+        PermissionMode::Interactive,
+    )
+    .unwrap();
+    for (action, target, result) in [
+        (
+            PermissionAction::Shell,
+            "private-zeta",
+            PermissionEffect::Deny,
+        ),
+        (
+            PermissionAction::Read,
+            "private-grant",
+            PermissionEffect::Ask,
+        ),
+        (
+            PermissionAction::Read,
+            "private-denied",
+            PermissionEffect::Deny,
+        ),
+        (PermissionAction::Edit, "anything", PermissionEffect::Ask),
+    ] {
+        assert_eq!(engine.evaluate(action, target), result);
+    }
+    assert!(!database_path(&lab.paths).exists());
+    assert!(!lab.root.path().join("state").exists());
+    let normal: Value = serde_json::from_str(&lab.run(&["config", "--json"])).unwrap();
+    assert!(normal.get("rules").is_none());
+    assert_eq!(
+        normal["effective"]["permissions"]["project"],
+        json!({"allow":0,"ask":3,"deny":2})
+    );
+}
+
+#[test]
+fn permission_view_uses_only_resolved_settings_even_with_invalid_unrelated_files() {
+    let lab = Lab::new();
+    std::fs::write(&lab.paths.global_config, "[permissions]\nedit = 'deny'\n").unwrap();
+    let before = permissions(&lab);
+    std::fs::write(lab.paths.user_model_catalog(), "private-model [").unwrap();
+    std::fs::write(&lab.paths.global_instructions, [0xff, 0xfe]).unwrap();
+    std::fs::create_dir_all(&lab.paths.project_agents_dir).unwrap();
+    std::fs::write(
+        lab.paths.project_agents_dir.join("private-agent.md"),
+        "private-body",
+    )
+    .unwrap();
+    std::fs::write(database_path(&lab.paths), "private-unreadable-database").unwrap();
+    assert_eq!(permissions(&lab), before);
+    assert_eq!(
+        std::fs::read(database_path(&lab.paths)).unwrap(),
+        b"private-unreadable-database"
+    );
+    assert!(!lab.root.path().join("state").exists());
+    assert!(!lab.invoke(&["config"]).status.success());
+}
+
+#[test]
+fn permission_view_rejects_invalid_settings_and_patterns_without_partial_or_private_output() {
+    for (project, bad, expected) in [
+        (false, "private-action = 'allow'", "global config.toml"),
+        (true, "shell = 'private-effect'", "project opencode.toml"),
+        (
+            false,
+            "edit = { 'private-line' = 42 }",
+            "global config.toml",
+        ),
+        (true, "mcp = 'private-broken", "project opencode.toml"),
+        (
+            false,
+            "bash = { 'private-[' = 'allow' }",
+            "global permission filter for shell",
+        ),
+        (
+            true,
+            "read = { 'private-[' = 'deny' }",
+            "project permission filter for read",
+        ),
+    ] {
+        let lab = Lab::new();
+        let target = if project {
+            &lab.paths.project_config
+        } else {
+            &lab.paths.global_config
+        };
+        std::fs::write(target, format!("[permissions]\nglob = 'ask'\n{bad}\n")).unwrap();
+        for args in [
+            &["config", "--permissions"][..],
+            &["config", "--json", "--permissions"],
+        ] {
+            let output = lab.invoke(args);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(error.contains(expected), "{error}");
+            assert!(
+                !error.contains("private-") && !error.contains(&*lab.root.path().to_string_lossy())
+            );
+        }
+        assert!(!database_path(&lab.paths).exists());
+        assert!(!lab.root.path().join("state").exists());
+    }
 }
 
 #[test]
