@@ -777,3 +777,247 @@ fn reconnect_cancellation_and_signals_restore_the_terminal_before_any_oauth_star
         assert_eq!(fs::read_to_string(&paths.global_config).unwrap(), config);
     }
 }
+
+#[test]
+fn browse_login_groups_providers_and_mcp_without_prompting_for_the_wrong_account() {
+    for case in ["api", "decline", "changed", "rotated", "cancel"] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let config=format!(
+            "{}\n[mcp.servers.openai]\ntransport='streamable_http'\nurl='{base}/private-service'\n\
+            [mcp.servers.private_oauth]\ntransport='streamable_http'\nurl='{base}/never'\n\
+            [mcp.servers.private_header]\ntransport='streamable_http'\nurl='{base}/private-header'\nheaders={{Authorization='Bearer private_header'}}\n",
+            registrations(&base)
+        );
+        let (paths, store) = setup(root.path(), &config);
+        store
+            .write_server("zulu", &saved(&format!("{base}/mcp"), "private_oauth"))
+            .unwrap();
+        let catalog = root.path().join("catalog.toml");
+        let mut text = String::new();
+        for name in ["custom", "anthropic", "openai", "private_env"] {
+            text.push_str(&format!("[[providers]]\nid='{name}'\nkind='openai_compat'\nbase_url='{base}/v1'\napi_key_env='{name}_KEY'\n"));
+        }
+        fs::write(&catalog, text).unwrap();
+        let args = if case == "api" {
+            &["login", "--method=browse"][..]
+        } else {
+            &["auth", "login", "--method", "browse"][..]
+        };
+        let mut command = export_command(root.path(), &paths.workspace_root, args);
+        command
+            .env("OPENCODE_RS_MODELS", catalog)
+            .env("anthropic_KEY", "private_env");
+        let mut term = Pty::attach(command, false);
+        term.wait("Connect an integration");
+        for label in [
+            "1. MCP: alpha (not signed in)",
+            "2. MCP: openai (not signed in)",
+            "3. MCP: zulu (saved sign-in)",
+            "4. Popular: openai",
+            "5. Popular: anthropic (env active)",
+            "6. Services: custom",
+            "Integration number or name",
+        ] {
+            term.wait(label);
+        }
+        match case {
+            "api" => {
+                term.send(b"openai\r");
+                WorkbenchScreen::new().check(
+                    &mut term,
+                    &[
+                        "Ambiguous. Use arrows to choose",
+                        "2. MCP: openai",
+                        "4. Popular: openai",
+                    ],
+                    &["3. MCP: zulu", "6. Services: custom"],
+                );
+                term.send(b"\x1b[B\r");
+                term.wait("API key for provider `openai`");
+                term.send(b"private_new_key\r");
+                wait_for_export_exit(&mut term, 0);
+                let auth = paths.auth_store().load().unwrap();
+                assert!(auth.providers["openai"].api_key == "private_new_key");
+                assert_eq!(auth.providers.len(), 1);
+            }
+            "cancel" => {
+                term.send(b"\x1b");
+                wait_for_export_exit(&mut term, 1);
+            }
+            "rotated" => {
+                store
+                    .write_server("zulu", &saved(&format!("{base}/mcp"), "rotated_secret"))
+                    .unwrap();
+                term.send(b"3\r");
+                wait_for_export_exit(&mut term, 1);
+                assert!(String::from_utf8_lossy(&term.bytes).contains("sign-in changed"));
+            }
+            _ => {
+                term.send(b"2\r");
+                term.wait("Open a browser to sign in to MCP server openai? [y/N]");
+                term.wait("Enter confirm");
+                if case == "changed" {
+                    fs::write(
+                        &paths.global_config,
+                        config.replace("/private-service", "/different-service"),
+                    )
+                    .unwrap();
+                    term.send(b"y\r");
+                    wait_for_export_exit(&mut term, 1);
+                    assert!(String::from_utf8_lossy(&term.bytes).contains("registration changed"));
+                } else {
+                    term.send(b"\r");
+                    wait_for_export_exit(&mut term, 0);
+                }
+            }
+        }
+        let output = String::from_utf8_lossy(&term.bytes);
+        if case != "api" {
+            assert!(!paths.auth_file.exists() && !output.contains("API key for provider"));
+        }
+        for omitted in [
+            "private_",
+            "rotated_secret",
+            "http://",
+            "project-only",
+            "Starting OAuth",
+            "never-start",
+            "unsafe",
+            "disabled",
+        ] {
+            assert!(!output.contains(omitted), "{case}: {omitted}");
+        }
+        assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+        assert_eq!(store.servers().unwrap(), ["zulu"]);
+    }
+}
+
+#[test]
+fn bare_login_browses_global_integrations_and_promotes_only_managed_go_keys() {
+    for case in ["managed", "saved", "custom", "api", "separate", "no-mcp"] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let local = format!("http://{}", listener.local_addr().unwrap());
+        let (paths, store) = setup(
+            root.path(),
+            if case == "no-mcp" {
+                OMITTED.to_owned()
+            } else {
+                registrations(&local)
+            }
+            .as_str(),
+        );
+        let mut catalog = String::new();
+        for name in [
+            "zeta",
+            "opencode-go",
+            "anthropic",
+            "opencode",
+            "openai",
+            "alpha-custom",
+        ] {
+            let base = match (name, case) {
+                ("opencode-go", "custom") | ("opencode", "separate") => local.as_str(),
+                ("opencode-go", _) => "https://opencode.ai/inference/go/openai/v1",
+                ("opencode", _) => "https://opencode.ai/inference/openai/v1",
+                _ => local.as_str(),
+            };
+            catalog.push_str(&format!("[[providers]]\nid='{name}'\nkind='openai_compat'\nbase_url='{base}'\napi_key_env='SYNTHETIC_UNUSED_KEY'\n"));
+        }
+        let file = root.path().join("picker.toml");
+        fs::write(&file, catalog).unwrap();
+        if case == "saved" {
+            paths
+                .auth_store()
+                .save_api_key("opencode-go", "private_go")
+                .unwrap();
+        }
+        let before = fs::read(&paths.auth_file).ok();
+        let args = match case {
+            "api" => &["auth", "login", "--method", "api"][..],
+            "saved" | "custom" => &["login"],
+            _ => &["auth", "login"],
+        };
+        let mut cmd = export_command(root.path(), &paths.workspace_root, args);
+        cmd.env("OPENCODE_RS_MODELS", file)
+            .env_remove("SYNTHETIC_UNUSED_KEY");
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        match case {
+            "api" => screen.check(
+                &mut term,
+                &[
+                    "Choose a provider",
+                    "1. alpha-custom",
+                    "2. anthropic",
+                    "5. opencode-go",
+                    "Provider number or ID",
+                ],
+                &["MCP:", "Popular:"],
+            ),
+            "managed" => screen.check(
+                &mut term,
+                &[
+                    "Connect an integration",
+                    "1. MCP: alpha",
+                    "2. MCP: zulu",
+                    "3. Popular: opencode",
+                    "4. Popular: openai",
+                    "5. Popular: anthropic",
+                    "6. Services: alpha-custom",
+                    "7. Services: zeta",
+                ],
+                &["opencode-go"],
+            ),
+            "saved" => screen.check(
+                &mut term,
+                &[
+                    "2. MCP: zulu",
+                    "3. Popular: opencode-go (saved)",
+                    "4. Popular: opencode",
+                    "5. Popular: openai",
+                ],
+                &["private_go"],
+            ),
+            "no-mcp" => screen.check(
+                &mut term,
+                &[
+                    "Connect an integration",
+                    "1. Popular: opencode",
+                    "2. Popular: openai",
+                ],
+                &["opencode-go", "MCP:"],
+            ),
+            _ => screen.check(
+                &mut term,
+                &[
+                    "1. MCP: alpha",
+                    "3. Popular: opencode",
+                    "7. Services: opencode-go",
+                    "8. Services: zeta",
+                ],
+                &["Popular: opencode-go"],
+            ),
+        }
+        term.send(b"\x1b");
+        wait_for_export_exit(&mut term, 1);
+        assert!(fs::read(&paths.auth_file).ok() == before);
+        let out = String::from_utf8_lossy(&term.bytes);
+        for text in [
+            "private_go",
+            "project-only",
+            "http://",
+            "https://",
+            "Starting OAuth",
+            "API key for provider",
+        ] {
+            assert!(!out.contains(text), "{case}: {text}");
+        }
+        assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+        assert!(!store.path().exists());
+    }
+}

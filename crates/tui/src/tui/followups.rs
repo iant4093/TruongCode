@@ -164,6 +164,18 @@ impl Followups {
             .then_some(job)
     }
 
+    /// The optional Enter gesture is only for an ordinary, still-running
+    /// turn, with no earlier queued or unacknowledged user instructions.
+    pub(super) fn active_steer_job(&self, session: Uuid) -> Option<u64> {
+        let (owner, job) = self.steerable?;
+        (owner == session
+            && self.active == self.steerable
+            && !self.waiting(session)
+            && !self.delivery_pending(session)
+            && !self.has_direct(session))
+        .then_some(job)
+    }
+
     pub(super) fn wait_for_delivery(
         &mut self,
         owner: SessionRecord,

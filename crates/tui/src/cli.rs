@@ -804,7 +804,8 @@ pub enum AuthListFormat {
 /// List connected providers without showing credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct AuthListArgs {
-    /// Show just the saved accounts and environment keys in use.
+    /// Show stored provider keys, effective environment bindings, and saved
+    /// MCP sign-ins. This is a local inventory and never connects to servers.
     #[arg(long)]
     pub connected: bool,
     /// Print JSON without any credential values.
@@ -818,7 +819,9 @@ pub struct AuthListArgs {
 /// Save a local API key or check for an environment key. Never put a key in argv.
 #[derive(Clone, PartialEq, Eq, Args)]
 pub struct LoginArgs {
-    /// Catalog provider ID. A terminal can also prompt for a provider.
+    /// Catalog provider ID. Omit to choose in a terminal. When global MCP
+    /// sign-ins are available, the picker offers those too. Use --method api
+    /// to see only catalog providers.
     pub provider: Option<String>,
     /// Save and select a named local key, retaining the previous profile.
     #[arg(long)]
@@ -846,7 +849,11 @@ pub struct LoginArgs {
     /// Use profile in a terminal to create a named key or replace a saved
     /// one. Choose an action and a profile before entering the key. Omit
     /// --profile and --answer for this guided login.
-    #[arg(long, value_parser = ["api", "api-key", "env", "profile"])]
+    ///
+    /// Use browse in a terminal to choose from global MCP sign-ins and
+    /// API providers together. Omit the provider, --profile and --answer.
+    /// Selecting MCP requires a separate browser confirmation.
+    #[arg(long, value_parser = ["api", "api-key", "env", "profile", "browse"])]
     pub method: Option<String>,
 }
 
@@ -3657,10 +3664,11 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
         transfer::parse_input(&json, args.from_opencode, args.include_media)?;
     let paths = runtime::config_paths(&workspace_root)?;
     let loaded = ConfigLoader::new(paths).load()?;
+    let prepared = input.prepare(&workspace_key, &loaded)?;
     let path = session::history_directory(&loaded.paths)?.join(runtime::DB_FILENAME);
     let repository =
         SqliteRepository::open_history(path).map_err(|_| session::history_unavailable())?;
-    let outcome = input.commit(&repository, &workspace_key, &loaded, args.skip_existing)?;
+    let outcome = prepared.commit(&repository, args.skip_existing)?;
     let (result, incomplete) = match outcome {
         transfer::ImportOutcome::Skipped => {
             const FAILED: &str =
@@ -4102,6 +4110,28 @@ async fn login_command(args: LoginArgs) -> Result<i32, CliError> {
     if args.checks_environment() {
         return auth::login::check_environment(&args);
     }
+    let method = if args.method.as_deref() == Some("browse") {
+        if args.provider.is_some() || args.profile.is_some() || !args.answer.is_empty() {
+            return Err(CliError::Message(
+                "Omit the provider, --profile and --answer with --method browse.".into(),
+            ));
+        }
+        if !auth::interactive() {
+            return Err(CliError::Message(
+                "Use --method browse in an interactive terminal.".into(),
+            ));
+        }
+        SignIn::Browse { explicit: true }
+    } else if args.method.is_none()
+        && args.provider.is_none()
+        && args.profile.is_none()
+        && args.answer.is_empty()
+        && auth::interactive()
+    {
+        SignIn::Browse { explicit: false }
+    } else {
+        SignIn::Login
+    };
     let form = auth::login::Form::parse(&args)?;
     if form.is_some() && args.profile.is_some() {
         return Err(CliError::Message(
@@ -4111,7 +4141,7 @@ async fn login_command(args: LoginArgs) -> Result<i32, CliError> {
     auth_set(
         args.provider.as_deref(),
         args.profile.as_deref(),
-        true,
+        method,
         form,
     )
     .await
@@ -4139,7 +4169,7 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
             }
             auth::logout_command(provider, account.or(profile).as_deref())
         }
-        AuthCommand::Set { provider } => auth_set(Some(&provider), None, false, None).await,
+        AuthCommand::Set { provider } => auth_set(Some(&provider), None, SignIn::Set, None).await,
         AuthCommand::List(list) => {
             let args = ListArgs {
                 json: list.json || list.format == Some(AuthListFormat::Json),
@@ -4154,10 +4184,16 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
     }
 }
 
+enum SignIn {
+    Set,
+    Login,
+    Browse { explicit: bool },
+}
+
 async fn auth_set(
     requested: Option<&str>,
     profile: Option<&str>,
-    login: bool,
+    method: SignIn,
     form: Option<auth::login::Form<'_>>,
 ) -> Result<i32, CliError> {
     let stdin = io::stdin();
@@ -4175,8 +4211,18 @@ async fn auth_set(
     let auth_store = paths.auth_store();
     let auth = auth_store.load()?;
     let preview = auth::Environment::capture(&catalog)?;
+    let login = !matches!(method, SignIn::Set);
+    let chosen = if let SignIn::Browse { explicit } = method {
+        match Box::pin(auth::browse::pick(&catalog, &auth, &preview, explicit)).await? {
+            auth::browse::Pick::ProvidersOnly => None,
+            auth::browse::Pick::Provider(id) => Some(id),
+            auth::browse::Pick::Finished(status) => return Ok(status),
+        }
+    } else {
+        None
+    };
     let provider = auth::provider_id(
-        requested,
+        chosen.as_deref().or(requested),
         &auth,
         Some(&catalog),
         auth::Target::Login,

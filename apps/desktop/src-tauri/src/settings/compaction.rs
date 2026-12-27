@@ -109,10 +109,8 @@ fn saved(raw: &toml::Table) -> Result<CompactionSettings, &'static str> {
 /// per-model availability goes to the renderer, never the credential.
 fn routes(runtime: &Runtime) -> Vec<NativeCompactionRoute> {
     let mut connected = std::collections::BTreeMap::new();
-    runtime
-        .loaded
-        .catalog
-        .selectable_models()
+    opencode_integrations::config::selectable_model_routes(&runtime.loaded.catalog)
+        .map(|route| route.model)
         .filter(|model| runtime.supports_native_compaction(model))
         .map(|model| {
             let ready = *connected.entry(&model.provider).or_insert_with(|| {

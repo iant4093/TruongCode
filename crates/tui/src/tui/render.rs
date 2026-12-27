@@ -1291,11 +1291,15 @@ fn draw_frame(
             &theme,
             images,
             offset.as_mut().map(|view| &mut view.image_hits),
-            (interactive && (state.dock_ready() || state.may_review_by_enter()))
-                .then_some(&mut queue_labels),
+            (interactive
+                && (state.dock_ready()
+                    || state.may_review_by_enter()
+                    || state.may_steer_by_enter()))
+            .then_some(&mut queue_labels),
         )
     };
-    let (background_hint, goal_hint) = render_footer(frame, footer_area, state, &theme);
+    let (background_hint, goal_hint) =
+        render_footer(frame, footer_area, state, &theme, &mut queue_labels);
     let (file_path, completion_labels) =
         render_completion_popups(frame, area, composer_area, state, &theme);
     let mut modals = render_modal_overlays(frame, area, state, &theme, width, dock);
@@ -4098,7 +4102,19 @@ fn render_composer(
         }
     }
     if !state.composer.is_empty() || inline {
-        return composer::draw(frame, inner, state, theme, focused);
+        let targets = composer::draw(frame, inner, state, theme, focused);
+        if let Some(hits) = labels.filter(|_| focused && !inline && state.may_steer_by_enter()) {
+            // Never steer a clipped line, a second line, or a projection
+            // (such as a folded paste) that differs from the literal draft.
+            let text = state.composer.text();
+            if inner.height > 0
+                && Span::raw(&text).width() < usize::from(inner.width)
+                && painted_text(frame, inner, inner.x, &text)
+            {
+                hits[super::queue::BUSY_LABEL] = Some(inner);
+            }
+        }
+        return targets;
     }
     let input_style = theme.muted_style().add_modifier(Modifier::ITALIC);
     let cue = "Enter pauses and reviews queue";
@@ -4179,7 +4195,9 @@ fn render_footer(
     area: Rect,
     state: &AppState,
     theme: &Theme,
+    labels: &mut super::queue::Labels,
 ) -> (Option<Rect>, Option<Rect>) {
+    let typed = labels[super::queue::BUSY_LABEL].take().is_some();
     if area.height == 0 || area.width == 0 {
         return (None, None);
     }
@@ -4216,6 +4234,18 @@ fn render_footer(
             Span::styled(suffix, theme.muted_style()),
         ]);
         frame.render_widget(Paragraph::new(line), area);
+        return (None, None);
+    }
+    const CUE: &str = "Enter steers this turn";
+    if typed && usize::from(area.width) >= CUE.len() {
+        let wide = "Enter steers this turn   Ctrl+Q queue   Esc cancels the turn";
+        let hint = if usize::from(area.width) >= wide.len() {
+            wide
+        } else {
+            CUE
+        };
+        frame.render_widget(Span::styled(hint, Style::new().fg(theme.warning)), area);
+        labels[super::queue::BUSY_LABEL] = Some(Rect::new(area.x, area.y, CUE.len() as u16, 1));
         return (None, None);
     }
     if let Some(hint) = state.busy_enter_help(usize::from(area.width)) {
@@ -5816,9 +5846,12 @@ fn render_file_popup(
 
 /// Check the actual cells after layout and grapheme rendering. Preview
 /// lines and names clipped by the terminal itself are never targets.
-fn painted_path(frame: &mut Frame, row: Rect, mut path: &str) -> bool {
+fn painted_path(frame: &mut Frame, row: Rect, path: &str) -> bool {
+    painted_text(frame, row, row.x.saturating_add(2), path)
+}
+
+fn painted_text(frame: &mut Frame, row: Rect, mut x: u16, mut path: &str) -> bool {
     let buf = frame.buffer_mut();
-    let mut x = row.x.saturating_add(2);
     while !path.is_empty() && x < row.right() {
         let cell = buf[(x, row.y)].symbol();
         if cell.is_empty() {

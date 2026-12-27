@@ -34,6 +34,7 @@ import {
   removeKeymapChord,
   resetKeymapAction,
   resolveKeymapAction,
+  sessionFindStep,
   setKeymapActionChord,
   sanitizeKeymapOverrides,
   shortcutGroups,
@@ -131,6 +132,8 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   commandPalette: ['⌘K', '⇧⌘P'],
   searchSessions: ['⇧⌘F'],
   findInSession: ['⌘F'],
+  findNext: ['⌘G', '⌃G'],
+  findPrevious: ['⇧⌘G', '⌃⇧G'],
   goBack: ['⌘['],
   goForward: ['⌘]'],
   manageMcp: ['⌘;'],
@@ -198,6 +201,8 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   commandPalette: ['Ctrl+K', 'Ctrl+Shift+P'],
   searchSessions: ['Ctrl+Shift+F'],
   findInSession: ['Ctrl+F'],
+  findNext: ['Ctrl+G'],
+  findPrevious: ['Ctrl+Shift+G'],
   goBack: ['Ctrl+['],
   goForward: ['Ctrl+]'],
   manageMcp: ['Ctrl+;'],
@@ -276,6 +281,8 @@ describe('action registry', () => {
       'attachReference',
       'openSettings',
       'findInSession',
+      'findNext',
+      'findPrevious',
       'goBack',
       'goForward',
       'manageMcp',
@@ -323,7 +330,7 @@ describe('action registry', () => {
     // T285: nine independently rebindable model presets.
     // T516 adds two worker navigation shortcuts.
     // The reference chooser can be bound without changing the file shortcut.
-    expect(ACTION_IDS).toHaveLength(64);
+    expect(ACTION_IDS).toHaveLength(66);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -354,7 +361,7 @@ describe('action registry', () => {
     }
   });
 
-  it('has conflict-free platform defaults that resolve to their own action and never hit fixed keys', () => {
+  it('has conflict-free platform defaults that resolve to their own action and reserve the fixed Find keys for session search alone', () => {
     for (const isMac of [true, false]) {
       const map = effectiveKeymap({}, isMac);
       const seen = new Map<string, KeymapActionId>();
@@ -368,20 +375,25 @@ describe('action registry', () => {
           );
           seen.set(chord, action.id);
           expect(map.byChord[chord]).toBe(action.id);
-          // No editable default collides with a hardcoded fixed key.
+          // No global action can claim hardcoded keys. Only session Find
+          // can step in place of Stop, and only while the search is open.
           const event = eventFor(chord, isMac);
           expect(fixedTabIndex(event, isMac), `${chord} tab`).toBeNull();
           expect(fixedZoomStep(event, isMac), `${chord} zoom`).toBeNull();
-          expect(matchesFixedStopTurn(event, isMac), `${chord} stop`).toBe(false);
+          expect(matchesFixedStopTurn(event, isMac), chord).toBe(
+            action.id === 'findNext' && chord === (isMac ? 'Ctrl+G' : 'Mod+G'),
+          );
           expect(matchesFixedReloadSwallow(event, isMac), `${chord} reload`).toBe(false);
-          expect(matchesFixedFindNext(event, isMac), `${chord} find`).toBe(false);
-          expect(matchesFixedFindPrevious(event, isMac), `${chord} find prev`).toBe(false);
+          expect(matchesFixedFindNext(event, isMac), chord).toBe(action.id === 'findNext');
+          expect(matchesFixedFindPrevious(event, isMac), chord).toBe(action.id === 'findPrevious');
         }
       }
-      // Fixed find-by-chord keys themselves are reserved and never editable.
-      expect(seen.has('Mod+G')).toBe(false);
-      expect(seen.has('Mod+Shift+G')).toBe(false);
-      if (isMac) expect(seen.has('Ctrl+G')).toBe(false);
+      expect(seen.get('Mod+G')).toBe('findNext');
+      expect(seen.get('Mod+Shift+G')).toBe('findPrevious');
+      if (isMac) {
+        expect(seen.get('Ctrl+G')).toBe('findNext');
+        expect(seen.get('Ctrl+Shift+G')).toBe('findPrevious');
+      }
     }
   });
 });
@@ -1357,6 +1369,7 @@ describe('fixed shortcut helpers (hardcoded in App, never editable)', () => {
       for (const action of KEYMAP_ACTIONS) {
         if (
           action.group === 'composer' ||
+          action.id === 'findNext' || action.id === 'findPrevious' ||
           action.id.startsWith('modelPreset') ||
           action.id === 'selectDraftWorkspace' ||
           action.id === 'chooseDraftBranch' ||
@@ -1467,7 +1480,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 64, fixed: 10 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 66, fixed: 10 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1482,7 +1495,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 64, fixed: 11 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 66, fixed: 11 });
     expect(other.flatMap((group) => group.rows).find((row) =>
       row.kind === 'fixed' && row.id === 'searchClosedTabs')?.keys).toEqual(['Ctrl+H']);
     for (const group of other) {
@@ -1621,6 +1634,12 @@ describe('T54 — OpenCode keymap truth (palette ⌘K, model ⌘\', browser ⌃�
       for (const action of KEYMAP_ACTIONS) {
         for (const chord of defaultBindings(action.id, isMac)) {
           const event = eventFor(chord, isMac);
+          if (action.id === 'findNext' || action.id === 'findPrevious') {
+            expect(sessionFindStep(event, map), chord).toBe(action.id === 'findNext' ? 1 : -1);
+            expect(resolveKeymapAction(event, map), chord).toBeNull();
+            continue;
+          }
+          expect(sessionFindStep(event, map), chord).toBeNull();
           if (action.group === 'composer') {
             expect(composerKey(event, map), chord).toBe(action.id);
             expect(resolveKeymapAction(event, map), chord).toBeNull();
@@ -1920,6 +1939,33 @@ it('creates terminal tabs via the physical Ctrl+Alt chord and protects terminal-
     expect(effectiveKeymap({ newTerminal: [] }, mac).bindings.newTerminal).toEqual([]);
     for (const key of ['Ctrl+C', 'Ctrl+D', 'Ctrl+V', 'Ctrl+F', 'Ctrl+Shift+C', 'Ctrl+Shift+V']) {
       expect(validateChordForBinding(key, mac, 'newTerminal')).not.toBeNull();
+    }
+  }
+});
+
+it('scopes session match bindings and preserves Stop, editing and local Find across rebinds', () => {
+  for (const mac of [true, false]) {
+    const saved = sanitizeKeymapOverrides({ findNext: ['Shift+F3'], findPrevious: ['F3'] }, mac);
+    expect(saved).toEqual({ findNext: ['Shift+F3'], findPrevious: ['F3'] });
+    const custom = effectiveKeymap(saved, mac);
+    const off = effectiveKeymap({ findNext: [], findPrevious: [] }, mac);
+    for (const chord of ['Mod+G', 'Mod+Shift+G', 'Ctrl+G', 'Ctrl+Shift+G']) {
+      const event = eventFor(chord, mac);
+      expect(sessionFindStep(event, custom)).toBeNull();
+      expect(sessionFindStep(event, off)).toBeNull();
+      expect(resolveKeymapAction(event, custom)).toBeNull();
+      expect(matchesFixedFindNext(event, mac) || matchesFixedFindPrevious(event, mac)).toBe(true);
+      expect(checkKeymapChord(chord, 'commandPalette', 0, { findNext: [], findPrevious: [] }, mac)?.kind).toBe('reserved');
+    }
+    expect(matchesFixedStopTurn(eventFor('Ctrl+G', mac), mac)).toBe(true);
+    expect(sessionFindStep(eventFor('Shift+F3', mac), custom)).toBe(1);
+    expect(sessionFindStep(eventFor('F3', mac), custom)).toBe(-1);
+    expect(resolveKeymapAction(eventFor('F3', mac), custom)).toBeNull();
+    expect(checkKeymapChord('F3', 'quickOpen', 0, saved, mac)?.kind).toBe('conflict');
+    for (const id of ['findNext', 'findPrevious'] as const) {
+      for (const chord of ['Enter', 'Shift+Enter', 'Alt+ArrowUp', 'Ctrl+Alt+A', 'Mod+X', 'Mod+C', 'Mod+V', 'Mod+Z']) {
+        expect(validateChordForBinding(chord, mac, id), chord).not.toBeNull();
+      }
     }
   }
 });

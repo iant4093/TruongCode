@@ -76,6 +76,8 @@ export type KeymapActionId =
   | 'manageProviders'
   | 'searchSessions'
   | 'findInSession'
+  | 'findNext'
+  | 'findPrevious'
   | 'jumpMessage'
   | 'previousMessage'
   | 'nextMessage'
@@ -190,6 +192,20 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     label: 'Find in session',
     description: 'Find in the current session transcript (press again to select the query)',
     defaults: { mac: ['Mod+F'], other: ['Mod+F'] },
+  },
+  {
+    id: 'findNext',
+    group: 'general',
+    label: 'Find next match in session',
+    description: 'Advance while session Find is open. Enter also works in the query.',
+    defaults: { mac: ['Mod+G', 'Ctrl+G'], other: ['Mod+G'] },
+  },
+  {
+    id: 'findPrevious',
+    group: 'general',
+    label: 'Find previous match in session',
+    description: 'Go back while session Find is open. Shift+Enter also works in the query.',
+    defaults: { mac: ['Mod+Shift+G', 'Ctrl+Shift+G'], other: ['Mod+Shift+G'] },
   },
   {
     id: 'addFileSelection',
@@ -1224,7 +1240,7 @@ function buildReservedEntries(isMac: boolean): Map<string, string> {
   }
   if (isMac) {
     pairs.push(
-      ['Ctrl+G', 'stopping a turn (and stepping find while it is open) with Ctrl+G is fixed.'],
+      ['Ctrl+G', 'Ctrl+G stops a running turn outside Find.'],
       ['Ctrl+Shift+G', 'it is a fixed find-bar shortcut (find previous).'],
       ['Mod+Tab', 'it is the macOS app switcher.'],
       ['Mod+R', 'the WebView reload is disabled on macOS.'],
@@ -1291,6 +1307,17 @@ export function validateChordForBinding(raw: string, isMac: boolean, actionId?: 
   // Esc is special: captured Escape always cancels the recorder.
   if (physical.key === 'escape') {
     return 'Esc is reserved for closing overlays, stopping a turn and cancelling recording.';
+  }
+  if (isSessionFindAction(actionId)) {
+    // The session owns these chords only while its own Find is open.
+    // Other panels and the fixed Stop gesture keep their ownership.
+    if (defaultsFor(actionId, isMac).includes(canonical)) return null;
+    const { key, ctrl, meta, alt, shift } = physical;
+    if ((!isMac && meta) || (ctrl && (alt || meta)) ||
+        (!/^f([1-9]|1[0-2])$/.test(key) && (
+          !/^[a-z0-9]$/.test(key) || alt || (isMac && ctrl) ||
+          'acvxyz'.includes(key) || (!isMac && shift && key === 'u')
+        ))) return EDITING_RESERVED;
   }
   if (isComposerAction(actionId)) {
     // Bare Enter and Shift+Enter are valid only here. Leave Windows-key
@@ -1504,7 +1531,21 @@ export function resolveKeymapAction(
   const chord = chordFromEvent(event, isMac);
   if (chord === null) return null;
   const id = keymap.byChord[chord];
-  return isComposerAction(id) || id === 'terminalLeader' ? null : id ?? null;
+  return isComposerAction(id) || isSessionFindAction(id) || id === 'terminalLeader' ? null : id ?? null;
+}
+
+function isSessionFindAction(id?: string): id is 'findNext' | 'findPrevious' {
+  return id === 'findNext' || id === 'findPrevious';
+}
+
+/** Resolve only in the open transcript search. A custom binding's Shift
+ * modifier does not indicate direction. Neither action is global. */
+export function sessionFindStep(event: KeyEventLike, keymap: EffectiveKeymap): 1 | -1 | null {
+  const chord = chordFromEvent(event, keymap.isMac);
+  if (chord === null) return null;
+  const id = keymap.byChord[chord];
+  if (id === 'findNext') return 1;
+  return id === 'findPrevious' ? -1 : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1594,6 +1635,7 @@ function buildDefaultSwallow(isMac: boolean): Set<string> {
       action.id === 'selectDraftWorkspace' ||
       action.id === 'chooseDraftBranch' ||
       isComposerAction(action.id) ||
+      isSessionFindAction(action.id) ||
       action.id.startsWith('modelPreset') ||
       action.id === 'addFileSelection' ||
       action.id === 'previousMessage' ||
@@ -1994,9 +2036,9 @@ const FIXED_SHORTCUT_ROWS: readonly FixedShortcutDef[] = [
   {
     id: 'findNextPrev',
     group: 'general',
-    label: 'Find next / previous match',
+    label: 'Find next / previous in other panels',
     description:
-      'Find next / previous match while the find bar is open (Enter / Shift+Enter also work)',
+      'Step through file, review and inspector matches. Enter and Shift+Enter also work in Find fields.',
     keys: { mac: ['⌘G', '⇧⌘G'], other: ['Ctrl+G', 'Ctrl+Shift+G'] },
   },
   {

@@ -1947,6 +1947,8 @@ async fn login_shortcut_help_matches_auth_login_options_without_loading_private_
             "api, api-key",
             "api, api-key, env",
             "api, api-key, env, profile",
+            "browse",
+            "global MCP",
             "guided login",
             "offline",
             "takes precedence",
@@ -2723,4 +2725,237 @@ async fn login_environment_handles_a_closed_consumer_and_keeps_api_saves_as_fall
         let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(auth_row(&payload, "openai")["source"], expected);
     }
+}
+
+#[tokio::test]
+async fn browse_login_rejects_pipes_and_incompatible_arguments_before_inspecting_profiles() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    store.save_profile("openai", "Work", OPENAI_SECRET).unwrap();
+    let before = std::fs::read(env.auth_path()).unwrap();
+    for prefix in [&["auth", "login"][..], &["login"][..]] {
+        for extra in [
+            &[][..],
+            &["openai"],
+            &["--profile", "Work"],
+            &["--answer", "action=current"],
+        ] {
+            let mut child = env
+                .command(&[prefix, &["--method", "browse"], extra].concat())
+                .env("OPENAI_API_KEY", ENV_OPENAI_SECRET)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let writer = child.stdin.take().unwrap();
+            let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+                .await
+                .expect("browse may not read piped credentials or menu input")
+                .unwrap();
+            drop(writer);
+            assert_exit(&output, 1, "noninteractive browse");
+            assert!(output.stdout.is_empty());
+            assert!(stderr_of(&output).contains(if extra.is_empty() {
+                "interactive terminal"
+            } else {
+                "Omit the provider"
+            }));
+            assert_no_secret(
+                &output,
+                &[OPENAI_SECRET, ENV_OPENAI_SECRET, "Work"],
+                "browse",
+            );
+            assert!(std::fs::read(env.auth_path()).unwrap() == before);
+            assert!(!env.oauth_store_path().exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn connected_inventory_unifies_stored_mcp_and_provider_accounts_without_contact() {
+    use opencode_integrations::mcp::{OAuthTokenStore, StoredServerAuth, StoredTokens};
+    let env = TestEnv::new();
+    env.write_models();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/private-tenant", listener.local_addr().unwrap());
+    let config = format!(
+        "[mcp.servers.openai]\ntransport='streamable_http'\nurl='{url}'\n\
+        [mcp.servers.expired]\ntransport='streamable_http'\nurl='{url}'\n\
+        [mcp.servers.changed]\ntransport='streamable_http'\nurl='{url}/moved'\n\
+        [mcp.servers.disabled]\ntransport='streamable_http'\nurl='{url}'\nenabled=false\n\
+        [mcp.servers.empty]\ntransport='streamable_http'\nurl='{url}'\n\
+        [mcp.servers.unused]\ntransport='streamable_http'\nurl='{url}'\n\
+        [mcp.servers.local]\ntransport='stdio'\ncommand='never-spawn'\n"
+    );
+    env.write_global_config(&config);
+    std::fs::write(
+        env.workspace.join("opencode.toml"),
+        format!(
+            "[mcp.servers.removed]\ntransport='streamable_http'\nurl='{url}'\n\
+        [mcp.servers.openai]\ntransport='stdio'\ncommand='untrusted-project'\n"
+        ),
+    )
+    .unwrap();
+    let store = OAuthTokenStore::new(env.oauth_store_path());
+    for name in [
+        "openai", "expired", "changed", "disabled", "removed", "empty",
+    ] {
+        store
+            .write_server(
+                name,
+                &StoredServerAuth {
+                    server_url: url.clone(),
+                    resource: None,
+                    tokens: StoredTokens {
+                        access_token: if name == "empty" {
+                            " ".into()
+                        } else {
+                            format!("private-access-{name}")
+                        },
+                        refresh_token: Some(format!("private-refresh-{name}")),
+                        expires_at: (name == "expired").then_some(1),
+                        ..Default::default()
+                    },
+                    client: None,
+                    discovery: None,
+                    updated_at: 1,
+                },
+            )
+            .unwrap();
+    }
+    AuthStore::new(env.auth_path())
+        .save_profile("openai", "Work", OPENAI_SECRET)
+        .unwrap();
+    let before = std::fs::read(store.path()).unwrap();
+    let keys = [
+        OPENAI_SECRET,
+        "private-",
+        "http://",
+        "untrusted",
+        "never-spawn",
+        "unused",
+    ];
+    let args = ["auth", "list", "--connected", "--format", "json"];
+    let output = env.run_cli(&args, None, &[]).await;
+    assert_exit(&output, 0, "offline integration accounts");
+    assert!(output.stderr.is_empty());
+    assert_no_secret(&output, &keys, "connections");
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows[0]["id"], "openai");
+    assert_eq!(rows[0]["connections"][0]["label"], "Work");
+    for (row, (name, available, active)) in rows[1..].iter().zip([
+        ("changed", true, false),
+        ("disabled", false, false),
+        ("empty", true, false),
+        ("expired", true, false),
+        ("openai", true, true),
+        ("removed", false, false),
+    ]) {
+        assert_eq!(
+            row,
+            &serde_json::json!({
+                "id":format!("mcp:{name}"),"name":name,"available":available,
+                "connections":[{"type":"credential","id":"default","label":"default",
+                    "method":"oauth","selected":true,"active":active}]
+            })
+        );
+    }
+    let table = env.run_cli(&args[..3], None, &[]).await;
+    assert_exit(&table, 0, "offline connection table");
+    assert_no_secret(&table, &keys, "table");
+    let text = stdout_of(&table)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for row in [
+        "INTEGRATION ACCOUNT SOURCE STATUS",
+        "openai Work stored selected, active",
+        "mcp:openai default oauth saved",
+        "mcp:removed default oauth unavailable",
+        "mcp:expired default oauth needs sign-in",
+        "mcp:changed default oauth needs sign-in",
+    ] {
+        assert!(text.contains(row), "{text}");
+    }
+    std::fs::write(
+        env.workspace.join("opencode.toml"),
+        "private-project-invalid [",
+    )
+    .unwrap();
+    let alias = env
+        .run_cli(&["auth", "list", "--connected", "--json"], None, &[])
+        .await;
+    assert_exit(&alias, 0, "ignores invalid project");
+    assert_eq!(alias.stdout, output.stdout);
+    assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    assert!(std::fs::read(store.path()).unwrap() == before);
+    assert!(!env.state_home.join("opencode-rs/debug.log").exists());
+}
+
+#[tokio::test]
+async fn connected_inventory_rejects_private_or_duplicate_mcp_identity_before_output() {
+    use opencode_integrations::mcp::{OAuthTokenStore, StoredServerAuth, StoredTokens};
+    let env = TestEnv::new();
+    env.write_models();
+    env.write_global_config("[mcp.servers.local]\ntransport='streamable_http'\nurl='http://127.0.0.1:9/mcp'\nheaders={Authorization='bearer private-header'}\n");
+    let accounts = AuthStore::new(env.auth_path());
+    let store = OAuthTokenStore::new(env.oauth_store_path());
+    let saved = StoredServerAuth {
+        server_url: "http://127.0.0.1:9/mcp".into(),
+        resource: None,
+        tokens: StoredTokens {
+            access_token: "private-access".into(),
+            refresh_token: Some("private-refresh".into()),
+            ..Default::default()
+        },
+        client: None,
+        discovery: None,
+        updated_at: 1,
+    };
+    for (id, profile, server) in [
+        ("openai", "Work", "https://hidden.test"),
+        ("openai", "Work", "bad\u{202e}id"),
+        ("openai", "Work", "prefix-private-key"),
+        ("openai", "Work", "private-env"),
+        ("openai", "private-access", "local"),
+        ("private-refresh", "Work", "old"),
+        ("openai", "Work", "private-header"),
+        ("mcp:local", "Work", "local"),
+    ] {
+        accounts.save_profile(id, profile, "private-key").unwrap();
+        store.write_server(server, &saved).unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+        for flags in [
+            &["auth", "list", "--connected"][..],
+            &["auth", "list", "--connected", "--json"],
+        ] {
+            let result = env
+                .run_cli(flags, None, &[("OPENAI_API_KEY", "private-env")])
+                .await;
+            assert_exit(&result, 1, "unsafe account inventory");
+            assert!(result.stdout.is_empty());
+            assert!(stderr_of(&result).contains("Cannot display connections"));
+            assert_no_secret(
+                &result,
+                &["private-", "https://", "bad", "Work"],
+                "unsafe inventory",
+            );
+        }
+        assert!(std::fs::read(store.path()).unwrap() == before);
+        std::fs::remove_file(env.auth_path()).unwrap();
+        std::fs::remove_file(store.path()).unwrap();
+    }
+    std::fs::write(store.path(), "private-malformed").unwrap();
+    let output = env
+        .run_cli(&["auth", "list", "--connected"], None, &[])
+        .await;
+    assert_exit(&output, 1, "malformed account snapshot");
+    assert!(output.stdout.is_empty());
+    assert_no_secret(&output, &["private-"], "malformed inventory");
+    let ordinary = env.run_cli(&["auth", "list", "--json"], None, &[]).await;
+    assert_exit(&ordinary, 0, "provider catalog does not require MCP");
 }

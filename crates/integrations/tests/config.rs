@@ -2038,6 +2038,51 @@ model = "claude-haiku-4-5"
 }
 
 #[test]
+fn selectable_model_routes_keep_declaration_order_and_exclude_all_conflicting_entries() {
+    use opencode_integrations::config::selectable_model_routes;
+    let mut catalog = load_model_catalog(None).unwrap();
+    let mut base = catalog.model("gpt-4.1").unwrap().clone();
+    base.retired_replacement = None;
+    let conflicting = catalog.provider("anthropic").unwrap().clone();
+    let mut shadow = conflicting.clone();
+    shadow.api_key_env = "ANOTHER_KEY".into();
+    catalog.providers = vec![
+        conflicting,
+        catalog.provider("openai").unwrap().clone(),
+        shadow,
+    ];
+    let model = |id: &str, provider: &str, retired: bool| {
+        let mut entry = base.clone();
+        entry.id = id.into();
+        entry.provider = provider.into();
+        entry.retired_replacement = retired.then(|| "kept".into());
+        entry
+    };
+    catalog.models = vec![
+        model("z-first", "openai", false),
+        model("shadowed", "openai", false),
+        model("retired", "openai", true),
+        model("orphan", "missing", false),
+        model("provider-collision", "anthropic", false),
+        model("one/kept#high", "openai", false),
+        model("shadowed", "openai", true),
+        model("repeated", "openai", false),
+        model("repeated", "openai", false),
+    ];
+    for expected in [["z-first", "one/kept#high"], ["one/kept#high", "z-first"]] {
+        let choices = selectable_model_routes(&catalog)
+            .map(|route| {
+                assert_eq!(resolve_model(&catalog, &route.model.id).unwrap(), route);
+                route.model.id.as_str()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(choices, expected);
+        catalog.models.reverse();
+        catalog.providers.reverse();
+    }
+}
+
+#[test]
 fn ambiguous_routes_are_order_independent_and_never_read_credentials() {
     let fixture = Fixture::new();
     fixture.write_global("default_model = \"claude-sonnet-4-5\"\n");

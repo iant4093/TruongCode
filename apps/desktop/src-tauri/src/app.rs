@@ -757,6 +757,8 @@ struct Inner {
     review_read_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
     after_turn_build: Option<Box<dyn FnOnce() + Send + Sync>>,
+    #[cfg(test)]
+    after_import_commit: Option<Box<dyn FnOnce(Uuid) + Send + Sync>>,
     review_export: review_export::Slot,
     tree_owner: Option<FilesScope>,
     outlines: file_outline::Tickets,
@@ -920,6 +922,8 @@ impl Inner {
             review_read_hook: None,
             #[cfg(test)]
             after_turn_build: None,
+            #[cfg(test)]
+            after_import_commit: None,
             review_export: Default::default(),
             tree_owner: None,
             outlines: Default::default(),
@@ -5147,7 +5151,13 @@ impl AppRuntime {
     /// sessions may keep running). Rebuilds only the display runtime for the
     /// imported session's model when needed, then displays it. Running turns
     /// own their runtimes and are never touched.
-    async fn activate_session(&self, id: Uuid) -> Result<SessionDetail, String> {
+    async fn activate_session(
+        &self,
+        expected: &SessionRecord,
+        reviewed: &Arc<Runtime>,
+    ) -> Result<SessionDetail, String> {
+        const CHANGED: &str =
+            "The imported chat or its model changed. Reload the workspace and retry.";
         let mut state = self.inner.lock().await;
         if state.retired {
             return Err("the TruongCode runtime has been shut down".to_owned());
@@ -5156,11 +5166,15 @@ impl AppRuntime {
             Some(runtime) => Arc::clone(runtime),
             None => return Err(state.unavailable_error()),
         };
+        if !Arc::ptr_eq(&display, reviewed) {
+            return Err(CHANGED.to_owned());
+        }
         let session = display
             .repository
-            .get_session(id)
-            .map_err(|error| format!("failed to load session `{id}`: {error}"))?
-            .ok_or_else(|| format!("session `{id}` was not found"))?;
+            .get_session(expected.id)
+            .map_err(|_| CHANGED.to_owned())?
+            .filter(|row| row == expected)
+            .ok_or_else(|| CHANGED.to_owned())?;
         let agent = persisted_agent(&display, &session);
         if runtime_fits_session(&display, &session, &agent) {
             let prepared = prepare_display(&display, &session)?;
@@ -5177,18 +5191,44 @@ impl AppRuntime {
             self.shared_snapshot_for(&workspace),
         )
         .await
-        .map_err(|error| {
-            format!(
+        .map_err(|error| match error {
+            RuntimeError::Config(_) => CHANGED.to_owned(),
+            error => format!(
                 "failed to switch to the session model `{}`: {error}",
                 session.model_id
-            )
+            ),
         })?;
+        // Opening a different model rebuilds from disk. An ID can still
+        // resolve successfully after its endpoint or provider has changed.
+        if !reviewed
+            .loaded
+            .resolve_model(&session.model_id)
+            .is_ok_and(|original| {
+                original.model == &runtime.model
+                    && runtime
+                        .loaded
+                        .resolve_model(&session.model_id)
+                        .is_ok_and(|now| now == original)
+            })
+        {
+            runtime.shutdown().await;
+            return Err(CHANGED.to_owned());
+        }
         let (new_runtime, new_bridge) = self.adopt_display_runtime(runtime);
         let mut state = self.inner.lock().await;
         if state.retired {
             drop(state);
             retire_runtime(Some(new_bridge), Some(new_runtime)).await;
             return Err("the TruongCode runtime has been shut down".to_owned());
+        }
+        if state
+            .runtime
+            .as_ref()
+            .is_none_or(|active| !Arc::ptr_eq(active, reviewed))
+        {
+            drop(state);
+            retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+            return Err(CHANGED.to_owned());
         }
         let prepared = match prepare_display(&new_runtime, &session) {
             Ok(prepared) => prepared,
@@ -5898,7 +5938,12 @@ impl AppRuntime {
             let runtime = self.require_runtime().await?;
             let current_mode = self.inner.lock().await.mode;
             let mode = parsed.mode.unwrap_or(current_mode);
-            let model_id = import_effective_model(&runtime, &parsed.model_id);
+            let model_id = opencode_tui::cli::transfer::live_import_model(
+                &runtime.loaded,
+                &parsed.model_id,
+                &runtime.model.id,
+            )
+            .map_err(|error| error.to_string())?;
             let new_session = NewSession::new(runtime.workspace_key.clone(), model_id)
                 .with_mode(mode)
                 .with_title(parsed.title.clone());
@@ -5907,7 +5952,14 @@ impl AppRuntime {
                 .await.map_err(|_|"Could not finish the session import.")?
                 .map_err(|error|format!("failed to import the session history: {error}"))?;
             let session=receipt.root();
-            if let Err(error) = self.activate_session(session.id).await {
+            #[cfg(test)]
+            {
+                let hook = self.inner.lock().await.after_import_commit.take();
+                if let Some(run) = hook {
+                    run(session.id);
+                }
+            }
+            if let Err(error) = self.activate_session(session, &runtime).await {
                 if runtime.repository.delete_session_if_current(&receipt,None).is_err() {
                     return Err("Could not open the imported session. Refresh the session list before trying again.".to_owned());
                 }
@@ -10658,6 +10710,14 @@ impl AppRuntime {
     }
 
     #[cfg(test)]
+    pub(crate) async fn after_next_import_commit(
+        &self,
+        hook: impl FnOnce(Uuid) + Send + Sync + 'static,
+    ) {
+        self.inner.lock().await.after_import_commit = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
     pub(crate) async fn after_next_turn_build(&self, hook: impl FnOnce() + Send + Sync + 'static) {
         self.inner.lock().await.after_turn_build = Some(Box::new(hook));
     }
@@ -11183,31 +11243,6 @@ enum SnapshotDirection {
     Redo,
 }
 
-/// T58: choose the imported session's effective model.
-///
-/// The exported model id is used only when it resolves in the current catalog
-/// **and** its provider has a usable API key; otherwise (empty, unknown,
-/// control characters, over-long id, or an unconfigured provider) the current
-/// runtime model is kept. `activate_session` reports the effective model in
-/// the returned snapshot.
-fn import_effective_model(runtime: &Runtime, requested: &str) -> String {
-    let requested = requested.trim();
-    if requested.is_empty() || requested == runtime.model.id {
-        return runtime.model.id.clone();
-    }
-    match runtime.loaded.catalog.model(requested) {
-        Some(spec)
-            if runtime
-                .loaded
-                .resolve_api_key_for_provider(&spec.provider)
-                .is_ok() =>
-        {
-            requested.to_owned()
-        }
-        _ => runtime.model.id.clone(),
-    }
-}
-
 /// Fork title: `"{source} (fork)"`, truncating the source part so the whole
 /// title stays within [`SESSION_TITLE_MAX_CHARS`]. Untitled sources become
 /// `"Untitled session (fork)"`.
@@ -11638,22 +11673,15 @@ impl crate::dto::FastTarget {
 
 /// Models available for new selections in declaration order.
 fn models(runtime: &Runtime) -> Vec<ModelDto> {
-    runtime
-        .loaded
-        .catalog
-        .selectable_models()
-        .map(|model| ModelDto {
+    opencode_integrations::config::selectable_model_routes(&runtime.loaded.catalog)
+        .map(|route| ModelDto {
             pricing_unknown: !opencode_integrations::config::model_pricing_known(
                 &runtime.loaded.catalog,
-                model,
+                route.model,
             ),
-            supports_fast: runtime.supports_fast_model(model),
-            cache_in_input: runtime
-                .loaded
-                .catalog
-                .provider(&model.provider)
-                .map(|provider| provider.kind == opencode_core::ProviderKind::OpenAiCompat),
-            ..ModelDto::from(model)
+            supports_fast: runtime.supports_fast_model(route.model),
+            cache_in_input: Some(route.provider.kind == opencode_core::ProviderKind::OpenAiCompat),
+            ..ModelDto::from(route.model)
         })
         .collect()
 }

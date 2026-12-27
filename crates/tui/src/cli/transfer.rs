@@ -27,7 +27,8 @@
 //!   `"Imported session"`. The exported `mode` is used when it parses as a
 //!   valid mode, otherwise `build`. The exported `model_id` is used only when
 //!   it resolves in the current catalog **and** its provider has a usable key
-//!   (env or `auth.toml`); otherwise the configured current model is used;
+//!   (env or `auth.toml`). A missing route falls back to the current model.
+//!   Duplicate IDs on either selected route stop the import.
 //! * everything is validated **before** any row is created, and a failure while
 //!   writing messages deletes the partial session (cascade), so invalid input
 //!   never leaves a half-imported thread behind;
@@ -75,7 +76,7 @@ use opencode_core::image::{
 use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::now_millis;
-use opencode_integrations::config::LoadedConfig;
+use opencode_integrations::config::{ConfigError, LoadedConfig, ResolvedModel};
 use opencode_storage::repository::{
     CheckedImport, NewSession, SessionDeleteReview, SessionRecord, SqliteRepository, StorageError,
 };
@@ -1301,7 +1302,7 @@ impl ParsedSessionImport {
 /// is used only when it resolves in the current catalog and its provider has a
 /// usable key; otherwise the configured current model (build-mode model, else
 /// the first catalog model) is used. The effective mode is the exported valid
-/// mode, else `build`.
+/// mode, else `build`. An ambiguous model or provider is an error.
 ///
 /// Commit the new session and its messages atomically. A failure while
 /// writing any part rolls back the entire conversation.
@@ -1312,9 +1313,17 @@ pub fn import_into_workspace(
     parsed: ParsedSessionImport,
 ) -> Result<ImportResult, TransferError> {
     let new_session = destination(workspace_key, loaded, &parsed)?;
+    persist_import(repository, &new_session, parsed)
+}
+
+fn persist_import(
+    repository: &SqliteRepository,
+    new_session: &NewSession,
+    parsed: ParsedSessionImport,
+) -> Result<ImportResult, TransferError> {
     let message_count = parsed.messages.len();
     let part_count = parsed.messages.iter().map(|entry| entry.parts.len()).sum();
-    let receipt = parsed.persist(repository, &new_session)?;
+    let receipt = parsed.persist(repository, new_session)?;
     Ok(ImportResult {
         session: receipt.root().clone(),
         message_count,
@@ -1333,7 +1342,7 @@ fn destination(
             "no model is configured for this workspace: set `default_model` in opencode.toml or configure a model catalog",
         )
     })?;
-    let model_id = import_effective_model(loaded, &parsed.model_id, &current_model);
+    let model_id = import_effective_model(loaded, &parsed.model_id, &current_model)?;
 
     Ok(NewSession::new(workspace_key, model_id)
         .with_mode(mode)
@@ -1348,26 +1357,42 @@ pub(super) enum ImportOutcome {
     },
 }
 
+// Resolve once before opening history. The duplicate comparison and the
+// eventual insert must use the same effective route, even if a key changes.
+pub(super) struct PreparedImport {
+    input: ImportInput,
+    new: NewSession,
+}
+
 impl ImportInput {
+    pub(super) fn prepare(
+        self,
+        workspace_key: &str,
+        loaded: &LoadedConfig,
+    ) -> Result<PreparedImport, TransferError> {
+        let new = destination(workspace_key, loaded, &self.parsed)?;
+        Ok(PreparedImport { input: self, new })
+    }
+}
+
+impl PreparedImport {
     pub(super) fn commit(
         self,
         repository: &SqliteRepository,
-        workspace_key: &str,
-        loaded: &LoadedConfig,
         skip_existing: bool,
     ) -> Result<ImportOutcome, TransferError> {
-        let Self {
+        let Self { input, new } = self;
+        let ImportInput {
             parsed,
             supplied_times,
-        } = self;
+        } = input;
         if !skip_existing {
-            let result = import_into_workspace(repository, workspace_key, loaded, parsed)?;
+            let result = persist_import(repository, &new, parsed)?;
             return Ok(ImportOutcome::Created {
                 result,
                 incomplete: false,
             });
         }
-        let new = destination(workspace_key, loaded, &parsed)?;
         let message_count = parsed.messages.len();
         let part_count = parsed.messages.iter().map(|entry| entry.parts.len()).sum();
         match repository
@@ -1397,19 +1422,69 @@ fn current_model_id(loaded: &LoadedConfig) -> Option<String> {
     loaded.catalog.models.first().map(|model| model.id.clone())
 }
 
-/// T58 model rule: exported model only when it resolves in the current catalog
-/// and its provider has a usable key (env or `auth.toml`); otherwise current.
-fn import_effective_model(loaded: &LoadedConfig, requested: &str, current: &str) -> String {
-    let requested = requested.trim();
-    if requested.is_empty() || requested == current {
-        return current.to_owned();
-    }
-    match loaded.catalog.model(requested) {
-        Some(spec) if loaded.resolve_api_key_for_provider(&spec.provider).is_ok() => {
-            requested.to_owned()
+/// Select an import route for a running workspace. A desktop runtime may
+/// predate an edit to the catalog. Do not inspect keys against that stale
+/// catalog or activate the imported chat on a newly configured provider.
+pub fn live_import_model(
+    loaded: &LoadedConfig,
+    requested: &str,
+    current: &str,
+) -> Result<String, TransferError> {
+    let check = || {
+        if crate::runtime::offline_catalog(&loaded.paths).as_ref() == Some(&loaded.catalog) {
+            Ok(())
+        } else {
+            Err(invalid(
+                "The model catalog changed or is unavailable. Reload the workspace and retry the import.",
+            ))
         }
-        _ => current.to_owned(),
+    };
+    check()?;
+    let choice = import_effective_model(loaded, requested, current)?;
+    check()?;
+    Ok(choice)
+}
+
+fn import_route<'a>(
+    loaded: &'a LoadedConfig,
+    id: &str,
+) -> Result<Option<ResolvedModel<'a>>, TransferError> {
+    match loaded.resolve_model(id) {
+        Ok(route) => Ok(Some(route)),
+        Err(ConfigError::UnknownModel { .. } | ConfigError::UnknownProvider { .. }) => Ok(None),
+        Err(ConfigError::AmbiguousModel | ConfigError::AmbiguousProvider) => Err(invalid(
+            "Cannot import this chat. Correct duplicate model or provider IDs in the catalog and retry.",
+        )),
+        Err(_) => Err(invalid("Cannot check the model catalog for this import.")),
     }
+}
+
+/// Resolve imported history using literal local model IDs, including retired
+/// models for display. Never interpret an exported ID as CLI selection syntax.
+/// Keep the current route for missing models or keys. A conflicting ID cannot
+/// safely identify either a credential or a fallback.
+fn import_effective_model(
+    loaded: &LoadedConfig,
+    requested: &str,
+    current: &str,
+) -> Result<String, TransferError> {
+    let requested = requested.trim();
+    let source = if requested.is_empty() || requested == current {
+        None
+    } else {
+        import_route(loaded, requested)?
+    };
+    if let Some(route) = source {
+        if loaded
+            .resolve_api_key_for_provider(&route.provider.id)
+            .is_ok()
+        {
+            return Ok(route.model.id.clone());
+        }
+    }
+    import_route(loaded, current)?
+        .map(|route| route.model.id.clone())
+        .ok_or_else(|| invalid("Cannot import this chat. Configure an available model and retry."))
 }
 
 #[cfg(test)]

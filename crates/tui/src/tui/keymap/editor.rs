@@ -62,10 +62,12 @@ pub(in crate::tui) enum Page<'a> {
         operation: &'static str,
         prefix: String,
         chord: bool,
+        busy: bool,
     },
     Review {
         operation: &'static str,
         lines: Vec<String>,
+        opt_in: bool,
     },
 }
 
@@ -150,6 +152,7 @@ impl Editor {
                 name: action.label(),
                 operation: operation.title(),
                 chord: *chord,
+                busy: action == Action::BusySteer,
                 prefix: if action == Action::Leader || action.scope() == super::Scope::Queue {
                     String::new()
                 } else {
@@ -182,7 +185,13 @@ impl Editor {
                         ));
                     }
                 }
-                if action == Action::QueueUndo {
+                if action == Action::BusySteer {
+                    lines.push(if next.busy_enter_steers() {
+                        "When “Enter steers this turn” is visible, Enter sends your typed line to the active turn. This can incur model costs."
+                    } else {
+                        "Enter keeps your draft during a turn. Use Ctrl+S to steer explicitly."
+                    }.to_owned());
+                } else if action == Action::QueueUndo {
                     lines.push("Queue only. Restore the selection or append it to a draft. Enter still restores to an empty draft.".to_owned());
                 } else if action == Action::QueueDelete {
                     lines.push("Queue only. Press again after review to remove the selection. Del remains available.".to_owned());
@@ -196,6 +205,7 @@ impl Editor {
                 Page::Review {
                     operation: operation.title(),
                     lines,
+                    opt_in: !self.base.busy_enter_steers() && next.busy_enter_steers(),
                 }
             }
             _ => Page::Find {
@@ -300,8 +310,13 @@ impl Editor {
             self.interrupt();
             return Decision::Stay;
         }
-        if let Phase::Review { .. } = self.phase {
-            return if painted && plain && key.code == KeyCode::Enter {
+        if let Phase::Review { next, .. } = &self.phase {
+            let confirm = if !self.base.busy_enter_steers() && next.busy_enter_steers() {
+                ctrl && matches!(key.code, KeyCode::Char('y' | 'Y'))
+            } else {
+                plain && key.code == KeyCode::Enter
+            };
+            return if painted && confirm {
                 Decision::Save
             } else {
                 Decision::Stay

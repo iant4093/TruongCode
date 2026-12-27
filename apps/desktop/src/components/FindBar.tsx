@@ -5,7 +5,9 @@ import { ArrowLeft, ChevronDown, ChevronsDown, ChevronsUp, ChevronUp, Search, X 
 import { findStatusLabel, stepFindIndex } from '../lib/find';
 import { FIND_HIGHLIGHT_LIMIT, FIND_PREVIEW_LIMIT, findScale, type FindPreview } from '../lib/findDom';
 import { previewIndex, previewStart, previewWheel } from '../lib/findPreview';
-import { detectMacPlatform, fixedShortcutLabel, matchesFixedFindNext, matchesFixedFindPrevious } from '../lib/keymap';
+import {
+  ariaKeyshortcuts, detectMacPlatform, effectiveKeymap, formatChords, sessionFindStep, type EffectiveKeymap,
+} from '../lib/keymap';
 
 interface PreviewCursor {
   owner: FindPreview[];
@@ -16,6 +18,7 @@ interface PreviewCursor {
 }
 
 export function FindBar({
+  keymap = effectiveKeymap({}, detectMacPlatform()),
   regionKeys,
   query,
   current,
@@ -30,6 +33,7 @@ export function FindBar({
   onClose,
   onBack,
 }: {
+  keymap?: EffectiveKeymap;
   regionKeys?: string;
   query: string;
   current: number;
@@ -179,11 +183,9 @@ export function FindBar({
     if (bar.parentElement) observer.observe(bar.parentElement);
     return () => observer.disconnect();
   }, [open, selected?.index, rows]);
-  // Find next/previous are fixed keys, but their labels are platform-aware
-  // (⌘G/⇧⌘G on macOS, Ctrl+G/Ctrl+Shift+G elsewhere) — T50 hint consistency.
-  const isMac = detectMacPlatform();
-  const nextLabel = fixedShortcutLabel('findNext', isMac);
-  const previousLabel = fixedShortcutLabel('findPrevious', isMac);
+  const { bindings, isMac } = keymap;
+  const nextLabel = [...formatChords(bindings.findNext, isMac), 'Enter'].join(' / ');
+  const previousLabel = [...formatChords(bindings.findPrevious, isMac), 'Shift+Enter'].join(' / ');
   return (
     <div className="find-bar session-find-bar" role="search" aria-label="Find in session" aria-keyshortcuts={regionKeys}
       onMouseEnter={() => window.clearTimeout(hoverTimer.current)}
@@ -247,7 +249,7 @@ export function FindBar({
             event.stopPropagation();
             return;
           }
-          if (open && (matchesFixedFindNext(event, isMac) || matchesFixedFindPrevious(event, isMac))) {
+          if (open && sessionFindStep(event, keymap) !== null) {
             setCursor(null);
             return; // App handles the existing next/previous shortcuts.
           }
@@ -333,7 +335,7 @@ export function FindBar({
                   event.stopPropagation();
                   return;
                 }
-                if (matchesFixedFindNext(event, isMac) || matchesFixedFindPrevious(event, isMac)) {
+                if (sessionFindStep(event, keymap) !== null) {
                   setCursor(null);
                   inputRef.current?.focus({ preventScroll: true });
                   return;
@@ -419,7 +421,8 @@ export function FindBar({
           type="button"
           className="find-button"
           aria-label="Previous match"
-          title={`Previous match (${previousLabel} / Shift+Enter)`}
+          aria-keyshortcuts={ariaKeyshortcuts(bindings.findPrevious, isMac)}
+          title={`Previous match (${previousLabel})`}
           onMouseDown={(event) => { if (event.button === 0) event.preventDefault(); }}
           onClick={() => step(onPrevious)}
           disabled={total === 0}
@@ -430,7 +433,8 @@ export function FindBar({
           type="button"
           className="find-button"
           aria-label="Next match"
-          title={`Next match (${nextLabel} / Enter)`}
+          aria-keyshortcuts={ariaKeyshortcuts(bindings.findNext, isMac)}
+          title={`Next match (${nextLabel})`}
           onMouseDown={(event) => { if (event.button === 0) event.preventDefault(); }}
           onClick={() => step(onNext)}
           disabled={total === 0}

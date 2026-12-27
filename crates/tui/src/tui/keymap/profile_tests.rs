@@ -102,6 +102,52 @@ fn queued_prompt_profile_scopes_shortcuts_to_the_picker_and_keeps_legacy_names()
 }
 
 #[test]
+fn busy_steer_enter_never_grants_an_ordinary_enter_binding() {
+    assert!(Stroke::parse("enter").is_none());
+    assert!(Stroke::parse("return").is_none());
+    let enter = Stroke::BUSY_ENTER;
+    for action in Action::ALL {
+        assert_eq!(enter.accepted_by(*action), *action == Action::BusySteer);
+        assert_eq!(
+            action.parse("enter").is_some(),
+            *action == Action::BusySteer
+        );
+    }
+    for raw in [
+        r#"{"prompt.steer.busy":"enter"}"#,
+        r#"{"keybinds":{"prompt.steer.busy":"Return","prompt.queue":"<leader>return"}}"#,
+    ] {
+        let keys: Keymap = serde_json::from_str(raw).unwrap();
+        assert!(keys.busy_enter_steers());
+        assert_eq!(keys.active(Action::BusySteer), [enter]);
+        assert_eq!(keys.bound(enter), None);
+        assert!(!keys.replaced(enter));
+        assert_eq!(keys.label_for(Action::BusySteer, "F11"), "Enter");
+        let reset = keys.revised(Action::BusySteer, None).unwrap();
+        assert!(!reset.busy_enter_steers());
+        let next = reset.revised(Action::BusySteer, Some(&[enter])).unwrap();
+        assert!(next.busy_enter_steers());
+        assert_eq!(
+            keys.active(Action::QueuePrompt),
+            next.active(Action::QueuePrompt)
+        );
+    }
+    for bad in [
+        r#"{"prompt.steer.busy":"enter,return"}"#,
+        r#"{"prompt.steer.busy":"enter,ctrl+s"}"#,
+        r#"{"prompt.steer.busy":"<leader>enter"}"#,
+        r#"{"prompt.steer.busy":"shift+enter"}"#,
+        r#"{"prompt.steer.busy":"f4"}"#,
+        r#"{"prompt.steer.busy":"enter\n"}"#,
+        r#"{"prompt.steer.busy":"enter","prompt.steer.busy":"none"}"#,
+        r#"{"prompt.steer.busy":"enter","input.newline":"enter"}"#,
+        r#"{"prompt.steer.busy":"enter","session.new":"return"}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn prompt_queue_profile_reserves_leader_return_for_one_action() {
     let raw = r#"{"keybinds":{"prompt_queue":["<leader>return","f6"],"session.list":"f4"}}"#;
     let map: Keymap = serde_json::from_str(raw).unwrap();

@@ -1480,6 +1480,76 @@ describe('per-tab responsive viewport', () => {
     expect(field('width').value).toBe('390');
     expect(focusBrowser).not.toHaveBeenCalled();
   });
+
+  it.each(['navigation', 'url', 'batched switch'])('retires same-size viewport edits on %s', async reason => {
+    await renderPanel(sized);
+    const width = field('width');
+    const rotate = q('[data-browser-viewport-rotate]')!;
+    type(width, '722');
+    type(field('height'), '680');
+    const next = { ...sized, sequence: 14 };
+    if (reason === 'navigation') next.navigation += 1;
+    if (reason === 'url') next.url += '/next';
+    act(() => {
+      if (reason === 'batched switch') {
+        lastStateHandler?.({ ...sized, sequence: 13, active_tab_id: TAB_TWO });
+      }
+      lastStateHandler?.(next);
+    });
+    expect(field('width').value).toBe('390');
+    expect(field('height').value).toBe('844');
+    expect(width.isConnected).toBe(false);
+    click(rotate);
+    click(q('[data-browser-viewport-apply]')!);
+    expect(setBrowserViewport).not.toHaveBeenCalled();
+    expect(focusBrowser).not.toHaveBeenCalled();
+  });
+
+  it('ignores a delayed viewport reply after switching away and back to the same URL', async () => {
+    await renderPanel(sized);
+    let release!: (next: BrowserState) => void;
+    vi.mocked(setBrowserViewport).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    const stale = button();
+    click(q('[data-browser-viewport-preset="Tablet"]')!);
+    act(() => {
+      lastStateHandler?.({ ...sized, sequence: 12, active_tab_id: TAB_TWO });
+      lastStateHandler?.({ ...sized, sequence: 13 });
+    });
+    expect(button().getAttribute('aria-busy')).toBe('false');
+    expect(stale.isConnected).toBe(false);
+    click(stale);
+    const width = field('width');
+    act(() => width.focus());
+    type(width, '722');
+    await act(async () => release({ ...sized, sequence: 14, viewport: { ...phone, width: 820, height: 1180 } }));
+    expect(field('width').value).toBe('722');
+    expect(field('height').value).toBe('844');
+    expect(document.activeElement).toBe(width);
+    expect(setBrowserViewport).toHaveBeenCalledTimes(1);
+    expect(navigateBrowser).not.toHaveBeenCalled();
+  });
+
+  it('releases the IME on a retired viewport field without blocking the next address edit', async () => {
+    await renderPanel(sized);
+    const width = field('width');
+    const next = { ...sized, sequence: 12, navigation: 8 };
+    act(() => {
+      width.focus();
+      width.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      lastStateHandler?.(next);
+    });
+    expect(width.isConnected).toBe(false);
+    expect(setBrowserViewport).not.toHaveBeenCalled();
+    const address = q('[data-browser-url]') as HTMLInputElement;
+    const draft = 'https://example.invalid/next';
+    act(() => address.focus());
+    type(address, draft);
+    vi.mocked(navigateBrowser).mockResolvedValueOnce({ ...next, url: draft, navigation: 9, sequence: 13 });
+    click(q('[data-browser-go]')!);
+    await settle();
+    expect(navigateBrowser).toHaveBeenCalledExactlyOnceWith(draft,
+      expect.objectContaining({ tab_id: TAB_ONE, navigation: 8, sequence: 12 }));
+  });
 });
 
 describe('site information in the address bar', () => {
@@ -1585,6 +1655,198 @@ describe('site information in the address bar', () => {
     expect(document.activeElement).toBe(field);
     press(field, 'Escape');
     expect(button().getAttribute('aria-expanded')).toBe('false');
+  });
+});
+
+describe('browser actions held over a change of page or chat', () => {
+  const initial = { ...STATE_ONE, sequence: 10, navigation: 8 };
+  const next = { ...stateFor(TAB_ONE, 'https://example.test/next', 'A different page'), sequence: 11, navigation: 9 };
+  const button = (action: string) => q('[data-browser-' + action + ']') as HTMLButtonElement;
+  const requests = () => [
+    vi.mocked(openBrowserExternal).mock.calls.length,
+    vi.mocked(readBrowserPageReference).mock.calls.length,
+    vi.mocked(readBrowserSelection).mock.calls.length,
+  ];
+  // jsdom doesn't synthesize clicks for a pointer release or Space. Deliver
+  // the follow-up event to the pressed control, just as the WebView would.
+  function hold(node: HTMLButtonElement, kind: 'mouse' | 'touch' | 'space') {
+    expect(node.disabled).toBe(false);
+    if (kind === 'space') {
+      act(() => node.focus());
+      const down = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+      act(() => { node.dispatchEvent(down); });
+      return () => {
+        const up = new KeyboardEvent('keyup', { key: ' ', bubbles: true, cancelable: true });
+        act(() => { node.dispatchEvent(up); });
+        if (!down.defaultPrevented && !up.defaultPrevented && document.activeElement === node) click(node);
+      };
+    }
+    const pointer = (type: string, x: number, detail = 0) => {
+      act(() => {
+        node.dispatchEvent(new PointerEvent(type, {
+          bubbles: true, cancelable: true, pointerType: kind, isPrimary: true, pointerId: 3, clientX: x, detail,
+        }));
+      });
+    };
+    pointer('pointerdown', 60);
+    pointer('pointermove', 62);
+    return () => {
+      pointer('pointerup', 62);
+      pointer('click', 62, 1);
+    };
+  }
+
+  it.each(['external', 'add-page', 'quote'])('does not retarget a held %s control on navigation', async action => {
+    const onQuote = vi.fn(() => true);
+    await renderPanel(initial, { onQuote, quoteScope: 'A' });
+    const release = hold(button(action), 'mouse');
+    act(() => lastStateHandler?.(next));
+    expect(q('[data-browser-title]')?.textContent).toContain(next.title);
+    release();
+    await settle();
+    expect(requests()).toEqual([0, 0, 0]);
+    expect(onQuote).not.toHaveBeenCalled();
+    expect(clearBrowserSelection).not.toHaveBeenCalled();
+  });
+
+  it.each(['add-page', 'quote'])('does not transfer a held Space on %s to a new chat', async action => {
+    const first = vi.fn(() => true);
+    const second = vi.fn(() => true);
+    await renderPanel(initial, { onQuote: first, quoteScope: 'A' });
+    const release = hold(button(action), 'space');
+    act(() => root.render(createElement(BrowserPanel, {
+      open: true, active: true, onQuote: second, quoteScope: 'B', onClose: () => {},
+    })));
+    release();
+    await settle();
+    expect(requests()).toEqual([0, 0, 0]);
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+  });
+
+  it('keeps new page actions independent of slow old requests, including a batched round trip', async () => {
+    const onQuote = vi.fn(() => true);
+    await renderPanel(initial, { onQuote, quoteScope: 'A' });
+    let release!: (page: BrowserPageReference) => void;
+    vi.mocked(readBrowserPageReference).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    click(button('add-page'));
+    expect(button('add-page').getAttribute('aria-busy')).toBe('true');
+    act(() => {
+      lastStateHandler?.({ ...next, active_tab_id: TAB_TWO });
+      lastStateHandler?.({ ...initial, sequence: 12 });
+    });
+    expect(button('add-page').hasAttribute('aria-busy')).toBe(false);
+    let fresh!: (page: BrowserPageReference) => void;
+    vi.mocked(readBrowserPageReference).mockReturnValueOnce(new Promise(resolve => { fresh = resolve; }));
+    click(button('add-page'));
+    const page = { tab_id: TAB_ONE, origin: new URL(initial.url).origin, navigation: initial.navigation };
+    await act(async () => release(page));
+    expect(onQuote).not.toHaveBeenCalled();
+    expect(button('add-page').getAttribute('aria-busy')).toBe('true');
+    await act(async () => fresh(page));
+    expect(onQuote).toHaveBeenCalledOnce();
+    expect(button('add-page').hasAttribute('aria-busy')).toBe(false);
+  });
+
+  it.each(['mouse', 'touch', 'space'] as const)('keeps %s and focus live across title and layout events', async kind => {
+    const onQuote = vi.fn(() => true);
+    await renderPanel(initial, { onQuote, quoteScope: 'A' });
+    let sequence = initial.sequence;
+    vi.mocked(openBrowserExternal).mockResolvedValueOnce(undefined);
+    vi.mocked(readBrowserPageReference).mockResolvedValueOnce({
+      tab_id: TAB_ONE, navigation: initial.navigation, origin: new URL(initial.url).origin,
+    });
+    vi.mocked(readBrowserSelection).mockResolvedValueOnce({ text: 'selection', url: initial.url, title: 'Only here' });
+    for (const name of ['external', 'add-page', 'quote']) {
+      const node = button(name);
+      act(() => node.focus());
+      const release = hold(node, kind);
+      act(() => lastStateHandler?.({
+        ...initial, sequence: ++sequence, title: 'Updated title',
+        viewport: { width: 390, height: 844, rendered_width: 310, rendered_height: 605 - sequence },
+      }));
+      expect(button(name)).toBe(node);
+      expect(document.activeElement).toBe(node);
+      release();
+      await settle();
+    }
+    expect(requests()).toEqual([1, 1, 1]);
+    expect(openBrowserExternal).toHaveBeenCalledWith(expect.objectContaining({ sequence: 11 }));
+    expect(readBrowserPageReference).toHaveBeenCalledWith(expect.objectContaining({ sequence: 12 }));
+    expect(onQuote).toHaveBeenCalledTimes(2);
+    expect(clearBrowserSelection).toHaveBeenCalledOnce();
+  });
+
+  it('retires held touch and its repeat after a round trip, but accepts a fresh accessible click', async () => {
+    const onQuote = vi.fn(() => true);
+    await renderPanel(initial, { onQuote, quoteScope: 'A' });
+    const release = hold(button('quote'), 'touch');
+    act(() => {
+      lastStateHandler?.(next);
+      lastStateHandler?.({ ...initial, sequence: 12 });
+    });
+    release();
+    const replacement = button('quote');
+    act(() => replacement.focus());
+    for (const key of ['Enter', ' ']) {
+      for (const modifiers of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+        const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...modifiers });
+        act(() => { replacement.dispatchEvent(event); });
+        expect(event.defaultPrevented).toBe(true);
+      }
+    }
+    act(() => { replacement.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 })); });
+    expect(requests()).toEqual([0, 0, 0]);
+    click(replacement);
+    await settle();
+    expect(requests()).toEqual([0, 0, 1]);
+    expect(document.activeElement).toBe(replacement);
+    expect(onQuote).not.toHaveBeenCalled();
+  });
+
+  it('drops interrupted pointer presses after the Browser panel becomes inactive and returns', async () => {
+    const onQuote = vi.fn(() => true);
+    await renderPanel(initial, { onQuote, quoteScope: 'A' });
+    for (const name of ['external', 'add-page', 'quote']) {
+      const release = hold(button(name), 'touch');
+      for (const active of [false, true]) act(() => root.render(createElement(BrowserPanel, {
+        open: true, active, onQuote, quoteScope: 'A', onClose: () => {},
+      })));
+      release();
+    }
+    await settle();
+    expect(requests()).toEqual([0, 0, 0]);
+    expect(clearBrowserSelection).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('retires pending selections on error and allows a fresh attempt (batched: %s)', async batched => {
+    const onQuote = vi.fn(() => true);
+    await renderPanel(initial, { onQuote, quoteScope: 'A' });
+    const selection = { text: 'no longer reviewed', url: initial.url, title: 'before' };
+    let release!: (value: typeof selection) => void;
+    vi.mocked(readBrowserSelection).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    click(button('quote'));
+    const recover = () => {
+      lastStateHandler?.({ ...initial, sequence: 11, error: 'Unavailable' });
+      lastStateHandler?.({ ...initial, sequence: 12 });
+    };
+    if (!batched) act(recover);
+    await act(async () => {
+      if (batched) recover();
+      release(selection);
+      await Promise.resolve();
+    });
+    expect(readBrowserSelection).toHaveBeenCalledOnce();
+    expect(onQuote).not.toHaveBeenCalled();
+    expect(clearBrowserSelection).not.toHaveBeenCalled();
+    vi.mocked(readBrowserSelection).mockResolvedValueOnce({ ...selection, text: 'fresh', capture: 'second' });
+    click(button('quote'));
+    await settle();
+    expect(readBrowserSelection).toHaveBeenCalledTimes(2);
+    expect(onQuote).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: 'fresh' }));
+    expect(clearBrowserSelection).toHaveBeenCalledExactlyOnceWith({
+      tab_id: TAB_ONE, navigation: initial.navigation, url: initial.url, capture: 'second',
+    });
   });
 });
 

@@ -113,6 +113,7 @@ actions! {
     Console => ("app.console","Debug console","none"),
     ClearPrompt => ("prompt.clear","Clear prompt","none"),
     QueuePrompt => ("prompt.queue","Queue prompt during a turn","<leader>return"),
+    BusySteer => ("prompt.steer.busy","Steer an active turn with Enter","none"),
     StashPrompt => ("prompt.stash","Stash prompt","f9"),
     RestorePrompt => ("prompt.stash.pop","Restore latest stashed prompt","shift+f9"),
     StashList => ("prompt.stash.list","Browse drafts","f10,shift+f10"),
@@ -216,6 +217,7 @@ enum Scope {
     Prompt,
     Diff,
     Queue,
+    Busy,
 }
 
 impl Action {
@@ -231,6 +233,7 @@ impl Action {
     fn scope(self) -> Scope {
         match self {
             Self::QueueUndo | Self::QueueDelete => Scope::Queue,
+            Self::BusySteer => Scope::Busy,
             _ if self.review() => Scope::Diff,
             _ => Scope::Prompt,
         }
@@ -288,6 +291,11 @@ impl Action {
     fn parse(self, raw: &str) -> Option<Vec<Stroke>> {
         if raw.trim().eq_ignore_ascii_case("none") {
             return Some(Vec::new());
+        }
+        // This is a dedicated opt-in, never a general Enter binding.
+        if self == Self::BusySteer {
+            return (raw.eq_ignore_ascii_case("enter") || raw.eq_ignore_ascii_case("return"))
+                .then(|| vec![Stroke::BUSY_ENTER]);
         }
         let mut keys: Vec<Stroke> = Vec::new();
         for key in raw.split(',') {

@@ -1,10 +1,15 @@
 //! Favorite persistence and explicit model changes stay on the host side.
 //! Switching never consumes composer text, attachments or waiting prompts.
 use super::{Host, NoticeKind, Overlay, Uuid};
+use crate::runtime::offline_catalog;
 use crate::tui::favorites::Favorites;
 use crate::tui::models::ModelEffort;
 use crate::tui::models::{FavoriteAction, FavoriteRequest};
-use opencode_core::{model::ModelSpec, ReasoningEffort};
+use opencode_core::{
+    model::{ModelCatalog, ModelSpec},
+    ReasoningEffort,
+};
+use opencode_integrations::config::resolve_model;
 
 const UNAVAILABLE: &str = "No available model for this selection. Check the provider and catalog.";
 const STALE: &str = "The active chat has changed. Reopen the model picker.";
@@ -26,10 +31,18 @@ impl Host {
     }
 
     fn available_model(&self, model: &ModelSpec) -> bool {
+        offline_catalog(&self.runtime.loaded.paths)
+            .is_some_and(|catalog| self.available_in_catalog(model, &catalog))
+    }
+
+    fn available_in_catalog(&self, model: &ModelSpec, catalog: &ModelCatalog) -> bool {
         let loaded = &self.runtime.loaded;
+        let Ok(reviewed) = loaded.resolve_model(&model.id) else {
+            return false;
+        };
         model.retired_replacement.is_none()
-            && loaded.catalog.model(&model.id) == Some(model)
-            && loaded.catalog.provider(&model.provider).is_some()
+            && reviewed.model == model
+            && resolve_model(catalog, &model.id).is_ok_and(|current| current == reviewed)
             && (model.provider == self.runtime.model.provider
                 || loaded.resolve_api_key_for_provider(&model.provider).is_ok())
     }
@@ -111,6 +124,11 @@ impl Host {
         let count = ids.len();
         let current = self.state.displayed_model();
         let start = ids.iter().position(|id| *id == current);
+        // Recheck all cycling candidates against one fresh snapshot, then
+        // validate the winner again immediately before applying the choice.
+        let catalog = (!ids.is_empty())
+            .then(|| offline_catalog(&self.runtime.loaded.paths))
+            .flatten();
         let next = (0..count).find_map(|offset| {
             let index = if reverse {
                 (start.unwrap_or(0) + count - 1 - offset) % count
@@ -118,8 +136,13 @@ impl Host {
                 (start.map_or(0, |i| i + 1) + offset) % count
             };
             let id = ids[index];
-            let model = self.runtime.loaded.catalog.model(id)?;
-            (id != current && self.available_model(model)).then(|| id.to_owned())
+            let model = self
+                .state
+                .catalog_models
+                .iter()
+                .find(|model| model.id == id)?;
+            (id != current && self.available_in_catalog(model, catalog.as_ref()?))
+                .then(|| id.to_owned())
         });
         if let Some(id) = next {
             self.switch_model(id, favorite).await;
@@ -159,19 +182,11 @@ impl Host {
         };
         if !pick.owner_current(&self.state)
             || !self.state.overlay.is_none()
-            || !self.available_model(&pick.model)
             || !self.foreground_owner_matches_pick()
             || !self
                 .runtime
                 .snapshot_manager
                 .history_matches(&self.runtime.repository)
-            || !opencode_integrations::config::catalog_for(&self.runtime.loaded.paths).is_ok_and(
-                |catalog| {
-                    catalog.model(&pick.model.id) == Some(&pick.model)
-                        && catalog.provider(&pick.model.provider)
-                            == self.runtime.loaded.catalog.provider(&pick.model.provider)
-                },
-            )
         {
             self.state.push_notice(NoticeKind::Warning, STALE);
             return;
@@ -207,7 +222,8 @@ impl Host {
             return;
         };
         if !self.available_model(model) {
-            self.state.push_notice(NoticeKind::Warning, UNAVAILABLE);
+            let reason = if effort.is_some() { STALE } else { UNAVAILABLE };
+            self.state.push_notice(NoticeKind::Warning, reason);
             return;
         }
         if self.active_agent.as_deref().is_some_and(|name| {

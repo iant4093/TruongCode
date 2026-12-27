@@ -89,7 +89,7 @@ struct Selection<'a> {
     previous: Option<StoredServerAuth>,
 }
 
-fn selectable(server: &McpServerConfig) -> bool {
+pub(super) fn selectable(server: &McpServerConfig) -> bool {
     // Only offer unambiguous labels. An identity with hidden controls or
     // leading/trailing whitespace must not look like another registration.
     let name = server.name.as_str();
@@ -107,6 +107,41 @@ fn selectable(server: &McpServerConfig) -> bool {
         })
 }
 
+pub(super) fn current_sign_in(server: &McpServerConfig, auth: &StoredServerAuth) -> bool {
+    !auth.tokens.access_token.trim().is_empty()
+        && auth.authorized_for(server.url.as_deref().unwrap_or_default())
+}
+
+pub(super) fn sign_in_hint(
+    server: &McpServerConfig,
+    previous: Option<&StoredServerAuth>,
+) -> &'static str {
+    match previous {
+        Some(auth) if current_sign_in(server, auth) => " (saved sign-in)",
+        Some(_) => " (saved sign-in, needs authentication)",
+        None => " (not signed in)",
+    }
+}
+
+pub(super) fn contains_credential(saved: &BTreeMap<String, StoredServerAuth>, name: &str) -> bool {
+    saved.values().any(|account| {
+        [
+            Some(account.tokens.access_token.as_str()),
+            account.tokens.refresh_token.as_deref(),
+            account
+                .client
+                .as_ref()
+                .and_then(|client| client.client_secret.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| {
+            let value = value.trim();
+            !value.is_empty() && name.contains(value)
+        })
+    })
+}
+
 fn pick_server<'a>(
     servers: &'a BTreeMap<String, McpServerConfig>,
     store: &OAuthTokenStore,
@@ -119,30 +154,13 @@ fn pick_server<'a>(
         eprintln!("No enabled OAuth-capable MCP servers configured. Add a remote server with `opencode-rs mcp add` or enable one in the global config.");
         return Ok(None);
     }
-    let mut saved = store.read_servers(choices.iter().map(|server| server.name.as_str()))?;
+    // A visible label can repeat a token from an old or disabled registration.
+    let mut saved = store.read_all_servers()?;
     let rows: Vec<_> = choices
         .iter()
         .map(|server| {
-            let hint = match saved.get(&server.name) {
-                Some(auth) if auth.authorized_for(server.url.as_deref().unwrap_or_default()) => {
-                    " (saved sign-in)"
-                }
-                Some(_) => " (saved sign-in, needs authentication)",
-                None => " (not signed in)",
-            };
-            let private = saved.values().any(|account| {
-                [
-                    Some(account.tokens.access_token.as_str()),
-                    account.tokens.refresh_token.as_deref(),
-                    account
-                        .client
-                        .as_ref()
-                        .and_then(|client| client.client_secret.as_deref()),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|value| !value.is_empty() && server.name.contains(value))
-            });
+            let hint = sign_in_hint(server, saved.get(&server.name));
+            let private = contains_credential(&saved, &server.name);
             Choice {
                 name: &server.name,
                 hint,
@@ -168,7 +186,9 @@ fn pick_server<'a>(
 }
 
 fn verify_registration(paths: &ConfigPaths, server: &McpServerConfig) -> Result<(), CliError> {
-    if load_config(paths)?.mcp_servers.get(&server.name) != Some(server) {
+    if !load_config(paths)
+        .is_ok_and(|current| current.mcp_servers.get(&server.name) == Some(server))
+    {
         return Err(CliError::Message(
             "The MCP registration changed. Review it again before signing in.".into(),
         ));
@@ -212,7 +232,7 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
             "--timeout must be at least 1 second".to_owned(),
         ));
     }
-    let Selection { server, previous } = if let Some(server) = named {
+    let selection = if let Some(server) = named {
         Selection {
             server,
             previous: store.read_server(&server.name)?,
@@ -223,6 +243,47 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
         };
         choice
     };
+    authorize(args, paths, store, selection, interactive).await
+}
+
+/// The combined picker is also an API-key picker. Opening a browser from it
+/// needs an independent confirmation, even on the first sign-in.
+pub(super) async fn from_picker(
+    paths: ConfigPaths,
+    store: OAuthTokenStore,
+    server: &McpServerConfig,
+    previous: Option<StoredServerAuth>,
+) -> Result<i32, CliError> {
+    verify_registration(&paths, server)?;
+    if store.read_server(&server.name)? != previous {
+        return Err(CliError::Message(
+            "The MCP sign-in changed. Review it again.".into(),
+        ));
+    }
+    if previous.is_none()
+        && !super::confirm::ask(&format!(
+            "Open a browser to sign in to MCP server {}?",
+            display::label(&server.name)
+        ))?
+    {
+        eprintln!("Cancelled.");
+        return Ok(EXIT_SUCCESS);
+    }
+    let args = McpAuthArgs {
+        server: Some(server.name.clone()),
+        no_browser: false,
+        timeout: 300,
+    };
+    authorize(args, paths, store, Selection { server, previous }, true).await
+}
+
+async fn authorize(
+    args: McpAuthArgs,
+    paths: ConfigPaths,
+    store: OAuthTokenStore,
+    Selection { server, previous }: Selection<'_>,
+    interactive: bool,
+) -> Result<i32, CliError> {
     let server_url = server.url.clone().unwrap_or_default();
     let name = server.name.as_str();
     let label = display::label(name);

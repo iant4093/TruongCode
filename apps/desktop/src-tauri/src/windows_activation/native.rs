@@ -11,11 +11,17 @@ use std::{
     thread,
 };
 
+use super::{confirm_visibility, Visibility};
 use opencode_integrations::config::ConfigPaths;
+use tauri::Manager;
 use windows_sys::Win32::{
     Foundation::{GetLastError, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0},
     System::Threading::{
-        CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+        CreateEventW, GetCurrentThreadId, ResetEvent, SetEvent, WaitForMultipleObjects,
+        WaitForSingleObject, INFINITE,
+    },
+    UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindow, SW_RESTORE, SW_SHOW,
     },
 };
 
@@ -166,6 +172,53 @@ impl Drop for Listener {
     }
 }
 
+/// Run on the window's UI thread only. Tao caches its visibility flag, so
+/// a window hidden by the OS can still look "shown" to a second show().
+/// Apply normal placement and tray handling, then check the same HWND.
+fn reveal_existing<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    let Some(window) = app.get_webview_window("main") else {
+        return false;
+    };
+    let Ok(handle) = window.hwnd() else {
+        return false;
+    };
+    let hwnd = handle.0;
+    if hwnd.is_null() || crate::window_placement::reveal(app).is_err() {
+        return false;
+    }
+    let inspect = || {
+        // SAFETY: This handle belongs to the workbench above. Reject a
+        // destroyed or foreign window before acting on the borrowed handle.
+        unsafe {
+            if GetWindowThreadProcessId(hwnd, ptr::null_mut()) != GetCurrentThreadId() {
+                return None;
+            }
+            if IsIconic(hwnd) != 0 {
+                Some(Visibility::Minimized)
+            } else if IsWindowVisible(hwnd) == 0 {
+                Some(Visibility::Hidden)
+            } else {
+                Some(Visibility::Visible)
+            }
+        }
+    };
+    confirm_visibility(inspect, |state| {
+        // SW_SHOW keeps a hidden maximized window maximized. SW_RESTORE
+        // is needed only for an iconic window. The return value describes
+        // previous visibility, so always re-read the actual native state.
+        let command = if state == Visibility::Minimized {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        // SAFETY: inspect verified the owning UI thread immediately above.
+        unsafe {
+            ShowWindow(hwnd, command);
+        }
+        let _ = window.set_focus();
+    })
+}
+
 impl Primary {
     pub(crate) fn listen<R: tauri::Runtime>(
         self,
@@ -174,8 +227,7 @@ impl Primary {
         self.watch(move |done| {
             let handle = app.clone();
             app.run_on_main_thread(move || {
-                let visible =
-                    !done.stop.signaled(0) && crate::window_placement::reveal(&handle).is_ok();
+                let visible = !done.stop.signaled(0) && reveal_existing(&handle);
                 if visible {
                     crate::trace_window("restored-from-launch");
                 }

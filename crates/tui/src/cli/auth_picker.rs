@@ -91,6 +91,7 @@ pub(super) enum AccountField {
     SavedProvider,
     Profile,
     McpServer,
+    Integration,
 }
 
 pub(super) fn choose_account(
@@ -362,6 +363,7 @@ fn draw(frame: &mut Frame, menu: &mut Menu<'_>, mono: bool) {
             Some(AccountField::SavedProvider) => "Saved provider",
             Some(AccountField::Profile) => "Profile",
             Some(AccountField::McpServer) => "MCP server",
+            Some(AccountField::Integration) => "Integration",
             None => menu.labels.title,
         });
     let area = block.inner(panel);

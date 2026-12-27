@@ -2235,6 +2235,190 @@ async fn import_session_json_round_trips_every_part_into_a_fresh_workspace_sessi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_session_json_refuses_duplicate_source_routes_in_either_order() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let source = json!({
+        "session":{"title":"Private source", "model_id":"existing"},
+        "messages":[{"role":"user","parts":[{"type":"text","text":"PRIVATE_CONTENT"}]}]
+    })
+    .to_string();
+    let first =
+        "[[models]]\nid='existing'\nprovider='anthropic'\ncontext_window=2048\nmax_output=256\n";
+    let other = "[[providers]]\nid='other'\nkind='anthropic'\nbase_url='http://127.0.0.1:1/private-route'\napi_key_env='PRIVATE_ROUTE_ENV'\n";
+    let second =
+        "[[models]]\nid='existing'\nprovider='other'\ncontext_window=4096\nmax_output=512\n";
+    for conflict in [
+        format!("{first}{second}"),
+        format!("{second}{first}"),
+        format!("{other}{second}"),
+    ] {
+        let fixture = WorkspaceFixture::new(&provider.base_url);
+        let path = fixture.paths.model_catalog.as_ref().unwrap();
+        let original = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, format!("{original}{other}{conflict}")).unwrap();
+        let (runtime, _sink) = start_runtime(&fixture).await;
+        let id = runtime.new_session().await.unwrap().session.id;
+        let db = opencode_storage::repository::SqliteRepository::open(
+            opencode_tui::runtime::database_path(&fixture.paths),
+        )
+        .unwrap();
+        let before = db.list_sessions().unwrap();
+        let error = runtime.import_session_json(&source).await.unwrap_err();
+        assert!(error.contains("duplicate model or provider IDs"), "{error}");
+        assert!(!error.contains("PRIVATE_") && !error.contains("private-route"));
+        assert_eq!(runtime.bootstrap().await.unwrap().session.unwrap().id, id);
+        assert_eq!(db.list_sessions().unwrap(), before);
+        let replacement = source.replace("existing", TEST_MODEL);
+        let retry = runtime.import_session_json(&replacement).await.unwrap();
+        assert_eq!(retry.model_id, TEST_MODEL);
+        assert_ne!(retry.session.unwrap().id, id);
+        runtime.shutdown().await;
+    }
+    assert_eq!(provider.request_count(), 0);
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_session_json_rolls_back_only_the_new_row_if_the_provider_changes_after_commit() {
+    use opencode_storage::repository::{NewSession, SqliteRepository};
+
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let active = runtime.new_session().await.unwrap().session.id;
+    let db = SqliteRepository::open(opencode_tui::runtime::database_path(&fixture.paths)).unwrap();
+    let current = db.get_session(active).unwrap().unwrap();
+    let previous = db
+        .create_session(
+            &NewSession::new(&current.workspace_path, CHEAP_MODEL).with_title("Original"),
+        )
+        .unwrap();
+    db.set_session_archived(previous.id, true).unwrap();
+    db.append_message(&Message::text(previous.id, Role::User, "existing", 100))
+        .unwrap();
+    let before = db.list_sessions().unwrap();
+    let history = db.load_messages(previous.id).unwrap();
+    let archive = db.session_archives().unwrap();
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let original = std::fs::read_to_string(path).unwrap();
+    let base = provider.base_url.trim_end_matches('/');
+    let changed = original.replace(base, &format!("{base}/PRIVATE_REPLACEMENT"));
+    assert_ne!(original, changed);
+    let target = path.clone();
+    runtime
+        .after_next_import_commit(move |_| std::fs::write(target, changed).unwrap())
+        .await;
+
+    let source = json!({
+        "session": {"title":"Imported", "model_id":CHEAP_MODEL},
+        "messages":[{"role":"user","parts":[{"type":"text","text":"New content"}]}]
+    })
+    .to_string();
+    let error = runtime.import_session_json(&source).await.unwrap_err();
+    assert_eq!(
+        error,
+        "The imported chat or its model changed. Reload the workspace and retry."
+    );
+    assert_eq!(
+        runtime.bootstrap().await.unwrap().session.unwrap().id,
+        active
+    );
+    assert_eq!(db.list_sessions().unwrap(), before);
+    assert_eq!(db.session_archives().unwrap(), archive);
+    assert_eq!(db.load_messages(previous.id).unwrap(), history);
+    std::fs::write(path, original).unwrap();
+    let retry = runtime.import_session_json(&source).await.unwrap();
+    assert_eq!(retry.model_id, CHEAP_MODEL);
+    assert_ne!(retry.session.unwrap().id, previous.id);
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_session_json_never_activates_or_deletes_a_concurrently_modified_row() {
+    let fixture = WorkspaceFixture::new("http://127.0.0.1:9");
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let active = runtime.new_session().await.unwrap().session.id;
+    let db = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    let before = db.get_session(active).unwrap();
+    let other = db.clone();
+    runtime
+        .after_next_import_commit(move |id| {
+            other.update_session_model(id, CHEAP_MODEL).unwrap();
+        })
+        .await;
+    let source = json!({
+        "session":{"title":"Changed"},
+        "messages":[{"role":"user","parts":[{"type":"text","text":"Kept"}]}]
+    })
+    .to_string();
+    let error = runtime.import_session_json(&source).await.unwrap_err();
+    assert!(error.contains("Refresh the session list"), "{error}");
+    assert_eq!(
+        runtime.bootstrap().await.unwrap().session.unwrap().id,
+        active
+    );
+    assert_eq!(db.get_session(active).unwrap(), before);
+    let rows = db.list_sessions().unwrap();
+    assert_eq!(rows.len(), 2);
+    let changed = rows.iter().find(|row| row.id != active).unwrap();
+    assert_eq!(changed.model_id, CHEAP_MODEL);
+    assert_eq!(db.load_messages(changed.id).unwrap().len(), 1);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_session_json_rechecks_the_catalog_and_keeps_readable_retired_history() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let mut catalog = std::fs::read_to_string(path).unwrap();
+    let retired = "[[models]]\nid='retired'\nprovider='anthropic'\ncontext_window=4096\nmax_output=512\nretired_replacement='test-model'\n";
+    catalog.push_str(retired);
+    std::fs::write(path, &catalog).unwrap();
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let active = runtime.new_session().await.unwrap().session.id;
+    let source = json!({
+        "session": {"title":"History", "model_id":"retired"},
+        "messages":[{"role":"user","parts":[{"type":"text","text":"Retained"}]}]
+    })
+    .to_string();
+    std::fs::write(path, format!("{catalog}{retired}")).unwrap();
+    let error = runtime.import_session_json(&source).await.unwrap_err();
+    assert!(error.contains("model catalog changed"), "{error}");
+    assert_eq!(
+        runtime.bootstrap().await.unwrap().session.unwrap().id,
+        active
+    );
+    assert_eq!(runtime.list_sessions().await.unwrap().len(), 1);
+    std::fs::write(path, catalog).unwrap();
+    // The input is data, so a qualified selector that isn't a literal model
+    // still falls back to the current route.
+    let missing = source.replace("retired", "anthropic/retired");
+    let fallback = runtime.import_session_json(&missing).await.unwrap();
+    assert_eq!(fallback.model_id, TEST_MODEL);
+    let imported = runtime.import_session_json(&source).await.unwrap();
+    assert_eq!(imported.model_id, "retired");
+    assert_eq!(imported.session.unwrap().model_id, "retired");
+    assert_eq!(imported.messages.len(), 1);
+    assert!(imported
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("retired") && warning.contains(TEST_MODEL)));
+    assert_eq!(
+        runtime.set_model(TEST_MODEL).await.unwrap().model_id,
+        TEST_MODEL
+    );
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn import_session_json_uses_exported_mode_and_model_only_when_valid_in_the_catalog() {
     let provider = MockProvider::start(Vec::new()).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);
@@ -5686,6 +5870,75 @@ async fn saved_effort_is_dormant_on_plain_models_and_warns_only_on_restricted_ch
     assert_eq!(std::fs::read_to_string(global).unwrap(), setting);
     assert!(provider.requests().is_empty());
     runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicting_model_choices_are_hidden_from_desktop_and_native_compaction() {
+    let provider = MockProvider::start(Vec::new()).await;
+    for reversed in [false, true] {
+        let fixture = WorkspaceFixture::new(&provider.base_url);
+        let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+        let mut raw = std::fs::read_to_string(catalog).unwrap();
+        let mut endpoints = [
+            "https://api.openai.com/v1/responses",
+            "http://127.0.0.1:9/private",
+        ];
+        if reversed {
+            endpoints.reverse();
+        }
+        for endpoint in endpoints {
+            raw.push_str(&format!(
+                "[[providers]]\nid='openai'\nkind='openai_compat'\nbase_url='{endpoint}'\napi_key_env='TRUONGCODE_TEST_NATIVE_COMPACTION_KEY'\n"
+            ));
+        }
+        raw.push_str(
+            r#"[[models]]
+id = "gpt-6.3-astra"
+provider = "openai"
+context_window = 128000
+max_output = 8192
+[[models]]
+id = "conflict"
+provider = "anthropic"
+context_window = 128000
+max_output = 8192
+[[models]]
+id = "conflict"
+provider = "anthropic"
+context_window = 128000
+max_output = 8192
+retired_replacement = "test-model"
+"#,
+        );
+        std::fs::write(catalog, raw).unwrap();
+        let path = &fixture.paths.global_config;
+        let saved = "[compaction]\nnative_models=['gpt-6.3-astra'] # retained\n";
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, saved).unwrap();
+        let (runtime, _sink) = start_runtime(&fixture).await;
+        let snapshot = runtime.bootstrap().await.unwrap();
+        let models: Vec<_> = snapshot.models.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(models, [TEST_MODEL, CHEAP_MODEL]);
+        let current = runtime
+            .settings_overview()
+            .await
+            .unwrap()
+            .compaction
+            .unwrap();
+        assert!(current.native_hidden);
+        assert!(current.native_available.is_empty() && current.native_routes.is_empty());
+        assert!(
+            current.saved.native_models.is_empty() && current.effective.native_models.is_empty()
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
+        assert_eq!(
+            runtime.set_model(CHEAP_MODEL).await.unwrap().model_id,
+            CHEAP_MODEL
+        );
+        assert_eq!(provider.request_count(), 0);
+        runtime.shutdown().await;
+    }
     provider.shutdown().await;
 }
 

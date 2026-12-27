@@ -399,7 +399,9 @@ jobs:
                   $second = Start-Process -FilePath $installed -WorkingDirectory $env:TRUONGCODE_WORKSPACE -RedirectStandardError $secondTrace -PassThru
                   try {
                     if (-not $second.WaitForExit(25000) -or $second.ExitCode -ne 0) {
-                      throw "Second launch did not exit successfully for the $state window"
+                      $visible = [TruongCode.Workbench]::IsWindowVisible($originalWindow)
+                      $iconic = [TruongCode.Workbench]::IsIconic($originalWindow)
+                      throw "Second launch did not exit successfully for the $state window (visible $visible, iconic $iconic)"
                     }
                     # Drain redirected output after the bounded wait succeeds.
                     $second.WaitForExit()
@@ -420,7 +422,12 @@ jobs:
                       [TruongCode.Workbench]::IsWindowVisible($originalWindow) -and
                       -not [TruongCode.Workbench]::IsIconic($originalWindow) -and $desktop.Responding
                   } while (-not $restored -and [DateTime]::UtcNow -lt $limit)
-                  if (-not $restored) { throw "The $state workbench was not restored" }
+                  if (-not $restored) {
+                    $same = $desktop.MainWindowHandle -eq $originalWindow
+                    $visible = [TruongCode.Workbench]::IsWindowVisible($originalWindow)
+                    $iconic = [TruongCode.Workbench]::IsIconic($originalWindow)
+                    throw "The $state workbench was not restored (same $same, visible $visible, iconic $iconic, responsive $($desktop.Responding))"
+                  }
                   Write-Host "Second launch restored the original $state workbench"
                 }
               }

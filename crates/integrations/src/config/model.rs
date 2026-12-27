@@ -366,6 +366,32 @@ fn gateway_pdf_notice(catalog: &mut ModelCatalog) {
     }
 }
 
+/// Model choices that can be saved by literal ID and reopened unambiguously.
+/// Index all entries before filtering retirement, including inactive siblings
+/// which could otherwise hide a collision. Credentials are checked separately.
+pub fn selectable_model_routes(catalog: &ModelCatalog) -> impl Iterator<Item = ResolvedModel<'_>> {
+    fn unique<T>(rows: &[T], id: impl Fn(&T) -> &str) -> HashMap<&str, Option<&T>> {
+        let mut index = HashMap::with_capacity(rows.len());
+        for row in rows {
+            index
+                .entry(id(row))
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(row));
+        }
+        index
+    }
+    let models = unique(&catalog.models, |row| &row.id);
+    let providers = unique(&catalog.providers, |row| &row.id);
+    catalog.models.iter().filter_map(move |row| {
+        let model = models.get(row.id.as_str()).copied().flatten()?;
+        let provider = providers.get(model.provider.as_str()).copied().flatten()?;
+        model
+            .retired_replacement
+            .is_none()
+            .then_some(ResolvedModel { model, provider })
+    })
+}
+
 /// Resolve `model_id` to its catalog model and provider entries.
 ///
 /// Returns [`ConfigError::UnknownModel`] when the model id is not in the

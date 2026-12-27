@@ -2752,6 +2752,134 @@ describe('side-by-side terminal ownership', () => {
     await flush();
   }
 
+  it('gives the menu immediate keyboard ownership and leaves later focus alone', async () => {
+    await splitNew();
+    const inputs = [attachFindInput(0), attachFindInput(1)];
+    inputs.forEach(({ field }, i) => vi.spyOn(terminal(i), 'focus').mockImplementation(() => field.focus()));
+    act(() => inputs[1].field.focus());
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+    context(1);
+    expect(document.activeElement).toBe(byTestId('terminal-menu-paste'));
+    dispatchKey(document.activeElement!, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(byTestId('terminal-menu-select-all'));
+    dispatchKey(document.activeElement!, { key: 'Escape', isComposing: true });
+    expect(byTestId('terminal-context-menu')).not.toBeNull();
+    dispatchKey(document.activeElement!, { key: 'Escape' });
+    expect(document.activeElement).toBe(inputs[0].field);
+    const composer = container.appendChild(document.createElement('textarea'));
+    act(() => composer.focus());
+    act(() => frames.splice(0).forEach(run => run(0)));
+    expect(document.activeElement).toBe(composer);
+    context(2);
+    dispatchKey(document.activeElement!, { key: 'Tab' });
+    expect(document.activeElement).toBe(inputs[1].field);
+    context(2);
+    act(() => composer.focus());
+    expect(byTestId('terminal-context-menu')).toBeNull();
+    expect(document.activeElement).toBe(composer);
+    inputs.forEach(({ sent }) => expect(sent).not.toHaveBeenCalled());
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  function splitTouch() {
+    const left = attachFindInput(0);
+    const right = attachFindInput(1);
+    vi.spyOn(terminal(0), 'focus').mockImplementation(() => left.field.focus());
+    act(() => right.field.focus());
+    const screen = left.field.parentElement!.appendChild(document.createElement('div'));
+    screen.className = 'xterm-screen';
+    vi.spyOn(screen, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 400, 20 * terminal(0).rows));
+    const scrollLines = vi.fn();
+    Object.assign(terminal(0), { scrollLines });
+    visibleSelection('keep this');
+    const send = (type: string, y = 40, pointerId = 1) => {
+      const event = new PointerEvent(type, { bubbles: true, cancelable: true, pointerType: 'touch',
+        isPrimary: pointerId === 1, pointerId, button: 0, clientX: 52, clientY: y });
+      act(() => { screen.dispatchEvent(event); });
+      return event;
+    };
+    return { left, right, scrollLines, send };
+  }
+
+  it('scrolls only the touched local buffer and holds for review before Copy without sending', async () => {
+    await splitNew();
+    const clipboard = await import('../lib/clipboard');
+    const copied = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
+    const read = vi.spyOn(clipboard, 'readClipboardText').mockResolvedValue('do not paste');
+    const { left, right, scrollLines, send } = splitTouch();
+    vi.useFakeTimers();
+    try {
+      expect(send('pointerdown').defaultPrevented).toBe(true);
+      send('pointermove', 90);
+      send('pointerup', 90);
+      expect(scrollLines.mock.calls).toEqual([[-2]]);
+      expect(document.activeElement).toBe(right.field);
+      expect(terminal(0).selection).toBe('keep this');
+      send('pointerdown');
+      expect(send('contextmenu').defaultPrevented).toBe(true);
+      expect(byTestId('terminal-context-menu')).toBeNull();
+      act(() => { vi.advanceTimersByTime(750); });
+      send('pointerup');
+      expect(document.activeElement).toBe(byTestId('terminal-menu-copy'));
+      expect(terminal(0).selection).toBe('keep this');
+      expect(copied).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      clickTestId('terminal-menu-copy');
+      expect(copied).toHaveBeenCalledWith('keep this', expect.any(Function), left.field);
+      expect(document.activeElement).toBe(left.field);
+      expect(terminal(0).selection).toBe('keep this');
+      send('pointerdown');
+      expect(terminal(0).selection).toBe('keep this');
+      send('pointerup');
+      expect(terminal(0).selection).toBeNull();
+      expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['tracking', 'focus reporting', 'alternate', 'multitouch', 'IME', 'owner', 'overlay', 'hide', 'restart', 'selection'])(
+    'retires a touch hold on %s without clearing the selection or reclaiming focus', async reason => {
+      await splitNew();
+      const { right, send, scrollLines } = splitTouch();
+      vi.useFakeTimers();
+      try {
+        if (reason === 'IME') act(() => {
+          right.field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+        });
+        send('pointerdown');
+        switch (reason) {
+          case 'tracking': terminal(0).modes.mouseTrackingMode = 'vt200'; break;
+          case 'focus reporting': Object.assign(terminal(1).modes, { sendFocusMode: true }); break;
+          case 'alternate': terminal(0).switchBuffer('alternate'); break;
+          case 'multitouch': send('pointerdown', 80, 2); send('pointerup', 80, 2); break;
+          case 'owner': render({ chat: { sessionId: 'changed', createdAt: 345, parentId: null } }); render(); break;
+          case 'overlay': render({ pasteBlocked: true }); render(); break;
+          case 'hide': render({ visible: false }); render(); break;
+          case 'selection': terminal(0).clearSelection(); break;
+          case 'restart':
+            act(() => listeners.exit?.({ id: 'term-1', code: 0, signal: null }));
+            clickTestId('terminal-restart-button');
+            await flush();
+            break;
+        }
+        const before = document.activeElement;
+        const text = terminal(0).selection;
+        act(() => { vi.advanceTimersByTime(700); });
+        send('pointermove', 90);
+        send('pointerup', 90);
+        expect(document.activeElement).toBe(before);
+        expect(terminal(0).selection).toBe(text);
+        expect(scrollLines).not.toHaveBeenCalled();
+        expect(byTestId('terminal-context-menu')).toBeNull();
+        expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('keeps the clicked shell focused after the browser handles a plain press on pane padding', async () => {
     await splitNew();
     const inputs = [attachFindInput(0), attachFindInput(1)];

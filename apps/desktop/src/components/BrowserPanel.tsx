@@ -174,7 +174,7 @@ export const BrowserPanel = memo(function BrowserPanel({
   const [dismissedError, setDismissedError] = useState<string | null>(null);
   const [domBlocked, setDomBlocked] = useState(false);
   const [notice, setNotice] = useState('');
-  const addingPage = useRef(false);
+  const addingPage = useRef<BrowserControl | null>(null);
   const [pagePending, setPagePending] = useState(false);
   // T76: Console/Network diagnostics sheet (docked below the native page;
   // BrowserPanel owns polling + clearing, BrowserDiagnostics is presentational).
@@ -794,13 +794,24 @@ export const BrowserPanel = memo(function BrowserPanel({
     [beginControl, commit, focusPage],
   );
 
+  // Retire the pressed DOM button on page or chat changes. A click or
+  // Space release must still belong to the control the user pressed.
+  // The address revision also catches a batched switch away and back.
+  // Title, geometry and ordinary sequence updates preserve focus.
+  const pageRevision = session.addressRevision.current;
+  const pageOwner = JSON.stringify([pageRevision, session.documentSequence, canPoll, domBlocked, quoteScope]);
+  const quoteOwner = pageOwner + (onQuote ? ':enabled' : ':disabled');
+  const guardPageKey = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if ((event.key === 'Enter' || event.key === ' ') &&
+        (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
+  };
   const openingExternal = useRef<BrowserControl | null>(null);
   const [externalPending, setExternalPending] = useState(false);
   useLayoutEffect(() => {
     setExternalPending(false);
     setNotice((previous) => previous === EXTERNAL_OPEN_ERROR ? '' : previous);
     return () => { openingExternal.current = null; };
-  }, [canPoll, domBlocked, browser.active_tab_id, browser.navigation, browser.url]);
+  }, [pageOwner]);
   const canOpenExternal = canPoll && !domBlocked && !addressReview && addressOwner.current === undefined &&
     browser.page_open && !browser.loading && !browser.error && !!browserControl(browser) &&
     externalBrowserUrl(browser.url) !== null;
@@ -944,11 +955,16 @@ export const BrowserPanel = memo(function BrowserPanel({
   const pendingViewport = useRef<BrowserControl | null>(null);
   const [viewportBusy, setViewportBusy] = useState(false);
   useLayoutEffect(() => {
+    // Removing the focused size field need not fire blur or compositionend.
+    // Never interrupt composition in an input the user is still editing.
+    if (composing.current instanceof Node && !composing.current.isConnected) composing.current = null;
+  }, [pageRevision, !!browser.viewport]);
+  useLayoutEffect(() => {
     setViewportBusy(false);
     return () => { pendingViewport.current = null; };
-  }, [canPoll, domBlocked, browser.active_tab_id, browser.navigation]);
+  }, [canPoll, domBlocked, pageRevision]);
   async function resizeViewport(size: BrowserViewportSize | null) {
-    if (pendingViewport.current) return;
+    if (pendingViewport.current || session.addressRevision.current !== pageRevision) return;
     const control = beginControl();
     if (!control) return;
     pendingViewport.current = control.owner;
@@ -959,9 +975,9 @@ export const BrowserPanel = memo(function BrowserPanel({
     }
     try {
       const next = await setBrowserViewport(control.owner, size);
-      commit(next);
+      if (session.addressRevision.current === pageRevision) commit(next);
     } catch {
-      if (pendingViewport.current === control.owner && control.samePage()) {
+      if (pendingViewport.current === control.owner && session.addressRevision.current === pageRevision && control.samePage()) {
         setNotice('Could not resize the current tab. Wait for the page to settle and try again.');
       }
     } finally {
@@ -972,6 +988,15 @@ export const BrowserPanel = memo(function BrowserPanel({
     }
   }
 
+  function toggleViewport() {
+    const { width, height } = BROWSER_VIEWPORT_PRESETS[0];
+    void resizeViewport(browser.viewport ? null : { width, height });
+  }
+
+  useLayoutEffect(() => {
+    setPagePending(false);
+    return () => { addingPage.current = null; };
+  }, [quoteOwner]);
   const pageOrigin = onQuote && canPoll && !domBlocked && !browser.error &&
     !addressReview && addressOwner.current === undefined
     ? browserReferenceOrigin(browserControl(browser)) : null;
@@ -981,9 +1006,9 @@ export const BrowserPanel = memo(function BrowserPanel({
     if (!control) return;
     const ticket = selectionTicket.current;
     const focus = document.activeElement;
-    const current = () => ticket === selectionTicket.current && control.active() && control.samePage() &&
-      focus === document.activeElement && !browserRef.current.error;
-    addingPage.current = true;
+    const current = () => addingPage.current === control.owner && ticket === selectionTicket.current &&
+      control.active() && control.samePage() && focus === document.activeElement && !browserRef.current.error;
+    addingPage.current = control.owner;
     setPagePending(true);
     setNotice('');
     try {
@@ -995,8 +1020,10 @@ export const BrowserPanel = memo(function BrowserPanel({
     } catch {
       if (current()) setNotice('Could not add the current page. Wait for it to load and try again.');
     } finally {
-      addingPage.current = false;
-      setPagePending(false);
+      if (addingPage.current === control.owner) {
+        addingPage.current = null;
+        setPagePending(false);
+      }
     }
   }
 
@@ -1005,7 +1032,8 @@ export const BrowserPanel = memo(function BrowserPanel({
   // `Browser · <host>` card, caps at 1200 chars, and focuses the composer.
   const quoteSelection = useCallback(async () => {
     const state = browserRef.current;
-    if (!onQuote || !canPollRef.current || domBlockedRef.current || !windowVisible() ||
+    if (!onQuote || session.addressRevision.current !== pageRevision ||
+        !canPollRef.current || domBlockedRef.current || !windowVisible() ||
         domOverlayOpen(document) || !state.page_open || state.loading || !state.active_tab_id ||
         state.navigation == null || state.active_tab_id !== browser.active_tab_id ||
         state.navigation !== browser.navigation || state.url !== browser.url) return;
@@ -1031,7 +1059,7 @@ export const BrowserPanel = memo(function BrowserPanel({
     } catch (reason: unknown) {
       if (current()) setNotice(describeBrowserError(reason));
     }
-  }, [browser, onQuote]);
+  }, [browser, onQuote, pageRevision, session.addressRevision]);
 
   const claimAddress = useCallback(() => {
     if (addressOwner.current !== undefined) return;
@@ -1146,6 +1174,8 @@ export const BrowserPanel = memo(function BrowserPanel({
     } else if (action === 'address') {
       inputRef.current?.focus();
       inputRef.current?.select();
+    } else if (action === 'viewport') {
+      toggleViewport();
     } else if (action === 'reload' || action === 'back' || action === 'forward') {
       if (action === 'back' ? browser.can_go_back : action === 'forward' ? browser.can_go_forward :
           browser.page_open && !browser.loading) void runControl(action);
@@ -1356,6 +1386,7 @@ export const BrowserPanel = memo(function BrowserPanel({
           </span>
           <span className="browser-meta-tools">
             <button
+              key={pageOwner}
               type="button"
               className="icon-button browser-action browser-external-action"
               aria-label="Open in system browser"
@@ -1366,9 +1397,7 @@ export const BrowserPanel = memo(function BrowserPanel({
               disabled={!canOpenExternal}
               aria-busy={externalPending || undefined}
               aria-disabled={externalPending || undefined}
-              onKeyDown={(event) => {
-                if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
-              }}
+              onKeyDown={guardPageKey}
               onClick={(event) => { if (event.detail <= 1) void openExternal(); }}
               data-browser-external
             >
@@ -1499,23 +1528,25 @@ export const BrowserPanel = memo(function BrowserPanel({
             })()}
           </button>
           <button
+            key={pageRevision}
             ref={viewportToggle}
             type="button"
             className={'browser-tool-button' + (browser.viewport ? ' is-active' : '')}
             aria-label="Responsive viewport"
+            aria-keyshortcuts={shortcuts.aria('viewport')}
             aria-pressed={!!browser.viewport}
             aria-expanded={!!browser.viewport}
             aria-controls={browser.viewport ? 'browser-viewport' : undefined}
             aria-busy={viewportBusy}
             disabled={!canPoll || domBlocked || !browserControl(browser)}
-            title={browser.viewport ? 'Return to full dock size' : 'Preview phone, tablet, laptop or custom page sizes'}
+            title={shortcuts.title('viewport', browser.viewport
+              ? 'Return to full dock size' : 'Preview phone, tablet, laptop or custom page sizes')}
             onKeyDown={(event) => {
               if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
             }}
             onClick={(event) => {
               if (event.detail > 1) return;
-              const { width, height } = BROWSER_VIEWPORT_PRESETS[0];
-              void resizeViewport(browser.viewport ? null : { width, height });
+              toggleViewport();
             }}
             data-browser-viewport-toggle
           >
@@ -1561,6 +1592,7 @@ export const BrowserPanel = memo(function BrowserPanel({
             </button>
           </div>
           <button
+            key={'page-' + quoteOwner}
             type="button"
             className="browser-tool-button"
             aria-label="Add page to chat"
@@ -1572,9 +1604,7 @@ export const BrowserPanel = memo(function BrowserPanel({
             disabled={!pageOrigin}
             aria-busy={pagePending || undefined}
             aria-disabled={pagePending || undefined}
-            onKeyDown={(event) => {
-              if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
-            }}
+            onKeyDown={guardPageKey}
             onClick={(event) => { if (event.detail <= 1) void addPageReference(); }}
             data-browser-add-page
           >
@@ -1582,12 +1612,14 @@ export const BrowserPanel = memo(function BrowserPanel({
             <span>Add page</span>
           </button>
           <button
+            key={'quote-' + quoteOwner}
             type="button"
             className="browser-tool-button"
             aria-label="Quote selection"
             title="Quote the selected page text into the composer"
             disabled={!browser.page_open || browser.loading || browser.navigation == null || !onQuote}
-            onClick={() => void quoteSelection()}
+            onKeyDown={guardPageKey}
+            onClick={(event) => { if (event.detail <= 1) void quoteSelection(); }}
             data-browser-quote
           >
             <Quote size={13} aria-hidden="true" />
@@ -1597,7 +1629,7 @@ export const BrowserPanel = memo(function BrowserPanel({
 
         {browser.viewport && (
           <BrowserViewportControls
-            key={browser.active_tab_id}
+            key={pageRevision}
             viewport={browser.viewport}
             busy={viewportBusy}
             onChange={(size) => void resizeViewport(size)}

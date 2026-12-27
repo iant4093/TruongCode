@@ -16,9 +16,10 @@ use super::state::{AppState, Effect, NoticeKind, Overlay};
 
 pub(super) const STEER_LABEL: usize = 2;
 pub(super) const WAITING_LABEL: usize = STEER_LABEL + 1;
-// The final slot describes a keyboard cue, never a mouse target.
+// The final slots describe keyboard cues, never mouse targets.
 pub(super) const ENTER_LABEL: usize = WAITING_LABEL + 1;
-pub(super) type Labels = [Option<ratatui::layout::Rect>; ENTER_LABEL + 1];
+pub(super) const BUSY_LABEL: usize = ENTER_LABEL + 1;
+pub(super) type Labels = [Option<ratatui::layout::Rect>; BUSY_LABEL + 1];
 
 const QUERY_CHARS: usize = 256;
 const OCCUPIED: &str = "Empty the draft and detach files before restoring a follow-up.";
@@ -134,6 +135,19 @@ impl QueueMenu {
 pub(super) enum BusyEnter {
     Explain,
     Review,
+    Steer,
+}
+
+// Direct host keystrokes only. Never infer authorship from the draft's
+// contents or keep a second copy of the user's line.
+#[derive(Debug)]
+pub(super) struct BusyLine {
+    owner: std::sync::Weak<()>,
+    editor: std::sync::Weak<()>,
+    session: Uuid,
+    job: u64,
+    revision: Uuid,
+    epoch: u64,
 }
 
 pub(super) struct Guidance {
@@ -152,6 +166,102 @@ impl fmt::Debug for Guidance {
 }
 
 impl AppState {
+    fn busy_line_job(&self) -> Option<u64> {
+        if !self.busy
+            || !self.keymap.busy_enter_steers()
+            || self.selected_tool.is_some()
+            || self.terminals.focused()
+            || self.composer.cursor() != self.composer.chars().len()
+            || self.composer.chars().len() > 512
+            || !self.may_use_busy_enter()
+        {
+            return None;
+        }
+        self.followups.active_steer_job(self.session_id?)
+    }
+
+    fn current_busy_line(&self) -> Option<&BusyLine> {
+        let line = self.busy_line.as_deref()?;
+        (self.session_id == Some(line.session)
+            && self.transcript_epoch == line.epoch
+            && self.followups.revision() == line.revision
+            && self.busy_line_job() == Some(line.job)
+            && line.editor.ptr_eq(&self.composer.projection_revision()))
+        .then_some(line)
+    }
+
+    pub(super) fn busy_line_belongs(&self, owner: &Arc<()>, job: Option<u64>) -> bool {
+        self.current_busy_line()
+            .is_some_and(|line| job == Some(line.job) && line.owner.ptr_eq(&Arc::downgrade(owner)))
+    }
+
+    pub(super) fn busy_line_edit(
+        &self,
+        key: KeyEvent,
+        owner: &Arc<()>,
+        job: Option<u64>,
+    ) -> Option<usize> {
+        if self.busy_line_job()? != job?
+            || !self.composer.is_empty() && !self.busy_line_belongs(owner, job)
+        {
+            return None;
+        }
+        let length = self.composer.chars().len();
+        match key.code {
+            KeyCode::Char(ch)
+                if !ch.is_control() && (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
+            {
+                Some(length + 1)
+            }
+            KeyCode::Backspace if key.modifiers.is_empty() => length.checked_sub(1),
+            _ => None,
+        }
+    }
+
+    pub(super) fn remember_busy_line(
+        &mut self,
+        key: KeyEvent,
+        expected: Option<usize>,
+        owner: &Arc<()>,
+    ) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        self.busy_line = None;
+        let chars = self.composer.chars();
+        if expected != Some(chars.len())
+            || chars.is_empty()
+            || matches!(key.code,KeyCode::Char(ch) if chars.last()!=Some(&ch))
+        {
+            return;
+        }
+        if let (Some(session), Some(job)) = (self.session_id, self.busy_line_job()) {
+            self.busy_line = Some(Box::new(BusyLine {
+                owner: Arc::downgrade(owner),
+                editor: self.composer.projection_revision(),
+                session,
+                job,
+                revision: self.followups.revision(),
+                epoch: self.transcript_epoch,
+            }));
+        }
+    }
+
+    pub(super) fn may_steer_by_enter(&self) -> bool {
+        if self.current_busy_line().is_none() {
+            return false;
+        }
+        let text = self.composer.text();
+        text.trim() == text
+            && !text.contains('@')
+            && !text.chars().any(super::palette::unsafe_character)
+            && super::followups::plain_prompt(&text)
+            && !super::credentials::reserved(&text)
+            && !super::editor::sensitive_line(&text)
+            && !opencode_core::agent::contains_background_result(&text)
+            && !text.starts_with("[Forwarded from chat ")
+    }
+
     pub(super) fn may_use_busy_enter(&self) -> bool {
         self.busy
             && !self.turn_finished_seen

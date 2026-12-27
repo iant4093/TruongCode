@@ -126,7 +126,11 @@ describe('agent cycle keymap actions (T65)', () => {
     expect(reverse?.defaults).toEqual({ mac: ['Mod+Shift+.'], other: ['Mod+Shift+.'] });
     // Editable composer controls stay separate from the agent rows in Models.
     const groups = shortcutGroups(true);
-    expect(shortcutRowCounts(groups)).toEqual({ editable: 64, fixed: 10 });
+    const sessionFind = groups.flatMap(group => group.rows.flatMap(row =>
+      row.kind === 'action' && (row.action.id === 'findNext' || row.action.id === 'findPrevious')
+        ? [[group.id, row.action.id]] : []));
+    expect(sessionFind).toEqual([['general', 'findNext'], ['general', 'findPrevious']]);
+    expect(shortcutRowCounts(groups)).toEqual({ editable: 64 + sessionFind.length, fixed: 10 });
     const models = groups.find((group) => group.id === 'models');
     const actions = (models?.rows ?? [])
       .filter((row) => row.kind === 'action')

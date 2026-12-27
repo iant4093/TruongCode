@@ -22,11 +22,17 @@ pub(super) fn content(
             operation,
             prefix,
             chord,
+            busy,
         } => {
             lines.extend(wrap(operation, accent));
             lines.extend(wrap(name, theme.base()));
             lines.push(Line::default());
-            if chord {
+            if busy {
+                lines.extend(wrap(
+                    "Press Enter to review steering during a turn.",
+                    accent,
+                ));
+            } else if chord {
                 lines.extend(wrap(&format!("{prefix} · press the next key"), accent));
             } else {
                 lines.extend(wrap("Press a shortcut", accent));
@@ -40,13 +46,19 @@ pub(super) fn content(
         Page::Review {
             operation,
             lines: changes,
+            opt_in,
         } => {
             lines.extend(wrap(operation, accent));
             for line in changes {
                 lines.extend(wrap(&line, theme.base()));
             }
             lines.push(Line::default());
-            lines.extend(wrap("Enter save · Esc cancel", accent));
+            let confirm = if opt_in {
+                "Ctrl+Y enable · Esc cancel"
+            } else {
+                "Enter save · Esc cancel"
+            };
+            lines.extend(wrap(confirm, accent));
         }
         Page::Find {
             query,

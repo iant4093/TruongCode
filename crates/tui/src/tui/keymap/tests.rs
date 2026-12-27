@@ -1189,6 +1189,58 @@ fn queued_prompt_bindings_leave_editor_and_diff_defaults_alone_and_explain_the_s
 }
 
 #[test]
+fn busy_steer_enter_needs_a_separate_confirmation_and_an_active_host() {
+    use super::editor::{Decision, Editor, Page};
+    let mut s = state("{}");
+    let mut editor = Editor::new(&s.keymap, s.view, s.session_id);
+    for ch in "prompt.steer.busy".chars() {
+        editor.input(KeyEvent::from(KeyCode::Char(ch)), true);
+    }
+    let enter = KeyEvent::from(KeyCode::Enter);
+    let yes = KeyEvent::new(KeyCode::Char('y'), CTRL);
+    editor.input(enter, true);
+    assert!(matches!(editor.page(), Page::Record { busy: true, .. }));
+    editor.input(enter, true);
+    let Page::Review {
+        lines,
+        opt_in: true,
+        ..
+    } = editor.page()
+    else {
+        panic!("expected opt-in")
+    };
+    let body = lines.join(" ");
+    for part in [
+        "Current · Unbound",
+        "New · Enter",
+        "Enter steers this turn",
+        "model costs",
+    ] {
+        assert!(body.contains(part), "{part} {body}");
+    }
+    assert!(matches!(editor.input(enter, true), Decision::Stay));
+    assert!(matches!(editor.input(yes, false), Decision::Stay));
+    let mut repeat = yes;
+    repeat.kind = KeyEventKind::Repeat;
+    assert!(matches!(editor.input(repeat, true), Decision::Stay));
+    assert!(matches!(editor.input(yes, true), Decision::Save));
+    let keys: Keymap = serde_json::from_str(r#"{"prompt.steer.busy":"enter"}"#).unwrap();
+    let rows = keys.rows(s.view, false);
+    assert!(rows
+        .iter()
+        .any(|(key, action)| key == "Enter" && action.contains("Steer an active turn")));
+    s.keymap = keys;
+    s.busy = true;
+    s.turn_finished_seen = false;
+    s.followups.begin(s.session_id.unwrap(), 1, false);
+    for ch in "unreviewed".chars() {
+        assert!(press(&mut s, KeyCode::Char(ch), NONE).is_empty());
+    }
+    assert!(press(&mut s, KeyCode::Enter, NONE).is_empty());
+    assert_eq!(s.composer.text(), "unreviewed");
+}
+
+#[test]
 fn custom_queue_chords_obey_help_replacement_and_protected_draft_guards() {
     let profile = r#"{"leader":"f11","prompt.queue":"f5,<leader>j"}"#;
     let mut s = state(profile);

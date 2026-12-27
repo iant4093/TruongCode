@@ -11,6 +11,12 @@ pub(super) struct Stroke {
 }
 
 impl Stroke {
+    pub(super) const BUSY_ENTER: Self = Self {
+        code: KeyCode::Enter,
+        mods: Mods::NONE,
+        leader: false,
+    };
+
     pub(super) fn pressed(key: KeyEvent, leader: bool) -> Self {
         let mut mods = key.modifiers;
         let code = match key.code {
@@ -149,6 +155,9 @@ impl Stroke {
     // Labels are for display. Only round-trip exact, representable
     // physical strokes through the same parser used at startup.
     pub(super) fn token(self) -> Option<String> {
+        if self == Self::BUSY_ENTER {
+            return Some("enter".into());
+        }
         let mut token = self.label("").trim().to_ascii_lowercase();
         if token.ends_with(',') {
             token.pop();
@@ -163,6 +172,9 @@ impl Stroke {
     // Permit plain editing keys only within the editor. They must never
     // switch chats, move focus out of the prompt or become a prefix.
     pub(super) fn accepted_by(self, action: Action) -> bool {
+        if action == Action::BusySteer || self == Self::BUSY_ENTER {
+            return action == Action::BusySteer && self == Self::BUSY_ENTER;
+        }
         if action.scope() == super::Scope::Queue {
             // Preserve filter text, motion and the fixed review controls.
             // Ctrl+X and F11 are the two built-in prefix keys.

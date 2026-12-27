@@ -2836,6 +2836,7 @@ pub struct AppState {
     /// Only the complete, unobscured Ctrl+B footer hint in the last frame.
     pub(super) queue_labels: super::queue::Labels,
     pub(super) queue_help: Option<super::queue::Guidance>,
+    pub(super) busy_line: Option<Box<super::queue::BusyLine>>,
     pub(super) composer_targets: Option<Box<super::app::paste_pointer::Targets>>,
     pub(super) composer_pointer: Option<Box<super::app::composer_pointer::Receipt>>,
     pub(super) background_hint: Option<ratatui::layout::Rect>,
@@ -3226,6 +3227,7 @@ impl AppState {
             tab_link: None,
             queue_labels: Default::default(),
             queue_help: None,
+            busy_line: None,
             composer_targets: None,
             composer_pointer: None,
             background_hint: None,
@@ -3697,6 +3699,7 @@ impl AppState {
         self.selection.clear();
         self.transcript.clear();
         self.paired_outputs.clear();
+        self.busy_line = None;
         self.saved_review_hint = None;
         self.first_live_tool = None;
         self.active_launches.clear();

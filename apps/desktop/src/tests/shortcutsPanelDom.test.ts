@@ -115,7 +115,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     return patch.keymapOverrides;
   }
 
-  it('renders six groups, 64 editable rows and 10 fixed rows with no edit controls on fixed rows', () => {
+  it('renders six groups, 66 editable rows and 10 fixed rows with no edit controls on fixed rows', () => {
     renderPanel();
     expect(Array.from(container.querySelectorAll('.shortcut-group-title')).map((el) => el.textContent?.trim())).toEqual([
       'General',
@@ -127,7 +127,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     ]);
     const editable = container.querySelectorAll('.shortcut-edit-row');
     const fixed = container.querySelectorAll('.shortcut-fixed-row');
-    expect(editable).toHaveLength(64);
+    expect(editable).toHaveLength(66);
     expect(row('attachReference').textContent).toContain('Attach from reference');
     expect(row('attachReference').textContent).toContain('Not bound');
     expect(row('attachReference').querySelector('[data-shortcut-edit="attachReference"]')).not.toBeNull();
@@ -213,7 +213,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
       expect(visible()).toEqual([]);
       expect(container.querySelector('.shortcut-filter-count')?.textContent).toBe('No shortcuts match');
       click(button('[aria-label="Clear shortcut filter"]'));
-      expect(visible()).toHaveLength(74);
+      expect(visible()).toHaveLength(76);
       expect(visible()).toContain('newTerminal');
       expect(document.activeElement).toBe(search());
       expect(changes).toEqual([]);
@@ -249,7 +249,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     click(find());
     filterKey('Backspace');
     expect(search().value).toBe('');
-    expect(visible()).toHaveLength(74);
+    expect(visible()).toHaveLength(76);
     expect(visible()).toContain('newTerminal');
     expect(changes).toEqual([]);
   });
@@ -352,6 +352,25 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     click(button('[data-shortcut-reset="composerSend"]'));
     expect(row('composerSend').textContent).toContain('Insert newline');
     expect(changes).toHaveLength(saved);
+  });
+
+  it('replaces and disables only session Find keys, with independent resets', () => {
+    renderPanel();
+    expect(row('findNext').textContent).toContain('⌘G');
+    expect(row('findPrevious').textContent).toContain('⇧⌘G');
+    click(button('[data-shortcut-edit="findNext"]'));
+    press({ key: 'F3', code: 'F3' });
+    expect(lastOverrides()).toEqual({ findNext: ['F3'] });
+    expect(row('findNext').textContent).toContain('F3');
+    expect(row('findNext').textContent).not.toContain('⌘G');
+    click(button('[data-shortcut-unbind="findPrevious"]'));
+    expect(lastOverrides()).toEqual({ findNext: ['F3'], findPrevious: [] });
+    expect(row('findPrevious').textContent).toContain('Not bound');
+    expect(row('fixed:findNextPrev').textContent).toContain('⇧⌘G');
+    click(button('[data-shortcut-reset="findNext"]'));
+    expect(lastOverrides()).toEqual({ findPrevious: [] });
+    click(button('[data-shortcut-reset="findPrevious"]'));
+    expect(lastOverrides()).toEqual({});
   });
 
   it('records a replacement chord, saves immediately, and Reset restores the default', () => {

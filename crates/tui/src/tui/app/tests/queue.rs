@@ -2432,6 +2432,22 @@ mod pending_steers {
     }
 }
 
+#[test]
+fn busy_steer_enter_requires_the_active_regular_turn_in_this_chat() {
+    let mut state = AppState::new(".");
+    let owner = Uuid::new_v4();
+    state.followups.begin(owner, 10, false);
+    assert!(state.followups.active_steer_job(owner).is_none());
+    state.followups.enable_steering();
+    assert_eq!(state.followups.active_steer_job(owner), Some(10));
+    assert!(state.followups.active_steer_job(Uuid::new_v4()).is_none());
+    state.followups.pause();
+    assert!(state.followups.active_steer_job(owner).is_none());
+    assert_eq!(state.followups.steer_job(owner), Some(10));
+    state.followups.begin(owner, 11, false);
+    assert!(state.followups.active_steer_job(owner).is_none());
+}
+
 #[tokio::test]
 async fn busy_enter_guidance_does_not_follow_a_tab_or_survive_clear() {
     let (_fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
@@ -2745,6 +2761,265 @@ mod pointer {
         assert_eq!(waiting(&host), ["private second"]);
         assert!(endpoint.turn_requests().is_empty());
         endpoint.shutdown();
+    }
+
+    const ENTER_STEERS: &str = "Enter steers this turn";
+    const STEER_PROFILE: &str = r#"{"prompt.steer.busy":"enter"}"#;
+
+    async fn physical_line(host: &mut Host, text: &str) {
+        for ch in text.chars() {
+            physical_key(host, KeyCode::Char(ch), KeyModifiers::NONE).await;
+        }
+    }
+
+    fn busy_screen(host: &mut Host, width: u16) -> String {
+        paint(host, width, 28)
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn busy_steer_enter_rejects_ineligible_and_stale_inputs_without_hidden_delivery() {
+        let (fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
+        let session = host.session_id;
+        let owner = Arc::clone(&host.checkout_owner);
+        let repo = host.runtime.repository.clone();
+        let profile = fixture.paths.data_dir.join("tui-keys.json");
+        std::fs::write(&profile, STEER_PROFILE).unwrap();
+        fixture.write_workspace_file("existing.pdf", "%PDF-1.7\nexisting\n%%EOF");
+        host.state.keymap = serde_json::from_str(STEER_PROFILE).unwrap();
+        let plain = KeyEvent::from(KeyCode::Enter);
+        for case in [
+            "prepaint",
+            "repeat",
+            "release",
+            "nonphysical",
+            "cursor",
+            "selected",
+            "modifier",
+            "paste",
+            "recalled",
+            "generated",
+            "assigned",
+            "modified",
+            "owner",
+            "job",
+            "settled",
+            "session",
+            "epoch",
+            "profile",
+            "archive",
+            "config",
+            "resize",
+            "focus",
+            "tiny",
+            "wrapped",
+            "selection",
+            "picker",
+            "clipboard",
+            "files",
+            "question",
+            "permission",
+            "worker",
+            "untrusted",
+            "secret",
+            "mention",
+            "trailing",
+        ] {
+            host.state.composer.clear();
+            let line = match case {
+                "secret" => "password=mycredential",
+                "mention" => "Do not expand @worker here",
+                "trailing" => "Trailing space ",
+                _ => "Only typed text",
+            };
+            match case {
+                "paste" => {
+                    host.handle_terminal_event(Event::Paste(line.to_owned()))
+                        .await;
+                }
+                "generated" => host_type(&mut host, line).await,
+                "assigned" => host.state.composer.set_text(line),
+                "recalled" => {
+                    host.state.composer.record_prompt(line);
+                    assert!(host.state.composer.history_prev());
+                }
+                _ => physical_line(&mut host, line).await,
+            };
+            let draft = host.state.composer.text();
+            assert_eq!(draft, line, "{case}");
+            if case != "prepaint" {
+                let frame = busy_screen(&mut host, 116);
+                let visible = !matches!(
+                    case,
+                    "paste"
+                        | "generated"
+                        | "assigned"
+                        | "recalled"
+                        | "secret"
+                        | "mention"
+                        | "trailing"
+                );
+                assert_eq!(frame.contains(ENTER_STEERS), visible, "{case} {frame}");
+            }
+            let mut event = plain;
+            match case {
+                "repeat" => event.kind = KeyEventKind::Repeat,
+                "release" => event.kind = KeyEventKind::Release,
+                "modifier" => event.modifiers = KeyModifiers::SHIFT,
+                "cursor" => host.state.composer.move_left(),
+                "selected" => host.state.selected_tool = Some(0),
+                "selection" => host.state.composer.select_all(),
+                "modified" => host.state.composer.set_text(&draft),
+                "owner" => host.checkout_owner = Arc::new(()),
+                "job" => host.job_seq += 1,
+                "settled" => {
+                    host.state.busy = false;
+                    host.active_job = None;
+                }
+                "session" => host.state.session_id = Some(Uuid::new_v4()),
+                "epoch" => host.state.transcript_epoch += 1,
+                "profile" => std::fs::write(&profile, "{}").unwrap(),
+                "archive" => repo.set_session_archived(session, true).unwrap(),
+                "config" => host.state.keymap = Default::default(),
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(118, 26)).await;
+                }
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                    host.handle_terminal_event(Event::FocusGained).await;
+                }
+                "tiny" => assert!(!busy_screen(&mut host, 18).contains(ENTER_STEERS)),
+                "wrapped" => {
+                    physical_line(&mut host, &"x".repeat(58)).await;
+                    assert!(!busy_screen(&mut host, 54).contains(ENTER_STEERS));
+                }
+                "picker" => host.state.picker_barrier = true,
+                "clipboard" => host.state.clipboard_barrier = true,
+                "files" => {
+                    host.state
+                        .pending_files
+                        .append(&fixture.workspace.join("existing.pdf"))
+                        .unwrap();
+                }
+                "question" => {
+                    host.state.present_question(PendingQuestion {
+                        mcp: None,
+                        id: Uuid::new_v4(),
+                        session_id: session,
+                        call_id: "ask".into(),
+                        created_at: 1,
+                        questions: vec![crate::questions::QuestionPrompt {
+                            question: "Which?".into(),
+                            header: None,
+                            options: Vec::new(),
+                            multiple: false,
+                            custom: true,
+                        }],
+                    });
+                    assert!(!host.state.may_steer_by_enter());
+                    host.state.clear_questions();
+                }
+                "permission" => {
+                    host.state.apply_event(&AgentEvent::PermissionRequested {
+                        request: PermissionRequest {
+                            id: Uuid::new_v4(),
+                            session_id: session,
+                            action: PermissionAction::Read,
+                            target: "existing.pdf".into(),
+                            description: None,
+                        },
+                    });
+                    assert!(!host.state.may_steer_by_enter());
+                    host.state.pending_permission = None;
+                }
+                "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+                "untrusted" => {
+                    repo.set_session_agent(session, Some("different")).unwrap();
+                }
+                _ => {}
+            }
+            let draft = host.state.composer.text();
+            if case == "nonphysical" {
+                assert!(host.state.handle_key(event, Instant::now()).is_empty());
+            } else {
+                host.handle_terminal_event(Event::Key(event)).await;
+            }
+            assert_eq!(host.runner.pending_steers(), 0, "{case}");
+            assert!(waiting(&host).is_empty(), "{case}");
+            if case == "modifier" {
+                assert_eq!(host.state.composer.text(), format!("{draft}\n"));
+            } else {
+                assert_eq!(host.state.composer.text(), draft, "{case}");
+            }
+            match case {
+                "owner" => host.checkout_owner = Arc::clone(&owner),
+                "job" => host.job_seq -= 1,
+                "settled" => {
+                    host.state.busy = true;
+                    host.active_job = Some(host.job_seq);
+                }
+                "session" => host.state.session_id = Some(session),
+                "selected" => host.state.selected_tool = None,
+                "profile" => std::fs::write(&profile, STEER_PROFILE).unwrap(),
+                "archive" => repo.set_session_archived(session, false).unwrap(),
+                "config" => host.state.keymap = serde_json::from_str(STEER_PROFILE).unwrap(),
+                "picker" => host.state.picker_barrier = false,
+                "clipboard" => host.state.clipboard_barrier = false,
+                "files" => assert!(host.state.pending_files.remove(0)),
+                "worker" => host.state.worker_parent = None,
+                "untrusted" => {
+                    repo.set_session_agent(session, None).unwrap();
+                }
+                _ => {}
+            }
+        }
+        host.state.composer.clear();
+        queue_text(&mut host, "first").await;
+        physical_line(&mut host, "later").await;
+        assert!(!busy_screen(&mut host, 116).contains(ENTER_STEERS));
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert_eq!(waiting(&host), ["first"]);
+        assert_eq!(host.runner.pending_steers(), 0);
+        assert_eq!(host.state.composer.text(), "later");
+        host.runner.cancel();
+        drop(release);
+        next_turn(&mut host).await;
+        assert_eq!(endpoint.turn_requests().len(), 1);
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn busy_steer_enter_only_accepts_one_visible_line_in_the_active_turn() {
+        for mouse in [true, false] {
+            let (fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
+            host.state.view.mouse_capture = mouse;
+            host.state.mini_replay = (!mouse).then_some(8);
+            let path = fixture.paths.data_dir.join("tui-keys.json");
+            std::fs::write(path, STEER_PROFILE).unwrap();
+            host.state.keymap = serde_json::from_str(STEER_PROFILE).unwrap();
+            physical_line(&mut host, "Direct λ").await;
+            let text = busy_screen(&mut host, 116);
+            assert!(
+                text.contains(ENTER_STEERS) && text.contains("Direct λ"),
+                "{text}"
+            );
+            physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            assert!(host.state.composer.is_empty());
+            assert_eq!(host.runner.pending_steers(), 1);
+            physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            assert_eq!(host.runner.pending_steers(), 1);
+            assert!(waiting(&host).is_empty());
+            release.send(()).unwrap();
+            next_turn(&mut host).await;
+            let requests = endpoint.turn_requests();
+            assert_eq!(requests.len(), 2);
+            assert!(!requests[0].contains("Direct λ"));
+            assert_eq!(requests[1].matches("Direct λ").count(), 1);
+            endpoint.shutdown();
+        }
     }
 
     #[tokio::test]

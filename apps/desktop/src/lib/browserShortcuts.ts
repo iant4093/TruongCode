@@ -14,6 +14,9 @@ export function browserControl(state: BrowserState): BrowserControl | null {
 // default chords for New session, Focus composer and Rename are contextual.
 // Other custom bindings on those actions must continue to reach the shell.
 export function browserShortcuts({ isMac, bindings, byChord }: EffectiveKeymap) {
+  // A local action must not steal a prefix or a continuation stroke from
+  // a user-defined sequence on its way to the workspace key handler.
+  const viewport = 'Mod+Shift+M';
   const keys = {
     find: bindings.findInSession,
     closeTab: bindings.closeTab,
@@ -23,6 +26,7 @@ export function browserShortcuts({ isMac, bindings, byChord }: EffectiveKeymap) 
     forward: bindings.goForward,
     newTab: bindings.newSession.filter((key) => key === 'Mod+T'),
     address: (isMac ? !byChord['Mod+L'] : byChord['Mod+L'] === 'focusComposer') ? ['Mod+L'] : [],
+    viewport: Object.keys(byChord).some(binding => binding.split(' ').includes(viewport)) ? [] : [viewport],
     reload: [
       ...(isMac || byChord['Mod+R'] === 'renameSession' ? ['Mod+R'] : []),
       ...(!isMac && !byChord.F5 ? ['F5'] : []),
@@ -39,11 +43,14 @@ export function browserShortcuts({ isMac, bindings, byChord }: EffectiveKeymap) 
     if (!chord) return null;
     const command = actions.get(chord);
     if (command) return command;
-    if (byChord[chord]) return null;
+    // Session Find owns these chords only in the transcript. Retain the
+    // browser's own fixed defaults without importing custom session keys.
+    const owner = byChord[chord];
     if (findOpen) {
-      if (matchesFixedFindNext(event, isMac) || chord === 'F3') return 'findNext';
-      if (matchesFixedFindPrevious(event, isMac) || chord === 'Shift+F3') return 'findPrevious';
+      if ((!owner || owner === 'findNext') && (matchesFixedFindNext(event, isMac) || chord === 'F3')) return 'findNext';
+      if ((!owner || owner === 'findPrevious') && (matchesFixedFindPrevious(event, isMac) || chord === 'Shift+F3')) return 'findPrevious';
     }
+    if (owner) return null;
     const index = fixedTabIndex(event, isMac);
     if (index !== null) return index;
     const step = fixedZoomStep(event, isMac);

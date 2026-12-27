@@ -2,6 +2,10 @@ use super::{Action, Keymap, Stroke};
 use crate::tui::{display::TranscriptDisplay, state::AppState};
 
 impl Keymap {
+    pub(in crate::tui) fn busy_enter_steers(&self) -> bool {
+        self.bound_in(Stroke::BUSY_ENTER, super::Scope::Busy) == Some(Action::BusySteer)
+    }
+
     /// Only plain function keys for the two visibility rows carry into
     /// the unfiltered display menu. Other prompt actions stay outside.
     pub(in crate::tui) fn visibility_key(

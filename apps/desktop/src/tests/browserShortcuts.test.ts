@@ -6,7 +6,7 @@ import { BrowserPanel } from '../components/BrowserHost';
 import {
   browserBack, browserForward, browserReload, browserZoom, closeBrowserTab, EMPTY_BROWSER_STATE,
   focusBrowser, focusBrowserTab, getBrowserState, listenBrowserState, MAX_BROWSER_TABS, openBrowserTab,
-  type BrowserState,
+  setBrowserViewport, type BrowserState,
 } from '../contract';
 import { backgroundTabChanges } from '../lib/browser';
 import { browserControl, browserShortcuts } from '../lib/browserShortcuts';
@@ -22,7 +22,7 @@ vi.mock('../contract', async (original) => ({
   getBrowserState: vi.fn(), listenBrowserState: vi.fn(),
   listenBrowserDownload: vi.fn(async () => () => {}),
   readBrowserDownloads: vi.fn(async () => ({ entries: [], max_entries: 100 })),
-  setBrowserBounds: vi.fn(async () => {}),
+  setBrowserBounds: vi.fn(async () => {}), setBrowserViewport: vi.fn(),
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -72,6 +72,36 @@ describe.each([false, true])('browser keys with isMac=%s', (isMac) => {
     expect(key('r')).toBe(isMac ? 'reload' : null);
     expect(resolve({ commandPalette: ['F3'] })('F3', {}, true)).toBeNull();
   });
+
+  it('keeps Find in page local even with session Find defaults and overrides', () => {
+    for (const key of [resolve(), resolve({ findNext: [], findPrevious: ['F7'] })]) {
+      for (const modifiers of [mod, { ctrlKey: true }]) {
+        expect(key('g', modifiers, false)).toBeNull();
+        expect(key('g', modifiers, true)).toBe('findNext');
+        expect(key('G', { ...modifiers, shiftKey: true }, true)).toBe('findPrevious');
+      }
+      expect(key('F7', {}, true)).toBeNull();
+      expect(key('F3', {}, true)).toBe('findNext');
+      expect(key('F3', { shiftKey: true }, true)).toBe('findPrevious');
+    }
+  });
+
+  it('offers the responsive viewport chord only if no shortcut or sequence uses it', () => {
+    const stroke = 'Mod+Shift+M';
+    const toggle = { ...mod, shiftKey: true, code: 'KeyM' };
+    expect(resolve()('M', toggle)).toBe('viewport');
+    expect(resolve()('Ь', toggle)).toBe('viewport');
+    expect(resolve()('m')).toBeNull();
+    for (const chord of [stroke, stroke + ' Mod+K', 'F7 ' + stroke]) {
+      const map = effectiveKeymap({ commandPalette: [chord] }, isMac);
+      expect(map.byChord[chord]).toBe('commandPalette');
+      const shortcuts = browserShortcuts(map);
+      expect(shortcuts.resolve(new KeyboardEvent('keydown', { key: 'M', ...toggle }), false)).toBeNull();
+      expect(shortcuts.aria('viewport')).toBeUndefined();
+      expect(shortcuts.title('viewport', 'Preview')).toBe('Preview');
+    }
+    expect(resolve({ closeTab: [stroke] })('M', toggle)).toBe('closeTab');
+  });
 });
 
 function page(id = 'a', sequence = 10, ids = ['a', 'b', 'c']): BrowserState {
@@ -119,8 +149,8 @@ describe('focused browser chrome', () => {
   const tab = (id: string) => get('[data-browser-tab="' + id + '"]');
   const close = (id: string) => get('[data-browser-tab-close="' + id + '"]');
   const focus = (node: HTMLElement) => act(() => { node.focus(); });
-  const panel = (overrides: KeymapOverrides = {}, active = true, open = true) => act(() => {
-    root.render(createElement(BrowserPanel, { open, active, keymap: effectiveKeymap(overrides, false), onClose: vi.fn() }));
+  const panel = (overrides: KeymapOverrides = {}, active = true, open = true, mac = false) => act(() => {
+    root.render(createElement(BrowserPanel, { open, active, keymap: effectiveKeymap(overrides, mac), onClose: vi.fn() }));
   });
   async function press(key: string, options: KeyboardEventInit = {}, node = document.activeElement!) {
     const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...options });
@@ -145,6 +175,83 @@ describe('focused browser chrome', () => {
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
+  });
+
+  it.each([false, true])('toggles the active viewport with the advertised platform chord (Mac %s)', async mac => {
+    panel({}, true, true, mac);
+    const gesture = { shiftKey: true, ctrlKey: !mac, metaKey: mac };
+    const phone = { width: 390, height: 844, rendered_width: 380, rendered_height: 450 };
+    const button = get('[data-browser-viewport-toggle]');
+    expect(button.getAttribute('aria-keyshortcuts')).toBe(mac ? 'Meta+Shift+M' : 'Control+Shift+M');
+    expect(button.title).toContain(mac ? '⇧⌘M' : 'Ctrl+Shift+M');
+    let release!: (state: BrowserState) => void;
+    vi.mocked(setBrowserViewport).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    expect(await press('M', gesture)).toBe(true);
+    expect(await press('M', { ...gesture, repeat: true })).toBe(true);
+    await press('M', gesture);
+    expect(setBrowserViewport).toHaveBeenCalledExactlyOnceWith(owner, { width: 390, height: 844 });
+    expect(button.getAttribute('aria-busy')).toBe('true');
+    await act(async () => release({ ...page('a', 11), viewport: phone }));
+    expect(document.activeElement).toBe(tab('a'));
+    expect(button.getAttribute('aria-expanded')).toBe('true');
+    focus(get('[data-browser-viewport-width]'));
+    vi.mocked(setBrowserViewport).mockResolvedValueOnce(page('a', 12));
+    await press('M', gesture);
+    expect(setBrowserViewport).toHaveBeenLastCalledWith({ ...owner, sequence: 11 }, null);
+    expect(setBrowserViewport).toHaveBeenCalledTimes(2);
+    expect(document.activeElement).toBe(button);
+    expect(host.querySelector('[data-browser-viewport]')).toBeNull();
+    expect(focusBrowser).not.toHaveBeenCalled();
+    expect(browserZoom).not.toHaveBeenCalled();
+    expect(browserReload).not.toHaveBeenCalled();
+  });
+
+  it('leaves reassigned viewport chords with the workspace and skips hidden or interrupted gestures', async () => {
+    const gesture = { ...mod, shiftKey: true };
+    const toggle = () => get('[data-browser-viewport-toggle]');
+    panel({ commandPalette: ['F7 Mod+Shift+M'] });
+    expect(toggle().hasAttribute('aria-keyshortcuts')).toBe(false);
+    expect(toggle().title).not.toContain('Ctrl+Shift+M');
+    expect(await press('M', gesture)).toBe(false);
+    panel();
+    expect(await press('M', { ...gesture, repeat: true })).toBe(true);
+    await press('M', gesture, input());
+    await press('Dead', { ...gesture, code: 'KeyM' });
+    await press('M', { ...gesture, isComposing: true });
+    await press('M', { ...gesture, keyCode: 229 });
+    await press('M', { ...gesture, altKey: true });
+    focus(input());
+    act(() => { input().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    await press('M', gesture);
+    act(() => { input().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    const overlay = document.createElement('div');
+    overlay.className = 'context-menu';
+    host.append(overlay);
+    await press('M', gesture);
+    overlay.remove();
+    panel({}, false);
+    await press('M', gesture);
+    panel({}, false, false);
+    await press('M', gesture);
+    expect(setBrowserViewport).not.toHaveBeenCalled();
+    expect(focusBrowser).not.toHaveBeenCalled();
+  });
+
+  it('preserves address edits and their selection through keyboard viewport changes', async () => {
+    const address = input();
+    focus(address);
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(address, 'unfinished');
+      address.dispatchEvent(new Event('input', { bubbles: true }));
+      address.setSelectionRange(2, 8);
+    });
+    vi.mocked(setBrowserViewport).mockResolvedValueOnce({ ...page('a', 11),
+      viewport: { width: 390, height: 844, rendered_width: 340, rendered_height: 480 } });
+    await press('m', { ...mod, shiftKey: true });
+    expect(setBrowserViewport).toHaveBeenCalledExactlyOnceWith(owner, { width: 390, height: 844 });
+    expect(document.activeElement).toBe(address);
+    expect(address.value).toBe('unfinished');
+    expect([address.selectionStart, address.selectionEnd]).toEqual([2, 8]);
   });
 
   it('marks background destinations without stealing focus or reacting to same-URL loads and titles', () => {

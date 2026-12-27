@@ -75,15 +75,15 @@ function useBrowserSession(open: boolean, quoteScope?: string) {
     }
     const changed = next.active_tab_id !== current.active_tab_id || next.navigation !== current.navigation ||
       next.page_open !== current.page_open || next.url !== current.url;
-    if (changed || next.loading !== current.loading) selectionTicket.current += 1;
+    const documentChanged = changed || next.loading !== current.loading || next.error !== current.error;
+    if (documentChanged) selectionTicket.current += 1;
     // Clipboard requests survive opening and closing their menu. Invalidate
     // them synchronously on a real switch, including a batched A → B → A.
     if (changed) addressRevision.current += 1;
     // Opening site details changes the measured viewport. Keep it open on
     // layout-only snapshots, but close on a switch away and back, even when
     // React batches both native events into a single render.
-    if (changed || next.loading !== current.loading || next.error !== current.error ||
-        current.sequence === undefined) setDocumentSequence(next.sequence ?? 0);
+    if (documentChanged || current.sequence === undefined) setDocumentSequence(next.sequence ?? 0);
     // Mark the draft at event time. React may batch A → B → A into one
     // render, even when both tabs show the same URL.
     if (changed && addressOwner.current !== undefined) setAddressReview('changed');

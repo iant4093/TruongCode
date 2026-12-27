@@ -7698,6 +7698,74 @@ fn terminal_shortcut_palette_shows_the_active_motion_and_returns_to_the_private_
 }
 
 #[test]
+fn terminal_busy_steer_enter_needs_explicit_opt_in_and_can_be_disabled_and_reset() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let mut term = Pty::launch_mode(dir, "http://127.0.0.1:1", &[mode], None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let read =
+            || serde_json::from_slice::<serde_json::Value>(&fs::read(&keys).unwrap()).unwrap();
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"UNSENT_OPT_IN\x1bOR\x0b");
+        screen.wait(&mut term, &["Keyboard shortcuts"]);
+        term.send(b"prompt.steer.busy");
+        screen.wait(
+            &mut term,
+            &[
+                "Default · Steer an active turn with Enter",
+                "Unbound",
+                "Del disable",
+            ],
+        );
+        term.send(b"\r");
+        screen.wait(&mut term, &["Press Enter to review steering"]);
+        term.send(b"\r");
+        // Finish the review frame before sending another Enter. A screen
+        // read may end mid-frame, before Ratatui writes HideCursor.
+        term.wait("Ctrl+Y enable");
+        term.wait("\x1b[?25l");
+        screen.wait(&mut term, &["New · Enter", "model costs", "Ctrl+Y enable"]);
+        term.send(b"\r");
+        term.wait("\x1b[?25l");
+        screen.wait(&mut term, &["New · Enter", "model costs", "Ctrl+Y enable"]);
+        assert!(!keys.exists());
+        term.send(b"\x19");
+        screen.wait(
+            &mut term,
+            &[
+                "Saved for this user",
+                "Custom · Steer an active turn with Enter",
+            ],
+        );
+        assert_eq!(read()["prompt.steer.busy"], "enter");
+        term.send(b"\x1b[3~");
+        screen.wait(&mut term, &["New · Unbound", "Enter save"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["Saved for this user", "Unbound"]);
+        assert_eq!(read()["prompt.steer.busy"], "none");
+        term.send(b"\x12");
+        screen.wait(&mut term, &["Restore defaults", "Enter save"]);
+        term.send(b"\r");
+        screen.wait(
+            &mut term,
+            &[
+                "Saved for this user",
+                "Default · Steer an active turn with Enter",
+            ],
+        );
+        assert!(read().get("prompt.steer.busy").is_none());
+        term.send(b"\x1b");
+        screen.check(&mut term, &["UNSENT_OPT_IN"], &["Keyboard shortcuts"]);
+        term.shutdown();
+        assert!(!Pty::primary(&term.bytes).contains("UNSENT_OPT_IN"));
+    }
+}
+
+#[test]
 fn terminal_shortcut_editor_keeps_unrelated_structured_profile_entries_in_both_layouts() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

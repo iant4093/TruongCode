@@ -481,7 +481,13 @@ impl QueuePointer {
             && self.labels == state.queue_labels
             && self.steer == state.steer_label()
             && self.editor.as_ref().is_none_or(|editor| {
-                state.may_review_by_enter() && editor.ptr_eq(&state.composer.projection_revision())
+                editor.ptr_eq(&state.composer.projection_revision())
+                    && if self.labels[super::queue::BUSY_LABEL].is_some() {
+                        state.may_steer_by_enter()
+                            && state.busy_line_belongs(&host.checkout_owner, self.job)
+                    } else {
+                        state.may_review_by_enter()
+                    }
             })
             && (state.dock_ready() || self.editor.is_some())
             && state.workspace_root == host.runtime.workspace_root
@@ -521,6 +527,7 @@ impl Host {
         let pointer = QueuePointer {
             labels,
             editor: labels[super::queue::ENTER_LABEL]
+                .or(labels[super::queue::BUSY_LABEL])
                 .map(|_| self.state.composer.projection_revision()),
             steer: self.state.steer_label(),
             screen,
@@ -935,11 +942,8 @@ impl Host {
             .with_mode(session.mode)
             .with_model(runtime.model.id.clone())
             .with_catalog(
-                runtime
-                    .loaded
-                    .catalog
-                    .selectable_models()
-                    .cloned()
+                opencode_integrations::config::selectable_model_routes(&runtime.loaded.catalog)
+                    .map(|route| route.model.clone())
                     .collect(),
             )
             .with_commands(collect_tui_commands(&runtime.loaded.commands))
@@ -1433,6 +1437,7 @@ impl Host {
                 !menu.painted && !menu.detail && menu.pending.is_none() && !menu.query.is_empty()
             })
             || self.state.awaiting_question_frame()
+            || self.state.busy_line.is_some()
             || self.state.awaiting_tool_frame()
             || self.state.awaiting_transcript_choice()
             || self.state.tab_pointer.awaiting_scroll()
@@ -1650,6 +1655,13 @@ impl Host {
             if dirty && !buffered {
                 self.state.model_menu.current_effort = self.runner.config().reasoning_effort;
                 self.state.colors.interactive = true;
+                if self.state.busy_line.is_some()
+                    && !self
+                        .state
+                        .busy_line_belongs(&self.checkout_owner, self.active_job)
+                {
+                    self.state.busy_line = None;
+                }
                 colors.apply(self.state.colors, self.state.frame_colors());
                 self.prepare_file_search(true);
                 self.refresh_worker_launches();
@@ -3567,6 +3579,22 @@ impl Host {
                     && !self.state.busy
                     && self.state.composer.plain_queue_input()
                     && !self.state.has_files();
+                let last_queue = queue.as_ref().or(keyboard_queue.as_ref());
+                // A stale cue for steering a running turn must not submit
+                // a new turn if that job settled before the next repaint.
+                if plain_send
+                    && (self.state.busy_line.is_some()
+                        || last_queue.is_some_and(|p| p.labels[super::queue::BUSY_LABEL].is_some()))
+                {
+                    self.state.suppress_repeat = true;
+                    return true;
+                }
+                let edit = if direct_key {
+                    self.state
+                        .busy_line_edit(key, &self.checkout_owner, self.active_job)
+                } else {
+                    None
+                };
                 let stroke = (local && !selected && !clipboard && completion_press.is_none())
                     .then(|| self.command_stroke(key))
                     .flatten();
@@ -3590,16 +3618,15 @@ impl Host {
                         .is_some_and(|runner| !runner.is_cancelled() && self.same_tab_route(runner))
                     && self.state.may_use_busy_enter()
                 {
+                    let target = last_queue.filter(|target| {
+                        target.pressed.is_none() && target.editor.is_some() && target.owned(self)
+                    });
                     if self.state.composer.is_empty() {
-                        queue
-                            .as_ref()
-                            .or(keyboard_queue.as_ref())
-                            .filter(|target| {
-                                target.pressed.is_none()
-                                    && target.editor.is_some()
-                                    && target.owned(self)
-                            })
-                            .map(|_| super::queue::BusyEnter::Review)
+                        target.map(|_| super::queue::BusyEnter::Review)
+                    } else if target.is_some_and(|t| t.labels[super::queue::BUSY_LABEL].is_some())
+                        && self.busy_steer_authorized()
+                    {
+                        Some(super::queue::BusyEnter::Steer)
                     } else {
                         Some(super::queue::BusyEnter::Explain)
                     }
@@ -3619,6 +3646,11 @@ impl Host {
                     }),
                 );
                 self.remember_command(key, stroke);
+                self.state.remember_busy_line(
+                    key,
+                    edit.filter(|_| effects.is_empty()),
+                    &self.checkout_owner,
+                );
                 if direct_key
                     && key.code == crossterm::event::KeyCode::Char('!')
                     && self.state.user_shell == UserShell::Editing
@@ -5024,6 +5056,19 @@ impl Host {
             })
     }
 
+    fn busy_steer_authorized(&self) -> bool {
+        self.active_steer_target(self.session_id, self.job_seq)
+            .is_some_and(|(_, guard)| {
+                super::queue::plain_steer(&self.state.composer.text(), &guard)
+            })
+            && super::keymap::Keymap::read(
+                &self.runtime.loaded.paths.data_dir,
+                &self.runtime.workspace_root,
+            )
+            .as_ref()
+                == Some(&self.state.keymap)
+    }
+
     fn active_steer_target(
         &self,
         session: Uuid,
@@ -6294,7 +6339,17 @@ impl Host {
         if let Some(session) = persist {
             // A credential, catalog, or active-agent edit can race an
             // asynchronous rebuild. Only adopt the exact displayed route.
-            let provider = &new_runtime.model.provider;
+            let current_route = self
+                .runtime
+                .loaded
+                .resolve_model(model_id)
+                .is_ok_and(|reviewed| {
+                    reviewed.model == &new_runtime.model
+                        && new_runtime
+                            .loaded
+                            .resolve_model(model_id)
+                            .is_ok_and(|now| now == reviewed)
+                });
             if !self.model_owner(session.id)
                 || !self
                     .runtime
@@ -6305,9 +6360,7 @@ impl Host {
                     && self.runtime.loaded.config.project_effort
                         != new_runtime.loaded.config.project_effort
                 || self.runtime.loaded.paths.data_dir != new_runtime.loaded.paths.data_dir
-                || self.runtime.loaded.catalog.model(model_id) != Some(&new_runtime.model)
-                || self.runtime.loaded.catalog.provider(provider)
-                    != new_runtime.loaded.catalog.provider(provider)
+                || !current_route
                 || self.active_agent.as_deref().is_some_and(|name| {
                     new_runtime.custom_primary_agent(name).is_none_or(|agent| {
                         agent.definition.model.is_some() || agent.model != new_runtime.model
@@ -6352,13 +6405,10 @@ impl Host {
         self.sync_prompt_catalog();
         self.state.reset_diagnostics();
         self.state.usage.catalog(&self.runtime.loaded.catalog);
-        self.state.catalog_models = self
-            .runtime
-            .loaded
-            .catalog
-            .selectable_models()
-            .cloned()
-            .collect();
+        self.state.catalog_models =
+            opencode_integrations::config::selectable_model_routes(&self.runtime.loaded.catalog)
+                .map(|route| route.model.clone())
+                .collect();
         self.state
             .load_favorites(&self.runtime.loaded.paths.data_dir);
         old_runtime.shutdown().await;

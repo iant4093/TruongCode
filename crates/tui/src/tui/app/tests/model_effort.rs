@@ -143,10 +143,61 @@ async fn effort_detail_ignores_unpainted_resized_pasted_and_repeated_choices_and
 }
 
 #[tokio::test]
+async fn a_new_conflict_blocks_saving_a_favorite_and_applying_a_highlighted_model() {
+    let provider = MockAnthropic::start().await;
+    let fixture = variant_fixture(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let db = host.runtime.repository.clone();
+    let before = db.get_session(id).unwrap().unwrap();
+    type_into(&mut host.state, "keep this draft");
+    host.state.open_models();
+    host_type(&mut host, "test-cheap").await;
+    assert_eq!(host.state.selected_model().unwrap().id, "test-cheap");
+    let file = fixture.paths.model_catalog.as_ref().unwrap();
+    let original = std::fs::read_to_string(file).unwrap();
+    let changed = format!("{original}\n[[models]]\nid='test-cheap'\nprovider='anthropic'\ncontext_window=8192\nmax_output=256\n");
+    std::fs::write(file, changed).unwrap();
+    host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+    assert!(host.state.favorites.ids().next().is_none());
+    assert!(host
+        .state
+        .model_menu
+        .notice
+        .is_some_and(|notice| notice.contains("No available model")));
+    assert!(!fixture
+        .paths
+        .data_dir
+        .join("tui-model-favorites.json")
+        .exists());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, id);
+    assert_eq!(host.runtime.model.id, "test-model");
+    assert_eq!(db.get_session(id).unwrap().unwrap(), before);
+    assert_eq!(host.state.composer.text(), "keep this draft");
+    std::fs::write(file, original).unwrap();
+    host.switch_model("test-cheap".to_owned(), true).await;
+    assert_eq!(host.runtime.model.id, "test-cheap");
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
 async fn stale_effort_selection_cannot_follow_an_owner_change_a_write_failure_or_a_replayed_key() {
     let provider = MockAnthropic::start().await;
     for case in [
-        "busy", "write", "owner", "catalog", "new chat", "fixed", "history", "detached",
+        "busy",
+        "write",
+        "owner",
+        "catalog",
+        "new chat",
+        "fixed",
+        "history",
+        "detached",
+        "duplicate model",
+        "duplicate provider",
+        "disk collision",
+        #[cfg(unix)]
+        "linked catalog",
     ] {
         let fixture = variant_fixture(&provider.base_url);
         let mut host = test_host(&fixture).await;
@@ -183,6 +234,29 @@ async fn stale_effort_selection_cannot_follow_an_owner_change_a_write_failure_or
             }
             "owner" => {
                 db.set_session_agent(id, Some("coach")).unwrap();
+            }
+            "duplicate model" => {
+                let catalog = &mut host.runtime.loaded.catalog;
+                let duplicate = catalog.model("test-cheap").unwrap().clone();
+                catalog.models.push(duplicate);
+            }
+            "duplicate provider" => {
+                let catalog = &mut host.runtime.loaded.catalog;
+                let duplicate = catalog.provider("anthropic").unwrap().clone();
+                catalog.providers.push(duplicate);
+            }
+            "disk collision" => {
+                let file = fixture.paths.model_catalog.as_ref().unwrap();
+                let mut text = std::fs::read_to_string(file).unwrap();
+                text.push_str("\n[[models]]\nid='test-cheap'\nprovider='anthropic'\ncontext_window=8192\nmax_output=256\n");
+                std::fs::write(file, text).unwrap();
+            }
+            #[cfg(unix)]
+            "linked catalog" => {
+                let file = fixture.paths.model_catalog.as_ref().unwrap();
+                let moved = file.with_extension("moved");
+                std::fs::rename(file, &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, file).unwrap();
             }
             "catalog" => {
                 let file = fixture.paths.model_catalog.as_ref().unwrap();

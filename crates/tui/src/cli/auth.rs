@@ -16,6 +16,7 @@
 //! provider that has no stored entry is a clean error (exit `1`), as is an
 //! unknown provider id with no stored entry.
 
+pub(super) mod browse;
 pub(super) mod login;
 
 use std::borrow::Cow;
@@ -31,8 +32,9 @@ use opencode_integrations::config::{
     catalog_for, provider_auth_env_aliases, AuthFile, AuthProvider, AuthStore, ConfigPaths,
 };
 
-use crate::cli::{CliError, ListArgs};
+use crate::cli::{mcp_add, mcp_auth, CliError, ListArgs};
 use crate::runtime;
+use opencode_integrations::mcp::OAuthTokenStore;
 
 /// One provider row of `auth list` (`--json` and the human table).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -70,7 +72,7 @@ pub struct AuthListPayload {
 /// connection. An environment override never changes the saved selection.
 #[derive(Serialize)]
 struct ConnectedProvider<'a> {
-    id: &'a str,
+    id: Cow<'a, str>,
     name: &'a str,
     available: bool,
     connections: Vec<Connection<'a>>,
@@ -222,6 +224,17 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
     let store = paths.auth_store();
     let auth = store.load().map_err(|_| unavailable())?;
     let environment = Environment::capture(&catalog)?;
+    // The offline inventory deliberately avoids the MCP runtime. It also
+    // needs former registrations so the user can review a leftover sign-in.
+    let global = mcp_add::global_paths().map_err(|_| unavailable())?;
+    let saved = OAuthTokenStore::for_paths(&global)
+        .map_err(|_| unavailable())?
+        .read_all_servers()
+        .map_err(|_| unavailable())?;
+    let servers = opencode_integrations::config::load_config(&global)
+        .map_err(|_| unavailable())?
+        .mcp_servers;
+    let private = |name: &str| browse::private(name, &servers, &saved);
     let ids = catalog
         .providers
         .iter()
@@ -242,7 +255,7 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
                 if !account.has_profile_key(name) {
                     continue;
                 }
-                if !environment.public_profile(&auth, &store, id, name) {
+                if !environment.public_profile(&auth, &store, id, name) || private(name) {
                     return Err(unavailable());
                 }
                 let selected = name == account.active_profile();
@@ -256,7 +269,7 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
             }
         }
         if let Some(name) = variable {
-            if !environment.public_variable(&auth, name) {
+            if !environment.public_variable(&auth, name) || private(name) {
                 return Err(unavailable());
             }
             connections.push(Connection::Env { name, active: true });
@@ -264,14 +277,43 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
         if connections.is_empty() {
             continue;
         }
-        if !environment.public(&auth, id) {
+        if !environment.public(&auth, id) || private(id) {
             return Err(unavailable());
         }
         providers.push(ConnectedProvider {
-            id,
+            id: Cow::Borrowed(id),
             name: id,
             available,
             connections,
+        });
+    }
+    // Namespace server IDs so an API provider and a server named, for
+    // example, "openai" are independent. Never guess on a literal collision.
+    for (name, account) in &saved {
+        let id = format!("mcp:{name}");
+        if !browse::public_name(name)
+            || !environment.public(&auth, name)
+            || !environment.public(&auth, &id)
+            || private(&id)
+            || listed.contains(id.as_str())
+        {
+            return Err(unavailable());
+        }
+        let registration = servers
+            .get(name)
+            .filter(|server| mcp_auth::selectable(server));
+        let active = registration.is_some_and(|server| mcp_auth::current_sign_in(server, account));
+        providers.push(ConnectedProvider {
+            id: Cow::Owned(id),
+            name,
+            available: registration.is_some(),
+            connections: vec![Connection::Credential {
+                id: "default",
+                label: "default",
+                method: "oauth",
+                selected: true,
+                active,
+            }],
         });
     }
     if args.json {
@@ -286,6 +328,21 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
         for connection in provider.connections {
             let (account, source, state) = match connection {
                 Connection::Env { name, .. } => (name, "environment", "active"),
+                Connection::Credential {
+                    label,
+                    method: "oauth",
+                    active,
+                    ..
+                } => {
+                    let state = if !provider.available {
+                        "unavailable"
+                    } else if active {
+                        "saved"
+                    } else {
+                        "needs sign-in"
+                    };
+                    (label, "oauth", state)
+                }
                 Connection::Credential {
                     label,
                     selected,
@@ -303,14 +360,23 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
                 }
             };
             rows.push(vec![
-                provider.id.to_owned(),
+                provider.id.to_string(),
                 account.to_owned(),
                 source.to_owned(),
                 state.to_owned(),
             ]);
         }
     }
-    let headers = ["PROVIDER", "ACCOUNT", "SOURCE", "STATUS"];
+    let headers = [
+        if saved.is_empty() {
+            "PROVIDER"
+        } else {
+            "INTEGRATION"
+        },
+        "ACCOUNT",
+        "SOURCE",
+        "STATUS",
+    ];
     super::print_listing(|out| accounts(out, width, &headers, &rows))
 }
 
@@ -505,7 +571,7 @@ fn write_auth_table(
     line(out, width, "Environment variables are untouched.")
 }
 
-fn interactive() -> bool {
+pub(super) fn interactive() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal()
 }
 

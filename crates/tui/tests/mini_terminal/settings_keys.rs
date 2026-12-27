@@ -143,6 +143,82 @@ async fn held_queue_with_profile(mode: &str, profile: &str) -> QueueFixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_steer_enter_never_steers_buffered_or_pasted_text_but_ctrl_s_still_works() {
+    const PROFILE: &str = r#"{"prompt.steer.busy":"enter"}"#;
+    for mode in ["mini", "tui"] {
+        for pasted in [false, true] {
+            let QueueFixture {
+                _root,
+                server,
+                release,
+                keys,
+                mut term,
+                mut screen,
+            } = held_queue_with_profile(mode, PROFILE).await;
+            if pasted {
+                term.send(b"\x1b[200~HOLD_THIS_LINE\x1b[201~");
+                screen.check(&mut term, &["HOLD_THIS_LINE"], &["Enter steers this turn"]);
+                term.send(b"\r");
+            } else {
+                // A single write queues Enter before the new line's review frame.
+                term.send(b"HOLD_THIS_LINE\r");
+                screen.wait(&mut term, &["Draft kept", "HOLD_THIS_LINE"]);
+            }
+            screen.check(
+                &mut term,
+                &["HOLD_THIS_LINE"],
+                &["Enter steers this turn", "Steer accepted"],
+            );
+            assert_eq!(server.request_count(), 1);
+            term.send(b"\x13");
+            screen.wait(&mut term, &["Steer accepted"]);
+            release.send(()).unwrap();
+            screen.wait(&mut term, &["● ready"]);
+            term.shutdown();
+            let requests = server.recorded_requests();
+            assert_eq!(requests.len(), 2);
+            assert!(!requests[0].body.contains("HOLD_THIS_LINE"));
+            assert_eq!(requests[1].body.matches("HOLD_THIS_LINE").count(), 1);
+            assert!(!Pty::primary(&term.bytes).contains("HOLD_THIS_LINE"));
+            assert_eq!(fs::read_to_string(keys).unwrap(), PROFILE);
+            server.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_steer_enter_preserves_idle_send_then_steers_the_held_turn_once() {
+    const PROFILE: &str = r#"{"prompt.steer.busy":"enter"}"#;
+    const CUE: &str = "Enter steers this turn";
+    for mode in ["mini", "tui"] {
+        let QueueFixture {
+            _root,
+            server,
+            release,
+            keys,
+            mut term,
+            mut screen,
+        } = held_queue_with_profile(mode, PROFILE).await;
+        term.send(b"STEER_TYPED");
+        screen.wait(&mut term, &["STEER_TYPED", CUE]);
+        term.send(b"\r\r");
+        screen.check(&mut term, &["Steer accepted"], &[CUE]);
+        assert_eq!(server.request_count(), 1);
+        release.send(()).unwrap();
+        screen.wait(&mut term, &["● ready"]);
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].body.contains("STEER_TYPED"));
+        assert_eq!(requests[1].body.matches("STEER_TYPED").count(), 1);
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains(CUE) && !primary.contains("STEER_TYPED"));
+        assert_eq!(fs::read_to_string(keys).unwrap(), PROFILE);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_picker_respects_modal_shortcuts_and_disable_in_both_layouts() {
     for mode in ["tui", "mini"] {
         for (profile, undo, remove) in [

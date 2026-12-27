@@ -1280,6 +1280,10 @@ impl AppState {
                         NoticeKind::Warning,
                         "Cannot run a command while a turn is running — press Esc to cancel first; your draft was kept",
                     );
+                } else if matches!(busy_enter, Some(super::queue::BusyEnter::Steer))
+                    && self.may_steer_by_enter()
+                {
+                    return self.deliver_followup(false);
                 } else if matches!(busy_enter, Some(super::queue::BusyEnter::Explain)) {
                     self.explain_busy_enter();
                 }

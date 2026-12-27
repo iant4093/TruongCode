@@ -1,6 +1,73 @@
 use super::*;
 
 #[test]
+fn model_picker_keeps_conflicting_choices_out_of_both_layouts_after_switching() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let (mut command, id) =
+            Pty::session_fixture(path, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        command.args(["-s", &id.to_string()]);
+        let file = path.join("models.toml");
+        let mut catalog = fs::read_to_string(&file).unwrap();
+        for port in [1, 2] {
+            catalog.push_str(&format!("\n[[providers]]\nid='extra'\nkind='anthropic'\nbase_url='http://127.0.0.1:{port}/private'\napi_key_env='PRIVATE_ROUTE_ENV'\n"));
+        }
+        for (model, provider) in [
+            ("hidden-model", "anthropic"),
+            ("hidden-model", "anthropic"),
+            ("hidden-provider", "extra"),
+            ("granite", "anthropic"),
+        ] {
+            catalog.push_str(&format!("\n[[models]]\nid='{model}'\nprovider='{provider}'\ncontext_window=8192\nmax_output=256\n"));
+        }
+        fs::write(file, catalog).unwrap();
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        for current in ["fixture", "granite"] {
+            term.send(b"\x10");
+            screen.wait(&mut term, &["Commands ·", "Switch session"]);
+            term.send(b"switch model");
+            screen.wait(&mut term, &["switch model▌", "Choose a model"]);
+            term.send(b"\r");
+            screen.check(
+                &mut term,
+                &[
+                    &format!("switch model · current {current}"),
+                    "granite",
+                    "fixture",
+                ],
+                &["hidden-model", "hidden-provider", "PRIVATE_ROUTE_ENV"],
+            );
+            term.send(b"hidden");
+            screen.wait(&mut term, &["hidden▌", "No matching models"]);
+            if current == "fixture" {
+                term.send(&[0x7f; 6]);
+                screen.wait(&mut term, &["Type to filter", "granite"]);
+                term.send(b"granite");
+                screen.check(
+                    &mut term,
+                    &["› granite▌", "anthropic"],
+                    &["No matching models"],
+                );
+                term.send(b"\r");
+                screen.wait(&mut term, &["Model switched to granite"]);
+            } else {
+                term.send(b"\x1b");
+                screen.wait(&mut term, &["RECENT_REPLY"]);
+            }
+        }
+        term.shutdown();
+        let paths =
+            ConfigPaths::from_roots(path.join("config"), path.join("data"), path.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        assert_eq!(db.get_session(id).unwrap().unwrap().model_id, "granite");
+        assert_eq!(db.load_messages(id).unwrap().len(), 4);
+    }
+}
+
+#[test]
 fn model_picker_effort_flyout_keeps_the_query_and_unsubmitted_draft_in_both_layouts() {
     for mode in ["tui", "mini"] {
         let root = tempfile::tempdir().unwrap();

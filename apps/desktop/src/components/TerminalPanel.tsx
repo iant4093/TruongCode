@@ -65,12 +65,14 @@ import {
   type ChangeEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { TerminalStatus } from './PanelStatus';
 import { TerminalPasteDialog, type PendingTerminalPaste } from './TerminalPasteDialog';
 import { bracketedPaste, terminalPaste, TERMINAL_INPUT_LIMIT } from '../lib/terminalPaste';
 import { terminalBell } from '../lib/terminalBell';
 import { terminalTextInput } from '../lib/terminalTextInput';
+import { TerminalTouchMenu } from '../lib/terminalTouchMenu';
 import { TerminalTabs } from './TerminalTabs';
 import { TerminalDivider, TerminalSplitButton, type TerminalSplitAction } from './TerminalSplit';
 import {
@@ -520,6 +522,8 @@ function TerminalPanelImpl({
     field: WeakRef<HTMLTextAreaElement>; owner: WeakRef<object>; launch: number; chord: string | null;
   } | null>(null);
   const [selectionKeys] = useState(() => new TerminalSelectionKeys());
+  const [touch] = useState(() => new TerminalTouchMenu());
+  const composing = useRef(false);
   const pasteBlockedRef = useRef(pasteBlocked);
   const pendingPaste = useRef<PendingTerminalPaste | null>(null);
   const [pasteReview, setPasteReview] = useState<PendingTerminalPaste | null>(null);
@@ -677,6 +681,25 @@ function TerminalPanelImpl({
     menuValueRef.current = next;
     setMenuState(next);
   }, []);
+
+  useLayoutEffect(() => {
+    if (!open || !visible || pasteBlocked) return;
+    const start = () => { composing.current = true; };
+    const end = () => { composing.current = false; };
+    window.addEventListener('compositionstart', start, true);
+    window.addEventListener('compositionend', end, true);
+    window.addEventListener('blur', end, true);
+    return () => {
+      end();
+      window.removeEventListener('compositionstart', start, true);
+      window.removeEventListener('compositionend', end, true);
+      window.removeEventListener('blur', end, true);
+    };
+  }, [open, visible, pasteBlocked]);
+  useLayoutEffect(() => touch.cancel, [touch, open, visible, activeKey, split, owner, pasteBlocked]);
+  useLayoutEffect(() => {
+    setMenu(null);
+  }, [owner, pasteBlocked, setMenu]);
 
   const setNotice = useCallback((text: string | null) => {
     setNoticeState(text);
@@ -1626,16 +1649,16 @@ function TerminalPanelImpl({
 
   // --- right-click menu ----------------------------------------------------
 
-  const closeMenu = useCallback(
-    (restoreFocus: boolean) => {
-      const current = menuValueRef.current;
-      setMenu(null);
-      if (!restoreFocus) return;
-      const key = current?.key ?? activeKeyRef.current;
-      if (key !== null) requestAnimationFrame(() => focusRuntime(key));
-    },
-    [focusRuntime, setMenu],
-  );
+  const closeMenu = useCallback(() => {
+    const current = menuValueRef.current;
+    setMenu(null);
+    // A later frame would take focus back from the composer, another
+    // terminal or an intervening approval. Restore only while we own it.
+    if (current && menuRef.current?.contains(document.activeElement) &&
+        !pasteBlockedRef.current && !pendingPaste.current && !document.hidden) {
+      focusRuntime(current.key);
+    }
+  }, [focusRuntime, setMenu]);
 
   // xterm installs a document-level release handler on mousedown. Intercept
   // the override before that happens, never the end of an application's drag.
@@ -1656,23 +1679,12 @@ function TerminalPanelImpl({
     }
   };
 
-  const openContextMenu = useCallback(
-    (event: ReactMouseEvent | ReactKeyboardEvent, tab: TerminalTab) => {
-      event.preventDefault();
-      event.stopPropagation();
-      if ('repeat' in event && event.repeat) return;
+  const showMenu = useCallback(
+    (tab: TerminalTab, pane: Element, anchorX: number, anchorY: number) => {
       const { key } = tab;
       const runtime = runtimesRef.current.get(key);
-      const press = secondaryPress.current;
-      secondaryPress.current = null;
-      if (!openRef.current || !visibleRef.current || pendingPaste.current || pasteBlockedRef.current) return;
-      if ('button' in event && (event.button === 2 || (event.button === 0 && (press || event.ctrlKey)))) {
-        // Some WebViews dispatch this on release. Neither a mode change nor
-        // a new shell may turn an already reported press into a menu command.
-        if (press && (press.key !== key || press.id !== tab.id || press.launch !== runtime?.launch ||
-            press.owner !== ownerRef.current || activeKeyRef.current !== key)) return;
-        if (!(press?.shift ?? event.shiftKey) && (press?.tracking || reportsMouse(tab, runtime))) return;
-      }
+      if (!openRef.current || !visibleRef.current || pendingPaste.current || pasteBlockedRef.current ||
+          document.hidden || composing.current) return;
       enterPane(key);
       if (activeKeyRef.current !== key) return;
       const selected = runtime?.term.hasSelection() ?? false;
@@ -1681,15 +1693,13 @@ function TerminalPanelImpl({
       const nextPrompt = runtime?.prompts?.canJump(1) ?? false;
       const width = 208;
       const height = previousPrompt || nextPrompt ? 394 : 330;
-      const zoom = Number(getComputedStyle(event.currentTarget).getPropertyValue('--ui-zoom')) || 1;
+      const zoom = Number(getComputedStyle(pane).getPropertyValue('--ui-zoom')) || 1;
       const viewportWidth = window.innerWidth / zoom;
       const viewportHeight = window.innerHeight / zoom;
       // Keyboard-invoked contextmenu (Shift+F10) reports 0,0: anchor near the
       // focused pane instead so the menu opens on screen.
-      let anchorX = 'clientX' in event ? event.clientX : 0;
-      let anchorY = 'clientY' in event ? event.clientY : 0;
-      if (anchorX === 0 && anchorY === 0 && event.currentTarget instanceof HTMLElement) {
-        const rect = event.currentTarget.getBoundingClientRect();
+      if (anchorX === 0 && anchorY === 0) {
+        const rect = pane.getBoundingClientRect();
         anchorX = Math.round(rect.left + 16);
         anchorY = Math.round(rect.top + 16);
       }
@@ -1700,10 +1710,71 @@ function TerminalPanelImpl({
     [captureSelection, enterPane, setMenu],
   );
 
+  const openContextMenu = (event: ReactMouseEvent | ReactKeyboardEvent, tab: TerminalTab) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (('repeat' in event && event.repeat) || touch.pending ||
+        ('pointerType' in event.nativeEvent && event.nativeEvent.pointerType === 'touch')) return;
+    const press = secondaryPress.current;
+    secondaryPress.current = null;
+    if ('button' in event && (event.button === 2 || (event.button === 0 && (press || event.ctrlKey)))) {
+      // Some WebViews dispatch this on release. Neither a mode change nor
+      // a new shell may turn an already reported press into a menu command.
+      const runtime = runtimesRef.current.get(tab.key);
+      if (press && (press.key !== tab.key || press.id !== tab.id || press.launch !== runtime?.launch ||
+          press.owner !== ownerRef.current || activeKeyRef.current !== tab.key)) return;
+      if (!(press?.shift ?? event.shiftKey) && (press?.tracking || reportsMouse(tab, runtime))) return;
+    }
+    showMenu(tab, event.currentTarget, 'clientX' in event ? event.clientX : 0, 'clientY' in event ? event.clientY : 0);
+  };
+
+  const beginTouch = (event: ReactPointerEvent, tab: TerminalTab) => {
+    const { currentTarget: pane, clientX, clientY } = event;
+    const screen = event.target instanceof Element && event.target.closest('.xterm-screen');
+    const runtime = runtimesRef.current.get(tab.key);
+    if (!screen || !runtime?.container.contains(screen) || event.defaultPrevented) return;
+    // A compatibility mousedown on release clears the selection, or sends
+    // a press to a mouse-reporting PTY. Neither belongs to this gesture.
+    event.preventDefault();
+    secondaryPress.current = null;
+    if (tab.status !== 'running' || !tab.id) return;
+    const { launch, term, selectionRevision } = runtime;
+    const selected = term.hasSelection();
+    const revision = actionRevision.current;
+    const current = () => ownerRef.current === owner && actionRevision.current === revision &&
+      !composing.current && !pasteBlockedRef.current && !pendingPaste.current && !menuValueRef.current &&
+      openRef.current && visibleRef.current && !document.hidden && document.hasFocus() &&
+      screen.isConnected && !screen.closest('[hidden], [inert], [aria-hidden="true"]') &&
+      (!document.elementFromPoint || screen.contains(document.elementFromPoint(clientX, clientY))) &&
+      runtimesRef.current.get(tab.key) === runtime && runtime.launch === launch &&
+      tabsRef.current.some(row => row.key === tab.key && row.id === tab.id && row.status === 'running') &&
+      term.buffer.active.type === 'normal' && !reportsMouse(tab, runtime) &&
+      selected === term.hasSelection() && (!selected || selectionRevision === runtime.selectionRevision);
+    touch.begin(event.nativeEvent, screen.getBoundingClientRect().height / term.rows, {
+      current,
+      scroll: lines => term.scrollLines(lines),
+      tap: () => {
+        enterPane(tab.key);
+        if (activeKeyRef.current !== tab.key) return;
+        if (selected) term.clearSelection();
+        focusRuntime(tab.key);
+      },
+      hold: () => {
+        // Blurring a focus-reporting shell (including the opposite pane)
+        // would send CSI O. Never send PTY input as a side effect of holding.
+        for (const { term } of runtimesRef.current.values()) {
+          if (term.textarea === document.activeElement && term.modes.sendFocusMode) return;
+        }
+        showMenu(tab, pane, clientX, clientY);
+      },
+    });
+  };
+
   const handleMenuAction = useCallback(
     (action: TerminalMenuAction) => {
       const current = menuValueRef.current;
-      if (current === null || current.key !== activeKeyRef.current) return;
+      if (current === null || current.key !== activeKeyRef.current || !openRef.current ||
+          !visibleRef.current || pasteBlockedRef.current || pendingPaste.current || document.hidden) return;
       const runtime = runtimesRef.current.get(current.key);
       setMenu(null);
       if ((action === 'copy' || action === 'quote') && !current.selection?.current()) {
@@ -1796,17 +1867,18 @@ function TerminalPanelImpl({
 
   const handleMenuKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        closeMenu(true);
+        closeMenu();
         return;
       }
       if (event.key === 'Tab') {
         // The menu is a transient popup: Tab closes it and returns to the terminal.
         event.preventDefault();
         event.stopPropagation();
-        closeMenu(true);
+        closeMenu();
         return;
       }
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') {
@@ -2224,44 +2296,26 @@ function TerminalPanelImpl({
     return () => changes?.dispose();
   }, [menu]);
 
-  // Context menu: focus first item, close on outside pointer/window blur.
-  useEffect(() => {
-    if (menu === null) return undefined;
-    const frame = requestAnimationFrame(() => {
-      const first = menuRef.current?.querySelector<HTMLButtonElement>(
-        '[role="menuitem"]:not(:disabled)',
-      );
-      first?.focus();
-    });
-    const onPointerDown = (event: PointerEvent) => {
-      if (menuRef.current !== null && event.target instanceof Node && menuRef.current.contains(event.target)) {
-        return;
-      }
-      setMenu(null);
+  // Take focus at commit. Even an immediate arrow key or Escape now
+  // belongs to the menu, without a frame of shell input or a late refocus.
+  useLayoutEffect(() => {
+    const popup = menuRef.current;
+    if (!popup || !menu || menuValueRef.current !== menu) return;
+    const first = popup.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)');
+    (first ?? popup).focus({ preventScroll: true });
+    const outside = (event: Event) => {
+      if (event.target instanceof Node && popup.contains(event.target)) return;
+      if (menuValueRef.current === menu) setMenu(null);
     };
-    const onWindowBlur = () => setMenu(null);
-    // Capture Escape even before the first item receives focus (right-click
-    // leaves focus on xterm's textarea for a frame): the menu must always be
-    // the first thing Escape closes, never the shell's ESC.
-    const onWindowKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopPropagation();
-      closeMenu(true);
-    };
-    const timer = window.setTimeout(() => {
-      window.addEventListener('pointerdown', onPointerDown, true);
-      window.addEventListener('blur', onWindowBlur);
-    }, 0);
-    window.addEventListener('keydown', onWindowKeyDown, true);
+    window.addEventListener('pointerdown', outside, true);
+    window.addEventListener('focusin', outside, true);
+    window.addEventListener('blur', outside);
     return () => {
-      cancelAnimationFrame(frame);
-      window.clearTimeout(timer);
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('blur', onWindowBlur);
-      window.removeEventListener('keydown', onWindowKeyDown, true);
+      window.removeEventListener('pointerdown', outside, true);
+      window.removeEventListener('focusin', outside, true);
+      window.removeEventListener('blur', outside);
     };
-  }, [menu, closeMenu, setMenu]);
+  }, [menu, setMenu]);
 
   // Cleanup on unmount: never leave shells behind when the app shell goes away.
   useEffect(() => {
@@ -2559,7 +2613,10 @@ function TerminalPanelImpl({
               data-status={tab.status}
               data-side={side}
               aria-hidden={!selected && !side}
-              onPointerDownCapture={() => side && enterPane(tab.key)}
+              onPointerDownCapture={(event) => {
+                if (event.pointerType === 'touch') beginTouch(event, tab);
+                else if (side) enterPane(tab.key);
+              }}
               onFocusCapture={() => side && enterPane(tab.key)}
               aria-description={selected ? regionHint || undefined : undefined}
               aria-keyshortcuts={selected && terminalId ? ariaKeyshortcuts(paneChords, mac) : undefined}

@@ -104,11 +104,12 @@ impl AppState {
         use Action::*;
         match action {
             Leader => {} // handled by the timed leader state before routing
-            // These are resolved by the active diff viewer or queue picker.
+            // These require the active diff viewer, queue picker or a
+            // freshly painted busy editor owned by the current host.
             DiffClose | DiffDown | DiffUp | DiffPageDown | DiffPageUp | DiffHalfDown
             | DiffHalfUp | DiffFirst | DiffLast | DiffNextHunk | DiffPrevHunk | DiffNextFile
             | DiffPrevFile | DiffTree | DiffSingle | DiffChoose | DiffView | DiffFull
-            | DiffMark | DiffWrap | DiffHelp | QueueUndo | QueueDelete => {}
+            | DiffMark | DiffWrap | DiffHelp | QueueUndo | QueueDelete | BusySteer => {}
             NextTab | PreviousTab | UnreadPrevious | UnreadNext => {
                 return self.tab_request(
                     TabAction::Cycle {

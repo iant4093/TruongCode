@@ -7,6 +7,7 @@ import { CommandPalette } from '../components/CommandPalette';
 import type { SessionSearchHit } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
 import { SEARCH_DEBOUNCE_MS, SEARCH_RESULT_LIMIT } from '../lib/search';
+import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import {
   assistantMessage, MESSAGE_ID, MESSAGE_ID_2, NOW, SESSION_ID_2, session, snapshot, textPart, userMessage,
@@ -370,4 +371,41 @@ it('bounds live results, renders excerpts as text and never transfers a pick to 
   expect(active()).toBeNull();
   await key('Enter');
   expect(pick).not.toHaveBeenCalled();
+});
+
+it('honors saved session match shortcuts while Find is open, including previews and unbound keys', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    findPreviews: true,
+    keymapOverrides: { findNext: ['F3', 'F7'], findPrevious: [] },
+  }));
+  await open();
+  await key('Enter');
+  expect(status()).toBe('1 of 2');
+  const query = host.querySelector<HTMLInputElement>('.find-input')!;
+  expect(document.activeElement).toBe(query);
+  const next = host.querySelector<HTMLButtonElement>('[aria-label="Next match"]')!;
+  const prev = host.querySelector<HTMLButtonElement>('[aria-label="Previous match"]')!;
+  expect(next.title).toBe('Next match (F3 / F7 / Enter)');
+  expect(next.getAttribute('aria-keyshortcuts')).toBe('F3 F7');
+  expect(prev.title).toBe('Previous match (Shift+Enter)');
+  expect(prev.hasAttribute('aria-keyshortcuts')).toBe(false);
+  await key('g', { ctrlKey: true, code: 'KeyG' });
+  expect(status()).toBe('1 of 2');
+  await key('G', { ctrlKey: true, shiftKey: true, code: 'KeyG' });
+  expect(status()).toBe('1 of 2');
+  await key('F3', { code: 'F3', isComposing: true });
+  expect(status()).toBe('1 of 2');
+  await key('ArrowDown');
+  expect(query.getAttribute('aria-expanded')).toBe('true');
+  await key('F3', { code: 'F3' });
+  expect(query.getAttribute('aria-expanded')).toBe('false');
+  expect(status()).toBe('2 of 2');
+  await key('F7', { code: 'F7' });
+  expect(status()).toBe('1 of 2');
+  await key('Enter', { shiftKey: true });
+  expect(status()).toBe('2 of 2');
+  await key('Escape');
+  expect(host.querySelector('.find-input')).toBeNull();
+  await key('F3', { code: 'F3' });
+  expect(host.querySelector('.find-input')).toBeNull();
 });

@@ -21682,6 +21682,11 @@ html[data-resolved-scheme='light'] .mcp-import-check {
   height: 100%;
 }
 
+.terminal-xterm .xterm-screen {
+  touch-action: pinch-zoom;
+  -webkit-touch-callout: none;
+}
+
 .terminal-xterm .xterm-viewport {
   background-color: transparent !important;
 }

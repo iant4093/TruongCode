@@ -1056,6 +1056,7 @@ import {
   formatChord,
   matchesFixedFindNext,
   matchesFixedFindPrevious,
+  sessionFindStep,
   matchesFixedReloadSwallow,
   matchesFixedStopTurn,
   matchesClosedSearch,
@@ -20057,8 +20058,8 @@ export function App() {
 
     // T17 in-session find: while the find bar is open it owns Esc (close before
     // it can stop a turn), the effective find action (re-focus/select the
-    // query) and the fixed mod+g / shift+mod+g find next/previous chords
-    // (wrapping). Ctrl+G outside find stays OpenCode's prompt.stop below.
+    // query) and session match shortcuts. Ctrl+G only stops a running turn
+    // outside Find, even if the user unbound that key for match navigation.
     // While typing inside the find bar, other shell shortcuts are suppressed
     // (normal text editing keys still work).
     if (cur.findOpen) {
@@ -20074,14 +20075,11 @@ export function App() {
         closeFind();
         return;
       }
-      if (matchesFixedFindPrevious(event, IS_MAC_PLATFORM)) {
+      const step = sessionFindStep(event, keymap);
+      if (step !== null || matchesFixedFindNext(event, IS_MAC_PLATFORM) ||
+          matchesFixedFindPrevious(event, IS_MAC_PLATFORM)) {
         event.preventDefault();
-        stepFind(-1);
-        return;
-      }
-      if (matchesFixedFindNext(event, IS_MAC_PLATFORM)) {
-        event.preventDefault();
-        stepFind(1);
+        if (step !== null) stepFind(step);
         return;
       }
       if (inFindBar) {
@@ -25428,6 +25426,7 @@ export function App() {
               <div className="workbench-scroll-wrap">
                 {state.findOpen && (
                   <FindBar
+                    keymap={currentKeymap}
                     regionKeys={transcriptShortcuts(currentKeymap)}
                     onBack={state.quickMatch ? returnToQuickMessages : undefined}
                     query={state.findQuery}
@@ -25546,6 +25545,7 @@ export function App() {
           >
             {emptyThread && state.findOpen && (
               <FindBar
+                keymap={currentKeymap}
                 regionKeys={transcriptShortcuts(currentKeymap)}
                 onBack={state.quickMatch ? returnToQuickMessages : undefined}
                 query={state.findQuery}

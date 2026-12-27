@@ -71,9 +71,16 @@ impl OAuthTokenStore {
             .collect())
     }
 
+    /// Read one consistent image, including former registrations, for local
+    /// account review. This contains credentials. Never serialize or display
+    /// the returned map. Use read_servers for a known set of registrations.
+    pub fn read_all_servers(&self) -> Result<BTreeMap<String, StoredServerAuth>, OAuthError> {
+        Ok(self.load()?.servers)
+    }
+
     /// Names of every server with a stored entry.
     pub fn servers(&self) -> Result<Vec<String>, OAuthError> {
-        Ok(self.load()?.servers.into_keys().collect())
+        Ok(self.read_all_servers()?.into_keys().collect())
     }
 
     /// Insert/replace one server entry and persist atomically (`0600`).

@@ -36,7 +36,9 @@ describe('Read-only shortcut lookup', () => {
       expect(lookup({ chord: 'Shift+2' }, mac)).toEqual(['composerMention']);
       expect(lookup({ chord: '/' }, mac)).toEqual(['composerSlash']);
       expect(lookup({ chord: 'Shift+Enter' }, mac)).toEqual(['findNextPrev', 'composerNewline']);
-      expect(lookup({ chord: mac ? 'Ctrl+G' : 'Mod+G' }, mac)).toEqual(['findNextPrev', 'stopTurn']);
+      expect(lookup({ chord: mac ? 'Ctrl+G' : 'Mod+G' }, mac)).toEqual(['findNext', 'findNextPrev', 'stopTurn']);
+      expect(lookup({ chord: 'Mod+Shift+G' }, mac)).toEqual(['findPrevious', 'findNextPrev']);
+      expect(lookup({ chord: 'Mod+Shift+G' }, mac, { findPrevious: [] })).toEqual(['findNextPrev']);
       expect(lookup({ chord: mac ? 'Mod+C' : 'Mod+Shift+C' }, mac)).toContain('terminalCopy');
       expect(lookup({ chord: 'Mod+H' }, mac)).toEqual(mac ? [] : ['searchClosedTabs']);
     }

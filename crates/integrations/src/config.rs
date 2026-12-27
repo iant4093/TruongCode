@@ -241,7 +241,8 @@ pub use loader::{load, load_with_working_dir, ConfigLoader, LoadedConfig};
 pub use mcp_replace::replace_mcp_registration;
 pub use model::{
     catalog_for, catalog_from_source, load_model_catalog, merge_model_catalogs,
-    model_pricing_known, parse_model_catalog, resolve_model, ResolvedModel, BUNDLED_MODELS_TOML,
+    model_pricing_known, parse_model_catalog, resolve_model, selectable_model_routes,
+    ResolvedModel, BUNDLED_MODELS_TOML,
 };
 pub use opencode_import::{
     load_opencode_mcp_import, load_opencode_mcp_import_with_digest, parse_opencode_mcp_import,

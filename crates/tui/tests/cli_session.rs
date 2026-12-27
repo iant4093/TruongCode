@@ -2777,6 +2777,144 @@ fn source_preview_checks_leave_piped_search_snippets_and_ranking_unchanged() {
     assert!(!lab.root.path().join("state").exists());
 }
 
+fn import_with_route(lab: &Lab, catalog: &str, model: &str, keyed: bool, nested: bool) -> Output {
+    let root = &lab.paths.workspace_root;
+    std::fs::write(root.join("models.toml"), catalog).unwrap();
+    let source = json!({
+        "session":{"title":"Private source", "model_id":model},
+        "messages":[{"role":"user","created_at":1,"parts":[{"type":"text","text":"PRIVATE_CONTENT"}]}]
+    });
+    std::fs::write(root.join("chat.json"), source.to_string()).unwrap();
+    let mut cmd = lab.command(if nested {
+        &["session", "import"]
+    } else {
+        &["import"]
+    });
+    if !nested {
+        cmd.arg("--skip-existing");
+    }
+    cmd.args(["chat.json", "--json"])
+        .env("OPENCODE_RS_MODELS", root.join("models.toml"))
+        .env_remove("PRIVATE_IMPORT_ROUTE")
+        .env_remove("PRIVATE_CURRENT_ROUTE");
+    if keyed {
+        cmd.env("PRIVATE_IMPORT_ROUTE", "private-fixture-key");
+    }
+    cmd.output().unwrap()
+}
+
+const IMPORT_ROUTES: &str = r#"[[providers]]
+id="one"
+kind="anthropic"
+base_url="http://127.0.0.1:1/private"
+api_key_env="PRIVATE_IMPORT_ROUTE"
+[[providers]]
+id="two"
+kind="anthropic"
+base_url="http://127.0.0.1:1/other"
+api_key_env="PRIVATE_CURRENT_ROUTE"
+[[models]]
+id="current"
+provider="two"
+context_window=4096
+max_output=256
+[[models]]
+id="source"
+provider="one"
+context_window=4096
+max_output=256
+retired_replacement="current"
+"#;
+
+#[test]
+fn imports_refuse_conflicting_routes_before_history_and_allow_a_unique_source() {
+    let lab = import_profile();
+    std::fs::write(&lab.paths.project_config, "default_model = 'current'").unwrap();
+    let path = database_path(&lab.paths);
+    let duplicate_model =
+        "[[models]]\nid='source'\nprovider='two'\ncontext_window=8192\nmax_output=512\n";
+    let duplicate_provider = "[[providers]]\nid='one'\nkind='anthropic'\nbase_url='http://127.0.0.1:1/alternate'\napi_key_env='PRIVATE_CURRENT_ROUTE'\n";
+    let duplicate_current = duplicate_model.replace("'source'", "'current'");
+    for (extra, requested) in [
+        (duplicate_model, "source"),
+        (duplicate_provider, "source"),
+        (&duplicate_current, "unknown"),
+        (&duplicate_current, "current"),
+    ] {
+        for nested in [false, true] {
+            let catalog = if nested {
+                format!("{extra}{IMPORT_ROUTES}")
+            } else {
+                format!("{IMPORT_ROUTES}{extra}")
+            };
+            let output = import_with_route(&lab, &catalog, requested, nested, nested);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(error.contains("duplicate model or provider IDs"), "{error}");
+            for private in [
+                "Private source",
+                "PRIVATE_",
+                "private-fixture-key",
+                "127.0.0.1",
+            ] {
+                assert!(!error.contains(private));
+            }
+            assert!(!path.exists());
+            assert!(!lab.root.path().join("state").exists());
+        }
+    }
+    // A keyed, exact model does not use the conflicting configured fallback.
+    let catalog = format!("{IMPORT_ROUTES}{duplicate_current}");
+    let created = import_with_route(&lab, &catalog, "source", true, true);
+    assert!(created.status.success(), "{created:?}");
+    let receipt: Value = serde_json::from_slice(&created.stdout).unwrap();
+    assert_eq!(receipt["model_id"], "source");
+    let retry = import_with_route(&lab, IMPORT_ROUTES, "source", true, false);
+    assert!(retry.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&retry.stdout).unwrap(),
+        json!({"skipped":true})
+    );
+    let literal = format!("{IMPORT_ROUTES}[[models]]\nid='one/source#high'\nprovider='one'\ncontext_window=8192\nmax_output=256\n");
+    let created = import_with_route(&lab, &literal, "one/source#high", true, false);
+    assert!(created.status.success(), "{created:?}");
+    let receipt: Value = serde_json::from_slice(&created.stdout).unwrap();
+    assert_eq!(receipt["model_id"], "one/source#high");
+}
+
+#[test]
+fn import_retries_compare_the_effective_literal_route_and_leave_archives_alone() {
+    let lab = import_profile();
+    let import = |model, key| {
+        let output = import_with_route(&lab, IMPORT_ROUTES, model, key, false);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let skipped = json!({"skipped":true});
+    assert_eq!(import("source", false)["model_id"], "current");
+    assert_eq!(import("source", false), skipped);
+    // A qualified CLI selector in imported data isn't a literal local ID.
+    assert_eq!(import("one/source", true), skipped);
+    let selected = import("source", true);
+    assert_eq!(selected["model_id"], "source");
+    assert_eq!(import("source", true), skipped);
+    assert_eq!(import("source", false), skipped);
+    let id = Uuid::parse_str(selected["session_id"].as_str().unwrap()).unwrap();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    db.set_session_archived(id, true).unwrap();
+    let before = db.get_session(id).unwrap();
+    let history = db.load_messages(id).unwrap();
+    let next = import("source", true);
+    assert_eq!(next["model_id"], "source");
+    assert_ne!(next["session_id"], selected["session_id"]);
+    assert_eq!(import("source", true), skipped);
+    assert_eq!(db.list_sessions().unwrap().len(), 3);
+    assert_eq!(db.get_session(id).unwrap(), before);
+    assert_eq!(db.load_messages(id).unwrap(), history);
+    assert_eq!(db.session_archives().unwrap().get(&id), Some(&true));
+}
+
 fn import_profile() -> Lab {
     let lab = Lab::new();
     std::fs::remove_file(&lab.paths.project_config).unwrap();
