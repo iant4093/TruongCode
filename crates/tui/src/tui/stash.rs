@@ -419,6 +419,9 @@ impl AppState {
         self.composer.marks = draft.marks;
         self.pending_files = draft.files;
         self.suppress_repeat = true;
+        // Some terminals encode a held key as several independent presses.
+        // Drain typeahead before the restored text and files can be sent.
+        self.picker_barrier = true;
     }
 
     pub(in crate::tui) fn delete_stashed(&mut self) {

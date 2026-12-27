@@ -486,6 +486,8 @@ async fn native_paste_never_launders_a_command_via_undo_stash_or_a_fresh_enter()
         assert!(host.state.composer.is_empty());
         host.state.restore_stash(0);
         assert!(host.state.composer.clipboard_command());
+        reveal(&mut host);
+        assert!(!host.state.picker_barrier);
         assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
         assert_eq!(host.state.composer.text(), command);
         let draft = host.state.composer.take_accepted_steer(command.to_owned());

@@ -70,7 +70,7 @@ impl Host {
         if action == Action::Copy {
             self.state
                 .copy_saved(entries.first().ok_or(store::STALE)?)?;
-            self.state.picker_barrier |= panel.filter.active();
+            self.state.picker_barrier = true;
             return Ok(());
         }
         panel.disarm();

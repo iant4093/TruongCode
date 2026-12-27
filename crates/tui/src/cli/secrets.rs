@@ -33,7 +33,7 @@ use opencode_integrations::env_secrets::{
     validate_env_secret_name, EnvSecretScope, EnvSecretStore, MAX_ENV_SECRET_VALUE_BYTES,
 };
 
-use crate::cli::{read_secret_input, CliError, ListArgs, SecretsArgs, SecretsCommand};
+use crate::cli::{read_masked_input, CliError, ListArgs, SecretsArgs, SecretsCommand};
 use crate::runtime::{self, EXIT_SUCCESS};
 
 /// One metadata row of `secrets list` (`--json` and the human table). Never
@@ -188,9 +188,10 @@ fn read_secret_value(name: &str, scope: EnvSecretScope) -> Result<String, CliErr
     let stdin = io::stdin();
     if stdin.is_terminal() {
         let prompt = format!("Value for {name} ({scope} scope, input hidden): ");
-        let value = read_secret_input(Some(&prompt)).map_err(|error| {
-            CliError::Message(format!("could not read the secret value: {error}"))
-        })?;
+        let value =
+            read_masked_input(Some(&prompt), MAX_ENV_SECRET_VALUE_BYTES).map_err(|error| {
+                CliError::Message(format!("could not read the secret value: {error}"))
+            })?;
         eprintln!();
         return Ok(value);
     }

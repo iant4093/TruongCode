@@ -11,6 +11,7 @@ import { AlertTriangle, ChevronRight, CircleCheck, CircleSlash, CircleX, FileTex
 import { timelineTargets, type PatchChange, type TimelineTargets } from '../lib/toolChange';
 import { processFailed } from '../lib/toolOutcome';
 import { readRequestLabel } from '../lib/toolRead';
+import { patchCallSummary } from '../lib/toolPatchSummary';
 import { fileTargetLabel, type FileNavigation } from '../lib/fileNavigation';
 import { useTimelineDisclosure, type DisclosureControls } from '../lib/timelineDisclosure';
 import { CANCELLED_TOOL_OUTCOME, UNKNOWN_TOOL_OUTCOME, visibleToolRows, type TurnView, type ToolStepView } from '../lib/ledger';
@@ -104,8 +105,8 @@ export function ToolTimeline({
   const open = choice.open ?? (automatic || placement === 'separate' || placement === 'expanded');
   const latest = newestDiffTool(rows);
   const targets = useMemo(() => {
-    const result = new Map<ToolStepView, TimelineTargets>();
-    if (!navigation?.sessionId || (!open && !latest)) return result;
+    const result = new Map<ToolStepView, TimelineTargets & { patch?: ReturnType<typeof patchCallSummary> }>();
+    if (!open && !latest) return result;
     const seen = new Set<string>();
     const repeated = new Set<string>();
     for (const tool of allTools) {
@@ -115,8 +116,13 @@ export function ToolTimeline({
     // A collapsed group exposes only the source of the selected diff.
     // Never substitute an earlier file if that change is unavailable.
     for (const tool of open ? tools : latest ? [latest] : []) {
-      if (!tool.callId || repeated.has(tool.callId)) continue;
-      result.set(tool, timelineTargets(tool, navigation.workspace));
+      const workspace = navigation?.sessionId && tool.callId && !repeated.has(tool.callId)
+        ? navigation.workspace : undefined;
+      // An ambiguous row or inactive transcript gets a generic patch
+      // label. Never fall back to showing its unverified arguments.
+      const patch = open ? patchCallSummary(tool, navigation?.showReadRequests ? workspace : undefined) : undefined;
+      if (workspace) result.set(tool, { ...timelineTargets(tool, workspace), patch });
+      else if (patch) result.set(tool, { patch });
     }
     return result;
   }, [open, tools, allTools, latest, navigation]);
@@ -203,9 +209,9 @@ export function ToolTimeline({
       {open && (
         <ol id={listId} className="tool-steps">
           {rows.map((tool) => {
-            const { file, change, choices } = targets.get(tool) ?? {};
-            const request = navigation?.showReadRequests && file
-              ? readRequestLabel(tool, navigation.workspace, file) : undefined;
+            const { file, change, choices, patch } = targets.get(tool) ?? {};
+            const request = patch ?? (navigation?.showReadRequests && file
+              ? readRequestLabel(tool, navigation.workspace, file) : undefined);
             const callSummary = request?.label ?? summarizeToolCall(tool.name, tool.arguments);
             const selected = selectedTool ? selectedTool === tool : selectedCallId === tool.callId;
             const cancelled = tool.status === 'cancelled';
@@ -258,7 +264,7 @@ export function ToolTimeline({
                         Agent running
                       </span>
                     ) : <span className="tool-name">{tool.name}</span>}
-                    {request ? (
+                    {request?.fields ? (
                       <span className="tool-summary tool-read-request row-wrap" title={callSummary}>
                         <bdi className="tool-summary mono" dir="ltr">{request.path}</bdi>
                         <span className="tabular">{request.fields}</span>

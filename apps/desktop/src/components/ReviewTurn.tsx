@@ -1,21 +1,24 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ChevronLeft, ChevronRight, Maximize2, Minimize2 } from 'lucide-react';
 import type { EffectiveKeymap } from '../lib/keymap';
-import { reviewFileKeys, stepReviewFile } from '../lib/reviewKeys';
+import { canStepReview, reviewFileKeys, stepReviewFile, stepReviewHunk } from '../lib/reviewKeys';
+import { hunkPages, type HunkStep } from '../lib/reviewHunks';
+import { ReviewHunkButtons } from './ReviewHunks';
 import { indexTurn, reviewEdit, type SavedReviewTurn } from '../lib/reviewTurn';
 import { getContextMenuRequest } from './ContextMenu';
 import { DiffHunkView } from './DiffView';
 import { ReviewWrap, type ReviewWrapControl } from './ReviewWrap';
 import { ReviewFindBar, ReviewFindButton, useIndexedReviewFind } from './ReviewFindBar';
 
-function Picker({ label, options, value, select }: {
+function Picker({ label, options, value, select, arrows = true }: {
   label: string; options: string[]; value: number; select: (index: number) => void;
+  arrows?: boolean;
 }) {
   const previous = 'Previous ' + label;
   const next = 'Next ' + label;
   return (
     <div className="review-turn-picker">
-      {options.length > 1 && (
+      {arrows && options.length > 1 && (
         <button type="button" className="icon-button" aria-label={previous} title={previous}
           onClick={() => select((value + options.length - 1) % options.length)}>
           <ChevronLeft size={14} aria-hidden />
@@ -25,7 +28,7 @@ function Picker({ label, options, value, select }: {
         value={value} title={options[value]} onChange={event => select(event.currentTarget.selectedIndex)}>
         {options.map((option, index) => <option key={index} value={index}>{option}</option>)}
       </select>
-      {options.length > 1 && (
+      {arrows && options.length > 1 && (
         <button type="button" className="icon-button" aria-label={next} title={next}
           onClick={() => select((value + 1) % options.length)}>
           <ChevronRight size={14} aria-hidden />
@@ -66,14 +69,21 @@ function SavedEdits({ review, workspace, find, keymap, readingKeys, layout }: {
   const edit = file.edits[current.edit];
   const entry = useMemo(() => reviewEdit(edit, workspace), [edit, workspace]);
   const page = entry?.pages[current.page];
+  const hunks = useMemo(() => hunkPages(entry?.pages ?? []), [entry]);
+  const hunk = hunks.indices[current.page] ?? 0;
+  const offset = useRef<{ page: typeof page; left: number } | null>(null);
   const body = layout.pane;
   const target = find.position?.row.file;
   const matching = target && current.file === target.file && current.edit === target.edit && current.page === target.page;
   useLayoutEffect(() => { choose(undefined); }, [review]);
   useLayoutEffect(() => {
+    const restore = offset.current;
+    offset.current = null;
     if (body.current) {
       body.current.scrollTop = 0;
       body.current.scrollLeft = 0;
+      const lines = body.current.querySelector<HTMLElement>('.diff-lines');
+      if (lines && restore && restore.page === page) lines.scrollLeft = restore.left;
     }
   }, [review, edit, page]);
   useLayoutEffect(() => {
@@ -91,6 +101,15 @@ function SavedEdits({ review, workspace, find, keymap, readingKeys, layout }: {
   const marked = current.marked.has(current.file);
   const files = review.files.map(({ path }, index) => (current.marked.has(index) ? '✓ ' : '') + path);
   const canCycle = files.length > 1 && !readingKeys && !find.open;
+  const stepHunk: HunkStep | null = entry && page && hunks.starts.length > 1 && !readingKeys && !find.open
+    ? forward => {
+      if (!canStepReview(body.current) || !review.current() || !edit.current()) return false;
+      const next = hunks.starts[(hunk + hunks.starts.length + (forward ? 1 : -1)) % hunks.starts.length];
+      const left = body.current?.querySelector<HTMLElement>('.diff-lines')?.scrollLeft ?? 0;
+      offset.current = { page: entry.pages[next], left };
+      browse(current.file, current.edit, next);
+      return true;
+    } : null;
   const edits = file.edits.map((row, index) =>
     'Edit ' + (file.edits.length - index) + ' of ' + file.edits.length + (index === 0 ? ' · latest' : '') +
     ' · ' + row.kind);
@@ -109,6 +128,7 @@ function SavedEdits({ review, workspace, find, keymap, readingKeys, layout }: {
           Reviewed
         </label>
         <span role="status" className="muted tabular">{current.marked.size} of {files.length} reviewed</span>
+        {page && <ReviewHunkButtons step={stepHunk} count={hunks.starts.length} index={hunk} partial={review.partial} />}
         {page && <ReviewWrap layout={layout} />}
       </div>
       <Picker label="file" options={files} value={current.file} select={index => {
@@ -118,6 +138,7 @@ function SavedEdits({ review, workspace, find, keymap, readingKeys, layout }: {
         if (file.edits[index]) browse(current.file, index);
       }} />}
       {entry && entry.pages.length > 1 && <Picker label="hunk page" options={entry.pages.map(row => row.label)}
+        arrows={hunks.starts.length !== entry.pages.length}
         value={current.page} select={index => {
           if (entry.pages[index]) browse(current.file, current.edit, index);
         }} />}
@@ -128,6 +149,7 @@ function SavedEdits({ review, workspace, find, keymap, readingKeys, layout }: {
     <div className="review-turn-body" tabIndex={0} role="region" ref={body}
       aria-label={'Recorded changes to ' + file.path} {...(canCycle && reviewFileKeys)}
       onKeyDown={event => {
+        if (stepReviewHunk(event, body.current, keymap, stepHunk)) return;
         if (canCycle && review.current()) stepReviewFile(event, body.current, keymap,
           forward => browse((current.file + files.length + (forward ? 1 : -1)) % files.length));
       }}>

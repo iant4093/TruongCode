@@ -112,6 +112,7 @@ actions! {
     DebugPanel => ("app.debug","Debug panel","none"),
     Console => ("app.console","Debug console","none"),
     ClearPrompt => ("prompt.clear","Clear prompt","none"),
+    QueuePrompt => ("prompt.queue","Queue prompt during a turn","<leader>return"),
     StashPrompt => ("prompt.stash","Stash prompt","f9"),
     RestorePrompt => ("prompt.stash.pop","Restore latest stashed prompt","shift+f9"),
     StashList => ("prompt.stash.list","Browse drafts","f10,shift+f10"),
@@ -215,6 +216,7 @@ impl Action {
             "session.toggle.thinking" => "session.thinking.toggle",
             "prompt_stash" => "prompt.stash",
             "input_clear" => "prompt.clear",
+            "prompt_queue" => "prompt.queue",
             "prompt_stash_pop" => "prompt.stash.pop",
             "prompt_stash_list" => "prompt.stash.list",
             other => other,
@@ -320,6 +322,10 @@ impl Keymap {
     pub(super) fn editor_key(&self, key: KeyEvent, leader: bool) -> bool {
         self.bound(Stroke::pressed(key, leader))
             .is_some_and(Action::editor)
+    }
+
+    pub(super) fn queue_binding(&self, key: KeyEvent, leader: bool) -> bool {
+        !self.0.is_empty() && self.bound(Stroke::pressed(key, leader)) == Some(Action::QueuePrompt)
     }
 
     /// A local filter may reuse an explicit editing binding, but may

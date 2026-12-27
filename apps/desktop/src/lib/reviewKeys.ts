@@ -1,6 +1,40 @@
 import type { KeyboardEvent } from 'react';
 import { getContextMenuRequest } from '../components/ContextMenu';
 import { resolveKeymapAction, type EffectiveKeymap } from './keymap';
+import type { HunkStep } from './reviewHunks';
+
+export function canStepReview(pane: HTMLElement | null) {
+  if (!pane?.isConnected || pane.ownerDocument.hidden || pane.isContentEditable ||
+      pane.closest('[hidden], [inert], [aria-hidden="true"]') || getContextMenuRequest() ||
+      pane.ownerDocument.querySelector('[aria-modal="true"], dialog[open]')) return false;
+  const selection = pane.ownerDocument.getSelection();
+  return !selection || selection.isCollapsed;
+}
+
+function ownsKey(event: KeyboardEvent<HTMLElement>, pane: HTMLElement, keymap?: EffectiveKeymap) {
+  return event.target === pane && pane.ownerDocument.activeElement === pane &&
+    !event.defaultPrevented && !event.altKey && !event.ctrlKey && !event.metaKey &&
+    !event.nativeEvent.isComposing && event.keyCode !== 229 && !event.getModifierState?.('AltGraph') &&
+    !event.nativeEvent.getModifierState?.('OS') && !event.nativeEvent.getModifierState?.('Super') &&
+    !event.nativeEvent.getModifierState?.('Hyper') && canStepReview(pane) &&
+    !(keymap && resolveKeymapAction(event, keymap));
+}
+
+/** Shifted bracket keys can produce braces on US layouts. Never claim a
+ * bare brace on a different keyboard or another control's keypress. */
+export function stepReviewHunk(
+  event: KeyboardEvent<HTMLElement>,
+  pane: HTMLElement | null,
+  keymap: EffectiveKeymap | undefined,
+  step: HunkStep | null,
+): boolean {
+  if (!step || !event.shiftKey || event.repeat || !pane) return false;
+  const right = event.key === ']' || event.key === '}';
+  if ((!right && event.key !== '[' && event.key !== '{') || !ownsKey(event, pane, keymap) || !step(right)) return false;
+  event.preventDefault();
+  event.stopPropagation();
+  return true;
+}
 
 export const reviewFileKeys = {
   'aria-keyshortcuts': 'ArrowLeft ArrowRight [ ]',
@@ -33,16 +67,7 @@ export function stepReviewFile(
 ): boolean {
   const bracket = event.key === '[' || event.key === ']';
   if (!bracket && event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return false;
-  if (!pane || event.target !== pane || !pane.isConnected || pane.ownerDocument.activeElement !== pane ||
-      event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
-      event.nativeEvent.isComposing || event.keyCode === 229 || event.getModifierState?.('AltGraph') ||
-      (bracket && event.repeat) || event.nativeEvent.getModifierState?.('OS') ||
-      event.nativeEvent.getModifierState?.('Super') || event.nativeEvent.getModifierState?.('Hyper') ||
-      pane.ownerDocument.hidden || pane.isContentEditable || pane.closest('[hidden], [inert], [aria-hidden="true"]') ||
-      getContextMenuRequest() || pane.ownerDocument.querySelector('[aria-modal="true"], dialog[open]') ||
-      (keymap && resolveKeymapAction(event, keymap))) return false;
-  const selection = pane.ownerDocument.getSelection();
-  if (selection && !selection.isCollapsed) return false;
+  if (!pane || event.shiftKey || (bracket && event.repeat) || !ownsKey(event, pane, keymap)) return false;
   if (!bracket && horizontallyScrollable(pane)) return false;
   // Brackets are literal previous/next commands. Only physical arrows
   // follow the reading direction of the pane.

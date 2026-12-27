@@ -40,6 +40,8 @@ pub(super) struct PromptImages {
     pub(super) pending: Option<(Uuid, usize)>,
     pub(super) next: usize,
     pub(super) ready: Vec<(usize, Arc<Thumbnail>)>,
+    /// Staged index and actual visible image cells for the most recent draw.
+    pub(super) drawn: Vec<(usize, ratatui::layout::Rect)>,
 }
 
 impl std::fmt::Debug for PromptImages {
@@ -59,6 +61,7 @@ impl PromptImages {
             pending: None,
             next: 0,
             ready: Vec::new(),
+            drawn: Vec::new(),
         }
     }
 
@@ -130,9 +133,28 @@ pub(super) fn decode_image(
     raster(mime, &bytes, detail)
 }
 
+/// A staged still can open directly from the cached prompt. Retain up
+/// to one MiB per image when the user opts into Kitty rendering.
+pub(super) fn decode_staged(mime: &str, encoded: &str) -> Option<Thumbnail> {
+    if encoded.len() > MAX_ENCODED {
+        return None;
+    }
+    let bytes = decode_base64(encoded).ok()?;
+    raster_size(mime, &bytes, None, true)
+}
+
 /// Already authorized local bytes. A thumbnail is always bounded and
 /// animations contribute only their first frame.
 pub(super) fn raster(mime: &str, bytes: &[u8], detail: Option<blake3::Hash>) -> Option<Thumbnail> {
+    raster_size(mime, bytes, detail, false)
+}
+
+fn raster_size(
+    mime: &str,
+    bytes: &[u8],
+    detail: Option<blake3::Hash>,
+    staged: bool,
+) -> Option<Thumbnail> {
     let format = match mime {
         "image/png" => ImageFormat::Png,
         "image/jpeg" => ImageFormat::Jpeg,
@@ -164,6 +186,12 @@ pub(super) fn raster(mime: &str, bytes: &[u8], detail: Option<blake3::Hash>) -> 
         original: (width, height),
         pixels: if detail.is_some() {
             image.into_rgba8()
+        } else if staged && still.is_some() {
+            if width > 512 || height > 512 {
+                image.thumbnail(512, 512).into_rgba8()
+            } else {
+                image.into_rgba8()
+            }
         } else {
             fit(image)
         },

@@ -30,9 +30,9 @@ const jump = (index: number): InspectorDiffJump => ({
   scope: 'primary', token: Symbol(), anchor: new WeakRef(anchor),
   edit: { tool, path: paths[index], current: () => true, kind: 'modified', additions: 1, deletions: 1 },
 });
-function render(diffJump?: InspectorDiffJump, step = tool, scope = 'primary', open = true) {
+function render(diffJump?: InspectorDiffJump, step = tool, scope = 'primary', open = true, showReadRequests = false) {
   act(() => root.render(createElement(Inspector, {
-    tool: step, diffJump, open, todos: [], warnings: [], diagnostics: {},
+    tool: step, diffJump, open, showReadRequests, todos: [], warnings: [], diagnostics: {},
     textActions: { scope, workspace: '/project', current: owner => available && step === owner,
       keymap: effectiveKeymap({}, false), find: { current: null } },
   })));
@@ -71,6 +71,19 @@ afterEach(() => {
   document.documentElement.style.removeProperty('--ui-zoom');
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it('withdraws patch subtitles on owner or receipt loss instead of reusing suggested argument paths', () => {
+  const summary = () => get('.inspector-target');
+  const step = { ...tool, arguments: { patch: diff.replace('read me.md', 'other.rs') } };
+  render(undefined, step, 'primary', true, true);
+  expect(summary().textContent).toBe('read me.md +2 more · 3 updated');
+  expect(summary().title).toBe(summary().textContent);
+  render(undefined, step, 'child');
+  expect(summary().textContent).toBe('patch');
+  render(undefined, { ...step, diff: null }, 'primary', true, true);
+  expect(summary().textContent).toBe('patch');
+  expect(document.activeElement).toBe(anchor);
 });
 
 it('reveals the exact heading on a cold open and forces Diff again for the same operation without replaying a consumed jump', () => {

@@ -91,6 +91,21 @@ impl Layout {
         Size::new(self.x.visible as u16, self.y.visible.div_ceil(2) as u16)
     }
 
+    /// Include only source pixels intersecting the viewport. Round the
+    /// far edge outwards so a zoom into one pixel is never empty.
+    pub(in crate::tui) fn crop(&self) -> ratatui::layout::Rect {
+        let bounds = |axis: Axis, source: u32| {
+            let start = axis.sample(0, source);
+            let end = (u64::from(axis.start + axis.visible) * u64::from(source))
+                .div_ceil(u64::from(axis.scaled)) as u32;
+            (start as u16, (end - start) as u16)
+        };
+        // The admitted raster's dimensions are capped at 4096.
+        let (x, width) = bounds(self.x, self.source.0);
+        let (y, height) = bounds(self.y, self.source.1);
+        ratatui::layout::Rect::new(x, y, width, height)
+    }
+
     pub(in crate::tui) fn pixel(&self, x: u16, y: u32) -> Option<(u32, u32)> {
         let x = u32::from(x);
         (x < self.x.visible && y < self.y.visible).then(|| {

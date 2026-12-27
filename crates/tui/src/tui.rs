@@ -185,6 +185,8 @@ pub struct TuiOptions {
     pub(crate) mini_splash: bool,
     /// Show settled assistant answers without intermediate model steps.
     pub(crate) mini_quiet: bool,
+    /// Explicit launch choice, never inferred from a project or a stored preference.
+    pub(crate) kitty_graphics: bool,
     pub(crate) colors: theme::colors::LaunchColors,
     /// Root --auto is launch-local and is cleared when leaving this workspace.
     pub(crate) auto_approve: bool,
@@ -207,6 +209,7 @@ impl TuiOptions {
             mini_scrollback: false,
             mini_splash: false,
             mini_quiet: false,
+            kitty_graphics: false,
             colors: theme::colors::LaunchColors::detect(),
             auto_approve: false,
             paths: None,

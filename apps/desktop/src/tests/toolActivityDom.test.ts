@@ -38,6 +38,41 @@ function tool(name: string, startedAt: number | null, overrides: Partial<ToolSte
 function render(tools: ToolStepView[]) {
   act(() => root.render(createElement(ToolTimeline, { tools, selectedCallId: null, onSelectTool: vi.fn() })));
 }
+
+it('changes request tense only from a complete native patch and never labels ambiguous or hidden rows', () => {
+  const open = vi.fn();
+  const onSelectTool = vi.fn();
+  const request = tool('apply_patch', start, {
+    arguments: { patchText: '*** Begin Patch\n*** Update File: a.rs\n@@\n-old\n+++ literal source\n*** End Patch' },
+  });
+  const selected = () => container.querySelector<HTMLElement>('.tool-step-main .tool-summary')!;
+  function show(step: ToolStepView, allowed = true, duplicate = false) {
+    act(() => root.render(createElement(ToolTimeline, {
+      tools: [step], allTools: duplicate ? [step, { ...step, messageId: 'other' }] : [step],
+      selectedCallId: null, placement: 'expanded', onSelectTool,
+      navigation: { open, workspace: '/project', sessionId: 'session', showReadRequests: allowed },
+    })));
+  }
+  show(request);
+  expect(selected().textContent).toBe('Requested update · a.rs');
+  expect(selected().title).not.toContain('literal source');
+  expect(container.querySelector('.tool-open-file')).toBeNull();
+  const complete = { ...request, status: 'completed' as const,
+    diff: '--- a/src/old.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-removed\n' +
+      '--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1 @@\n+++ literal source\n' };
+  show(complete);
+  expect(selected().title).toBe('src/old.rs +1 more · 1 added, 1 deleted');
+  expect(selected().textContent).toBe(selected().title);
+  act(() => selected().click());
+  expect(onSelectTool).toHaveBeenCalledExactlyOnceWith(complete.callId, complete);
+  show(complete, false);
+  expect(selected().textContent).toBe('patch');
+  show(complete, true, true);
+  expect(selected().textContent).toBe('patch');
+  show({ ...request, status: 'completed', changeChecked: true, diff: null });
+  expect(selected().title).toBe('patch');
+  expect(open).not.toHaveBeenCalled();
+});
 const toggle = () => act(() => container.querySelector<HTMLButtonElement>('.tool-summary-toggle')!.click());
 const durations = () => [...container.querySelectorAll('.tool-duration')].map((el) => el.textContent);
 const advance = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });

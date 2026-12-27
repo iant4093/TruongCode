@@ -60,6 +60,86 @@ fn clear_prompt_and_restore_keep_files_in_memory_in_both_layouts() {
 }
 
 #[test]
+fn restore_needs_a_painted_frame_on_shortcuts_and_unfiltered_pickers() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let cmd = Pty::fixture_command(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        fs::write(
+            paths.data_dir.join("tui-keys.json"),
+            r#"{"input_clear":"f5","prompt.stash.pop":"f6"}"#,
+        )
+        .unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(session).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+
+        // The next key arrives in the very same terminal packet as the pop.
+        term.send(b"privateDraft\x1b[15~");
+        screen.check(&mut term, &["F6 to restore"], &["privateDraft"]);
+        term.send(b"\x1b[17~\r");
+        screen.wait(&mut term, &["privateDraft"]);
+        term.send(b"_shortcut");
+        screen.wait(&mut term, &["privateDraft_shortcut"]);
+        term.send(b"\x1b[20~\x10stash pop");
+        screen.wait(&mut term, &["Restore latest stashed prompt"]);
+        term.send(b"\r\r");
+        screen.check(
+            &mut term,
+            &["privateDraft_shortcut"],
+            &["Restore latest stashed prompt"],
+        );
+        term.send(b"_palette");
+        screen.wait(&mut term, &["privateDraft_shortcut_palette"]);
+        term.send(b"\x1b[20~\x1b[21~");
+        screen.wait(&mut term, &["Memory", "privateDraft_shortcut_palette"]);
+        term.send(b"s");
+        screen.wait(&mut term, &["Y Save copy"]);
+        term.send(b"y");
+        screen.wait(
+            &mut term,
+            &[
+                "Saved drafts",
+                "F5 Refresh",
+                "privateDraft_shortcut_palette",
+            ],
+        );
+        term.send(b"\r\r");
+        screen.check(
+            &mut term,
+            &["privateDraft_shortcut_palette"],
+            &["F5 Refresh"],
+        );
+        term.send(b"_saved");
+        screen.wait(&mut term, &["privateDraft_shortcut_palette_saved"]);
+
+        // Re-stashing the new text leaves the original memory entry intact.
+        term.send(b"\x1b[20~\x1b[21~");
+        screen.wait(
+            &mut term,
+            &["Memory", "privateDraft_shortcut_palette_saved"],
+        );
+        term.send(b"\r\r");
+        screen.check(
+            &mut term,
+            &["privateDraft_shortcut_palette_saved"],
+            &["Tab Saved drafts"],
+        );
+        term.send(b"_memory");
+        screen.wait(&mut term, &["privateDraft_shortcut_palette_saved_memory"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(session).unwrap(), before);
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("privateDraft") && !primary.contains("Y Save copy"));
+    }
+}
+
+#[test]
 fn reviewed_paste_after_instructions_keeps_the_prompt_and_stages_only_the_file() {
     for mode in ["mini", "tui"] {
         let root = tempfile::tempdir().unwrap();

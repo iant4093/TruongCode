@@ -28,6 +28,11 @@ pub struct InteractiveArgs {
         conflicts_with = "color"
     )]
     pub mono: bool,
+    /// Use Kitty graphics for staged still images in a private Kitty terminal.
+    /// Follows Image previews for prompt thumbnails. Falls back to text cells
+    /// in monochrome, scrollback mode and terminal multiplexers.
+    #[arg(long)]
+    pub kitty_graphics: bool,
     /// Override saved terminal colors. Auto follows NO_COLOR. Bare --color forces Copper Tide.
     #[arg(long, value_enum, num_args=0..=1, require_equals=true, default_missing_value="always", value_name="WHEN")]
     pub color: Option<tui::theme::ColorMode>,
@@ -253,6 +258,8 @@ async fn launch_with_layout(
         options.mini_scrollback = layout.scrollback;
         options.mini_splash = layout.scrollback && layout.splash;
     }
+    options.kitty_graphics =
+        args.kitty_graphics && !options.mini_scrollback && tui::terminal::graphics::supported();
     options.auto_approve = auto;
     let mut runtime_options = options.runtime_options();
     if let Some(repository) = repository {

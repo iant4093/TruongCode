@@ -194,6 +194,16 @@ impl Host {
         source: Payload,
         detail: Option<blake3::Hash>,
     ) {
+        let staged = self.options.kitty_graphics
+            && !self.options.mini_scrollback
+            && !self.state.monochrome()
+            && matches!(source, Payload::Resident(_))
+            && (self
+                .state
+                .prompt_images
+                .as_ref()
+                .is_some_and(|batch| batch.pending.is_some_and(|(id, _)| id == selection))
+                || matches!(&self.state.overlay,Overlay::Media(menu) if menu.session==session && menu.selection==selection && menu.item().is_some_and(|row|matches!(row.source,Source::Staged(_)))));
         let sender = self.bg_tx.clone();
         let repo = self.runtime.repository.clone();
         let parent = self.state.worker_parent;
@@ -203,6 +213,7 @@ impl Host {
                 let _permit = permit;
                 let decode = |bytes: &str| match detail {
                     Some(_) => thumbnail::decode_image(mime, bytes, detail),
+                    None if staged => thumbnail::decode_staged(mime, bytes),
                     None => thumbnail::decode(mime, bytes),
                 };
                 match source {

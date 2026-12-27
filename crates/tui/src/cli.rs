@@ -120,6 +120,7 @@ mod auth_backup;
 mod auth_picker;
 pub mod committed;
 pub mod config;
+mod confirm;
 mod context;
 pub mod debug;
 mod discovery;
@@ -132,6 +133,8 @@ pub(crate) mod highlights;
 mod interactive;
 mod logging;
 pub use logging::LogLevel;
+mod masked;
+use masked::read_masked_input;
 mod opencode_json;
 use opencode_json::RunStage;
 mod output_schema;
@@ -564,13 +567,14 @@ pub struct ExportArgs {
 /// `opencode-rs import <file> [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ImportArgs {
-    /// Path to a `.json` session export (relative to the current directory or absolute).
+    /// Path to a TruongCode or current OpenCode session JSON export.
+    /// OpenCode imports include only visible conversation text by default.
     pub file: PathBuf,
     /// Existing workspace to import into. The input file remains relative to the invoking directory.
     #[arg(long, value_parser = interactive::directory, value_name = "PATH")]
     pub directory: Option<PathBuf>,
-    /// Import visible conversation text from a local OpenCode export.
-    /// Excludes files by default. Tools, reasoning and settings are always omitted.
+    /// Read an OpenCode export, including legacy formats. Required with --include-media.
+    /// Tools, reasoning and settings are always omitted from OpenCode imports.
     #[arg(long)]
     pub from_opencode: bool,
     /// Include embedded user images, PDFs and recordings. Links are never opened.
@@ -2499,6 +2503,10 @@ async fn sessions_command(
         let normalized = search::normalize_query(query);
         let offset = args.search_offset.unwrap_or_default();
         let match_offset = args.match_offset.unwrap_or_default();
+        // Check complete borrowed fields before shortening a preview. Keep
+        // machine output and redirected tables independent of local credentials.
+        let check = (terminal && !args.json).then(|| session_pager::row_check(&paths));
+        let preview_allowed = check.as_ref().map(|f| f as &dyn Fn(&str) -> bool);
         let page = search::search_sessions_scoped(
             &repository,
             &sessions,
@@ -2508,6 +2516,7 @@ async fn sessions_command(
                 archived: archive,
                 range,
                 sort: args.sort.unwrap_or(SessionSort::Relevance),
+                preview_allowed,
                 offset,
                 match_offset,
             },
@@ -2532,8 +2541,7 @@ async fn sessions_command(
             if offset > 0 || page.next_offset.is_some() || page.budget_exhausted {
                 return print_listing(|out| writeln!(out, "No matches in this search batch."));
             }
-            if terminal {
-                let allowed = session_pager::row_check(&paths);
+            if let Some(allowed) = preview_allowed {
                 if !allowed(query) || !allowed(&normalized) {
                     return print_listing(|out| writeln!(out, "No sessions matched this search."));
                 }
@@ -2547,11 +2555,7 @@ async fn sessions_command(
             });
         }
         let paged = session_pager::enabled(&args);
-        let table = format_search_hits(
-            &page.hits,
-            args.full,
-            (terminal && !paged).then_some(&paths),
-        );
+        let table = format_search_hits(&page.hits, args.full, preview_allowed);
         if paged {
             drop(repository);
             return session_pager::show(&paths, table.lines().map(str::to_owned));
@@ -2698,13 +2702,11 @@ fn format_sessions_table(
 fn format_search_hits(
     hits: &[search::SessionSearchHit],
     full: bool,
-    protected: Option<&ConfigPaths>,
+    check: Option<&dyn Fn(&str) -> bool>,
 ) -> String {
-    let check = protected.map(session_pager::row_check);
-    let allowed = |text: &str| check.as_ref().is_none_or(|safe| safe(text));
     let mut output = String::new();
     let mut line = |text: String| {
-        if allowed(&text) {
+        if check.is_none_or(|safe| safe(&text)) {
             output.push_str(&display::label(&text));
         } else {
             output.push_str(session_pager::PRIVATE_ROW);
@@ -2737,9 +2739,7 @@ fn format_search_hits(
             hit.session.workspace_path,
         ));
         for snippet in &hit.snippets {
-            // A clipped title snippet may no longer contain the full protected
-            // value. Check the source before publishing even a partial title.
-            if snippet.source == search::SearchSource::Title && !allowed(title) {
+            if snippet.text.is_empty() {
                 line(session_pager::PRIVATE_ROW.to_owned());
             } else {
                 line(format!("  [{}] {}", snippet.source.as_str(), snippet.text));
@@ -3229,7 +3229,8 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
     // Validate the file before opening SQLite or loading any other state, so a
     // bad import is a pure read error and never leaves a database row behind.
     let json = transfer::read_import_file(&args.file)?;
-    let input = transfer::parse_input(&json, args.from_opencode, args.include_media)?;
+    let (input, from_opencode) =
+        transfer::parse_input(&json, args.from_opencode, args.include_media)?;
     let paths = runtime::config_paths(&workspace_root)?;
     let loaded = ConfigLoader::new(paths).load()?;
     let repository = SqliteRepository::open(runtime::database_path(&loaded.paths))?;
@@ -3260,7 +3261,7 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
         let payload = ImportJson {
             skipped: args.skip_existing.then_some(false),
             warning,
-            source: args.from_opencode.then_some(if args.include_media {
+            source: from_opencode.then_some(if args.include_media {
                 "opencode_media"
             } else {
                 "opencode_text"
@@ -3280,7 +3281,7 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
         }
         let note = if args.include_media {
             "Imported visible OpenCode text and any embedded user images, PDFs and recordings. Links, tools, reasoning and settings were omitted.\n"
-        } else if args.from_opencode {
+        } else if from_opencode {
             "Imported visible OpenCode conversation text only. Files, tools, reasoning and settings were omitted.\n"
         } else {
             ""
@@ -3872,75 +3873,6 @@ async fn auth_set(
 /// Draw the prompt after disabling echo. Restore the original terminal on exit.
 fn read_secret_input(prompt: Option<&str>) -> io::Result<String> {
     read_masked_input(prompt, usize::MAX)
-}
-
-fn read_masked_input(prompt: Option<&str>, max_bytes: usize) -> io::Result<String> {
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-
-    tui::terminal::Prompt::run(
-        || Ok(()),
-        |input| {
-            // A fast paste after the visible prompt must never reach an echoing tty.
-            if let Some(prompt) = prompt {
-                write!(io::stderr(), "{prompt}")?;
-                io::stderr().flush()?;
-            }
-            let mut value = String::new();
-            let mut too_long = false;
-            loop {
-                match input.read()? {
-                    Event::Key(KeyEvent {
-                        code: KeyCode::Enter,
-                        kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                        ..
-                    }) => break,
-                    Event::Key(KeyEvent {
-                        code: KeyCode::Char(character),
-                        kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                        modifiers,
-                        ..
-                    }) => {
-                        if modifiers.contains(KeyModifiers::CONTROL) {
-                            if character == 'c' || character == 'd' {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::Interrupted,
-                                    "Secret entry cancelled",
-                                ));
-                            }
-                        } else if value.len().saturating_add(character.len_utf8()) > max_bytes {
-                            // Drain through Enter so a long paste cannot become the next input.
-                            too_long = true;
-                        } else {
-                            value.push(character);
-                        }
-                    }
-                    Event::Key(KeyEvent {
-                        code: KeyCode::Backspace,
-                        kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                        ..
-                    }) => {
-                        value.pop();
-                    }
-                    Event::Key(KeyEvent {
-                        code: KeyCode::Esc, ..
-                    }) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "Secret entry cancelled",
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            if too_long {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Input was too long.",
-                ));
-            }
-            Ok(value)
-        },
-    )
 }
 
 #[cfg(test)]

@@ -818,6 +818,79 @@ fn workspace_reload_key_reuses_idle_checks_and_releases_the_old_leader_binding()
 }
 
 #[test]
+fn custom_queue_chords_obey_help_replacement_and_protected_draft_guards() {
+    let profile = r#"{"leader":"f11","prompt.queue":"f5,<leader>j"}"#;
+    let mut s = state(profile);
+    s.busy = true;
+    let owner = s.session_id.unwrap();
+    s.followups.begin(owner, 7, false);
+    assert!(!s.keymap.retain_help("Ctrl+X Enter"));
+    assert_eq!(s.key_hint("prompt.queue", "Ctrl+X Enter"), "F5 / F11 J");
+    assert!(s
+        .keymap
+        .rows(s.view, false)
+        .contains(&("F5 / F11 J".into(), "Queue prompt during a turn")));
+    assert_eq!(s.key_hint("session.queued_prompts", "Ctrl+X Q"), "F11 Q");
+    let disabled = state(r#"{"prompt_queue":"none"}"#);
+    assert!(disabled.key_hint("prompt.queue", "Ctrl+X Enter").is_empty());
+    assert!(!disabled.keymap.retain_help("Ctrl+X Enter"));
+    for draft in ["", "    ", "/compact ", "/new", " /agent test"] {
+        s.composer.set_text(draft);
+        assert!(press(&mut s, KeyCode::F(5), NONE).is_empty());
+        assert_eq!(s.composer.text(), draft);
+    }
+    let text = "waiting";
+    s.composer.set_text(text);
+    for guard in ["review", "clipboard", "worker", "cancelling", "idle"] {
+        s.picker_barrier = guard == "review";
+        s.clipboard_barrier = guard == "clipboard";
+        s.worker_parent = (guard == "worker").then(Uuid::new_v4);
+        s.cancelling = guard == "cancelling";
+        s.busy = guard != "idle";
+        assert!(press(&mut s, KeyCode::F(5), NONE).is_empty(), "{guard}");
+        assert!(press(&mut s, KeyCode::F(11), NONE).is_empty());
+        assert!(
+            press(&mut s, KeyCode::Char('j'), NONE).is_empty(),
+            "{guard}"
+        );
+        assert_eq!(s.composer.text(), text);
+    }
+    s.busy = true;
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        let key = KeyEvent::new_with_kind(KeyCode::F(5), NONE, kind);
+        assert!(s.handle_key(key, Instant::now()).is_empty());
+    }
+    assert!(s.composer.history().is_empty());
+    assert!(s.queued().is_none());
+    let expected = press(&mut s, KeyCode::Char('q'), CTRL);
+    assert!(matches!(&expected[..], [Effect::Queue(_)]));
+    assert_eq!(press(&mut s, KeyCode::F(5), NONE), expected);
+    assert!(press(&mut s, KeyCode::F(11), NONE).is_empty());
+    assert_eq!(press(&mut s, KeyCode::Char('j'), NONE), expected);
+
+    let draft = s.composer.take_accepted_steer(text.into());
+    s.composer.restore_steer(draft, true);
+    assert!(press(&mut s, KeyCode::F(5), NONE).is_empty());
+    assert!(press(&mut s, KeyCode::F(11), NONE).is_empty());
+    assert!(press(&mut s, KeyCode::Char('j'), NONE).is_empty());
+    assert_eq!(s.composer.text(), text);
+
+    let mut s = state(r#"{"prompt.queue":"alt+a"}"#);
+    s.busy = true;
+    s.followups.begin(s.session_id.unwrap(), 9, false);
+    s.composer.set_text("keep ");
+    assert!(s
+        .handle_platform_key(
+            KeyEvent::new(KeyCode::Char('€'), CTRL | Mods::ALT),
+            Instant::now(),
+            true,
+            || panic!("AltGr must stay in the editor")
+        )
+        .is_empty());
+    assert_eq!(s.composer.text(), "keep €");
+}
+
+#[test]
 fn clear_prompt_leaves_altgr_and_priority_inputs_to_their_original_owner() {
     let mut s = state(r#"{"prompt.clear":"alt+a,f6"}"#);
     s.composer.set_text("typing ");
@@ -905,6 +978,60 @@ fn prompt_clear_is_opt_in_keeps_interrupts_and_only_checks_credentials_on_use() 
         vec![Effect::CancelTurn]
     );
     assert_eq!(s.stash_len(), 0);
+}
+
+#[test]
+fn restore_needs_a_painted_frame_before_the_next_submit_or_shortcut() {
+    let draft = "wait for the redraw";
+    for (keys, code, modifiers) in [
+        (r#"{"prompt.stash":"f9"}"#, KeyCode::F(9), Mods::SHIFT),
+        (
+            r#"{"prompt.stash":"f9","prompt.stash.pop":"f6"}"#,
+            KeyCode::F(6),
+            NONE,
+        ),
+    ] {
+        let mut s = state(keys);
+        s.composer.set_text(draft);
+        s.stash_draft();
+        assert!(press(&mut s, code, modifiers).is_empty());
+        assert_eq!(s.composer.text(), draft);
+        for (code, modifiers) in [
+            (KeyCode::Enter, NONE),
+            (KeyCode::F(8), NONE),
+            (KeyCode::Char('s'), CTRL),
+            (KeyCode::Char('q'), CTRL),
+            (KeyCode::Char('n'), CTRL),
+            (KeyCode::F(9), NONE),
+        ] {
+            assert!(press(&mut s, code, modifiers).is_empty(), "{code:?}");
+            assert_eq!(s.composer.text(), draft);
+            assert_eq!(s.stash_len(), 0);
+            assert!(s.composer.history().is_empty());
+        }
+        assert!(s.picker_barrier);
+        assert!(visible_hint_frame(&mut s).contains(draft));
+        assert!(!s.picker_barrier);
+        assert_eq!(
+            press(&mut s, KeyCode::Enter, NONE),
+            vec![Effect::SendPrompt(draft.to_owned())]
+        );
+    }
+    let mut empty = state("{}");
+    assert!(press(&mut empty, KeyCode::F(9), Mods::SHIFT).is_empty());
+    assert!(!empty.picker_barrier);
+    empty.composer.set_text(draft);
+    empty.stash_draft();
+    empty.composer.set_text("newer");
+    assert!(press(&mut empty, KeyCode::F(9), Mods::SHIFT).is_empty());
+    assert!(!empty.picker_barrier);
+    assert_eq!(empty.composer.text(), "newer");
+    assert_eq!(empty.stash_len(), 1);
+    empty.composer.clear();
+    assert!(press(&mut empty, KeyCode::F(9), Mods::SHIFT).is_empty());
+    assert!(press(&mut empty, KeyCode::Enter, NONE).is_empty());
+    assert_eq!(empty.composer.text(), draft);
+    assert!(empty.picker_barrier);
 }
 
 #[test]

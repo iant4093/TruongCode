@@ -886,6 +886,8 @@ async fn recordings_stay_in_order_and_survive_stash_missing_files_and_incompatib
     assert!(!host.state.files_compatible());
     rules(&mut host.state, RecordingInput::AudioVideo);
     assert!(host.state.files_compatible());
+    fork_picker::draw(&mut host, 138, 32);
+    assert!(!host.state.picker_barrier);
     // A catalog-only capability cannot authorize the running endpoint.
     host_key_plain(&mut host, KeyCode::Enter).await;
     assert_eq!(host.state.composer.text(), "Discuss them.");

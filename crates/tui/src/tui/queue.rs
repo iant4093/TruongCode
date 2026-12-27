@@ -56,6 +56,7 @@ pub struct QueueMenu {
     revision: Uuid,
     selection_id: Uuid,
     pub(super) query: String,
+    pub(super) filter_rejected: bool,
     pub(super) matches: Vec<usize>,
     pub(super) selected: usize,
     pub(super) click_wait: bool,
@@ -170,6 +171,9 @@ impl AppState {
                 let Overlay::Queue(menu) = &self.overlay else {
                     return Vec::new();
                 };
+                if menu.click_wait {
+                    return Vec::new();
+                }
                 let Some(row) = menu.selection() else {
                     return Vec::new();
                 };
@@ -216,6 +220,7 @@ impl AppState {
             };
             if menu.review.is_some()
                 || menu.ticket.is_some()
+                || menu.click_wait
                 || menu.session != session
                 || menu.revision != revision
                 || menu.selection_id != selection_id
@@ -264,7 +269,12 @@ impl AppState {
                         return;
                     }
                     if let Some((_, args)) = command.split_once(char::is_whitespace) {
-                        query.extend(args.trim().chars().take(QUERY_CHARS));
+                        let args = args.trim();
+                        if args.chars().nth(QUERY_CHARS).is_some() {
+                            self.push_notice(NoticeKind::Warning, "Use up to 256 characters to search the queue. Your draft was kept.");
+                            return;
+                        }
+                        query.push_str(args);
                     }
                     self.composer.clear();
                     self.close_overlay();
@@ -286,6 +296,7 @@ impl AppState {
                     revision: self.followups.revision(),
                     selection_id: Uuid::new_v4(),
                     query,
+                    filter_rejected: false,
                     matches: Vec::new(),
                     selected: clicked.unwrap_or_default(),
                     click_wait: clicked.is_some(),
@@ -324,6 +335,9 @@ impl AppState {
                     }
                     self.close_overlay();
                     self.composer.restore_queued(&draft, origin);
+                    // Both Ctrl+K and picker restoration can leave an Enter
+                    // or steer key buffered before the draft becomes visible.
+                    self.picker_barrier = true;
                 }
             }
             QueueAction::Remove | QueueAction::Move { .. } => {
@@ -363,23 +377,31 @@ impl AppState {
         let Overlay::Queue(menu) = &mut self.overlay else {
             return;
         };
-        if menu.click_wait {
+        if menu.click_wait || menu.filter_rejected && text.is_some() {
             return;
         }
         menu.reset_selection();
-        if let Some(text) = text {
+        if menu.filter_rejected {
+            // Never retain the rejected text. A deliberate Backspace
+            // reopens the previous filter, with the same fresh-frame
+            // requirement as a row opened from the transcript.
+            menu.filter_rejected = false;
+            menu.click_wait = true;
+        } else if let Some(text) = text {
             if text.len() > QUERY_CHARS * 4
                 || text.chars().any(char::is_control)
                 || menu.query.chars().count() + text.chars().count() > QUERY_CHARS
             {
-                menu.warning = Some("Use a single line of up to 256 characters.");
+                menu.matches.clear();
+                menu.filter_rejected = true;
                 return;
             }
             menu.query.push_str(text);
+            menu.selected = 0;
         } else {
             menu.query.pop();
+            menu.selected = 0;
         }
-        menu.selected = 0;
         if let Some(queue) = self.followups.list(menu.session) {
             menu.filter(queue);
         }
@@ -392,14 +414,16 @@ impl AppState {
         let press = key.kind == KeyEventKind::Press;
         let plain = key.modifiers.is_empty();
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
-        // A click only inspects. Buffered keys must not restore, move,
-        // steer or delete the entry before the requested row is shown.
-        if menu.click_wait {
+        // A rejected query has no target. A clicked or repaired row
+        // must be visible before any buffered shortcut can act on it.
+        if menu.click_wait || menu.filter_rejected {
             if press
                 && ((plain && key.code == KeyCode::Esc)
                     || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))))
             {
                 self.close_queue();
+            } else if menu.filter_rejected && press && plain && key.code == KeyCode::Backspace {
+                self.edit_queue_query(None);
             }
             return Vec::new();
         }

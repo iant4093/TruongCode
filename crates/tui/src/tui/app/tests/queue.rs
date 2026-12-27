@@ -418,6 +418,11 @@ async fn queued_file_skill_collisions_follow_the_row_through_reorder_dispatch_an
     assert_eq!(host.state.composer.text(), text);
     assert!(host.state.context_hint().unwrap().contains("@pair-alpha"));
     ctrl_key(&mut host, 'q').await;
+    assert!(host.state.queued().is_none());
+    assert_eq!(host.state.composer.text(), text);
+    assert!(host.state.context_hint().unwrap().contains("@pair-alpha"));
+    assert!(display(&mut host, 110, 28).contains("@pair-alpha"));
+    ctrl_key(&mut host, 'q').await;
     next_turn(&mut host).await;
     next_turn(&mut host).await;
     assert!(host.state.composer.history_prev());
@@ -477,6 +482,12 @@ async fn review_pauses_drain_reorders_and_restores_without_replacing_edits() {
     assert!(host.state.overlay.is_none() && host.active_job.is_none());
     assert_eq!(waiting(&host), ["second waiting", "first waiting"]);
     assert_eq!(host.state.composer.history(), ["initial request"]);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(host.active_job.is_none() && !host.state.busy);
+    assert_eq!(host.state.composer.text(), "third waiting");
+    assert_eq!(host.state.composer.history(), ["initial request"]);
+    assert_eq!(endpoint.turn_requests().len(), 1);
+    assert!(display(&mut host, 110, 28).contains("third waiting"));
     host_key_plain(&mut host, KeyCode::Enter).await;
     next_turn(&mut host).await;
     assert!(host.active_job.is_none());
@@ -614,6 +625,101 @@ async fn automatic_drain_stops_on_mode_change_or_external_session_edits() {
 }
 
 #[tokio::test]
+async fn queue_filter_rejects_a_long_slash_search_without_truncating_or_consuming_the_prompt() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    prepare_queue_job(&mut host);
+    let word = "海".repeat(256);
+    queue_text(&mut host, "other").await;
+    queue_text(&mut host, &word).await;
+    let long = format!("/queue {word}界");
+    submit_draft(&mut host, &long).await;
+    assert_eq!(host.state.composer.text(), long);
+    assert!(!matches!(host.state.overlay, Overlay::Queue(_)));
+    assert!(rendered_screen(&host.state).contains("256"));
+    assert_eq!(waiting(&host), ["other", word.as_str()]);
+    host_key_plain(&mut host, KeyCode::Backspace).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(
+        matches!(&host.state.overlay, Overlay::Queue(menu) if menu.query == word && menu.matches == [1])
+    );
+    assert!(host.state.composer.is_empty());
+    assert!(host.state.composer.history().is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn queue_filter_rejects_row_actions_until_backspace_and_a_fresh_paint() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    for typed in [true, false] {
+        let mut host = test_host(&fixture).await;
+        prepare_queue_job(&mut host);
+        let query = "🌊".repeat(256);
+        let second = format!("target {query}");
+        queue_text(&mut host, "other").await;
+        queue_text(&mut host, &second).await;
+        workspace_shortcut(&mut host, 'q').await;
+        host.state.handle_paste(&query);
+        display(&mut host, 92, 20);
+        assert!(matches!(&host.state.overlay,Overlay::Queue(menu) if menu.matches == [1]));
+        let stale = press_key(&mut host.state, KeyCode::Enter);
+        assert!(matches!(&stale[..], [Effect::Queue(_)]));
+        if typed {
+            host_key_plain(&mut host, KeyCode::Char('x')).await;
+        } else {
+            host.state.handle_paste("x");
+        }
+        for phase in 0..3 {
+            if phase == 1 {
+                let invalid = display(&mut host, 92, 20);
+                assert!(invalid.contains("Backspace") && invalid.contains("256"));
+                assert!(!invalid.contains("target") && !invalid.contains("Restore"));
+                host.state.handle_paste("untrusted");
+                host_key_plain(&mut host, KeyCode::Char('a')).await;
+            } else if phase == 2 {
+                host_key_plain(&mut host, KeyCode::Backspace).await;
+                display(&mut host, 26, 6);
+            }
+            for (code, mods) in [
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Char('u'), KeyModifiers::CONTROL),
+                (KeyCode::Char('s'), KeyModifiers::CONTROL),
+                (KeyCode::Up, KeyModifiers::SHIFT),
+                (KeyCode::Down, KeyModifiers::ALT),
+                (KeyCode::Delete, KeyModifiers::NONE),
+                (KeyCode::Char('d'), KeyModifiers::CONTROL),
+            ] {
+                assert!(
+                    host.state
+                        .handle_key(KeyEvent::new(code, mods), Instant::now())
+                        .is_empty(),
+                    "{phase} {code:?}"
+                );
+            }
+            assert!(
+                matches!(&host.state.overlay,Overlay::Queue(menu) if !menu.deleting && menu.review.is_none())
+            );
+            assert_eq!(waiting(&host), ["other", second.as_str()]);
+            assert!(host.state.composer.is_empty());
+        }
+        assert!(display(&mut host, 92, 20).contains("target"));
+        for effect in stale {
+            host.execute_effect(effect).await;
+        }
+        assert_eq!(waiting(&host), ["other", second.as_str()]);
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), second);
+        assert_eq!(waiting(&host), ["other"]);
+        assert!(host.state.composer.history().is_empty());
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
 async fn filter_and_page_review_never_send_or_move_staged_files() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);
@@ -645,6 +751,12 @@ async fn filter_and_page_review_never_send_or_move_staged_files() {
     host.state.handle_paste("unsafe\n/fast");
     assert!(rendered_screen(&host.state).contains("single line"));
     host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(
+        matches!(&host.state.overlay,Overlay::Queue(menu) if menu.matches.is_empty() && !menu.deleting)
+    );
+    host_key_plain(&mut host, KeyCode::Backspace).await;
+    assert!(display(&mut host, 87, 24).contains("private filter"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
     assert!(rendered_screen(&host.state).contains("detach files"));
     assert_eq!(
         host.state.file_labels().next(),
@@ -664,6 +776,67 @@ async fn filter_and_page_review_never_send_or_move_staged_files() {
     assert!(host.state.overlay.is_completion());
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn custom_queue_chord_keeps_owners_draft_checks_and_plain_text_restrictions() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_workspace_file("report.pdf", "%PDF-1.7\n");
+    for mini in [None, Some(10)] {
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini;
+        host.state.keymap = serde_json::from_str(r#"{"prompt_queue":"f6,<leader>j"}"#).unwrap();
+        prepare_queue_job(&mut host);
+        for draft in [
+            "/compact ",
+            "!echo never",
+            " /new",
+            "\n !not shell",
+            "/demo:review hidden",
+        ] {
+            host.state.composer.set_text(draft);
+            physical_key(&mut host, KeyCode::F(6), KeyModifiers::NONE).await;
+            assert!(host.state.queued().is_none());
+            assert_eq!(host.state.composer.text(), draft);
+        }
+        host.state.composer.set_text("pending edits");
+        host.state
+            .pending_files
+            .append(&f.workspace.join("report.pdf"))
+            .unwrap();
+        physical_key(&mut host, KeyCode::F(6), KeyModifiers::NONE).await;
+        assert!(host.state.has_files() && host.state.queued().is_none());
+        assert!(host.state.pending_files.remove(0));
+        let mut effects = press_key(&mut host.state, KeyCode::F(6));
+        assert!(matches!(&effects[..], [Effect::Queue(_)]));
+        let stale = effects.remove(0);
+        host.state.composer.set_text("newer text");
+        host.execute_effect(stale.clone()).await;
+        host.state.composer.set_text("pending edits");
+        prepare_queue_job(&mut host);
+        host.execute_effect(stale).await;
+        assert!(host.state.queued().is_none());
+        assert_eq!(host.state.composer.text(), "pending edits");
+        physical_key(&mut host, KeyCode::F(6), KeyModifiers::NONE).await;
+        assert_eq!(waiting(&host), ["pending edits"]);
+        ctrl_key(&mut host, 'k').await;
+        assert!(host.state.picker_barrier);
+        physical_key(&mut host, KeyCode::F(6), KeyModifiers::NONE).await;
+        assert!(host.state.queued().is_none());
+        assert!(display(&mut host, 100, 25).contains("pending edits"));
+        workspace_shortcut(&mut host, 'j').await;
+        assert_eq!(waiting(&host), ["pending edits"]);
+        assert!(host.state.composer.history().is_empty());
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
 }
 
 #[tokio::test]
@@ -713,11 +886,21 @@ async fn stale_effects_and_ineligible_owners_cannot_admit_or_take_a_prompt() {
     assert!(host.state.queued().is_none() && host.state.composer.is_empty());
     host.load_session(id).await;
     workspace_shortcut(&mut host, 'q').await;
+    assert!(!host.state.picker_barrier);
     host.execute_effect(restore).await;
+    assert!(!host.state.picker_barrier);
     assert!(host.state.composer.is_empty());
     assert_eq!(waiting(&host), ["private original"]);
     host_key_plain(&mut host, KeyCode::Enter).await;
     assert_eq!(host.state.composer.text(), "private original");
+    assert!(host.state.picker_barrier && host.awaiting_confirmation_frame());
+    display(&mut host, 21, 7);
+    assert!(host.state.picker_barrier);
+    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    assert_eq!(host.state.composer.text(), "private original");
+    assert!(host.active_job.is_none());
+    assert!(display(&mut host, 70, 20).contains("private original"));
+    assert!(!host.state.picker_barrier);
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }

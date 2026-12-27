@@ -153,6 +153,37 @@ it('honors wrap settings without moving code during a drag or altering the activ
   expect(global()).toHaveLength(count);
 });
 
+it('keeps hunk steps in the displayed untracked preview and retires them on a file or owner change', async () => {
+  response = async path => {
+    const review = reply(path);
+    review.files[0].diff += '@@ -0,0 +10 @@\n+second\n';
+    review.files[0].additions++;
+    review.files[0].truncated = true;
+    review.totals.additions++;
+    return review;
+  };
+  await choose();
+  await key(input(), 'Enter');
+  const next = byLabel('Next hunk');
+  const body = pane();
+  body.focus();
+  expect(await key(body, '}', { shiftKey: true })).toBe(true);
+  expect(body.querySelector('[data-review-hunk-current]')?.textContent).toContain('+10');
+  expect(next.parentElement?.querySelector('[role="status"]')?.getAttribute('aria-label')).toBe('Hunk 2 of 2 in this preview');
+  await click(next);
+  expect(next.parentElement?.textContent).toBe('1/2');
+  expect(await key(body, ']')).toBe(true);
+  expect(byLabel('Next hunk')).toBeNull();
+  expect(await key(body, '}', { shiftKey: true })).toBe(false);
+  await click(next);
+  expect(pane().textContent).toContain('content of b.txt');
+  expect(await key(body, '[')).toBe(true);
+  expect(byLabel('Next hunk')).not.toBeNull();
+  await render({ refreshKey: 1 });
+  expect(byLabel('Next hunk')).toBeNull();
+  expect(reads()).toHaveLength(1);
+});
+
 it('preserves a scrolled folder pane and its active Find before cycling untracked files', async () => {
   props.keymap = effectiveKeymap({}, false);
   await choose();

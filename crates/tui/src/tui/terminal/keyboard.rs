@@ -19,7 +19,7 @@ static PUSHED: AtomicBool = AtomicBool::new(false);
 
 pub(in crate::tui) struct Keyboard(bool);
 
-fn compatible(term: Option<&str>, program: Option<&str>, multiplexer: bool) -> bool {
+pub(super) fn compatible(term: Option<&str>, program: Option<&str>, multiplexer: bool) -> bool {
     !multiplexer
         && (term == Some("xterm-kitty")
             || (term == Some("xterm-256color") && program == Some("kitty")))

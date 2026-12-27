@@ -159,7 +159,8 @@ pub(super) struct SearchPage {
     pub budget_exhausted: bool,
 }
 
-pub(super) struct Filters {
+pub(super) struct Filters<'a> {
+    pub preview_allowed: Option<&'a dyn Fn(&str) -> bool>,
     pub archived: Option<bool>,
     pub range: RecallRange,
     pub sort: SessionSort,
@@ -167,10 +168,11 @@ pub(super) struct Filters {
     pub match_offset: usize,
 }
 
-impl Default for Filters {
+impl Default for Filters<'_> {
     fn default() -> Self {
         Self {
             archived: None,
+            preview_allowed: None,
             range: RecallRange::default(),
             sort: SessionSort::Relevance,
             offset: 0,
@@ -184,9 +186,10 @@ pub(super) fn search_sessions_scoped(
     sessions: &[SessionRecord],
     raw_query: &str,
     limit: Option<u32>,
-    filters: Filters,
+    filters: Filters<'_>,
 ) -> Result<SearchPage, String> {
     let Filters {
+        preview_allowed,
         archived,
         range,
         sort,
@@ -233,7 +236,12 @@ pub(super) fn search_sessions_scoped(
             archived.unwrap_or_else(|| archives.get(&session.id).copied().unwrap_or(false));
         let mut accumulator = SessionAccumulator::new(session);
         if range.contains(session.created_at) {
-            accumulator.add_matches(SearchSource::Title, &session.title, &needle);
+            accumulator.add_matches(
+                SearchSource::Title,
+                &session.title,
+                &needle,
+                preview_allowed,
+            );
         }
         let current = repository
             .visit_search_fields(
@@ -247,7 +255,7 @@ pub(super) fn search_sessions_scoped(
                     } else {
                         SearchSource::Message
                     };
-                    accumulator.add_matches(source, field.text, &needle);
+                    accumulator.add_matches(source, field.text, &needle, preview_allowed);
                 },
             )
             .map_err(|_| UNAVAILABLE)?;
@@ -301,7 +309,13 @@ impl<'a> SessionAccumulator<'a> {
         }
     }
 
-    fn add_matches(&mut self, source: SearchSource, text: &str, needle: &Needle) {
+    fn add_matches(
+        &mut self,
+        source: SearchSource,
+        text: &str,
+        needle: &Needle,
+        preview_allowed: Option<&dyn Fn(&str) -> bool>,
+    ) {
         let ranges = find_ci_ranges(text, needle);
         if ranges.is_empty() {
             return;
@@ -319,6 +333,17 @@ impl<'a> SessionAccumulator<'a> {
             }
         }
         if self.snippets.len() >= SEARCH_MAX_SNIPPETS {
+            return;
+        }
+        // A match can straddle either edge of a snippet. Redacting only the
+        // rendered text would expose the fragment on the visible side.
+        if preview_allowed.is_some_and(|allowed| !safe_preview(source, text, allowed)) {
+            // An ordinary snippet is never empty. Keep the slot occupied
+            // without copying private text into the search results.
+            self.snippets.push(SearchSnippet {
+                source,
+                text: String::new(),
+            });
             return;
         }
         let Some(text) = build_snippet(text, &ranges) else {
@@ -442,6 +467,19 @@ fn find_ci_ranges(text: &str, needle: &Needle) -> Vec<(usize, usize)> {
 // ---------------------------------------------------------------------------
 // Snippet construction
 // ---------------------------------------------------------------------------
+
+fn safe_preview(source: SearchSource, text: &str, allowed: &dyn Fn(&str) -> bool) -> bool {
+    // Storage supplies bounded transcript fields. At the exact limit there
+    // may be a tail beyond the scan, so a complete check is impossible.
+    if source != SearchSource::Title && text.chars().nth(MAX_PART_SCAN_CHARS - 1).is_some() {
+        return false;
+    }
+    if !allowed(text) {
+        return false;
+    }
+    let collapsed = sanitize_snippet_text(text);
+    collapsed == text || allowed(&collapsed)
+}
 
 /// Build one sanitized plain-text snippet around the first match in `text`.
 fn build_snippet(text: &str, ranges: &[(usize, usize)]) -> Option<String> {

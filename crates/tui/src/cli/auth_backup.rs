@@ -14,11 +14,16 @@ use opencode_integrations::config::{
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
-use super::{read_secret_input, CliError};
+use super::{read_masked_input, CliError};
 use crate::{
     local_context::file,
     runtime::{self, EXIT_SUCCESS},
 };
+
+// Match AuthStore's existing backup limit at entry, before confirmation.
+const MAX_PASSPHRASE_BYTES: usize = 4096;
+const PASSPHRASE_REQUIREMENTS: &str =
+    "Use a backup passphrase of at least 12 characters and at most 4096 bytes.";
 
 fn require_terminal() -> Result<(), CliError> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
@@ -30,9 +35,15 @@ fn require_terminal() -> Result<(), CliError> {
 }
 
 fn passphrase(prompt: &str) -> Result<Zeroizing<String>, CliError> {
-    let result = read_secret_input(Some(&format!("{prompt}: "))).map(Zeroizing::new);
+    let result = read_masked_input(Some(&format!("{prompt}: ")), MAX_PASSPHRASE_BYTES);
     eprintln!();
-    Ok(result?)
+    match result {
+        Ok(value) => Ok(Zeroizing::new(value)),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            Err(CliError::Message(PASSPHRASE_REQUIREMENTS.into()))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn changed() -> CliError {
@@ -112,7 +123,7 @@ impl Review {
         paths: &ConfigPaths,
         exporting: bool,
         selected: Option<&str>,
-    ) -> Result<ModelCatalog, CliError> {
+    ) -> Result<Self, CliError> {
         let latest = catalog_for(paths).map_err(|_| changed())?;
         let current = revisions(paths).map_err(|_| changed())?;
         let unchanged = |id: &str| self.accounts.get(id) == current.get(id);
@@ -128,7 +139,7 @@ impl Review {
         self.catalog.providers.retain(|provider| {
             unchanged(&provider.id) && latest.provider(&provider.id) == Some(provider)
         });
-        Ok(self.catalog)
+        Ok(self)
     }
 }
 
@@ -157,13 +168,19 @@ pub(super) fn export(provider: Option<&str>, all: bool, output: &Path) -> Result
         .into());
     }
     let password = passphrase("New backup passphrase (at least 12 characters)")?;
+    if password.trim().chars().count() < 12 {
+        return Err(CliError::Message(PASSPHRASE_REQUIREMENTS.into()));
+    }
     if password.as_str() != passphrase("Repeat passphrase")?.as_str() {
         return Err(CliError::Message("Passphrases did not match.".into()));
     }
-    let catalog = review.checked(&paths, true, provider)?;
-    let bytes = paths
-        .auth_store()
-        .encrypted_backup(&catalog, provider, &password)?;
+    let review = review.checked(&paths, true, provider)?;
+    let bytes = paths.auth_store().encrypted_backup_if_current(
+        &review.catalog,
+        provider,
+        &password,
+        &review.accounts,
+    )?;
     drop(password);
     destination.verify(output)?;
     write_new(output, &bytes)?;
@@ -218,16 +235,19 @@ fn restore(bytes: &[u8], source: Option<(&Path, file::Stamp)>) -> Result<i32, Cl
     let destination = Destination::capture(&paths.auth_file)?;
     let review = Review::capture(&paths)?;
     let password = passphrase("Backup passphrase")?;
-    let catalog = review.checked(&paths, false, None)?;
+    let review = review.checked(&paths, false, None)?;
     if let Some((path, stamp)) = source {
         if file::stamp(path, false).ok() != Some(stamp) {
             return Err(changed());
         }
     }
     destination.verify(&paths.auth_file)?;
-    let (added, skipped) = paths
-        .auth_store()
-        .restore_backup(&catalog, bytes, &password)?;
+    let (added, skipped) = paths.auth_store().restore_backup_if_current(
+        &review.catalog,
+        bytes,
+        &password,
+        &review.accounts,
+    )?;
     eprintln!("Restored {added} profiles. Kept {skipped} existing profiles.");
     Ok(EXIT_SUCCESS)
 }

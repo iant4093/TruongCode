@@ -50,6 +50,8 @@ mod fence;
 mod image_captions;
 #[path = "mini_terminal/keyboard.rs"]
 mod keyboard;
+#[path = "mini_terminal/kitty_graphics.rs"]
+mod kitty_graphics;
 #[path = "mini_terminal/launch_chat.rs"]
 mod launch_chat;
 #[path = "mini_terminal/launch_session.rs"]
@@ -126,6 +128,8 @@ mod typing;
 mod usage;
 #[path = "mini_terminal/version.rs"]
 mod version;
+#[path = "mini_terminal/wheel_image.rs"]
+mod wheel_image;
 #[path = "mini_terminal/wizard.rs"]
 mod wizard;
 #[path = "mini_terminal/worker_history.rs"]
@@ -7970,6 +7974,118 @@ async fn held_queue_turn(
         .unwrap()
         .unwrap();
     (root, server, term, release)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_queue_recovery_waits_for_fresh_input_before_requeue_steer_or_send() {
+    for mini in [true, false] {
+        let (_root, server, mut term, release) =
+            held_queue_turn(mini, "queued-restore.jsonl").await;
+        if mini {
+            // The public Mini footer omits queue previews. Keep the private
+            // transcript visible even when the composer is empty.
+            term.wait("Working");
+            term.send(F12);
+            term.wait(ENTER);
+        }
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"PRIVATE_RECOVERY\x11");
+        screen.wait(&mut term, &["1 queued", "PRIVATE_RECOVERY"]);
+        // Ctrl+K takes the row back. No queued physical key can use it.
+        term.send(b"\x0b\x11\x13\x1b[19~");
+        screen.check(&mut term, &["PRIVATE_RECOVERY"], &["1 queued", "1 paused"]);
+        term.send(b"_edited");
+        screen.wait(&mut term, &["PRIVATE_RECOVERY_edited"]);
+        assert_eq!(server.request_count(), 1);
+        // Requeue deliberately, then pause automatic release from the picker.
+        term.send(b"\x11\x18q");
+        screen.wait(&mut term, &["Queued prompts", "PRIVATE_RECOVERY_edited"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["1 paused"], &["Queued prompts"]);
+        release.send(()).unwrap();
+        screen.wait(
+            &mut term,
+            &[if mini { "1 step" } else { "Turn complete" }, "1 paused"],
+        );
+        term.send(b"\x18q");
+        screen.wait(&mut term, &["Queued prompts", "PRIVATE_RECOVERY_edited"]);
+        // A second Enter in the same packet must never spend on the idle chat.
+        term.send(b"\r\r");
+        screen.check(
+            &mut term,
+            &["PRIVATE_RECOVERY_edited"],
+            &["Queued prompts", "1 paused"],
+        );
+        term.send(b"_again");
+        screen.wait(&mut term, &["PRIVATE_RECOVERY_edited_again"]);
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].body.contains("PRIVATE_RECOVERY"));
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PRIVATE_RECOVERY") && !public.contains("Queued prompts"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_queue_filter_rejects_invalid_queries_until_repaired() {
+    for mini in [true, false] {
+        let (_root, server, mut term, release) = held_queue_turn(mini, "queue-filter.jsonl").await;
+        if mini {
+            term.wait("Working");
+            term.send(F12);
+            term.wait(ENTER);
+        }
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"PRIVATE_OTHER\x11PRIVATE_TARGET\x11\x18q");
+        screen.wait(
+            &mut term,
+            &["Queued prompts", "PRIVATE_OTHER", "PRIVATE_TARGET"],
+        );
+        term.send(b"target");
+        screen.wait(&mut term, &["Queued prompts", "target", "PRIVATE_TARGET"]);
+        // An oversized paste cannot authorize the previous filter's row,
+        // even with pending restore, append, steer or removal shortcuts.
+        let burst = format!("\x1b[200~{}\x1b[201~\r\x15\x13\x04\x04", "x".repeat(257));
+        term.send(burst.as_bytes());
+        screen.check(
+            &mut term,
+            &["Queued prompts", "Backspace", "single line", "256"],
+            &["Del again", "Review steer"],
+        );
+        // Reinstating the previous filter requires a fresh private frame.
+        term.send(b"\x7f\r");
+        screen.check(
+            &mut term,
+            &["Queued prompts", "target", "PRIVATE_TARGET"],
+            &["single line"],
+        );
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["1 paused", "PRIVATE_TARGET"],
+            &["Queued prompts"],
+        );
+        term.send(b"_edited");
+        screen.wait(&mut term, &["PRIVATE_TARGET_edited"]);
+        release.send(()).unwrap();
+        screen.wait(
+            &mut term,
+            &[
+                if mini { "1 step" } else { "Turn complete" },
+                "1 paused",
+                "PRIVATE_TARGET_edited",
+            ],
+        );
+        term.shutdown();
+        let sent = server.recorded_requests();
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].body.contains("PRIVATE_"));
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PRIVATE_") && !public.contains("Queued prompts"));
+        server.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

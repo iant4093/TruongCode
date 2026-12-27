@@ -24,7 +24,7 @@
 mod progress;
 
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -87,14 +87,6 @@ fn validate_oauth_server(name: &str, server: &McpServerConfig) -> Result<(), Cli
 struct Selection<'a> {
     server: &'a McpServerConfig,
     previous: Option<StoredServerAuth>,
-}
-
-fn prompt(message: &str) -> io::Result<String> {
-    eprint!("{message}");
-    io::stderr().flush()?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    Ok(line)
 }
 
 fn selectable(server: &McpServerConfig) -> bool {
@@ -235,10 +227,9 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
     let name = server.name.as_str();
     let label = display::label(name);
     if previous.is_some() && interactive {
-        let answer = prompt(&format!(
-            "MCP server `{label}` has a saved sign-in. Re-authenticate? [y/N] "
-        ))?;
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
+        if !super::confirm::ask(&format!(
+            "MCP server `{label}` has a saved sign-in. Re-authenticate?"
+        ))? {
             eprintln!("Cancelled.");
             return Ok(EXIT_SUCCESS);
         }

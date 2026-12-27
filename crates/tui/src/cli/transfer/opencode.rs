@@ -1,7 +1,10 @@
 //! Import visible conversation content from local OpenCode exports. Only
 //! explicit media migration accepts embedded user attachments. Source paths,
 //! tool state, permissions and provider data never enter the new session.
+mod envelope;
 mod media;
+
+pub(super) use envelope::current_export;
 
 use std::collections::HashSet;
 
@@ -21,6 +24,12 @@ use super::{
 #[derive(Deserialize)]
 struct Export<'a> {
     info: Info,
+    #[serde(
+        rename = "session",
+        default,
+        deserialize_with = "super::mixed_envelope"
+    )]
+    _other: (),
     #[serde(borrow)]
     messages: &'a RawValue,
 }
@@ -139,7 +148,7 @@ pub(super) fn parse(json: &str, include_media: bool) -> Result<super::ImportInpu
     if json.len() > MAX_SESSION_IMPORT_BYTES {
         return Err(too_large());
     }
-    let Export { info, messages } = serde_json::from_str(json).map_err(|_| malformed())?;
+    let Export { info, messages, .. } = serde_json::from_str(json).map_err(|_| malformed())?;
     if !info.id.starts_with("ses_") || info.id.len() <= 4 {
         return Err(malformed());
     }
@@ -148,7 +157,16 @@ pub(super) fn parse(json: &str, include_media: bool) -> Result<super::ImportInpu
     let mut imported = Vec::new();
     let mut total = 0usize;
     let now = now_millis();
-    for (index, row) in rows(messages, MAX_IMPORT_MESSAGES)?.into_iter().enumerate() {
+    let entries = rows(messages, MAX_IMPORT_MESSAGES)?;
+    // A named, genuinely empty current transfer represents a saved chat.
+    // Never mistake hidden, unsupported or dropped entries for an empty one.
+    let empty_chat = entries.is_empty()
+        && info
+            .title
+            .as_deref()
+            .is_some_and(|s| s.chars().any(|c| !c.is_control() && !c.is_whitespace()))
+        && current_export(json);
+    for (index, row) in entries.into_iter().enumerate() {
         let entry: Entry<'_> = serde_json::from_str(row.get()).map_err(|_| malformed())?;
         if entry.synthetic || entry.hidden || entry.ignored {
             continue;
@@ -237,7 +255,7 @@ pub(super) fn parse(json: &str, include_media: bool) -> Result<super::ImportInpu
             });
         }
     }
-    if imported.is_empty() {
+    if imported.is_empty() && !empty_chat {
         return Err(invalid(if include_media {
             "no visible text or supported embedded user attachments in the OpenCode export"
         } else {

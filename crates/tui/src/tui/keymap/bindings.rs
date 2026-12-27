@@ -105,6 +105,7 @@ impl Stroke {
                     code,
                     KeyCode::Char(_)
                         | KeyCode::Tab
+                        | KeyCode::Enter
                         | KeyCode::Left
                         | KeyCode::Right
                         | KeyCode::Up
@@ -209,7 +210,11 @@ impl Stroke {
             return false;
         }
         match self.code {
+            // A queue shortcut can move text out of the composer. Require
+            // a prefix for Enter and keep ordinary Tab for editing.
+            KeyCode::Enter if self.leader => action == Action::QueuePrompt,
             KeyCode::Enter => action == Action::Newline,
+            KeyCode::Tab if !self.leader && action == Action::QueuePrompt => false,
             KeyCode::Char('j') if self.mods == Mods::CONTROL => action == Action::Newline,
             KeyCode::Backspace
             | KeyCode::Delete

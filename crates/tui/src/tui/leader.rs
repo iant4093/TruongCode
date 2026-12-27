@@ -286,6 +286,47 @@ mod tests {
     }
 
     #[test]
+    fn prompt_queue_chord_remaps_only_the_optional_leader_shortcut() {
+        for (config, suffix) in [
+            (r#"{"prompt.queue":"<leader>return"}"#, Some(KeyCode::Enter)),
+            (r#"{"prompt_queue":"<leader>j"}"#, Some(KeyCode::Char('j'))),
+            (r#"{"keybinds":{"prompt.queue":false}}"#, None),
+        ] {
+            let mut s = state();
+            s.keymap = serde_json::from_str(config).unwrap();
+            s.busy = true;
+            let owner = s.session_id.unwrap();
+            s.followups.begin(owner, 88, false);
+            s.composer.set_text("preserve this draft");
+            let now = Instant::now();
+            let ctrl_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+            let original = s.handle_key(ctrl_q, now);
+            assert!(matches!(&original[..], [Effect::Queue(_)]));
+            assert_eq!(press(&mut s, KeyCode::F(8), now), original);
+            if suffix != Some(KeyCode::Enter) {
+                prefix(&mut s, now);
+                assert!(press(&mut s, KeyCode::Enter, now).is_empty());
+                assert!(!s.leader_pending());
+            }
+            if let Some(key) = suffix {
+                prefix(&mut s, now);
+                let mut effects = press(&mut s, key, now);
+                assert_eq!(effects, original);
+                let Effect::Queue(request) = effects.remove(0) else {
+                    panic!("expected queue")
+                };
+                s.composer.set_text("updated");
+                s.apply_queue_request(request, Some(88));
+                assert!(s.queued().is_none());
+                assert_eq!(s.composer.text(), "updated");
+            } else {
+                assert_eq!(s.composer.text(), "preserve this draft");
+            }
+            assert!(s.composer.history().is_empty());
+        }
+    }
+
+    #[test]
     fn queue_chord_uses_the_existing_plain_text_owner_and_revision_guards() {
         let mut state = state();
         let now = Instant::now();

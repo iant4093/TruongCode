@@ -1,5 +1,5 @@
-//! Terminal-native image previews. Use RGB half-block cells over the theme
-//! surface rather than handing untrusted input to a terminal graphics protocol.
+//! RGB cell previews over the theme surface. Private Kitty rendering can
+//! replace a completed rectangle with bounded pixels after all overlays paint.
 pub(super) mod pip;
 use super::{
     centered_rect, modal_block, truncate_display, Clear, Color, Frame, Line, Modifier, Paragraph,

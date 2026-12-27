@@ -19,7 +19,7 @@ use ring::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::{write_auth_file, AuthProvider, AuthStore, ConfigError};
+use super::{write_auth_file, AuthProvider, AuthRevision, AuthStore, ConfigError, Expected};
 
 const MAGIC: &[u8] = b"TruongCode profiles\0\x01";
 const SALT_END: usize = MAGIC.len() + 16;
@@ -49,13 +49,53 @@ impl AuthStore {
         provider: Option<&str>,
         passphrase: &str,
     ) -> Result<Vec<u8>, ConfigError> {
+        self.export_profiles(catalog, provider, passphrase, None)
+    }
+
+    /// Export the selected provider only while it matches its reviewed
+    /// revision. For a full export the provider set must also be unchanged.
+    pub fn encrypted_backup_if_current(
+        &self,
+        catalog: &ModelCatalog,
+        provider: Option<&str>,
+        passphrase: &str,
+        reviewed: &BTreeMap<String, AuthRevision>,
+    ) -> Result<Vec<u8>, ConfigError> {
+        self.export_profiles(catalog, provider, passphrase, Some(reviewed))
+    }
+
+    fn export_profiles(
+        &self,
+        catalog: &ModelCatalog,
+        provider: Option<&str>,
+        passphrase: &str,
+        reviewed: Option<&BTreeMap<String, AuthRevision>>,
+    ) -> Result<Vec<u8>, ConfigError> {
         if passphrase.trim().chars().count() < 12 || passphrase.len() > 4096 {
             return Err(self.invalid(
                 "Use a backup passphrase of at least 12 characters and at most 4096 bytes.",
             ));
         }
+        // Compare and export one owned snapshot. A second read after
+        // checking revisions could include an unreviewed replacement.
+        let providers = self.load()?.providers;
+        if let Some(reviewed) = reviewed {
+            let check = |id: &str| {
+                Expected::Reviewed(reviewed.get(id)).check(self.path(), providers.get(id))
+            };
+            if let Some(selected) = provider {
+                check(selected)?;
+            } else {
+                if providers.len() != reviewed.len() {
+                    return Err(self.invalid("The saved providers changed. Review them again."));
+                }
+                for id in reviewed.keys() {
+                    check(id)?;
+                }
+            }
+        }
         let mut backup = Backup::new();
-        for (id, profiles) in self.load()?.providers {
+        for (id, profiles) in providers {
             if provider.is_some_and(|selected| selected != id) {
                 continue;
             }
@@ -99,6 +139,29 @@ impl AuthStore {
         bytes: &[u8],
         passphrase: &str,
     ) -> Result<(usize, usize), ConfigError> {
+        self.restore_profiles(catalog, bytes, passphrase, None)
+    }
+
+    /// Restore only when every provider named by the backup still matches
+    /// its reviewed local revision, including an originally absent provider.
+    /// Unrelated local accounts can change without blocking the restore.
+    pub fn restore_backup_if_current(
+        &self,
+        catalog: &ModelCatalog,
+        bytes: &[u8],
+        passphrase: &str,
+        reviewed: &BTreeMap<String, AuthRevision>,
+    ) -> Result<(usize, usize), ConfigError> {
+        self.restore_profiles(catalog, bytes, passphrase, Some(reviewed))
+    }
+
+    fn restore_profiles(
+        &self,
+        catalog: &ModelCatalog,
+        bytes: &[u8],
+        passphrase: &str,
+        reviewed: Option<&BTreeMap<String, AuthRevision>>,
+    ) -> Result<(usize, usize), ConfigError> {
         if bytes.len() > Self::BACKUP_MAX_BYTES
             || bytes.len() <= HEADER_LEN + AES_256_GCM.tag_len()
             || !bytes.starts_with(MAGIC)
@@ -114,7 +177,7 @@ impl AuthStore {
             .map_err(|_| self.invalid(INVALID))?;
         let backup: Backup =
             serde_json::from_slice(plaintext).map_err(|_| self.invalid(INVALID))?;
-        self.merge_profiles(catalog, backup)
+        self.merge_profiles(catalog, backup, reviewed)
     }
 
     fn backup_key(
@@ -163,6 +226,7 @@ impl AuthStore {
         &self,
         catalog: &ModelCatalog,
         backup: Backup,
+        reviewed: Option<&BTreeMap<String, AuthRevision>>,
     ) -> Result<(usize, usize), ConfigError> {
         if backup.is_empty() {
             return Err(self.invalid(INVALID));
@@ -175,6 +239,14 @@ impl AuthStore {
         }
 
         let (writer, mut auth) = super::Writer::open(&self.path)?;
+        // A profile can change while the backup is being opened or this
+        // process waits for the writer. Check the whole selection under
+        // the lease before merging even the first provider.
+        if let Some(reviewed) = reviewed {
+            for id in backup.keys() {
+                Expected::Reviewed(reviewed.get(id)).check(self.path(), auth.providers.get(id))?;
+            }
+        }
         let mut added = 0;
         let mut skipped = 0;
         for (id, accounts) in backup {
@@ -244,6 +316,177 @@ mod tests {
         assert!(auth.contains_saved_key("notes\nsecond-test-only"));
         assert!(!auth.contains_saved_key("draft with no saved credential"));
         assert!(!auth.contains_saved_key(""));
+    }
+
+    fn reviewed(store: &AuthStore) -> BTreeMap<String, AuthRevision> {
+        store
+            .load()
+            .unwrap()
+            .providers
+            .into_iter()
+            .map(|(id, account)| (id, account.revision()))
+            .collect()
+    }
+
+    #[test]
+    fn checked_export_rejects_replaced_active_inactive_or_removed_profiles_in_the_export_snapshot()
+    {
+        let root = tempdir().unwrap();
+        let store = AuthStore::new(root.path().join("source.toml"));
+        let catalog = catalog();
+        for change in ["rotate", "inactive", "switch", "delete"] {
+            store.save_profile("one", "home", "synthetic-home").unwrap();
+            store.save_profile("one", "work", "synthetic-work").unwrap();
+            store.save_api_key("two", "synthetic-neighbor").unwrap();
+            let expected = reviewed(&store);
+            match change {
+                "rotate" => store
+                    .save_profile("one", "work", "synthetic-replacement")
+                    .unwrap(),
+                "inactive" => {
+                    store
+                        .save_profile("one", "home", "synthetic-inactive")
+                        .unwrap();
+                    store.switch_profile("one", "work").unwrap();
+                }
+                "switch" => store.switch_profile("one", "home").unwrap(),
+                _ => assert!(store.remove_api_key("one").unwrap()),
+            }
+            let before = fs::read(store.path()).unwrap();
+            for selection in [Some("one"), None] {
+                let error = store
+                    .encrypted_backup_if_current(&catalog, selection, PASS, &expected)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("changed") && !error.contains("synthetic-"));
+                assert!(!error.contains(PASS));
+            }
+            assert!(fs::read(store.path()).unwrap() == before);
+        }
+    }
+
+    #[test]
+    fn checked_export_binds_full_membership_and_allows_unrelated_changes_for_one_provider() {
+        let root = tempdir().unwrap();
+        let source = AuthStore::new(root.path().join("source.toml"));
+        let catalog = catalog();
+        source.save_api_key("one", "synthetic-first").unwrap();
+        let expected = reviewed(&source);
+        source.save_api_key("two", "synthetic-later").unwrap();
+        let changed = |selection: Option<&str>, revisions: &BTreeMap<String, AuthRevision>| {
+            let error = source
+                .encrypted_backup_if_current(&catalog, selection, PASS, revisions)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("changed") && !error.contains("synthetic-"));
+        };
+        changed(None, &expected);
+        changed(Some("two"), &expected);
+        let selected = source
+            .encrypted_backup_if_current(&catalog, Some("one"), PASS, &expected)
+            .unwrap();
+        let target = AuthStore::new(root.path().join("selected.toml"));
+        assert_eq!(
+            target.restore_backup(&catalog, &selected, PASS).unwrap(),
+            (1, 0)
+        );
+        assert_eq!(reviewed(&target), expected);
+
+        let both = reviewed(&source);
+        let full = source
+            .encrypted_backup_if_current(&catalog, None, PASS, &both)
+            .unwrap();
+        let other = AuthStore::new(root.path().join("all.toml"));
+        assert_eq!(other.restore_backup(&catalog, &full, PASS).unwrap(), (2, 0));
+        assert_eq!(reviewed(&other), both);
+        assert!(source.remove_api_key("one").unwrap());
+        changed(None, &both);
+        changed(None, &expected); // Same count, different provider.
+    }
+
+    #[test]
+    fn checked_restore_rejects_every_stale_target_before_writing_earlier_providers() {
+        let root = tempdir().unwrap();
+        let catalog = catalog();
+        let source = AuthStore::new(root.path().join("source.toml"));
+        source.save_api_key("one", "synthetic-first").unwrap();
+        source
+            .save_profile("two", "home", "synthetic-second")
+            .unwrap();
+        let bytes = source.encrypted_backup(&catalog, None, PASS).unwrap();
+
+        // Isolate the last check by passing the original, valid catalog to
+        // the store even after the second destination has changed.
+        for change in ["added", "removed", "rotated", "switched", "inactive"] {
+            let dest = AuthStore::new(root.path().join(format!("{change}.toml")));
+            if change != "added" {
+                dest.save_profile("two", "work", "synthetic-work").unwrap();
+                dest.save_profile("two", "local", "synthetic-local")
+                    .unwrap();
+            }
+            let expected = reviewed(&dest);
+            match change {
+                "removed" => assert!(dest.remove_api_key("two").unwrap()),
+                "switched" => dest.switch_profile("two", "work").unwrap(),
+                "inactive" => {
+                    dest.save_profile("two", "work", "synthetic-other").unwrap();
+                    dest.switch_profile("two", "local").unwrap();
+                }
+                _ => dest.save_profile("two", "local", "synthetic-new").unwrap(),
+            }
+            let before = fs::read(dest.path()).ok();
+            let error = dest
+                .restore_backup_if_current(&catalog, &bytes, PASS, &expected)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("changed") && !error.contains("synthetic-"));
+            assert!(!error.contains(PASS));
+            assert!(fs::read(dest.path()).ok() == before);
+            assert!(!dest.load().unwrap().providers.contains_key("one"));
+        }
+    }
+
+    #[test]
+    fn checked_restore_preserves_unrelated_changes_and_keeps_profile_conflicts() {
+        let root = tempdir().unwrap();
+        let catalog = catalog();
+        let source = AuthStore::new(root.path().join("source.toml"));
+        source
+            .save_profile("one", "work", "synthetic-incoming")
+            .unwrap();
+        source.save_profile("one", "new", "synthetic-new").unwrap();
+        let bytes = source
+            .encrypted_backup(&catalog, Some("one"), PASS)
+            .unwrap();
+
+        let dest = AuthStore::new(root.path().join("target.toml"));
+        dest.save_profile("one", "work", "synthetic-local").unwrap();
+        let expected = reviewed(&dest);
+        dest.save_api_key("two", "synthetic-later").unwrap();
+        let result = dest
+            .restore_backup_if_current(&catalog, &bytes, PASS, &expected)
+            .unwrap();
+        assert_eq!(result, (1, 1));
+        let after = dest.load().unwrap();
+        let one = &after.providers["one"];
+        assert_eq!(one.profile_names(), ["work", "new"]);
+        assert!(one.api_key == "synthetic-local");
+        assert!(one.inactive_profiles["new"] == "synthetic-new");
+        assert!(after.providers["two"].api_key == "synthetic-later");
+
+        // A successful merge changes the reviewed revision too. An old
+        // confirmation cannot be used a second time, even for a no-op.
+        let before = fs::read(dest.path()).unwrap();
+        assert!(dest
+            .restore_backup_if_current(&catalog, &bytes, PASS, &expected)
+            .is_err());
+        let current = reviewed(&dest);
+        assert_eq!(
+            dest.restore_backup_if_current(&catalog, &bytes, PASS, &current)
+                .unwrap(),
+            (0, 2)
+        );
+        assert!(fs::read(dest.path()).unwrap() == before);
     }
 
     #[test]

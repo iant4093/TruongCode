@@ -583,3 +583,67 @@ async fn noninteractive_narrow_plain_and_reduced_motion_sign_ins_stay_static() {
         assert!(!store.path().exists());
     }
 }
+
+#[test]
+fn reconnect_cancellation_and_signals_restore_the_terminal_before_any_oauth_start() {
+    let base = "http://127.0.0.1:9";
+    for action in ["escape", "interrupt", "paste", "signal"] {
+        let root = tempfile::tempdir().unwrap();
+        let config = registrations(base);
+        let (paths, store) = setup(root.path(), &config);
+        let old = saved(&format!("{base}/mcp"), "synthetic-original");
+        store.write_server("zulu", &old).unwrap();
+        let mut command = export_command(
+            root.path(),
+            &paths.workspace_root,
+            &["mcp", "auth", "zulu", "--no-browser"],
+        );
+        // SAFETY: restore only the test child's signal disposition using
+        // async-signal-safe functions between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::signal(libc::SIGTERM, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut term = Pty::attach(command, false);
+        term.wait("Re-authenticate? [y/N]");
+        term.wait("Choice: No");
+        assert_ne!(flags(&term.slave), term.initial);
+        if action == "paste" {
+            term.send(b"\x1b[200~yes\rsynthetic-paste\x1b[201~");
+        } else {
+            term.send(b"\x1b[C");
+            term.wait("Choice: Yes");
+            assert!(term.child.try_wait().unwrap().is_none());
+            match action {
+                "escape" => term.send(b"\x1b"),
+                "interrupt" => term.send(b"\x03"),
+                _ => signal_owned_terminal(&mut term, libc::SIGTERM),
+            }
+        }
+        let status = if action == "signal" {
+            128 + libc::SIGTERM
+        } else {
+            0
+        };
+        wait_for_export_exit(&mut term, status);
+        let out = String::from_utf8_lossy(&term.bytes);
+        assert_eq!(out.contains("Cancelled."), action != "signal");
+        assert_eq!(out.matches("\x1b[?2004h").count(), 1);
+        assert_eq!(out.matches("\x1b[?2004l").count(), 1);
+        for hidden in [
+            "synthetic-",
+            "http://",
+            "Starting OAuth",
+            "Waiting for sign-in",
+            "Interrupted",
+        ] {
+            assert!(!out.contains(hidden));
+        }
+        assert_eq!(store.read_server("zulu").unwrap(), Some(old));
+        assert_eq!(fs::read_to_string(&paths.global_config).unwrap(), config);
+    }
+}

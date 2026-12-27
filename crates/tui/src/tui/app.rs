@@ -1457,6 +1457,7 @@ impl Host {
         let mut mouse_capture = true;
         let mut title_failed = false;
         let mut cursor_enabled = super::terminal::cursor::enabled();
+        let mut graphics = super::terminal::graphics::Screen::default();
         let mut bell = super::terminal::attention::Screen::default();
         let mut status = super::terminal::program_status::Screen::default();
         let mut colors = super::theme::colors::ColorOverride::default();
@@ -1598,11 +1599,16 @@ impl Host {
                             self.state.push_notice(NoticeKind::Warning, "Could not change mouse capture in this terminal. Use PgUp and PgDn to scroll.");
                         }
                     }
+                    let mut tiles = Vec::new();
+                    let direct = self.options.kitty_graphics && !self.options.mini_scrollback;
                     let completed = terminal
                         .draw(|frame| {
                             self.sync_prompt_images(frame.area());
                             self.prepare_session_images();
                             render::draw_interactive(frame, &mut self.state);
+                            if direct {
+                                tiles = render::graphics::collect(frame, &self.state);
+                            }
                         })
                         .map_err(TuiError::Io)?;
                     startup_ready = self.state.debug.finish_startup();
@@ -1613,6 +1619,7 @@ impl Host {
                     self.review_screen
                         .painted(completed.area.as_size(), &self.state);
                     self.request_session_image();
+                    graphics.sync(terminal.backend_mut(), tiles)?;
                 }
                 self.state.note_barrier = false;
                 self.state.terminals.painted_chat();
@@ -10338,6 +10345,10 @@ mod tests {
         assert_eq!(host.state.composer.text(), "next-request-two");
         assert!(host.state.queued().is_none());
         host_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
+        assert!(host.state.queued().is_none());
+        assert_eq!(host.state.composer.text(), "next-request-two");
+        assert!(fork_picker::draw(&mut host, 110, 25).contains("next-request-two"));
+        host_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
         host_type(&mut host, "next-request-three").await;
         host_key_plain(&mut host, KeyCode::F(8)).await;
         assert!(host.state.composer.is_empty());
@@ -10589,6 +10600,9 @@ mod tests {
             host_key(&mut host, KeyCode::Char('k'), KeyModifiers::CONTROL).await;
             assert!(host.state.queued().is_none());
             assert_eq!(host.state.composer.text(), "save for later");
+            host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+            assert_eq!(host.state.composer.text(), "save for later");
+            assert!(fork_picker::draw(&mut host, 110, 25).contains("save for later"));
             host.state.composer.clear();
             assert!(host
                 .runtime

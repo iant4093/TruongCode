@@ -670,3 +670,158 @@ fn backup_cli_mismatched_terminals_are_rejected_before_consuming_redirected_byte
     assert!(!lab.paths.auth_file.exists());
     assert_eq!(flags(&other.slave), other.initial);
 }
+
+#[test]
+fn new_backup_checks_unicode_minimum_and_byte_ceiling_before_requesting_a_repeat() {
+    let lab = Lab::new();
+    lab.seed();
+    let before = fs::read(&lab.paths.auth_file).unwrap();
+    for invalid in [format!("  {} ", "🌔".repeat(11)), "🌔".repeat(1025)] {
+        let mut term = lab.export("alpha");
+        term.wait(BEGIN);
+        term.send(invalid.as_bytes());
+        term.send(b"\r");
+        let text = finish(term, 1);
+        assert!(text.contains("at least 12 characters and at most 4096 bytes"));
+        assert!(!text.contains(AGAIN) && !text.contains(['🌔', '*', '\x1b']));
+        assert!(!lab.path().exists());
+        assert!(fs::read(&lab.paths.auth_file).unwrap() == before);
+    }
+    let valid = "🌔".repeat(1024);
+    let mut term = lab.export("alpha");
+    term.wait(BEGIN);
+    term.send(valid.as_bytes());
+    term.send(b"\r");
+    term.wait(AGAIN);
+    term.send(valid.as_bytes());
+    term.send(b"\r");
+    let text = finish(term, 0);
+    assert!(text.contains("Encrypted backup saved"));
+    assert!(!text.contains(['🌔', '*', '\x1b']));
+    assert!(fs::read(&lab.paths.auth_file).unwrap() == before);
+}
+
+#[test]
+fn backup_passphrase_cursor_edits_preserve_the_exact_original_value() {
+    let lab = Lab::new();
+    lab.seed();
+    let mut term = lab.export("alpha");
+    term.wait(BEGIN);
+    term.send(b"discard\x15local-transfer\x01synthetic-\x05bad\x02\x02\x02\x0b\r");
+    term.wait(AGAIN);
+    enter(&mut term);
+    let text = finish(term, 0);
+    assert!(text.contains("Encrypted backup saved"));
+    assert!(!text.contains(['*', '\x1b']));
+    let target = Lab::new();
+    let mut restore = target.import(&lab.path());
+    restore.wait(RESTORE);
+    restore.send("synthetic-local-transf🦀er\x1b[D\x1b[D\x7f\r".as_bytes());
+    let text = finish(restore, 0);
+    assert!(text.contains("Restored") && !text.contains(['🦀', '*', '\x1b']));
+    assert!(target.store().load().unwrap().providers["alpha"].api_key == "synthetic-work");
+}
+
+#[test]
+fn backup_export_keeps_the_reviewed_selection_during_passphrase_confirmation() {
+    for change in [
+        "switch",
+        "inactive",
+        "unrelated",
+        "all-added",
+        "all-removed",
+    ] {
+        let lab = Lab::new();
+        lab.seed();
+        let store = lab.store();
+        if change == "all-added" {
+            assert!(store.remove_api_key("beta").unwrap());
+        }
+        let mut term = if change.starts_with("all-") {
+            lab.start(&["auth", "export", "--all", "-o"], &lab.path())
+        } else {
+            lab.export("alpha")
+        };
+        term.wait(BEGIN);
+        enter(&mut term);
+        term.wait(AGAIN);
+        match change {
+            "switch" => store.switch_profile("alpha", "home").unwrap(),
+            "inactive" => {
+                store
+                    .save_profile("alpha", "home", "synthetic-new-home")
+                    .unwrap();
+                store.switch_profile("alpha", "work").unwrap();
+            }
+            "all-removed" => assert!(store.remove_api_key("beta").unwrap()),
+            _ => store.save_api_key("beta", "synthetic-later").unwrap(),
+        }
+        let before = fs::read(&lab.paths.auth_file).unwrap();
+        enter(&mut term);
+        let allowed = change == "unrelated";
+        let text = finish(term, i32::from(!allowed));
+        assert_eq!(text.contains("Encrypted backup saved"), allowed);
+        assert!(fs::read(&lab.paths.auth_file).unwrap() == before);
+        if allowed {
+            let target = Lab::new();
+            let mut restore = target.import(&lab.path());
+            restore.wait(RESTORE);
+            enter(&mut restore);
+            assert!(finish(restore, 0).contains("Restored 2 profiles"));
+            let imported = target.store().load().unwrap();
+            assert_eq!(imported.providers.len(), 1);
+            assert_eq!(
+                imported.providers["alpha"],
+                store.load().unwrap().providers["alpha"]
+            );
+        } else {
+            assert!(text.contains("changed"));
+            assert!(!lab.path().exists());
+        }
+    }
+}
+
+#[test]
+fn backup_file_and_stdin_restore_refuse_a_changed_second_provider_without_partial_writes() {
+    let source = Lab::new();
+    source.seed();
+    let catalog = catalog_for(&source.paths).unwrap();
+    let bytes = source
+        .store()
+        .encrypted_backup(&catalog, None, PASS)
+        .unwrap();
+    fs::write(source.path(), &bytes).unwrap();
+    for piped in [false, true] {
+        for change in ["added", "removed", "rotated"] {
+            let target = Lab::new();
+            let store = target.store();
+            if change != "added" {
+                store.save_api_key("beta", "synthetic-old").unwrap();
+            }
+            let mut term = if piped {
+                let mut input = pipe_import(&target);
+                input.child.stdin.take().unwrap().write_all(&bytes).unwrap();
+                input
+            } else {
+                target.import(&source.path())
+            };
+            term.wait(RESTORE);
+            if change == "removed" {
+                assert!(store.remove_api_key("beta").unwrap());
+            } else {
+                store.save_api_key("beta", "synthetic-later").unwrap();
+            }
+            let before = fs::read(&target.paths.auth_file).ok();
+            enter(&mut term);
+            let text = if piped {
+                finish_pipe(term, 1)
+            } else {
+                finish(term, 1)
+            };
+            assert!(text.contains("changed") && !text.contains("Restored"));
+            assert!(fs::read(&target.paths.auth_file).ok() == before);
+            assert!(!store.load().unwrap().providers.contains_key("alpha"));
+            assert!(fs::read(source.path()).unwrap() == bytes);
+        }
+    }
+}

@@ -517,15 +517,11 @@ fn named_profile<'a>(names: &[&'a str], name: &str) -> Result<&'a str, CliError>
 }
 
 fn confirm_logout(provider: &str, name: &str) -> Result<(), CliError> {
-    eprint!(
-        "Remove saved profile {} for {}? [y/N] ",
+    if !super::confirm::ask(&format!(
+        "Remove saved profile {} for {}?",
         super::display::label(name),
         super::display::label(provider)
-    );
-    io::stderr().flush()?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    if !matches!(line.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
+    ))? {
         return Err(CliError::Message("Cancelled.".into()));
     }
     Ok(())

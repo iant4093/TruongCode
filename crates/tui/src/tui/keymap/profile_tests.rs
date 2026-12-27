@@ -31,6 +31,51 @@ fn profile_supports_names_alternates_disabling_and_legacy_identifiers() {
 }
 
 #[test]
+fn prompt_queue_profile_reserves_leader_return_for_one_action() {
+    let raw = r#"{"keybinds":{"prompt_queue":["<leader>return","f6"],"session.list":"f4"}}"#;
+    let map: Keymap = serde_json::from_str(raw).unwrap();
+    let action = Action::from_id("prompt.queue").unwrap();
+    assert_eq!(Action::from_id("prompt_queue"), Some(action));
+    let chord = Stroke::parse("<leader>return").unwrap();
+    assert_eq!(Keymap::default().active(action), [chord]);
+    for alias in ["leader+enter", "<leader>return", "<leader>enter"] {
+        assert_eq!(map.bound(Stroke::parse(alias).unwrap()), Some(action));
+    }
+    assert_eq!(map.label_for(action, "F11"), "F11 Enter / F6");
+    let profile = map.1.as_ref().unwrap();
+    let saved = profile.encoded(Some((action, Some(&[chord])))).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(value["keybinds"]["prompt_queue"], "<leader>enter");
+    assert!(value["keybinds"].get("prompt.queue").is_none());
+    assert_eq!(value["keybinds"]["session.list"], "f4");
+    let map: Keymap = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(map.active(action), [chord]);
+    for bad in [
+        r#"{"prompt.queue":"return"}"#,
+        r#"{"prompt.queue":"enter"}"#,
+        r#"{"prompt.queue":"tab"}"#,
+        r#"{"prompt.queue":"ctrl+enter"}"#,
+        r#"{"prompt_queue":"alt+enter"}"#,
+        r#"{"prompt.queue":"shift+enter"}"#,
+        r#"{"prompt.queue":"<leader>ctrl+enter"}"#,
+        r#"{"input.newline":"<leader>enter"}"#,
+        r#"{"session.new":"<leader>return"}"#,
+        r#"{"prompt.queue":"<leader>enter,<leader>return"}"#,
+        r#"{"prompt.queue":"f6","prompt_queue":"none"}"#,
+        r#"{"prompt.queue":"<leader>j","prompt.stash":"<leader>j"}"#,
+        r#"{"prompt.queue":"ctrl+q"}"#,
+        r#"{"prompt.queue":"ctrl+s"}"#,
+        r#"{"prompt.queue":"ctrl+c"}"#,
+        r#"{"prompt.queue":"ctrl+alt+a"}"#,
+        r#"{"prompt.queue":"f8"}"#,
+        r#"{"prompt.queue":"f9"}"#,
+        r#"{"keybinds":{"prompt_queue":{"name":"return"}}}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn clear_prompt_aliases_cannot_override_protected_or_stash_shortcuts() {
     let name = Action::from_id("prompt.clear").unwrap();
     assert!(Keymap::default().active(name).is_empty());

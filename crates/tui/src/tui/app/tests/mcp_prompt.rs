@@ -374,6 +374,8 @@ async fn mcp_prompt_stash_recall_and_undo_keep_the_original_binding() {
         host.state.composer.mcp_pin().unwrap().binding.as_ref(),
         Some(&original)
     );
+    draw(&mut host);
+    assert!(!host.state.picker_barrier);
     host_key_plain(&mut host, KeyCode::Enter).await;
     assert!(host.state.overlay.is_none() && !host.state.busy);
     assert!(!marker.exists() && provider.turn_requests().is_empty());

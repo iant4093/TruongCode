@@ -33517,6 +33517,28 @@ html[data-resolved-scheme='light'] .browser-diag-error {
   font-size: 10px;
 }
 
+.review-hunk-slot:empty { display: none; }
+.review-hunk-slot,
+.review-hunk-steps {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+.review-hunk-steps {
+  gap: 1px;
+  font-size: 11px;
+  color: var(--text-muted);
+  user-select: none;
+}
+.review-hunk-steps .icon-button {
+  width: 23px;
+  height: 23px;
+  min-height: 23px;
+}
+.review-diff .diff-hunk-head[data-review-hunk-current] {
+  box-shadow: inset 2px 0 0 var(--text-secondary);
+}
+
 .review-diff-meta {
   max-width: 100%;
   display: inline-flex;

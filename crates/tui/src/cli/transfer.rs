@@ -616,12 +616,22 @@ pub struct ParsedSessionImport {
     pub messages: Vec<ImportedMessage>,
 }
 
+// Native and OpenCode containers have different rules for media, tools
+// and source metadata. Never let a mixed file pick one by field order.
+fn mixed_envelope<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "ambiguous session export with both session and info",
+    ))
+}
+
 /// Tolerant wire shape of an export envelope: unknown fields are ignored, ids
 /// and timestamps are optional (validated when present) and only `messages` +
 /// the `session` object are structurally required.
 #[derive(Debug, Deserialize)]
 struct ImportEnvelope {
     session: ImportSession,
+    #[serde(rename = "info", default, deserialize_with = "mixed_envelope")]
+    _other: (),
     /// Source workspace path: validated as a string when present, ignored.
     #[serde(default, rename = "workspace_path")]
     _workspace_path: Option<String>,
@@ -760,12 +770,19 @@ pub(super) fn parse_input(
     json: &str,
     from_opencode: bool,
     include_media: bool,
-) -> Result<ImportInput, TransferError> {
+) -> Result<(ImportInput, bool), TransferError> {
     if from_opencode {
-        opencode::parse(json, include_media)
-    } else {
-        parse_native(json)
+        return opencode::parse(json, include_media).map(|input| (input, true));
     }
+    // Auto-detection is deliberately text-only. Media needs two explicit
+    // options even if a future caller bypasses the CLI argument checks.
+    if include_media {
+        return Err(invalid("embedded OpenCode media requires --from-opencode"));
+    }
+    if opencode::current_export(json) {
+        return opencode::parse(json, false).map(|input| (input, true));
+    }
+    parse_native(json).map(|input| (input, false))
 }
 
 /// Validate and normalize an exported session JSON payload.

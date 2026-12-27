@@ -67,6 +67,7 @@ pub(super) mod failure;
 mod file_paths;
 mod fork;
 mod goal;
+pub(super) mod graphics;
 mod highlights;
 pub(super) mod jobs;
 mod keymap;
@@ -144,6 +145,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    if let Some(images) = &mut state.prompt_images {
+        images.drawn.clear();
+    }
     let start = Instant::now();
     // Every private overlay, early return and hidden strip retires the
     // clock unless this draw actually paints a running tab.
@@ -922,9 +926,12 @@ fn draw_chat(
         state.selection.clear();
     }
     if let Some(viewport) = viewport {
+        if let Some(images) = &mut state.prompt_images {
+            images.drawn = viewport.image_hits.staged;
+        }
         state.selection.bind(
             viewport.selection,
-            viewport.image_hits,
+            viewport.image_hits.hits,
             frame.area().as_size(),
         );
         state.transcript_width = viewport.width;
@@ -982,7 +989,7 @@ struct Viewport {
     output: Option<(usize, usize)>,
     selection: Option<TextProjection>,
     images: Vec<super::media::Source>,
-    image_hits: Vec<super::thumbnail::session::Painted>,
+    image_hits: graphics::Targets,
     track: Option<Track>,
     width: usize,
     height: usize,
@@ -2073,7 +2080,10 @@ fn render_transcript(
         output,
         selection,
         images: visible_images,
-        image_hits,
+        image_hits: graphics::Targets {
+            hits: image_hits,
+            ..Default::default()
+        },
         track,
         width,
         height,
@@ -3125,7 +3135,7 @@ fn render_composer(
     state: &AppState,
     theme: &Theme,
     images: Option<&super::thumbnail::PromptImages>,
-    mut image_hits: Option<&mut Vec<super::thumbnail::session::Painted>>,
+    mut image_hits: Option<&mut graphics::Targets>,
     mut labels: Option<&mut super::queue::Labels>,
 ) -> Option<Box<ComposerTargets>> {
     if area.height == 0 || area.width == 0 {
@@ -3357,8 +3367,9 @@ fn render_composer(
                             PREVIEW_HEIGHT,
                         );
                         let bounds = media::render_thumbnail(frame, cell, image, theme);
-                        if state.selectable_chat() {
-                            if let Some(hits) = image_hits.as_deref_mut() {
+                        if let Some(hits) = image_hits.as_deref_mut() {
+                            hits.staged.push((*index, bounds));
+                            if state.selectable_chat() {
                                 let cells = session_images::painted_cells(frame, bounds, theme);
                                 if let Some(hit) = super::thumbnail::session::Painted::new(
                                     state,
@@ -3366,7 +3377,7 @@ fn render_composer(
                                     image,
                                     cells,
                                 ) {
-                                    hits.push(hit);
+                                    hits.hits.push(hit);
                                 }
                             }
                         }
@@ -4091,7 +4102,10 @@ fn footer_with_hint(
             }
         }
         Overlay::Queue(menu) => {
-            if menu.deleting {
+            if menu.filter_rejected {
+                add_key_hint(&mut spans, "Backspace", "previous filter", theme);
+                add_key_hint(&mut spans, "Esc", "close", theme);
+            } else if menu.deleting {
                 add_key_hint(&mut spans, "Del / Ctrl+D", "confirm removal", theme);
                 add_key_hint(&mut spans, "Esc", "keep", theme);
             } else {
@@ -7007,7 +7021,12 @@ fn render_queue(
         format!("› {query}▌"),
         Style::new().fg(theme.accent),
     )];
-    if menu.matches.is_empty() {
+    if menu.filter_rejected {
+        lines.push(Line::styled(
+            "Backspace to restore the previous filter",
+            theme.muted_style(),
+        ));
+    } else if menu.matches.is_empty() {
         lines.push(Line::styled("No matching prompts", theme.muted_style()));
     }
     let start = visible_window(menu.selected, menu.matches.len(), rows);
@@ -7028,7 +7047,9 @@ fn render_queue(
         let row = format!("{marker} {}  {short}", index + 1);
         lines.push(Line::styled(truncate_display(&row, width), style));
     }
-    let (hint, color) = if menu.click_wait && (rect.width < 38 || rect.height < 7 || preview == 0) {
+    let (hint, color) = if menu.filter_rejected {
+        ("Use a single line of up to 256 characters.", theme.warning)
+    } else if menu.click_wait && (rect.width < 38 || rect.height < 7 || preview == 0) {
         ("Enlarge to review · Esc back", theme.warning)
     } else if menu.deleting && (rect.width < 38 || rect.height < 7) {
         ("Enlarge to confirm removal", theme.warning)

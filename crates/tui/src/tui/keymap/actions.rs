@@ -19,8 +19,13 @@ impl AppState {
         leader: bool,
         protect: PromptGuard<'_>,
     ) -> Option<Vec<Effect>> {
-        if self.keymap.0.is_empty() || self.overlay.is_modal() || !self.prompt_available() {
+        if self.keymap.0.is_empty() || self.overlay.is_modal() {
             return None;
+        }
+        if !self.prompt_available() {
+            // A disabled enqueue cannot become an unrelated default command
+            // (for example F5 opening Skills) while a turn is cancelling.
+            return self.keymap.queue_binding(key, leader).then(Vec::new);
         }
         let stroke = Stroke::pressed(key, leader);
         let picked = self.keymap.bound(stroke);
@@ -206,6 +211,7 @@ impl AppState {
             Console => return self.open_debug("console", false),
             Fork => return self.fork_picker(false),
             ClearPrompt => self.clear_prompt(protect),
+            QueuePrompt => return self.queue_shortcut(),
             StashPrompt | RestorePrompt => self.draft_shortcut(action == RestorePrompt),
             StashList if self.worker_parent.is_some() => self.worker_notice(),
             StashList => self.open_stash(),

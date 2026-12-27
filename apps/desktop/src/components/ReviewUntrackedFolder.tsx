@@ -2,7 +2,9 @@ import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from '
 import { ArrowLeft, ChevronLeft, ChevronRight, FolderSearch, Maximize2, Minimize2 } from 'lucide-react';
 import { reviewUntrackedFolder, type SessionReview } from '../contract';
 import type { EffectiveKeymap } from '../lib/keymap';
-import { reviewFileKeys, stepReviewFile } from '../lib/reviewKeys';
+import { reviewFileKeys, stepReviewFile, stepReviewHunk } from '../lib/reviewKeys';
+import type { HunkStep } from '../lib/reviewHunks';
+import { ReviewHunks } from './ReviewHunks';
 import { watchReviewFiles, type ReviewFileWatch } from '../lib/reviewCommentQuotes';
 import { unavailableUntracked, untrackedPath } from '../lib/reviewUntracked';
 import { isTauri } from '../lib/tauri';
@@ -121,6 +123,7 @@ export function ReviewUntrackedFolder({
   const [selected, setIndex] = useState(0);
   const localPane = useRef<HTMLDivElement>(null);
   const pane = layout?.pane ?? localPane;
+  const hunkStep = useRef<HunkStep | null>(null);
   const heading = useRef<HTMLButtonElement>(null);
   const pending = useRef<{ request: Request; promise: Promise<SessionReview | null> } | null>(null);
   const current = result?.request === request ? result : null;
@@ -216,6 +219,7 @@ export function ReviewUntrackedFolder({
       return;
     }
     if (!readingKeys && find.handleKey(event, !!event.target.closest('.untracked-files'))) return;
+    if (stepReviewHunk(event, pane.current, keymap, hunkStep.current)) return;
     if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
         event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement) return;
     if (event.key === 'Escape') {
@@ -275,6 +279,8 @@ export function ReviewUntrackedFolder({
             {...(canCycle && reviewFileKeys)}>
             <div className="review-diff-head">
               <bdi className="review-diff-path mono" title={file.path}>{file.path}</bdi>
+              {file.diff && !file.binary && <ReviewHunks pane={pane} step={hunkStep} file={file} diff={file.diff}
+                disabled={!!readingKeys || find.open || stale} partial={file.truncated} />}
               {!file.binary && <span className="review-row-stats">+{file.additions}</span>}
             </div>
             {file.truncated && <div className="review-diff-truncated">This file’s preview is incomplete.</div>}

@@ -232,3 +232,115 @@ fn direct_terminal_search_protects_titles_snippets_workspace_and_unmatched_queri
         .all(|line| line.is_empty() || line == "(private row)"));
     assert!(!root.path().join("state").exists());
 }
+
+#[test]
+fn terminal_search_checks_source_fields_before_either_preview_edge_or_scan_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let repo = SqliteRepository::open(database_path(&paths)).unwrap();
+    let workspace = normalize_path(&paths.workspace_root);
+    let create = |title: &str| {
+        repo.create_session(&NewSession::new(&workspace, "test").with_title(title))
+            .unwrap()
+            .id
+    };
+    let message = |id, text: String| {
+        repo.append_message(&Message::text(
+            id,
+            Role::User,
+            text,
+            opencode_core::now_millis(),
+        ))
+        .unwrap();
+    };
+    // Both sides of a match can cut a known value in half. Neither
+    // fragment alone would trigger the ordinary post-rendering check.
+    let both = create("First by relevance");
+    message(both, format!("needle{}{KEY}", "m".repeat(80)));
+    repo.append_message(&Message::new(
+        both,
+        Role::Tool,
+        vec![opencode_core::MessagePart::tool_result(
+            "local",
+            "read",
+            format!("{KEY}{}needle", "b".repeat(34)),
+            false,
+            false,
+        )],
+        opencode_core::now_millis(),
+    ))
+    .unwrap();
+    message(create("Visible neighbor"), "needle public 東京".to_owned());
+    message(
+        create("Collapsed spaces"),
+        format!("needle{}squashed\t  value", "q".repeat(82)),
+    );
+    message(
+        create("Bounded field"),
+        format!("needle cut here {}{KEY}", "x".repeat(15_974)),
+    );
+    create(&format!("needle title-cut {}{KEY}", "z".repeat(180)));
+    let before = repo.list_sessions().unwrap();
+
+    for mode in ["pager", "direct", "json"] {
+        let mut command = export_command(
+            root.path(),
+            &paths.workspace_root,
+            &["sessions", "--search", "needle"],
+        );
+        command.env("COLLAPSED_API_KEY", "squashed value");
+        if mode == "direct" {
+            command.arg("--no-pager");
+        } else if mode == "json" {
+            command.arg("--json");
+        }
+        let mut term = Pty::attach(command, false);
+        if mode == "pager" {
+            term.wait(ENTER);
+            WorkbenchScreen::new().wait(
+                &mut term,
+                &["q quit", "(private row)", "needle public 東京"],
+            );
+            term.send(b"q");
+        }
+        wait_for_export_exit(&mut term, 0);
+        let text = std::str::from_utf8(&term.bytes).unwrap();
+        if mode == "json" {
+            let rows: Vec<serde_json::Value> = serde_json::from_str(text).unwrap();
+            assert_eq!(rows.len(), 5);
+            assert_eq!(rows[1]["id"], both.to_string());
+            assert_eq!(rows[1]["match_count"], 2);
+            let prefix = rows[1]["snippets"][0]["text"].as_str().unwrap();
+            let suffix = rows[1]["snippets"][1]["text"].as_str().unwrap();
+            assert!(prefix.contains("synthetic-") && !prefix.contains(KEY));
+            assert!(suffix.contains("credential") && !suffix.contains(KEY));
+            assert!(text.contains("synthetic-") && text.contains("credential"));
+            assert!(text.contains("cut here") && text.contains("title-cut"));
+            assert!(text.contains("squashed") && !text.contains("(private row)"));
+            continue;
+        }
+        for fragment in [
+            "synthetic-",
+            "credential",
+            "mmmmm",
+            "bbbbb",
+            "cut here",
+            "title-cut",
+            "squashed",
+        ] {
+            assert!(!text.contains(fragment), "{mode}: {fragment}");
+        }
+        if mode == "direct" {
+            assert!(!text.contains(ENTER));
+            assert_eq!(text.matches("(private row)").count(), 6);
+            assert!(text.starts_with("(private row)"));
+            assert!(text.contains("2 matches (0 title, 1 message, 1 tool)"));
+            assert!(text.contains("needle public 東京"));
+            assert!(
+                text.find("First by relevance").unwrap() < text.find("Visible neighbor").unwrap()
+            );
+        }
+    }
+    assert_eq!(repo.list_sessions().unwrap(), before);
+    assert!(!root.path().join("state").exists());
+}

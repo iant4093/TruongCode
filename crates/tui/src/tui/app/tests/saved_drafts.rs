@@ -188,6 +188,52 @@ async fn custom_stash_keys_keep_live_attachment_bytes_and_respect_the_focused_ed
 }
 
 #[tokio::test]
+async fn restore_needs_a_painted_frame_after_unfiltered_memory_and_saved_rows() {
+    let provider = MockAnthropic::start().await;
+    for mini in [None, Some(8)] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini;
+        let draft = "Restore café";
+        save(&mut host, draft).await;
+        let bytes = std::fs::read(store_path(&host)).unwrap();
+        for saved in [false, true] {
+            if saved {
+                assert!(browse(&mut host).await.contains(draft));
+            } else {
+                terminal_key(&mut host, KeyCode::F(10)).await;
+                assert!(draw(&mut host).contains(draft));
+            }
+            terminal_key(&mut host, KeyCode::Enter).await;
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.state.composer.text(), draft);
+            assert!(host.state.picker_barrier && host.awaiting_confirmation_frame());
+            fork_picker::draw(&mut host, 21, 6);
+            assert!(host.state.picker_barrier);
+            host.handle_terminal_event(Event::Resize(72, 20)).await;
+            terminal_key(&mut host, KeyCode::Enter).await;
+            assert!(host.state.composer.history().is_empty());
+            assert!(host.active_job.is_none() && !host.state.busy);
+            assert_eq!(host.state.composer.text(), draft);
+            let painted = fork_picker::draw(&mut host, 72, 20);
+            assert!(painted.contains(draft), "{painted}");
+            assert!(!host.state.picker_barrier);
+            assert_eq!(std::fs::read(store_path(&host)).unwrap(), bytes);
+            host.state.composer.clear();
+        }
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn stash_filter_projects_only_the_visible_preview_and_rechecks_the_selected_memory_row() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);
@@ -811,6 +857,11 @@ async fn saved_drafts_refuse_unsafe_lines_credentials_attachments_and_marked_con
         assert!(!path.exists());
         host_key(&mut host, KeyCode::F(9), KeyModifiers::SHIFT).await;
         assert_eq!(host.state.composer.text(), unsafe_text);
+        assert!(host.state.picker_barrier);
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        assert_eq!(host.state.composer.text(), unsafe_text);
+        draw(&mut host);
+        assert!(!host.state.picker_barrier);
         host.state.composer.clear();
     }
     f.write_workspace_file("sample.pdf", "%PDF-1.7\npayload\n%%EOF");
@@ -820,6 +871,9 @@ async fn saved_drafts_refuse_unsafe_lines_credentials_attachments_and_marked_con
     assert!(host.state.overlay.is_none() && !path.exists());
     host_key(&mut host, KeyCode::F(9), KeyModifiers::SHIFT).await;
     assert!(host.state.has_files());
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    assert!(host.state.has_files() && host.state.picker_barrier);
+    draw(&mut host);
     host_key_plain(&mut host, KeyCode::F(9)).await;
     host.state.composer.set_text("Selected source excerpt  ");
     host.state.composer.note_file(0, "main.rs", true);

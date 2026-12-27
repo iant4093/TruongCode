@@ -3,7 +3,7 @@
 // output and unified diff) followed by the working plan, LSP diagnostics and
 // workspace warnings. The dock owns the tab strip, close control and width;
 // this panel no longer renders its own heading/close button.
-import { memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -37,6 +37,7 @@ import type { TodoSummary } from '../lib/todos';
 import { formatDuration, summarizeToolCall } from '../lib/format';
 import { timelineTargets } from '../lib/toolChange';
 import { readRequestLabel } from '../lib/toolRead';
+import { patchCallSummary } from '../lib/toolPatchSummary';
 import { toolStatusLabel, toolStatusTone } from '../lib/view';
 import { DiffView } from './DiffView';
 import { InspectorFind, type InspectorTextActions } from './InspectorFind';
@@ -228,7 +229,9 @@ function InspectorImpl({
   const imageCount = tool && !cancelled ? tool.images.length : 0;
   const request = open && showReadRequests && textActions && tool?.name === 'read'
     ? readRequestLabel(tool, textActions.workspace, timelineTargets(tool, textActions.workspace).file) : undefined;
-  const summary = request?.label ?? (tool ? summarizeToolCall(tool.name, tool.arguments) : '');
+  const workspace = open && showReadRequests ? textActions?.workspace : undefined;
+  const patch = useMemo(() => tool && patchCallSummary(tool, workspace), [tool, workspace]);
+  const summary = request?.label ?? patch?.label ?? (tool ? summarizeToolCall(tool.name, tool.arguments) : '');
   const durationLabel = tool
     ? tool.durationMs !== null
       ? formatDuration(tool.durationMs)

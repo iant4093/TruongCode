@@ -905,12 +905,16 @@ async fn palette_stashes_and_restores_an_exact_unsent_draft_in_both_layouts() {
         }
         assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
         assert!(host.state.handle_key(repeat, Instant::now()).is_empty());
+        assert!(host.state.picker_barrier && host.awaiting_confirmation_frame());
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
         assert_eq!(host.state.composer.text(), body);
         assert_eq!(host.state.composer.cursor(), cursor);
         assert_eq!(host.state.composer.selection(), selection);
         assert_eq!(host.state.pending_files.batch_id(), batch);
         assert_eq!(host.state.stash_len(), 0);
         assert!(host.state.composer.history().is_empty());
+        assert!(fork_picker::draw(&mut host, 90, 22).contains("private café"));
+        assert!(!host.state.picker_barrier);
         assert!(host.state.pending_files.remove(0));
         host.state.composer.clear();
     }

@@ -5,6 +5,8 @@
 // numbers into compact ledger labels so every surface (rail, header, turn
 // card, inspector) formats them the same way.
 
+import { patchArgumentSummary } from './toolPatchSummary';
+
 /** Coerce an unknown rejection / thrown value into a readable message. */
 export function describeError(reason: unknown): string {
   if (reason instanceof Error) {
@@ -337,19 +339,10 @@ export function summarizeToolCall(name: string, args: unknown): string {
         ? `${todos.length} ${todos.length === 1 ? 'task' : 'tasks'}`
         : '';
     }
-    case 'apply_patch': {
-      const patch = argString(args, 'patch') ?? '';
-      const files = [...patch.matchAll(/^\+\+\+ (?:b\/)?(.+)$/gm)]
-        .map((match) => match[1].trim())
-        .filter((file) => file.length > 0 && file !== '/dev/null');
-      if (files.length === 0) {
-        return 'patch';
-      }
-      return truncate(
-        files.length > 1 ? `${files[0]} +${files.length - 1} more` : files[0],
-        84,
-      );
-    }
+    case 'apply_patch':
+      return patchArgumentSummary(args);
+    case 'patch':
+      return 'patch';
     case 'subagent': {
       const title = argString(args, 'description');
       const action = argString(args, 'action');

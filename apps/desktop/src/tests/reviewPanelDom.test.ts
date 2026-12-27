@@ -544,6 +544,118 @@ describe('ReviewPanel diff navigation', () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  const separated = () => reviewFile(LONG_PATH, 'modified', MODIFIED_DIFF +
+    '@@ -41 +41 @@\n-previous\n+middle\n@@ -95 +95 @@\n-then\n+now\n', 3, 3);
+
+  it('steps between displayed hunks at fractional zoom while preserving horizontal scroll, focus and reviewed marks', async () => {
+    vi.mocked(reviewChanges).mockResolvedValue(gitReview({ source: 'session', files: [separated(), FILES[1]] }));
+    await renderPanel({ workspacePath: '/work' });
+    const body = pane();
+    const mark = container.querySelector<HTMLInputElement>('[aria-label="Mark file reviewed"]')!;
+    act(() => mark.click());
+    const next = action('Next hunk');
+    const previous = action('Previous hunk');
+    expect(next.getAttribute('aria-keyshortcuts')).toBe('Shift+]');
+    const count = () => body.querySelector('[data-review-hunks] [role="status"]')?.textContent;
+    const headers = [...body.querySelectorAll<HTMLElement>('.diff-hunk-head')];
+    const lines = body.querySelector<HTMLElement>('.diff-lines')!;
+    body.style.overflowY = 'auto';
+    body.getBoundingClientRect = () => new DOMRect(0, 20, 540, 150);
+    Object.defineProperty(body, 'offsetWidth', { value: 360 });
+    const title = body.querySelector<HTMLElement>('.review-diff-head')!;
+    title.style.position = 'sticky';
+    title.getBoundingClientRect = () => new DOMRect(0, 20, 540, 30);
+    headers.forEach((header, i) => {
+      header.getBoundingClientRect = () => new DOMRect(0, 50 + ([0, 160, 410][i] - body.scrollTop) * 1.5, 540, 20);
+    });
+    body.focus();
+    lines.scrollLeft = 79;
+    expect(count()).toBe('1/3');
+    expect(arrow('}', body, { shiftKey: true })).toBe(true);
+    expect(count()).toBe('2/3');
+    expect(body.scrollTop).toBe(160);
+    expect(body.querySelector('[data-review-hunk-current]')).toBe(headers[1]);
+    expect(document.activeElement).toBe(body);
+    expect(current()).toBe(LONG_PATH);
+    act(() => next.click());
+    expect(body.scrollTop).toBe(410);
+    expect(arrow(']', body, { shiftKey: true })).toBe(true);
+    expect(body.scrollTop).toBe(0);
+    act(() => previous.click());
+    expect(count()).toBe('3/3');
+    body.scrollTop = 211;
+    act(() => { body.dispatchEvent(new Event('scroll')); });
+    expect(count()).toBe('2/3');
+    expect(arrow('{', body, { shiftKey: true })).toBe(true);
+    expect(body.scrollTop).toBe(0);
+    expect(lines.scrollLeft).toBe(79);
+    expect(mark.checked).toBe(true);
+    expect(arrow(']')).toBe(true);
+    expect(current()).toBe(FILES[1].path);
+    expect(body.querySelector('[data-review-hunks], [data-review-hunk-current]')).toBeNull();
+    expect(arrow('}', body, { shiftKey: true })).toBe(false);
+    act(() => previous.click());
+    expect(current()).toBe(FILES[1].path);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    expect(onQuote).not.toHaveBeenCalled();
+  });
+
+  it('leaves hunk navigation inactive during Find, comment editing, selection, composition and unrelated key chords', async () => {
+    vi.mocked(reviewChanges).mockResolvedValue(gitReview({ source: 'session', files: [separated()] }));
+    const keymap = effectiveKeymap({}, false);
+    keymap.byChord['Shift+]'] = 'commandPalette';
+    await renderPanel({ workspacePath: '/work', keymap });
+    const body = pane();
+    const next = action('Next hunk');
+    const step = (extra = {}) => arrow('[', body, { shiftKey: true, ...extra });
+    next.focus();
+    expect(step()).toBe(false);
+    expect(arrow('Enter', next)).toBe(false);
+    body.focus();
+    expect(arrow(']', body, { shiftKey: true, code: 'BracketRight' })).toBe(false);
+    expect(arrow('}')).toBe(false);
+    for (const extra of [{ altKey: true }, { metaKey: true }, { ctrlKey: true }, { repeat: true },
+      { isComposing: true }, { keyCode: 229 }]) expect(step(extra)).toBe(false);
+    expect(arrow('{', body, { shiftKey: true }, true)).toBe(false);
+    const modal = document.createElement('dialog');
+    modal.open = true;
+    container.appendChild(modal);
+    expect(step()).toBe(false);
+    act(() => next.click());
+    modal.remove();
+    body.setAttribute('inert', '');
+    expect(step()).toBe(false);
+    body.removeAttribute('inert');
+    const selection = document.getSelection()!;
+    selection.selectAllChildren(body.querySelector('.diff-text')!);
+    expect(step()).toBe(false);
+    expect(next.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))).toBe(false);
+    act(() => next.click());
+    expect(selection.isCollapsed).toBe(false);
+    selection.removeAllRanges();
+    expect(next.parentElement?.textContent).toBe('1/3');
+    act(() => next.click());
+    expect(next.parentElement?.textContent).toBe('2/3');
+    selectDiffLine(body.querySelector('.diff-text')!);
+    expect(step()).toBe(false);
+    selection.removeAllRanges();
+    act(() => { document.dispatchEvent(new Event('selectionchange')); });
+    expect(next.parentElement?.textContent).toBe('2/3');
+    act(() => action('Find in changes').click());
+    expect(next.disabled).toBe(true);
+    body.focus();
+    expect(step()).toBe(false);
+    act(() => action('Find in changes').click());
+    expect(next.parentElement?.textContent).toBe('2/3');
+    act(() => body.querySelector<HTMLButtonElement>('[data-review-comment-button="new:2"]')!.click());
+    expect(next.disabled).toBe(true);
+    body.focus();
+    expect(step()).toBe(false);
+    expect(body.querySelector('[data-review-composer] textarea')).not.toBeNull();
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it('changes even horizontally scrolled diffs using literal brackets in displayed order', async () => {
     await renderPanel();
     const diff = pane();
@@ -1106,6 +1218,40 @@ describe('ReviewPanel — last turn', () => {
     expect(reviewChanges).toHaveBeenCalledTimes(1);
     expect(onQuote).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('steps between recorded hunks rather than pages inside a large saved hunk', async () => {
+    const suffix = 'latest\n@@ -10,405 +10,405 @@\n-earlier\n+later\n' +
+      ' context\n'.repeat(404) + '@@ -500 +500 @@\n-before\n+last';
+    await rerender({ lastTurns: data(suffix, ['one.txt']) });
+    const body = savedBody();
+    const pages = container.querySelector<HTMLSelectElement>('[aria-label="Last turn hunk page"]')!;
+    expect(pages.options).toHaveLength(4);
+    act(() => check().click());
+    body.focus();
+    body.querySelector<HTMLElement>('.diff-lines')!.scrollLeft = 31;
+    expect(key(body, '}', { shiftKey: true })).toBe(true);
+    expect(pages.selectedIndex).toBe(1);
+    expect(body.querySelector<HTMLElement>('.diff-lines')!.scrollLeft).toBe(31);
+    expect(document.activeElement).toBe(body);
+    act(() => action('Next hunk').click());
+    expect(pages.selectedIndex).toBe(3);
+    expect(body.textContent).toContain('last');
+    act(() => action('Previous hunk page').click());
+    expect(pages.selectedIndex).toBe(2);
+    expect(action('Next hunk').parentElement?.textContent).toBe('2/3');
+    expect(key(body, '[', { shiftKey: true })).toBe(true);
+    expect(pages.selectedIndex).toBe(0);
+    expect(check().checked).toBe(true);
+    expect(key(body, 'f', { ctrlKey: true })).toBe(true);
+    const input = search('last');
+    expect(pages.selectedIndex).toBe(3);
+    expect(action('Next hunk').disabled).toBe(true);
+    body.focus();
+    expect(key(body, '}', { shiftKey: true })).toBe(false);
+    expect(findInput()).toBe(input);
+    expect(pages.selectedIndex).toBe(3);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
   });
 
   it('reserves saved diff browsing for uncovered, unselected, unmodified, focused code only', async () => {

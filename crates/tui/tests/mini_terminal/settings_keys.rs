@@ -1,5 +1,94 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_queue_chord_controls_only_the_active_chat() {
+    for mode in ["tui", "mini"] {
+        for (profile, first, again) in [
+            (
+                r#"{"keybinds":{"prompt_queue":["<leader>j","f5"]}}"#,
+                b"\x18j".as_slice(),
+                b"\x1b[15~".as_slice(),
+            ),
+            (
+                r#"{"keybinds":{"prompt.queue":"none"}}"#,
+                b"\x11".as_slice(),
+                b"\x1b[19~".as_slice(),
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let cassette = dir.join("queue-binding.jsonl");
+            let answer = include_str!("../../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+                .lines()
+                .nth(3)
+                .unwrap();
+            fs::write(&cassette, format!("{answer}\n{answer}\n")).unwrap();
+            let (arrived, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            let server = MockCassetteServer::start_with_gate(cassette, Some((arrived, held))).await;
+            let cmd = Pty::fixture_command(dir, server.base_url(), &[mode], None, None, None, None);
+            let paths =
+                ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+            let keys = paths.data_dir.join("tui-keys.json");
+            fs::write(&keys, profile).unwrap();
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.wait(&mut term, &["RECENT_REPLY"]);
+            term.send(b"hold this response\r");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while server.request_count() == 0 {
+                term.pump();
+                assert!(Instant::now() < deadline && term.child.try_wait().unwrap().is_none());
+            }
+            tokio::time::timeout(Duration::from_secs(10), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            // A replaced leader+Return is consumed, never an ordinary Return.
+            term.send(b"PRIVATE_QUEUE\x18\r_edited");
+            screen.check(&mut term, &["PRIVATE_QUEUE_edited"], &["1 queued"]);
+            term.send(first);
+            screen.wait(&mut term, &["1 queued", "PRIVATE_QUEUE_edited"]);
+            // A shortcut in the same burst as restoration cannot spend the draft.
+            let mut burst = vec![0x0b];
+            burst.extend_from_slice(again);
+            term.send(&burst);
+            screen.check(
+                &mut term,
+                &["PRIVATE_QUEUE_edited"],
+                &["1 queued", "1 paused"],
+            );
+            term.send(b"_fresh");
+            screen.wait(&mut term, &["PRIVATE_QUEUE_edited_fresh"]);
+            term.send(again);
+            screen.wait(&mut term, &["1 queued", "PRIVATE_QUEUE_edited_fresh"]);
+            term.send(b"\x18q");
+            screen.wait(&mut term, &["Queued prompts", "PRIVATE_QUEUE_edited_fresh"]);
+            term.send(b"\x1b");
+            screen.check(&mut term, &["1 paused"], &["Queued prompts"]);
+            release.send(()).unwrap();
+            screen.wait(
+                &mut term,
+                &[
+                    if mode == "mini" {
+                        "1 step"
+                    } else {
+                        "Turn complete"
+                    },
+                    "1 paused",
+                ],
+            );
+            term.shutdown();
+            let requests = server.recorded_requests();
+            assert_eq!(requests.len(), 1);
+            assert!(!requests[0].body.contains("PRIVATE_QUEUE"));
+            assert!(!Pty::primary(&term.bytes).contains("PRIVATE_QUEUE"));
+            assert_eq!(fs::read_to_string(&keys).unwrap(), profile);
+            server.shutdown().await;
+        }
+    }
+}
+
 #[test]
 fn stash_bindings_follow_custom_and_disabled_keys_in_both_layouts() {
     for mode in ["tui", "mini"] {

@@ -453,3 +453,153 @@ fn login_answers_never_recreate_a_removed_account_or_rotate_a_new_selection() {
         private_output(&pty);
     }
 }
+
+#[test]
+fn logout_waits_for_a_separate_enter_and_honors_visible_arrow_choices() {
+    for action in [
+        "default",
+        "left",
+        "right",
+        "escape",
+        "backspace",
+        "interrupt",
+        "eof",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let store = paths.auth_store();
+        store.save_profile("openai", "personal", KEY).unwrap();
+        let before = store.load().unwrap();
+        let mut term = launch(root.path(), &paths, &["auth", "logout", "openai"]);
+        term.wait("Remove saved profile personal for openai? [y/N]");
+        term.wait("Left No · Right Yes · Enter confirm · Esc cancel");
+        term.wait("Choice: No");
+        assert_ne!(flags(&term.slave), term.initial);
+        if action != "default" {
+            term.send(if matches!(action, "left" | "right") {
+                b"\x1b[C"
+            } else {
+                b"y"
+            });
+            term.wait("Choice: Yes");
+            assert!(term.child.try_wait().unwrap().is_none());
+            assert_eq!(store.load().unwrap(), before);
+        }
+        match action {
+            "escape" => term.send(b"\x1b"),
+            "interrupt" => term.send(b"\x03"),
+            "eof" => term.send(b"\x04"),
+            "left" | "backspace" => {
+                term.send(if action == "left" { b"\x1b[D" } else { b"\x7f" });
+                term.wait("Choice: No");
+                term.send(b"\r");
+            }
+            _ => term.send(b"\r"),
+        }
+        let approved = action == "right";
+        wait_for_export_exit(&mut term, i32::from(!approved));
+        let out = String::from_utf8_lossy(&term.bytes);
+        assert_eq!(out.matches("\x1b[?2004h").count(), 1);
+        assert_eq!(out.matches("\x1b[?2004l").count(), 1);
+        assert_eq!(out.contains("Removed saved profile"), approved);
+        if approved {
+            assert!(!store.load().unwrap().providers.contains_key("openai"));
+        } else {
+            assert!(out.contains("Cancelled."));
+            assert_eq!(store.load().unwrap(), before);
+        }
+        private_output(&term);
+    }
+}
+
+#[test]
+fn logout_rejects_queued_pasted_incomplete_or_malformed_answers_without_echo() {
+    for input in [
+        &b"2\ryes\r"[..],
+        b"\x1b[200~yes\rsynthetic-paste\x1b[201~",
+        b"yes-synthetic-accident\r",
+        b"ye\r",
+        b"yy\r",
+        b"yes\ryes\r",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let store = paths.auth_store();
+        store.save_profile("openai", "first", KEY).unwrap();
+        store
+            .save_profile("openai", "other", "synthetic-other")
+            .unwrap();
+        let before = store.load().unwrap();
+        let mut term = launch(root.path(), &paths, &["auth", "logout", "openai"]);
+        term.wait("Choose a profile number");
+        if !input.starts_with(b"2") {
+            term.send(b"2\r");
+            term.wait("Remove saved profile first for openai? [y/N]");
+        }
+        term.send(input);
+        wait_for_export_exit(&mut term, 1);
+        let out = String::from_utf8_lossy(&term.bytes);
+        assert!(out.contains("Cancelled."));
+        assert!(!out.contains("Removed saved profile"));
+        assert_eq!(store.load().unwrap(), before);
+        private_output(&term);
+    }
+}
+
+#[test]
+fn private_login_edits_unicode_at_the_cursor_without_echo_or_cursor_output() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let store = paths.auth_store();
+    let mut term = launch(root.path(), &paths, &["login", "openai"]);
+    term.wait("API key for provider `openai`: ");
+    let start = term.mark;
+    assert_ne!(flags(&term.slave), term.initial);
+    // Clear a draft, insert a prefix, edit around the crab, then replace
+    // the final letter. There must be no per-key output, including masks.
+    term.send(
+        "discard\x15K🦀cd\x1b[Hsynthetic-\x1b[F\x1b[D\x1b[Dβ\x1b[3~\x1b[C!\x7f\x1b[D\x0b東京\r"
+            .as_bytes(),
+    );
+    wait_for_export_exit(&mut term, 0);
+    assert!(term.bytes[start..].starts_with(b"\r\nSaved API key for provider"));
+    private_output(&term);
+    let saved = store.load().unwrap();
+    assert!(saved.providers["openai"].api_key == "synthetic-K🦀β東京");
+    let mut cancelled = launch(root.path(), &paths, &["login", "openai"]);
+    cancelled.wait("API key for provider `openai`: ");
+    cancelled.send("synthetic-秘密\x1b[D\x04".as_bytes());
+    wait_for_export_exit(&mut cancelled, 1);
+    private_output(&cancelled);
+    assert_eq!(store.load().unwrap(), saved);
+}
+
+#[test]
+fn hidden_settings_accept_the_exact_byte_limit_and_drain_excess_without_replacing_it() {
+    use opencode_integrations::env_secrets::{EnvSecretStore, MAX_ENV_SECRET_VALUE_BYTES};
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let store = EnvSecretStore::from_paths(&paths);
+    let name = "LOCAL_FIXTURE_VALUE";
+    let exact = "🦀".repeat(MAX_ENV_SECRET_VALUE_BYTES / 4);
+    for excess in [false, true] {
+        let mut term = launch(root.path(), &paths, &["secrets", "set", name]);
+        term.wait("scope, input hidden): ");
+        let start = term.mark;
+        term.send(exact.as_bytes());
+        if excess {
+            // Leave part of the value on the right while crossing the byte cap.
+            term.send(b"\x1b[Dextra\x15synthetic-replacement");
+        }
+        term.send(b"\r");
+        wait_for_export_exit(&mut term, i32::from(excess));
+        let out = std::str::from_utf8(&term.bytes[start..]).unwrap();
+        assert!(!out.contains(['🦀', '*', '\x1b']) && !out.contains("synthetic-"));
+        if excess {
+            assert!(out.contains("Input was too long."));
+        } else {
+            assert!(out.starts_with("\r\nSaved "));
+        }
+        assert!(store.resolve(&paths.workspace_root).unwrap()[name] == exact);
+    }
+}

@@ -539,6 +539,7 @@ impl AppState {
         // or automatic follow-up through typeahead or held shortcuts.
         let submits = (key.code == KeyCode::Enter && !shift && !alt && !ctrl)
             || (key.code == KeyCode::F(8) && key.modifiers.is_empty())
+            || self.keymap.queue_binding(key, leader)
             || (ctrl && !alt && matches!(key.code, KeyCode::Char('s' | 'S' | 'q' | 'Q')));
         if (submits || (key.code == KeyCode::Tab && self.overlay.is_completion()))
             && !self.overlay.is_modal()
@@ -1438,6 +1439,14 @@ impl AppState {
         })
     }
 
+    pub(super) fn queue_shortcut(&mut self) -> Vec<Effect> {
+        if self.worker_parent.is_some() {
+            self.worker_notice();
+            return Vec::new();
+        }
+        self.deliver_followup(true)
+    }
+
     fn deliver_followup(&mut self, queue_key: bool) -> Vec<Effect> {
         let draft = self.composer.text();
         let warning = if !self.busy || self.cancelling {
@@ -1478,11 +1487,7 @@ impl AppState {
             return Vec::new();
         }
         if key.code == KeyCode::Enter && key.modifiers.is_empty() {
-            if self.worker_parent.is_some() {
-                self.worker_notice();
-                return Vec::new();
-            }
-            return self.deliver_followup(true);
+            return self.queue_shortcut();
         }
 
         if matches!(key.code, KeyCode::Char('e' | 'E')) {

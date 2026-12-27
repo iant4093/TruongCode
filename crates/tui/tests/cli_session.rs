@@ -1902,6 +1902,176 @@ fn implicit_exports_read_wal_and_closed_chats_without_migrations_or_logging() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
+fn current_opencode_export() -> Value {
+    json!({
+        "info": {
+            "id":"ses_dddddddd0004","title":"Imported","projectID":"proj_other",
+            "cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+            "time":{"created":1,"updated":2},"location":{"directory":"/elsewhere"}
+        },
+        "location":{"directory":"/elsewhere"},"messages":[]
+    })
+}
+
+#[test]
+fn current_opencode_import_recognizes_named_empty_sessions_and_replaces_location() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let workspace = &lab.paths.workspace_root;
+    std::fs::create_dir(workspace.join("sub")).unwrap();
+    std::fs::write(
+        workspace.join("import.json"),
+        current_opencode_export().to_string(),
+    )
+    .unwrap();
+    let out = lab.offline(&["session", "import", "import.json", "--directory", "sub/.."]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("OpenCode") && text.contains("messages: 0 (0 parts)"),
+        "{text}"
+    );
+    assert!(!text.contains("elsewhere") && !text.contains("ses_dddddddd0004"));
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let rows = repo.list_sessions().unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert!(text.contains(&format!("Imported session {}", row.id)));
+    assert_eq!(row.title, "Imported");
+    assert_eq!(row.workspace_path, normalize_path(workspace));
+    assert!(repo.load_messages(row.id).unwrap().is_empty());
+    assert!(row.parent_id.is_none());
+
+    // An empty title/content match cannot establish duplicate identity.
+    let out = lab.offline(&[
+        "import",
+        "import.json",
+        "--from-opencode",
+        "--skip-existing",
+        "--json",
+    ]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let receipt = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+    assert_eq!(receipt["source"], "opencode_text");
+    assert_eq!(receipt["skipped"], false);
+    assert_eq!(receipt["messages"], 0);
+    assert!(receipt["warning"]
+        .as_str()
+        .unwrap()
+        .contains("fully compare"));
+    assert_ne!(receipt["session_id"], row.id.to_string());
+    assert_eq!(repo.list_sessions().unwrap().len(), 2);
+}
+
+#[test]
+fn current_opencode_import_is_text_only_and_deduplicates_with_explicit_imports() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let workspace = &lab.paths.workspace_root;
+    let mut payload = current_opencode_export();
+    payload.as_object_mut().unwrap().remove("location");
+    payload["info"]["permissions"] = json!([{"action":"edit","effect":"allow"}]);
+    payload["info"]["model"] = json!({"id":"private-model","providerID":"private-provider"});
+    payload["messages"] = json!([
+        {"id":"msg_a","type":"user","text":"visible question","files":[
+            {"url":"file:///private-wrong","mime":"application/pdf"},
+            {"url":"data:application/pdf;base64,JVBERi0xLjcK","mime":"application/pdf"}
+        ]},
+        {"id":"msg_b","type":"assistant","content":[
+            {"type":"reasoning","text":"private reasoning"},
+            {"type":"text","text":"visible answer"},
+            {"type":"tool","input":{"command":"private command"}}
+        ]}
+    ]);
+    let file = workspace.join("import.json");
+    std::fs::write(&file, payload.to_string()).unwrap();
+    let out = lab.offline(&["import", "import.json", "--json"]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let receipt = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+    assert_eq!(receipt["source"], "opencode_text");
+    assert_eq!(receipt["messages"], 2);
+    assert_eq!(receipt["parts"], 2);
+    assert_ne!(receipt["model_id"], "private-model");
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let id = Uuid::parse_str(receipt["session_id"].as_str().unwrap()).unwrap();
+    let messages = repo.load_messages(id).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].parts, [MessagePart::text("visible question")]);
+    assert_eq!(messages[1].parts, [MessagePart::text("visible answer")]);
+    assert!(repo
+        .list_approvals(&normalize_path(workspace))
+        .unwrap()
+        .is_empty());
+
+    for extra in [vec![], vec!["--from-opencode"]] {
+        let mut args = vec!["session", "import", "import.json", "--skip-existing"];
+        args.extend(extra);
+        let out = lab.offline(&args);
+        assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.starts_with("Session already exists."));
+        assert!(!err.contains(&id.to_string()));
+    }
+    assert_eq!(repo.list_sessions().unwrap().len(), 1);
+}
+
+#[test]
+fn current_opencode_import_rejects_mixed_or_stripped_files_before_creating_storage() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let file = lab.paths.workspace_root.join("import.json");
+    for (pointer, value) in [
+        ("/info/projectID", json!("")),
+        ("/info/location/directory", json!("")),
+        ("/info/time/created", json!(10)),
+        ("/info/title", json!("\n  ")),
+        ("/info/cost", json!(-1)),
+        ("/info/tokens/cache/read", json!(-2)),
+        ("/info/tokens", Value::Null),
+        (
+            "/messages",
+            json!([{"type":"user","id":"msg_a","hidden":true,"text":"hidden"}]),
+        ),
+        (
+            "/messages",
+            json!([{"type":"shell","id":"msg_a","output":"hidden"}]),
+        ),
+        (
+            "/messages",
+            json!([{"type":"assistant","id":"msg_a","content":[{"type":"reasoning","text":"hidden"}]}]),
+        ),
+    ] {
+        let mut payload = current_opencode_export();
+        *payload.pointer_mut(pointer).unwrap() = value;
+        std::fs::write(&file, payload.to_string()).unwrap();
+        for args in [
+            &["import", "import.json"][..],
+            &["import", "import.json", "--from-opencode"],
+        ] {
+            let out = lab.offline(args);
+            assert!(
+                !out.status.success() && out.stdout.is_empty(),
+                "{pointer} {out:?}"
+            );
+            assert!(!database_path(&lab.paths).exists());
+        }
+    }
+    let mut mixed = current_opencode_export();
+    mixed["session"] = json!({"title":"Untrusted"});
+    std::fs::write(&file, mixed.to_string()).unwrap();
+    assert!(!lab
+        .offline(&["session", "import", "import.json"])
+        .status
+        .success());
+    mixed["messages"] = json!([{"type":"user","id":"msg_a","text":"not imported"}]);
+    std::fs::write(&file, mixed.to_string()).unwrap();
+    assert!(!lab
+        .offline(&["import", "import.json", "--from-opencode"])
+        .status
+        .success());
+    assert!(!database_path(&lab.paths).exists());
+}
+
 #[test]
 fn opencode_import_resolves_relative_directory_and_skips_only_the_same_local_data() {
     let lab = Lab::new();
@@ -2016,6 +2186,74 @@ fn terminal_row_privacy_does_not_change_piped_tables_search_queries_or_json() {
                 let rows: Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(rows[0]["id"], id.to_string());
             }
+        }
+    }
+    assert!(!lab.root.path().join("state").exists());
+}
+
+#[test]
+fn source_preview_checks_leave_piped_search_snippets_and_ranking_unchanged() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let workspace = normalize_path(&lab.paths.workspace_root);
+    let create = |title: &str| {
+        repo.create_session(&NewSession::new(&workspace, "model").with_title(title))
+            .unwrap()
+            .id
+    };
+    let marker = "synthetic-preview-marker";
+    let id = create("Ranked first");
+    repo.append_message(&Message::text(
+        id,
+        Role::User,
+        format!("needle{}{marker}", "m".repeat(80)),
+        now_millis(),
+    ))
+    .unwrap();
+    repo.append_message(&Message::new(
+        id,
+        Role::Tool,
+        vec![MessagePart::tool_result(
+            "local",
+            "read",
+            format!("{marker}{}needle", "b".repeat(34)),
+            false,
+            false,
+        )],
+        now_millis(),
+    ))
+    .unwrap();
+    repo.append_message(&Message::text(
+        create("Other result"),
+        Role::User,
+        "needle",
+        now_millis(),
+    ))
+    .unwrap();
+    for json in [false, true] {
+        let mut args = vec!["sessions", "--full", "--search", "needle"];
+        if json {
+            args.push("--json");
+        }
+        let plain = lab.offline(&args);
+        let guarded = lab
+            .command(&args)
+            .env("PREVIEW_API_KEY", marker)
+            .env("OPENCODE_RS_MODELS", "missing.toml")
+            .output()
+            .unwrap();
+        assert!(plain.status.success() && guarded.status.success());
+        assert_eq!(plain.stdout, guarded.stdout);
+        assert_eq!(plain.stderr, guarded.stderr);
+        let text = std::str::from_utf8(&plain.stdout).unwrap();
+        assert!(text.contains("synthetic-") && text.contains("marker"));
+        assert!(!text.contains(marker) && !text.contains("(private row)"));
+        if json {
+            let rows: Vec<Value> = serde_json::from_str(text).unwrap();
+            assert_eq!(rows[0]["id"], id.to_string());
+            assert_eq!(rows[0]["match_count"], 2);
+            assert_eq!(rows[0]["snippets"][0]["source"], "message");
+            assert_eq!(rows[0]["snippets"][1]["source"], "tool");
         }
     }
     assert!(!lab.root.path().join("state").exists());

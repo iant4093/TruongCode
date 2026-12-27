@@ -225,7 +225,9 @@ import { reviewTurn } from '../lib/reviewTurn';
 import type { TurnView } from '../lib/ledger';
 import { MAX_REVIEW_PATH_QUERY, reviewPaths } from '../lib/reviewPaths';
 import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
-import { reviewFileKeys, stepReviewFile } from '../lib/reviewKeys';
+import { reviewFileKeys, stepReviewFile, stepReviewHunk } from '../lib/reviewKeys';
+import type { HunkStep } from '../lib/reviewHunks';
+import { ReviewHunks } from './ReviewHunks';
 import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { hasCodeSelection, reviewSelectionAnchor, useReviewLayout } from '../lib/reviewLayoutView';
 import { firstFileIndices, type PrepareFileMention } from '../lib/fileMention';
@@ -574,6 +576,7 @@ export function ReviewPanel({
     setConfirmDeleteId(null);
   }, [fileRequest, native]);
   const diffRef = useRef<HTMLDivElement | null>(null);
+  const hunkStep = useRef<HunkStep | null>(null);
   // Read-only diffs share presentation only, never the live file's ref,
   // callback targets or comment and copy actions.
   const savedDiffRef = useRef<HTMLDivElement | null>(null);
@@ -2046,7 +2049,8 @@ export function ReviewPanel({
     if (target?.closest('.review-state-error')) return;
     // T77: arrow/Home/End/Enter inside the comment thread/composer are ordinary
     // control navigation, never changed-file selection.
-    if (target?.closest('[data-review-comment-ui], [data-review-overview], [data-review-folders]')) return;
+    if (target?.closest('[data-review-comment-ui], [data-review-overview], [data-review-folders], [data-review-hunks]')) return;
+    if (stepReviewHunk(event, diffRef.current, keymap, hunkStep.current)) return;
     if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     if (!paths.files.length || pinnedComment || target?.closest('.review-path-tools')) return;
     if (target === diffRef.current && !paneKeysEnabled) return;
@@ -3372,6 +3376,11 @@ export function ReviewPanel({
                           ? `${selected.old_path} → ${selected.path}`
                           : selected.path}
                       </span>
+                      {canOpenFile && selectedCollapsible && !selectedCollapsed && (
+                        <ReviewHunks file={selected} diff={displayDiff} pane={diffRef} step={hunkStep}
+                          partial={selected.truncated} disabled={!paneKeysEnabled || !inList || pinnedComment ||
+                            savingComment || context.pending || !!selectionQuote} />
+                      )}
                     </span>
                     <span className="review-diff-meta">
                       <span className="review-diff-stats tabular">
