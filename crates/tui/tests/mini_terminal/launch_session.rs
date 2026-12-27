@@ -142,6 +142,43 @@ fn terminal_missing_saved_model_is_explained_privately_but_an_invalid_explicit_m
 }
 
 #[test]
+fn terminal_ambiguous_provider_does_not_open_or_fork_saved_history() {
+    for mode in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cmd, db, id) = saved(dir.path(), mode);
+        let path = dir.path().join("models.toml");
+        let mut models = fs::read_to_string(&path).unwrap();
+        models.push_str(
+            r#"[[providers]]
+id="anthropic"
+kind="anthropic"
+base_url="http://127.0.0.1:1/private-route"
+api_key_env="PRIVATE_AUTH"
+"#,
+        );
+        fs::write(path, models).unwrap();
+        let before = db.list_sessions().unwrap();
+        let messages = db.load_messages(id).unwrap();
+        cmd.args(["--session", &id.to_string(), "--fork"]);
+        let mut term = Pty::attach(cmd, false);
+        wait_for_export_exit(&mut term, 1);
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(text.contains("Ambiguous provider ID"), "{text}");
+        for private in [
+            ENTER,
+            "PRIVATE_AUTH",
+            "private-route",
+            "RECENT_REPLY",
+            "private_title",
+        ] {
+            assert!(!text.contains(private));
+        }
+        assert_eq!(db.list_sessions().unwrap(), before);
+        assert_eq!(db.load_messages(id).unwrap(), messages);
+    }
+}
+
+#[test]
 fn terminal_agent_preflight_precedes_onboarding_and_mcp_but_preserves_session_and_model_errors() {
     let missing = uuid::Uuid::new_v4().to_string();
     for (args, key, reason) in [

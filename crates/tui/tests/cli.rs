@@ -826,11 +826,17 @@ fn clap_parses_every_subcommand_and_run_flags() {
         Some(CliCommand::Mcp(McpArgs {
             command: McpCommand::List(McpListArgs {
                 json: true,
-                short: false
+                short: false,
+                progress: false
             })
         }))
     );
-    for flags in [["--short", "--json"], ["--json", "--short"]] {
+    for flags in [
+        ["--short", "--json"],
+        ["--json", "--short"],
+        ["--progress", "--json"],
+        ["--json", "--progress"],
+    ] {
         let err =
             Cli::try_parse_from(["opencode-rs", "mcp", "list", flags[0], flags[1]]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);

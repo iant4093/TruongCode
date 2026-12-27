@@ -11,7 +11,7 @@ const segments = typeof Intl.Segmenter === 'function'
 // An unaccented query finds accented identifiers. Explicit accents constrain
 // the match. Keep every normalized unit mapped to a whole original grapheme,
 // including combining sequences, compatibility ligatures and case expansions.
-function fold(value: string, accents: boolean): string {
+export function foldSearchText(value: string, accents: boolean): string {
   const lowered = value.normalize('NFKC').toLowerCase()
     .replace(/ß/g, 'ss').replace(/ς/g, 'σ').replace(/i\u0307|ı/g, 'i');
   return accents ? lowered : lowered.normalize('NFD')
@@ -68,7 +68,7 @@ function* project(line: string, accents: boolean) {
     }
     let value = normalized?.get(segment);
     if (value === undefined) {
-      value = fold(segment, accents);
+      value = foldSearchText(segment, accents);
       if (normalized && normalized.size < 64 && segment.length <= 16) normalized.set(segment, value);
     }
     return append(value, segment.length);
@@ -171,7 +171,7 @@ function scan(text: string, needle: string, runs: number[] | null, onMatch: OnMa
 
 export function compileLiteralSearch(query: string) {
   const accents = literalAccents(query);
-  const needle = fold(query, accents);
+  const needle = foldSearchText(query, accents);
   return (line: string, onMatch: OnMatch) => {
     if (!line || !needle) return;
     if (!NON_ASCII.test(line)) return scan(line.toLowerCase(), needle, null, onMatch);
@@ -187,5 +187,5 @@ export function compileLiteralSearch(query: string) {
 export function* prepareLiteralText(source: string, accents: boolean): Generator<void, LiteralScanner> {
   const mapped = NON_ASCII.test(source) ? yield* project(source, accents) : null;
   const text = mapped?.text ?? source.toLowerCase();
-  return (query: string, onMatch: OnMatch) => scan(text, fold(query, accents), mapped?.runs ?? null, onMatch);
+  return (query: string, onMatch: OnMatch) => scan(text, foldSearchText(query, accents), mapped?.runs ?? null, onMatch);
 }

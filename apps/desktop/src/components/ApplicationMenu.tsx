@@ -114,7 +114,7 @@ function Trigger(controls: Controls) {
 
   return (
     <button ref={button} type="button" className="icon-button application-menu-button"
-      disabled={disabled} aria-label="Application menu" title={f10 ? 'Application menu (Alt or F10)' : 'Application menu (Alt)'}
+      disabled={disabled} aria-label="Application menu" title={f10 ? 'Application menu (Left Alt or F10)' : 'Application menu (Left Alt)'}
       aria-keyshortcuts={f10 ? 'Alt F10' : 'Alt'} aria-haspopup="menu" aria-expanded={open}
       aria-controls={open ? id : undefined}
       onClick={() => toggle(false)}

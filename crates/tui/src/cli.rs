@@ -706,6 +706,9 @@ pub struct McpListArgs {
     /// Show only server names and live status. Enabled servers still connect.
     #[arg(long, conflicts_with = "json")]
     pub short: bool,
+    /// Show compact status and one pending snapshot on stderr if connections take time.
+    #[arg(long, conflicts_with = "json")]
+    pub progress: bool,
 }
 
 /// `opencode-rs mcp <command>`.
@@ -3945,12 +3948,13 @@ async fn mcp_command(args: McpArgs) -> Result<i32, CliError> {
 
 async fn mcp_list_command(args: McpListArgs) -> Result<i32, CliError> {
     let paths = mcp_add::global_paths()?;
-    let list = mcp_timeout::report(&paths)
+    let compact = args.short || args.progress;
+    let list = mcp_timeout::report(&paths, args.progress)
         .await
         .map_err(|error| match error {
             // Config errors can quote a malformed registration before the
             // compact renderer gets a chance to check the server label.
-            CliError::Config(_) if args.short => CliError::Message(
+            CliError::Config(_) if compact => CliError::Message(
                 "Could not read the global MCP configuration. Check config.toml and retry.".into(),
             ),
             other => other,
@@ -3959,7 +3963,7 @@ async fn mcp_list_command(args: McpListArgs) -> Result<i32, CliError> {
         return print_json_listing(&list);
     }
     let columns = stats::layout::columns();
-    if args.short {
+    if compact {
         return print_listing(|out| mcp_list::short(out, &list, columns));
     }
     if list.servers.is_empty() {

@@ -10,25 +10,36 @@ const SEP: &str = " · ";
 pub(in crate::cli) fn columns() -> Option<usize> {
     io::stdout()
         .is_terminal()
-        .then(|| measured().filter(|&n| n != 0).unwrap_or(80))
+        .then(|| measured(false).filter(|&n| n != 0).unwrap_or(80))
+}
+
+pub(in crate::cli) fn error_columns() -> Option<usize> {
+    io::stderr()
+        .is_terminal()
+        .then(|| measured(true).filter(|&n| n != 0).unwrap_or(80))
 }
 
 #[cfg(unix)]
-fn measured() -> Option<usize> {
+fn measured(stderr: bool) -> Option<usize> {
+    let fd = if stderr {
+        libc::STDERR_FILENO
+    } else {
+        libc::STDOUT_FILENO
+    };
     let mut size = libc::winsize {
         ws_col: 0,
         ws_row: 0,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    // SAFETY: TIOCGWINSZ writes only this live winsize. Measure stdout itself
+    // SAFETY: TIOCGWINSZ writes only this live winsize. Measure the actual stream
     // because the controlling terminal may be a different device.
-    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+    let ok = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) };
     (ok == 0).then_some(usize::from(size.ws_col))
 }
 
 #[cfg(not(unix))]
-fn measured() -> Option<usize> {
+fn measured(_stderr: bool) -> Option<usize> {
     crossterm::terminal::size()
         .ok()
         .map(|(n, _)| usize::from(n))

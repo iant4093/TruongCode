@@ -8536,6 +8536,64 @@ async fn terminal_queue_append_and_undo_keep_both_prompts_private_in_both_layout
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_busy_enter_keeps_a_draft_and_reviews_the_painted_queue_in_both_layouts() {
+    for mini in [true, false] {
+        let (_root, server, mut term, release) = held_queue_turn(mini, "busy-enter.jsonl").await;
+        if mini {
+            term.wait("Working");
+            term.send(F12);
+            term.wait(ENTER);
+        }
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"QUEUE_PRIVATE\x11BUSY_DRAFT\r");
+        screen.wait(
+            &mut term,
+            &["1 queued", "BUSY_DRAFT", "Draft kept", "Ctrl+S", "Ctrl+Q"],
+        );
+        assert_eq!(server.request_count(), 1);
+        term.send(b"_KEPT");
+        screen.check(
+            &mut term,
+            &["1 queued", "BUSY_DRAFT_KEPT"],
+            &["Draft kept", "Queued prompts"],
+        );
+        term.send(b"\x11");
+        screen.wait(&mut term, &["2 queued", "Enter pauses and reviews queue"]);
+        // Only the first Enter is intentional. A buffered one cannot
+        // restore, requeue or send a row that has not been seen yet.
+        term.send(b"\r\r");
+        screen.wait(&mut term, &["Queued prompts", "QUEUE_PRIVATE", "2 paused"]);
+        term.resize(33, 118);
+        term.wait("Queued prompts");
+        term.wait("QUEUE_PRIVATE");
+        term.wait("Ctrl+S Review steer");
+        term.send(b"\x1b");
+        term.wait("2 paused");
+        assert_eq!(server.request_count(), 1);
+        release.send(()).unwrap();
+        term.wait(if mini { "1 step" } else { "Turn complete" });
+        term.resize(31, 112);
+        term.wait("2 paused");
+        term.wait_for_draft_frame("BUSY_DRAFT_KEPT");
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "QUEUE_PRIVATE",
+            "BUSY_DRAFT",
+            "Draft kept",
+            "Enter pauses and reviews queue",
+            "Queued prompts",
+        ] {
+            assert!(!requests[0].body.contains(hidden));
+            assert!(!public.contains(hidden), "{hidden}");
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_queue_label_click_only_opens_private_review_in_both_layouts() {
     for mini in [true, false] {
         let (_root, server, mut term, release) = held_queue_turn(mini, "queued-click.jsonl").await;

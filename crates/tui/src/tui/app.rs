@@ -451,6 +451,7 @@ use background_pointer::BackgroundPointer;
 // painted. No draft or prompt text is retained by a pointer.
 struct QueuePointer {
     labels: super::queue::Labels,
+    editor: Option<std::sync::Weak<()>>,
     steer: Option<(Uuid, usize)>,
     screen: ratatui::layout::Size,
     tab: super::tabs::Identity,
@@ -479,17 +480,32 @@ impl QueuePointer {
             && self.revision == state.followups.revision()
             && self.labels == state.queue_labels
             && self.steer == state.steer_label()
-            && state.dock_ready()
+            && self.editor.as_ref().is_none_or(|editor| {
+                state.may_review_by_enter() && editor.ptr_eq(&state.composer.projection_revision())
+            })
+            && (state.dock_ready() || self.editor.is_some())
             && state.workspace_root == host.runtime.workspace_root
             && host.active_clipboard.is_none()
             && host.terminal_action.is_none()
             && !host.quitting
             && host.subtask.is_none()
     }
+
+    fn owned(&self, host: &Host) -> bool {
+        self.current(host)
+            && host.prompt_owner(self.tab.id).is_some_and(|row| {
+                host.visible_copy_owner(&row) && host.foreground_owner_matches(&row)
+            })
+            && host
+                .turn_runner
+                .as_ref()
+                .is_none_or(|runner| host.same_tab_route(runner))
+    }
 }
 
 impl Host {
     fn paint_queue_labels(&mut self, screen: ratatui::layout::Size) {
+        self.keyboard_queue = None;
         let prior = self.queue_pointer.take();
         let labels = self.state.queue_labels;
         if labels.iter().all(Option::is_none) {
@@ -504,6 +520,8 @@ impl Host {
         };
         let pointer = QueuePointer {
             labels,
+            editor: labels[super::queue::ENTER_LABEL]
+                .map(|_| self.state.composer.projection_revision()),
             steer: self.state.steer_label(),
             screen,
             tab: tab.identity(),
@@ -515,7 +533,11 @@ impl Host {
             pressed: None,
         };
         if pointer.current(self) {
-            self.queue_pointer = Some(Box::new(pointer));
+            if self.state.view.mouse_capture {
+                self.queue_pointer = Some(Box::new(pointer));
+            } else if pointer.editor.is_some() {
+                self.keyboard_queue = Some(Box::new(pointer));
+            }
         }
     }
 
@@ -543,17 +565,10 @@ impl Host {
         let index = target
             .labels
             .iter()
+            .take(super::queue::ENTER_LABEL)
             .position(|rect| rect.is_some_and(|r| r.contains(point.into())))?;
         // Only check persistent ownership on an explicit press or release.
-        if !target.current(self)
-            || !self.prompt_owner(target.tab.id).is_some_and(|row| {
-                self.visible_copy_owner(&row) && self.foreground_owner_matches(&row)
-            })
-            || self
-                .turn_runner
-                .as_ref()
-                .is_some_and(|runner| !self.same_tab_route(runner))
-        {
+        if !self.state.view.mouse_capture || !target.owned(self) {
             return None;
         }
         if mouse.kind == Down(Left) {
@@ -676,6 +691,9 @@ pub(crate) struct Host {
     review_screen: ReviewScreen,
     background_pointer: Option<Box<BackgroundPointer>>,
     queue_pointer: Option<Box<QueuePointer>>,
+    // Only used when mouse capture is disabled. Keyboard review and mouse
+    // gestures share an identical owner check, never two active receipts.
+    keyboard_queue: Option<Box<QueuePointer>>,
     attachment_pointer: Option<Box<attachment_pointer::Receipt>>,
     paste_pointer: Option<Box<paste_pointer::Pointer>>,
     prompt_wheel: Option<Box<paste_pointer::Pointer<paste_pointer::Wheel>>>,
@@ -1052,6 +1070,7 @@ impl Host {
             review_screen: ReviewScreen::default(),
             background_pointer: None,
             queue_pointer: None,
+            keyboard_queue: None,
             paste_pointer: None,
             attachment_pointer: None,
             prompt_wheel: None,
@@ -1671,6 +1690,7 @@ impl Host {
                     self.background_pointer = None;
                     self.state.goal_hint = None;
                     self.queue_pointer = None;
+                    self.keyboard_queue = None;
                     self.state.queue_labels = Default::default();
                     self.paste_pointer = None;
                     self.attachment_pointer = None;
@@ -1944,6 +1964,14 @@ impl Host {
                                     link.screen=None;
                                 }
                             }
+                            if matches!(&event, Event::Key(key) if key.code==crossterm::event::KeyCode::Enter) {
+                                if let Some(target)=self.queue_pointer.as_ref().or(self.keyboard_queue.as_ref()) {
+                                    if target.editor.is_some() && target.screen != terminal.size()? {
+                                        self.queue_pointer=None;
+                                        self.keyboard_queue=None;
+                                    }
+                                }
+                            }
                             if let Overlay::Queue(menu)=&mut self.state.overlay {
                                 if let Some(frame)=&menu.merge {
                                     if frame.screen!=terminal.size()? {
@@ -2090,6 +2118,7 @@ impl Host {
                                 self.background_pointer=None;
                                 self.state.goal_hint=None;
                                 self.queue_pointer=None;
+                                self.keyboard_queue=None;
                                 self.paste_pointer=None;
                                 self.attachment_pointer=None;
                                 self.state.composer_pointer=None;
@@ -2112,6 +2141,7 @@ impl Host {
                                 self.background_pointer=None;
                                 self.state.goal_hint=None;
                                 self.queue_pointer=None;
+                                self.keyboard_queue=None;
                                 self.paste_pointer=None;
                                 self.attachment_pointer=None;
                                 self.state.composer_pointer=None;
@@ -2770,6 +2800,9 @@ impl Host {
     }
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
+        if !matches!(&event,Event::Key(key) if key.kind==crossterm::event::KeyEventKind::Release) {
+            self.state.queue_help = None;
+        }
         // Even a surface that consumes input before selection handling
         // must retire an old link preview and restore the ordinary status.
         let hovered = self.state.selection.hover.is_some();
@@ -2924,6 +2957,7 @@ impl Host {
         let button_press = self.state.tab_pointer.button_press.take();
         let tab_picker = self.state.tabs.picker.take();
         let queue = self.queue_pointer.take();
+        let keyboard_queue = self.keyboard_queue.take();
         let paste = self.paste_pointer.take();
         let attachment = self.attachment_pointer.take();
         let composer = self.state.composer_pointer.take();
@@ -3546,14 +3580,44 @@ impl Host {
                         self.state.transcript_palette = None;
                     }
                 }
-                let effects = self
-                    .state
-                    .handle_platform_key(key, Instant::now(), windows, || {
+                let busy_enter = if direct_key
+                    && key.code == crossterm::event::KeyCode::Enter
+                    && key.modifiers.is_empty()
+                    && self.active_job == Some(self.job_seq)
+                    && self
+                        .turn_runner
+                        .as_ref()
+                        .is_some_and(|runner| !runner.is_cancelled() && self.same_tab_route(runner))
+                    && self.state.may_use_busy_enter()
+                {
+                    if self.state.composer.is_empty() {
+                        queue
+                            .as_ref()
+                            .or(keyboard_queue.as_ref())
+                            .filter(|target| {
+                                target.pressed.is_none()
+                                    && target.editor.is_some()
+                                    && target.owned(self)
+                            })
+                            .map(|_| super::queue::BusyEnter::Review)
+                    } else {
+                        Some(super::queue::BusyEnter::Explain)
+                    }
+                } else {
+                    None
+                };
+                let effects = self.state.route_platform_key(
+                    key,
+                    Instant::now(),
+                    windows,
+                    busy_enter,
+                    Some(|| {
                         if !local {
                             return Err("This chat is no longer active. Your draft was kept.");
                         }
                         excerpt_host::reference_protection(&self.runtime, &self.secret_store)
-                    });
+                    }),
+                );
                 self.remember_command(key, stroke);
                 if direct_key
                     && key.code == crossterm::event::KeyCode::Char('!')

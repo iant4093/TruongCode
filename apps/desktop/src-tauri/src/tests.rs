@@ -5690,6 +5690,74 @@ async fn saved_effort_is_dormant_on_plain_models_and_warns_only_on_restricted_ch
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ambiguous_desktop_choice_and_archived_history_keep_the_current_chat_intact() {
+    use opencode_storage::repository::{NewSession, SqliteRepository};
+
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+    let mut data = std::fs::read_to_string(catalog).unwrap();
+    data.push_str(
+        r#"[[providers]]
+id="other"
+kind="anthropic"
+base_url="http://127.0.0.1:1/private-route"
+api_key_env="PRIVATE_ROUTE_ENV"
+[[models]]
+id="ambiguous"
+provider="anthropic"
+context_window=4096
+max_output=256
+[[models]]
+id="ambiguous"
+provider="other"
+context_window=4096
+max_output=256
+"#,
+    );
+    std::fs::write(catalog, data).unwrap();
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let active = runtime.new_session().await.unwrap().session.id;
+    let repo =
+        SqliteRepository::open(opencode_tui::runtime::database_path(&fixture.paths)).unwrap();
+    let active_row = repo.get_session(active).unwrap().unwrap();
+    let archived = repo
+        .create_session(
+            &NewSession::new(&active_row.workspace_path, "ambiguous").with_title("Private archive"),
+        )
+        .unwrap();
+    repo.set_session_archived(archived.id, true).unwrap();
+    let before = repo.list_sessions().unwrap();
+    let archives = repo.session_archives().unwrap();
+    for error in [
+        runtime.set_model("ambiguous").await.unwrap_err(),
+        runtime
+            .load_session(&archived.id.to_string())
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.contains("Ambiguous model ID"), "{error}");
+        assert!(!error.contains("PRIVATE_ROUTE_ENV") && !error.contains("private-route"));
+    }
+    let snapshot = runtime.bootstrap().await.unwrap();
+    assert_eq!(snapshot.session.unwrap().id, active);
+    assert_eq!(snapshot.model_id, TEST_MODEL);
+    assert_eq!(repo.list_sessions().unwrap(), before);
+    assert_eq!(repo.session_archives().unwrap(), archives);
+    assert_eq!(
+        runtime.set_model(CHEAP_MODEL).await.unwrap().model_id,
+        CHEAP_MODEL
+    );
+    assert_eq!(
+        repo.get_session(archived.id).unwrap().unwrap().model_id,
+        "ambiguous"
+    );
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retired_session_model_is_readable_and_requires_an_explicit_supported_selection() {
     let provider = MockProvider::start(Vec::new()).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);

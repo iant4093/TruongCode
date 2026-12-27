@@ -99,9 +99,35 @@ it.each([
   expect(menu()).toBeNull();
   expect((await altUp()).defaultPrevented).toBe(true);
   expect(menu()).toBeTruthy();
-  await altDown('AltRight');
+  const item = document.activeElement;
+  expect((await altDown('AltRight')).defaultPrevented).toBe(false);
   expect(menu()).toBeTruthy();
-  await altUp('AltRight');
+  expect((await altUp('AltRight')).defaultPrevented).toBe(false);
+  expect(menu()).toBeTruthy();
+  expect(document.activeElement).toBe(item);
+  expect((await altDown()).defaultPrevented).toBe(false);
+  expect((await altUp()).defaultPrevented).toBe(true);
+  expect(menu()).toBeNull();
+  expect(document.activeElement).toBe(input());
+});
+
+it('reserves Right Alt and unlocated or mismatched Alt for input methods', async () => {
+  await mount();
+  for (const [code, location] of [['AltRight', 2], ['AltRight', 0], ['', 0], ['AltLeft', 2]] as const) {
+    expect((await key('Alt', { code, location, altKey: true })).defaultPrevented).toBe(false);
+    expect((await key('Alt', { code, location }, 'keyup')).defaultPrevented).toBe(false);
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(input());
+  }
+  await altDown();
+  await key('Alt', { code: 'AltLeft', location: 2, altKey: true, repeat: true });
+  await altUp();
+  expect(menu()).toBeNull();
+  await key('Alt', { code: 'AltLeft', location: 1, altKey: true });
+  expect((await key('Alt', { code: 'AltLeft', location: 1 }, 'keyup')).defaultPrevented).toBe(true);
+  expect(menu()).toBeTruthy();
+  expect(button().title).toContain('Left Alt');
+  await key('F10');
   expect(menu()).toBeNull();
   expect(document.activeElement).toBe(input());
 });

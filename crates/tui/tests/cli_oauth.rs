@@ -1140,6 +1140,112 @@ async fn login_with_browser(env: &TestEnv, timeout_secs: u64) -> (ExitStatus, St
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_inventory_follows_the_explicit_profile_even_when_the_project_is_the_same() {
+    use opencode_integrations::config::ConfigPaths;
+    use opencode_tui::cli::inventory::mcp_list;
+    let env = TestEnv::new();
+    let mock = MockServer::start().await;
+    env.write_oauth_config(&mock.base);
+    let (status, _, _) = login_with_browser(&env, 20).await;
+    assert!(status.success());
+    let account = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace);
+    let fresh = ConfigPaths::from_roots(
+        &env.config_home,
+        env.data_home.join("fresh"),
+        &env.workspace,
+    );
+    let settings = std::fs::read(&account.global_config).unwrap();
+    for (paths, connected, auth) in [
+        (&account, true, "authorized"),
+        (&fresh, false, "needs_auth"),
+        (&account, true, "authorized"),
+    ] {
+        let list = mcp_list(paths).await.unwrap();
+        assert_eq!(list.servers.len(), 1);
+        assert_eq!(list.servers[0].name, SERVER_NAME);
+        assert_eq!(list.servers[0].connected, connected);
+        assert_eq!(list.servers[0].auth.state, auth);
+    }
+    let seen = mock.with(|state| state.mcp_requests.len());
+    let relative = ConfigPaths::from_roots(&env.config_home, "relative-root", &env.workspace);
+    assert!(mcp_list(&relative).await.is_err());
+    mock.with(|state| assert_eq!(state.mcp_requests.len(), seen));
+    assert_eq!(std::fs::read(&account.global_config).unwrap(), settings);
+    assert!(!fresh.data_dir.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_progress_precedes_a_held_handshake_and_rechecks_before_the_final_list() {
+    for changed in [false, true] {
+        let env = TestEnv::new();
+        let dir = env.config_home.join("opencode-rs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let source = format!(
+            "[mcp.servers.off]\nenabled=false\ntransport='stdio'\ncommand='private-command'\n\
+             [mcp.servers.slow]\ntransport='streamable_http'\nurl='http://{}/private-path'\noauth=false\n",
+            listener.local_addr().unwrap()
+        );
+        std::fs::write(&file, &source).unwrap();
+        let mut child = env
+            .command(&["mcp", "list", "--progress"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut events = BufReader::new(child.stderr.take().unwrap());
+        let mut preview = String::new();
+        let mut stream = tokio::time::timeout(Duration::from_secs(15), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await.unwrap();
+            assert_eq!(request.target, "/private-path");
+            for _ in 0..3 {
+                assert!(events.read_line(&mut preview).await.unwrap() > 0);
+            }
+            stream
+        })
+        .await
+        .expect("progress must arrive before the server answers");
+        assert_eq!(
+            preview,
+            "Checking MCP servers (1 pending)\n○ off   disabled\n… slow  pending\n"
+        );
+        assert!(child.try_wait().unwrap().is_none());
+        if changed {
+            std::fs::write(&file, source.replace("private-command", "revised-command")).unwrap();
+        }
+        write_reply(&mut stream, MockReply::empty(401, "Unauthorized")).await;
+        drop(listener);
+        let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut final_stderr = String::new();
+        events.read_to_string(&mut final_stderr).await.unwrap();
+        if changed {
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(
+                final_stderr.contains("Could not verify the same global MCP settings"),
+                "{final_stderr}"
+            );
+            assert!(!final_stderr.contains("private-") && !final_stderr.contains("revised-"));
+        } else {
+            assert!(
+                output.status.success() && final_stderr.is_empty(),
+                "{final_stderr}"
+            );
+            assert_eq!(
+                output.stdout,
+                "○ off   disabled\n✗ slow  failed\n".as_bytes()
+            );
+        }
+        assert!(!env.auth_store_path().exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_short_list_distinguishes_oauth_challenge_from_plain_http_failure() {
     let env = TestEnv::new();
     let mock = MockServer::start().await;

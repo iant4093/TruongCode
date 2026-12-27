@@ -690,26 +690,41 @@ impl McpManager {
     /// spawned. The total wait is bounded by the startup timeout (plus teardown of timed-out
     /// servers), not by the number of servers.
     pub async fn connect_all(&self, configs: &[McpServerConfig]) -> Vec<McpServerOutcome> {
+        self.connect_all_observed(configs, |_| {}).await
+    }
+
+    /// As [Self::connect_all], notifying the caller once as each result
+    /// settles. The observer runs in the startup task. Keep it nonblocking.
+    /// Results are still returned in configuration order.
+    pub async fn connect_all_observed(
+        &self,
+        configs: &[McpServerConfig],
+        observed: impl Fn(&McpServerOutcome) + Sync,
+    ) -> Vec<McpServerOutcome> {
+        let observed = &observed;
         let futures = configs.iter().map(|config| async move {
             let name = server_label(config);
-            if !config.enabled {
-                return McpServerOutcome::Disabled { name };
-            }
-            match self.connect(config).await {
-                Ok(info) => McpServerOutcome::Connected(info),
-                Err(error) => {
-                    tracing::warn!(
-                        target: "opencode_integrations::mcp",
-                        server = %name,
-                        error = %error,
-                        "skipping MCP server; its tools are unavailable"
-                    );
-                    McpServerOutcome::Failed {
-                        name,
-                        error: error.to_string(),
+            let result = if !config.enabled {
+                McpServerOutcome::Disabled { name }
+            } else {
+                match self.connect(config).await {
+                    Ok(info) => McpServerOutcome::Connected(info),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "opencode_integrations::mcp",
+                            server = %name,
+                            error = %error,
+                            "skipping MCP server; its tools are unavailable"
+                        );
+                        McpServerOutcome::Failed {
+                            name,
+                            error: error.to_string(),
+                        }
                     }
                 }
-            }
+            };
+            observed(&result);
+            result
         });
         futures::future::join_all(futures).await
     }

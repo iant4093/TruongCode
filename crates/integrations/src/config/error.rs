@@ -81,6 +81,14 @@ pub enum ConfigError {
         /// Provider id.
         provider: String,
     },
+    /// Session history identifies a model by its literal ID alone.
+    #[error("Ambiguous model ID in the catalog. Choose a unique model or correct the catalog.")]
+    AmbiguousModel,
+    /// A provider ID must identify a single route before consulting credentials.
+    #[error(
+        "Ambiguous provider ID in the catalog. Choose a unique provider or correct the catalog."
+    )]
+    AmbiguousProvider,
 }
 
 impl ConfigError {

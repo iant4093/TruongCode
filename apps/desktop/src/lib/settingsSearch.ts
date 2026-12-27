@@ -1,4 +1,5 @@
 import { SETTINGS_TABS, type SettingsTabId } from './settings';
+import { foldSearchText, literalAccents } from './textSearch';
 import { trayAvailable } from './tray';
 
 // Only static labels are searchable. Never include the DOM contents, user
@@ -106,8 +107,8 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
   secrets: [['Secrets', 'api keys environment variables tokens global project workspace']],
 };
 
-function normalize(value: string) {
-  return value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+function normalize(value: string, accents: boolean) {
+  return foldSearchText(value, accents).replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').trim();
 }
 
 export interface SettingHit {
@@ -116,17 +117,22 @@ export interface SettingHit {
   label: string;
 }
 
-const catalog = SETTINGS_TABS.flatMap(({ id, label: group }) =>
+const buildCatalog = (accents: boolean) => SETTINGS_TABS.flatMap(({ id, label: group }) =>
   sections[id].map(([label, keywords]) => ({
     hit: { tab: id, group, label },
-    fields: normalize([group, label, keywords].join(' ')),
-    name: normalize(label),
+    fields: normalize([group, label, keywords].join(' '), accents),
+    name: normalize(label, accents),
   })),
 );
 
+const folded = buildCatalog(false);
+const accented = buildCatalog(true);
+
 /** Keep each tab together and put exact label hits ahead of keyword hits. */
 export function searchSettings(raw: string, showLanguageServers = false): SettingHit[][] {
-  const query = normalize(raw);
+  const accents = literalAccents(raw);
+  const catalog = accents ? accented : folded;
+  const query = normalize(raw, accents);
   if (!query) return [];
   const words = query.split(' ');
   const matches = catalog.filter(({ fields, hit }) =>
@@ -147,15 +153,16 @@ export function searchSettings(raw: string, showLanguageServers = false): Settin
 /** The switcher offers up to five static pages or sections. Include the page
  * itself when its title matches, even if it has many individual controls. */
 export function paletteSettings(raw: string, showLanguageServers = false): SettingHit[] {
-  const query = normalize(raw).replace(/^settings /, '');
+  const accents = literalAccents(raw);
+  const query = normalize(raw, accents).replace(/^settings /, '');
   if (!query) return [];
   const pages = SETTINGS_TABS
-    .filter(({ label }) => normalize(label).includes(query))
+    .filter(({ label }) => normalize(label, accents).includes(query))
     .map(({ id, label }) => ({ tab: id, label, group: label }));
   const sections = searchSettings(query, showLanguageServers).flat().filter((section) =>
     !pages.some((page) => page.tab === section.tab && page.label === section.label));
   const rank = ({ label }: SettingHit) => {
-    const name = normalize(label);
+    const name = normalize(label, accents);
     return name === query ? 0 : name.startsWith(query) ? 1 : name.includes(query) ? 2 : 3;
   };
   return [...pages, ...sections].sort((a, b) => rank(a) - rank(b)).slice(0, 5);

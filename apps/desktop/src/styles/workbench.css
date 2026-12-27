@@ -16296,7 +16296,16 @@ html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
     display: none;
   }
 
-  .model-picker-panel .model-picker-row,
+  .model-picker-panel .model-picker-entry {
+    gap: 4px;
+    padding-right: 4px;
+  }
+
+  .model-picker-panel .model-picker-row {
+    gap: 4px;
+    padding-left: 4px;
+  }
+
   .model-picker-panel .preset-row {
     gap: 4px;
     padding-inline: 4px;
@@ -16339,7 +16348,7 @@ html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
   overflow-anchor: none;
 }
 
-.model-picker-window > .model-picker-row {
+.model-picker-window > .model-picker-entry {
   position: absolute;
   inset-inline: 0;
 }
@@ -16413,26 +16422,36 @@ html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
   letter-spacing: 0;
 }
 
-.model-picker-row {
+.model-picker-entry {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-height: 42px;
-  padding: 6px 8px 6px 10px;
+  gap: 7px;
+  padding-right: 8px;
   border-radius: 8px;
   color: var(--text-secondary);
   font-size: 13px;
   line-height: 1.35;
   cursor: pointer;
+}
+
+.model-picker-row {
+  display: flex;
+  align-self: stretch;
+  align-items: center;
+  flex: 1 1 auto;
+  gap: 10px;
+  min-height: 42px;
+  min-width: 0;
+  padding: 6px 0 6px 10px;
   scroll-margin: 4px;
 }
 
-.model-picker-row.is-active {
+.model-picker-entry.is-active {
   background: rgba(255, 255, 255, 0.075);
   color: var(--text-primary);
 }
 
-.model-picker-row:hover:not(.is-active) {
+.model-picker-entry:hover:not(.is-active) {
   background: rgba(255, 255, 255, 0.04);
 }
 
@@ -16474,6 +16493,7 @@ html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
 
 .model-media-label[data-conflict] { color: var(--warn-text); }
 
+.model-picker-actions,
 .model-picker-row-meta {
   flex: none;
   display: inline-flex;
@@ -16519,8 +16539,8 @@ html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
   opacity: 0.7;
 }
 
-.model-picker-row:hover .model-picker-star,
-.model-picker-row.is-active .model-picker-star,
+.model-picker-entry:hover .model-picker-star,
+.model-picker-entry.is-active .model-picker-star,
 .model-picker-star:focus-visible {
   opacity: 1;
 }
@@ -16759,11 +16779,11 @@ html[data-resolved-scheme='light'] .model-picker-group + .model-picker-group {
   border-color: #e5e1d9;
 }
 
-html[data-resolved-scheme='light'] .model-picker-row.is-active {
+html[data-resolved-scheme='light'] .model-picker-entry.is-active {
   background: rgba(0, 0, 0, 0.065);
 }
 
-html[data-resolved-scheme='light'] .model-picker-row:hover:not(.is-active) {
+html[data-resolved-scheme='light'] .model-picker-entry:hover:not(.is-active) {
   background: rgba(0, 0, 0, 0.04);
 }
 

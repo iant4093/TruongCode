@@ -6,7 +6,7 @@ export function listenForMenuKeys(
   available: () => boolean,
   toggle: () => void,
 ) {
-  let alt: { target: EventTarget | null; code: string } | null = null;
+  let alt: { target: EventTarget | null } | null = null;
   let composing = false;
   function reset() { alt = null; }
   function beginComposition() { reset(); composing = true; }
@@ -18,13 +18,17 @@ export function listenForMenuKeys(
       (!(event.target instanceof Element) || (event.target.isConnected &&
         !event.target.closest('.terminal-panel, .xterm, [data-browser-panel], iframe, [inert]')));
   }
+  // Some input methods report their language toggle as plain Alt with
+  // no AltGraph state. Require physical Left Alt at both ends of the tap.
+  function leftAlt(event: KeyboardEvent) {
+    return event.key === 'Alt' && event.code === 'AltLeft' && (event.location === KeyboardEvent.DOM_KEY_LOCATION_STANDARD || event.location === KeyboardEvent.DOM_KEY_LOCATION_LEFT);
+  }
   function interrupt(event: KeyboardEvent) {
-    if (event.key !== 'Alt' || !event.repeat || event.code !== alt?.code || !plain(event)) reset();
+    if (!leftAlt(event) || !event.repeat || !plain(event)) reset();
   }
   function keyDown(event: KeyboardEvent) {
-    if (event.key === 'Alt' && !event.repeat && (!event.code || /^Alt(Left|Right)$/.test(event.code)) &&
-        plain(event) && available()) {
-      alt = { target: event.target, code: event.code };
+    if (leftAlt(event) && !event.repeat && plain(event) && available()) {
+      alt = { target: event.target };
     } else if (f10 && event.key === 'F10' && !event.altKey && plain(event) && available()) {
       event.preventDefault();
       if (!event.repeat) toggle();
@@ -33,7 +37,7 @@ export function listenForMenuKeys(
   function keyUp(event: KeyboardEvent) {
     const held = alt;
     reset();
-    if (held && event.key === 'Alt' && held.code === event.code && held.target === event.target &&
+    if (held && leftAlt(event) && held.target === event.target &&
         !event.repeat && !event.altKey && plain(event) && available()) {
       event.preventDefault();
       toggle();

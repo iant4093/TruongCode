@@ -901,7 +901,6 @@ fn parse_native(json: &str) -> Result<ImportInput, TransferError> {
             "the session export has an invalid session timestamp",
         ));
     }
-    let title = sanitize_import_title(envelope.session.title.as_deref().unwrap_or_default());
     let mode = envelope
         .session
         .mode
@@ -951,7 +950,10 @@ fn parse_native(json: &str) -> Result<ImportInput, TransferError> {
 
     Ok(ImportInput {
         parsed: ParsedSessionImport {
-            title,
+            title: sanitize_import_title(
+                envelope.session.title.as_deref().unwrap_or_default(),
+                messages.is_empty(),
+            ),
             mode,
             model_id,
             messages,
@@ -963,7 +965,7 @@ fn parse_native(json: &str) -> Result<ImportInput, TransferError> {
 /// Sanitize the exported title: control characters become spaces, whitespace is
 /// collapsed, the result is trimmed and capped at [`TITLE_MAX_CHARS`]. An
 /// empty/control-only title becomes `"Imported session"`.
-fn sanitize_import_title(raw: &str) -> String {
+fn sanitize_import_title(raw: &str, empty_chat: bool) -> String {
     let cleaned: String = raw
         .chars()
         .map(|character| {
@@ -977,7 +979,8 @@ fn sanitize_import_title(raw: &str) -> String {
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let capped: String = collapsed.chars().take(TITLE_MAX_CHARS).collect();
     let trimmed = capped.trim();
-    if trimmed.is_empty() {
+    // Desktop startup can prune an empty chat with the default title.
+    if trimmed.is_empty() || (empty_chat && trimmed.eq_ignore_ascii_case("untitled")) {
         "Imported session".to_owned()
     } else {
         trimmed.to_owned()

@@ -402,7 +402,7 @@ impl AppState {
     /// protocol) are ignored. The clock controls both the Ctrl+X shortcut
     /// timeout and the idle double-tap quit window.
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Vec<Effect> {
-        self.route_platform_key(key, now, cfg!(windows), None::<fn() -> _>)
+        self.route_platform_key(key, now, cfg!(windows), None, None::<fn() -> _>)
     }
 
     /// The host checks the active credential stores lazily. A cursor move,
@@ -453,6 +453,7 @@ impl AppState {
         !(cancel || typing || navigation || altgr_candidate(key, windows).is_some())
     }
 
+    #[cfg(test)]
     pub(super) fn handle_platform_key(
         &mut self,
         key: KeyEvent,
@@ -460,14 +461,15 @@ impl AppState {
         windows: bool,
         protect: impl FnOnce() -> Result<super::editor::ProtectedValues, &'static str>,
     ) -> Vec<Effect> {
-        self.route_platform_key(key, now, windows, Some(protect))
+        self.route_platform_key(key, now, windows, None, Some(protect))
     }
 
-    fn route_platform_key(
+    pub(super) fn route_platform_key(
         &mut self,
         key: KeyEvent,
         now: Instant,
         windows: bool,
+        busy_enter: Option<super::queue::BusyEnter>,
         mut guard: Option<impl FnOnce() -> Result<super::editor::ProtectedValues, &'static str>>,
     ) -> Vec<Effect> {
         self.tab_pointer.button_press = None;
@@ -480,6 +482,7 @@ impl AppState {
         if key.kind == KeyEventKind::Release || self.tab_button_blocks(key, windows) {
             return Vec::new();
         }
+        self.queue_help = None;
         if matches!(self.overlay, Overlay::Tabs { .. }) {
             self.tabs.picker = None;
             self.tabs.action_frame = None;
@@ -1258,6 +1261,11 @@ impl AppState {
                 if self.selected_tool.is_some() {
                     return self.toggle_tool_from_key(self.selected_tool, key);
                 }
+                if matches!(busy_enter, Some(super::queue::BusyEnter::Review))
+                    && self.may_review_by_enter()
+                {
+                    return self.inspect_clicked_prompt(super::queue::ENTER_LABEL);
+                }
                 return Vec::new();
             }
             // T98: typed `/agent ...` (the bare `/agent` is consumed by the
@@ -1272,6 +1280,8 @@ impl AppState {
                         NoticeKind::Warning,
                         "Cannot run a command while a turn is running — press Esc to cancel first; your draft was kept",
                     );
+                } else if matches!(busy_enter, Some(super::queue::BusyEnter::Explain)) {
+                    self.explain_busy_enter();
                 }
                 return Vec::new();
             }

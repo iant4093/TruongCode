@@ -595,6 +595,84 @@ async fn one_live_turn_keeps_failed_shell_ranged_read_and_approved_patch_on_sepa
 }
 
 #[tokio::test]
+async fn saved_change_hint_reopens_only_the_private_review_without_repeating_the_edit() {
+    const ANSWER: &str = "Completed the example.";
+    const HINT: &str = "check /diff session";
+    for mode in ["mini", "tui"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut chat = Chat::with_permissions(root, mode, "medium", "edit=\"allow\"").await;
+        let project = chat.paths.workspace_root.clone();
+        let path = project.join("sample.txt");
+        fs::write(&path, "private prior text\n").unwrap();
+        chat.tools(
+            &[(
+                "write",
+                json!({"path":"sample.txt","content":"private next text\n"}),
+            )],
+            false,
+        )
+        .await;
+        chat.reply(ANSWER, &["call_0"]).await;
+        chat.check(&["write", ANSWER], &[HINT]);
+        let owner = chat.owner;
+        let db = SqliteRepository::open(database_path(&chat.paths)).unwrap();
+        let before = chat.finish(ANSWER);
+
+        let mut command = export_command(root, &project, &[mode, "-s", &owner.to_string()]);
+        command
+            .env("OPENCODE_RS_MODELS", root.join("models.toml"))
+            .env("PTY_TEST_KEY", KEY);
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.check(
+            &mut term,
+            &[ANSWER, "write", HINT],
+            &["private prior text", "private next text"],
+        );
+        term.resize(32, 40);
+        screen
+            .parser
+            .set_size(32.try_into().unwrap(), 40.try_into().unwrap());
+        screen.check(
+            &mut term,
+            &[ANSWER, "write"],
+            &["check /", "private prior text", "private next text"],
+        );
+        term.resize(31, 120);
+        screen
+            .parser
+            .set_size(31.try_into().unwrap(), 120.try_into().unwrap());
+        screen.check(
+            &mut term,
+            &[ANSWER, HINT],
+            &["private prior text", "private next text"],
+        );
+        term.send(b"/diff session\r");
+        screen.wait(
+            &mut term,
+            &[
+                "Chat file changes",
+                "private prior text",
+                "private next text",
+            ],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &[ANSWER, HINT],
+            &["private prior text", "private next text"],
+        );
+        term.shutdown();
+        for private in [HINT, ANSWER, "private prior text", "private next text"] {
+            assert!(!Pty::primary(&term.bytes).contains(private), "{private}");
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "private next text\n");
+        assert_eq!(db.load_messages(owner).unwrap(), before);
+    }
+}
+
+#[tokio::test]
 async fn native_patch_rows_keep_real_changes_separate_from_errors_shell_and_search() {
     for mode in ["mini", "tui"] {
         let dir = tempfile::tempdir().unwrap();

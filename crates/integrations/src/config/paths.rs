@@ -140,6 +140,9 @@ impl ConfigPaths {
     /// * Windows: `APPDATA` else `%USERPROFILE%\AppData\Roaming`;
     ///   `LOCALAPPDATA` else `%USERPROFILE%\AppData\Local`.
     ///
+    /// Relative config or data roots are rejected before they can resolve
+    /// against a project or a later working directory.
+    ///
     /// When an environment variable is missing, `directories::BaseDirs` supplies
     /// the home directory as a last resort (tests should always inject `HOME` /
     /// `USERPROFILE` or the XDG variables so the real home is never read).
@@ -167,7 +170,9 @@ impl ConfigPaths {
                         "set LOCALAPPDATA or USERPROFILE to locate the auth file".to_owned(),
                     )
                 })?;
-            Ok(Self::from_roots(config_home, data_home, workspace_root))
+            let paths = Self::from_roots(config_home, data_home, workspace_root);
+            paths.validate_global_roots()?;
+            Ok(paths)
         }
         #[cfg(not(windows))]
         {
@@ -187,8 +192,26 @@ impl ConfigPaths {
                         "set XDG_DATA_HOME or HOME to locate the auth file".to_owned(),
                     )
                 })?;
-            Ok(Self::from_roots(config_home, data_home, workspace_root))
+            let paths = Self::from_roots(config_home, data_home, workspace_root);
+            paths.validate_global_roots()?;
+            Ok(paths)
         }
+    }
+
+    /// Verify that platform settings and accounts cannot move with the
+    /// current working directory. Also used for explicitly supplied runtimes.
+    pub fn validate_global_roots(&self) -> Result<(), ConfigError> {
+        if !self.global_config_dir.is_absolute() || !self.global_config.is_absolute() {
+            return Err(ConfigError::Environment(
+                "The global config directory must be absolute.".into(),
+            ));
+        }
+        if !self.data_dir.is_absolute() {
+            return Err(ConfigError::Environment(
+                "The global data directory must be absolute.".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Override the model catalog path (useful for tests and custom builds).

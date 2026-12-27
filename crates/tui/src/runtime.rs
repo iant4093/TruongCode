@@ -91,9 +91,9 @@ use opencode_integrations::config::{
 use opencode_integrations::lsp::LspManager;
 use opencode_integrations::mcp::{
     render_instructions_section, ListMcpEventsTool, ListMcpResourcesTool, McpFormHandler,
-    McpManager, McpServerConfig, McpServerOutcome, PollMcpEventsTool, ReadMcpResourceTool,
-    SubscribeMcpResourceTool, UnsubscribeMcpResourceTool, LIST_MCP_EVENTS_TOOL,
-    LIST_MCP_RESOURCES_TOOL, POLL_MCP_EVENTS_TOOL, READ_MCP_RESOURCE_TOOL,
+    McpManager, McpServerConfig, McpServerOutcome, OAuthTokenStore, PollMcpEventsTool,
+    ReadMcpResourceTool, SubscribeMcpResourceTool, UnsubscribeMcpResourceTool,
+    LIST_MCP_EVENTS_TOOL, LIST_MCP_RESOURCES_TOOL, POLL_MCP_EVENTS_TOOL, READ_MCP_RESOURCE_TOOL,
     SUBSCRIBE_MCP_RESOURCE_TOOL, UNSUBSCRIBE_MCP_RESOURCE_TOOL,
 };
 use opencode_providers::anthropic::{AnthropicConfig, AnthropicProvider};
@@ -977,6 +977,7 @@ impl Runtime {
             Some(paths) => paths,
             None => config_paths(&options.workspace_root)?,
         };
+        paths.validate_global_roots()?;
         let loaded = ConfigLoader::new(paths).load()?;
         Self::build_loaded(options, loaded).await
     }
@@ -1108,6 +1109,7 @@ impl Runtime {
         // are appended after the MCP connect below, and the layered AGENTS.md
         // instructions always stay last.
         let mcp = McpManager::new()
+            .with_oauth_store(OAuthTokenStore::for_paths(&loaded.paths)?)
             .with_app_views(options.desktop_app_views && loaded.config.mcp_app_views);
         let enabled_servers: Vec<McpServerConfig> =
             loaded.config.enabled_mcp_servers().cloned().collect();

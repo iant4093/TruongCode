@@ -109,11 +109,13 @@ fn settings_changed() -> CliError {
     CliError::Message("Could not verify the same global MCP settings. Run mcp list again.".into())
 }
 
-pub(super) async fn report(paths: &ConfigPaths) -> Result<Report, CliError> {
+pub(super) async fn report(paths: &ConfigPaths, progress: bool) -> Result<Report, CliError> {
     // Connect and project timeouts from the same trusted registrations.
     // Check the full map after shutdown, including fields we never display.
     let config = load_config(paths)?;
-    let rows = inventory::mcp_inventory(&config).await.servers;
+    let rows = inventory::mcp_inventory(&config, paths, progress)
+        .await?
+        .servers;
     complete(paths, config.mcp_servers, rows)
 }
 

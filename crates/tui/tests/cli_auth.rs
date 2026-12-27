@@ -890,6 +890,9 @@ async fn mcp_account_commands_require_absolute_global_roots_before_lookup() {
         for args in [
             &["mcp", "auth", "local", "--no-browser", "--timeout", "0"][..],
             &["mcp", "logout", "local"],
+            &["mcp", "list", "--short"],
+            &["mcp", "list", "--progress"],
+            &["mcp", "list", "--json"],
         ] {
             let envs = roots.map(|key| (key, "relative"));
             let out = env.run_cli(args, None, &envs).await;

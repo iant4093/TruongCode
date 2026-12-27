@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::{changed_sign_in, OAuthError, OAuthErrorKind, StoredServerAuth, MCP_OAUTH_FILE_NAME};
-use crate::config::{store_guard::StoreGuard, ConfigError};
+use crate::config::{store_guard::StoreGuard, ConfigError, ConfigPaths};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoreFile {
@@ -40,6 +40,13 @@ impl OAuthTokenStore {
     /// Windows — the same directory as `auth.toml`).
     pub fn default_store() -> Option<Self> {
         default_store_path().map(Self::new)
+    }
+
+    /// Bind to the same absolute data root that supplied this runtime's
+    /// other accounts, even when its paths were injected by an embedder.
+    pub fn for_paths(paths: &ConfigPaths) -> Result<Self, ConfigError> {
+        paths.validate_global_roots()?;
+        Ok(Self::new(paths.data_dir.join(MCP_OAUTH_FILE_NAME)))
     }
 
     /// Path of the token file.
@@ -190,7 +197,7 @@ impl StoreFile {
 
 /// Default token path from the environment (same data dir as `auth.toml`).
 pub fn default_store_path() -> Option<PathBuf> {
-    crate::config::ConfigPaths::from_env(".")
+    ConfigPaths::from_env(".")
         .ok()
         .map(|paths| paths.data_dir.join(MCP_OAUTH_FILE_NAME))
 }

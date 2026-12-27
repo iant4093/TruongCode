@@ -414,13 +414,8 @@ fn register(
 
 // Registering and listing global servers must not consult project settings.
 pub(super) fn global_paths() -> Result<ConfigPaths, CliError> {
-    let mut paths = ConfigPaths::from_env(".")
-        .map_err(|_| error("Could not locate the global configuration."))?;
-    // A relative XDG_CONFIG_HOME or APPDATA could otherwise start a server
-    // from the invoking project as if it were a trusted global registration.
-    if !paths.global_config_dir.is_absolute() {
-        return Err(error("The global config directory must be absolute."));
-    }
+    // Reject relative platform roots before consulting any project files.
+    let mut paths = ConfigPaths::from_env(".")?;
     paths.workspace_root = paths.global_config_dir.join(Uuid::new_v4().to_string());
     paths.project_config = paths.workspace_root.join("opencode.toml");
     Ok(paths)

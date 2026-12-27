@@ -6,6 +6,7 @@
 // `CommandPalette.tsx` and `App.tsx`.
 
 import type { HomeSession, WorkspaceFileMatch } from '../contract';
+import { foldSearchText, literalAccents } from './textSearch';
 import { quickMessageKey } from './quickSwitch';
 import type { QuickMessage } from './quickSwitchMessages';
 import type { EffectiveKeymap, KeyEventLike } from './keymap';
@@ -854,10 +855,13 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   return commands;
 }
 
-function commandHaystack(command: PaletteCommand): string {
-  return [command.id, command.label, command.description, ...command.keywords]
-    .join(' ')
-    .toLowerCase();
+// Fold displayed names only. Action aliases, session IDs and workspace
+// paths keep their own exact matching rules and always use original values.
+function matchLabel(query: string) {
+  const raw = query.trim();
+  const accents = literalAccents(raw);
+  const needle = foldSearchText(raw, accents);
+  return (label: string) => !raw || (!!needle && foldSearchText(label, accents).includes(needle));
 }
 
 /**
@@ -875,7 +879,9 @@ export function filterPaletteCommands(
     : needle === 'session.message.user.previous' ? 'previous-message'
     : needle === 'session.message.user.next' ? 'next-message' : undefined;
   if (prompt) return commands.filter(command => command.id === prompt);
-  return commands.filter((command) => commandHaystack(command).includes(needle));
+  const matches = matchLabel(query);
+  return commands.filter(({ id, label, description, keywords }) =>
+    matches([id, label, description, ...keywords].join(' ')));
 }
 
 /**
@@ -892,7 +898,6 @@ export function filterPaletteSessions(
   pinned: readonly string[] = [],
   scope?: ReferenceInventory | 'archived',
 ): HomeSession[] {
-  const needle = query.trim().toLowerCase();
   if (parseSessionMention(query)) {
     return scope === 'archived' ? []
       : matchSessionTitles(sessions, query, pinned, scope).slice(0, Math.max(0, Math.trunc(limit)));
@@ -902,14 +907,10 @@ export function filterPaletteSessions(
   const id = scope === 'archived' ? null : parseSessionReference(query);
   const reference = id && scope !== 'archived' ? referenceMatch(sessions, id, scope) : null;
   const sorted = sortHomeSessions(sessions.filter((session) => session.parent_id === null && session.id !== id));
-  const matched =
-    needle.length === 0
-      ? sorted
-      : sorted.filter((session) => {
-          const title = homeSessionTitle(session).toLowerCase();
-          const project = homeSessionProject(session).toLowerCase();
-          return title.includes(needle) || project.includes(needle);
-        });
+  const matches = matchLabel(query);
+  const matched = query.trim()
+    ? sorted.filter(session => matches(homeSessionTitle(session)) || matches(homeSessionProject(session)))
+    : sorted;
   return referenceFirst(orderPinnedFirst(matched, pinned), reference).slice(0, Math.max(0, Math.trunc(limit)));
 }
 
@@ -1030,9 +1031,10 @@ export function paletteResults(
   if (mode === 'workers') {
     const workers = scope.workers ?? [];
     const needle = query.trim().normalize().toLowerCase();
+    const matches = matchLabel(query);
     const hits = sessionDescendants(
       workers.map((row) => ({ id: row.id, parent_id: row.parentId })),
-      workers.filter((row) => row.title.normalize().toLowerCase().includes(needle) ||
+      workers.filter((row) => matches(row.title) ||
         row.id.toLowerCase().startsWith(needle)).map((row) => row.id),
     );
     return {
@@ -1054,10 +1056,11 @@ export function paletteResults(
   const projects: PaletteResults['projects'] = [];
   if (mode === 'quick' || mode === 'projects') {
     const exact = projectRoot(query, scope.projects ?? []);
+    const matches = matchLabel(query);
     for (const project of scope.projects ?? []) {
       if (project.path === exact) {
         projects.unshift({ kind: 'project', project, disabledReason: scope.projectBlocked });
-      } else if (!needle || project.name.toLowerCase().includes(needle) ||
+      } else if (matches(project.name) ||
           project.path.toLowerCase().includes(projectPathNeedle(project.path, needle))) {
         projects.push({ kind: 'project', project, disabledReason: scope.projectBlocked });
       }

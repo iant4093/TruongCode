@@ -2577,6 +2577,13 @@ function TerminalPanelImpl({
                   // xterm viewport) should put keyboard focus into the shell.
                   enterPane(tab.key);
                   focusRuntime(tab.key);
+                  // The browser would blur xterm again on bare pane padding.
+                  // Leave native gestures on every child (including scrollbars) alone.
+                  if (event.target === event.currentTarget && !event.shiftKey &&
+                      !event.altKey && !event.ctrlKey && !event.metaKey) {
+                    const runtime = runtimesRef.current.get(tab.key);
+                    if (runtime && focusedTerminalInput(runtime, document.activeElement)) event.preventDefault();
+                  }
                 }
               }}
             >

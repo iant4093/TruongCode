@@ -231,7 +231,6 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, String> {
     {
         return Err("The session export has an invalid session timestamp.".to_owned());
     }
-    let title = sanitize_import_title(envelope.session.title.as_deref().unwrap_or_default());
     let mode = envelope
         .session
         .mode
@@ -277,7 +276,10 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, String> {
     }
 
     Ok(ParsedSessionImport {
-        title,
+        title: sanitize_import_title(
+            envelope.session.title.as_deref().unwrap_or_default(),
+            messages.is_empty(),
+        ),
         mode,
         model_id,
         messages,
@@ -287,7 +289,7 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, String> {
 /// Sanitize the exported title: control characters become spaces, whitespace is
 /// collapsed, the result is trimmed and capped at [`SESSION_TITLE_MAX_CHARS`].
 /// An empty/control-only title becomes `"Imported session"`.
-fn sanitize_import_title(raw: &str) -> String {
+fn sanitize_import_title(raw: &str, empty_chat: bool) -> String {
     let cleaned: String = raw
         .chars()
         .map(|character| {
@@ -301,7 +303,8 @@ fn sanitize_import_title(raw: &str) -> String {
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let capped: String = collapsed.chars().take(SESSION_TITLE_MAX_CHARS).collect();
     let trimmed = capped.trim();
-    if trimmed.is_empty() {
+    // Desktop startup can prune an empty chat with the default title.
+    if trimmed.is_empty() || (empty_chat && trimmed.eq_ignore_ascii_case("untitled")) {
         "Imported session".to_owned()
     } else {
         trimmed.to_owned()
@@ -599,6 +602,60 @@ mod tests {
             ],
             "future_unknown_field": { "tolerated": true }
         })
+    }
+
+    #[test]
+    fn imported_title_fallback_is_limited_to_empty_default_chats() {
+        for (title, messages, expected) in [
+            (" \tUnTitLed\n ", json!([]), "Imported session"),
+            (" Untitled notes ", json!([]), "Untitled notes"),
+            (
+                " \tUnTitLed\n ",
+                json!([{"role":"user","parts":[]}]),
+                "UnTitLed",
+            ),
+        ] {
+            let payload = json!({"session":{"title":title},"messages":messages});
+            let parsed = parse_session_import(&payload.to_string()).unwrap();
+            assert_eq!(parsed.title, expected);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn imported_empty_chats_survive_desktop_cleanup_after_switching_sessions() {
+        use crate::{
+            app::AppRuntime, bridge::test_support::RecordingSink, tests::WorkspaceFixture,
+        };
+        let fixture = WorkspaceFixture::new("http://127.0.0.1:9");
+        let host =
+            AppRuntime::start(fixture.options(), std::sync::Arc::new(RecordingSink::new())).await;
+        let mut payload = json!({"session":{"title":"Untitled"},"messages":[]});
+        let empty = host
+            .import_session_json(&payload.to_string())
+            .await
+            .unwrap();
+        assert!(empty.messages.is_empty());
+        let retained = empty.session.unwrap();
+        assert_eq!(retained.title, "Imported session");
+        payload["messages"] = json!([{"role":"user","parts":[{"type":"text","text":"kept"}]}]);
+        let next = host
+            .import_session_json(&payload.to_string())
+            .await
+            .unwrap();
+        let current = next.session.unwrap();
+        assert_ne!(retained.id, current.id);
+        assert_eq!(current.title, "Untitled");
+        assert_eq!(next.messages.len(), 1);
+        assert_eq!(next.messages[0].parts, vec![MessagePart::text("kept")]);
+        assert!(host.list_empty_sessions().await.unwrap().is_empty());
+        assert!(host.prune_empty_sessions(&[]).await.unwrap().is_empty());
+        assert!(host
+            .list_sessions()
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.id == retained.id));
+        host.shutdown().await;
     }
 
     #[test]

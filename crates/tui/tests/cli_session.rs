@@ -2373,6 +2373,65 @@ fn current_opencode_export() -> Value {
 }
 
 #[test]
+fn empty_imports_leave_the_cleanup_list_without_renaming_nonempty_chats() {
+    let lab = import_profile();
+    let path = lab.paths.workspace_root.join("chat.json");
+    let key = normalize_path(&lab.paths.workspace_root);
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let draft = repo
+        .create_session(&NewSession::new(&key, "test").with_title("Untitled"))
+        .unwrap();
+    for opencode in [false, true] {
+        for empty in [true, false] {
+            let mut source = if opencode {
+                current_opencode_export()
+            } else {
+                json!({"session":{}, "messages":[]})
+            };
+            source[if opencode { "info" } else { "session" }]["title"] = json!(" \tuNtitled\n ");
+            if !empty {
+                source["messages"] = if opencode {
+                    json!([{"id":"msg_a","type":"user","text":"kept"}])
+                } else {
+                    json!([{"role":"user","parts":[{"type":"text","text":"kept"}]}])
+                };
+            }
+            std::fs::write(&path, source.to_string()).unwrap();
+            let output = if opencode {
+                lab.offline(&["session", "import", "chat.json", "--json"])
+            } else {
+                lab.offline(&["import", "chat.json", "--json"])
+            };
+            assert!(output.status.success() && output.stderr.is_empty());
+            let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let id = Uuid::parse_str(receipt["session_id"].as_str().unwrap()).unwrap();
+            let expected = if empty {
+                "Imported session"
+            } else {
+                "uNtitled"
+            };
+            assert_eq!(receipt["title"], expected);
+            assert_eq!(repo.get_session(id).unwrap().unwrap().title, expected);
+            let messages = repo.load_messages(id).unwrap();
+            if empty {
+                assert!(messages.is_empty());
+            } else {
+                assert_eq!(messages.len(), 1);
+                assert_eq!(
+                    messages[0].public_parts().cloned().collect::<Vec<_>>(),
+                    vec![MessagePart::text("kept")]
+                );
+            }
+        }
+    }
+    assert_eq!(repo.list_sessions().unwrap().len(), 5);
+    assert_eq!(
+        repo.workspace_empty_session_candidates(&key).unwrap(),
+        vec![(draft.id, draft.title)]
+    );
+}
+
+#[test]
 fn current_opencode_import_recognizes_named_empty_sessions_and_replaces_location() {
     let lab = Lab::new();
     std::fs::remove_file(&lab.paths.project_config).unwrap();

@@ -10,7 +10,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ArrowLeft, Boxes, Check, ChevronDown, ChevronRight, Clock3, ListOrdered, ListX, Plug, Search, Star, X } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
-import type { EffectiveKeymap } from '../lib/keymap';
+import { detectMacPlatform, type EffectiveKeymap } from '../lib/keymap';
 import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
 import { optionInView, visibleOptionAtEdge } from '../lib/optionVisibility';
 import { incompatiblePreset, MODEL_SLOTS, offersEffort, type ModelEffort, type ModelPresetChoice, type ModelSlot } from '../lib/modelPresets';
@@ -188,17 +188,17 @@ export function ModelPickerDialog({
   }
   const activeIndex = scrolledAway ? -1 : cursor ? routeIndex(cursor)
     : (initial ? rowIndexById.get(initial) : undefined) ?? (rows.length ? 0 : -1);
-  const [focusedStar, setFocusedStar] = useState<typeof cursor>(null);
-  const focusedIndex = focusedStar ? routeIndex(focusedStar) : -1;
+  const [focusedAction, setFocusedAction] = useState<typeof cursor>(null);
+  const focusedIndex = focusedAction ? routeIndex(focusedAction) : -1;
   const windowed = !readingKeys && !showPresets && !reviewing && rows.length > MODEL_WINDOW_THRESHOLD;
   const picker = useModelPickerRows(listRef, groups, windowed, staged);
   useLayoutEffect(() => {
-    if (!focusedStar || focusedIndex >= 0) return;
-    setFocusedStar(null);
-    if (document.activeElement === document.body || document.activeElement?.hasAttribute('data-favourite-for')) {
+    if (!focusedAction || (focusedIndex >= 0 && document.activeElement?.closest('.model-picker-actions'))) return;
+    setFocusedAction(null);
+    if (document.activeElement === document.body || document.activeElement?.closest('.model-picker-actions')) {
       inputRef.current?.focus({ preventScroll: true });
     }
-  }, [focusedStar, focusedIndex]);
+  });
   const activeRow = rows[activeIndex];
   useLayoutEffect(() => {
     if (!cursor && activeRow) setCursor({ id: activeRow.id, provider: activeRow.provider });
@@ -233,7 +233,7 @@ export function ModelPickerDialog({
   useLayoutEffect(() => cancelApproach, [rows, showPresets, reviewing, canChooseEffort]);
 
   function hoverRow(event: React.MouseEvent<HTMLDivElement>, row: ModelPickerRow, index: number) {
-    if (event.buttons || !changedPoint(event) || document.activeElement?.hasAttribute('data-effort')) return;
+    if (event.buttons || !changedPoint(event) || document.activeElement?.matches('[data-effort],.model-picker-effort')) return;
     const element = event.currentTarget;
     const point = { x: event.clientX, y: event.clientY };
     const previous = approach.current;
@@ -246,7 +246,7 @@ export function ModelPickerDialog({
         hoverTimer.current = undefined;
         if (approach.current !== previous || !optionInView(element) || !visibleChoice() ||
             !element.contains(document.elementFromPoint(point.x, point.y)) ||
-            document.activeElement?.hasAttribute('data-effort')) return;
+            document.activeElement?.matches('[data-effort],.model-picker-effort')) return;
         approach.current = { row, from: point };
         focusRow(index, true);
       }, 300);
@@ -270,6 +270,7 @@ export function ModelPickerDialog({
     return false;
   }
   const countLabel = modelPickerCountLabel(result);
+  const favouriteKey = (pickerKeymap?.isMac ?? detectMacPlatform()) ? 'Command+F' : 'Control+F';
   const favouriteSignature = favouriteIds.join('\u0000');
 
   // Auto-focus the search field on open, lock background scrolling, and leave
@@ -470,14 +471,24 @@ export function ModelPickerDialog({
 
     if (reviewing || target.closest('.model-key-check')) return;
 
-    // A focused star can be pinned separately from the active descendant.
-    if (onButton && (event.key === 'Enter' || event.key === ' ')) {
-      const row = target.closest('[role="option"]');
-      if (row && !optionInView(row)) {
-        event.preventDefault();
+    // Hover can move the combobox cursor while a different row's button
+    // still owns the keyboard. Never substitute the hovered row for it.
+    const entry = onButton && target.closest('.model-picker-entry');
+    const keyboardIndex = entry ? focusedIndex : activeIndex;
+    const visibleAction = () => {
+      if (!entry) return false;
+      const option = entry.querySelector<HTMLElement>('[role="option"]');
+      return document.activeElement === target && focusedIndex >= 0 &&
+        option?.id === optionDomId(focusedIndex) && option.dataset.modelId === focusedAction?.id &&
+        optionInView(option);
+    };
+    if (entry && (event.key === 'Enter' || event.key === ' ') && (event.repeat || !visibleAction())) {
+      event.preventDefault();
+      if (!event.repeat) {
+        setScrolledAway(true);
         inputRef.current?.focus({ preventScroll: true });
-        return;
       }
+      return;
     }
 
     // The native provider menu owns its arrows, typing and confirmation.
@@ -514,24 +525,31 @@ export function ModelPickerDialog({
     if (event.key.toLowerCase() === 'f' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
-      if (!event.repeat && checkChoice()) onToggleFavourite(activeRow.id);
+      if (event.repeat) return;
+      if (entry) {
+        if (visibleAction()) {
+          focusRow(focusedIndex);
+          onToggleFavourite(rows[focusedIndex].id);
+        } else setScrolledAway(true);
+      } else if (checkChoice()) onToggleFavourite(activeRow.id);
       inputRef.current?.focus();
       return;
     }
+    const recover = () => entry ? !visibleAction() : scrolledAway || (activeRow && !visibleChoice());
     if (plain && (event.key === 'PageDown' || event.key === 'PageUp') && rows.length) {
       event.preventDefault();
       const direction = event.key === 'PageDown' ? 1 : -1;
-      if (scrolledAway || (activeRow && !visibleChoice())) {
+      if (recover()) {
         focusRow(visibleOptionAtEdge(listRef.current, direction === 1 ? -1 : 1));
         inputRef.current?.focus();
         return;
       }
-      const next = picker.page(activeIndex, direction);
+      const next = picker.page(keyboardIndex, direction);
       if (next !== undefined) focusRow(next);
       else {
         const height = listRef.current?.querySelector<HTMLElement>('.model-picker-row')?.offsetHeight || 44;
         const count = Math.max(1, Math.floor((listRef.current?.clientHeight ?? 0) / height) - 1);
-        focusRow(Math.min(rows.length - 1, Math.max(0, activeIndex + direction * count)));
+        focusRow(Math.min(rows.length - 1, Math.max(0, keyboardIndex + direction * count)));
       }
       inputRef.current?.focus();
       return;
@@ -542,9 +560,9 @@ export function ModelPickerDialog({
       event.preventDefault();
       if (alias) event.stopPropagation();
       const step = alias === 'next' || event.key === 'ArrowDown' ? 1 : -1;
-      focusRow(scrolledAway || (activeRow && !visibleChoice())
+      focusRow(recover()
         ? visibleOptionAtEdge(listRef.current, step)
-        : moveModelPickerIndex(activeIndex, rows.length, step));
+        : moveModelPickerIndex(keyboardIndex, rows.length, step));
       if (!isInput) inputRef.current?.focus();
       return;
     }
@@ -925,6 +943,7 @@ export function ModelPickerDialog({
                       {!group.folded && section.models.map((row) => {
                         const index = rowIndexById.get(row.id) ?? -1;
                         const active = index === activeIndex;
+                        const inTabOrder = index === (focusedIndex >= 0 ? focusedIndex : activeIndex);
                         const optionId = optionDomId(index);
                         const route = checked?.routes.get(row.id);
                         const hint = checked && keyHint(route);
@@ -932,62 +951,71 @@ export function ModelPickerDialog({
                         const media = mediaLabel(row.input_media);
                         // Keep the route in the option description and distinguish
                         // favourites even when two rows publish the same name.
-                        const name = row.release && row.name !== row.id ? row.name + ' (' + row.id + ')' : row.name;
+                        const name = row.name !== row.id ? row.name + ' (' + row.id + ')' : row.name;
                         const description = [
                           row.chatOnly && 'Chat only', conflict ? 'Incompatible files · ' + conflict : media,
                         ].filter(Boolean).join(' · ');
                         return (
                           <div
                             key={JSON.stringify([row.provider, row.id])}
-                            id={optionId}
-                            role="option"
+                            className={active ? 'model-picker-entry is-active' : 'model-picker-entry'}
                             style={section.position?.(index)}
-                            aria-posinset={windowed ? index + 1 : undefined}
-                            aria-setsize={windowed ? rows.length : undefined}
-                            aria-selected={active}
-                            aria-label={row.name + ' — ' + providerLabel(row.provider)}
-                            aria-description={[
-                              row.name !== row.id && row.id, row.current && 'Current model', row.favourite && 'Favourite',
-                              row.free && 'Free', row.contextLabel && row.contextLabel + ' context', description, hint,
-                            ].filter(Boolean).join(' · ') || undefined}
-                            className={`model-picker-row${active ? ' is-active' : ''}${
-                              row.current ? ' is-current' : ''
-                            }`}
-                            data-model-id={row.id}
-                            data-choice-index={index}
-                            title={providerLabel(row.provider) + ' / ' + (row.release ? name : row.id)}
                             onMouseMove={(event) => hoverRow(event, row, index)}
                             onClick={() => selectRow(row)}
                           >
-                            <span className="model-picker-row-main">
-                              <span className="model-picker-row-name"><bdi>{row.name}</bdi></span>
-                              <span className="model-picker-row-id mono">
-                                {hint && <span className="model-key-hint">{hint} · </span>}
-                                {group.kind !== 'provider' && (
-                                  <span className="model-picker-provider">{providerLabel(row.provider)} · </span>
-                                )}
-                                {row.id}
+                            <div
+                              id={optionId}
+                              role="option"
+                              aria-posinset={windowed ? index + 1 : undefined}
+                              aria-setsize={windowed ? rows.length : undefined}
+                              aria-selected={active}
+                              aria-label={row.name + ' — ' + providerLabel(row.provider)}
+                              aria-description={[
+                                row.name !== row.id && row.id, row.current && 'Current model', row.favourite && 'Favourite',
+                                row.free && 'Free', row.contextLabel && row.contextLabel + ' context', description, hint,
+                                active && favouriteKey + (row.favourite ? ' to remove from favourites' : ' to add to favourites'),
+                              ].filter(Boolean).join(' · ') || undefined}
+                              className={`model-picker-row${active ? ' is-active' : ''}${
+                                row.current ? ' is-current' : ''
+                              }`}
+                              data-model-id={row.id}
+                              data-choice-index={index}
+                              title={providerLabel(row.provider) + ' / ' + (row.release ? name : row.id)}
+                            >
+                              <span className="model-picker-row-main">
+                                <span className="model-picker-row-name"><bdi>{row.name}</bdi></span>
+                                <span className="model-picker-row-id mono">
+                                  {hint && <span className="model-key-hint">{hint} · </span>}
+                                  {group.kind !== 'provider' && (
+                                    <span className="model-picker-provider">{providerLabel(row.provider)} · </span>
+                                  )}
+                                  {row.id}
+                                </span>
+                                {description && <span className="model-media-label" data-conflict={!!conflict || undefined}
+                                  title={conflict ? description + ' ' + media : description}>{description}</span>}
                               </span>
-                              {description && <span className="model-media-label" data-conflict={!!conflict || undefined}
-                                title={conflict ? description + ' ' + media : description}>{description}</span>}
-                            </span>
-                            <span className="model-picker-row-meta">
-                              {row.free && (
-                                <span className="badge model-picker-free" data-free="true">
-                                  Free
-                                </span>
-                              )}
-                              {row.contextLabel.length > 0 && (
-                                <span className="model-picker-context">{row.contextLabel} context</span>
-                              )}
-                              {row.current && (
-                                <span className="model-picker-current" data-current="true">
-                                  <Check size={14} strokeWidth={2.2} aria-hidden="true" />
-                                  <span className="sr-only">Current model</span>
-                                </span>
-                              )}
+                              <span className="model-picker-row-meta">
+                                {row.free && (
+                                  <span className="badge model-picker-free" data-free="true">
+                                    Free
+                                  </span>
+                                )}
+                                {row.contextLabel.length > 0 && (
+                                  <span className="model-picker-context">{row.contextLabel} context</span>
+                                )}
+                                {row.current && (
+                                  <span className="model-picker-current" data-current="true">
+                                    <Check size={14} strokeWidth={2.2} aria-hidden="true" />
+                                    <span className="sr-only">Current model</span>
+                                  </span>
+                                )}
+                              </span>
+                            </div>
+                            <span className="model-picker-actions"
+                              onFocus={() => setFocusedAction({ id: row.id, provider: row.provider })}
+                              onBlur={() => setFocusedAction(null)}>
                               {active && canChooseEffort && (
-                                <button type="button" className="model-picker-effort"
+                                <button type="button" className="model-picker-effort" tabIndex={inTabOrder ? 0 : -1}
                                   aria-label={'Choose reasoning effort for ' + row.id} aria-keyshortcuts="ArrowRight"
                                   title="Choose reasoning effort (→)"
                                   onClick={(event) => { event.stopPropagation(); enterEfforts(); }}>
@@ -998,9 +1026,7 @@ export function ModelPickerDialog({
                                 <button type="button" className="button button-quiet model-picker-setup"
                                   aria-label={'Set up this model · ' + row.id + ' · ' + row.provider}
                                   title={setup.busy ? 'Wait for active work to finish' : 'Set up this model'}
-                                  data-setup-for={row.id} tabIndex={active ? 0 : -1} disabled={setup.busy}
-                                  onFocus={() => setFocusedStar({ id: row.id, provider: row.provider })}
-                                  onBlur={() => setFocusedStar(null)}
+                                  data-setup-for={row.id} tabIndex={inTabOrder ? 0 : -1} disabled={setup.busy}
                                   onClick={(event) => {
                                     event.stopPropagation();
                                     if (!setup.current() || setup.busy) return;
@@ -1014,8 +1040,8 @@ export function ModelPickerDialog({
                                 type="button"
                                 className={`model-picker-star${row.favourite ? ' is-on' : ''}`}
                                 aria-pressed={row.favourite}
-                                tabIndex={active ? 0 : -1}
-                                aria-keyshortcuts={active ? 'Control+F Meta+F' : undefined}
+                                tabIndex={inTabOrder ? 0 : -1}
+                                aria-keyshortcuts={inTabOrder ? 'Control+F Meta+F' : undefined}
                                 aria-label={
                                   row.favourite
                                     ? `Remove ${name} from favourites`
@@ -1027,8 +1053,6 @@ export function ModelPickerDialog({
                                     : 'Add to favourites'
                                 }
                                 data-favourite-for={row.id}
-                                onFocus={() => setFocusedStar({ id: row.id, provider: row.provider })}
-                                onBlur={() => setFocusedStar(null)}
                                 onClick={(event) => {
                                   event.stopPropagation();
                                   focusRow(index);

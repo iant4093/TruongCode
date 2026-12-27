@@ -710,6 +710,17 @@ struct FilePresentation {
     fold: bool,
 }
 
+struct SavedReviewHint {
+    index: usize,
+    origin: diff::Origin,
+}
+
+impl std::fmt::Debug for SavedReviewHint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedReviewHint").finish_non_exhaustive()
+    }
+}
+
 /// One collapsible tool-call card.
 #[derive(Clone, PartialEq)]
 pub struct ToolCard {
@@ -956,6 +967,40 @@ impl ToolCard {
             return None;
         }
         Some((&heading.paths, &heading.count, heading.lines.as_deref()))
+    }
+
+    // A saved key identifies a review candidate, not a cached body or
+    // current read access. Only /diff session may check those on demand.
+    pub(super) fn suggest_saved_review(&self, state: &AppState, entry: usize) -> bool {
+        let Some(hint) = state.saved_review_hint.as_deref() else {
+            return false;
+        };
+        if entry != hint.index
+            || state.view.hide_tool_details
+            || state.quiet_mini()
+            || !state.bookmark_rows_valid
+            || !hint.origin.current(state)
+            || !state.native_diff("/diff")
+            || !state.prompt_available()
+            || self.status != ToolStatus::Completed
+            || self.is_error
+            || self.truncated
+            || self.diff.is_some()
+        {
+            return false;
+        }
+        let Some(key) = self.saved_change.as_deref() else {
+            return false;
+        };
+        let (message, result, call, name) = key.call();
+        self.message_id == Some(message)
+            && self.call_id == call
+            && self.name == name
+            && state.paired_outputs.get(&entry) == Some(&message)
+            && state.restored_rows.contains(&message)
+            && state.restored_rows.contains(&result)
+            && diff::Menu::saved_keys(&state.transcript)
+                .any(|candidate| std::ptr::eq(key, candidate))
     }
 
     // A sample remains valid only if every preceding append was accepted
@@ -2790,6 +2835,7 @@ pub struct AppState {
     pub(super) tab_link: Option<Box<super::tabs::Link>>,
     /// Only the complete, unobscured Ctrl+B footer hint in the last frame.
     pub(super) queue_labels: super::queue::Labels,
+    pub(super) queue_help: Option<super::queue::Guidance>,
     pub(super) composer_targets: Option<Box<super::app::paste_pointer::Targets>>,
     pub(super) composer_pointer: Option<Box<super::app::composer_pointer::Receipt>>,
     pub(super) background_hint: Option<ratatui::layout::Rect>,
@@ -2853,6 +2899,9 @@ pub struct AppState {
     // Transcript indices are append-only until reset. Inline results may
     // outlive a duplicate completion, but inspection needs an exact pair.
     pub(super) paired_outputs: HashMap<usize, Uuid>,
+    // Offer one navigation cue on the newest matching replay row. Never
+    // attach a live diff origin to a restored tool.
+    saved_review_hint: Option<Box<SavedReviewHint>>,
     // Only the current turn's suffix can contain live, unfinished calls.
     first_live_tool: Option<usize>,
     // Freshly matched transcript positions only. Neither the child ID,
@@ -3176,6 +3225,7 @@ impl AppState {
             lookup_screen: None,
             tab_link: None,
             queue_labels: Default::default(),
+            queue_help: None,
             composer_targets: None,
             composer_pointer: None,
             background_hint: None,
@@ -3212,6 +3262,7 @@ impl AppState {
             transcript: Vec::new(),
             restored_rows: HashSet::new(),
             paired_outputs: HashMap::new(),
+            saved_review_hint: None,
             first_live_tool: None,
             active_launches: Vec::new(),
             bookmark_rows_valid: true,
@@ -3638,6 +3689,7 @@ impl AppState {
         self.lookup_screen = None;
         self.tab_link = None;
         self.queue_labels = Default::default();
+        self.queue_help = None;
         self.composer_targets = None;
         self.composer_pointer = None;
         self.background_hint = None;
@@ -3645,6 +3697,7 @@ impl AppState {
         self.selection.clear();
         self.transcript.clear();
         self.paired_outputs.clear();
+        self.saved_review_hint = None;
         self.first_live_tool = None;
         self.active_launches.clear();
         self.output_target = None;
@@ -3743,6 +3796,7 @@ impl AppState {
         let protected = std::cell::LazyCell::new(|| protect().map(LabelProtection::new));
         let visible = !self.view.hide_tool_details && !self.quiet_mini();
         let mut latest_tasks: Option<(usize, Uuid, &Value)> = None;
+        let mut latest_change = None;
         // A provider may restart call numbering at each step. Match results
         // in order within the owning batch, never by a global last-result map.
         // Keep references to IDs and transcript positions, not copies of
@@ -4027,6 +4081,17 @@ impl AppState {
                                     let pair = (id, message.id, call_id.as_str(), name.as_str());
                                     card.saved_change =
                                         saved.remove(&pair).map(|key| Box::new(key.clone()));
+                                    if card.saved_change.is_some()
+                                        && slot.is_some()
+                                        && status == ToolStatus::Completed
+                                        && !*truncated
+                                        && exit_code.is_none()
+                                        && documents.is_empty()
+                                        && recordings.is_empty()
+                                        && latest_change.is_none_or(|(last, _, _)| index > last)
+                                    {
+                                        latest_change = Some((index, message.session_id, name));
+                                    }
                                 }
                             }
                         }
@@ -4047,6 +4112,10 @@ impl AppState {
             }
         }
         self.rewind_through = self.transcript.len();
+        if let Some((index, session, name)) = latest_change {
+            self.saved_review_hint = diff::Origin::start(self, session, name)
+                .map(|origin| Box::new(SavedReviewHint { index, origin }));
+        }
         if let Some((_, session, arguments)) = latest_tasks {
             self.restore_todos(
                 session,
@@ -6516,6 +6585,7 @@ impl AppState {
         self.lookup_screen = None;
         self.tab_link = None;
         self.queue_labels = Default::default();
+        self.queue_help = None;
         self.composer_targets = None;
         self.composer_pointer = None;
         self.background_hint = None;

@@ -51,6 +51,88 @@ function fixture(text = 'Check these files 🔍', before = 'Original draft') {
 }
 
 describe('return ordinary unsent input to the draft', () => {
+  it.each([
+    'Inspect @src/file.ts#4-9 ',
+    '@session:10000000-1000-4000-8000-100000000002 ',
+    'Check @docs/資料 file.txt#9- ',
+    'Compare @toolbox:review to @src/review.ts ',
+  ])('retains the authored separator after removing and undoing a queued mention %j', text => {
+    const { queue, before, item, move, rows, saved } = fixture(text);
+    const undo = removeForUndo(queue, owner, item.id)!;
+    const restored = undo.restore(undo.next, owner)!;
+    expect(restored[key].map(row => row.text)).toEqual(['Remaining A', text.trim(), 'Remaining B']);
+    expect(restored[key][1]).toBe(item);
+    expect(canReturnToDraft(item)).toBe(true);
+    expect(queuedRecall(item, owner)).toBe(text.trim());
+    expect(canReturnToDraft(rows()[1])).toBe(false);
+    expect(move(item, restored)).toMatchObject({ text: before + '\n' + text });
+    expect(saved() + 'next').toBe(before + '\n' + text + 'next');
+    expect(rows().map(row => [row.text, row.heldOnRestore])).toEqual([
+      ['Remaining A', true], ['Remaining B', true],
+    ]);
+  });
+
+  it('keeps the separator through an explicit pause but never guesses a terminated query', () => {
+    const text = 'Check @src/test.ts#5 ';
+    const { queue, move, links, storage, saved } = fixture(text);
+    const result = move(queue[key][0]);
+    if (typeof result === 'string') throw Error(result);
+    const active = resumeWithdrawn(result.queue, owner, result.queue[key]);
+    expect(moveToDraft(owner, active[key][0], active, result.text, { entries: [] }, links, storage)).toBe('changed');
+    expect(moveToDraft(owner, result.queue[key][0], result.queue, result.text, { entries: [] }, links, storage))
+      .toMatchObject({ text: result.text + '\n' + text });
+    expect(saved()).toBe(result.text + '\n' + text);
+    for (const invalid of ['Check @', 'Check @ ', 'Check @src/test.ts', 'Check @partial',
+      'Check @src/test.ts\n', 'Check @src/test.ts  ', 'Check @src/test.ts\t', ' Check @src/test.ts ']) {
+      expect(canReturnToDraft(enqueue(invalid).item)).toBe(false);
+    }
+    const ineligible: EnqueueOptions[] = [{ typed: undefined }, { omitRecall: true }, { withdrawn: true },
+      { quotes: [quoted] }, { overrides: { model: null, agent: 'build', subtask: false } }];
+    for (const options of ineligible) {
+      expect(canReturnToDraft(enqueue(text, {}, options).item)).toBe(false);
+    }
+  });
+
+  it('counts the separator at the draft limit without touching a queue on overflow', () => {
+    const text = 'Check @src/test.ts#4-9 ';
+    const prefix = 'x'.repeat(MAX_DRAFT_LENGTH - text.length - 1);
+    expect(fixture(text, prefix).move()).toMatchObject({ text: prefix + '\n' + text });
+    const full = fixture(text, prefix + 'x');
+    expect(full.move()).toBe('too-long');
+    expect(full.saved()).toBe(prefix + 'x');
+    expect(full.rows().map(row => row.text)).toEqual(['Remaining A', text.trim(), 'Remaining B']);
+  });
+
+  it('keeps a project draft separator in memory only until deliberately moved to the editor', () => {
+    const { links, storage, values } = fixture();
+    const text = 'Check @test/資料.ts#2-8 ';
+    const { item, store } = enqueue(text, {}, { target: draft });
+    const book = links.patch({ entries: [] }, draft.workspace, { queue: store.new });
+    expect(saveWorkspaceDrafts(book, storage)).toBe(true);
+    const saved = values.get(WORKSPACE_DRAFTS_KEY);
+    expect(saved).toContain(JSON.stringify(item.text));
+    expect(saved).not.toContain(JSON.stringify(text));
+    const reloaded = loadWorkspaceDrafts(storage);
+    expect(canReturnToDraft(draftAt(reloaded, draft.workspace)!.queue![0])).toBe(false);
+    expect(moveToDraft(draft, item, store, '', book, links, storage)).toMatchObject({ text });
+    expect(draftAt(loadWorkspaceDrafts(storage), draft.workspace)?.text).toBe(text);
+  });
+
+  it('does not transfer a terminated mention to a changed item, a different owner or regenerated text', () => {
+    const { queue, item, saved, rows, before } = fixture('Check @src/test.ts#4 ');
+    const recovered = removeForUndo(queue, owner, item.id)!;
+    expect(recovered.restore(recovered.next, { ...owner, createdAt: owner.createdAt + 1 })).toBeUndefined();
+    const edited = updateQueuedPrompt(queue, id, item.id, 'Check @src/test.ts#5', owner).store;
+    const reset = updateQueuedPrompt(edited, id, item.id, item.text, owner).store;
+    expect(canReturnToDraft(reset[key][1])).toBe(false);
+    const removed = removeForUndo(queue, owner, item.id)!;
+    item.text = 'Check @other.ts#9';
+    expect(canReturnToDraft(item)).toBe(false);
+    expect(removed.restore(removed.next, owner)).toBeUndefined();
+    expect(rows()[1].text).toBe('Check @src/test.ts#4');
+    expect(saved()).toBe(before);
+  });
+
   it.each(['', 'Draft with spaces  ', 'Line one\n'])('appends once, parks the tail and keeps the hold after reload for %j', before => {
     const { move, rows, storage, saved, item } = fixture('Ask\n  中文', before);
     const text = (before && !before.endsWith('\n') ? before + '\n' : before) + item.text;

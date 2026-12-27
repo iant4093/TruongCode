@@ -1431,6 +1431,130 @@ async fn review_chat_in_mini_omits_hidden_fragments_media_background_and_input()
 }
 
 #[tokio::test]
+async fn saved_change_hint_points_once_to_the_session_without_asserting_a_cache_hit() {
+    const HINT: &str = "check /diff session";
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let calls = ["write", "edit", "apply_patch"];
+    host.state.load_messages(&[
+        Message::new(
+            id,
+            Role::Assistant,
+            calls
+                .iter()
+                .map(|&name| MessagePart::tool_call(name, name, json!({"path":"PRIVATE_TARGET"})))
+                .collect(),
+            1,
+        ),
+        Message::new(
+            id,
+            Role::Tool,
+            calls
+                .iter()
+                .rev()
+                .map(|&name| MessagePart::tool_result(name, name, "PRIVATE_RESULT", false, false))
+                .collect(),
+            2,
+        ),
+    ]);
+    let visible = screen(&mut host);
+    assert_eq!(visible.matches(HINT).count(), 1, "{visible}");
+    assert!(visible
+        .lines()
+        .any(|line| line.contains("apply_patch") && line.contains(HINT)));
+    assert!(!visible.contains("PRIVATE_"));
+    let mut seen = false;
+    for width in 23..76 {
+        let frame = screen_at(&mut host, width, 24);
+        assert_eq!(
+            frame.contains("check"),
+            frame.contains(HINT),
+            "{width} {frame}"
+        );
+        assert!(!frame.contains("PRIVATE_"));
+        seen |= frame.contains(HINT);
+    }
+    assert!(seen);
+    host.state.view.hide_tool_details = true;
+    assert!(!screen(&mut host).contains(HINT));
+    host.state.view.hide_tool_details = false;
+    host.state.worker_parent = Some(Uuid::new_v4());
+    assert!(!screen(&mut host).contains(HINT));
+    host.state.worker_parent = None;
+    host.state.session_id = Some(Uuid::new_v4());
+    assert!(!screen(&mut host).contains(HINT));
+    host.state.session_id = Some(id);
+    host.state.workspace_root.push("other");
+    assert!(!screen(&mut host).contains(HINT));
+    host.state.workspace_root.pop();
+    host.state.mini_replay = Some(3);
+    host.state.mini_quiet = true;
+    assert!(!screen(&mut host).contains(HINT));
+    host.state.mini_quiet = false;
+    assert!(screen(&mut host).contains(HINT));
+    // Message parts cannot create a local proof. The explicit reviewer
+    // still has to fetch and authorize any stored body.
+    submit_draft(&mut host, "/diff session").await;
+    assert!(panel(&host).files.is_empty());
+    assert!(!screen(&mut host).contains("PRIVATE_"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    let index = host
+        .state
+        .transcript
+        .iter()
+        .position(|e| matches!(e, TranscriptEntry::Tool(c) if c.name == "apply_patch"))
+        .unwrap();
+    host.state.paired_outputs.remove(&index);
+    assert!(!screen(&mut host).contains(HINT));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_change_hint_rejects_missing_ambiguous_or_incomplete_pairs_and_live_changes() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    for (name, error, truncated, duplicate) in [
+        ("write", true, false, false),
+        ("edit", false, true, false),
+        ("apply_patch", false, false, true),
+        ("unknown_edit", false, false, false),
+    ] {
+        let call = MessagePart::tool_call("a", name, json!({}));
+        let calls = if duplicate {
+            vec![call.clone(), call]
+        } else {
+            vec![call]
+        };
+        host.state.load_messages(&[
+            Message::new(id, Role::Assistant, calls, 1),
+            Message::new(
+                id,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "a", name, "private", error, truncated,
+                )],
+                2,
+            ),
+        ]);
+        assert!(!screen(&mut host).contains("/diff session"));
+    }
+    host.state.load_messages(&[Message::new(
+        id,
+        Role::Assistant,
+        vec![MessagePart::tool_call("b", "write", json!({}))],
+        5,
+    )]);
+    change(&mut host, "write", EDIT);
+    assert!(!screen(&mut host).contains("/diff session"));
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn saved_change_requires_visible_call_and_current_permission_on_every_review() {
     let provider = MockAnthropic::start_scripted(vec![
         tool_use_sse(

@@ -1,7 +1,7 @@
 import type { QueueTarget } from '../contract';
 import { MAX_DRAFT_LENGTH, replaceSavedDraft, type DraftMap } from './drafts';
 import {
-  canReturnToDraft, matchesSavedQueues, pauseForDraft, plainSteerText, queueStorageKey,
+  matchesSavedQueues, pauseForDraft, plainSteerText, queuedDraftSeparator, queueStorageKey,
   removeQueuedPrompt, replaceSavedQueues, sameQueueTarget, type QueuedPrompt, type QueueStore,
 } from './followups';
 import { ordinaryPrompt } from './promptHistory';
@@ -27,10 +27,11 @@ export function moveToDraft(
   const session = owner.kind === 'chat' ? owner.sessionId : null;
   const key = queueStorageKey(session);
   const rows = store[key];
-  if (!canReturnToDraft(item) || !ordinaryDraft(draft) || !rows?.includes(item) ||
+  const separator = queuedDraftSeparator(item);
+  if (separator === undefined || !ordinaryDraft(draft) || !rows?.includes(item) ||
       rows.some(row => row.sending || row.delivery || !sameQueueTarget(row.target, owner)) ||
       new Set(rows.map(row => row.id)).size !== rows.length) return 'changed';
-  const text = draft + (draft && !draft.endsWith('\n') ? '\n' : '') + item.text;
+  const text = draft + (draft && !draft.endsWith('\n') ? '\n' : '') + item.text + separator;
   if (text.length > MAX_DRAFT_LENGTH) return 'too-long';
   const queue = removeQueuedPrompt(store, session, item.id);
   if (owner.kind === 'draft') {

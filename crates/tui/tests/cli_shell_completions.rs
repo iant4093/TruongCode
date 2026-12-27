@@ -79,7 +79,7 @@ fn shell_scripts_cover_nested_commands_and_visible_flags_without_setup() {
         }
         for (scope, flags) in [
             ("/mcp/add/", &["--skills"][..]),
-            ("/mcp/list/", &["--json", "--short"][..]),
+            ("/mcp/list/", &["--json", "--short", "--progress"][..]),
             (
                 "/review/",
                 &["--source", "--base", "--ignore-whitespace"][..],

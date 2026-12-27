@@ -136,6 +136,45 @@ fn paths_from_roots_place_every_file_under_the_injected_directories() {
     );
 }
 
+#[test]
+fn relative_platform_and_fallback_roots_never_grant_global_trust_to_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let platform = if cfg!(windows) {
+        ["APPDATA", "LOCALAPPDATA", "USERPROFILE"]
+    } else {
+        ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "HOME"]
+    };
+    for field in 0..2 {
+        for fallback in [false, true] {
+            let paths = ConfigPaths::from_env_lookup(dir.path(), |key| {
+                let position = platform.iter().position(|name| *name == key)?;
+                if position == 1 - field {
+                    return Some(dir.path().to_owned().into_os_string());
+                }
+                (position == if fallback { 2 } else { field })
+                    .then(|| "relative-private-root".into())
+            });
+            let ConfigError::Environment(reason) = paths.unwrap_err() else {
+                panic!("relative global roots must fail during path resolution");
+            };
+            let name = ["config", "data"][field];
+            assert_eq!(
+                reason,
+                format!("The global {name} directory must be absolute.")
+            );
+        }
+    }
+    let paths = ConfigPaths::from_roots(dir.path(), "relative-private-root", dir.path());
+    assert!(opencode_integrations::mcp::OAuthTokenStore::for_paths(&paths).is_err());
+    let explicit = ConfigPaths::from_roots(dir.path(), dir.path().join("profiles"), ".");
+    assert_eq!(
+        opencode_integrations::mcp::OAuthTokenStore::for_paths(&explicit)
+            .unwrap()
+            .path(),
+        dir.path().join("profiles/opencode-rs/mcp-oauth.json")
+    );
+}
+
 #[cfg(not(windows))]
 #[test]
 fn paths_from_env_lookup_respects_xdg_and_home_fallbacks() {
@@ -1996,6 +2035,52 @@ model = "claude-haiku-4-5"
         .to_string()
         .contains("no model configured for `build` mode"));
     assert!(missing.to_string().contains("default_model"));
+}
+
+#[test]
+fn ambiguous_routes_are_order_independent_and_never_read_credentials() {
+    let fixture = Fixture::new();
+    fixture.write_global("default_model = \"claude-sonnet-4-5\"\n");
+    for duplicate_model in [true, false] {
+        let mut loaded = fixture.load();
+        let id = "claude-sonnet-4-5";
+        if duplicate_model {
+            let mut other = loaded.catalog.model(id).unwrap().clone();
+            other.provider = "openai".into();
+            other.retired_replacement = Some("private-replacement".into());
+            loaded.catalog.models.push(other);
+        } else {
+            let mut other = loaded.catalog.provider("anthropic").unwrap().clone();
+            other.api_key_env = "PRIVATE_CREDENTIAL_NAME".into();
+            other.base_url = "https://private-route.invalid".into();
+            loaded.catalog.providers.push(other);
+        }
+        for _ in 0..2 {
+            for error in [
+                loaded.resolve_model(id).unwrap_err(),
+                loaded.resolve_mode_model(AgentMode::Plan).unwrap_err(),
+                loaded
+                    .resolve_api_key_for_mode_with_env(AgentMode::Build, |_| {
+                        panic!("unexpected credential lookup")
+                    })
+                    .unwrap_err(),
+            ] {
+                if duplicate_model {
+                    assert!(matches!(error, ConfigError::AmbiguousModel));
+                    assert_eq!(error.to_string(), "Ambiguous model ID in the catalog. Choose a unique model or correct the catalog.");
+                } else {
+                    assert!(matches!(error, ConfigError::AmbiguousProvider));
+                    assert_eq!(error.to_string(), "Ambiguous provider ID in the catalog. Choose a unique provider or correct the catalog.");
+                }
+            }
+            assert_eq!(
+                loaded.resolve_model("gpt-4.1").unwrap().provider.id,
+                "openai"
+            );
+            loaded.catalog.models.reverse();
+            loaded.catalog.providers.reverse();
+        }
+    }
 }
 
 #[test]

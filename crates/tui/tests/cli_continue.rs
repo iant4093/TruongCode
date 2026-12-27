@@ -4309,6 +4309,102 @@ async fn run_stdin_refuses_invalid_bytes_before_any_session_or_provider_setup() 
 }
 
 #[tokio::test]
+async fn ambiguous_saved_or_default_model_cannot_route_a_turn_or_mutate_a_fork() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "unique", "recovered")).await;
+    env.write_models(server.base_url());
+    let catalog = std::fs::read_to_string(&env.models_path).unwrap();
+    let other = format!(
+        "[[models]]\nid = '{TEST_MODEL}'\nprovider = 'openai'\ncontext_window = 2048\nmax_output = 256\n"
+    );
+    std::fs::write(&env.models_path, format!("{other}{catalog}")).unwrap();
+    let output = env.run_cli(&["run", "PRIVATE_DRAFT"], None, None).await;
+    assert_exit(&output, 1, "ambiguous default");
+    assert!(stderr_of(&output).contains("Ambiguous model ID"));
+    assert!(!env.db_path().exists());
+    let db = env.repository();
+    let new = || NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("Existing");
+    let active = db.create_session(&new()).unwrap();
+    let archived = db.create_session(&new()).unwrap();
+    db.set_session_archived(archived.id, true).unwrap();
+    let archived_id = archived.id.to_string();
+    let before = db.list_sessions().unwrap();
+    let archives = db.session_archives().unwrap();
+    // An available configured fallback must not mask a conflicting saved route.
+    std::fs::write(
+        &env.config_path,
+        format!("default_model = '{CHEAP_MODEL}'\n"),
+    )
+    .unwrap();
+    for data in [format!("{other}{catalog}"), format!("{catalog}{other}")] {
+        std::fs::write(&env.models_path, data).unwrap();
+        for flags in [
+            &["-c"][..],
+            &["--session", &archived_id],
+            &["--session", &archived_id, "--fork"],
+        ] {
+            let args = [&["run", "PRIVATE_DRAFT", "--json"][..], flags].concat();
+            let output = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+            assert_exit(&output, 1, "ambiguous saved model");
+            assert!(output.stdout.is_empty());
+            let error = stderr_of(&output);
+            assert!(error.contains("Ambiguous model ID"), "{error}");
+            assert!(!error.contains("PRIVATE_DRAFT") && !error.contains(TEST_API_KEY));
+            assert_eq!(db.list_sessions().unwrap(), before);
+            assert_eq!(db.session_archives().unwrap(), archives);
+        }
+    }
+    let source = active.id.to_string();
+    let qualified = env
+        .run_cli(
+            &[
+                "run",
+                "-s",
+                &source,
+                "--model",
+                "anthropic/test-model",
+                "blocked",
+            ],
+            None,
+            None,
+        )
+        .await;
+    assert_exit(&qualified, 1, "qualified duplicate");
+    assert!(stderr_of(&qualified).contains("Ambiguous --model"));
+    assert_eq!(server.request_count(), 0);
+    assert_eq!(db.list_sessions().unwrap(), before);
+    assert!(!env.state_home.join("opencode-rs/debug.log").exists());
+    let result = env
+        .run_cli(
+            &[
+                "run",
+                "-s",
+                &source,
+                "--model",
+                "anthropic/test-cheap",
+                "recover",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&result, 0, "unique selection");
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(server.recorded_requests()[0].json()["model"], CHEAP_MODEL);
+    assert_eq!(
+        db.get_session(active.id).unwrap().unwrap().model_id,
+        CHEAP_MODEL
+    );
+    assert_eq!(
+        db.get_session(archived.id).unwrap().unwrap().model_id,
+        TEST_MODEL
+    );
+    assert_eq!(db.session_archives().unwrap(), archives);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn run_archived_excludes_automatic_continuation_but_keeps_explicit_resume_available() {
     let env = TestEnv::new();
     env.write_project_config("ask");

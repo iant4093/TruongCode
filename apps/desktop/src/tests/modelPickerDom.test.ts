@@ -579,10 +579,86 @@ const bigCatalog = (n = 1200) => Array.from({ length: n }, (_, i) => model({
 }));
 const modelList = () => host.querySelector<HTMLDivElement>('.model-picker-list')!;
 const option = (id: string) => host.querySelector<HTMLElement>('[data-model-id="' + id + '"]')!;
+const entry = (id: string) => option(id).closest<HTMLElement>('.model-picker-entry')!;
 const mounted = () => modelList().querySelectorAll('[role=option]').length;
 const scrollModels = (top: number) => act(() => {
   modelList().scrollTop = top;
   modelList().dispatchEvent(new Event('scroll'));
+});
+
+it.each([24, 1200])('keeps shortcuts and arrow navigation on a focused action after hovering another of %i models', count => {
+  const all = bigCatalog(count);
+  show({ models: all, currentModelId: all[0].id, favouriteIds: [] });
+  const focused = all[0].id;
+  const control = button('[data-favourite-for="' + focused + '"]');
+  act(() => control.focus());
+  hover('[data-model-id="' + all[3].id + '"]', 15);
+  expect(document.activeElement).toBe(control);
+  expect(active()).toBe(all[3].id);
+  key('f', { ctrlKey: true });
+  expect(star).toHaveBeenCalledExactlyOnceWith(focused);
+  expect(document.activeElement).toBe(search());
+  expect(active()).toBe(focused);
+  expect(control.tabIndex).toBe(0);
+  act(() => control.focus());
+  hover('[data-model-id="' + all[4].id + '"]', 16);
+  expect(document.activeElement).toBe(control);
+  expect(active()).toBe(all[4].id);
+  key('ArrowDown');
+  expect(document.activeElement).toBe(search());
+  expect(active()).toBe(all[1].id);
+  expect(search().getAttribute('aria-activedescendant')).toBe(option(all[1].id).id);
+  expect(select).not.toHaveBeenCalled();
+});
+
+it('never redirects a clipped focused action to a visible hovered model', () => {
+  const all = bigCatalog();
+  show({ models: all, currentModelId: all[0].id, favouriteIds: [] });
+  const control = button('[data-favourite-for="' + all[0].id + '"]');
+  act(() => control.focus());
+  scrollModels(52_000);
+  hover('[data-model-id="model-1000"]', 42);
+  expect(document.activeElement).toBe(control);
+  expect(active()).toBe('model-1000');
+  vi.spyOn(option(all[0].id), 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -12, 180, 44));
+  expect(key('f', { metaKey: true }).defaultPrevented).toBe(true);
+  expect(star).not.toHaveBeenCalled();
+  expect(select).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(search());
+  expect(active()).toBeUndefined();
+  key('Enter');
+  expect(select).not.toHaveBeenCalled();
+});
+
+it.each([true, false])('keeps the action shortcut accessible without nesting buttons in the option (Mac %s)', mac => {
+  show({ pickerKeymap: effectiveKeymap({}, mac) });
+  const choice = option(alias.id);
+  const control = button('[data-favourite-for="' + alias.id + '"]');
+  const route = entry(alias.id);
+  expect(choice.querySelector('button')).toBeNull();
+  expect(route.querySelectorAll('[role="option"]')).toHaveLength(1);
+  expect(route.querySelectorAll('.model-picker-star')).toHaveLength(1);
+  expect(control.getAttribute('aria-label')).toContain(alias.id);
+  expect(entry(exact.id).querySelector('.model-picker-star')?.getAttribute('aria-label')).toContain(exact.id);
+  expect(route.querySelector('.model-picker-row-name')?.textContent).toBe(
+    option(exact.id).querySelector('.model-picker-row-name')?.textContent);
+  expect(choice.getAttribute('aria-description')).toContain((mac ? 'Command' : 'Control') + '+F to remove');
+  expect(control.getAttribute('aria-keyshortcuts')).toBe('Control+F Meta+F');
+  expect(control.getAttribute('aria-pressed')).toBe('true');
+  act(() => control.focus());
+  hover('[data-model-id="' + other.id + '"]', 50);
+  expect(control.tabIndex).toBe(0);
+  expect(button('[data-favourite-for="' + other.id + '"]').tabIndex).toBe(-1);
+  const keys = mac ? { metaKey: true } : { ctrlKey: true };
+  expect(key('f', { ...keys, isComposing: true }).defaultPrevented).toBe(false);
+  expect(key('f', { ...keys, repeat: true }).defaultPrevented).toBe(true);
+  expect(star).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(control);
+  expect(key('f', keys).defaultPrevented).toBe(true);
+  expect(star).toHaveBeenCalledExactlyOnceWith(alias.id);
+  expect(document.activeElement).toBe(search());
+  expect(active()).toBe(alias.id);
+  expect(select).not.toHaveBeenCalled();
 });
 
 it.each([24, 1200])('requires a visible choice after scrolling a %i-model list', count => {
@@ -646,8 +722,8 @@ it('mounts a bounded large list and keeps the active descendant through scroll, 
   Object.defineProperty(modelList(), 'clientHeight', { value: 350 });
   scrollModels(0);
   expect(mounted()).toBeLessThan(30);
-  expect(option(all[0].id).style.height).toBe('44px');
-  expect(option(all[1].id).style.height).toBe('60px');
+  expect(entry(all[0].id).style.height).toBe('44px');
+  expect(entry(all[1].id).style.height).toBe('60px');
   expect(option(all[1].id).querySelector('.model-media-label')?.textContent).toContain('Native PDF');
   key('PageDown');
   expect(active()).toBe(all[5].id);
@@ -655,7 +731,7 @@ it('mounts a bounded large list and keeps the active descendant through scroll, 
   expect(active()).toBe(all[0].id);
   scrollModels(52_000);
   expect(mounted()).toBeLessThan(30);
-  expect(option(all[1000].id).style.top).toBe('52000px');
+  expect(entry(all[1000].id).style.top).toBe('52000px');
   expect(option(all[1000].id).getAttribute('aria-posinset')).toBe('1001');
   expect(option(all[1000].id).getAttribute('aria-setsize')).toBe('1200');
   expect(option(all[0].id).id).toBe(search().getAttribute('aria-activedescendant'));
@@ -663,11 +739,11 @@ it('mounts a bounded large list and keeps the active descendant through scroll, 
   scroll.mockClear();
   show({ models: all.map((item) => ({ ...item })), currentModelId: all[0].id, favouriteIds: [] });
   expect(scroll).not.toHaveBeenCalled();
-  expect(option(all[1000].id).style.top).toBe('52000px');
+  expect(entry(all[1000].id).style.top).toBe('52000px');
   expect(key('End').defaultPrevented).toBe(true);
   expect(active()).toBe(all[1199].id);
   expect(option(all[1199].id).id).toBe(search().getAttribute('aria-activedescendant'));
-  expect(option(all[1199].id).style.top).toBe('62340px');
+  expect(entry(all[1199].id).style.top).toBe('62340px');
   key('Enter', { isComposing: true });
   expect(select).not.toHaveBeenCalled();
   type('model-0576');
@@ -720,19 +796,19 @@ it('reserves a third line for recording conflicts on releases without explicit m
   }));
   const props = { models: all, currentModelId: all[0].id, favouriteIds: [] };
   show(props);
-  expect(option(all[0].id).style.height).toBe('44px');
+  expect(entry(all[0].id).style.height).toBe('44px');
   show({ ...props, staged: { images: [], documents: 0, encodedBytes: 0, recordings: ['audio/mpeg'] } });
-  expect(option(all[0].id).style.height).toBe('60px');
+  expect(entry(all[0].id).style.height).toBe('60px');
   expect(option(all[0].id).textContent).toContain('Audio is unsupported.');
-  expect(option(all[1].id).style.top).toBe('60px');
+  expect(entry(all[1].id).style.top).toBe('60px');
   type('night-sky');
   key('End');
   expect(active()).toBe(all[259].id);
   expect(mounted()).toBeLessThan(20);
-  expect(option(all[259].id).style.top).toBe(259 * 60 + 'px');
+  expect(entry(all[259].id).style.top).toBe(259 * 60 + 'px');
   expect(details().querySelector('time')?.dateTime).toBe('2026-03-17');
   show(props);
-  expect(option(all[0].id).style.height).toBe('44px');
+  expect(entry(all[0].id).style.height).toBe('44px');
 });
 
 it('keeps the full list in reading mode and restores the cursor across model folds and mode changes', () => {
@@ -761,7 +837,7 @@ it('keeps the full list in reading mode and restores the cursor across model fol
   expect(active()).toBe(all[0].id);
   show({ ...props, models: all.slice(0, 128) });
   expect(mounted()).toBe(128);
-  expect(option(all[0].id).style.height).toBe('');
+  expect(entry(all[0].id).style.height).toBe('');
   expect(star).not.toHaveBeenCalled();
   expect(select).not.toHaveBeenCalled();
 });
@@ -778,8 +854,9 @@ it('shows release details while keeping equal published names on separate action
   expect(option(first.id).getAttribute('aria-label')).toBe(release.name + ' — OpenAI');
   expect(option(first.id).getAttribute('aria-description')).toContain(first.id);
   expect(option(second.id).getAttribute('aria-description')).toContain(second.id);
-  expect(option(first.id).querySelector('button')?.getAttribute('aria-label')).toContain(first.id);
-  expect(option(second.id).querySelector('button')?.getAttribute('aria-label')).toContain(second.id);
+  expect(entry(first.id).querySelector('.model-picker-star')?.getAttribute('aria-label')).toContain(first.id);
+  expect(entry(second.id).querySelector('.model-picker-star')?.getAttribute('aria-label')).toContain(second.id);
+  expect(modelList().querySelector('[role="option"] button')).toBeNull();
   expect(details().textContent).toContain('Familynight-sky');
   expect(details().querySelector('time')?.dateTime).toBe('2024-02-29');
   expect(details().querySelector('.model-details-id')?.textContent).toBe(first.id);

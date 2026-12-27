@@ -30,6 +30,7 @@ use opencode_integrations::config::{
 };
 use opencode_integrations::mcp::{
     McpAuthState, McpAuthStatus, McpManager, McpServerConfig, McpServerOutcome, McpTransport,
+    OAuthTokenStore,
 };
 
 use super::stats::layout::{cells, columns, wrap};
@@ -416,15 +417,22 @@ pub struct McpList {
 /// Disabled entries are never spawned. `manager.shutdown()` is always called
 /// before returning so stdio children are reaped.
 pub async fn mcp_list(paths: &ConfigPaths) -> Result<McpList, ConfigError> {
+    paths.validate_global_roots()?;
     let config = load_config(paths)?;
-    Ok(mcp_inventory(&config).await)
+    mcp_inventory(&config, paths, false).await
 }
 
-pub(super) async fn mcp_inventory(config: &opencode_integrations::config::Config) -> McpList {
-    let manager = McpManager::new();
+pub(super) async fn mcp_inventory(
+    config: &opencode_integrations::config::Config,
+    paths: &ConfigPaths,
+    progress: bool,
+) -> Result<McpList, ConfigError> {
+    let manager = McpManager::new().with_oauth_store(OAuthTokenStore::for_paths(paths)?);
     let enabled: Vec<McpServerConfig> = config.enabled_mcp_servers().cloned().collect();
     let outcomes = if enabled.is_empty() {
         Vec::new()
+    } else if progress {
+        super::mcp_list::progress::connect(&manager, &enabled, &config.mcp_servers, paths).await
     } else {
         manager.connect_all(&enabled).await
     };
@@ -484,7 +492,7 @@ pub(super) async fn mcp_inventory(config: &opencode_integrations::config::Config
         rows.push(row);
     }
     manager.shutdown().await;
-    McpList { servers: rows }
+    Ok(McpList { servers: rows })
 }
 
 pub(super) fn transport_label(transport: McpTransport) -> &'static str {

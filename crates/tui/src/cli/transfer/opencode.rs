@@ -264,7 +264,10 @@ pub(super) fn parse(json: &str, include_media: bool) -> Result<super::ImportInpu
     }
     Ok(super::ImportInput {
         parsed: ParsedSessionImport {
-            title: sanitize_import_title(info.title.as_deref().unwrap_or_default()),
+            title: sanitize_import_title(
+                info.title.as_deref().unwrap_or_default(),
+                imported.is_empty(),
+            ),
             mode: None,
             model_id: String::new(),
             messages: imported,

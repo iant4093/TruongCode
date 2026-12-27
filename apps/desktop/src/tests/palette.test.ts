@@ -1073,3 +1073,31 @@ describe('Project path spelling and ranking', () => {
     expect(matching('app', paths)).toEqual(paths);
   });
 });
+
+describe('palette search for international names', () => {
+  it('uses the same accent policy for commands, projects, sessions and archived titles', () => {
+    const base = paletteCommands(commandInput())[0]!;
+    const entries = [
+      { ...base, label: 'Xem Trường', description: 'Café', keywords: ['İzmir'], disabled: true },
+      { ...base, label: 'Xem Truong', description: 'Cafe', keywords: ['Łódź'] },
+    ];
+    for (const needle of ['TRUONG', 'cafe']) expect(filterPaletteCommands(entries, needle)).toEqual(entries);
+    expect(filterPaletteCommands(entries, 'trường')).toEqual([entries[0]]);
+    expect(filterPaletteCommands(entries, 'izmir')).toEqual([entries[0]]);
+    expect(filterPaletteCommands(entries, 'lodz')).toEqual([entries[1]]);
+    expect(filterPaletteCommands(entries, 'càfe')).toEqual([]);
+    const note = session({ title: 'Miễn phí', workspace_path: '/x/Zürich' });
+    const other = session({ title: 'Miên phí', updated_at: NOW });
+    const child = session({ title: 'Miễn phí', parent_id: note.id });
+    const rows = [note, other, child];
+    expect(filterPaletteSessions(rows, 'mien phi')).toEqual([other, note]);
+    expect(filterPaletteSessions(rows, 'miễn', 3, [], 'archived')).toEqual([note]);
+    expect(filterPaletteSessions(rows, 'zurich')).toEqual([note]);
+    const project = { name: 'Åland', path: '/srv/å', sessionCount: 0, isCurrent: false, updatedAt: NOW };
+    const scope = { mode: 'projects' as const, projects: [project] };
+    expect(paletteResults([], rows, 'aland', [], [], scope).projects[0]?.project).toBe(project);
+    expect(paletteResults([], rows, '/srv/a', [], [], scope).projects).toEqual([]);
+    expect(paletteResults(entries, rows, '\u0300', [], [], scope).entries).toEqual([]);
+    expect(filterPaletteCommands(entries, '@session:00000000-0000-4000-8000-000000000000')).toEqual([]);
+  });
+});

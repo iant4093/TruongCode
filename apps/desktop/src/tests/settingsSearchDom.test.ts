@@ -193,3 +193,14 @@ it('navigates results, reveals a control on another tab and dismisses without in
     host.remove();
   }
 });
+
+it('normalizes keyboard composition consistently across settings and the quick switcher', () => {
+  for (const query of ['Ｓｉｄｅｂａｒ', 'SİDEBAR', 'SI\u0307DEBAR']) {
+    expect(searchSettings(query).flat()[0]?.label).toBe('Sidebar');
+    expect(paletteSettings('settings ' + query)[0]?.label).toBe('Sidebar');
+  }
+  for (const query of ['Sideba\u0301r', 'Sidebár', '\u0301']) {
+    expect(searchSettings(query)).toEqual([]);
+    expect(paletteSettings(query)).toEqual([]);
+  }
+});

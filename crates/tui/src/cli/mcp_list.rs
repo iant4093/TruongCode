@@ -1,5 +1,7 @@
 //! Keep live results and their effective limits together when the MCP table
 //! cannot fit. Only human output consults the terminal width.
+pub(super) mod progress;
+
 use super::{
     display, mcp_timeout, render_table,
     stats::layout::{cells, line, wrap},
@@ -46,12 +48,16 @@ pub(super) fn short(
             (icon, public_label(&server.name), status)
         })
         .collect::<Vec<_>>();
+    write_rows(out, &rows, width)
+}
+
+fn write_rows(out: &mut impl Write, rows: &[(&str, &str, &str)], width: usize) -> io::Result<()> {
     let longest = rows
         .iter()
         .map(|(_, name, _)| cells(name))
         .max()
         .unwrap_or_default();
-    for (icon, name, status) in rows {
+    for &(icon, name, status) in rows {
         if cells(icon) + 1 + longest + 2 + cells(status) <= width {
             let space = longest - cells(name) + 2;
             writeln!(out, "{icon} {name}{:space$}{status}", "")?;

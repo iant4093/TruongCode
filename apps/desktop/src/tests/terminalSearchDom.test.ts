@@ -2752,6 +2752,50 @@ describe('side-by-side terminal ownership', () => {
     await flush();
   }
 
+  it('keeps the clicked shell focused after the browser handles a plain press on pane padding', async () => {
+    await splitNew();
+    const inputs = [attachFindInput(0), attachFindInput(1)];
+    inputs.forEach(({ field }, i) => {
+      vi.spyOn(terminal(i), 'focus').mockImplementation(() => field.focus());
+    });
+    await openSearchViaButton();
+    expect(document.activeElement).toBe(searchInput());
+    for (const i of [0, 1, 1, 0]) {
+      const target = pane(i + 1);
+      mouse(target, 'pointerdown', { button: 0 });
+      const press = mouse(target, 'mousedown', { button: 0 });
+      // Unlike the browser, jsdom won't blur the focused input when
+      // mousedown defaults to a non-focusable div.
+      if (!press.defaultPrevented) act(() => (document.activeElement as HTMLElement).blur());
+      await flush();
+      expect(searchInput()).toBeNull();
+      expect(target.classList.contains('is-active')).toBe(true);
+      expect(document.activeElement).toBe(inputs[i].field);
+      const key = i === 0 ? 'l' : 'r';
+      dispatchKey(inputs[i].field, { key });
+      expect(inputs[i].sent).toHaveBeenLastCalledWith(key);
+    }
+    expect(inputs.map(({ sent }) => sent.mock.calls)).toEqual([[['l'], ['l']], [['r'], ['r']]]);
+  });
+
+  it('leaves xterm, scrollbars, context gestures and unsuccessful focus alone', async () => {
+    await splitNew();
+    const target = pane(2);
+    const { field } = attachFindInput(1);
+    expect(mouse(target, 'mousedown', { button: 0 }).defaultPrevented).toBe(false);
+    vi.spyOn(terminal(1), 'focus').mockImplementation(() => field.focus());
+    const area = target.querySelector<HTMLElement>('.terminal-xterm')!;
+    const viewport = area.appendChild(document.createElement('div'));
+    viewport.className = 'xterm-viewport';
+    for (const child of [area, viewport, field]) {
+      expect(mouse(child, 'mousedown', { button: 0 }).defaultPrevented).toBe(false);
+    }
+    for (const init of [{ button: 1 }, { button: 2 }, { ctrlKey: true }, { altKey: true },
+      { shiftKey: true }, { metaKey: true }]) {
+      expect(mouse(target, 'mousedown', { button: 0, ...init }).defaultPrevented).toBe(false);
+    }
+  });
+
   it('does not redirect a delayed secondary press across split panes', async () => {
     await splitNew();
     const left = pane(1).querySelector<HTMLElement>('.terminal-xterm')!;

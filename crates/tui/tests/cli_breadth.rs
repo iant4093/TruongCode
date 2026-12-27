@@ -587,6 +587,17 @@ fn help_and_parse_cover_every_new_subcommand() {
                 command: McpCommand::List(McpListArgs {
                     json: true,
                     short: false,
+                    progress: false,
+                }),
+            }),
+        ),
+        (
+            vec!["opencode-rs", "mcp", "list", "--progress"],
+            CliCommand::Mcp(McpArgs {
+                command: McpCommand::List(McpListArgs {
+                    json: false,
+                    short: false,
+                    progress: true,
                 }),
             }),
         ),
@@ -596,6 +607,7 @@ fn help_and_parse_cover_every_new_subcommand() {
                 command: McpCommand::List(McpListArgs {
                     json: false,
                     short: true,
+                    progress: false,
                 }),
             }),
         ),

@@ -2432,6 +2432,38 @@ mod pending_steers {
     }
 }
 
+#[tokio::test]
+async fn busy_enter_guidance_does_not_follow_a_tab_or_survive_clear() {
+    let (_fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
+    let first = host.session_id;
+    host_type(&mut host, "keep the draft").await;
+    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    assert!(display(&mut host, 96, 20).contains("Draft kept"));
+    let second = super::live_turns::new_tab(&mut host).await;
+    assert!(!display(&mut host, 96, 20).contains("Draft kept"));
+    workspace_shortcut(&mut host, '1').await;
+    assert_eq!(host.session_id, first);
+    assert_eq!(host.state.composer.text(), "keep the draft");
+    assert!(!display(&mut host, 96, 20).contains("Draft kept"));
+    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    assert!(display(&mut host, 96, 20).contains("Draft kept"));
+    host.state.composer.clear();
+    host_type(&mut host, "/clear").await;
+    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    assert!(!display(&mut host, 96, 20).contains("Draft kept"));
+    assert_ne!(host.session_id, second);
+    if let Some(held) = host.live_tabs.get(&first) {
+        held.runner.cancel();
+        super::live_turns::wait_for_tab(&mut host, first, false).await;
+    } else if host.active_job.is_some() {
+        host.runner.cancel();
+        next_turn(&mut host).await;
+    }
+    drop(release);
+    assert_eq!(endpoint.turn_requests().len(), 1);
+    endpoint.shutdown();
+}
+
 mod pointer {
     use super::*;
     use crossterm::event::{
@@ -2713,6 +2745,219 @@ mod pointer {
         assert_eq!(waiting(&host), ["private second"]);
         assert!(endpoint.turn_requests().is_empty());
         endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn busy_enter_explains_real_bindings_privately_without_steering_or_pausing() {
+        for mini in [None, Some(8)] {
+            let (_fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
+            host.state.mini_replay = mini;
+            queue_text(&mut host, "earlier").await;
+            host_type(&mut host, "keep Ω private").await;
+            let cursor = host.state.composer.cursor();
+            let version = host.state.followups.revision();
+            let entries = host.state.transcript.len();
+            for (profile, shown, absent) in [
+                (r#"{}"#, "Ctrl+Q", "F6 queue"),
+                (r#"{"prompt.queue":"f6"}"#, "F6", "Ctrl+X Enter"),
+                (
+                    r#"{"prompt_queue":"none","app.toggle.paste_summary":"f8"}"#,
+                    "Ctrl+Q",
+                    "F8",
+                ),
+                (
+                    r#"{"prompt_queue":"<leader>j","leader":"f11"}"#,
+                    "F11 J",
+                    "Ctrl+X Enter",
+                ),
+            ] {
+                host.state.keymap = serde_json::from_str(profile).unwrap();
+                physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+                let screen = display(&mut host, 116, 28);
+                let line = screen
+                    .split_once("Draft kept")
+                    .expect("busy Enter guidance")
+                    .1;
+                assert!(
+                    line.contains(shown)
+                        && line.contains("Ctrl+S")
+                        && line.contains("queue")
+                        && !line.contains(absent),
+                    "{line}"
+                );
+                assert!(!line.contains("private") && !line.contains("earlier"));
+                let short = display(&mut host, 17, 20);
+                assert!(short.contains("Draft kept") && !short.contains("Ctrl+"));
+                assert_eq!(host.state.composer.cursor(), cursor);
+                assert_eq!(host.state.composer.text(), "keep Ω private");
+                assert_eq!(waiting(&host), ["earlier"]);
+                assert_eq!(host.state.followups.revision(), version);
+                assert!(host.state.followups.running(host.session_id));
+                assert_eq!(host.state.transcript.len(), entries);
+                assert_eq!(host.runner.pending_steers(), 0);
+                assert_eq!(endpoint.turn_requests().len(), 1);
+                for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+                    physical_key(&mut host, KeyCode::Left, KeyModifiers::NONE).await;
+                    physical_key(&mut host, KeyCode::Right, KeyModifiers::NONE).await;
+                    host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                        kind,
+                    )))
+                    .await;
+                    assert!(!display(&mut host, 110, 24).contains("Draft kept"));
+                }
+            }
+            host.state.keymap = Default::default();
+            host.state.composer.clear();
+            host.handle_terminal_event(Event::Paste("pasted content".to_owned()))
+                .await;
+            physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            assert_eq!(host.state.composer.text(), "pasted content");
+            assert!(!display(&mut host, 110, 24).contains("Draft kept"));
+            assert!(host.state.followups.running(host.session_id));
+            host.state.composer.clear();
+            host_type(&mut host, "direct").await;
+            physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            assert!(display(&mut host, 110, 24).contains("Draft kept"));
+            host.handle_terminal_event(Event::FocusLost).await;
+            host.handle_terminal_event(Event::FocusGained).await;
+            assert!(!display(&mut host, 110, 24).contains("Draft kept"));
+            physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            host.state.composer.set_text("/clear");
+            assert!(!display(&mut host, 110, 24).contains("Draft kept"));
+            host.runner.cancel();
+            drop(release);
+            next_turn(&mut host).await;
+            assert_eq!(endpoint.turn_requests().len(), 1);
+            endpoint.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_enter_needs_a_fresh_queue_label_and_cannot_restore_a_row_before_review() {
+        const CUE: &str = "Enter pauses and reviews queue";
+        for mouse in [true, false] {
+            let (_fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
+            host.state.mini_replay = (!mouse).then_some(10);
+            host.state.view.mouse_capture = mouse;
+            queue_text(&mut host, "queued private").await;
+            let session = host.session_id;
+            let repo = host.runtime.repository.clone();
+            let owner = Arc::clone(&host.checkout_owner);
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            for case in [
+                "missing",
+                "repeat",
+                "modifier",
+                "editor",
+                "owner",
+                "job",
+                "archive",
+                "resize",
+                "epoch",
+                "focus",
+                "tiny",
+                "pointer",
+                "nonphysical",
+                "release",
+                "selected tool",
+                "worker",
+                "picker",
+                "files",
+                "session",
+                "reassigned",
+            ] {
+                if case != "missing" {
+                    let frame = paint(&mut host, 112, 28);
+                    let text: String = frame.content().iter().map(|c| c.symbol()).collect();
+                    assert!(text.contains(CUE), "{case} {text}");
+                }
+                let mut key = enter;
+                match case {
+                    "repeat" => key.kind = KeyEventKind::Repeat,
+                    "release" => key.kind = KeyEventKind::Release,
+                    "selected tool" => host.state.selected_tool = Some(0),
+                    "modifier" => key.modifiers = KeyModifiers::CONTROL,
+                    "editor" => {
+                        host.state.composer.set_text("other");
+                        host.state.composer.clear();
+                    }
+                    "owner" => host.checkout_owner = Arc::new(()),
+                    "job" => host.job_seq += 1,
+                    "archive" => repo.set_session_archived(session, true).unwrap(),
+                    "resize" => {
+                        host.handle_terminal_event(Event::Resize(112, 28)).await;
+                    }
+                    "epoch" => host.state.transcript_epoch += 1,
+                    "focus" => {
+                        host.handle_terminal_event(Event::FocusLost).await;
+                        host.handle_terminal_event(Event::FocusGained).await;
+                    }
+                    "tiny" => {
+                        paint(&mut host, 24, 12);
+                    }
+                    "pointer" if mouse => {
+                        let p = point(&mut host, 0, "1 queued");
+                        left(&mut host, Down(Left), p).await;
+                    }
+                    "pointer" => continue,
+                    "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+                    "picker" => host.state.picker_barrier = true,
+                    "files" => host.state.clipboard_barrier = true,
+                    "session" => host.state.session_id = Some(Uuid::new_v4()),
+                    "reassigned" => {
+                        repo.set_session_agent(session, Some("reassigned")).unwrap();
+                    }
+                    _ => {}
+                }
+                if case == "nonphysical" {
+                    assert!(host.state.handle_key(key, Instant::now()).is_empty());
+                } else {
+                    host.handle_terminal_event(Event::Key(key)).await;
+                }
+                assert!(host.state.overlay.is_none(), "{case}");
+                assert!(host.state.followups.running(session), "{case}");
+                if case == "modifier" {
+                    // Ctrl+Enter retains its documented newline behavior.
+                    assert_eq!(host.state.composer.text(), "\n");
+                    physical_key(&mut host, KeyCode::Backspace, KeyModifiers::NONE).await;
+                }
+                assert!(host.state.composer.is_empty(), "{case}");
+                match case {
+                    "owner" => host.checkout_owner = Arc::clone(&owner),
+                    "job" => host.job_seq -= 1,
+                    "archive" => repo.set_session_archived(session, false).unwrap(),
+                    "selected tool" => host.state.selected_tool = None,
+                    "worker" => host.state.worker_parent = None,
+                    "picker" => host.state.picker_barrier = false,
+                    "files" => host.state.clipboard_barrier = false,
+                    "session" => host.state.session_id = Some(session),
+                    "reassigned" => {
+                        repo.set_session_agent(session, None).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(waiting(&host), ["queued private"]);
+            paint(&mut host, 112, 28);
+            host.handle_terminal_event(Event::Key(enter)).await;
+            assert!(
+                matches!(&host.state.overlay,Overlay::Queue(menu) if menu.click_wait && menu.selection()==Some(0))
+            );
+            assert!(!host.state.followups.running(session));
+            for code in [KeyCode::Enter, KeyCode::Delete] {
+                physical_key(&mut host, code, KeyModifiers::NONE).await;
+            }
+            assert!(host.state.composer.is_empty() && host.awaiting_confirmation_frame());
+            assert!(display(&mut host, 112, 28).contains("queued private"));
+            physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+            release.send(()).unwrap();
+            next_turn(&mut host).await;
+            assert_eq!(waiting(&host), ["queued private"]);
+            assert_eq!(endpoint.turn_requests().len(), 1);
+            endpoint.shutdown();
+        }
     }
 
     #[tokio::test]

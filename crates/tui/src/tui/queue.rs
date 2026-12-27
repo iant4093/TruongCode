@@ -16,7 +16,9 @@ use super::state::{AppState, Effect, NoticeKind, Overlay};
 
 pub(super) const STEER_LABEL: usize = 2;
 pub(super) const WAITING_LABEL: usize = STEER_LABEL + 1;
-pub(super) type Labels = [Option<ratatui::layout::Rect>; WAITING_LABEL + 1];
+// The final slot describes a keyboard cue, never a mouse target.
+pub(super) const ENTER_LABEL: usize = WAITING_LABEL + 1;
+pub(super) type Labels = [Option<ratatui::layout::Rect>; ENTER_LABEL + 1];
 
 const QUERY_CHARS: usize = 256;
 const OCCUPIED: &str = "Empty the draft and detach files before restoring a follow-up.";
@@ -127,10 +129,129 @@ impl QueueMenu {
     }
 }
 
+/// Only a physical, unmodified Enter can request an explanation or
+/// review the fresh queue receipt belonging to this editor and job.
+pub(super) enum BusyEnter {
+    Explain,
+    Review,
+}
+
+pub(super) struct Guidance {
+    editor: std::sync::Weak<()>,
+    cursor: usize,
+    session: Uuid,
+    epoch: u64,
+    revision: Uuid,
+    queue_possible: bool,
+}
+
+impl fmt::Debug for Guidance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Guidance").finish_non_exhaustive()
+    }
+}
+
+impl AppState {
+    pub(super) fn may_use_busy_enter(&self) -> bool {
+        self.busy
+            && !self.turn_finished_seen
+            && !self.directory_blurred
+            && !self.picker_barrier
+            && !self.clipboard_barrier
+            && !self.history_barrier
+            && !self.context_paint_pending()
+            && self.worker_parent.is_none()
+            && self.overlay.is_none()
+            && self.prompt_available()
+            && !self.leader_pending()
+            && !self.quit_armed
+            && self.status_location().is_none()
+            && self.restored_review().is_none()
+            && !self.has_files()
+            && !self.selection.active()
+            && !self.composer.has_recall_draft()
+            && self.composer.plain_queue_input()
+            && self
+                .session_id
+                .is_some_and(|s| self.followups.running(s) && !self.followups.delivery_pending(s))
+    }
+
+    pub(super) fn may_review_by_enter(&self) -> bool {
+        self.composer.is_empty()
+            && self.selected_tool.is_none()
+            && self.queued().is_some()
+            && self.may_use_busy_enter()
+            && self.pending_steer_id().is_none()
+    }
+
+    pub(super) fn explain_busy_enter(&mut self) {
+        let Some(session) = self.session_id else {
+            return;
+        };
+        let draft = self.composer.text();
+        if !self.may_use_busy_enter() || !super::followups::plain_prompt(&draft) {
+            return;
+        }
+        self.queue_help = Some(Guidance {
+            editor: self.composer.projection_revision(),
+            cursor: self.composer.cursor(),
+            session,
+            epoch: self.transcript_epoch,
+            revision: self.followups.revision(),
+            queue_possible: self.queue_limit(&draft).is_none(),
+        });
+    }
+
+    /// Only generated keyboard labels are shown. Never retain or repeat
+    /// any draft contents, including when the regular footer is clipped.
+    pub(super) fn busy_enter_help(&self, width: usize) -> Option<String> {
+        let info = self.queue_help.as_ref()?;
+        if self.session_id != Some(info.session)
+            || self.transcript_epoch != info.epoch
+            || self.followups.revision() != info.revision
+            || self.composer.cursor() != info.cursor
+            || !info.editor.ptr_eq(&self.composer.projection_revision())
+            || !self.may_use_busy_enter()
+        {
+            return None;
+        }
+        let mut hint = String::from(if width < 10 { "Kept" } else { "Draft kept" });
+        let mut append = |key: &str, action: &str| {
+            if !key.is_empty() && hint.len() + key.len() + action.len() + 4 <= width {
+                hint.push_str(" - ");
+                hint.push_str(key);
+                hint.push(' ');
+                hint.push_str(action);
+            }
+        };
+        // Ctrl+S and Ctrl+Q are reserved, even if the extra "prompt.queue"
+        // binding has been replaced or disabled.
+        append(
+            "Ctrl+S",
+            if self.pending_steer_id().is_some() {
+                "review pending"
+            } else {
+                "steer"
+            },
+        );
+        if info.queue_possible {
+            let configured = self.short_hint("prompt.queue", "Ctrl+X Enter", "Ctrl+Q");
+            let key = if configured == "Ctrl+X Enter" {
+                "Ctrl+Q"
+            } else {
+                &configured
+            };
+            append(key, "queue");
+        }
+        Some(hint)
+    }
+}
+
 impl AppState {
     /// Never let a request for approval leave a destructive confirmation
     /// behind it, or let resolving that request restart a waiting queue.
     pub(super) fn interrupt_queue(&mut self) {
+        self.queue_help = None;
         if let Some(session) = self.session_id {
             self.followups.interrupt(session);
         }
@@ -312,7 +433,9 @@ impl AppState {
                 let reserved = self.followups.reserved_row(session);
                 if clicked.is_some_and(|index| {
                     slash
-                        || if reserved.is_some() {
+                        || if index == ENTER_LABEL {
+                            self.queue_labels[index].is_none() || !self.may_review_by_enter()
+                        } else if reserved.is_some() {
                             index != WAITING_LABEL || !self.dock_available()
                         } else {
                             index >= STEER_LABEL
@@ -371,7 +494,9 @@ impl AppState {
                     query,
                     filter_rejected: false,
                     matches: Vec::new(),
-                    selected: clicked.filter(|_| reserved.is_none()).unwrap_or_default(),
+                    selected: clicked
+                        .filter(|&index| reserved.is_none() && index != ENTER_LABEL)
+                        .unwrap_or_default(),
                     click_wait: clicked.is_some(),
                     deleting: false,
                     confirmation_visible: false,

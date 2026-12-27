@@ -370,22 +370,31 @@ fn gateway_pdf_notice(catalog: &mut ModelCatalog) {
 ///
 /// Returns [`ConfigError::UnknownModel`] when the model id is not in the
 /// catalog and [`ConfigError::UnknownProvider`] when the model names a provider
-/// that is not in the catalog.
+/// that is not in the catalog. Duplicate IDs produce distinct ambiguity
+/// errors so a saved choice cannot trigger the missing-model fallback.
 pub fn resolve_model<'a>(
     catalog: &'a ModelCatalog,
     model_id: &str,
 ) -> Result<ResolvedModel<'a>, ConfigError> {
-    let model = catalog
-        .model(model_id)
-        .ok_or_else(|| ConfigError::UnknownModel {
-            model: model_id.to_owned(),
+    let mut models = catalog.models.iter().filter(|model| model.id == model_id);
+    let model = models.next().ok_or_else(|| ConfigError::UnknownModel {
+        model: model_id.to_owned(),
+    })?;
+    if models.next().is_some() {
+        return Err(ConfigError::AmbiguousModel);
+    }
+    let mut providers = catalog
+        .providers
+        .iter()
+        .filter(|provider| provider.id == model.provider);
+    let provider = providers
+        .next()
+        .ok_or_else(|| ConfigError::UnknownProvider {
+            provider: model.provider.clone(),
         })?;
-    let provider =
-        catalog
-            .provider(&model.provider)
-            .ok_or_else(|| ConfigError::UnknownProvider {
-                provider: model.provider.clone(),
-            })?;
+    if providers.next().is_some() {
+        return Err(ConfigError::AmbiguousProvider);
+    }
     Ok(ResolvedModel { model, provider })
 }
 

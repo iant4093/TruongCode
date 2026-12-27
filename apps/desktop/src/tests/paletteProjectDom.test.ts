@@ -1579,3 +1579,21 @@ describe('Copied full paths in file-capable palettes', () => {
     expect(command).toHaveBeenCalledTimes(2);
   });
 });
+
+it('keeps the original label, disabled choice and exact keyboard action when names fold alike', async () => {
+  const onCommand = vi.fn();
+  await render({
+    mode: 'commands', onCommand,
+    commands: [
+      { id: 'home', label: 'Trường', description: 'First', keywords: [], disabled: true },
+      { id: 'settings', label: 'Trương', description: 'Second', keywords: [] },
+    ],
+  });
+  await type('truong');
+  expect(host.textContent).toContain('Trường');
+  expect(active()?.textContent).toContain('Trương');
+  await key('Enter', { isComposing: true });
+  expect(onCommand).not.toHaveBeenCalled();
+  await key('Enter');
+  expect(onCommand).toHaveBeenCalledExactlyOnceWith('settings');
+});

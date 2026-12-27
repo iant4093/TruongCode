@@ -1291,7 +1291,8 @@ fn draw_frame(
             &theme,
             images,
             offset.as_mut().map(|view| &mut view.image_hits),
-            (interactive && state.dock_ready()).then_some(&mut queue_labels),
+            (interactive && (state.dock_ready() || state.may_review_by_enter()))
+                .then_some(&mut queue_labels),
         )
     };
     let (background_hint, goal_hint) = render_footer(frame, footer_area, state, &theme);
@@ -3500,6 +3501,15 @@ fn render_tool_card(
             ));
         }
     }
+    if card.suggest_saved_review(state, entry) {
+        let cue = Span::styled(
+            format!("{separator}check /diff session"),
+            theme.muted_style(),
+        );
+        if spans.iter().map(Span::width).sum::<usize>() + cue.width() <= width {
+            spans.push(cue);
+        }
+    }
     // A split pane can briefly be narrower than the six-cell gutter.
     // Keep the disclosure marker at its usual column during a resize.
     if width < prefix {
@@ -3901,6 +3911,7 @@ fn render_composer(
     if inner.height == 0 || inner.width == 0 {
         return None;
     }
+    let mut queue_visible = false;
     if let Some((_, count)) = state.steer_label().filter(|_| inner.height > 1) {
         // Only a complete label is actionable. The instruction itself stays
         // inside the review. An active draft still owns the editor.
@@ -3997,6 +4008,7 @@ fn render_composer(
             // Only the count or row number is a control. Keep previews
             // and the keyboard restore hint outside the clickable area.
             let (control, rest) = label.split_at(label.find(" · ").unwrap_or(label.len()));
+            queue_visible |= index == 0 && control.len() <= width;
             let style = Style::new().fg(theme.accent_soft);
             let mut highlight = style;
             let number = control.trim_start();
@@ -4089,7 +4101,17 @@ fn render_composer(
         return composer::draw(frame, inner, state, theme, focused);
     }
     let input_style = theme.muted_style().add_modifier(Modifier::ITALIC);
-    let placeholder = if state.worker_parent.is_some() {
+    let cue = "Enter pauses and reviews queue";
+    let review = labels.filter(|_| {
+        queue_visible
+            && inner.height > 0
+            && cue.len() <= usize::from(inner.width)
+            && state.may_review_by_enter()
+    });
+    let placeholder = if let Some(hits) = review {
+        hits[super::queue::ENTER_LABEL] = Some(Rect::new(inner.x, inner.y, cue.len() as u16, 1));
+        cue.to_owned()
+    } else if state.worker_parent.is_some() {
         "Use Ctrl+L to open the parent chat".to_owned()
     } else if state.user_shell == UserShell::Editing {
         "Type one command · Esc discards it".to_owned()
@@ -4194,6 +4216,10 @@ fn render_footer(
             Span::styled(suffix, theme.muted_style()),
         ]);
         frame.render_widget(Paragraph::new(line), area);
+        return (None, None);
+    }
+    if let Some(hint) = state.busy_enter_help(usize::from(area.width)) {
+        frame.render_widget(Span::styled(hint, Style::new().fg(theme.accent_soft)), area);
         return (None, None);
     }
     let (mut background, mut goal) = (None, None);
