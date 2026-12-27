@@ -1907,6 +1907,213 @@ async fn run_continue_after_import_replays_the_imported_history() {
     s2.shutdown().await;
 }
 
+#[tokio::test]
+async fn run_selection_rejects_bad_models_and_missing_sources_without_creating_a_profile() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "rejected", "unused")).await;
+    env.write_models(server.base_url());
+    let missing = Uuid::new_v4().to_string();
+    for (options, stage) in [
+        (&["-m", "private-missing"][..], "selected model"),
+        (&["--model", "test-model#invalid"], "selected model"),
+        (&["--title=", "-m", "private-missing"], "selected model"),
+        (&["--ephemeral", "-m", "private-missing"], "selected model"),
+        (&["-c"], "requested session"),
+        (&["-c", "--fork"], "requested session"),
+        (&["--session", &missing], "requested session"),
+        (&["--session", &missing, "--fork"], "requested session"),
+        (&["-c", "-m", "private-missing"], "requested session"),
+        (
+            &["-s", &missing, "--agent", "private-missing"],
+            "requested session",
+        ),
+    ] {
+        let args = [&["run", "check", "--format=opencode"][..], options].concat();
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 1, stage);
+        assert!(out.stderr.is_empty());
+        let text = stdout_of(&out);
+        let event: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["sessionID"], "");
+        assert!(
+            event["error"]["message"].as_str().unwrap().contains(stage),
+            "{event}"
+        );
+        assert!(!text.contains("private-missing") && !text.contains(&missing));
+        assert_eq!(server.request_count(), 0);
+        assert!(!env.data_home.join("opencode-rs").exists(), "{options:?}");
+        assert!(!env.state_home.join("opencode-rs").exists(), "{options:?}");
+    }
+
+    env.write_workspace_file("opencode.toml", "default_model = 'private-default'\n");
+    let bad_default = env
+        .run_cli(&["run", "check", "--json"], Some(TEST_API_KEY), None)
+        .await;
+    assert_exit(&bad_default, 1, "unknown configured model");
+    assert!(bad_default.stdout.is_empty() && stderr_of(&bad_default).contains("unknown model"));
+    assert!(!env.data_home.join("opencode-rs").exists());
+    assert!(!env.state_home.join("opencode-rs").exists());
+    env.write_project_config("ask");
+
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "check",
+                "--title=",
+                "--log-level=debug",
+                "-m",
+                "private-missing",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 1, "explicit diagnostics after a valid derived title");
+    assert!(out.stdout.is_empty() && stderr_of(&out).contains("unknown model"));
+    let log = std::fs::read_to_string(env.state_home.join("opencode-rs/debug.log")).unwrap();
+    assert!(log.contains("Local CLI diagnostics enabled"));
+    assert!(!log.contains(TEST_API_KEY));
+    assert!(!env.data_home.join("opencode-rs").exists());
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_selection_leaves_unrelated_databases_and_detached_sidecars_intact() {
+    for file in ["opencode.db", "opencode.db-wal"] {
+        let env = TestEnv::new();
+        env.write_project_config("ask");
+        let server = MockCassetteServer::start(one_text_cassette(&env, "foreign", "unused")).await;
+        env.write_models(server.base_url());
+        let dir = env.data_home.join("opencode-rs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(file);
+        if path == env.db_path() {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE private_data(value TEXT);
+                 INSERT INTO private_data VALUES ('private_content');",
+            )
+            .unwrap();
+        } else {
+            std::fs::write(&path, "private_content").unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let missing = Uuid::new_v4().to_string();
+        for options in [
+            &["-c"][..],
+            &["-s", &missing, "--fork"],
+            &["-c", "-m", "missing"],
+            &["--agent", "build"],
+            &[],
+        ] {
+            let args = [&["run", "check", "--format=opencode"][..], options].concat();
+            let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+            assert_exit(&out, 1, file);
+            assert!(out.stderr.is_empty());
+            let text = stdout_of(&out);
+            let event: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(event["sessionID"], "");
+            assert_eq!(
+                event["error"]["message"],
+                "The local session database is unavailable."
+            );
+            assert!(!text.contains("private_") && !text.contains(&missing));
+            assert!(std::fs::read(&path).unwrap() == before);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            assert!(!env.state_home.join("opencode-rs").exists());
+            assert_eq!(server.request_count(), 0);
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn run_selection_checks_live_history_ownership_before_model_and_preserves_the_source() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "live", "resumed")).await;
+    env.write_models(server.base_url());
+    // Keep the parent connection and its WAL open across every CLI invocation.
+    let db = env.repository();
+    let source = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("Existing"),
+        )
+        .unwrap();
+    db.append_message(&Message::text(source.id, Role::User, "earlier question", 1))
+        .unwrap();
+    db.append_message(&Message::text(
+        source.id,
+        Role::Assistant,
+        "earlier answer",
+        2,
+    ))
+    .unwrap();
+    let sessions = db.list_sessions().unwrap();
+    let messages = db.load_messages(source.id).unwrap();
+    let id = source.id.to_string();
+    let missing = Uuid::new_v4().to_string();
+    for (workspace, requested, stage) in [
+        (&env.other_workspace, &id, "requested session"),
+        (&env.workspace, &missing, "requested session"),
+        (&env.workspace, &id, "selected model"),
+    ] {
+        let out = env
+            .run_cli_in(
+                workspace,
+                &[
+                    "run",
+                    "question",
+                    "-s",
+                    requested,
+                    "--fork",
+                    "-m",
+                    "missing",
+                    "--format=opencode",
+                ],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 1, stage);
+        let event: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            event["error"]["message"].as_str().unwrap().contains(stage),
+            "{event}"
+        );
+        assert!(out.stderr.is_empty());
+        assert_eq!(db.list_sessions().unwrap(), sessions);
+        assert_eq!(db.load_messages(source.id).unwrap(), messages);
+        assert!(!env.state_home.join("opencode-rs").exists());
+        assert_eq!(server.request_count(), 0);
+    }
+    let out = env
+        .run_cli(
+            &["run", "-c", "--format=text", "next question"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "resume live history");
+    assert_eq!(stdout_of(&out), "resumed\n");
+    assert_eq!(server.request_count(), 1);
+    assert!(server.recorded_requests()[0]
+        .body
+        .contains("earlier answer"));
+    assert_eq!(db.list_sessions().unwrap().len(), 1);
+    let rows = db.load_messages(source.id).unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[..2], messages);
+    assert_eq!(message_text(&rows[2]), "next question");
+    assert_eq!(message_text(&rows[3]), "resumed");
+    assert!(env.state_home.join("opencode-rs/debug.log").is_file());
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_continue_and_session_errors_are_clean_and_do_not_start_a_turn() {
     let env = TestEnv::new();
@@ -1956,6 +2163,9 @@ async fn run_continue_and_session_errors_are_clean_and_do_not_start_a_turn() {
         stderr_of(&unknown)
     );
 
+    assert!(!env.data_home.join("opencode-rs").exists());
+    assert!(!env.state_home.join("opencode-rs").exists());
+
     // 3. Seed one session in workspace A.
     let server = MockCassetteServer::start(one_text_cassette(&env, "ws", "ok")).await;
     env.write_models(server.base_url());
@@ -1963,6 +2173,8 @@ async fn run_continue_and_session_errors_are_clean_and_do_not_start_a_turn() {
         .run_cli(&["run", "hello", "--json"], Some(TEST_API_KEY), None)
         .await;
     assert_exit(&seeded, 0, "seed session in workspace A");
+    assert!(env.db_path().is_file());
+    assert!(env.state_home.join("opencode-rs/debug.log").is_file());
     let id = first_session_id(&parse_events(&stdout_of(&seeded)));
     server.shutdown().await;
 
@@ -3801,6 +4013,116 @@ async fn run_keeps_bom_and_whitespace_around_real_text_in_argv_and_stdin() {
     assert_eq!(request["messages"][0]["content"][0]["text"], expected);
     let messages = env.repository().load_messages(id).unwrap();
     assert_eq!(messages[0].parts, [MessagePart::text(expected)]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_rejects_local_inputs_before_opening_implicit_logs_or_history() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "preflight", "unused")).await;
+    env.write_models(server.base_url());
+    env.write_workspace_file("taken.txt", "existing");
+    env.write_workspace_file("shape.json", "{}");
+    std::fs::File::create(env.workspace.join("large.txt"))
+        .unwrap()
+        .set_len(10 * 1024 * 1024 + 1)
+        .unwrap();
+    let oversized = "x".repeat(121);
+    for (options, expected) in [
+        (vec!["--stdin", "-f", "missing.pdf"], "attachment"),
+        (vec!["--stdin", "--context-file", "."], "attachment"),
+        (vec!["--stdin", "--reference", "unknown"], "attachment"),
+        (vec!["check", "-f", "private-missing.txt"], "attachment"),
+        (vec!["check", "-f", "large.txt"], "attachment"),
+        (
+            vec![
+                "--ephemeral",
+                "--log-level=debug",
+                "check",
+                "-f",
+                "missing.png",
+            ],
+            "attachment",
+        ),
+        (vec!["check", "--output-schema", "shape.json"], "schema"),
+        (vec!["check", "-o", "taken.txt"], "output file"),
+        (vec!["check", "--title", oversized.as_str()], "title"),
+        (vec!["\u{feff}  "], "prompt"),
+        (vec!["check", "--worktree=../escape"], "workspace"),
+    ] {
+        let input = options.contains(&"--stdin").then_some("PRIVATE_PIPE");
+        let args = [&["run", "--format=opencode"][..], &options].concat();
+        let out = env.run_cli(&args, Some(TEST_API_KEY), input).await;
+        assert_exit(&out, 1, "invalid local input");
+        assert!(out.stderr.is_empty());
+        let text = stdout_of(&out);
+        let event: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["sessionID"], "");
+        assert!(
+            event["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{event}"
+        );
+        assert!(!text.contains("PRIVATE_PIPE") && !text.contains("private-missing"));
+        assert_eq!(server.request_count(), 0);
+        assert_eq!(env.read_workspace_file("taken.txt"), "existing");
+        assert!(!env.data_home.join("opencode-rs").exists(), "{options:?}");
+        assert!(!env.state_home.join("opencode-rs").exists(), "{options:?}");
+    }
+    let failure = env
+        .run_cli(
+            &["run", "--log-level=debug", "-f", "missing.pdf", "check"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&failure, 1, "explicit failure diagnostics");
+    assert_eq!(server.request_count(), 0);
+    assert!(!env.data_home.join("opencode-rs").exists());
+    let log = std::fs::read_to_string(env.state_home.join("opencode-rs/debug.log")).unwrap();
+    assert!(log.contains("Local CLI diagnostics enabled"));
+    assert!(!log.contains(TEST_API_KEY));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn accepted_attachments_start_default_logging_only_for_normal_saved_runs() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("notes.txt", "Fixture attachment.");
+    let responses = vec![text_turn("received"); 3];
+    let server = MockCassetteServer::start(write_cassette(&env, "accepted", &responses)).await;
+    env.write_models(server.base_url());
+    let log = env.state_home.join("opencode-rs/debug.log");
+    for (options, logged) in [
+        (vec!["--ephemeral", "--log-level=debug"], false),
+        (vec!["--title=Silent", "--log-level=none"], false),
+        (vec!["--title=Saved"], true),
+    ] {
+        let args = [
+            &["run", "--format=text", "-f", "notes.txt", "inspect"][..],
+            &options,
+        ]
+        .concat();
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 0, "accepted local file");
+        assert_eq!(stdout_of(&out), "received\n");
+        assert_eq!(log.exists(), logged, "{options:?}");
+        if options.contains(&"--ephemeral") {
+            assert!(!env.state_home.join("opencode-rs").exists());
+            assert!(!env.db_path().exists());
+        }
+    }
+    assert_eq!(server.request_count(), 3);
+    assert!(server
+        .recorded_requests()
+        .iter()
+        .all(|r| r.body.contains("Fixture attachment.")));
+    assert_eq!(env.repository().list_sessions().unwrap().len(), 2);
     server.shutdown().await;
 }
 

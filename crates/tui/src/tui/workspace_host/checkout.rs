@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     tui::{
-        checkout::{Review, BLOCKED},
+        checkout::{Form, Review, BLOCKED},
         palette::unsafe_character,
     },
     worktrees::{review_worktree_create, review_worktree_move, validate_worktree_name},
@@ -127,7 +127,31 @@ impl Host {
         };
         let mut form = menu.checkout.take().ok_or(STALE)?;
         form.ticket = None;
-        let source = self.checkout_owner(session)?;
+        let result = self.advance_checkout(&menu, &mut form).await;
+        match result {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(message)
+                if form.stage.is_some()
+                    && self.session_id == session
+                    && self.state.session_id == Some(session)
+                    && self.state.overlay.is_none()
+                    && self.state.can_create_checkout()
+                    && self.workspace_identity_matches() =>
+            {
+                form.review = None;
+                form.error = Some(message);
+            }
+            Err(message) => return Err(message),
+        }
+        form.disarm();
+        menu.checkout = Some(form);
+        self.state.overlay = Overlay::Workspaces(menu);
+        Ok(())
+    }
+
+    async fn advance_checkout(&mut self, menu: &WorkspaceMenu, form: &mut Form) -> Result<bool> {
+        let source = self.checkout_owner(menu.session)?;
         let current = menu
             .rows
             .iter()
@@ -139,17 +163,30 @@ impl Host {
         {
             return Err(STALE);
         }
+        // Only plain text that is safe to carry between projects may
+        // enter the next composer. It will still require a separate send.
+        let draft = form.stage.as_ref().map(|stage| &stage.text);
+        if let Some(text) = draft {
+            if text.trim().is_empty()
+                || text.len() > 8192
+                || !crate::tui::fork_picker::editable_text(text)
+                || !self.runtime.can_forward_verbatim(text)
+            {
+                return Err("Check this draft. Only plain text without protected values can move.");
+            }
+        }
         if let Some(review) = form.review.take() {
-            if !form.visible
+            if review.draft.as_ref() != draft
+                || !form.visible
                 || form.name != review.plan.name()
                 || repo != review.plan.repo_root()
                 || review.source != source
             {
                 return Err(STALE);
             }
-            return self
-                .commit_checkout(Arc::try_unwrap(review).map_err(|_| STALE)?)
-                .await;
+            self.commit_checkout(Arc::try_unwrap(review).map_err(|_| STALE)?)
+                .await?;
+            return Ok(true);
         }
         let name = if form.name.is_empty() {
             format!("work-{}", &Uuid::new_v4().simple().to_string()[..12])
@@ -157,17 +194,15 @@ impl Host {
             form.name.clone()
         };
         match self.preview_checkout(name, source, repo).await {
-            Ok(review) => {
+            Ok(mut review) => {
+                review.draft = draft.cloned();
                 form.name = review.plan.name().to_owned();
                 form.review = Some(Arc::new(review));
                 form.error = None;
             }
             Err(error) => form.error = Some(error),
         }
-        form.disarm();
-        menu.checkout = Some(form);
-        self.state.overlay = Overlay::Workspaces(menu);
-        Ok(())
+        Ok(false)
     }
 
     async fn preview_checkout(
@@ -207,6 +242,7 @@ impl Host {
         }
         let review = Review {
             plan,
+            draft: None,
             source,
             source_branch: origin.branch.unwrap_or_else(|| "detached HEAD".to_owned()),
             data: self.runtime.loaded.paths.data_dir.clone(),
@@ -218,8 +254,13 @@ impl Host {
     async fn commit_checkout(&mut self, review: Review) -> Result<()> {
         self.check_checkout(&review)?;
         let Review {
-            plan, source, data, ..
+            plan,
+            source,
+            data,
+            draft,
+            ..
         } = review;
+        let original = source.id;
         let name = plan.name().to_owned();
         let destination = plan.destination().to_owned();
         let repo = self.runtime.repository.clone();
@@ -276,10 +317,22 @@ impl Host {
                 STALE => "Worktree changed before it could open. It was kept. Check /worktrees.",
                 _ => OPEN,
             })?;
-        self.state.push_notice(
-            NoticeKind::Success,
-            "Worktree created and opened in a new chat.",
-        );
+        let notice = if let Some(text) = draft {
+            if self.session_id == original
+                || !self.state.can_create_checkout()
+                || self.runtime.workspace_root != Path::new(pin.destination())
+                || !self.runtime.can_forward_verbatim(&text)
+            {
+                return Err(
+                    "Worktree opened. Its chat could not accept the draft. Nothing was sent.",
+                );
+            }
+            self.state.composer.insert_paste(&text);
+            "Worktree opened. Check the draft and model before sending."
+        } else {
+            "Worktree created and opened in a new chat."
+        };
+        self.state.push_notice(NoticeKind::Success, notice);
         Ok(())
     }
 }

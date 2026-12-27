@@ -26,8 +26,13 @@ pub fn parse() -> Result<Option<Cli>, &'static str> {
     let mut root = Cli::command();
     root.build();
     let mut wizard = Wizard::new(&root, &args[1..])?;
-    let result = screen::run(&mut wizard)
+    let mut result = screen::run(&mut wizard)
         .map_err(|_| "The terminal wizard could not continue. No command was run.")?;
+    if let Some(super::Command::Session(session)) =
+        result.as_mut().and_then(|cli| cli.command.as_mut())
+    {
+        session.wizard_reviewed = true;
+    }
     if result.is_none() && !wizard.quiet_output() {
         // The private screen is already gone. Leave only the outcome behind.
         let _ = writeln!(io::stderr(), "Wizard cancelled.");

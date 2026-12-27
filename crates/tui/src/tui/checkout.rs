@@ -1,5 +1,6 @@
 //! Local Git checkout review. The host owns the operation, while this
 //! form stays separate from both the prompt and the worktree filter.
+mod stage;
 use super::{
     state::{AppState, Effect, NoticeKind, Overlay},
     workspace::{WorkspaceAction, WorkspaceList},
@@ -8,6 +9,7 @@ use crate::worktrees::{validate_worktree_name, ReviewedWorktreeCreate, WORKTREE_
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_core::AgentMode;
 use opencode_storage::repository::SessionRecord;
+use stage::Stage;
 use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
@@ -21,6 +23,7 @@ pub(super) struct Review {
     pub(super) plan: ReviewedWorktreeCreate,
     pub(super) source: SessionRecord,
     pub(super) source_branch: String,
+    pub(super) draft: Option<zeroize::Zeroizing<String>>,
     pub(super) data: PathBuf,
 }
 impl Eq for Review {}
@@ -28,6 +31,7 @@ impl Eq for Review {}
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Form {
     pub(super) name: String,
+    pub(super) stage: Option<Stage>,
     pub(super) review: Option<Arc<Review>>,
     pub(super) visible: bool,
     pub(super) ticket: Option<Uuid>,
@@ -39,10 +43,21 @@ impl Form {
     pub(super) fn disarm(&mut self) {
         self.visible = false;
         self.ticket = None;
+        if let Some(stage) = &mut self.stage {
+            stage.discard = false;
+        }
     }
 
     pub(super) fn append(&mut self, text: &str) {
         self.disarm();
+        if self.stage.as_ref().is_some_and(|stage| stage.editing) {
+            if self.review.take().is_some() {
+                self.error = Some("Paste cancelled the review. Check the draft before continuing.");
+                return;
+            }
+            self.insert_prompt(text);
+            return;
+        }
         if self.review.take().is_some() {
             self.rejected = true;
             self.error = Some("Paste cancelled the review. Press Backspace to edit the name.");
@@ -50,9 +65,14 @@ impl Form {
         }
         if self.rejected
             || self.name.len().saturating_add(text.len()) > WORKTREE_NAME_MAX_CHARS
-            || !text
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            || if self.stage.is_some() {
+                text.chars()
+                    .any(|ch| super::palette::unsafe_character(ch) || matches!(ch, '/' | '\\'))
+            } else {
+                !text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            }
         {
             self.rejected = true;
             self.error = Some("Input rejected. Press Ctrl+U to clear and retry.");
@@ -76,6 +96,10 @@ impl Form {
 
     fn submit(&mut self) -> Option<Uuid> {
         if self.rejected || self.ticket.is_some() {
+            return None;
+        }
+        if self.stage.as_ref().is_some_and(|stage| !stage.editing) {
+            self.stage_name();
             return None;
         }
         if self.review.is_some() {
@@ -109,7 +133,7 @@ impl AppState {
             })
     }
 
-    pub(super) fn open_checkout(&mut self) {
+    pub(super) fn open_checkout(&mut self, stage: bool) {
         let ready = self.can_create_checkout();
         let Overlay::Workspaces(menu) = &mut self.overlay else {
             return;
@@ -127,7 +151,10 @@ impl AppState {
             self.push_notice(NoticeKind::Warning, BLOCKED);
             return;
         }
-        menu.checkout = Some(Box::default());
+        menu.checkout = Some(Box::new(Form {
+            stage: stage.then(Stage::default),
+            ..Form::default()
+        }));
     }
 
     pub(super) fn checkout_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -144,13 +171,19 @@ impl AppState {
                 || key.modifiers == KeyModifiers::CONTROL
                     && matches!(key.code, KeyCode::Char('c' | 'C')))
         {
-            menu.checkout = None;
+            if !form.keep_draft() {
+                menu.checkout = None;
+            }
             self.suppress_repeat = true;
             return Vec::new();
         }
         if !ready || self.session_id != Some(menu.session) {
             self.close_overlay();
             self.push_notice(NoticeKind::Warning, BLOCKED);
+            return Vec::new();
+        }
+        if form.stage_key(key) {
+            self.suppress_repeat = press && key.code == KeyCode::Enter;
             return Vec::new();
         }
         match key.code {

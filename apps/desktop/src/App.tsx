@@ -304,10 +304,10 @@ import { providerReport, type ProviderReport } from './lib/providerDiagnostics';
 import { PendingStop } from './lib/pendingStop';
 import { acceptedSteer, activeSteer, resolveSteer, sameSteerTurn, steerOwner, type ActiveSteer } from './lib/steering';
 import {
-  canQueueWithdrawn, DirectSteers, pendingSteers, steerChatDisplayed, steerText,
+  canQueueWithdrawn, DirectSteers, pendingSteers, plainDirectSteer, steerChatDisplayed, steerText,
   type DirectSteer, type PendingSteer, type SteerRecovery,
 } from './lib/steerRecovery';
-import { PendingSteers } from './components/PendingSteers';
+import { PendingSteers, type SteerMove } from './components/PendingSteers';
 import { UnsentMessages } from './components/UnsentMessages';
 import { ParkedAttachments } from './components/ParkedAttachments';
 import { SourceCommentList } from './components/SourceCommentList';
@@ -855,6 +855,8 @@ import {
 } from './lib/emptySessions';
 import {
   MAX_QUEUE_ITEMS,
+  MAX_QUEUE_BUCKETS,
+  canAppendSavedQueue,
   NEW_THREAD_QUEUE_KEY,
   classifySteerFailure,
   clearQueuedPrompts,
@@ -878,6 +880,7 @@ import {
   queueStorageKey,
   removeQueuedPrompt,
   replaceSavedQueues,
+  resumeWithdrawn,
   shouldAutoDrainFollowUp,
   updateQueuedPrompt,
   type QueueDirection,
@@ -3685,6 +3688,9 @@ export function App() {
   // Buckets whose auto-drain was suspended by an explicit Stop/cancel. A
   // manual Send next / Alt+Enter (or a new direct send) resumes them.
   const heldQueuesRef = useRef<Set<string>>(new Set());
+  function queuePaused(key: string) {
+    return heldQueuesRef.current.has(key) || !!queuesRef.current[key]?.some(item => item.heldOnRestore);
+  }
   const [queueSteers, setQueueSteers] = useState<ReadonlyMap<string, QueueSteer>>(() => new Map());
   const queueSteersRef = useRef(queueSteers);
   useLayoutEffect(() => () => { queueSteersRef.current = new Map(); }, []);
@@ -4571,7 +4577,7 @@ export function App() {
       return;
     }
     const bucket = queueStorageKey(pending.sessionId);
-    if (heldQueuesRef.current.has(bucket) || queueEdits.defer(allSessionPrompts(queuesRef.current, pending.sessionId))) {
+    if (queuePaused(bucket) || queueEdits.defer(allSessionPrompts(queuesRef.current, pending.sessionId))) {
       pendingDrainRef.current = null;
       clearDrainTimer();
       return;
@@ -4690,14 +4696,14 @@ export function App() {
     if (hiddenDrainInFlightRef.current.has(sessionId)) return;
     const bucket = queueStorageKey(sessionId);
     const rows = allSessionPrompts(queuesRef.current, sessionId);
-    if (heldQueuesRef.current.has(bucket) || drainingRef.current === bucket || queueEdits.defer(rows)) return;
+    if (queuePaused(bucket) || drainingRef.current === bucket || queueEdits.defer(rows)) return;
     const item = queueForSession(queuesRef.current, sessionId)[0];
     if (!item || item !== rows[0]) return;
     hiddenDrainInFlightRef.current.add(sessionId);
     let sending: ReturnType<typeof reserveQueuedPrompt>;
     try {
       for (let attempt = 0; attempt < 15; attempt += 1) {
-        if (!queueClient.current.mounted || heldQueuesRef.current.has(bucket)) return;
+        if (!queueClient.current.mounted || queuePaused(bucket)) return;
         // A worker may have a saved queue from an older version. Keep the
         // local data, but never submit it when the worker finishes.
         const cached = hiddenRunningRef.current.get(sessionId);
@@ -4839,7 +4845,7 @@ export function App() {
     // still be the one this prompt belongs to.
     if (queueStorageKey(cur.board.activeSessionId) !== expectedKey) return;
     const queued = allSessionPrompts(queuesRef.current, targetSessionId);
-    if (options.auto ? queueEdits.defer(queued) : queueEdits.editing(queued)) return;
+    if (options.auto ? queuePaused(expectedKey) || queueEdits.defer(queued) : queueEdits.editing(queued)) return;
     const current = queued.find((entry) => entry.id === item.id);
     if (current !== item) return;
     if (holdQueuedLocalAction(current.text, targetSessionId)) return;
@@ -4851,6 +4857,7 @@ export function App() {
       else offerQueueTransfer(current, target);
       return;
     }
+    const resume = !options.auto ? { target, rows: queued } : undefined;
     const sending = target.kind === 'chat' ? reserveQueuedPrompt(current, target) : undefined;
     if (targetSessionId && !sending) return;
     if (target.kind === 'draft' && !reserveFirstMessage(target.workspace, current)) {
@@ -4923,7 +4930,7 @@ export function App() {
           promptHistoryRef.current = nextHistory;
           savePromptHistory(nextHistory);
           lastResyncAtRef.current = Date.now();
-          if (!result.stopped) afterSessionAdopted(result.session_id, result.migrated);
+          if (!result.stopped) afterSessionAdopted(result.session_id, result.migrated, resume);
           pushToast(
             'info',
             'Subtask started — its result will appear in this chat when it finishes.',
@@ -4966,7 +4973,7 @@ export function App() {
         lastResyncAtRef.current = Date.now();
         // A held queue is resumed by an explicit queued send; a rare
         // first-turn-finished race settles once the session is adopted.
-        if (!result.stopped) afterSessionAdopted(result.session_id, result.migrated);
+        if (!result.stopped) afterSessionAdopted(result.session_id, result.migrated, resume);
       } catch (reason) {
         if (!queueClient.current.mounted) return;
         if (handleHiddenFailure(turnId)) return;
@@ -4998,9 +5005,17 @@ export function App() {
    * follow-up that was waiting on a first turn that already finished (rare
    * new-thread race) is settled once the session is adopted.
    */
-  function afterSessionAdopted(sessionId: string, migrated: number): void {
-    if (migrated > 0 && heldQueuesRef.current.has(queueStorageKey(sessionId))) return;
-    heldQueuesRef.current.delete(queueStorageKey(sessionId));
+  function afterSessionAdopted(sessionId: string, migrated: number,
+    resume?: { target: QueueTarget; rows: readonly QueuedPrompt[] }): void {
+    const key = queueStorageKey(sessionId);
+    if (migrated > 0 && queuePaused(key)) return;
+    if (resume?.target.kind === 'chat' && resume.target.sessionId === sessionId && queueClient.current.mounted &&
+        !queueEdits.editing(queuesRef.current[key] ?? [])) {
+      const released = resumeWithdrawn(queuesRef.current, resume.target, resume.rows);
+      if (!commitQueues(released)) return;
+    }
+    if (queuesRef.current[key]?.some(item => item.heldOnRestore)) return;
+    heldQueuesRef.current.delete(key);
     const cur = ref.current;
     if (pendingDrainRef.current !== null || (migrated > 0 && !cur.board.busy)) {
       if (migrated > 0 && !cur.board.busy && pendingDrainRef.current === null) {
@@ -5420,7 +5435,8 @@ export function App() {
       row.entry === rows[index].entry && row.withdrawal === rows[index].withdrawal) ? old : rows);
   }
 
-  async function withdrawSteer(row: PendingSteer, active: ActiveSteer | null) {
+  async function withdrawSteer(row: PendingSteer, active: ActiveSteer | null,
+    move?: { position: number; current: () => boolean }) {
     const cur = ref.current;
     const { entry, withdrawal } = row;
     const { delivery, target } = entry;
@@ -5429,6 +5445,11 @@ export function App() {
       queueSteersRef.current.get(id) === row.entry;
     if (row.kind === 'queue' && (allSessionPrompts(queuesRef.current, id) !== row.entry.items ||
         !row.entry.items.includes(row.entry.item) || !canSteerQueued(row.entry.item, target.turn))) return;
+    if (move && (row.kind !== 'direct' || !move.current() || !plainDirectSteer(row.entry) ||
+        !canAppendSavedQueue(withoutPending(queues)))) {
+      pushToast('warning', 'The queue changed or could not be checked. The steer is unchanged.');
+      return;
+    }
     if (!delivery || !tracked() || cur.composerOwner !== state.composerOwner ||
         cur.preferences.activeTabId !== state.preferences.activeTabId || active !== activeSteer(cur.board) ||
         !sameSteerTurn(active, target) || !primaryComposerAvailable(cur) || cur.shellMode || getContextMenuRequest() ||
@@ -5439,6 +5460,13 @@ export function App() {
     syncWithdrawals();
 
     const focus = document.activeElement;
+    const fromPending = !!focus?.closest('.pending-steers');
+    let interrupted = false;
+    const revokeMove = () => { interrupted = true; };
+    if (move) {
+      window.addEventListener('blur', revokeMove);
+      document.addEventListener('visibilitychange', revokeMove);
+    }
     // A missing reply must not hold the normal post-turn delivery check forever.
     let timeout: number | undefined;
     let confirmed = false;
@@ -5451,8 +5479,12 @@ export function App() {
       // Older hosts and ambiguous errors have no authority to discard a message.
     } finally {
       window.clearTimeout(timeout);
+      window.removeEventListener('blur', revokeMove);
+      document.removeEventListener('visibilitychange', revokeMove);
     }
     if (!tracked()) return;
+    const place = move && !interrupted && move.current() && pendingSteers(directSteers.pending, queueSteersRef.current.values())
+      .some(item => item.entry === entry && item.withdrawal.id === withdrawal.id && item.withdrawal.status === 'waiting');
     const action = delivery.settleWithdrawal(confirmed);
     if (action !== 'withdrawn') {
       if (row.kind === 'direct') observeDirectSteer(row.entry, action);
@@ -5467,10 +5499,20 @@ export function App() {
       return;
     }
     const direct = row.entry;
-    if (focus === document.activeElement && focus?.closest('.pending-steers')) {
-      withdrawnFocus.current = { owner: cur.composerOwner, key: direct.key };
+    const returnFocus = fromPending && (focus === document.activeElement || document.activeElement === document.body);
+    if (move && place && queueWithdrawn({ ...direct, status: 'withdrawn' }, move.position)) {
+      directSteers.pending.delete(direct);
+      if (returnFocus) queueFocus.current = {
+        controller: cur.composerOwner, tab: cur.preferences.activeTabId, index: move.position,
+      };
+      pushToast('info', 'Steer moved to position ' + (move.position + 1) + ' in the paused queue.');
+    } else {
+      if (returnFocus) withdrawnFocus.current = { owner: cur.composerOwner, key: direct.key };
+      retainDirectSteer(direct, 'withdrawn');
+      if (move && steerChatDisplayed(ref.current.board, direct)) {
+        pushToast('warning', 'The queue or turn changed. Review the withdrawn steer in this window.');
+      }
     }
-    retainDirectSteer(direct, 'withdrawn');
     syncWithdrawals();
     update((s) => {
       if (!steerChatDisplayed(s.board, direct) ||
@@ -5480,7 +5522,7 @@ export function App() {
     });
   }
 
-  function queueWithdrawn(entry: SteerRecovery): boolean {
+  function queueWithdrawn(entry: SteerRecovery, position?: number): boolean {
     const cur = ref.current;
     const id = entry.target.turn.session_id;
     const target = displayedQueueTarget(cur.board);
@@ -5489,11 +5531,13 @@ export function App() {
         hiddenDrainInFlightRef.current.has(id) || drainingRef.current === queueStorageKey(id) ||
         allSessionPrompts(queues, id).some((item) => !sameQueueTarget(item.target, target))) return false;
 
-    const next = enqueuePrompt(queues, id, entry.delivery.prompt, { target, typed: true });
-    if (!next.ok || !canSteerQueued(next.item, entry.target.turn) ||
-        !saveQueueAppend(withoutPending(queues), withoutPending(next.store))) return false;
+    const next = enqueuePrompt(queues, id, entry.delivery.prompt, { target, typed: true, withdrawn: true });
+    if (!next.ok || !canSteerQueued(next.item, entry.target.turn)) return false;
+    const placed = position === undefined ? next.store : moveQueuedPromptTo(next.store, id, next.item, position);
+    if ((position !== undefined && allSessionPrompts(placed, id)[position] !== next.item) ||
+        !saveQueueAppend(withoutPending(queues), withoutPending(placed))) return false;
     pauseSteerQueue(id);
-    commitQueues(next.store, false);
+    commitQueues(placed, false);
     return true;
   }
 
@@ -9391,7 +9435,7 @@ export function App() {
         const editing = queueEdits.defer(allSessionPrompts(queuesRef.current, finishedSessionId)) ||
           (awaitingAdoption && sessionActive && queueEdits.defer(allSessionPrompts(queuesRef.current, null)));
         const manualStop = editing ||
-          heldQueuesRef.current.has(finishedBucket) ||
+          queuePaused(finishedBucket) ||
           (awaitingAdoption && heldQueuesRef.current.has(NEW_THREAD_QUEUE_KEY));
         if (
           workerParentId(nextBoard, finishedSessionId) === null &&
@@ -9843,6 +9887,9 @@ export function App() {
     const attachments = cur.pendingAttachments;
     // A different tab can be active by the time the native send resolves.
     const startingSessionId = cur.board.activeSessionId;
+    const destination = displayedQueueTarget(cur.board);
+    const resume = destination?.kind === 'chat' && queuePaused(queueStorageKey(startingSessionId))
+      ? { target: destination, rows: allSessionPrompts(queuesRef.current, startingSessionId) } : undefined;
     const submitted = rejectedDraft(cur);
     // Direct admissions share a synchronous in-flight guard. Queues and
     // steers use separate recovery paths. Recheck after command expansion
@@ -9897,7 +9944,7 @@ export function App() {
         promptHistoryRef.current = nextHistory;
         savePromptHistory(nextHistory);
         if (startingSessionId) heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
-        if (!result.stopped) afterSessionAdopted(result.session_id, result.migrated);
+        if (!result.stopped) afterSessionAdopted(result.session_id, result.migrated, resume);
         lastResyncAtRef.current = Date.now();
         pushToast(
           'info',
@@ -9963,7 +10010,7 @@ export function App() {
         // Adoption already moved the old new-thread hold. The currently
         // displayed new thread may now belong to a different project.
         if (startingSessionId) heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
-        afterSessionAdopted(result.session_id, result.migrated);
+        afterSessionAdopted(result.session_id, result.migrated, resume);
       }
       lastResyncAtRef.current = Date.now();
     } catch (reason) {
@@ -17614,7 +17661,7 @@ export function App() {
       }
       const key = queueStorageKey(id);
       if (draftForSession(id) || allSessionPrompts(queuesRef.current, id).length ||
-          heldQueuesRef.current.has(key) || drainingRef.current === key ||
+          queuePaused(key) || drainingRef.current === key ||
           hiddenDrainInFlightRef.current.has(id) || pendingDrainRef.current?.sessionId === id) {
         return 'This chat or one of its workers has unsent work. Deny the move and review its draft or queue first.';
       }
@@ -21353,7 +21400,7 @@ export function App() {
   const queueWithdrawal = queueReview && withdrawalTarget ? withdrawals.find((row) =>
     row.kind === 'queue' && row.entry === queueReview && sameSteerTurn(withdrawalTarget, row.entry.target)) : undefined;
   const queueTitle = queueTargetTurn && board.activeSession ? sessionTitle(board.activeSession) : '';
-  const queueHeld = heldQueuesRef.current.has(queueStorageKey(queueSession)) || queueEdits.paused(activeQueue);
+  const queueHeld = queuePaused(queueStorageKey(queueSession)) || queueEdits.paused(activeQueue);
   const queueEdit = queueEdits.editing(activeQueue);
   const queueDestination = useMemo(() => activeQueue.length ? displayedQueueTarget(board) : undefined,
     [activeQueue.length, board.workspacePath, board.activeSessionId, board.activeSession, board.sessions]);
@@ -21390,7 +21437,7 @@ export function App() {
         cur.board.busy === queueBusy && cur.board.streamingTurnId === queueTurn &&
         activeSteer(cur.board) === queueTargetTurn &&
         (!queueTargetTurn || !steeringInFlight.current.has(queueTargetTurn.turn.turn_id)) &&
-        (heldQueuesRef.current.has(key) || queueEdits.paused(activeQueue)) === queueHeld && drainingRef.current !== key &&
+        (queuePaused(key) || queueEdits.paused(activeQueue)) === queueHeld && drainingRef.current !== key &&
         (queueSession ? !hiddenDrainInFlightRef.current.has(queueSession) &&
           pendingDrainRef.current?.sessionId !== queueSession : !pendingDrainRef.current?.awaitingAdoption);
     };
@@ -21447,7 +21494,7 @@ export function App() {
         open(item: QueuedPrompt) {
           if (current() && queueTargetTurn) reviewQueueSteer({
             item, items: activeQueue, target: queueTargetTurn, title: queueTitle, owner: queueOwner,
-            tab: queueTab, held: heldQueuesRef.current.has(queueStorageKey(queueSession)),
+            tab: queueTab, held: queuePaused(queueStorageKey(queueSession)),
           });
         },
         confirm() { if (queueReview) void confirmQueueSteer(queueReview); },
@@ -24295,6 +24342,43 @@ export function App() {
   }, [parked, parkedFiles, state.composerOwner, turns, update]);
   const directPending = withdrawalTarget && !state.navigating && !state.workspaceBusy
     ? withdrawals.filter((row) => row.kind === 'direct' && sameSteerTurn(withdrawalTarget, row.entry.target)) : [];
+  // Hold a move only for this displayed chat, turn and immutable queue. A
+  // round trip through a different owner cannot revive a pending approval.
+  const moveScope = useRef<SteerMove | undefined>(undefined);
+  const steerMove = useMemo<SteerMove | undefined>(() => {
+    if (!withdrawalTarget || withdrawalDisabled || !queueSession || queueLocked || queueEntry || queueEdit ||
+        activeQueue.length >= MAX_QUEUE_ITEMS || (!activeQueue.length &&
+          Object.keys(withoutPending(queues)).length >= MAX_QUEUE_BUCKETS) ||
+        activeQueue.some(item => item.delivery || item.sending ||
+          !sameQueueTarget(item.target, displayedQueueTarget(board)))) return;
+    const epoch = queueTransferEpoch.current;
+    const scope: SteerMove = {
+      items: activeQueue,
+      confirm(row, position) {
+        if (!Number.isInteger(position) || position < 0 || position > activeQueue.length) return;
+        const current = () => {
+          const cur = ref.current;
+          return moveScope.current === scope && epoch === queueTransferEpoch.current &&
+            queueClient.current.mounted && queueClient.current.revision === queueRevision &&
+            queuesRef.current === queues && !queueEdits.editing(activeQueue) &&
+            !queueSteersRef.current.has(queueSession) && !hiddenDrainInFlightRef.current.has(queueSession) &&
+            pendingDrainRef.current?.sessionId !== queueSession && drainingRef.current !== queueStorageKey(queueSession) &&
+            !steeringInFlight.current.has(withdrawalTarget.turn.turn_id) &&
+            cur.composerOwner === queueOwner && cur.preferences.activeTabId === queueTab &&
+            activeSteer(cur.board) === withdrawalTarget && !cur.shellMode && primaryComposerAvailable(cur) &&
+            !queueControlsLocked(cur) && !getContextMenuRequest() && !streamDocumentHidden() &&
+            !cur.pendingDelete?.hiddenIds.includes(queueSession);
+        };
+        void withdrawSteer(row, withdrawalTarget, { position, current });
+      },
+    };
+    return scope;
+  }, [withdrawalTarget, withdrawalDisabled, queueSession, queueLocked, queueEntry, queueEdit, queues, queueEdits,
+    queueOwner, queueTab, queueRevision, queueHeld]);
+  useLayoutEffect(() => {
+    moveScope.current = steerMove;
+    return () => { moveScope.current = undefined; };
+  }, [steerMove]);
   const directReviews = state.shellMode || workerParent || state.workspaceBusy || state.navigating ||
     state.pendingDelete?.hiddenIds.includes(board.activeSessionId ?? '')
     ? [] : steerRecoveries.filter(entry => steerChatDisplayed(board, entry));
@@ -24468,7 +24552,7 @@ export function App() {
               </div>
             )}
             {directPending.length > 0 && (
-              <PendingSteers key={'pending-steers-' + queueOwner} items={directPending} disabled={withdrawalDisabled}
+              <PendingSteers key={'pending-steers-' + queueOwner} items={directPending} disabled={withdrawalDisabled} move={steerMove}
                 onWithdraw={(row) => void withdrawSteer(row, withdrawalTarget)} />
             )}
             {directReview && (
@@ -24555,6 +24639,7 @@ export function App() {
               <QueuedFollowUps
                 key={queueOwner}
                 items={activeQueue}
+                withSteers={directPending.length > 0 || !!directReview}
                 newThread={board.activeSessionId === null}
                 busy={board.busy}
                 cancelling={board.cancelling}

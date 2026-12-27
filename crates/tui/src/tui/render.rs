@@ -145,19 +145,25 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    draw_active_screen(frame, state);
+    // A covering modal or a different screen also consumes this frame.
+    state.collapsed_activity = None;
+}
+
+fn draw_active_screen(frame: &mut Frame, state: &mut AppState) {
     // Keep only the invoking viewport while a palette is open. Its own
     // selected label must be fully painted again on every frame.
     if matches!(state.overlay, Overlay::Palette(_))
         && state
-            .summary_target
+            .transcript_palette
             .as_ref()
             .is_some_and(|target| target.screen == frame.area().as_size() && target.current(state))
     {
-        if let Some(target) = state.summary_target.as_mut() {
-            target.reviewed = false;
+        if let Some(target) = state.transcript_palette.as_mut() {
+            target.reviewed = None;
         }
     } else {
-        state.summary_target = None;
+        state.transcript_palette = None;
     }
     if let Some(images) = &mut state.prompt_images {
         images.drawn.clear();
@@ -852,8 +858,8 @@ fn draw_chat(
         state.mark_delete_frame();
     }
     state.paint_drafts(frame.area().as_size(), modals.memory_visible);
-    if let Some(target) = &mut state.summary_target {
-        target.reviewed = modals.summary_visible;
+    if let Some(target) = &mut state.transcript_palette {
+        target.reviewed = modals.visible_command;
     }
     if let Some(panel) = &mut state.saved_search {
         if viewport
@@ -967,6 +973,9 @@ fn draw_chat(
         if super::find::active(state) {
             return;
         }
+        if viewport.resume_follow {
+            state.follow_latest();
+        }
         state.viewport_rows = viewport.height;
         state.viewport_entry = viewport.entry;
         state.viewport_line = viewport.line;
@@ -992,19 +1001,16 @@ fn draw_chat(
             if !viewport.activity_open {
                 state.open_activity = None;
             }
-            state.summary_target = viewport.summary.and_then(|(entry, fold)| {
-                super::tool_output::PaletteSummary::painted(
-                    state,
-                    frame.area().as_size(),
-                    entry,
-                    fold,
-                )
-            });
             super::tool_output::Pointer::bind(
                 state,
                 frame.area().as_size(),
                 viewport.regions,
                 viewport.groups,
+            );
+            state.transcript_palette = super::tool_output::PaletteTranscript::painted(
+                state,
+                frame.area().as_size(),
+                viewport.summary,
             );
             state.output_target = viewport.output.and_then(|(entry, ordinal)| {
                 super::tool_output::Source::painted(state, entry, ordinal).map(Box::new)
@@ -1014,6 +1020,7 @@ fn draw_chat(
 }
 
 struct Viewport {
+    resume_follow: bool,
     summary: Option<(usize, bool)>,
     groups: Vec<super::tool_output::GroupLine>,
     activity_open: bool,
@@ -1034,7 +1041,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
-    summary_visible: bool,
+    visible_command: Option<super::tool_output::TranscriptCommand>,
     sidebar: Option<Box<super::sidebar::Panel>>,
     overview: (usize, usize),
     failure: Option<failure::Target>,
@@ -1090,7 +1097,7 @@ fn draw_frame(
         return (
             None,
             ModalLayout {
-                summary_visible: false,
+                visible_command: None,
                 overview: (0, 0),
                 sidebar: None,
                 failure: None,
@@ -1239,8 +1246,6 @@ fn draw_frame(
         super::debug::panel(frame, status_area, state, &theme);
         StatusTargets::default()
     } else {
-        let away =
-            interactive && offset.as_ref().is_some_and(|v| v.offset > 0) && state.offers_latest();
         let hovered = tabs
             .as_ref()
             .and_then(|map| state.tab_pointer.hovered_title(map, state));
@@ -1249,7 +1254,7 @@ fn draw_frame(
             status_area,
             state,
             &theme,
-            away,
+            offset.as_ref(),
             hovered,
             interactive,
         )
@@ -1363,7 +1368,7 @@ fn render_status(
     area: Rect,
     state: &AppState,
     theme: &Theme,
-    away: bool,
+    viewport: Option<&Viewport>,
     hovered: Option<(usize, &str)>,
     interactive: bool,
 ) -> StatusTargets {
@@ -1569,6 +1574,7 @@ fn render_status(
     // Only the visible label is clickable, never its separating spaces.
     let used = right.iter().map(Span::width).sum::<usize>();
     let room = usize::from(area.width).saturating_sub(used + 2);
+    let away = interactive && viewport.is_some_and(|v| v.offset > 0) && state.offers_latest();
     let mouse = away && state.view.mouse_capture;
     let choices = [
         (
@@ -1580,7 +1586,7 @@ fn render_status(
         ("Ctrl+End latest", away && !mouse, false),
         (
             chrome.choose("▲ scrolled", "^ scrolled"),
-            !state.follow_latest,
+            !state.follow_latest && viewport.is_none_or(|v| !v.resume_follow),
             false,
         ),
     ];
@@ -1850,7 +1856,8 @@ struct OutputRows {
     cards: Vec<OutputRow>,
     summaries: Vec<SummaryControl>,
     groups: Vec<GroupHeader>,
-    activity_open: bool,
+    /// Index of the verified open header and the line just past its cards.
+    open_group: Option<(usize, usize)>,
     content: Rect,
     screen: ratatui::layout::Size,
 }
@@ -1863,6 +1870,36 @@ struct GroupHeader {
 }
 
 impl GroupHeader {
+    fn pin(
+        &mut self,
+        lines: &mut [Line<'static>],
+        top: usize,
+        end: usize,
+        content: Rect,
+        theme: &Theme,
+        ascii: bool,
+    ) -> bool {
+        // Overlay one row, without shifting the document, scrollbar or
+        // tool ordinals. Never hide the last remaining heading in a group.
+        if self.line >= top
+            || top.saturating_add(1) >= end
+            || content.height < 2
+            || content.width < 13
+        {
+            return false;
+        }
+        let mut header = lines[self.line].clone();
+        header.style = theme.muted_style().bg(theme.surface);
+        let space = usize::from(content.width).saturating_sub(header.width());
+        if space > 1 {
+            let rule = if ascii { "-" } else { "─" };
+            header.push_span(format!(" {}", rule.repeat(space - 1)));
+        }
+        lines[top] = header;
+        self.line = top;
+        true
+    }
+
     fn visible(self, top: usize, content: Rect) -> Option<super::tool_output::GroupLine> {
         let y = self.line.checked_sub(top)?;
         // Keep a complete title and its arrow in view before either input
@@ -2035,10 +2072,17 @@ fn render_transcript(
             message && start >= starts.get(index + 1).copied().unwrap_or(total)
         })
     });
+    let resume_follow = interactive
+        && total <= height
+        && hit.is_none()
+        && state
+            .collapsed_activity
+            .as_ref()
+            .is_some_and(|target| target.resume_after_collapse(state, outputs.screen, content));
     let mut top = if let Some(line) = found {
         line.saturating_sub(height / 2)
             .min(total.saturating_sub(height))
-    } else if state.follow_latest {
+    } else if state.follow_latest || resume_follow {
         total.saturating_sub(height)
     } else {
         // A deliberate message jump can use up to one screen minus a row
@@ -2063,6 +2107,11 @@ fn render_transcript(
             }
         }
     }
+    let pinned = hit.is_none()
+        && state.selected_tool.is_none()
+        && outputs.open_group.is_some_and(|(index, end)| {
+            outputs.groups[index].pin(&mut lines, top, end, content, theme, state.ascii_mini())
+        });
     let selection = TextProjection::capture(state, content, top, &starts, &lines);
     let visible: Vec<Line<'static>> = lines.into_iter().skip(top).take(height).collect();
     frame.render_widget(
@@ -2109,9 +2158,11 @@ fn render_transcript(
     let mut regions = Vec::new();
     let mut output = None;
     let pointer = state.selectable_chat() && !state.view.hide_tool_details && !state.quiet_mini();
+    // A pinned header owns this row exclusively, including its arrow.
+    let cards_top = top + usize::from(pinned);
     for row in outputs.cards.iter().rev() {
         let (start, end) = card_ranges[row.ordinal];
-        if end <= top {
+        if end <= cards_top {
             break;
         }
         if start >= top.saturating_add(height) {
@@ -2156,13 +2207,14 @@ fn render_transcript(
         }
     }
     Some(Viewport {
+        resume_follow,
         summary,
         groups: outputs
             .groups
             .into_iter()
             .filter_map(|header| header.visible(top, content))
             .collect(),
-        activity_open: outputs.activity_open,
+        activity_open: outputs.open_group.is_some(),
         regions,
         output,
         selection,
@@ -2512,16 +2564,7 @@ fn transcript_layout(
                 clip_tool_label(&summary, width, ascii),
                 theme.muted_style(),
             ));
-            if group.cards > 0 && !state.view.hide_tool_details {
-                outputs.groups.push(GroupHeader {
-                    entry: index,
-                    ordinal,
-                    end: group.end,
-                    line,
-                });
-            }
             if opened {
-                outputs.activity_open = true;
                 // Each card has already been verified as completed, paired
                 // and collapsed. Keep thoughts out of this projection.
                 for number in index..group.end {
@@ -2543,6 +2586,17 @@ fn transcript_layout(
             } else {
                 starts.resize(group.end, line);
                 card_ranges.resize(card_ranges.len() + group.cards, (line, line + 1));
+            }
+            if group.cards > 0 && !state.view.hide_tool_details {
+                if opened {
+                    outputs.open_group = Some((outputs.groups.len(), out.len()));
+                }
+                outputs.groups.push(GroupHeader {
+                    entry: index,
+                    ordinal,
+                    end: group.end,
+                    line,
+                });
             }
             index = group.end;
             continue;
@@ -4451,11 +4505,19 @@ fn footer_with_hint(
             if let Some(form) = &menu.checkout {
                 if form.visible {
                     add_key_hint(&mut spans, "Enter", "create and open", theme);
+                } else if form.stage.as_ref().is_some_and(|stage| !stage.editing) {
+                    add_key_hint(&mut spans, "Enter", "stage", theme);
                 } else if form.review.is_none() {
                     add_key_hint(&mut spans, "Enter", "review", theme);
                 }
+                let edit = form.stage.is_some() && form.review.is_some();
+                add_key_hint(
+                    &mut spans,
+                    "Esc",
+                    if edit { "edit draft" } else { "cancel" },
+                    theme,
+                );
             }
-            add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
         Overlay::Workspaces(menu) if menu.review.is_some() => {
             if menu.review.as_ref().is_some_and(|review| review.visible) {
@@ -4513,6 +4575,7 @@ fn footer_with_hint(
             if menu.list == super::workspace::WorkspaceList::Worktrees
                 && state.can_create_checkout()
             {
+                add_key_hint(&mut spans, "Ctrl+A", "stage", theme);
                 add_key_hint(&mut spans, "Ctrl+N", "new worktree", theme);
             }
             if menu.list == super::workspace::WorkspaceList::Projects {
@@ -5517,7 +5580,7 @@ fn render_modal_overlays(
     let mut saved_ready = false;
     let mut delete_visible = false;
     let mut memory_visible = false;
-    let mut summary_visible = false;
+    let mut visible_command = None;
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => {
@@ -5569,7 +5632,7 @@ fn render_modal_overlays(
             stats::draw(frame, menu, theme, !state.monochrome());
         }
         Overlay::Diagnostics(menu) => diagnostics::draw(frame, area, menu, &state.problems, theme),
-        Overlay::Palette(menu) => summary_visible = palette::draw(frame, area, state, menu, theme),
+        Overlay::Palette(menu) => visible_command = palette::draw(frame, area, state, menu, theme),
         Overlay::Excerpt(review) if review.find.is_some() && !review.ticket.current(state) => {}
         Overlay::Excerpt(review) => excerpt::draw(frame, area, review, theme),
         Overlay::Export(menu) => export::draw(frame, area, menu, theme),
@@ -5656,7 +5719,7 @@ fn render_modal_overlays(
     let mut question_pointer = QuestionPointer::default();
     let question = render_question_modal(frame, area, state, theme, &mut question_pointer);
     ModalLayout {
-        summary_visible,
+        visible_command,
         failure: None,
         sidebar: None,
         overview,

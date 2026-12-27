@@ -459,3 +459,188 @@ async fn new_worktree_blocks_a_saved_destination_duplicate_branch_or_lost_secret
     host.runtime.shutdown().await;
     provider.shutdown();
 }
+
+async fn stage_worktree(host: &mut Host) {
+    submit_draft(host, "/worktrees").await;
+    let screen = fork_picker::draw(host, 128, 32);
+    assert!(screen.contains("Ctrl+A"), "{screen}");
+    host_key(host, KeyCode::Char('a'), KeyModifiers::CONTROL).await;
+    let screen = fork_picker::draw(host, 128, 32);
+    assert!(screen.contains("Name worktree"), "{screen}");
+    host_type(host, "My Spike!").await;
+    host_key_plain(host, KeyCode::Enter).await;
+    let view = fork_picker::draw(host, 94, 26);
+    assert!(
+        view.contains("(new worktree)") && view.contains("truongcode/my-spike"),
+        "{view}"
+    );
+    let form = menu(host).checkout.as_ref().unwrap();
+    assert!(form.review.is_none() && !form.visible && form.ticket.is_none());
+    assert!(host.state.composer.is_empty());
+}
+
+#[tokio::test]
+async fn staged_worktree_reviews_at_first_prompt_and_opens_an_unsent_draft_in_both_layouts() {
+    for mini in [None, Some(0)] {
+        let provider = MockAnthropic::start().await;
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini;
+        host.options.mini_replay = mini;
+        let original = host.session_id;
+        init(&f, "");
+        stage_worktree(&mut host).await;
+        assert_eq!(git(&f, &["branch", "--format=%(refname:short)"]), "main");
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+        host_type(&mut host, "Review x").await;
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+        host.state.handle_paste("🐾a\u{0301}!");
+        host_key_plain(&mut host, KeyCode::Left).await;
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+        host_key_plain(&mut host, KeyCode::End).await;
+        host.state.handle_paste("\nKeep the original");
+        let stage = fork_picker::draw(&mut host, 90, 22);
+        // TestBackend stores the continuation cell of the wide paw as a blank.
+        assert_eq!(
+            menu(&host)
+                .checkout
+                .as_ref()
+                .unwrap()
+                .stage
+                .as_ref()
+                .unwrap()
+                .text
+                .as_str(),
+            "Review 🐾!\nKeep the original"
+        );
+        assert!(
+            stage.contains("Review 🐾 !") && stage.contains("Keep the original"),
+            "{stage}"
+        );
+        assert!(host.state.composer.is_empty());
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        let path = PathBuf::from(
+            menu(&host)
+                .checkout
+                .as_ref()
+                .unwrap()
+                .review
+                .as_ref()
+                .unwrap()
+                .plan
+                .destination(),
+        );
+        assert!(!path.exists());
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(!path.exists());
+        let small = fork_picker::draw(&mut host, 34, 12);
+        assert!(!small.contains("Create and open"));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(!path.exists());
+        let review = paint(&mut host);
+        assert!(
+            review.contains("stays unsent") && review.contains("truongcode/my-spike"),
+            "{review}"
+        );
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(
+            host.runtime.workspace_root,
+            path,
+            "mini={mini:?} created={} screen={}",
+            path.exists(),
+            rendered_screen(&host.state)
+        );
+        assert_ne!(host.session_id, original);
+        assert_eq!(host.state.composer.text(), "Review 🐾!\nKeep the original");
+        assert_eq!(host.runtime.model.id, "test-model");
+        assert!(!host.options.auto_approve);
+        assert!(host.state.composer.history().is_empty());
+        assert!(host.active_job.is_none() && provider.turn_requests().is_empty());
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 2);
+        host.runtime.shutdown().await;
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn staged_worktree_rejects_commands_disarms_review_on_paste_and_keeps_the_draft_after_head_moves(
+) {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let original = host.session_id;
+    init(&f, "");
+    stage_worktree(&mut host).await;
+    for invalid in [" /new", "!echo no", "bad\u{1b}prompt", &"x".repeat(8193)] {
+        host.state.handle_paste(invalid);
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        let form = menu(&host).checkout.as_ref().unwrap();
+        assert!(form.error.is_some() && form.review.is_none());
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    }
+    host_type(&mut host, "Keep me").await;
+    host.state.handle_paste("bad\u{1b}command");
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let form = menu(&host).checkout.as_ref().unwrap();
+    assert!(form.error.is_some() && form.review.is_none());
+    host_type(&mut host, "x").await;
+    host_key_plain(&mut host, KeyCode::Backspace).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    paint(&mut host);
+    host.state.handle_paste("unreviewed\n");
+    assert!(menu(&host).checkout.as_ref().unwrap().review.is_none());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    paint(&mut host);
+    git(&f, &["commit", "--allow-empty", "-qm", "new HEAD"]);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let form = menu(&host).checkout.as_ref().unwrap();
+    assert!(form.review.is_none() && form.error.is_some());
+    assert_eq!(form.stage.as_ref().unwrap().text.as_str(), "Keep me");
+    assert_eq!(git(&f, &["branch", "--format=%(refname:short)"]), "main");
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(fork_picker::draw(&mut host, 110, 24).contains("again to discard"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(menu(&host).checkout.is_none());
+    assert!(host.state.composer.is_empty());
+    assert_eq!(host.session_id, original);
+    assert!(host.active_job.is_none() && provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn staged_worktree_never_replaces_a_broken_model_preference_or_sends_the_draft() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let source = host.session_id;
+    init(&f, "default_model = 'missing-choice'\n");
+    stage_worktree(&mut host).await;
+    host_type(&mut host, "Draft for the new checkout").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let path = PathBuf::from(
+        menu(&host)
+            .checkout
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap()
+            .plan
+            .destination(),
+    );
+    assert!(paint(&mut host).contains("If no model is configured"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(path.join(".git").is_file());
+    assert_eq!(host.session_id, source);
+    let form = menu(&host).checkout.as_ref().unwrap();
+    assert!(form.review.is_none() && form.error.unwrap().contains("configuration could not load"));
+    assert_eq!(
+        form.stage.as_ref().unwrap().text.as_str(),
+        "Draft for the new checkout"
+    );
+    assert!(host.state.composer.is_empty());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}

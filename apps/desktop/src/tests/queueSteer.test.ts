@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import {
-  canSteerQueued, enqueuePrompt, loadQueueStore, matchesSavedQueues, migrateNewThreadQueue,
+  canSteerQueued, enqueuePrompt, loadQueueStore, matchesSavedQueues, migrateNewThreadQueue, resumeWithdrawn,
   moveQueuedPrompt, queueForSession, queueTarget, saveQueueAppend, saveQueueStore, updateQueuedPrompt,
   type EnqueueOptions, type QueueStore,
 } from '../lib/followups';
@@ -57,6 +57,39 @@ it('excludes commands, placeholders, hidden instructions, expansions and unknown
   const raw = enqueuePrompt({}, null, 'New chat', { typed: true, target: queueTarget(owner.workspace_path, null) });
   const adopted = migrateNewThreadQueue(raw.store, SESSION_ID, target);
   expect(canSteerQueued(queueForSession(adopted.store, SESSION_ID)[0], owner)).toBe(false);
+});
+
+it('restores a withdrawal pause only in its exact bucket and releases only reviewed, unchanged rows', () => {
+  let value = '';
+  const storage = { getItem: () => value, setItem: (_key: string, text: string) => { value = text; } };
+  const other = queueTarget(owner.workspace_path, SESSION_ID_2, NOW)!;
+  const first = typed('Hold here', { withdrawn: true });
+  const elsewhere = enqueuePrompt(first.store, SESSION_ID_2, 'Also held', { target: other, withdrawn: true });
+  expect(elsewhere.ok).toBe(true);
+  expect(saveQueueStore(elsewhere.store, storage)).toBe(true);
+  const loaded = loadQueueStore(storage);
+  const rows = queueForSession(loaded, SESSION_ID);
+  expect(rows[0].heldOnRestore).toBe(true);
+  expect(matchesSavedQueues(loaded, storage)).toBe(true);
+  expect(resumeWithdrawn(loaded, other, rows)).toBe(loaded);
+  const changed = edit(loaded, first.item.id, 'Edited');
+  expect(resumeWithdrawn(changed, target, rows)).toBe(changed);
+  expect(queueForSession(changed, SESSION_ID)[0].heldOnRestore).toBe(true);
+  expect(saveQueueStore(changed, storage)).toBe(true);
+  const restored = loadQueueStore(storage);
+  expect(matchesSavedQueues(restored, storage)).toBe(true);
+  const released = resumeWithdrawn(restored, target, queueForSession(restored, SESSION_ID));
+  expect(matchesSavedQueues(released, storage)).toBe(false);
+  expect(saveQueueStore(released, storage)).toBe(true);
+  const restarted = loadQueueStore(storage);
+  expect(matchesSavedQueues(restarted, storage)).toBe(true);
+  expect(queueForSession(restarted, SESSION_ID_2)[0].heldOnRestore).toBe(true);
+  const item = queueForSession(restarted, SESSION_ID)[0];
+  expect(item.heldOnRestore).toBeUndefined();
+  expect(item.text).toBe('Edited');
+  expect(canSteerQueued(item, owner)).toBe(false);
+  const live = resumeWithdrawn(first.store, target, [first.item]);
+  expect(canSteerQueued(queueForSession(live, SESSION_ID)[0], owner)).toBe(true);
 });
 
 it('never persists eligibility and refuses rewritten, malformed or unavailable saved data', () => {

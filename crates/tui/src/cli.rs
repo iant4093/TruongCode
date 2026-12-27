@@ -541,8 +541,8 @@ pub struct UndoArgs {
 /// `opencode-rs export [session | --pick] [-o <file>] [--include-recordings] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ExportArgs {
-    /// Session UUID to export. Defaults to the most recently updated active
-    /// top-level chat in the current workspace.
+    /// Session UUID to export. Without a picker or ID, use the most recently
+    /// updated active top-level chat in the current workspace.
     #[arg(conflicts_with = "session_flag")]
     pub session: Option<Uuid>,
     /// Explicit alternative to a positional session UUID.
@@ -1064,10 +1064,9 @@ pub async fn run(cli: Cli) -> i32 {
         };
         let explicit_log_only = matches!(
             &command,
-            Command::Stats(_) | Command::Sessions(_) | Command::Export(_)
+            Command::Run(_) | Command::Stats(_) | Command::Sessions(_) | Command::Export(_)
         ) || matches!(&command, Command::Review(args) if !matches!(args.source, CliReviewSource::Session))
-            || matches!(&command, Command::Session(args) if args.explicit_log_only())
-            || matches!(&command, Command::Run(args) if args.stdin);
+            || matches!(&command, Command::Session(args) if args.explicit_log_only());
         if !check_launch
             && !matches!(&command, Command::Run(args) if args.ephemeral)
             && !matches!(&command, Command::Session(args) if args.creates_session())
@@ -1230,15 +1229,6 @@ async fn run_command(
         if args.stdin {
             *stage = RunStage::Input;
             text = Some(stdin::read_prompt(text)?);
-            // An empty, invalid or interrupted pipe must not create an
-            // implicit log. Agent and title checks keep their own guards.
-            if log_level.is_none()
-                && !args.ephemeral
-                && args.agent.is_none()
-                && title_prompt.is_none()
-            {
-                logging::init(None);
-            }
         }
         if !args.context_files.is_empty() || !args.references.is_empty() {
             *stage = RunStage::Attachments;
@@ -1280,7 +1270,8 @@ async fn run_command(
             *stage = RunStage::Options;
             args.title = Some(run_title::derive(&paths, &prompt)?);
         }
-        if args.agent.is_none() {
+        // An explicit diagnostic level still applies to later startup errors.
+        if log_level.is_some() && args.agent.is_none() {
             logging::init(log_level);
         }
     }
@@ -1294,23 +1285,19 @@ async fn run_command(
         None
     } else {
         *stage = RunStage::Session;
-        // Resolve the session before starting MCP or creating a chat.
-        let repository = launch_repository(
-            &paths,
-            args.agent.is_some(),
-            args.session.is_some() || args.continue_session,
-        )?;
-        let existing = resolve_continued_session(
-            repository.as_ref(),
+        // A missing history is an empty lookup. Only the runtime may create
+        // one, after it has resolved the requested model. A new chat with an
+        // explicit agent still checks the agent before touching a store.
+        if args.agent.is_none() || args.session.is_some() || args.continue_session {
+            options.repository = SqliteRepository::open_existing(runtime::database_path(&paths))?;
+        }
+        resolve_continued_session(
+            options.repository.as_ref(),
             &workspace_key,
             args.session,
             args.continue_session,
             args.fork,
-        )?;
-        if let Some(repository) = repository {
-            options = options.with_repository(repository);
-        }
-        existing
+        )?
     };
 
     let permission_mode = if args.yes {
@@ -1350,19 +1337,29 @@ async fn run_command(
             Err(error) => return Err(error.into()),
         }
     }
-    if let Some(requested) = args.agent.as_deref() {
-        // Keep model selection errors ahead of agent errors, but do not
-        // resolve a key, build a provider or start MCP to validate a name.
+    // Check the selected route, including a configured default, before
+    // validating an agent or opening the implicit log. This needs no key.
+    let implicit_log = !args.ephemeral && log_level.is_none();
+    if implicit_log || args.agent.is_some() {
         match options.model.as_deref() {
             Some(id) => loaded.resolve_model(id)?,
             None => loaded.resolve_mode_model(mode)?,
         };
+    }
+    if let Some(requested) = args.agent.as_deref() {
         *stage = RunStage::Agent;
         primary_agent(loaded.custom_agents.values(), requested)?;
-        if !args.ephemeral {
+        if !args.ephemeral && log_level.is_some() {
             logging::init(log_level);
         }
+        if !args.ephemeral && existing.is_none() {
+            options.repository =
+                SqliteRepository::open_existing(runtime::database_path(&loaded.paths))?;
+        }
         *stage = RunStage::Model;
+    }
+    if implicit_log {
+        logging::init(None);
     }
     if args.ephemeral {
         let _ = writeln!(
@@ -1401,7 +1398,7 @@ enum Continuation {
     Empty,
 }
 
-// Only open a store before agent validation when one already exists
+// Interactive launches only open a store before agent validation when one exists
 // and a session must be resolved first. A valid launch without a
 // repository opens its persistent store during runtime construction.
 fn launch_repository(
@@ -3200,6 +3197,9 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
     let paths = runtime::config_paths(&workspace_root)?;
     let (repository, session) = if args.pick {
         let Some(chosen) = export_pick::choose(&paths, &workspace_key, &args)? else {
+            if !args.json {
+                let _ = writeln!(io::stderr().lock(), "Cancelled.");
+            }
             return Ok(130);
         };
         chosen

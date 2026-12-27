@@ -4,7 +4,7 @@
 // "Send next" action for queues held after a manual Stop (or restored after a
 // reload). Auto-drain after a naturally finished turn is orchestrated by App;
 // this component is presentation + local edit state only.
-import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent } from 'react';
 import {
   ChevronDown,
@@ -60,6 +60,7 @@ function reviewKeys(event: KeyboardEvent<HTMLLIElement>) {
 
 export interface QueuedFollowUpsProps {
   items: readonly QueuedPrompt[];
+  withSteers?: boolean;
   newThread?: boolean;
   /** A turn is running (the strip says it sends after this turn). */
   busy: boolean;
@@ -120,6 +121,7 @@ const QueueLabel = memo(function QueueLabel({ item }: { item: QueuedPrompt }) {
 
 export const QueuedFollowUps = memo(function QueuedFollowUps({
   items,
+  withSteers,
   newThread,
   busy,
   cancelling,
@@ -197,16 +199,25 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
 
   // Keep an active editor and its selection mounted when the window
   // changes size. Short windows disclose the list above the toolbar.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const query = window.matchMedia?.(COMPACT_QUEUE);
     if (!query) return;
+    const pane = withSteers ? rootRef.current?.closest<HTMLElement>('.workbench-shell') : null;
     const resize = () => {
-      setCompact(query.matches);
+      // The queue shares its height with pending steers. Window media
+      // queries alone miss zoom and a short transcript above the terminal.
+      setCompact(query.matches || !!pane?.clientHeight && pane.clientHeight < 520);
       setExpanded(!!rootRef.current?.querySelector('.followup-queue-list:focus-within'));
     };
+    resize();
+    const observer = pane && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resize) : null;
+    if (pane) observer?.observe(pane);
     query.addEventListener('change', resize);
-    return () => query.removeEventListener('change', resize);
-  }, []);
+    return () => {
+      query.removeEventListener('change', resize);
+      observer?.disconnect();
+    };
+  }, [withSteers]);
 
   useEffect(() => {
     if (!compact || !expanded || editingId !== null || reviewing) return;
@@ -345,7 +356,19 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   const editing = editingId !== null || reviewing || !!recovery;
   const visible = !compact || expanded || editing;
   const moveDisabled = locked || !!reorderLocked || !!review || editing || cancelling || !visible;
-  const drag = useQueueDrag(items, moveDisabled, onMove, onReorder);
+  const steerMove = useMemo(() => {
+    const target = steer?.target;
+    if (!target || !busy || cancelling || moveDisabled) return;
+    return {
+      canReview: (item: QueuedPrompt) => canSteerQueued(item, target.turn),
+      review(item: QueuedPrompt) {
+        if (!canSteerQueued(item, target.turn)) return;
+        restoreSteer.current = item;
+        steer.open(item);
+      },
+    };
+  }, [steer, busy, cancelling, moveDisabled]);
+  const drag = useQueueDrag(items, moveDisabled, onMove, onReorder, steerMove);
   const canSendNext = !busy && !cancelling && !locked && !editing;
   const sending = items.some(row => row.sending);
   const unconfirmed = items.some(row => row.delivery && !row.sending);
@@ -381,7 +404,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
       aria-label="Queued follow-ups"
       data-testid="followup-queue"
     >
-      <div className="followup-queue-head">
+      <div className="followup-queue-head" data-steer-drop={drag.steerDrop}>
+        {drag.steerDrop && <span className="queue-steer-drop" aria-hidden="true">Drop to review steering this turn</span>}
         {compact && (
           <button
             ref={toggleRef}

@@ -2978,17 +2978,22 @@ impl AppState {
                             }
                         }
                     }
-                    KeyCode::Char('n' | 'N') if press && key.modifiers == KeyModifiers::CONTROL => {
+                    KeyCode::Char('n' | 'N' | 'a' | 'A')
+                        if press && key.modifiers == KeyModifiers::CONTROL =>
+                    {
+                        let stage = matches!(key.code, KeyCode::Char('a' | 'A'));
+                        if stage
+                            && !matches!(&self.overlay, Overlay::Workspaces(menu) if menu.list == super::workspace::WorkspaceList::Worktrees && menu.projects.is_none())
+                        {
+                            return self.switch_session_scope();
+                        }
                         if let Overlay::Workspaces(menu) = &mut self.overlay {
                             if menu.filter_rejected {
                                 return Vec::new();
                             }
                             menu.invalidate();
                         }
-                        self.open_checkout();
-                    }
-                    KeyCode::Char('a' | 'A') if key.modifiers == KeyModifiers::CONTROL && press => {
-                        return self.switch_session_scope()
+                        self.open_checkout(stage);
                     }
                     KeyCode::Char('f' | 'F') if ctrl && press => {
                         return self.toggle_workspace_chats()

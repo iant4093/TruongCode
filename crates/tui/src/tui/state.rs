@@ -217,6 +217,8 @@ pub enum Effect {
     InspectToolOutput(Box<super::tool_output::Source>),
     /// Consume the visible summary command on the originating physical key.
     ToggleVisibleSummary,
+    /// Collapse the painted activity group through an explicit palette choice.
+    CollapseVisibleGroup,
     /// Toggle just the collapsed headings of a painted activity group.
     ToggleActivity(Box<super::tool_output::ActivityTarget>),
     /// Revalidate both sides before switching or closing an open session.
@@ -2678,9 +2680,11 @@ pub struct AppState {
     /// Selected tool-card ordinal, if any.
     pub selected_tool: Option<usize>,
     pub(super) output_target: Option<Box<super::tool_output::Source>>,
-    pub(super) summary_target: Option<Box<super::tool_output::PaletteSummary>>,
+    pub(super) transcript_palette: Option<Box<super::tool_output::PaletteTranscript>>,
     pub(super) activity_target: Option<Box<super::tool_output::ActivityTarget>>,
     pub(super) open_activity: Option<Box<super::tool_output::ActivityTarget>>,
+    /// Eligible for one layout pass only, after deliberately folding this group.
+    pub(super) collapsed_activity: Option<Box<super::tool_output::ActivityTarget>>,
     pub(super) tool_pointer: Option<Box<super::tool_output::Pointer>>,
     /// Active popup/overlay.
     pub overlay: Overlay,
@@ -3006,9 +3010,10 @@ impl AppState {
             interrupted_leader: None,
             selected_tool: None,
             output_target: None,
-            summary_target: None,
+            transcript_palette: None,
             activity_target: None,
             open_activity: None,
+            collapsed_activity: None,
             tool_pointer: None,
             overlay: Overlay::None,
             pending_permission: None,
@@ -3407,7 +3412,7 @@ impl AppState {
         self.first_live_tool = None;
         self.active_launches.clear();
         self.output_target = None;
-        self.summary_target = None;
+        self.transcript_palette = None;
         self.close_activity();
         self.tool_pointer = None;
         self.restored_rows.clear();

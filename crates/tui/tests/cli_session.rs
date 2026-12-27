@@ -929,6 +929,20 @@ fn opencode_import_moves_only_visible_text_into_explicit_directory() {
 }
 
 #[test]
+fn nested_session_export_help_distinguishes_interactive_and_detached_selection() {
+    let lab = Lab::new();
+    let help = lab.offline(&["session", "export", "--help"]);
+    assert!(help.status.success() && help.stderr.is_empty());
+    let text = String::from_utf8(help.stdout).unwrap();
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for phrase in ["stdin and stderr", "latest active chat", "--json", "--pick"] {
+        assert!(normalized.contains(phrase), "{normalized}");
+    }
+    assert!(!lab.paths.data_dir.exists());
+    assert!(!lab.root.path().join("state").exists());
+}
+
+#[test]
 fn export_picker_requires_a_terminal_and_rejects_explicit_ids_without_creating_state() {
     let lab = Lab::new();
     let db = database_path(&lab.paths);

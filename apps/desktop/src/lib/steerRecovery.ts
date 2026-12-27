@@ -63,10 +63,14 @@ export function pendingSteers(
   return duplicates.size ? entries.filter(({ withdrawal }) => !duplicates.has(withdrawal.id)) : entries;
 }
 
-export function canQueueWithdrawn(entry: SteerRecovery): boolean {
-  const { restore, delivery, status } = entry;
-  return status === 'withdrawn' && !!restore && !restore.quotes.length && !restore.pendingAttachments.length &&
+/** Eligibility to review a move. Only a confirmed withdrawal can be saved. */
+export function plainDirectSteer({ restore, delivery }: DirectSteer): boolean {
+  return !!restore && !restore.quotes.length && !restore.pendingAttachments.length &&
     restore.draft.trim() === delivery.prompt && plainSteerText(delivery.prompt);
+}
+
+export function canQueueWithdrawn(entry: SteerRecovery): boolean {
+  return entry.status === 'withdrawn' && plainDirectSteer(entry);
 }
 
 function sameChat(a: ActiveSteer, b: ActiveSteer) {

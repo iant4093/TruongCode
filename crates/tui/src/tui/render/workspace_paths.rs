@@ -187,7 +187,7 @@ pub(super) fn draw(
     } else if menu.projects.is_some() {
         "← or Esc returns to projects · Enter opens the selected checkout"
     } else if menu.list == WorkspaceList::Worktrees {
-        "Ctrl+N creates a worktree from the current project in an idle Build chat"
+        "Ctrl+A stage a worktree with a draft · Ctrl+N create now"
     } else {
         "Drafts and attachments stay with each project"
     };

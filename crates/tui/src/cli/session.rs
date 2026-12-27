@@ -40,6 +40,9 @@ struct ListArgs {
 pub struct SessionArgs {
     #[command(subcommand)]
     operation: Operation,
+    /// A reviewed wizard command keeps its original selection.
+    #[arg(skip)]
+    pub(super) wizard_reviewed: bool,
 }
 
 impl SessionArgs {
@@ -100,7 +103,14 @@ enum Operation {
         #[arg(long)]
         json: bool,
     },
-    /// Export a session as JSON to stdout or a file (same as `export`).
+    /// Export a chat as JSON to stdout or a file.
+    ///
+    /// Without an ID, choose a chat on interactive stdin and stderr. You can
+    /// redirect stdout. If stdin or stderr is redirected, the default is the
+    /// latest active chat in this workspace.
+    ///
+    /// --json and --wizard also default to the latest active chat. Use --pick
+    /// to choose interactively. Recording exports require an ID or --pick.
     Export(ExportArgs),
     /// Import a JSON export as a new local session (same as `import`).
     Import(ImportArgs),
@@ -163,7 +173,18 @@ pub(super) async fn command(args: SessionArgs) -> Result<i32, CliError> {
             return sessions_command(options, inventory).await;
         }
         Operation::Lineage { id, json } => return lineage_command(id, json),
-        Operation::Export(args) => return export_command(args).await,
+        Operation::Export(mut export) => {
+            if !args.wizard_reviewed
+                && !export.json
+                && !export.include_recordings
+                && export.session.is_none()
+                && export.session_flag.is_none()
+                && super::export_pick::interactive()
+            {
+                export.pick = true;
+            }
+            return export_command(export).await;
+        }
         Operation::Import(args) => return import_command(args).await,
         Operation::Archive(args) => return archive_command(args, true),
         Operation::Unarchive(args) => return archive_command(args, false),

@@ -37,6 +37,8 @@ export interface FollowUpStorage {
 
 /** One queued prompt (id is unique within its bucket). */
 export interface QueuedPrompt {
+  /** Resumes only after an explicit send, including across window reloads. */
+  heldOnRestore?: true;
   /** Older or unverified messages stay readable, but cannot run unattended. */
   target?: QueueTarget;
   /** Until acknowledged, the destination is only a label. Keeping it out
@@ -83,6 +85,7 @@ export type QueueEditFailure = 'local-command' | 'empty' | 'too-long' | 'missing
 export type ComposerSubmitAction = 'newline' | 'queue' | 'send' | 'steer' | 'ignore';
 
 export interface EnqueueOptions {
+  withdrawn?: true;
   /** Witnessed plain input from the displayed composer, never restored from storage. */
   typed?: true;
   target?: QueueTarget;
@@ -288,16 +291,17 @@ function cleanItem(value: unknown, seen: Set<string>, bucket: string): QueuedPro
       ? Math.trunc(value.createdAt)
       : 0;
   const overrides = cleanCommandOverrides(value.overrides);
+  const hold = value.heldOnRestore === true ? { heldOnRestore: true as const } : {};
   if (unconfirmed) {
     const delivery = isRecord(value.delivery) ? value.delivery : {};
     const attempt = typeof delivery.attempt === 'string' && /^[0-9a-f]{32}$/.test(delivery.attempt)
       ? delivery.attempt : 'unconfirmed';
     const destination = cleanTarget(delivery.destination, bucket);
-    return { id: rawId, text: rawText, createdAt, ...(overrides ? { overrides } : {}),
+    return { id: rawId, text: rawText, createdAt, ...hold, ...(overrides ? { overrides } : {}),
       delivery: { attempt, ...(destination ? { destination } : {}) } };
   }
   const target = cleanTarget(value.target, bucket);
-  return { id: rawId, text: rawText, createdAt, ...(overrides ? { overrides } : {}), ...(target ? { target } : {}) };
+  return { id: rawId, text: rawText, createdAt, ...hold, ...(overrides ? { overrides } : {}), ...(target ? { target } : {}) };
 }
 
 function cleanItems(source: unknown, bucket: string): QueuedPrompt[] {
@@ -364,19 +368,24 @@ export function matchesSavedQueues(store: QueueStore, storage: FollowUpStorage |
   catch { return false; }
 }
 
+/** Check before a withdrawal too. Empty queue storage may not exist yet. */
+export function canAppendSavedQueue(current: QueueStore, storage: FollowUpStorage | null = defaultStorage()): boolean {
+  if (!storage) return false;
+  try {
+    const saved = storage.getItem(FOLLOWUPS_STORAGE_KEY);
+    return saved === null ? Object.keys(current).length === 0 : saved === queueWire(current);
+  } catch {
+    return false;
+  }
+}
+
 /** Explicitly adding a withdrawn message must never evict a different
  * queue or overwrite an unseen change. Both stores exclude the new draft. */
 export function saveQueueAppend(
   current: QueueStore, next: QueueStore, storage: FollowUpStorage | null = defaultStorage(),
 ): boolean {
   if (!storage || current === next || Object.keys(current).some((key) => !Object.hasOwn(next, key))) return false;
-  try {
-    const saved = storage.getItem(FOLLOWUPS_STORAGE_KEY);
-    if (saved === null ? Object.keys(current).length > 0 : saved !== queueWire(current)) return false;
-    return saveQueueStore(next, storage) && matchesSavedQueues(next, storage);
-  } catch {
-    return false;
-  }
+  return canAppendSavedQueue(current, storage) && saveQueueStore(next, storage) && matchesSavedQueues(next, storage);
 }
 
 /** Remove / Undo never overwrite another window's saved chat queues. */
@@ -488,6 +497,7 @@ export function enqueuePrompt(
   const overrides = cleanCommandOverrides(options.overrides);
   const target = cleanTarget(options.target, key);
   const item: QueuedPrompt = {
+    ...(options.withdrawn && target?.kind === 'chat' ? { heldOnRestore: true as const } : {}),
     ...(target ? { target } : {}),
     id: uniqueQueueId(current, now, options.id),
     text,
@@ -509,6 +519,27 @@ export function enqueuePrompt(
   if (options.typed && !options.quotes?.length && options.overrides == null) witnessTypedPrompt(item);
   const items = options.position === 'first' ? [item, ...current] : [...current, item];
   return { ok: true, store: setBucket(store, key, items), item };
+}
+
+/** Scope release to the immutable rows seen on manual submission. A later
+ * edit, replacement, different destination or new withdrawal keeps its hold.
+ * A restored prompt never acquires eligibility for steering a live turn. */
+export function resumeWithdrawn(
+  store: QueueStore, target: QueueTarget, reviewed: readonly QueuedPrompt[],
+): QueueStore {
+  if (target.kind !== 'chat') return store;
+  const key = queueStorageKey(target.sessionId);
+  const rows = store[key];
+  if (!rows?.some(item => item.heldOnRestore)) return store;
+  let changed = false;
+  const next = rows.map(item => {
+    if (!item.heldOnRestore || item.delivery || !reviewed.includes(item) || !sameQueueTarget(item.target, target)) return item;
+    const { heldOnRestore, ...resumed } = item;
+    if (sameTypedPrompt(item)) witnessTypedPrompt(resumed);
+    changed = true;
+    return resumed;
+  });
+  return changed ? { ...store, [key]: next } : store;
 }
 
 /** Remove one prompt from a session's queue (missing id is a no-op). */

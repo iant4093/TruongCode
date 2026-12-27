@@ -1301,7 +1301,7 @@ impl Host {
             })
             || self.state.awaiting_question_frame()
             || self.state.awaiting_tool_frame()
-            || self.state.awaiting_summary_choice()
+            || self.state.awaiting_transcript_choice()
             || self.state.tab_pointer.awaiting_scroll()
             || self.state.tab_pointer.awaiting_control()
             || (pointer_list
@@ -1844,9 +1844,9 @@ impl Host {
                             if self.state.lookup_screen.is_some(){
                                 self.state.check_lookup_screen(terminal.size()?);
                             }
-                            if let Some(target)=self.state.summary_target.as_ref(){
+                            if let Some(target)=self.state.transcript_palette.as_ref(){
                                 if target.screen!=terminal.size()? {
-                                    self.state.summary_target=None;
+                                    self.state.transcript_palette=None;
                                 }
                             }
                             if let Some(receipt)=self.state.tab_mention.as_ref() {
@@ -2471,7 +2471,7 @@ impl Host {
     }
 
     fn toggle_visible_summary(&mut self) {
-        let Some(target) = self.state.summary_target.take() else {
+        let Some(target) = self.state.transcript_palette.take() else {
             return;
         };
         if !self.owns_tool_output() {
@@ -2487,6 +2487,21 @@ impl Host {
         }) {
             self.state.push_notice(NoticeKind::Warning, error);
         }
+    }
+
+    fn collapse_visible_group(&mut self) {
+        let Some(group) = self
+            .state
+            .transcript_palette
+            .take()
+            .and_then(|target| target.collapse(&self.state, &self.checkout_owner))
+        else {
+            return;
+        };
+        // A modal clears pointer targets. Restore only the verified, open
+        // heading and use the ordinary host ownership and toggle checks.
+        self.state.activity_target = Some(Box::new(group.clone()));
+        self.toggle_activity(group);
     }
 
     fn inspect_tool_output(&mut self, source: super::tool_output::Source) {
@@ -2726,7 +2741,7 @@ impl Host {
             Event::Resize(_, _) | Event::FocusLost | Event::FocusGained | Event::Paste(_)
         ) || matches!(&event,Event::Mouse(mouse) if mouse.kind != crossterm::event::MouseEventKind::Moved)
         {
-            self.state.summary_target = None;
+            self.state.transcript_palette = None;
         }
         if matches!(&event, Event::Mouse(mouse) if self.state.tab_pointer.covers_preview(*mouse)) {
             self.state.tab_pointer.leave();
@@ -3266,11 +3281,11 @@ impl Host {
                 let palette = matches!(self.state.overlay, Overlay::Palette(_));
                 if !palette && key.kind != crossterm::event::KeyEventKind::Release {
                     if direct_key && super::palette::shortcut(key) {
-                        if let Some(target) = &mut self.state.summary_target {
+                        if let Some(target) = &mut self.state.transcript_palette {
                             target.owner = Arc::downgrade(&self.checkout_owner);
                         }
                     } else {
-                        self.state.summary_target = None;
+                        self.state.transcript_palette = None;
                     }
                 }
                 let effects = self
@@ -3328,7 +3343,7 @@ impl Host {
                         Effect::ReviewInterruption(session) if direct_key => {
                             self.review_interruption(session);
                         }
-                        Effect::ToggleVisibleSummary
+                        Effect::ToggleVisibleSummary | Effect::CollapseVisibleGroup
                             if palette
                                 && local
                                 && !selected
@@ -3337,7 +3352,11 @@ impl Host {
                                 && key.code == crossterm::event::KeyCode::Enter
                                 && key.modifiers.is_empty() =>
                         {
-                            self.toggle_visible_summary()
+                            if matches!(effect, Effect::CollapseVisibleGroup) {
+                                self.collapse_visible_group()
+                            } else {
+                                self.toggle_visible_summary()
+                            }
                         }
                         Effect::ReviewAttachment(session) if direct_key => {
                             Box::pin(self.review_attachment(session)).await;
@@ -4138,6 +4157,7 @@ impl Host {
             // Only handle_terminal_event carries proof of a physical key.
             Effect::AsideAnswer(_)
             | Effect::ToggleVisibleSummary
+            | Effect::CollapseVisibleGroup
             | Effect::CopyDirectory(_)
             | Effect::ReviewAttachment(_)
             | Effect::PendingSteer(_)

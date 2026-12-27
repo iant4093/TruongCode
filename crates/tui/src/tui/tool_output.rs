@@ -276,22 +276,29 @@ impl Summary {
     }
 }
 
-/// Only the invoking transcript can supply this target. The palette does not
-/// look at newly exposed rows behind it or keep a copy of the summary.
-pub(super) struct PaletteSummary {
-    source: Summary,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TranscriptCommand {
+    Summary,
+    CollapseGroup,
+}
+
+/// Only the invoking transcript can supply these targets. Never adopt newly
+/// exposed rows behind the palette or keep a copy of a summary or result.
+pub(super) struct PaletteTranscript {
+    summary: Option<Summary>,
+    group: Option<ActivityTarget>,
     pub(super) screen: Size,
-    pub(super) reviewed: bool,
+    pub(super) reviewed: Option<TranscriptCommand>,
     pub(super) owner: Weak<()>,
 }
 
-impl fmt::Debug for PaletteSummary {
+impl fmt::Debug for PaletteTranscript {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PaletteSummary").finish_non_exhaustive()
+        f.debug_struct("PaletteTranscript").finish_non_exhaustive()
     }
 }
 
-impl PaletteSummary {
+impl PaletteTranscript {
     fn eligible(state: &AppState) -> bool {
         state.tab_idle()
             && state.worker_parent.is_none()
@@ -313,24 +320,60 @@ impl PaletteSummary {
     pub(super) fn painted(
         state: &AppState,
         screen: Size,
-        entry: usize,
-        fold: bool,
+        summary: Option<(usize, bool)>,
     ) -> Option<Box<Self>> {
         if !state.overlay.is_none() || !Self::eligible(state) {
             return None;
         }
+        let summary = summary.and_then(|(entry, fold)| Summary::capture(state, entry, fold));
+        let group = state
+            .activity_target
+            .as_deref()
+            .filter(|target| target.screen == screen && target.can_collapse(state))
+            .cloned();
+        if summary.is_none() && group.is_none() {
+            return None;
+        }
         Some(Box::new(Self {
-            source: Summary::capture(state, entry, fold)?,
+            summary,
+            group,
             screen,
-            reviewed: false,
+            reviewed: None,
             owner: Weak::new(),
         }))
     }
 
     pub(super) fn current(&self, state: &AppState) -> bool {
         Self::eligible(state)
-            && Summary::capture(state, self.source.entry, self.source.fold).as_ref()
-                == Some(&self.source)
+            && self.summary.as_ref().is_none_or(|source| {
+                Summary::capture(state, source.entry, source.fold).as_ref() == Some(source)
+            })
+            && self
+                .group
+                .as_ref()
+                .is_none_or(|group| group.can_collapse(state))
+    }
+
+    pub(super) fn offers(&self, command: TranscriptCommand, state: &AppState) -> bool {
+        let present = match command {
+            TranscriptCommand::Summary => self.summary.is_some(),
+            TranscriptCommand::CollapseGroup => self.group.is_some(),
+        };
+        present && self.current(state)
+    }
+
+    fn approved(&self, command: TranscriptCommand, state: &AppState, owner: &Arc<()>) -> bool {
+        self.reviewed == Some(command)
+            && self.owner.ptr_eq(&Arc::downgrade(owner))
+            && state.overlay.is_none()
+            && self.offers(command, state)
+    }
+
+    pub(super) fn collapse(self, state: &AppState, owner: &Arc<()>) -> Option<ActivityTarget> {
+        if !self.approved(TranscriptCommand::CollapseGroup, state, owner) {
+            return None;
+        }
+        self.group
     }
 
     pub(super) fn disclose(
@@ -339,14 +382,11 @@ impl PaletteSummary {
         owner: &Arc<()>,
         check: impl FnOnce() -> Result<Guard, &'static str>,
     ) -> Result<(), &'static str> {
-        if !self.reviewed
-            || !self.owner.ptr_eq(&Arc::downgrade(owner))
-            || !state.overlay.is_none()
-            || !self.current(state)
-        {
-            return Err("Reopen the command palette from the visible summary.");
+        const STALE: &str = "Reopen the command palette from the visible summary.";
+        if !self.approved(TranscriptCommand::Summary, state, owner) {
+            return Err(STALE);
         }
-        self.source.disclose(state, check)
+        self.summary.ok_or(STALE)?.disclose(state, check)
     }
 }
 
@@ -463,7 +503,29 @@ impl ActivityTarget {
     }
 
     fn fresh(&self, state: &AppState) -> bool {
-        state.overlay.is_none() && !state.selection.active()
+        state.overlay.is_none() && self.unchanged(state)
+    }
+
+    fn can_collapse(&self, state: &AppState) -> bool {
+        self.opened
+            && self.line.cells.y == self.line.content.y
+            && state.transcript_width == usize::from(self.line.content.width)
+            && state.viewport_rows == usize::from(self.line.content.height)
+            && self.unchanged(state)
+            && state.open_activity.as_ref().is_some_and(|open| {
+                open.covers(
+                    state,
+                    self.screen,
+                    self.line.content,
+                    self.line.entry,
+                    self.line.ordinal,
+                    self.line.end,
+                )
+            })
+    }
+
+    fn unchanged(&self, state: &AppState) -> bool {
+        !state.selection.active()
             && Self::capture(state,self.screen,self.line).as_ref()==Some(self)
             && state.activity_group(self.line.entry,self.line.ordinal).is_some_and(|group|group.end==self.line.end)
             // A previously separate leading card could have finished after
@@ -499,7 +561,22 @@ impl ActivityTarget {
         })
     }
 
-    pub(super) fn toggle(self, state: &mut AppState) -> bool {
+    pub(super) fn resume_after_collapse(
+        &self,
+        state: &AppState,
+        screen: Size,
+        content: Rect,
+    ) -> bool {
+        self.screen == screen
+            && self.line.content == content
+            && state.pending_jump.is_none()
+            && state.navigation_cursor.is_none()
+            && state.find_focus.is_none()
+            && state.offers_latest()
+            && self.fresh(state)
+    }
+
+    pub(super) fn toggle(mut self, state: &mut AppState) -> bool {
         if state.activity_target.take().as_deref() != Some(&self) || !self.fresh(state) {
             return false;
         }
@@ -516,7 +593,17 @@ impl ActivityTarget {
         state.follow_latest = false;
         state.tool_pointer = None;
         state.output_target = None;
-        state.open_activity = (!self.opened).then(|| Box::new(self));
+        if self.opened {
+            // Only the next measured frame knows whether all the remaining
+            // content fits. Bind the decision to this exact folded anchor.
+            self.opened = false;
+            self.viewport = (state.viewport_entry, state.viewport_line, state.scroll_back);
+            state.open_activity = None;
+            state.collapsed_activity = Some(Box::new(self));
+        } else {
+            state.open_activity = Some(Box::new(self));
+            state.collapsed_activity = None;
+        }
         true
     }
 }
@@ -525,6 +612,7 @@ impl AppState {
     pub(super) fn close_activity(&mut self) {
         self.activity_target = None;
         self.open_activity = None;
+        self.collapsed_activity = None;
     }
 
     pub(super) fn request_activity(&mut self) -> Vec<Effect> {

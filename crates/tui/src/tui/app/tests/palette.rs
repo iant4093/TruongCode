@@ -20,19 +20,19 @@ async fn search(host: &mut Host, query: &str) {
 
 const SUMMARY_ACTION: &str = "Toggle compaction summary";
 
-async fn summary_key(host: &mut Host, code: KeyCode) {
+async fn transcript_key(host: &mut Host, code: KeyCode) {
     host.handle_terminal_event(Event::Key(KeyEvent::from(code)))
         .await;
 }
 
-pub(super) async fn search_summary(host: &mut Host, query: &str) {
+pub(super) async fn search_transcript(host: &mut Host, query: &str) {
     host.handle_terminal_event(Event::Key(KeyEvent::new(
         KeyCode::Char('p'),
         KeyModifiers::CONTROL,
     )))
     .await;
     for c in query.chars() {
-        summary_key(host, KeyCode::Char(c)).await;
+        transcript_key(host, KeyCode::Char(c)).await;
     }
     assert_eq!(menu(host).query, query);
 }
@@ -64,7 +64,7 @@ async fn summary_palette_requires_one_active_heading_and_a_new_selected_frame() 
         ] {
             let screen = fork_picker::draw(&mut host, 112, 44);
             assert!(screen.contains("context compacted"));
-            search_summary(&mut host, query).await;
+            search_transcript(&mut host, query).await;
             let row = menu(&host).rows.first().expect("summary command");
             assert_eq!(row.title, SUMMARY_ACTION);
             assert!(row.command.is_empty());
@@ -74,11 +74,11 @@ async fn summary_palette_requires_one_active_heading_and_a_new_selected_frame() 
             );
             // Typeahead cannot disclose an unseen tail or consume a draft.
             let previous = host.state.folded_summaries.clone();
-            summary_key(&mut host, KeyCode::Enter).await;
+            transcript_key(&mut host, KeyCode::Enter).await;
             assert_eq!(host.state.folded_summaries, previous);
             assert!(matches!(host.state.overlay, Overlay::Palette(_)));
             assert!(fork_picker::draw(&mut host, 112, 44).contains(SUMMARY_ACTION));
-            summary_key(&mut host, KeyCode::Enter).await;
+            transcript_key(&mut host, KeyCode::Enter).await;
             assert!(host.state.overlay.is_none());
             assert_eq!(host.state.summary_folded(index), !opening);
             assert_eq!(host.state.navigation_cursor, Some(index));
@@ -147,7 +147,7 @@ async fn summary_palette_omits_incomplete_ambiguous_and_lookalike_rows() {
             let width = if case == "clipped" { 16 } else { 108 };
             fork_picker::draw(&mut host, width, 34);
         }
-        search_summary(&mut host, "session.compaction.toggle").await;
+        search_transcript(&mut host, "session.compaction.toggle").await;
         assert!(
             menu(&host)
                 .rows

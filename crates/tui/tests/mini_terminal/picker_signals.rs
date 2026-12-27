@@ -49,6 +49,21 @@ fn restored(term: &Pty) {
 }
 
 #[test]
+fn redirected_session_export_signal_has_no_output_or_cancellation_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    seed(&paths);
+    let mut term = launch(root.path(), &paths, &["session", "export"], true, false);
+    term.wait("ORIGINAL_CHOICE");
+    assert_ne!(flags(&term.slave), term.initial);
+    signal_owned_terminal(&mut term, libc::SIGTERM);
+    assert!(finish_export(&mut term, 143).is_empty());
+    restored(&term);
+    assert!(!Pty::primary(&term.bytes).contains("Cancelled"));
+    assert!(!root.path().join("state").exists());
+}
+
+#[test]
 fn redirected_export_signal_restores_before_exit_even_during_an_incomplete_paste() {
     let root = tempfile::tempdir().unwrap();
     let paths = export_workspace(root.path());

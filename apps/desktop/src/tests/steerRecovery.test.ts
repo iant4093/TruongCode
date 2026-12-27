@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { canQueueWithdrawn, DirectSteers, pendingSteers, steerChatDisplayed, steerText } from '../lib/steerRecovery';
+import { canQueueWithdrawn, DirectSteers, pendingSteers, plainDirectSteer, steerChatDisplayed, steerText } from '../lib/steerRecovery';
 import { stateFromSnapshot } from '../lib/workbench';
 import { activeSteer } from '../lib/steering';
 import {
@@ -21,6 +21,12 @@ it('withholds conflicting receipt actions and restricts queue reuse to the witne
   const manager = new DirectSteers();
   expect(manager.reserve(target)).toBe(true);
   const entry = manager.start(target, basic.draft, basic)!;
+  expect(plainDirectSteer(entry)).toBe(true);
+  expect(plainDirectSteer({ ...entry, restore: undefined })).toBe(false);
+  expect(plainDirectSteer({ ...entry, restore: { ...basic, draft: 'Different' } })).toBe(false);
+  expect(plainDirectSteer({ ...entry, restore: { ...basic, quotes: [
+    { id: 'quote', text: basic.draft, role: 'assistant', turnId: 'turn', messageId: null },
+  ] } })).toBe(false);
   entry.delivery.admitted(run);
   expect(pendingSteers(manager.pending, [])).toMatchObject([{ entry, kind: 'direct', withdrawal: { id: run } }]);
   expect(manager.reserve(target)).toBe(true);
@@ -37,6 +43,7 @@ it('withholds conflicting receipt actions and restricts queue reuse to the witne
     const local = new DirectSteers();
     local.reserve(target);
     local.retain(local.start(target, text, { ...basic, draft: text })!, 'withdrawn');
+    expect(plainDirectSteer(local.recovery[0])).toBe(false);
     expect(canQueueWithdrawn(local.recovery[0])).toBe(false);
   }
 });

@@ -80,7 +80,7 @@ pub(super) fn draw(
     state: &AppState,
     menu: &Palette,
     theme: &Theme,
-) -> bool {
+) -> Option<crate::tui::tool_output::TranscriptCommand> {
     let rect = layout(area);
     let count = menu.rows.len();
     let plus = if menu.limited { "+" } else { "" };
@@ -94,7 +94,7 @@ pub(super) fn draw(
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
     if inner.width == 0 || inner.height == 0 {
-        return false;
+        return None;
     }
     let width = usize::from(inner.width);
     let mut lines = vec![if menu.invalid {
@@ -114,7 +114,7 @@ pub(super) fn draw(
         ));
     }
     let page = page(area);
-    let mut summary_visible = false;
+    let mut visible_command = None;
     let start = visible_window(menu.selected, count, page);
     for (index, row) in menu.rows.iter().enumerate().skip(start).take(page) {
         let selected = index == menu.selected;
@@ -146,13 +146,12 @@ pub(super) fn draw(
         let space = width.saturating_sub(prefix_width + Span::raw(&tail).width() + 1);
         let title = truncate_display(&row.title, space);
         if selected
-            && row.is_summary()
             && !disabled
             && !menu.invalid
             && title == row.title
             && lines.len() < usize::from(inner.height)
         {
-            summary_visible = true;
+            visible_command = row.transcript_command();
         }
         let padding = space.saturating_sub(Span::raw(&title).width());
         lines.push(Line::from(vec![
@@ -191,5 +190,5 @@ pub(super) fn draw(
         );
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
-    summary_visible
+    visible_command
 }

@@ -107,6 +107,10 @@ pub(super) fn latest(
     Ok((repository, selected.clone()))
 }
 
+pub(super) fn interactive() -> bool {
+    io::stdin().is_terminal() && io::stderr().is_terminal()
+}
+
 pub(super) fn choose(
     paths: &ConfigPaths,
     workspace: &str,
@@ -115,7 +119,7 @@ pub(super) fn choose(
     if args.session.is_some() || args.session_flag.is_some() {
         return Err(CliError::Message("Use --pick without a session ID.".into()));
     }
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+    if !interactive() {
         return Err(CliError::Message(
             "--pick needs interactive stdin and stderr. Pass a session ID to export in a script."
                 .into(),

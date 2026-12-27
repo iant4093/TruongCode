@@ -17,6 +17,7 @@ use super::{
     queue::QueueAction,
     state::{AppState, Effect, NoticeKind, Overlay, RelativeSession, TabAction},
     terminal_commands::{Control, Request as TerminalRequest},
+    tool_output::TranscriptCommand,
     workspace::WorkspaceList,
 };
 
@@ -46,7 +47,7 @@ enum Action {
     StashPrompt,
     RestorePrompt,
     Output,
-    Summary,
+    Transcript(TranscriptCommand),
     Motion(TranscriptMotion),
     Previous,
     Next,
@@ -66,8 +67,11 @@ pub(super) struct Row {
 }
 
 impl Row {
-    pub(super) fn is_summary(&self) -> bool {
-        self.action == Action::Summary
+    pub(super) fn transcript_command(&self) -> Option<TranscriptCommand> {
+        match self.action {
+            Action::Transcript(command) => Some(command),
+            _ => None,
+        }
     }
 
     fn new(action: Action, title: &str, group: &'static str, key: &'static str) -> Self {
@@ -176,7 +180,7 @@ impl Row {
     }
 
     pub(super) fn shortcut_hint(&self, state: &AppState) -> std::borrow::Cow<'static, str> {
-        if self.is_summary() {
+        if self.transcript_command().is_some() {
             return state.fold_key(self.key);
         }
         let id = match self.action {
@@ -284,7 +288,8 @@ impl Row {
         }
         // Palette search terms are not slash commands.
         let aliases: &[&str] = match self.action {
-            Action::Summary => &["session.compaction.toggle"],
+            Action::Transcript(TranscriptCommand::Summary) => &["session.compaction.toggle"],
+            Action::Transcript(TranscriptCommand::CollapseGroup) => &["session.group.collapse"],
             Action::Native(Workers) => &["view subagents"],
             Action::ClearPrompt => &["prompt.clear", "input_clear", "clear input"],
             Action::CycleVariant => &["variant cycle", "cycle variant", "variant.cycle"],
@@ -349,8 +354,15 @@ impl Row {
         if self.action == Action::Output && !state.can_inspect_output() {
             return Some("Select a visible, completed tool first.");
         }
-        if self.is_summary() && summary_changed(state) {
-            return Some("Reopen the palette from the visible summary.");
+        if let Some(command) = self.transcript_command() {
+            if !state.offers_transcript_command(command) {
+                return Some(match command {
+                    TranscriptCommand::Summary => "Reopen the palette from the visible summary.",
+                    TranscriptCommand::CollapseGroup => {
+                        "Reopen the palette from the visible group."
+                    }
+                });
+            }
         }
         if self.action == Action::Native(Update) && !state.allow_approvals() {
             return Some(super::app::update::IDLE);
@@ -511,7 +523,8 @@ impl Row {
             Action::UndoTurn => "Tab previews a saved prompt. U reviews undo of the prompt and all later changes.",
             Action::RedoTurn(_) => "Review the last undone turn before restoring its chat and file changes.",
             Action::Output => "Page through the visible tool result. Press / to find text.",
-            Action::Summary => "Expand or fold the compaction summary on this screen.",
+            Action::Transcript(TranscriptCommand::Summary) => "Expand or fold the compaction summary on this screen.",
+            Action::Transcript(TranscriptCommand::CollapseGroup) => "Fold the open tool group at the top of the transcript.",
             Action::StashPrompt => "Keep this prompt and staged files in memory for this workspace.",
             Action::ClearPrompt => "Move the entire draft and staged files to memory. Restore from stashed drafts.",
             Action::RestorePrompt => "Move the latest stash to the empty composer for editing.",
@@ -635,18 +648,25 @@ pub(super) fn unsafe_character(c: char) -> bool {
         || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
 }
 
-fn summary_changed(state: &AppState) -> bool {
-    state
-        .summary_target
-        .as_ref()
-        .is_none_or(|target| !target.current(state))
-}
-
 impl AppState {
-    pub(super) fn awaiting_summary_choice(&self) -> bool {
-        matches!(&self.overlay,Overlay::Palette(menu)
-            if menu.rows.get(menu.selected).is_some_and(Row::is_summary)
-                && self.summary_target.as_ref().is_some_and(|target| !target.reviewed))
+    fn offers_transcript_command(&self, command: TranscriptCommand) -> bool {
+        self.transcript_palette
+            .as_ref()
+            .is_some_and(|target| target.offers(command, self))
+    }
+
+    pub(super) fn awaiting_transcript_choice(&self) -> bool {
+        let Overlay::Palette(menu) = &self.overlay else {
+            return false;
+        };
+        menu.rows
+            .get(menu.selected)
+            .and_then(Row::transcript_command)
+            .is_some_and(|command| {
+                self.transcript_palette
+                    .as_ref()
+                    .is_some_and(|target| target.reviewed != Some(command))
+            })
     }
 
     fn clear_blocked(&self) -> Option<&'static str> {
@@ -744,8 +764,8 @@ impl AppState {
     }
 
     fn filter_palette(&mut self) {
-        if let Some(target) = &mut self.summary_target {
-            target.reviewed = false;
+        if let Some(target) = &mut self.transcript_palette {
+            target.reviewed = None;
         }
         let Overlay::Palette(menu) = &mut self.overlay else {
             return;
@@ -964,13 +984,21 @@ impl AppState {
                 "Ctrl+X O",
             ));
         }
-        if !summary_changed(self) {
-            add(Row::new(
-                Action::Summary,
+        for (command, title, key) in [
+            (
+                TranscriptCommand::Summary,
                 "Toggle compaction summary",
-                "Session",
                 "Ctrl+X C",
-            ));
+            ),
+            (
+                TranscriptCommand::CollapseGroup,
+                "Collapse group",
+                "Ctrl+X K",
+            ),
+        ] {
+            if self.offers_transcript_command(command) {
+                add(Row::new(Action::Transcript(command), title, "Session", key));
+            }
         }
         for (action, title, key) in [
             (
@@ -1132,8 +1160,8 @@ impl AppState {
             || !key.modifiers.is_empty()
             || key.code != KeyCode::Enter
         {
-            if let Some(target) = &mut self.summary_target {
-                target.reviewed = false;
+            if let Some(target) = &mut self.transcript_palette {
+                target.reviewed = None;
             }
         }
         let Overlay::Palette(menu) = &mut self.overlay else {
@@ -1319,12 +1347,11 @@ impl AppState {
         if menu.invalid || row.blocked(self).is_some() {
             return Vec::new();
         }
-        if row.is_summary()
-            && !self
-                .summary_target
+        if row.transcript_command().is_some_and(|command| {
+            self.transcript_palette
                 .as_ref()
-                .is_some_and(|target| target.reviewed)
-        {
+                .is_none_or(|target| target.reviewed != Some(command))
+        }) {
             return Vec::new();
         }
         if matches!(
@@ -1426,7 +1453,12 @@ impl AppState {
             Action::RestorePrompt => self.restore_stash(0),
             Action::Stash => self.open_stash(),
             Action::Output => return self.request_tool_output(),
-            Action::Summary => return vec![Effect::ToggleVisibleSummary],
+            Action::Transcript(TranscriptCommand::Summary) => {
+                return vec![Effect::ToggleVisibleSummary]
+            }
+            Action::Transcript(TranscriptCommand::CollapseGroup) => {
+                return vec![Effect::CollapseVisibleGroup]
+            }
             Action::Motion(motion) => motion.apply(self),
             Action::Previous | Action::Next => self.adjacent_prompt(row.action == Action::Next),
             Action::Unread => {

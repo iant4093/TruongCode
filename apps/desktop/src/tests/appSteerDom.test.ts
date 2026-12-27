@@ -436,6 +436,208 @@ function stallWithdrawal() {
   return (ack: unknown) => act(async () => finish(ack));
 }
 
+const grip = () => get('.steer-queue-grip');
+const saveMove = () => get('.steer-move-review button:last-child');
+const moveKey = (key: string, init: KeyboardEventInit = {}) => act(async () => {
+  document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }));
+});
+
+async function prepareMove(text: string) {
+  await steer(text);
+  await edit('A newer draft');
+  await openPending();
+  grip().focus();
+  await moveKey(' ');
+  await moveKey('Home');
+  await moveKey('ArrowDown');
+  await moveKey('Enter');
+  expect(get('.steer-move-review').textContent).toContain('paused queue');
+  expect(document.activeElement).toBe(get('.steer-move-review [tabindex]'));
+  expect(bridge.withdraw).not.toHaveBeenCalled();
+}
+
+it('puts a live steer between the exact saved neighbors only after review and confirmed withdrawal', async () => {
+  await mount();
+  await take('First');
+  await take('Last');
+  const before = queued();
+  await prepareMove('Inspect ☃\n  cleanup');
+  expect((get('.steer-move-review select') as HTMLSelectElement).value).toBe('1');
+  await moveKey('Enter', { repeat: true });
+  expect(bridge.withdraw).not.toHaveBeenCalled();
+  const finish = stallWithdrawal();
+  const button = saveMove();
+  await act(async () => { button.focus(); button.click(); button.click(); });
+  expect(bridge.withdraw).toHaveBeenCalledExactlyOnceWith(receipt);
+  expect(queued()).toEqual(before);
+  await finish(true);
+  expect(queued()).toEqual([before[0], expect.objectContaining({ text: 'Inspect ☃\n  cleanup' }), before[1]]);
+  expect(review()).toBeNull();
+  expect(field().value).toBe('A newer draft');
+  expect(get('.pending-steers')).toBeNull();
+  await finishRun();
+  expect(get('.followup-queue-note').textContent).toContain('paused');
+  expect(sends().map(([name]) => name)).toEqual(['steer_active_turn']);
+});
+
+it.each(['queued', 'direct'])('holds through a reload, resumes via explicit %s send, and stays resumed across restart', async kind => {
+  await mount();
+  await take('First');
+  await prepareMove('Second');
+  await click(saveMove());
+  expect(queued()[1].heldOnRestore).toBe(true);
+  const raw = localStorage.getItem(FOLLOWUPS_STORAGE_KEY);
+  for (let i = 0; i < 2; i++) {
+    await act(async () => root.render(null));
+    await mount();
+    expect(get('.followup-queue-count').textContent).toContain('Paused');
+    expect(choose(1)).toBeNull();
+    await finishRun();
+    expect(localStorage.getItem(FOLLOWUPS_STORAGE_KEY)).toBe(raw);
+    expect(get('.followup-queue-count').textContent).toContain('Paused');
+    expect(sends()).toHaveLength(1);
+  }
+  if (kind === 'queued') await click(get('.followup-queue-send-next'));
+  else {
+    await edit('Manual resume');
+    await submit();
+  }
+  expect(sends().map(([name]) => name)).toEqual(['steer_active_turn', 'send_prompt']);
+  expect(queued().at(-1)?.text).toBe('Second');
+  expect(queued().some(row => row.heldOnRestore)).toBe(false);
+  await act(async () => root.render(null));
+  await mount(idle());
+  expect(get('.followup-queue-count').textContent).toContain('Queued');
+  expect(queued().at(-1)?.text).toBe('Second');
+  expect(sends()).toHaveLength(2);
+});
+
+it('does not release later withdrawals when an explicit send fails', async () => {
+  await mount();
+  await take('First');
+  await prepareMove('Second');
+  await click(saveMove());
+  await finishRun();
+  bridge.run.mockRejectedValueOnce(new Error('offline'));
+  await click(get('.followup-queue-send-next'));
+  expect(queued().map(item => item.text)).toEqual(['First', 'Second']);
+  expect(queued()[1].heldOnRestore).toBe(true);
+  await act(async () => root.render(null));
+  await mount(idle());
+  expect(get('.followup-queue-count').textContent).toContain('Paused');
+});
+
+it('cancels both pending gestures and review without withdrawing, sending or writing an empty bucket', async () => {
+  await mount();
+  await prepareMove('Keep pending');
+  await moveKey('Escape');
+  expect(document.activeElement).toBe(grip());
+  for (const init of [{ repeat: true }, { isComposing: true }, { shiftKey: true }]) await moveKey('Enter', init);
+  expect(grip().getAttribute('aria-pressed')).toBe('false');
+  await moveKey('Enter');
+  await moveKey('Escape');
+  expect(grip().getAttribute('aria-pressed')).toBe('false');
+  await moveKey('Enter');
+  await act(async () => { window.dispatchEvent(new Event('blur')); });
+  expect(grip().getAttribute('aria-pressed')).toBe('false');
+  expect(bridge.withdraw).not.toHaveBeenCalled();
+  expect(queued()).toEqual([]);
+  expect(field().value).toBe('A newer draft');
+  expect(sends()).toHaveLength(1);
+});
+
+it.each(['denied', 'injected', 'stale', 'competing save', 'storage event', 'blur', 'changed', 'no storage', 'finished', 'permission'])(
+  'preserves the pending text and competing queue when a move is %s', async kind => {
+    await mount();
+    await take('First');
+    const before = queued();
+    await prepareMove('Pending text');
+    const finish = stallWithdrawal();
+    if (kind === 'stale') localStorage.setItem(FOLLOWUPS_STORAGE_KEY, 'unreviewed');
+    await click(saveMove());
+    if (kind === 'stale') {
+      expect(bridge.withdraw).not.toHaveBeenCalled();
+      expect(localStorage.getItem(FOLLOWUPS_STORAGE_KEY)).toBe('unreviewed');
+      expect(get('.pending-steer pre').textContent).toBe('Pending text');
+      return;
+    }
+    if (kind === 'injected') await inject('Pending text');
+    if (kind === 'storage event') await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key: FOLLOWUPS_STORAGE_KEY }));
+    });
+    if (kind === 'blur') await act(async () => {
+      window.dispatchEvent(new Event('blur'));
+      window.dispatchEvent(new Event('focus'));
+    });
+    if (kind === 'changed') await take('Keep this too');
+    if (kind === 'finished') await finishRun();
+    if (kind === 'permission') await emit({ type: 'permission_requested', request: {
+      id: 'permission', action: 'read', target: 'Read project', session_id: SESSION_ID,
+    } });
+    if (kind === 'competing save') {
+      const saved = localStorage.getItem(FOLLOWUPS_STORAGE_KEY)!;
+      localStorage.setItem(FOLLOWUPS_STORAGE_KEY, saved.replace('First', 'Elsewhere'));
+    }
+    if (kind === 'no storage') vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw Error('Denied'); });
+    await finish(kind !== 'denied');
+    expect(bridge.withdraw).toHaveBeenCalledExactlyOnceWith(receipt);
+    if (kind === 'changed') expect(queued().map(item => item.text)).toEqual(['First', 'Keep this too']);
+    else if (kind === 'competing save') expect(queued()[0].text).toBe('Elsewhere');
+    else expect(queued()).toEqual(before);
+    if (kind === 'denied') expect(get('.pending-steer pre').textContent).toBe('Pending text');
+    else if (kind === 'injected') expect(review()).toBeNull();
+    else expect(get('.steer-recovery pre').textContent).toBe('Pending text');
+    expect(sends()).toHaveLength(1);
+  });
+
+it('does not restore queue consent on a round trip to another tab before acknowledgment', async () => {
+  const other = session({ id: SESSION_ID_2, title: 'Another chat' });
+  const sessions = [session(), other];
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    openTabs: [{ id: 'First', sessionId: SESSION_ID }, { id: 'Second', sessionId: SESSION_ID_2 }],
+    activeTabId: 'First',
+  }));
+  await mount(busy({ sessions }));
+  await take('Wait here');
+  const before = queued();
+  await prepareMove('Remain private');
+  const finish = stallWithdrawal();
+  await click(saveMove());
+  displayed = busy({ sessions, session: other, messages: [], steer_turn_id: null });
+  await click(get('[role=tab][data-tab-id="Second"]'));
+  expect(get('.pending-steers')).toBeNull();
+  displayed = busy({ sessions });
+  await click(get('[role=tab][data-tab-id="First"]'));
+  await finish(true);
+  expect(queued()).toEqual(before);
+  expect(get('.steer-recovery pre').textContent).toBe('Remain private');
+  expect(queueForSession(loadQueueStore(), SESSION_ID_2)).toEqual([]);
+  expect(sends()).toHaveLength(1);
+});
+
+it.each([1, 3])('reviews only the lifted queued item with %i queued, even on repeated keys', async count => {
+  await mount();
+  for (let i = 0; i < count; i++) await take('Queued ' + i);
+  const before = queued();
+  await edit('Newer draft');
+  const anchor = get('[data-queue-index="' + (count - 1) + '"] [data-queue-handle]');
+  anchor.focus();
+  await moveKey('Enter');
+  await moveKey('Home');
+  await moveKey('ArrowUp');
+  expect(get('[data-steer-drop="selected"]')).not.toBeNull();
+  await moveKey('Enter', { repeat: true });
+  expect(confirm()).toBeNull();
+  await moveKey(' ');
+  expect(document.activeElement).toBe(get('.followup-steer-preview'));
+  expect(document.activeElement?.textContent).toBe('Queued ' + (count - 1));
+  expect(queued()).toEqual(before);
+  await moveKey('Escape');
+  expect(field().value).toBe('Newer draft');
+  expect(sends()).toEqual([]);
+  expect(bridge.withdraw).not.toHaveBeenCalled();
+});
+
 it('withdraws one admitted direct steer, keeps its original text and never overwrites a later draft', async () => {
   await mount();
   const text = '  stop here\n  another line  ';
@@ -493,6 +695,7 @@ it('moves a confirmed withdrawal only by explicit choice to the unchanged, pause
   const add = addWithdrawn()!;
   await act(async () => { add.click(); add.click(); });
   expect(queued().map((item) => item.text)).toEqual(['Remains first', 'Move me']);
+  expect(queued()[1].heldOnRestore).toBe(true);
   expect(review()).toBeNull();
   expect(field().value).toBe('Keep editing');
   await finishRun();
@@ -630,6 +833,7 @@ it('keeps withdrawn expanded command text in memory only', async () => {
   await mount();
   await steer('/inspect once');
   await openPending();
+  expect(grip()).toBeNull();
   await click(withdrawal());
   expect(restoreSteer()).toBeNull();
   expect(addWithdrawn()).toBeUndefined();

@@ -802,7 +802,53 @@ impl Host {
         if same {
             build = build.with_snapshot_manager(self.runtime.snapshot_manager.clone());
         }
-        let mut runtime = Runtime::build(build).await.map_err(|_| CONFIG)?;
+        let mut runtime = if checkout.is_some()
+            && !same
+            && chat.is_none()
+            && saved.is_none()
+            && build.model.is_none()
+        {
+            // The current chat may be configured only by an uncommitted
+            // opencode.toml. Use the reviewed fallback exclusively for a
+            // pinned checkout with *no* preference. An invalid destination
+            // choice, changed model or different endpoint is still an error.
+            build.workspace_root =
+                canonicalize_workspace(&build.workspace_root).map_err(|_| STALE)?;
+            if !current() || build.workspace_root != target.path {
+                return Err(STALE);
+            }
+            let loaded =
+                opencode_integrations::config::ConfigLoader::new(build.paths.take().ok_or(CONFIG)?)
+                    .load()
+                    .map_err(|_| CONFIG)?;
+            if loaded.config.model_id_for_mode(build.mode).is_none() {
+                let id = &self.runtime.model.id;
+                let source = self.runtime.loaded.resolve_model(id).map_err(|_| CONFIG)?;
+                let destination = loaded.resolve_model(id).map_err(|_| CONFIG)?;
+                if destination.model != &self.runtime.model
+                    || source.provider != destination.provider
+                    || loaded.catalog.models.iter().filter(|m| m.id == *id).count() != 1
+                    || loaded
+                        .catalog
+                        .providers
+                        .iter()
+                        .filter(|p| p.id == destination.provider.id)
+                        .count()
+                        != 1
+                {
+                    return Err(CONFIG);
+                }
+                build.model = Some(id.clone());
+                options.model = Some(id.clone());
+            }
+            if !current() {
+                return Err(STALE);
+            }
+            Box::pin(Runtime::build_loaded(build, loaded)).await
+        } else {
+            Runtime::build(build).await
+        }
+        .map_err(|_| CONFIG)?;
         let mcp = runtime.mcp.clone();
         let lsp = runtime.lsp.clone();
         // Keep independent transport handles until Host::open succeeds. Every

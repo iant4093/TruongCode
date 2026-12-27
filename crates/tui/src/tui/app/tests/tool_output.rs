@@ -2002,6 +2002,451 @@ mod pointer {
     }
 
     #[tokio::test]
+    async fn sticky_activity_only_exposes_visible_headers_and_their_real_ordinals() {
+        let endpoint = MockAnthropic::start().await;
+        for mini in [false, true] {
+            let fixture = TuiFixture::new(&endpoint.base_url);
+            let mut host = test_host(&fixture).await;
+            if mini {
+                host.state.mini_replay = Some(100);
+            }
+            let size = (90, 18);
+            for i in 0..36 {
+                grouped(&host, "read", &format!("path-{i:02}.rs"));
+            }
+            host.load_session(host.session_id).await;
+            host.state.composer.set_text("keep unsent");
+            let header = paint(&mut host, size, "▸ Explored")[0];
+            click(&mut host, header).await;
+            assert_eq!(paint(&mut host, size, "▾ Explored"), [header]);
+            assert_eq!(paint(&mut host, size, "path-00.rs")[0].1, header.1 + 1);
+            host.state.scroll_down(6);
+            assert_eq!(paint(&mut host, size, "▾ Explored"), [header]);
+            assert!(paint(&mut host, size, "path-05.rs").is_empty());
+            assert_eq!(paint(&mut host, size, "path-06.rs")[0].1, header.1 + 1);
+            assert!(paint(&mut host, size, "HIDDEN_OUTPUT").is_empty());
+
+            // A press from another scroll position cannot follow the pinned arrow.
+            mouse(&mut host, DOWN, header).await;
+            host.state.scroll_down(1);
+            assert_eq!(paint(&mut host, size, "▾ Explored"), [header]);
+            mouse(&mut host, UP, header).await;
+            assert_eq!(paint(&mut host, size, "▾ Explored"), [header]);
+            assert_eq!(paint(&mut host, size, "path-07.rs")[0].1, header.1 + 1);
+
+            click(&mut host, header).await;
+            assert_eq!(paint(&mut host, size, "▸ Explored"), [header]);
+            assert!((0..36).all(|i| !expanded(&host, i)));
+            assert!(paint(&mut host, size, "HIDDEN_OUTPUT").is_empty());
+
+            shortcut(&mut host, size).await;
+            paint(&mut host, size, "▾ Explored");
+            host.state.follow_latest();
+            assert_eq!(paint(&mut host, size, "▾ Explored"), [header]);
+            assert_eq!(paint(&mut host, size, "path-35.rs").len(), 1);
+            shortcut(&mut host, size).await;
+            assert_eq!(paint(&mut host, size, "▸ Explored"), [header]);
+            click(&mut host, header).await;
+            paint(&mut host, size, "▾ Explored");
+            host.state.scroll_down(6);
+            let first = paint(&mut host, size, "▸ ✓ read")[0];
+            assert_eq!(first, (header.0, header.1 + 1));
+            click(&mut host, first).await;
+            assert!((0..36).all(|i| expanded(&host, i) == (i == 6)));
+            assert_eq!(paint(&mut host, size, "HIDDEN_OUTPUT_path-06.rs").len(), 1);
+            assert_eq!(paint(&mut host, size, "HIDDEN_OUTPUT").len(), 1);
+            assert_eq!(host.state.composer.text(), "keep unsent");
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn sticky_activity_never_masks_the_final_card_or_survives_an_invalidated_frame() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        let size = (90, 18);
+        for i in 0..16 {
+            grouped(&host, "read", &format!("step-{i:02}.rs"));
+        }
+        host.runtime
+            .repository
+            .append_message(&Message::text(
+                host.session_id,
+                Role::Assistant,
+                lines(),
+                opencode_core::now_millis(),
+            ))
+            .unwrap();
+        host.load_session(host.session_id).await;
+        host.state.scroll_up(1000);
+        let header = paint(&mut host, size, "▸ Explored")[0];
+        click(&mut host, header).await;
+        paint(&mut host, size, "▾ Explored");
+        host.state.scroll_down(15);
+        assert_eq!(paint(&mut host, size, "▾ Explored"), [header]);
+        assert_eq!(paint(&mut host, size, "step-15.rs")[0].1, header.1 + 1);
+        host.state.scroll_down(1);
+        assert!(paint(&mut host, size, "▾ Explored").is_empty());
+        assert_eq!(paint(&mut host, size, "step-15.rs")[0].1, header.1);
+        assert!(host.state.activity_target.is_none());
+        host.state.scroll_down(1);
+        assert!(paint(&mut host, size, "step-").is_empty());
+        assert!(host.state.activity_target.is_none());
+        host.state.scroll_up(3);
+        assert_eq!(paint(&mut host, size, "▾ Explored"), [header]);
+        mouse(&mut host, DOWN, header).await;
+        assert!(paint(&mut host, (89, 18), "▾ Explored").is_empty());
+        mouse(&mut host, UP, header).await;
+        assert!(host.state.open_activity.is_none());
+        assert!(paint(&mut host, size, "HIDDEN_OUTPUT").is_empty());
+        assert!((0..16).all(|i| !expanded(&host, i)));
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn activity_palette_collapses_the_top_group_only_after_painting_its_command() {
+        const TITLE: &str = "Collapse group";
+        let provider = MockAnthropic::start().await;
+        for mini in [false, true] {
+            let fixture = TuiFixture::new(&provider.base_url);
+            let mut host = test_host(&fixture).await;
+            let size = (110, 29);
+            host.state.mini_replay = mini.then_some(100);
+            host.state.view.mouse_capture = false;
+            for i in 0..32 {
+                grouped(&host, "read", &format!("file-{i:02}.rs"));
+            }
+            host.load_session(host.session_id).await;
+            host.state.composer.set_text("draft λ");
+            let cursor = host.state.composer.cursor();
+            let header = paint(&mut host, size, "▸ Explored")[0];
+            shortcut(&mut host, size).await;
+            assert_eq!(paint(&mut host, size, "▾ Explored"), [header]);
+            if mini {
+                host.state.scroll_down(3);
+                assert_eq!(paint(&mut host, size, "file-03.rs")[0].1, header.1 + 1);
+            }
+            host.state.keymap = serde_json::from_str(if mini {
+                r#"{"leader":"none"}"#
+            } else {
+                r#"{"leader":"f11"}"#
+            })
+            .unwrap();
+            assert_eq!(paint(&mut host, size, "▾ Explored"), [header]);
+            assert!(host.state.tool_pointer.is_none());
+            let query = if mini {
+                "session.group.collapse"
+            } else {
+                "collapse group"
+            };
+            super::super::palette::search_transcript(&mut host, query).await;
+            let Overlay::Palette(menu) = &host.state.overlay else {
+                panic!("palette")
+            };
+            let selected = &menu.rows[menu.selected];
+            assert_eq!(selected.title, TITLE);
+            assert_eq!(
+                selected.shortcut_hint(&host.state),
+                if mini { "" } else { "F11 K" }
+            );
+            key(&mut host, KeyCode::Enter).await;
+            assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+            assert!(host.state.open_activity.is_some());
+            assert_eq!(paint(&mut host, size, TITLE).len(), 1);
+            key(&mut host, KeyCode::Enter).await;
+            assert!(host.state.overlay.is_none() && host.state.open_activity.is_none());
+            assert_eq!(paint(&mut host, size, "▸ Explored"), [header]);
+            assert!(paint(&mut host, size, "file-").is_empty());
+            assert!(paint(&mut host, size, "HIDDEN_OUTPUT").is_empty());
+            assert_eq!(host.state.composer.text(), "draft λ");
+            assert_eq!(host.state.composer.cursor(), cursor);
+            super::super::palette::search_transcript(&mut host, "session.group.collapse").await;
+            assert!(paint(&mut host, size, TITLE).is_empty());
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn activity_palette_rejects_stale_or_obscured_choices_and_never_reuses_a_summary_review()
+    {
+        const ACTION: &str = "session.group.collapse";
+        let provider = MockAnthropic::start().await;
+        for cause in [
+            "lower",
+            "unpainted",
+            "clipped",
+            "owner",
+            "heading",
+            "viewport",
+            "width",
+            "rows",
+            "workspace",
+            "epoch",
+            "repeat",
+            "synthetic",
+            "paste",
+            "choice",
+            "resize",
+            "worker",
+        ] {
+            let fixture = TuiFixture::new(&provider.base_url);
+            let mut host = test_host(&fixture).await;
+            let size = (if cause == "clipped" { 20 } else { 100 }, 34);
+            if cause == "lower" {
+                append(&host, "bash", "HIDDEN_OUTPUT".into(), false);
+            }
+            grouped(&host, "read", "one.rs");
+            grouped(&host, "read", "two.rs");
+            host.load_session(host.session_id).await;
+            host.state.composer.set_text("draft");
+            let view = host.state.view;
+            let header = paint(&mut host, size, "▸ Explored")[0];
+            click(&mut host, header).await;
+            assert!(host.state.open_activity.is_some(), "{cause}");
+            if cause != "unpainted" {
+                assert_eq!(paint(&mut host, size, "▾ Explored"), [header], "{cause}");
+            }
+            super::super::palette::search_transcript(&mut host, ACTION).await;
+            let Overlay::Palette(menu) = &host.state.overlay else {
+                panic!("palette")
+            };
+            let offered = menu.rows.iter().any(|row| row.title == "Collapse group");
+            if matches!(cause, "lower" | "unpainted") {
+                assert!(!offered, "{cause}");
+                continue;
+            }
+            assert!(offered, "{cause}");
+            let visible = paint(&mut host, size, "Collapse group");
+            assert_eq!(visible.is_empty(), cause == "clipped", "{cause}");
+            match cause {
+                "owner" => host.checkout_owner = Arc::new(()),
+                "epoch" => host.state.transcript_epoch += 1,
+                "viewport" => host.state.scroll_up(2),
+                "width" => host.state.transcript_width -= 1,
+                "rows" => host.state.viewport_rows -= 1,
+                "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+                "workspace" => host.state.workspace_root.push("different"),
+                "heading" => {
+                    let TranscriptEntry::Tool(card) = &mut host.state.transcript[0] else {
+                        panic!("card")
+                    };
+                    card.argument_label = "changed.rs".into();
+                }
+                "choice" => {
+                    host.state.transcript_palette.as_mut().unwrap().reviewed =
+                        Some(crate::tui::tool_output::TranscriptCommand::Summary)
+                }
+                "paste" => {
+                    host.handle_terminal_event(Event::Paste(" ".into())).await;
+                }
+                "resize" => {
+                    paint(&mut host, (85, 30), "Collapse");
+                    paint(&mut host, size, "Collapse");
+                }
+                _ => {}
+            }
+            match cause {
+                "synthetic" => host_key_plain(&mut host, KeyCode::Enter).await,
+                "repeat" => {
+                    let mut enter = KeyEvent::from(KeyCode::Enter);
+                    enter.kind = crossterm::event::KeyEventKind::Repeat;
+                    host.handle_terminal_event(Event::Key(enter)).await;
+                }
+                _ => key(&mut host, KeyCode::Enter).await,
+            }
+            if cause == "resize" {
+                assert!(host.state.open_activity.is_none());
+                assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+            } else {
+                assert!(host.state.open_activity.is_some(), "{cause}");
+            }
+            assert!(!expanded(&host, 0) && !expanded(&host, 1), "{cause}");
+            assert_eq!(host.state.view, view);
+            assert_eq!(host.state.composer.text(), "draft");
+            assert!(paint(&mut host, size, "HIDDEN_OUTPUT").is_empty());
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn collapsed_activity_that_fits_immediately_follows_new_replies_even_with_keep() {
+        let provider = MockAnthropic::start().await;
+        let size = (100, 20);
+        for mini in [false, true] {
+            let fixture = TuiFixture::new(&provider.base_url);
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini.then_some(100);
+            host.state.view.keep_position = true;
+            host.runtime
+                .repository
+                .append_message(&Message::text(
+                    host.session_id,
+                    Role::User,
+                    "check the sources",
+                    opencode_core::now_millis(),
+                ))
+                .unwrap();
+            for i in 0..32 {
+                grouped(&host, "read", &format!("task-{i:02}.rs"));
+            }
+            host.runtime
+                .repository
+                .append_message(&Message::text(
+                    host.session_id,
+                    Role::Assistant,
+                    "Tall answer",
+                    opencode_core::now_millis(),
+                ))
+                .unwrap();
+            host.load_session(host.session_id).await;
+            host.state.composer.set_text("draft retained");
+            let header = paint(&mut host, size, "▸ Explored")[0];
+            click(&mut host, header).await;
+            let expanded = fork_picker::draw(&mut host, size.0, size.1);
+            assert!(expanded.contains("▾ Explored") && !expanded.contains("Tall answer"));
+            assert!(!host.state.follow_latest && host.state.scroll_back > 0);
+            if mini {
+                host.state.scroll_down(8);
+            }
+            let active = paint(&mut host, size, "▾ Explored")[0];
+            click(&mut host, active).await;
+            let closed = fork_picker::draw(&mut host, size.0, size.1);
+            for shown in [
+                "▸ Explored",
+                "check the sources",
+                "Tall answer",
+                "draft retained",
+            ] {
+                assert!(closed.contains(shown), "{shown}: {closed}");
+            }
+            for hidden in ["scrolled", "Jump to latest", "HIDDEN_OUTPUT", "task-"] {
+                assert!(!closed.contains(hidden), "{hidden}: {closed}");
+            }
+            assert!(host.state.follow_latest && host.state.scroll_back == 0);
+            assert!(host.state.latest_pointer.is_none() && host.state.view.keep_position);
+            host.state.on_submission();
+            host.state.transcript.push(TranscriptEntry::Assistant {
+                message_id: Uuid::new_v4(),
+                text: lines(),
+            });
+            assert!(host.state.follow_latest);
+            assert_eq!(paint(&mut host, size, "LAST_DIAGNOSTIC").len(), 1);
+            assert_eq!(host.state.composer.text(), "draft retained");
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn collapsed_activity_preserves_deliberate_positions_and_declines_stale_frames() {
+        let provider = MockAnthropic::start().await;
+        for cause in [
+            "overflow",
+            "scroll",
+            "jump",
+            "find",
+            "select",
+            "reflowed selection",
+            "changed",
+            "other area",
+        ] {
+            let fixture = TuiFixture::new(&provider.base_url);
+            let mut host = test_host(&fixture).await;
+            let size = (100, 20);
+            host.state.view.keep_position = true;
+            host.runtime
+                .repository
+                .append_message(&Message::text(
+                    host.session_id,
+                    Role::User,
+                    "remember the start",
+                    opencode_core::now_millis(),
+                ))
+                .unwrap();
+            grouped(&host, "read", "a.rs");
+            grouped(&host, "read", "b.rs");
+            // An answer below the group changes the selection map when it
+            // moves on collapse. Also exercise an unchanged map (no answer).
+            if cause != "select" {
+                let body = if cause == "overflow" {
+                    lines()
+                } else {
+                    "nearby answer".into()
+                };
+                host.runtime
+                    .repository
+                    .append_message(&Message::text(
+                        host.session_id,
+                        Role::Assistant,
+                        body,
+                        opencode_core::now_millis(),
+                    ))
+                    .unwrap();
+            }
+            host.load_session(host.session_id).await;
+            host.state.scroll_up(1000);
+            let header = paint(&mut host, size, "▸ Explored")[0];
+            click(&mut host, header).await;
+            assert_eq!(paint(&mut host, size, "▾ Explored"), [header]);
+            let text = paint(&mut host, size, "remember the start")[0];
+            click(&mut host, header).await;
+            assert!(host.state.collapsed_activity.is_some());
+            match cause {
+                "scroll" => host.state.scroll_up(1),
+                "jump" => host.state.jump_to_entry(3),
+                "find" => {
+                    host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+                    host_type(&mut host, "nearby").await;
+                    assert!(crate::tui::find::active(&host.state));
+                }
+                "select" | "reflowed selection" => {
+                    mouse(&mut host, DOWN, text).await;
+                    mouse(
+                        &mut host,
+                        MouseEventKind::Drag(MouseButton::Left),
+                        (text.0 + 5, text.1),
+                    )
+                    .await;
+                    assert!(host.state.selection.active());
+                }
+                "changed" => host.state.transcript_epoch += 1,
+                _ => {}
+            }
+            let width = if cause == "other area" { 99 } else { size.0 };
+            let page = fork_picker::draw(&mut host, width, size.1);
+            assert!(host.state.collapsed_activity.is_none());
+            assert!(!host.state.follow_latest, "{cause}");
+            match cause {
+                "overflow" => {
+                    assert!(page.contains("Jump to latest"));
+                    assert!(host.state.scroll_back > 0);
+                    host.state.on_submission();
+                    assert!(!host.state.follow_latest);
+                }
+                "jump" => {
+                    assert_eq!(host.state.navigation_cursor, Some(3));
+                    assert!(!page.contains("remember the start"));
+                }
+                "find" => {
+                    key(&mut host, KeyCode::Esc).await;
+                }
+                "select" => assert!(host.state.selection.active()),
+                "reflowed selection" => assert!(!host.state.selection.active()),
+                _ => {}
+            }
+            assert!(paint(&mut host, size, "HIDDEN_OUTPUT").is_empty());
+            assert!(!host.state.follow_latest, "{cause}");
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
     async fn grouped_tool_disclosure_opens_only_the_requested_headers_and_can_close_by_keyboard() {
         let endpoint = MockAnthropic::start().await;
         for mini in [false, true] {
@@ -2539,7 +2984,7 @@ mod pointer {
             host.state.transcript.push(summary(tail));
             let size = (105, 41);
             assert_eq!(paint(&mut host, size, "context compacted").len(), 1);
-            super::super::palette::search_summary(&mut host, "session.compaction.toggle").await;
+            super::super::palette::search_transcript(&mut host, "session.compaction.toggle").await;
             assert_eq!(
                 paint(&mut host, size, "Toggle compaction summary").len(),
                 1,

@@ -11038,6 +11038,208 @@ fn terminal_recording_export_picker_only_publishes_confirmed_bytes_to_a_new_file
 }
 
 #[test]
+fn terminal_session_export_selects_on_stderr_and_keeps_direct_exports_deterministic() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let project = &paths.workspace_root;
+    let bare = &["session", "export"];
+    let mut empty = launch_export(root.path(), project, bare);
+    assert!(finish_export(&mut empty, 1).is_empty());
+    assert!(Pty::primary(&empty.bytes).contains("No active chats"));
+    assert!(!database_path(&paths).exists());
+    assert!(!root.path().join("state").exists());
+
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let workspace = normalize_path(project);
+    let seed = |title: &str| {
+        db.create_session(&NewSession::new(&workspace, "test").with_title(title))
+            .unwrap()
+    };
+    let chosen = seed("Review the parser");
+    db.append_message(&Message::text(
+        chosen.id,
+        Role::User,
+        "PICKED_MESSAGE",
+        chosen.created_at,
+    ))
+    .unwrap();
+    let newer = seed("Recent choice");
+    db.append_message(&Message::text(
+        newer.id,
+        Role::User,
+        "RECENT_MESSAGE",
+        newer.created_at + 1000,
+    ))
+    .unwrap();
+    let before = db.list_sessions().unwrap();
+    let bytes = |id| {
+        let row = db.get_session(id).unwrap().unwrap();
+        opencode_tui::cli::transfer::export_session_json(&db, &row)
+            .unwrap()
+            .into_bytes()
+    };
+    let mut term = launch_export(root.path(), project, bare);
+    term.wait("Export session");
+    term.wait("Enter Export");
+    term.wait("\x1b[?25h");
+    term.send(b"\x1b[B");
+    term.wait("\x1b[?25h");
+    term.send(b"\x1b[200~parser\x1b[201~");
+    term.wait("parser");
+    term.wait("\x1b[?25h");
+    term.send(b"\r");
+    assert_eq!(finish_export(&mut term, 0), bytes(chosen.id));
+    let shown = String::from_utf8_lossy(&term.bytes);
+    assert!(!shown.contains("PICKED_MESSAGE") && !shown.contains("RECENT_MESSAGE"));
+    assert!(Pty::primary(&term.bytes).trim().is_empty());
+
+    let id = chosen.id.to_string();
+    for (args, picked) in [
+        (&["export"][..], newer.id),
+        (&["session", "export", "--json"], newer.id),
+        (&["session", "export", &id], chosen.id),
+        (&["session", "export", "-s", &id], chosen.id),
+    ] {
+        let mut direct = launch_export(root.path(), project, args);
+        assert_eq!(finish_export(&mut direct, 0), bytes(picked));
+        assert!(direct.bytes.is_empty());
+    }
+    let mut pipe_in = Pty::attach_input(
+        export_command(root.path(), project, bare),
+        true,
+        geometry(30, 96),
+        true,
+    );
+    assert_eq!(finish_export(&mut pipe_in, 0), bytes(newer.id));
+    assert!(pipe_in.bytes.is_empty());
+    // Reuse the now-idle input terminal, keeping the same bounded wait
+    // and child cleanup if an unexpected picker blocks on the keyboard.
+    term.child = export_command(root.path(), project, bare)
+        .stdin(term.slave.try_clone().unwrap())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert_eq!(finish_export(&mut term, 0), bytes(newer.id));
+    let mut errors = Vec::new();
+    term.child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut errors)
+        .unwrap();
+    assert!(errors.is_empty());
+    assert_eq!(db.list_sessions().unwrap(), before);
+
+    let mut stale = launch_export(
+        root.path(),
+        project,
+        &["session", "export", "-o", "pending.json"],
+    );
+    stale.wait(&newer.id.to_string());
+    stale.wait("Enter Export");
+    stale.wait("\x1b[?25h");
+    assert!(!project.join("pending.json").exists());
+    db.update_session_title(newer.id, "Replaced choice")
+        .unwrap();
+    stale.send(b"\r");
+    assert!(finish_export(&mut stale, 1).is_empty());
+    assert!(Pty::primary(&stale.bytes).contains("workspace changed"));
+    assert!(!project.join("pending.json").exists());
+    assert!(!root.path().join("state").exists());
+}
+
+#[test]
+fn terminal_session_export_cancels_cleanly_and_never_expands_recording_consent() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let project = &paths.workspace_root;
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    db.create_session(
+        &NewSession::new(normalize_path(project), "test").with_title(format!("Private {KEY}")),
+    )
+    .unwrap();
+    for (flags, keys, expected) in [
+        (&[][..], &b"\x1b"[..], "Cancelled."),
+        (&[], &b"\x03"[..], "Cancelled."),
+        (&["--pick", "--json"], &b"\x1b"[..], ""),
+    ] {
+        let args = [&["session", "export"][..], flags].concat();
+        let mut term = launch_export(root.path(), project, &args);
+        term.wait("(private title)");
+        term.wait("Esc Cancel");
+        term.wait("\x1b[?25h");
+        term.send(keys);
+        assert!(finish_export(&mut term, 130).is_empty());
+        assert_eq!(Pty::primary(&term.bytes).trim(), expected);
+        assert!(!String::from_utf8_lossy(&term.bytes).contains(KEY));
+    }
+    let mut visible = Pty::attach(
+        export_command(root.path(), project, &["session", "export"]),
+        false,
+    );
+    visible.wait("(private title)");
+    visible.wait("Enter Export");
+    visible.wait("\x1b[?25h");
+    visible.send(b"\r");
+    wait_for_export_exit(&mut visible, 1);
+    assert!(Pty::primary(&visible.bytes).contains("Private title"));
+    assert!(!String::from_utf8_lossy(&visible.bytes).contains(KEY));
+
+    let mut recording = launch_export(
+        root.path(),
+        project,
+        &[
+            "session",
+            "export",
+            "--include-recordings",
+            "-o",
+            "never.json",
+        ],
+    );
+    assert!(finish_export(&mut recording, 1).is_empty());
+    assert!(Pty::primary(&recording.bytes).contains("session ID or --pick"));
+    assert!(!project.join("never.json").exists());
+    assert!(!root.path().join("state").exists());
+}
+
+#[test]
+fn terminal_session_export_wizard_keeps_only_the_reviewed_picker_choice() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let project = &paths.workspace_root;
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let selected = db
+        .create_session(
+            &NewSession::new(normalize_path(project), "test").with_title("Reviewed launch"),
+        )
+        .unwrap();
+    let expected = opencode_tui::cli::transfer::export_session_json(&db, &selected).unwrap();
+    for pick in [false, true] {
+        let mut args = vec!["session", "export", "--wizard"];
+        if pick {
+            args.push("--pick");
+        }
+        let mut term = launch_export(root.path(), project, &args);
+        term.wait("F10 Review");
+        term.send(b"\x1b[21~");
+        term.wait("Run this command");
+        term.send(b"y");
+        if pick {
+            term.wait("Enter Export");
+            term.wait("\x1b[?25h");
+            term.send(b"\r");
+        }
+        assert_eq!(finish_export(&mut term, 0), expected.as_bytes());
+        let shown = String::from_utf8_lossy(&term.bytes);
+        assert_eq!(shown.matches(ENTER).count(), if pick { 2 } else { 1 });
+        assert_eq!(shown.contains("Enter Export"), pick);
+        assert!(Pty::primary(&term.bytes).trim().is_empty());
+    }
+    assert!(!root.path().join("state").exists());
+}
+
+#[test]
 fn terminal_export_picker_filters_private_rows_and_keeps_json_on_its_own_pipe() {
     for sanitize in [false, true] {
         let root = tempfile::tempdir().unwrap();

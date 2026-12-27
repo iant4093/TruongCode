@@ -156,6 +156,141 @@ fn screen() -> WorkbenchScreen {
 }
 
 #[test]
+fn sticky_activity_keeps_the_only_collapse_control_above_scrolled_cards() {
+    inspect_activity(|term, _, x, y| {
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+    });
+}
+
+#[test]
+fn activity_palette_collapses_the_pinned_group_by_command_id() {
+    inspect_activity(|term, screen, _, _| {
+        term.send(b"\x10session.group.collapse");
+        screen.wait(
+            term,
+            &["Collapse group", "session.group.collapse▌", "Ctrl+X K"],
+        );
+        term.send(b"\r");
+    });
+}
+
+#[test]
+fn collapsed_activity_dismisses_the_scroll_cue_on_the_first_folded_frame() {
+    inspect_activity(|term, screen, _, _| {
+        let page = screen.parser.screen().contents();
+        assert!(
+            page.contains("Jump to latest") || page.contains("Latest ↓"),
+            "{page}"
+        );
+        term.send(b"\x18k");
+    });
+}
+
+fn inspect_activity(collapse: impl Fn(&mut Pty, &mut WorkbenchScreen, usize, usize)) {
+    for mode in ["mini", "tui"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let args: &[&str] = if mode == "mini" {
+            &["mini", "--replay-limit", "100"]
+        } else {
+            &["tui"]
+        };
+        let (mut command, _) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths = ConfigPaths::from_roots(
+            root.join("config"),
+            root.join("data"),
+            canonicalize_workspace(&root.join("project")).unwrap(),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db
+            .create_session(
+                &NewSession::new(normalize_path(&paths.workspace_root), "fixture")
+                    .with_title("Pinned activity"),
+            )
+            .unwrap();
+        command.args(["-s", &row.id.to_string()]);
+        for i in 0..40 {
+            let id = format!("item-{i:02}.rs");
+            for (role, part) in [
+                (
+                    Role::Assistant,
+                    MessagePart::tool_call(&id, "read", json!({"path":id})),
+                ),
+                (
+                    Role::Tool,
+                    MessagePart::tool_result(&id, "read", format!("SECRET-{i:02}"), false, false),
+                ),
+            ] {
+                db.append_message(&Message::new(row.id, role, vec![part], row.created_at + i))
+                    .unwrap();
+            }
+        }
+        let stored = db.load_messages(row.id).unwrap();
+        let mut term = Pty::attach_at_width(command, false, 70);
+        let mut screen = screen();
+        screen.check(&mut term, &["▸ Explored"], &["item-", "SECRET-"]);
+        term.send(b"draft");
+        screen.wait(&mut term, &["draft", "▸ Explored"]);
+        let initial = screen.parser.screen().contents();
+        let (line, label) = initial
+            .lines()
+            .enumerate()
+            .find(|(_, s)| s.contains("▸ Explored"))
+            .unwrap();
+        let x = label.find('▸').unwrap() + 1;
+        let y = line + 1;
+        term.send(b"\x18k");
+        screen.wait(&mut term, &["▾ Explored", "item-00.rs", "item-03.rs"]);
+        term.send(b"\x1b[<65;10;7M");
+        screen.check(
+            &mut term,
+            &["▾ Explored", "item-03.rs", "draft"],
+            &["item-00", "item-01", "item-02", "SECRET-"],
+        );
+        let painted = screen.parser.screen().contents();
+        let pinned = painted.lines().nth(line).unwrap();
+        assert_eq!(pinned.find('▾'), Some(x - 1));
+        assert!(
+            pinned.ends_with('─') && !pinned.contains("item-"),
+            "{painted}"
+        );
+        assert!(
+            painted
+                .lines()
+                .nth(line + 1)
+                .unwrap()
+                .contains("item-03.rs"),
+            "{painted}"
+        );
+        collapse(&mut term, &mut screen, x, y);
+        screen.check(
+            &mut term,
+            &["▸ Explored", "draft"],
+            &["item-", "SECRET-", "Jump to latest", "Latest ↓", "scrolled"],
+        );
+        assert_eq!(
+            screen.parser.screen().contents().lines().nth(line),
+            Some(label)
+        );
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("SECRET-"));
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "Pinned activity",
+            "Explored",
+            "item-",
+            "draft",
+            "Collapse group",
+            "session.group.collapse",
+        ] {
+            assert!(!public.contains(hidden), "{hidden}");
+        }
+        assert_eq!(db.load_messages(row.id).unwrap(), stored);
+    }
+}
+
+#[test]
 fn mixed_tool_replay_pairs_reordered_results_and_only_discloses_recorded_output() {
     for mode in ["mini", "tui"] {
         let mut fixture = Fixture::new(&[mode]);
