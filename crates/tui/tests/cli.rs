@@ -2778,6 +2778,225 @@ async fn human_retry_warns_once_on_stderr_and_recovers_with_a_single_step() {
     server.shutdown().await;
 }
 
+// Hold the second HTTP response until the real CLI has flushed its retry
+// notice. A successful process exit alone can't establish this ordering.
+async fn retry_run(format: &str) -> (String, String, Message) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::sync::oneshot;
+    const PROMPT: &str = "PRIVATE_RETRY_PROMPT";
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let (entered, retried) = oneshot::channel();
+    let (release, pending) = oneshot::channel();
+    let server = MockCassetteServer::start_with_gates(
+        repo_root().join("tests/cassettes/anthropic/retry_429_then_ok.jsonl"),
+        vec![None, Some((entered, pending))],
+    )
+    .await;
+    env.write_models(server.base_url());
+    let mut child = env
+        .command(&[
+            "run",
+            "--format",
+            format,
+            "--title=Retry",
+            "--max-steps=1",
+            "--output-last-message",
+            "answer.txt",
+            PROMPT,
+        ])
+        .env("ANTHROPIC_API_KEY", TEST_API_KEY)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut prefix = Vec::new();
+        let stream: &mut (dyn tokio::io::AsyncRead + Unpin) = if format == "text" {
+            child.stderr.as_mut().unwrap()
+        } else {
+            child.stdout.as_mut().unwrap()
+        };
+        let mut reader = BufReader::new(stream);
+        let kind = if format == "json" {
+            "provider_retry"
+        } else {
+            "retry"
+        };
+        loop {
+            let start = prefix.len();
+            let n = reader.read_until(b'\n', &mut prefix).await.unwrap();
+            assert!(
+                n > 0 && prefix.len() < 64 * 1024,
+                "missing retry for {format}"
+            );
+            let line = std::str::from_utf8(&prefix[start..]).unwrap();
+            let sent = if format == "text" {
+                line.starts_with("Retry 1 ")
+            } else {
+                serde_json::from_str::<Value>(line).unwrap()["type"] == kind
+            };
+            if sent {
+                break;
+            }
+        }
+        prefix.extend_from_slice(reader.buffer());
+        retried.await.unwrap();
+        assert!(!std::str::from_utf8(&prefix).unwrap().contains("recovered"));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(!env.workspace.join("answer.txt").exists());
+        release.send(()).unwrap();
+        let mut out = child.wait_with_output().await.unwrap();
+        if format == "text" {
+            out.stderr.splice(..0, prefix);
+        } else {
+            out.stdout.splice(..0, prefix);
+        }
+        out
+    })
+    .await
+    .expect("retry finished");
+    assert_exit(&out, 0, format);
+    let stdout = stdout_of(&out);
+    let stderr = stderr_of(&out);
+    for hidden in [TEST_API_KEY, PROMPT, "rate_limit_error", "slow down"] {
+        assert!(!stdout.contains(hidden) && !stderr.contains(hidden));
+    }
+    assert_eq!(stdout.matches("recovered").count(), 1);
+    assert!(!stderr.contains("recovered"));
+    assert_eq!(env.read_workspace_file("answer.txt"), "recovered");
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(server.remaining_turns(), 0);
+    assert!(
+        requests[0].body == requests[1].body,
+        "retry changed the request"
+    );
+    assert!(requests[0].body.contains(PROMPT));
+    server.shutdown().await;
+
+    let db = SqliteRepository::open(env.db_path()).unwrap();
+    let sessions = db.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    let mut history = db.load_messages(sessions[0].id).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(message_text(&history[0]), PROMPT);
+    let reply = history.pop().unwrap();
+    assert_eq!(reply.role, Role::Assistant);
+    assert_eq!(message_text(&reply), "recovered");
+    assert_eq!(reply.parts.len(), 2);
+    assert!(reply.parts.iter().any(|part| matches!(part,
+        MessagePart::StepMeta { model_id, input_tokens: 14, output_tokens: 2, cost_usd, .. }
+        if model_id == TEST_MODEL && (*cost_usd - 0.000018).abs() < 1e-12
+    )));
+    (stdout, stderr, reply)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_retry_preserves_one_step_with_the_scheduled_delay_and_receipt() {
+    let (stdout, stderr, reply) = retry_run("opencode").await;
+    assert!(stderr.is_empty());
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let kinds: Vec<_> = rows.iter().map(|r| r["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["step_start", "retry", "text", "step_finish"]);
+    for row in &rows {
+        assert_eq!(row["sessionID"], reply.session_id.to_string());
+        let owner = row.get("part").unwrap_or(row);
+        assert_eq!(owner["messageID"], reply.id.to_string());
+    }
+    let retry = &rows[1];
+    assert_eq!(retry["attempt"], 1);
+    assert_eq!(retry["error"]["type"], "provider");
+    assert_eq!(
+        retry["error"]["message"],
+        "Retrying provider request (HTTP 429)"
+    );
+    let delay = retry["nextRetryAt"].as_i64().unwrap() - retry["timestamp"].as_i64().unwrap();
+    // First backoff plus up to 25% jitter, independent of test throughput.
+    assert!((500..=625).contains(&delay));
+    assert_eq!(rows[2]["part"]["text"], "recovered");
+    let receipt = &rows[3]["part"];
+    assert_eq!(receipt["reason"], "stop");
+    assert_eq!(receipt["tokens"]["input"], 14);
+    assert_eq!(receipt["tokens"]["output"], 2);
+    assert!((receipt["cost"].as_f64().unwrap() - 0.000018).abs() < 1e-12);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_retry_keeps_one_assistant_identity_and_step_after_rate_limit() {
+    let (stdout, stderr, reply) = retry_run("json").await;
+    assert!(stderr.is_empty());
+    let events = parse_events(&stdout);
+    let mut order = Vec::new();
+    for event in &events {
+        let (id, message, kind) = match event {
+            AgentEvent::ProviderRetry {
+                session_id,
+                message_id,
+                attempt: 1,
+                status: Some(429),
+                delay_ms,
+            } => {
+                assert!((500..=625).contains(delay_ms));
+                (session_id, message_id, "retry")
+            }
+            AgentEvent::TextDelta {
+                session_id,
+                message_id,
+                delta,
+            } if delta == "recovered" => (session_id, message_id, "text"),
+            AgentEvent::StepFinished {
+                session_id,
+                message_id,
+                step: 1,
+                usage,
+                cost_usd,
+                ..
+            } => {
+                assert_eq!((usage.input_tokens, usage.output_tokens), (14, 2));
+                assert!((*cost_usd - 0.000018).abs() < 1e-12);
+                (session_id, message_id, "finish")
+            }
+            AgentEvent::SessionCreated { session_id, .. } if *session_id == reply.session_id => {
+                order.push("session");
+                continue;
+            }
+            AgentEvent::ContextEstimated { .. } => continue,
+            AgentEvent::TurnFinished {
+                session_id,
+                steps: 1,
+                reason: TurnStopReason::Completed,
+            } if *session_id == reply.session_id => {
+                order.push("complete");
+                continue;
+            }
+            other => panic!("unexpected retry event: {other:?}"),
+        };
+        assert_eq!((*id, *message), (reply.session_id, reply.id));
+        order.push(kind);
+    }
+    assert_eq!(order, ["session", "retry", "text", "finish", "complete"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_retry_warns_before_recovery_without_mixing_progress_into_the_answer() {
+    let (stdout, stderr, reply) = retry_run("text").await;
+    assert_eq!(stdout, "recovered\n");
+    assert_eq!(stderr.matches("Retry ").count(), 1);
+    let (before, after) = stderr.split_once(" · HTTP 429\n").unwrap();
+    assert!(before.lines().last().unwrap().starts_with("Retry 1 after "));
+    assert_eq!(
+        after,
+        format!(
+            "session {} | completed | 1 steps | 14 in / 2 out tokens | $0.000018\n",
+            reply.session_id
+        )
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_human_output_streams_text_and_summary() {
     let env = TestEnv::new();

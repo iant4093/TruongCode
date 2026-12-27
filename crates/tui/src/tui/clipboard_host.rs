@@ -7,8 +7,9 @@ use crate::{
     runtime::aside::Guard,
     tui::{
         clipboard::{
-            checked, selection::Action, DirectoryChoice, DirectoryCopy, DirectoryPointer,
-            DirectorySource, Intent, DIRECT,
+            checked,
+            selection::{Action, ReplyHover},
+            DirectoryChoice, DirectoryCopy, DirectoryPointer, DirectorySource, Intent, DIRECT,
         },
         export::VisibleText,
         find::{
@@ -544,7 +545,7 @@ impl Host {
         access.permits(self.session_id)
     }
 
-    fn verified_reply_row(&self, link: &Link) -> bool {
+    fn verified_reply_row<R>(&self, link: &Link<R>) -> bool {
         let state = &self.state;
         // An ID split across two assistant rows cannot vouch for either
         // projection, even if both rows show the same text.
@@ -571,7 +572,7 @@ impl Host {
             && self.reply_access()
     }
 
-    fn link_current(&self, link: &Link) -> bool {
+    fn link_source_current<R>(&self, link: &Link<R>) -> bool {
         let state = &self.state;
         if link.epoch != state.transcript_epoch
             || !state.tabs.running.is_empty()
@@ -614,6 +615,10 @@ impl Host {
             repo.matches_saved_prompt(&owner, link.message, link.created, text)
         };
         verified.unwrap_or(false)
+    }
+
+    fn link_current(&self, link: &Link) -> bool {
+        self.link_source_current(link)
             && self
                 .runtime
                 .repository
@@ -646,11 +651,60 @@ impl Host {
         );
     }
 
+    // Resolve the literal once per hover. Never load the target transcript
+    // or acquire a clipboard capability. A changed database, viewport or
+    // session retires the preview, even while the mouse is stationary.
+    fn reply_hover(
+        &self,
+        index: usize,
+        message: Uuid,
+        created: i64,
+        target: Uuid,
+    ) -> Option<Box<ReplyHover>> {
+        let destination = Destination::capture(&self.state, target)?;
+        let repo = &self.runtime.repository;
+        let revision = repo.saved_search_revision().ok()?;
+        if !self.reply_title_allowed(target) {
+            return None;
+        }
+        let link = ReplyHover {
+            destination,
+            index,
+            message,
+            created,
+            reply: true,
+            revision,
+            epoch: self.state.transcript_epoch,
+            screen: None,
+        };
+        (self.link_source_current(&link) && repo.saved_search_revision().ok()? == revision)
+            .then(|| Box::new(link))
+    }
+
+    pub(super) fn recheck_hovered_reply(&mut self) {
+        let Some(hover) = self.state.selection.hover.as_deref() else {
+            return;
+        };
+        if self.active_clipboard.is_some()
+            || self.state.directory_blurred
+            || !self.state.selectable_chat()
+            || self.active_agent != self.state.active_agent
+            || self.state.session_id != Some(self.session_id)
+            || !self.workspace_identity_matches()
+            || self.runtime.repository.saved_search_revision().ok() != Some(hover.revision)
+            || Destination::capture(&self.state, hover.destination.target.id)
+                != Some(hover.destination)
+        {
+            self.state.selection.hover = None;
+        }
+    }
+
     pub(super) async fn selection_event(
         &mut self,
         event: &Event,
         send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
     ) -> bool {
+        let prior = self.state.selection.hover.take();
         match self.state.selection_action(event) {
             Action::Skip => return false,
             Action::Changed => return true,
@@ -667,6 +721,23 @@ impl Host {
                 created,
                 target,
             } => {
+                if matches!(event,Event::Mouse(mouse) if mouse.kind==crossterm::event::MouseEventKind::Moved)
+                {
+                    if let Some(hover) = prior.filter(|hover| {
+                        let link = hover;
+                        link.index == index
+                            && link.message == message
+                            && link.created == created
+                            && link.destination.target.id == target
+                            && link.epoch == self.state.transcript_epoch
+                    }) {
+                        self.state.selection.hover = Some(hover);
+                        self.recheck_hovered_reply();
+                        return self.state.selection.hover.is_none();
+                    }
+                    self.state.selection.hover = self.reply_hover(index, message, created, target);
+                    return self.state.selection.hover.is_some();
+                }
                 self.state.selection.clear();
                 let Some(("assistant", text)) = VisibleText::new(&self.state).part(index) else {
                     return true;

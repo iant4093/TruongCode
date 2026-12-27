@@ -215,6 +215,8 @@ impl Submission {
 pub enum Effect {
     /// Review one completed tool result identified in a painted viewport.
     InspectToolOutput(Box<super::tool_output::Source>),
+    /// Consume the visible summary command on the originating physical key.
+    ToggleVisibleSummary,
     /// Toggle just the collapsed headings of a painted activity group.
     ToggleActivity(Box<super::tool_output::ActivityTarget>),
     /// Revalidate both sides before switching or closing an open session.
@@ -2676,6 +2678,7 @@ pub struct AppState {
     /// Selected tool-card ordinal, if any.
     pub selected_tool: Option<usize>,
     pub(super) output_target: Option<Box<super::tool_output::Source>>,
+    pub(super) summary_target: Option<Box<super::tool_output::PaletteSummary>>,
     pub(super) activity_target: Option<Box<super::tool_output::ActivityTarget>>,
     pub(super) open_activity: Option<Box<super::tool_output::ActivityTarget>>,
     pub(super) tool_pointer: Option<Box<super::tool_output::Pointer>>,
@@ -3003,6 +3006,7 @@ impl AppState {
             interrupted_leader: None,
             selected_tool: None,
             output_target: None,
+            summary_target: None,
             activity_target: None,
             open_activity: None,
             tool_pointer: None,
@@ -3403,6 +3407,7 @@ impl AppState {
         self.first_live_tool = None;
         self.active_launches.clear();
         self.output_target = None;
+        self.summary_target = None;
         self.close_activity();
         self.tool_pointer = None;
         self.restored_rows.clear();

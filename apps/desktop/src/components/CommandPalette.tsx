@@ -162,6 +162,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'show-working-plan': ListChecks,
   'manage-goal': Target,
   'view-context-usage': Gauge,
+  'toggle-compaction': Minimize2,
   'workspace-stats': Activity,
   'session-jobs': Activity,
   'manage-secrets': LockKeyhole,
@@ -593,6 +594,10 @@ export function CommandPalette({
     if (restoreChat || (checkingClosed && entries[0]?.kind === 'recent')) return -1;
     // Commands appended to All need a deliberate pick. Never let Enter run
     // one while the user is waiting for file results or after a late miss.
+    // A revoked disclosure must never arm the adjacent Compact context
+    // model action, even when the search text changes during revocation.
+    if (entries[0]?.kind === 'command' && entries[0].command.id === 'toggle-compaction' &&
+        !isPaletteEntrySelectable(entries[0])) return -1;
     const first = firstSelectableIndex(entries);
     if (entries[first]?.kind === 'message' && filesLoading) return -1;
     return showQuickActions && entries[first]?.kind === 'command' ? -1 : first;
@@ -627,6 +632,7 @@ export function CommandPalette({
   useLayoutEffect(() => {
     if (typeof activeKey === 'string' && activeKey.startsWith('draft:') && !draftProject) setActiveKey(null);
     if (!activeKey && activeEntry && (project || (activeEntry.kind === 'filter' && requestedRoot === undefined) ||
+        (activeEntry.kind === 'command' && activeEntry.command.id === 'toggle-compaction') ||
         (directFile && activeEntry.kind === 'file') ||
         activeEntry.kind === 'message' ||
         (activeEntry.kind === 'session' && (activeEntry.reference || activeEntry.verified)))) {
@@ -762,6 +768,8 @@ export function CommandPalette({
       return;
     }
     if (entry.kind === 'command') {
+      if (entry.command.id === 'toggle-compaction' &&
+          (!entries.includes(entry) || !inputRef.current?.isConnected || !optionVisible(entry))) return;
       onCommand(entry.command.id);
     } else if (entry.kind === 'worker') {
       onOpenWorker?.(entry.choice);

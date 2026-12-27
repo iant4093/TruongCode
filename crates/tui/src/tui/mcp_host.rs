@@ -2,7 +2,7 @@
 //! background task receives only the reviewed entry from the global layer.
 use super::{Background, Host};
 use crate::tui::{
-    mcp::{Diagnosis, HelpAction, Issue, Picker, Route, Row, View, QUESTION},
+    mcp::{connections, Connection, Diagnosis, HelpAction, Picker, Route, Row, View, QUESTION},
     state::{NoticeKind, Overlay},
 };
 use opencode_integrations::mcp::{McpAuthState, McpServerOutcome, McpTransport};
@@ -67,31 +67,19 @@ impl Host {
     }
 
     fn mcp_view(&self, session: Uuid, query: &str, view: View) -> Picker {
-        let config = &self.runtime.loaded.config.mcp_servers;
         let servers = self.runtime.mcp.servers();
-        let rows = config
-            .iter()
-            .map(|(name, entry)| {
-                let auth = self.runtime.mcp.auth_status(name).state;
-                let notice = view.auth_notice(auth);
-                let active = servers.iter().find(|info| info.name == *name).filter(|_| notice.is_none());
-                // The manager trims names for its wire identity. Reject ambiguous
-                // matches instead of toggling a different global entry.
-                let ambiguous = name.trim() != name
-                    || config
-                        .keys()
-                        .any(|other| other != name && other.trim() == name)
-                    || servers.iter().filter(|info| info.name == *name).count() > 1;
-                let failed = self.runtime.mcp_outcomes.iter().any(|outcome| {
-                    matches!(outcome, McpServerOutcome::Failed { name: failed, .. } if failed == name)
-                });
-                let issue = if ambiguous {
-                    Some(Issue::Ambiguous)
-                } else if active.is_some() {
-                    None
-                } else {
-                    Issue::failed(entry.transport, auth, failed)
-                };
+        let rows = connections(&self.runtime, &servers, view)
+            .map(|connection| {
+                let Connection {
+                    name,
+                    entry,
+                    auth,
+                    notice,
+                    active,
+                    ambiguous,
+                    failed,
+                    issue,
+                } = connection;
                 let status = if ambiguous {
                     "Ambiguous server name. Check global settings.".to_owned()
                 } else if let Some(info) = active {
@@ -119,7 +107,7 @@ impl Host {
                     McpTransport::StreamableHttp => "http",
                 };
                 Row {
-                    name: name.clone(),
+                    name: name.to_owned(),
                     transport,
                     enabled: entry.enabled,
                     connected: active.is_some(),
@@ -154,6 +142,9 @@ impl Host {
             && menu.rows.iter().any(|row| row.auth != self.runtime.mcp.auth_status(&row.name).state))
         {
             self.sync_mcp_picker();
+        } else if !self.runtime.loaded.config.mcp_servers.is_empty() {
+            self.state.mcp_overview =
+                Some(crate::tui::sidebar::McpOverview::capture(&self.runtime));
         }
     }
 

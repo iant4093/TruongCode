@@ -315,6 +315,26 @@ impl Host {
 
     // This is a metadata-only review of the exact open label. Never look
     // up another title to substitute for a removed, redacted or renamed tab.
+    pub(super) fn reply_title_allowed(&self, id: Uuid) -> bool {
+        let Some(tab) = self.state.tabs.find(id) else {
+            return false;
+        };
+        if tab.title.is_empty()
+            || tab.title.len() > 256
+            || self.check_tab_origin(self.session_id).is_err()
+        {
+            return false;
+        }
+        let Ok(guard) = super::Guard::new(&self.runtime, &self.secret_store) else {
+            return false;
+        };
+        guard.automatic(&tab.title)
+            && guard.automatic(&format!("@{}", tab.title))
+            && self
+                .current_tab_row(tab, &guard)
+                .is_some_and(|row| guard.automatic(&row.title))
+    }
+
     fn tab_title_allowed(&self) -> Option<()> {
         let (_, tab) = self.state.hovered_tab()?;
         self.check_tab_origin(self.session_id).ok()?;

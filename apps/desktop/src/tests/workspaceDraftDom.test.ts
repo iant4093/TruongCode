@@ -8,9 +8,9 @@ import type { AgentEvent, DraftCheckout, NewThreadSelection, WorkspaceSnapshot, 
 import { CHECKOUT_CHOICES_KEY, checkoutChoices, saveCheckoutChoice } from '../lib/worktreeChoice';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { ACCESS_MODE_STORAGE_KEY, loadAccessModes } from '../lib/accessMode';
-import { DRAFTS_STORAGE_KEY, loadDrafts, savePromptHistory } from '../lib/drafts';
+import { DRAFTS_STORAGE_KEY, loadDrafts, loadPromptHistory, savePromptHistory } from '../lib/drafts';
 import { MAX_UNSENT_MESSAGES } from '../lib/sendRecovery';
-import { FOLLOWUPS_STORAGE_KEY, loadQueueStore } from '../lib/followups';
+import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS } from '../lib/followups';
 import { setFieldValue } from '../lib/fieldEdit';
 import { NEW_THREAD_DRAFT_STORAGE_KEY } from '../lib/newThreadDraft';
 import { WORKSPACE_DRAFTS_KEY, draftAt, loadWorkspaceDrafts, saveWorkspaceDrafts } from '../lib/workspaceDrafts';
@@ -150,6 +150,168 @@ function expectNoSideEffects() {
     ['set_model', 'set_agent', 'send_prompt', 'send_prompt_to_session', 'steer_prompt', 'new_session', 'cancel_turn']
       .includes(cmd))).toEqual([]);
 }
+
+describe('first message delivery', () => {
+  const stored = () => draftAt(loadWorkspaceDrafts(), alpha);
+  const receipt = { session_id: SESSION_ID, created_workspace: alpha, created_session_at: 100 };
+  const review = '[aria-label="Review unconfirmed queued prompt"]';
+  const defer = () => {
+    let accept!: (result: object) => void;
+    bridge.send.mockImplementationOnce(() => new Promise(resolve => { accept = resolve; }));
+    return async (result: object) => act(async () => accept(result));
+  };
+  async function restart() {
+    act(() => root.unmount());
+    root = createRoot(container);
+    await mount();
+  }
+
+  it.each([false, true])('reserves the submitted row before IPC, requires deliberate review after a restart (queued %s)', async alt => {
+    saveWorkspaceDrafts({ entries: [{ workspace: alpha, choice }] });
+    const original = defer();
+    await mount();
+    const text = alt ? 'First' : '  First \n  keep spacing\n';
+    await type(text);
+    await enter(alt);
+    expect(bridge.send).toHaveBeenCalledTimes(1);
+    const first = stored()!.queue![0];
+    expect(first).toMatchObject({ text, delivery: { destination: { kind: 'draft', workspace: alpha } } });
+    expect(first.target).toBeUndefined();
+    expect(stored()!.choice).toEqual(choice);
+    expect(queueView()).toBeNull();
+    await type('Second');
+    await enter(true);
+    await type('Unsubmitted tail');
+    expect(stored()!.queue?.map(row => row.text)).toEqual([text, 'Second']);
+    expect(stored()!.text).toBe('Unsubmitted tail');
+    expect(loadPromptHistory()).toEqual([]);
+    await restart();
+    expect(bridge.send).toHaveBeenCalledTimes(1);
+    expect(input().value).toBe('Unsubmitted tail');
+    await click(review);
+    expect(queueView()?.querySelector('pre')?.textContent).toBe(text);
+    await click('.followup-queue-row.is-reviewing .button-quiet');
+    expect(bridge.send).toHaveBeenCalledTimes(1);
+    const retry = defer();
+    await click(review);
+    await click('.followup-queue-row.is-reviewing .button-primary');
+    const pending = stored()!;
+    expect(bridge.send).toHaveBeenCalledTimes(2);
+    expect(pending.queue![0].delivery!.attempt).not.toBe(first.delivery!.attempt);
+    expect(calls('send_prompt')[1]?.[1]).toMatchObject({ prompt: text, queueTarget: { kind: 'draft', workspace: alpha } });
+    await original(receipt);
+    expect(stored()).toEqual(pending);
+    expect(loadPromptHistory()).toEqual([]);
+    await retry(receipt);
+    expect(stored()).toBeUndefined();
+    expect(loadDrafts()['session:' + SESSION_ID]).toBe('Unsubmitted tail');
+    expect(loadPromptHistory()).toEqual([text.trim()]);
+    expect(loadQueueStore()['session:' + SESSION_ID]).toEqual([
+      expect.objectContaining({ text: 'Second', target: { workspace: alpha, kind: 'chat', sessionId: SESSION_ID, createdAt: 100 } }),
+    ]);
+  });
+
+  it.each([{ ...receipt, created_workspace: bravo }, { ...receipt, session_id: '  ' }, { ...receipt, turn_id: '' }])(
+    'holds both messages on an ambiguous creation receipt %#', async result => {
+      const accept = defer();
+      await mount();
+      await type('Only in Alpha');
+      await enter(true);
+      await type('Still waiting');
+      await enter(true);
+      await accept(result);
+      expect(stored()?.queue?.map(row => row.text)).toEqual(['Only in Alpha', 'Still waiting']);
+      expect(stored()?.queue?.[0]?.delivery).toBeDefined();
+      expect(stored()?.held).toBe(true);
+      expect(loadQueueStore()).toEqual({});
+      expect(loadPromptHistory()).toEqual([]);
+      expect(bridge.send).toHaveBeenCalledTimes(1);
+    });
+
+  it.each([false, true])('never clobbers a replacement project during pending acceptance (queued %s)', async alt => {
+    const accept = defer();
+    await mount();
+    await type('In flight');
+    await enter(alt);
+    await type('Follow up');
+    await enter(true);
+    const changed = { workspace: alpha, text: 'Newer window', queue };
+    saveWorkspaceDrafts({ entries: [changed] });
+    await accept(receipt);
+    expect(stored()).toEqual(changed);
+    expect(loadQueueStore()).toEqual({});
+    expect(loadPromptHistory()).toEqual([]);
+    expect(bridge.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])('refuses stale initial storage without erasing the visible text (queued %s)', async alt => {
+    await mount();
+    await type('My draft');
+    const changed = { workspace: alpha, text: 'Another window', queue };
+    saveWorkspaceDrafts({ entries: [changed] });
+    await enter(alt);
+    expect(bridge.send).not.toHaveBeenCalled();
+    expect(stored()).toEqual(changed);
+    expect(input().value).toBe('My draft');
+  });
+
+  it('does not displace another waiting prompt or clear the editor when the queue is full', async () => {
+    const full = Array.from({ length: MAX_QUEUE_ITEMS }, (_, i) => ({ ...queue[0], id: 'slot-' + i }));
+    saveWorkspaceDrafts({ entries: [{ workspace: alpha, queue: full, text: 'Leave here' }] });
+    await mount();
+    await enter();
+    expect(input().value).toBe('Leave here');
+    expect(container.textContent).toContain('Queue full');
+    expect(stored()?.queue).toEqual(full);
+    expectNoSideEffects();
+  });
+
+  it('keeps a rejected queue entry and newer text without a duplicate or an automatic retry', async () => {
+    let reject!: () => void;
+    bridge.send.mockImplementationOnce(() => new Promise((_, fail) => { reject = () => fail(Error('Rejected')); }));
+    await mount();
+    await type('Send me first');
+    await enter(true);
+    const row = stored()!.queue![0];
+    await type('Afterwards');
+    await enter(true);
+    await type('Still typing');
+    await act(async () => reject());
+    expect(stored()?.text).toBe('Still typing');
+    expect(stored()?.queue?.map(item => item.text)).toEqual(['Send me first', 'Afterwards']);
+    expect(stored()?.queue?.[0]).toEqual({
+      id: row.id, text: row.text, createdAt: row.createdAt, target: { kind: 'draft', workspace: alpha },
+    });
+    expect(stored()?.held).toBe(true);
+    expect(loadPromptHistory()).toEqual([]);
+    await restart();
+    expect(bridge.send).toHaveBeenCalledTimes(1);
+    expect(input().value).toBe('Still typing');
+  });
+
+  it('pauses the queued tail on a cancellation buffered before assignment and accepts manual resume', async () => {
+    const finish = defer();
+    await mount();
+    await type('First message');
+    await enter();
+    await type('Wait for me');
+    await enter(true);
+    const active = session({ id: SESSION_ID, created_at: 100 });
+    displayed = pending(alpha, { session: active, sessions: [active] });
+    await act(async () => bridge.agent!({ payload: {
+      type: 'turn_finished', session_id: SESSION_ID, reason: 'cancelled', steps: 1,
+    } }));
+    await finish(receipt);
+    expect(bridge.send).toHaveBeenCalledTimes(1);
+    expect(loadQueueStore()['session:' + SESSION_ID]?.[0]?.text).toBe('Wait for me');
+    expect(loadPromptHistory()).toEqual(['First message']);
+    bridge.send.mockResolvedValueOnce({ session_id: SESSION_ID });
+    await click('[aria-label="Send next queued prompt"]');
+    expect(bridge.send).toHaveBeenCalledTimes(2);
+    expect(loadQueueStore()).toEqual({});
+    expect(loadPromptHistory()).toEqual(['Wait for me', 'First message']);
+  });
+});
 
 describe('completed move proposals in an active chat', () => {
   const offer = { request_id: 'proposal-1', session_id: SESSION_ID, destination: bravo };
@@ -663,6 +825,9 @@ describe('pending project drafts', () => {
     expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', {
       prompt: command.text, overrides: command.overrides, queueTarget: { kind: 'draft', workspace: alpha },
     });
+    const held = draftAt(loadWorkspaceDrafts(), alpha)?.queue;
+    expect(held).toEqual([{ ...command, delivery: expect.any(Object) }, ...queue]);
+    expect(held?.[0].target).toBeUndefined();
     await project(bravo);
     await act(async () => {
       if (outcome === 'admitted') finish({ session_id: SESSION_ID, created_workspace: alpha });

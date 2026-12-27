@@ -1066,7 +1066,8 @@ pub async fn run(cli: Cli) -> i32 {
             &command,
             Command::Stats(_) | Command::Sessions(_) | Command::Export(_)
         ) || matches!(&command, Command::Review(args) if !matches!(args.source, CliReviewSource::Session))
-            || matches!(&command, Command::Session(args) if args.explicit_log_only());
+            || matches!(&command, Command::Session(args) if args.explicit_log_only())
+            || matches!(&command, Command::Run(args) if args.stdin);
         if !check_launch
             && !matches!(&command, Command::Run(args) if args.ephemeral)
             && !matches!(&command, Command::Session(args) if args.creates_session())
@@ -1229,6 +1230,15 @@ async fn run_command(
         if args.stdin {
             *stage = RunStage::Input;
             text = Some(stdin::read_prompt(text)?);
+            // An empty, invalid or interrupted pipe must not create an
+            // implicit log. Agent and title checks keep their own guards.
+            if log_level.is_none()
+                && !args.ephemeral
+                && args.agent.is_none()
+                && title_prompt.is_none()
+            {
+                logging::init(None);
+            }
         }
         if !args.context_files.is_empty() || !args.references.is_empty() {
             *stage = RunStage::Attachments;

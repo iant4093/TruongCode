@@ -134,6 +134,144 @@ const inspect = async () => {
   await click(named('Step history'));
 };
 
+it('labels unpriced steps in the meter, chart and overview without presenting a zero-dollar estimate', async () => {
+  await mount({ messages: [userMessage('prompt', 'Inspect'), assistantMessage('first', [stepMetaPart({ cost_usd: 0 })])] });
+  expect(button().textContent).toContain('Unpriced');
+  expect(button().getAttribute('aria-label')).toContain('No price reported');
+  expect(button().title).toContain('1 step without a reported price');
+  await click(button());
+  expect(dialog()!.textContent).toContain('Estimated chat costUnpriced');
+  expect(dialog()!.textContent).not.toMatch(/\$0\.00|free/i);
+  await click(named('Step history'));
+  expect(chart().getAttribute('aria-valuetext')).toContain('No price reported');
+  expect(chart().querySelector('span')?.title).toContain('No price reported');
+  expect(dialog()!.textContent).toContain('Estimated step costUnpriced');
+  await click(named('Overview'));
+  expect(document.activeElement).toBe(named('Step history'));
+});
+
+it('shows a tiny positive amount as a partial subtotal, even after chart eviction', async () => {
+  const rows = Array.from({ length: 98 }, (_, i) =>
+    assistantMessage('step-' + i, [stepMetaPart({ cost_usd: i ? 0.0000001 : 0 })]));
+  await mount({ messages: [userMessage('prompt', 'Inspect'), ...rows] });
+  expect(button().textContent).toContain('<$0.0001 partial');
+  expect(button().getAttribute('aria-label')).toContain('Partial estimate, <$0.0001 recorded');
+  await click(button());
+  expect(dialog()!.textContent).toContain('Partial cost estimate<$0.0001');
+  expect(dialog()!.textContent).toContain('1 step without a reported price');
+  expect(dialog()!.textContent).toContain('latest 96 entries');
+  await click(named('Step history'));
+  await pressed('Home');
+  expect(chart().getAttribute('aria-valuemin')).toBe('3');
+  expect(chart().getAttribute('aria-valuetext')).toContain('Estimated cost <$0.0001');
+  expect(dialog()!.textContent).toContain('Estimated step cost<$0.0001');
+  expect(dialog()!.textContent).not.toContain('Partial cost');
+  expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'compact_now' || cmd === 'send_prompt')).toBe(false);
+});
+
+it('distinguishes missing data and invalid amounts from unpriced activity', async () => {
+  await mount({ messages: [
+    userMessage('prompt', 'Inspect'), assistantMessage('no-cost', [textPart('PRIVATE')]),
+    assistantMessage('bad', [stepMetaPart({ cost_usd: -0.1 })]), assistantMessage('valid', [stepMetaPart({ cost_usd: 1 })]),
+  ] });
+  expect(button().title).toContain('Cost unavailable');
+  expect(button().title).toContain('1 response has no cost report');
+  expect(button().title).not.toContain('Unpriced');
+  await click(button());
+  expect(dialog()!.textContent).toContain('Estimated chat costUnavailable');
+  expect(dialog()!.textContent).toContain('A reported cost was invalid');
+  expect(dialog()!.textContent).not.toMatch(/PRIVATE|\$0.90/);
+  await click(named('Step history'));
+  expect(dialog()!.textContent).toContain('Estimated step cost$1.00');
+  await pressed('ArrowLeft');
+  expect(chart().getAttribute('aria-valuetext')).toContain('Cost unavailable');
+  expect(dialog()!.textContent).toContain('Estimated step costUnavailable');
+  await pressed('Home');
+  expect(chart().getAttribute('aria-valuetext')).toContain('Usage unavailable');
+});
+
+async function compactionMenu(busy = false) {
+  await mount({ busy, running_session_id: busy ? SESSION_ID : null, running_session_ids: busy ? [SESSION_ID] : [],
+    messages: [
+      userMessage('q', 'PRIVATE question'),
+      { ...userMessage('s', ''), parts: [compactionPart('PRIVATE summary')] },
+      assistantMessage('a', [textPart('PRIVATE response'), stepMetaPart()]),
+    ] });
+  const editor = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  const scroller = container.querySelector<HTMLElement>('.workbench-scroll')!;
+  const details = container.querySelector<HTMLDetailsElement>('.compaction-block')!;
+  const header = details.querySelector('summary')!;
+  const option = () => container.querySelector<HTMLElement>('.palette-command-row[aria-label="Toggle compaction summary"]');
+  const search = (value: string) => act(async () => {
+    const input = container.querySelector<HTMLInputElement>('.palette-search-input')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const open = async () => {
+    editor.focus();
+    await pressed('k', { code: 'KeyK', ctrlKey: true, shiftKey: true });
+    await search('compaction');
+    expect(container.querySelector('.palette-panel')!.innerHTML).not.toContain('PRIVATE');
+  };
+  scroller.getBoundingClientRect = () => new DOMRect(40, 50, 300, 200);
+  header.getBoundingClientRect = () => new DOMRect(60, 85, 180, 30);
+  return { editor, open, option, scroller, details, search, header };
+}
+
+it('toggles just the visible disclosure via Enter and click, preserving focus and making no requests', async () => {
+  const { editor, open, option, details, header } = await compactionMenu();
+  const before = bridge.invoke.mock.calls.length;
+  await open();
+  expect(option()?.getAttribute('aria-selected')).toBe('true');
+  await pressed('Enter', { isComposing: true });
+  await pressed('Enter', { repeat: true });
+  expect(details.open).toBe(false);
+  await pressed('Enter');
+  await frame();
+  expect(details.open).toBe(true);
+  expect(document.activeElement).toBe(editor);
+  await open();
+  expect(option()?.textContent).toContain('Hide the last visible summary');
+  await click(option()!);
+  await frame();
+  expect(details.open).toBe(false);
+  expect(document.activeElement).toBe(editor);
+  header.getBoundingClientRect = () => new DOMRect(60, 270, 180, 30);
+  await open();
+  expect(option()).toBeNull();
+  expect(bridge.invoke.mock.calls.slice(before).map(([name]) => name)).not.toEqual(
+    expect.arrayContaining(['compact_now']));
+  expect(bridge.invoke.mock.calls.slice(before).some(([name]) => /send_prompt|search|read_|copy_|clipboard/.test(name))).toBe(false);
+});
+
+it.each(['scroll', 'blur', 'revision', 'reflow'])('cannot redirect a revoked summary command after %s', async cause => {
+  const { open, option, scroller, details, search, header } = await compactionMenu(cause === 'revision');
+  await open();
+  expect(option()?.getAttribute('aria-selected')).toBe('true');
+  if (cause === 'scroll') {
+    await act(async () => {
+      scroller.scrollTop += 16;
+      scroller.dispatchEvent(new Event('scroll'));
+      scroller.scrollTop -= 16;
+    });
+  } else if (cause === 'blur') {
+    await act(async () => { window.dispatchEvent(new Event('blur')); });
+  } else if (cause === 'revision') {
+    await pulse({ type: 'context_compacted', session_id: SESSION_ID, summary: 'newest',
+      compacted_up_to_message_id: 'q' });
+  } else {
+    header.getBoundingClientRect = () => new DOMRect(60, 135, 180, 30);
+    await click(option()!);
+  }
+  expect(option()?.getAttribute('aria-disabled')).toBe('true');
+  await pressed('Enter');
+  await search('compaction ');
+  await pressed('Enter');
+  expect(details.open).toBe(false);
+  expect(container.querySelector('.palette-panel')).not.toBeNull();
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'compact_now')).toBe(false);
+});
+
 it('opens context usage from the palette, inspects reported steps and summaries and returns focus', async () => {
   await mount({ messages: [
     userMessage('q', 'PRIVATE question'),
@@ -259,6 +397,7 @@ it('shows only paired live estimates and preserves reported figures, history nav
   await pressed('k', { code: 'KeyK', ctrlKey: true, shiftKey: true });
   await click(container.querySelector<HTMLElement>('.palette-command-row[aria-label="View context usage"]')!);
   const before = dialog()!.outerHTML;
+  expect(dialog()!.textContent).toContain('No model usage yet');
   const trigger = document.activeElement;
   const calls = bridge.invoke.mock.calls.length;
   await pulse({ ...estimate, session_id: SESSION_ID_2 });
@@ -308,12 +447,14 @@ it('retains unknown usage, rejects cross-session counts and expires absent or ma
   await click(button());
   expect(button().title).toContain('Context usage has not been reported');
   expect(button().title).toContain('0 session tokens');
+  expect(button().title).toContain('1 step without a reported price');
   expect(dialog()!.querySelector('progress')).toBeNull();
   expect(toggle()?.textContent).toContain('13,501 tokens');
   toggle()!.focus();
   await pulse({ ...estimate, session_id: SESSION_ID_2, message_id: MESSAGE_ID_2 });
   await pulse({ ...estimate, message_id: MESSAGE_ID_2, estimate: { ...estimate.estimate, file_results: -1 } });
   await pulse({ ...report, message_id: MESSAGE_ID_2, step: 2 });
+  expect(button().title).toContain('Partial estimate, $0.0500 recorded');
   expect(toggle()).toBeNull();
   expect(document.activeElement?.getAttribute('aria-label')).toBe('Close usage details');
   await click(named('Step history'));

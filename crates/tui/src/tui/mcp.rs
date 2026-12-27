@@ -5,7 +5,9 @@ use std::fmt;
 use uuid::Uuid;
 
 use super::state::{AppState, Effect, NoticeKind, Overlay};
-use opencode_integrations::mcp::{McpAuthState, McpTransport};
+use opencode_integrations::mcp::{
+    McpAuthState, McpServerConfig, McpServerInfo, McpServerOutcome, McpTransport,
+};
 
 /// A lossy status code. The panel, clipboard and draft can only display
 /// these fixed descriptions, never an endpoint, server name or raw error.
@@ -204,6 +206,80 @@ impl View {
             _ => None,
         }
     }
+}
+
+/// Briefly borrow the cached global metadata. Only the status picker
+/// retains names. The sidebar stores counts, even when a launch failed.
+pub(super) struct Connection<'a> {
+    pub name: &'a str,
+    pub entry: &'a McpServerConfig,
+    pub auth: McpAuthState,
+    pub notice: Option<&'static str>,
+    pub active: Option<&'a McpServerInfo>,
+    pub ambiguous: bool,
+    pub failed: bool,
+    pub issue: Option<Issue>,
+}
+
+pub(super) fn connections<'a>(
+    runtime: &'a crate::runtime::Runtime,
+    servers: &'a [McpServerInfo],
+    view: View,
+) -> impl Iterator<Item = Connection<'a>> + 'a {
+    use std::collections::{HashMap, HashSet};
+
+    let config = &runtime.loaded.config.mcp_servers;
+    // A wire name is trimmed. Neither of two entries that trim to
+    // the same name may claim an active connection.
+    let mut names = HashSet::new();
+    let mut collisions = HashSet::new();
+    for name in config.keys() {
+        if !names.insert(name.trim()) {
+            collisions.insert(name.trim());
+        }
+    }
+    let mut live = HashMap::new();
+    for server in servers {
+        if live.insert(server.name.as_str(), server).is_some() {
+            collisions.insert(server.name.as_str());
+        }
+    }
+    let failures: HashSet<_> = runtime
+        .mcp_outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            McpServerOutcome::Failed { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    config.iter().map(move |(name, entry)| {
+        let name = name.as_str();
+        let ambiguous = name.trim() != name || collisions.contains(name);
+        let auth = runtime.mcp.auth_status(name).state;
+        let notice = view.auth_notice(auth);
+        let active = live
+            .get(name)
+            .copied()
+            .filter(|_| notice.is_none() && !ambiguous);
+        let failed = failures.contains(name);
+        let issue = if ambiguous {
+            Some(Issue::Ambiguous)
+        } else if active.is_some() {
+            None
+        } else {
+            Issue::failed(entry.transport, auth, failed)
+        };
+        Connection {
+            name,
+            entry,
+            auth,
+            notice,
+            active,
+            ambiguous,
+            failed,
+            issue,
+        }
+    })
 }
 
 #[derive(Clone, PartialEq)]

@@ -60,6 +60,7 @@ function reviewKeys(event: KeyboardEvent<HTMLLIElement>) {
 
 export interface QueuedFollowUpsProps {
   items: readonly QueuedPrompt[];
+  newThread?: boolean;
   /** A turn is running (the strip says it sends after this turn). */
   busy: boolean;
   /** The running turn is being cancelled (Stop in flight). */
@@ -119,6 +120,7 @@ const QueueLabel = memo(function QueueLabel({ item }: { item: QueuedPrompt }) {
 
 export const QueuedFollowUps = memo(function QueuedFollowUps({
   items,
+  newThread,
   busy,
   cancelling,
   locked,
@@ -456,7 +458,9 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
               <li key={'resend:' + item.id} className="followup-queue-row is-reviewing" data-queue-item={item.id}
                 onKeyDown={reviewKeys}>
                 <div id={listId + '-destination'} className="followup-steer-destination">
-                  <strong>Check the chat to avoid sending twice.</strong>
+                  <strong>{newThread
+                    ? 'Check your chats. Resending starts a new chat.'
+                    : 'Check the chat to avoid sending twice.'}</strong>
                   {summary && <span title={summary}>{summary}</span>}
                 </div>
                 <pre ref={preview} tabIndex={0} className="followup-steer-preview" role="region"

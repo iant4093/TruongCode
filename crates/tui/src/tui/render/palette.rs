@@ -74,7 +74,13 @@ fn near_caret(text: &str, width: usize, before: bool) -> String {
     parts.concat()
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, menu: &Palette, theme: &Theme) {
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    menu: &Palette,
+    theme: &Theme,
+) -> bool {
     let rect = layout(area);
     let count = menu.rows.len();
     let plus = if menu.limited { "+" } else { "" };
@@ -88,7 +94,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, menu: &Palet
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
     if inner.width == 0 || inner.height == 0 {
-        return;
+        return false;
     }
     let width = usize::from(inner.width);
     let mut lines = vec![if menu.invalid {
@@ -108,6 +114,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, menu: &Palet
         ));
     }
     let page = page(area);
+    let mut summary_visible = false;
     let start = visible_window(menu.selected, count, page);
     for (index, row) in menu.rows.iter().enumerate().skip(start).take(page) {
         let selected = index == menu.selected;
@@ -138,6 +145,15 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, menu: &Palet
         let tail = truncate_display(&tail, width.saturating_sub(prefix_width + 8));
         let space = width.saturating_sub(prefix_width + Span::raw(&tail).width() + 1);
         let title = truncate_display(&row.title, space);
+        if selected
+            && row.is_summary()
+            && !disabled
+            && !menu.invalid
+            && title == row.title
+            && lines.len() < usize::from(inner.height)
+        {
+            summary_visible = true;
+        }
         let padding = space.saturating_sub(Span::raw(&title).width());
         lines.push(Line::from(vec![
             Span::styled(
@@ -175,4 +191,5 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, menu: &Palet
         );
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+    summary_visible
 }

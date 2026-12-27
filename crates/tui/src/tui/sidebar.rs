@@ -15,6 +15,7 @@ pub(super) struct McpOverview {
     pub(super) workspace: PathBuf,
     pub(super) configured: usize,
     pub(super) connected: usize,
+    pub(super) issues: usize,
     pub(super) tools: usize,
     pub(super) prompts: usize,
 }
@@ -26,11 +27,14 @@ impl McpOverview {
             workspace: runtime.workspace_root.clone(),
             configured: registrations.len(),
             connected: 0,
+            issues: 0,
             tools: 0,
             prompts: 0,
         };
-        for server in runtime.mcp.servers() {
-            if registrations.contains_key(&server.name) {
+        let servers = runtime.mcp.servers();
+        for status in super::mcp::connections(runtime, &servers, super::mcp::View::Status) {
+            summary.issues += usize::from(status.issue.is_some());
+            if let Some(server) = status.active {
                 summary.connected += 1;
                 summary.tools = summary.tools.saturating_add(server.tool_count);
                 summary.prompts = summary.prompts.saturating_add(server.prompt_count);

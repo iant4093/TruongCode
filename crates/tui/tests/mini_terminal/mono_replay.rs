@@ -37,6 +37,171 @@ async fn mono_transcript_cursor_is_only_visible_during_live_deltas() {
 }
 
 #[test]
+fn summary_palette_opens_only_the_reviewed_compaction_without_a_mouse_or_leader() {
+    use opencode_core::MessagePart;
+    for args in [&["mini", "--mono"][..], &["tui"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut cmd, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        fs::write(
+            paths.data_dir.join("tui-keys.json"),
+            r#"{"keybinds":{"leader":false}}"#,
+        )
+        .unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            r#"{"mouse_capture":false}"#,
+        )
+        .unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let now = opencode_core::now_millis();
+        let prefix = Message::text(id, Role::User, "summary fixture", now);
+        db.append_message(&prefix).unwrap();
+        let tail = "PRIVATE_REVIEWED_TAIL";
+        let summary = format!("{}{tail}", "context row\n".repeat(16));
+        db.append_message(&Message::new(
+            id,
+            Role::Assistant,
+            vec![MessagePart::compaction(summary, prefix.id)],
+            now + 1,
+        ))
+        .unwrap();
+        let before = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach_with_size(cmd, false, geometry(48, 116));
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(48.try_into().unwrap(), 116.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        screen.check(
+            &mut term,
+            &["context compacted", "more summary lines"],
+            &[tail],
+        );
+        term.send(b"PRIVATE_DRAFT");
+        screen.wait(&mut term, &["PRIVATE_DRAFT"]);
+        term.send(b"\x10session.compaction.toggle\r");
+        screen.check(
+            &mut term,
+            &["Toggle compaction summary", "session.compaction.toggle"],
+            &[tail],
+        );
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &[tail, "PRIVATE_DRAFT"],
+            &["Toggle compaction summary", "more summary lines"],
+        );
+        term.send(b"\x10toggle compaction summary");
+        // The row already matches a partial query. Confirm the final keystroke
+        // has been painted before sending a fresh activation.
+        screen.wait(
+            &mut term,
+            &["Toggle compaction summary", "toggle compaction summary▌"],
+        );
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["summary folded", "PRIVATE_DRAFT"],
+            &["Toggle compaction summary", tail],
+        );
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        let primary = Pty::primary(&term.bytes);
+        for hidden in [
+            tail,
+            "PRIVATE_DRAFT",
+            "context row",
+            "Toggle compaction summary",
+        ] {
+            assert!(!primary.contains(hidden));
+        }
+    }
+}
+
+#[test]
+fn effective_fold_summary_follows_remapped_and_unbound_leaders_in_mono_mini() {
+    use opencode_core::MessagePart;
+    for (profile, hint, activate) in [
+        (r#"{"keybinds":{"leader":"f5"}}"#, "F5 C to expand", true),
+        (
+            r#"{"keybinds":{"leader":false}}"#,
+            "/settings compaction summaries",
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut cmd, id) = Pty::session_fixture(
+            root,
+            "http://127.0.0.1:1",
+            &["mini", "--mono"],
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        fs::write(paths.data_dir.join("tui-keys.json"), profile).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            r#"{"mouse_capture":false}"#,
+        )
+        .unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let now = opencode_core::now_millis();
+        let prefix = Message::text(id, Role::User, "summary fixture", now);
+        db.append_message(&prefix).unwrap();
+        let tail = "UNCHANGED Ctrl+X C ⟳";
+        let summary = format!("{}{tail}", "context row\n".repeat(16));
+        db.append_message(&Message::new(
+            id,
+            Role::Assistant,
+            vec![MessagePart::compaction(summary, prefix.id)],
+            now + 1,
+        ))
+        .unwrap();
+        let before = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.check(&mut term, &[hint], &["Ctrl+X C", "Click to expand", tail]);
+        if activate {
+            term.send(b"\x1b[15~c");
+        } else {
+            term.send(b"/settings compaction summaries\r");
+            screen.wait(
+                &mut term,
+                &["Compaction summaries", "Auto follows verbosity"],
+            );
+            term.send(b"\x1b[D");
+            screen.wait(&mut term, &["Compaction summaries", "Expanded"]);
+            term.send(b"\x1bOR");
+        }
+        screen.check(
+            &mut term,
+            &[tail],
+            &["Compaction summaries", "Auto follows verbosity"],
+        );
+        if activate {
+            term.send(b"\x1b[15~c");
+            screen.check(
+                &mut term,
+                &["= context compacted - summary folded - F5 C"],
+                &[tail],
+            );
+        }
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert!(!Pty::primary(&term.bytes).contains("UNCHANGED"));
+    }
+}
+
+#[test]
 fn mono_transcript_reasoning_and_summary_controls_never_replace_literal_data() {
     use opencode_core::MessagePart;
     let dir = tempfile::tempdir().unwrap();

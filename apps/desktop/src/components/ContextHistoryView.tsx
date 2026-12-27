@@ -16,6 +16,18 @@ function reading(entry: ContextEntry) {
   return count(entry.used) + ' tokens' + (entry.model ? ' · ' + entry.model : '');
 }
 
+function stepPrice(cost: number | null) {
+  if (cost === null) return 'Unavailable';
+  return cost === 0 ? 'Unpriced' : formatCost(cost);
+}
+
+function chartReading(entry: ContextEntry) {
+  const text = reading(entry);
+  if (entry.kind === 'compacted' || entry.cost === undefined) return text;
+  if (entry.cost === 0) return text + ' · No price reported';
+  return text + (entry.cost === null ? ' · Cost unavailable' : ' · Estimated cost ' + stepPrice(entry.cost));
+}
+
 interface Props {
   entries: readonly ContextEntry[];
   turns: readonly TurnView[];
@@ -72,7 +84,7 @@ export function ContextHistoryView({ entries, turns, onJump, onOverview }: Props
         <div className="context-history-bars" role="slider" ref={chart} tabIndex={0}
           aria-label="Context history" aria-describedby="context-chart-help"
           aria-valuemin={entries[0].order} aria-valuemax={last.order} aria-valuenow={entry.order}
-          aria-valuetext={current + ' · ' + reading(entry)}
+          aria-valuetext={current + ' · ' + chartReading(entry)}
           onKeyDown={(event) => {
             if (event.altKey || event.metaKey || event.ctrlKey || event.nativeEvent.isComposing) return;
             const next = contextIndex(event.key, index, entries.length);
@@ -83,7 +95,7 @@ export function ContextHistoryView({ entries, turns, onJump, onOverview }: Props
           }}>
           {visible.map((item) => (
             <span key={item.order} className={'context-bar ' + item.kind} data-current={item === entry}
-              aria-hidden="true" title={'Entry ' + count(item.order) + ' · ' + reading(item)}
+              aria-hidden="true" title={'Entry ' + count(item.order) + ' · ' + chartReading(item)}
               onClick={() => { chart.current?.focus({ preventScroll: true }); select(item === last ? null : item); }}>
               <i style={item.kind === 'step' ? { height: (100 * item.used / peak) + '%' } : undefined} />
             </span>
@@ -109,7 +121,7 @@ export function ContextHistoryView({ entries, turns, onJump, onOverview }: Props
             <div><dt>Cache reads</dt><dd>{count(entry.read)}</dd></div>
             <div><dt>Cache writes</dt><dd>{count(entry.written)}</dd></div>
             <div><dt>Output</dt><dd>{count(entry.output)}</dd></div>
-            <div><dt>Estimated step cost</dt><dd>{entry.cost === null ? 'Unavailable' : formatCost(entry.cost)}</dd></div>
+            <div><dt>Estimated step cost</dt><dd>{stepPrice(entry.cost)}</dd></div>
           </dl>
           <p>One model step. {entry.cache === 'separate' ? 'Cache counts are separate from input.'
             : entry.cache === 'included' ? 'Input includes cached tokens.'
@@ -120,7 +132,9 @@ export function ContextHistoryView({ entries, turns, onJump, onOverview }: Props
         </>
       ) : <p>{entry.kind === 'compacted'
         ? 'Earlier messages were summarized. The next model step starts a new context reading.'
-        : 'No usable provider counts are available for this response.'}</p>}
+        : 'No usable provider counts are available for this response.'}
+        {entry.kind === 'unreported' && entry.cost !== undefined && ' Estimated step cost · ' + stepPrice(entry.cost)}
+      </p>}
     </div>
   );
 }

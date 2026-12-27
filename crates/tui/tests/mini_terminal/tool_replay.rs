@@ -16,10 +16,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(args: &[&str]) -> Self {
+        Self::configured(args, "http://127.0.0.1:1", |_| {})
+    }
+
+    fn configured(args: &[&str], url: &str, prepare: impl FnOnce(&ConfigPaths)) -> Self {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
-        let (mut command, _) =
-            Pty::session_fixture(dir, "http://127.0.0.1:1", args, None, None, None, None);
+        let (mut command, _) = Pty::session_fixture(dir, url, args, None, None, None, None);
         let paths = ConfigPaths::from_roots(
             dir.join("config"),
             dir.join("data"),
@@ -93,6 +96,7 @@ impl Fixture {
         let original = db.load_messages(row.id).unwrap();
         fs::write(paths.workspace_root.join("greeting.txt"), CURRENT).unwrap();
         fs::write(paths.workspace_root.join("held.rs"), "old").unwrap();
+        prepare(&paths);
         let term = Pty::attach_at_width(command, false, 70);
         Self {
             _root: root,
@@ -194,6 +198,248 @@ fn mixed_tool_replay_pairs_reordered_results_and_only_discloses_recorded_output(
         term.send(b"\x1b[A\r");
         screen.wait(term, &["STORED_READ"]);
         assert!(!fixture.finish(&[]).contains(ANSWER));
+    }
+}
+
+fn review_live_counter_change(term: &mut Pty, project: &Path, server: &MockCassetteServer) {
+    let mut screen = screen();
+    let counter = project.join("counter.txt");
+    screen.check(
+        term,
+        &[
+            "read greeting.txt",
+            "glob *.rs",
+            "todowrite",
+            "bash · failed",
+            "STORED_FAILURE",
+            ANSWER,
+            "● ready",
+        ],
+        &["Outcome unknown", " · running", "LIVE_SHELL_OUTPUT"],
+    );
+    assert_eq!(server.request_count(), 0);
+    assert!(!project.join("runs").exists());
+    term.send(b"Bump counter\r");
+    screen.check(
+        term,
+        &["bash · running", "s · output <1 KiB"],
+        &[
+            "LIVE_SHELL_OUTPUT",
+            "Outcome unknown",
+            "permission required",
+        ],
+    );
+    assert_eq!(server.request_count(), 1);
+    let running = screen.parser.screen().contents();
+    assert_eq!(running.matches("output <1 KiB").count(), 1);
+    assert!(
+        running
+            .lines()
+            .any(|row| row.contains("bash · running") && row.contains("output <1 KiB")),
+        "{running}"
+    );
+    fs::write(project.join("finish"), []).unwrap();
+    screen.check(
+        term,
+        &[
+            "permission required",
+            "allow once",
+            "Relative lines",
+            "1 - count = 1",
+            "1 + count = 2",
+        ],
+        &["LIVE_SHELL_OUTPUT", "output <1 KiB", "Bumped counter."],
+    );
+    assert_eq!(server.request_count(), 3);
+    assert_eq!(fs::read_to_string(&counter).unwrap(), "count = 1\n");
+
+    term.send(b"y");
+    let ordered = [
+        "bash · exit 0",
+        "read counter.txt",
+        "edit counter.txt",
+        "-count = 1",
+        "+count = 2",
+        "Bumped counter.",
+    ];
+    let mut settled = ordered.to_vec();
+    settled.extend(["● ready", "4 steps"]);
+    screen.check(
+        term,
+        &settled,
+        &[
+            "permission required",
+            "output <1 KiB",
+            " · running",
+            "LIVE_SHELL_OUTPUT",
+        ],
+    );
+    let done = screen.parser.screen().contents();
+    let starts = ordered.map(|text| done.find(text).unwrap());
+    assert!(starts.windows(2).all(|p| p[0] < p[1]), "{done}");
+    assert_eq!(fs::read_to_string(&counter).unwrap(), "count = 2\n");
+    // Inspect the third card from the end, bypassing the read and edit.
+    term.send(b"t\x1b[A\x1b[A\r");
+    screen.check(
+        term,
+        &["bash · exit 0", "LIVE_SHELL_OUTPUT"],
+        &["permission required", "output <1 KiB"],
+    );
+}
+
+fn verify_receipts(
+    next: &[Message],
+    calls: &[(&str, &str, serde_json::Value)],
+    server: &MockCassetteServer,
+) {
+    assert_eq!(next.len(), 8);
+    assert_eq!(next[0].role, Role::User);
+    assert_eq!(next[0].parts, [MessagePart::text("Bump counter")]);
+    for step in next.iter().skip(1).step_by(2) {
+        assert_eq!(step.role, Role::Assistant);
+        assert_eq!(step.parts.len(), 2);
+        assert!(matches!(
+            &step.parts[1],
+            MessagePart::StepMeta { model_id, input_tokens: 8, output_tokens: 5, .. }
+                if model_id == "fixture"
+        ));
+    }
+    assert_eq!(next[7].parts[0], MessagePart::text("Bumped counter."));
+    assert_eq!(server.request_count(), 4);
+    let requests = server.recorded_requests();
+    for request in &requests {
+        assert!(!request.body.contains("output <1 KiB"));
+        assert!(!request.body.contains("private_question"));
+    }
+
+    for (i, (id, tool, input)) in calls.iter().enumerate() {
+        assert_eq!(
+            next[1 + 2 * i].parts[0],
+            MessagePart::tool_call(*id, *tool, input.clone())
+        );
+        assert_eq!(next[2 + 2 * i].role, Role::Tool);
+        let [MessagePart::ToolResult {
+            call_id,
+            name,
+            output,
+            is_error: false,
+            cancelled: false,
+            exit_code,
+            ..
+        }] = next[2 + 2 * i].parts.as_slice()
+        else {
+            panic!("missing successful {id} result");
+        };
+        assert_eq!((call_id.as_str(), name.as_str()), (*id, *tool));
+        assert_eq!(*exit_code, (i == 0).then_some(0));
+        assert!(
+            output.contains(["LIVE_SHELL_OUTPUT", "count = 1", "Edited counter.txt"][i]),
+            "{output}"
+        );
+        let body = requests[i + 1].json();
+        let content = body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_array()
+            .unwrap();
+        let results: Vec<_> = content
+            .iter()
+            .filter(|block| block["type"] == "tool_result")
+            .map(|block| block["tool_use_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(results, [*id]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_tool_replay_flows_into_one_foreground_shell_and_reviewed_edit() {
+    let command = "printf x >> runs; printf LIVE_SHELL_OUTPUT; n=0; \
+        while [ ! -e finish ] && [ $n -lt 300 ]; do sleep 0.05; n=$((n+1)); done";
+    let calls = [
+        ("fresh_shell", "bash", json!({"command":command})),
+        ("fresh_read", "read", json!({"path":"counter.txt"})),
+        (
+            "fresh_edit",
+            "edit",
+            json!({"path":"counter.txt","old_string":"count = 1","new_string":"count = 2"}),
+        ),
+    ];
+    let mut turns = Vec::new();
+    for (id, name, arguments) in &calls {
+        let pair = approval_cassette(name, arguments.clone());
+        let (request, final_reply) = pair.split_once('\n').unwrap();
+        turns.push(
+            request
+                .replace("toolu_fixture", id)
+                .replace("msg_fixture_request", &format!("msg_{id}")),
+        );
+        if *name == "edit" {
+            turns.push(final_reply.replace("All done", "Bumped counter."));
+        }
+    }
+
+    for mode in ["mini", "tui"] {
+        let cassette = tempfile::tempdir().unwrap();
+        let path = cassette.path().join("next.jsonl");
+        fs::write(&path, turns.join("\n")).unwrap();
+        let server = MockCassetteServer::start(path).await;
+        let mut fixture = Fixture::configured(&[mode], server.base_url(), |paths| {
+            fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+            fs::write(
+                &paths.global_config,
+                "[permissions]\nshell = 'allow'\nread = 'allow'\n",
+            )
+            .unwrap();
+            fs::write(
+                &paths.project_config,
+                "default_model = 'fixture'\n[permissions]\nedit = 'ask'\n",
+            )
+            .unwrap();
+            fs::write(paths.workspace_root.join("counter.txt"), "count = 1\n").unwrap();
+        });
+        let project = &fixture.paths.workspace_root;
+        let counter = project.join("counter.txt");
+        let owner = fixture.original[0].session_id;
+        let sessions = fixture.db.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let other = sessions.iter().find(|s| s.id != owner).unwrap().id;
+        let untouched = fixture.db.load_messages(other).unwrap();
+
+        let term = &mut fixture.term;
+        review_live_counter_change(term, project, &server);
+        term.shutdown();
+        assert_eq!(fs::read(project.join("runs")).unwrap(), b"x");
+        assert_eq!(fs::read_to_string(&counter).unwrap(), "count = 2\n");
+        assert_eq!(fs::read_to_string(project.join("held.rs")).unwrap(), "old");
+        assert!(!project.join("never.txt").exists());
+        assert_eq!(fixture.db.load_messages(other).unwrap(), untouched);
+        let messages = fixture.db.load_messages(owner).unwrap();
+        let (prior, next) = messages.split_at(fixture.original.len());
+        assert_eq!(prior, fixture.original);
+        verify_receipts(next, &calls, &server);
+        let raw = String::from_utf8_lossy(&term.bytes);
+        for hidden in [
+            "PRIVATE_COMMAND",
+            "PRIVATE_TODO_OUTPUT",
+            CURRENT,
+            "printf x",
+            "RECENT_REPLY",
+        ] {
+            assert!(!raw.contains(hidden), "{hidden}");
+        }
+        let primary = Pty::primary(&term.bytes);
+        for hidden in [
+            ANSWER,
+            "STORED_",
+            "Bump counter",
+            "Bumped counter.",
+            "LIVE_SHELL_OUTPUT",
+            "output <1 KiB",
+            "count =",
+            "counter.txt",
+            "permission required",
+        ] {
+            assert!(!primary.contains(hidden), "{hidden}");
+        }
+        server.shutdown().await;
     }
 }
 

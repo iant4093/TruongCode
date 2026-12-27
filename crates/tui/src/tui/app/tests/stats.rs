@@ -392,3 +392,58 @@ async fn historical_cost_coverage_survives_compact_scrolling_and_refresh_without
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn token_display_scales_with_width_height_and_color_and_preserves_plain_metrics() {
+    use crate::tui::theme::ColorMode;
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let owner = saved_session(&host, "sensitive title", None);
+    host.runtime
+        .repository
+        .save_message(&Message::new(
+            owner.id,
+            Role::Assistant,
+            vec![
+                MessagePart::text("private response"),
+                MessagePart::step_meta("test-model", 1_234_500, 67, 0, 0, 12.5),
+            ],
+            opencode_core::now_millis(),
+        ))
+        .unwrap();
+    submit_draft(&mut host, "/stats 7").await;
+    let ready = next_stats(&mut host).await;
+    host.handle_background(ready).await;
+    let digits = "▄█   ▀▀█ ▀▀█ █ █  █▀▀ █▀▀ ▀▀█";
+    for (width, height, colors, large) in [
+        (120, 30, ColorMode::Always, true),
+        (64, 30, ColorMode::Always, false),
+        (120, 20, ColorMode::Always, false),
+        (120, 40, ColorMode::Never, false),
+        (144, 40, ColorMode::Always, true),
+    ] {
+        host.state.colors.choice = Some(colors);
+        let frame = render_at(&mut host, width, height);
+        assert_eq!(frame.contains(digits), large, "{width}x{height} {frame}");
+        assert_eq!(frame.contains("Less  · ░ ▒ ▓ █  More"), large);
+        for text in [
+            "1234567 tokens",
+            "Sessions 1",
+            "Workers 0",
+            "Best streak 1 day",
+            "Mon",
+            "Sun",
+            "UTC",
+        ] {
+            assert!(frame.contains(text), "{text}: {frame}");
+        }
+        assert!(
+            !frame.contains("sensitive title")
+                && !frame.contains("private response")
+                && !frame.contains("recorded only")
+        );
+        assert_eq!(view(&host).offset, 0);
+    }
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(host.state.overlay.is_none());
+}

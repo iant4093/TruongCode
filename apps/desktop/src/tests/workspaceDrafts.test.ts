@@ -6,7 +6,7 @@ import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS } from '../lib/f
 import { NEW_THREAD_DRAFT_STORAGE_KEY } from '../lib/newThreadDraft';
 import { draftSelection } from '../lib/modelSelection';
 import {
-  draftAt, loadWorkspaceDrafts, migrateWorkspaceDrafts, patchDraft, projectPending,
+  draftAt, draftDelivery, loadWorkspaceDrafts, migrateWorkspaceDrafts, patchDraft, projectPending, replaceWorkspaceDrafts,
   saveWorkspaceDrafts, withoutPending, WORKSPACE_DRAFTS_KEY, WorkspaceDraftQueues,
 } from '../lib/workspaceDrafts';
 import { stateFromSnapshot } from '../lib/workbench';
@@ -21,6 +21,67 @@ const item = { id: 'one', text: 'Review', createdAt: 1 };
 beforeEach(() => localStorage.clear());
 
 describe('project draft records', () => {
+  it('projects only saved text into an unconfirmed first message and keeps a separate editable tail', () => {
+    const text = '  λ exact\n   keep spacing\n';
+    const initial = patchDraft({ entries: [] }, workspace, { text, choice });
+    expect(saveWorkspaceDrafts(initial)).toBe(true);
+    const hold = draftDelivery(initial, workspace, text)!;
+    const tail = patchDraft(initial, workspace, { text: 'Next input', queue: [item] });
+    expect(replaceWorkspaceDrafts(initial, tail, workspace, undefined, hold)).toBe(true);
+    expect(draftAt(tail, workspace)?.queue).toEqual([item]);
+    const saved = draftAt(loadWorkspaceDrafts(), workspace)!;
+    expect(saved).toEqual({ workspace, choice, text: 'Next input', held: true, queue: [hold.pending, item] });
+    expect(saved.queue![0].target).toBeUndefined();
+    expect(saved.queue![0].delivery?.destination).toEqual({ workspace, kind: 'draft' });
+    expect(replaceWorkspaceDrafts(tail, tail, workspace, hold)).toBe(true);
+    expect(loadWorkspaceDrafts()).toEqual(tail);
+    expect(replaceWorkspaceDrafts(tail, initial, workspace, hold)).toBe(false);
+  });
+
+  it('protects absolute owner, exact saved text, command flags, quote privacy and original queue order', () => {
+    const row = { ...item, id: 'second', overrides: { agent: 'coach', model: null, subtask: true, title: 'Review' } };
+    const book = patchDraft({ entries: [] }, workspace, { queue: [item, row], text: 'Public' });
+    expect(saveWorkspaceDrafts(book)).toBe(true);
+    expect(draftDelivery(book, '/another', 'Public')).toBeUndefined();
+    expect(draftDelivery(book, workspace, 'Expanded content')).toBeUndefined();
+    expect(draftDelivery(book, workspace, { ...row, overrides: { ...row.overrides, agent: 'replacement' } })).toBeUndefined();
+    const hold = draftDelivery(book, workspace,
+      { ...row, quotePreview: { source: 'Live only', count: 1, offset: 2 }, inPlace: true })!;
+    expect(hold.pending).toEqual({ ...row, delivery: expect.any(Object) });
+    const tail = patchDraft(book, workspace, { queue: [item] });
+    expect(replaceWorkspaceDrafts(book, tail, workspace, undefined, hold)).toBe(true);
+    expect(loadWorkspaceDrafts().entries[0].queue).toEqual([item, hold.pending]);
+    for (const text of ['/secret NAME synthetic', '/goal do this', '/command', '!shell', '[image placeholder]']) {
+      expect(draftDelivery(patchDraft(book, workspace, { text }), workspace, text)).toBeUndefined();
+    }
+  });
+
+  it('refuses duplicate IDs, a full queue, project eviction, storage exhaustion and a changed attempt', () => {
+    const saved = patchDraft({ entries: [] }, workspace, { text: 'Initial' });
+    const hold = draftDelivery(saved, workspace, 'Initial')!;
+    const full = Array.from({ length: MAX_QUEUE_ITEMS }, (_, id) => ({ ...item, id: String(id) }));
+    expect(draftDelivery(patchDraft(saved, workspace, { queue: full }), workspace, 'Initial')).toBeUndefined();
+    expect(saveWorkspaceDrafts(saved)).toBe(true);
+    const added = Array.from({ length: MAX_DRAFT_ENTRIES }, (_, i) => ({ workspace: '/project/' + i, text: 'draft' }));
+    const huge = Array.from({ length: 3 }, (_, i) => ({
+      workspace: '/bulk/' + i, queue: full.map(row => ({ ...row, text: 'a'.repeat(MAX_DRAFT_LENGTH) })),
+    }));
+    for (const next of [{ entries: added }, { entries: huge },
+      patchDraft(saved, workspace, { queue: full }),
+      patchDraft(saved, workspace, { queue: [{ ...item, id: hold.pending.id }] })]) {
+      expect(replaceWorkspaceDrafts(saved, next, workspace, undefined, hold)).toBe(false);
+    }
+    const storage = { getItem: () => localStorage.getItem(WORKSPACE_DRAFTS_KEY),
+      setItem() { throw Error('full'); }, removeItem() {} };
+    const empty = { entries: [] };
+    expect(replaceWorkspaceDrafts(saved, empty, workspace, undefined, hold, storage)).toBe(false);
+    expect(loadWorkspaceDrafts()).toEqual(saved);
+    const other = draftDelivery(saved, workspace, 'Initial')!;
+    expect(replaceWorkspaceDrafts(saved, empty, workspace, undefined, other)).toBe(true);
+    expect(replaceWorkspaceDrafts(empty, empty, workspace, hold)).toBe(false);
+    expect(loadWorkspaceDrafts().entries[0].queue).toEqual([other.pending]);
+  });
+
   it('keeps an explicitly chosen Persistent variant when restoring a project draft', () => {
     const record = patchDraft({ entries: [] }, workspace, {
       text: 'Verify', choice: { ...choice, effort: 'persistent' },

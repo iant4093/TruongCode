@@ -17,6 +17,41 @@ const models = [direct, alternate];
 const usage = { input_tokens: 100, output_tokens: 20, cache_read_tokens: 10, cache_write_tokens: 5 };
 
 describe('context history', () => {
+  it('preserves price coverage beyond the retained chart on replay and on live updates', () => {
+    const messages = Array.from({ length: CONTEXT_HISTORY_LIMIT + 1 }, (_, n) =>
+      assistantMessage('price-' + n, [stepMetaPart({ cost_usd: n === 0 ? 0 : 0.00001 })]));
+    const history = restoreContext(SESSION_ID,
+      [messages[0], ...messages, assistantMessage('foreign', [stepMetaPart({ cost_usd: -1 })], 1, SESSION_ID_2)], models);
+    const totals = totalUsage(buildTurnsFromMessages(messages));
+    expect(history.entries).toHaveLength(CONTEXT_HISTORY_LIMIT);
+    expect(history.entries.every(row => row.kind === 'step' && row.cost === 0.00001)).toBe(true);
+    const expected = { priced: CONTEXT_HISTORY_LIMIT, unpriced: 1, bounded: true, status: 'partial', invalid: false };
+    expect(contextDetails(history, totals, direct.id, models).price).toMatchObject(expected);
+    let live = emptyContext();
+    for (let i = 0; i < messages.length; i++) {
+      live = measureStep(live, direct.id, usage, models, 'price-' + i, i === 0 ? 0 : 0.00001, undefined, i + 1);
+    }
+    expect(contextDetails(live, totals, direct.id, models).price).toMatchObject(expected);
+    expect(restoreContext(null, messages, models, undefined, live.entries).prices).toEqual(emptyContext().prices);
+    const invalid = restoreContext(SESSION_ID, [
+      assistantMessage('bad', [stepMetaPart({ cost_usd: -0.00001 })]), ...messages.slice(1),
+    ], models);
+    expect(contextDetails(invalid, totals, direct.id, models).price.status).toBe('unavailable');
+    const priced = restoreContext(SESSION_ID, [
+      assistantMessage('one', [stepMetaPart()]), ...messages.slice(1),
+    ], models);
+    expect(contextDetails(priced, totals, direct.id, models).price).toMatchObject({ bounded: true, status: 'reported' });
+  });
+
+  it('keeps price readings when count telemetry is absent without retaining a message or model', () => {
+    const none = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 };
+    expect(contextReading(none, 0, direct, 'PRIVATE', 0)).toEqual({ kind: 'unreported', cost: 0 });
+    expect(contextReading(none, 0, direct, 'PRIVATE', 0.00001)).toEqual({ kind: 'unreported', cost: 0.00001 });
+    expect(contextReading(none, 0, direct, 'PRIVATE', -1)).toEqual({ kind: 'unreported', cost: null });
+    const invalid = measureStep(emptyContext(), direct.id, { ...usage, output_tokens: -1 }, models, 'x', 0);
+    expect(invalid.measurement).toEqual({ status: 'unreported' });
+  });
+
   it('separates each measurement from cumulative totals, summary text and another chat', () => {
     const steps = [
       userMessage('first', 'PRIVATE prompt'),

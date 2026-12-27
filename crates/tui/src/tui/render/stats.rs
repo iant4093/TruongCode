@@ -7,7 +7,7 @@ use super::{
 use crate::cli::stats::{date, DAY};
 use crate::tui::stats::{Period, Report, Status, View};
 
-fn calendar(report: &Report, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+fn calendar(report: &Report, width: usize, theme: &Theme, large: bool) -> Vec<Line<'static>> {
     let muted = theme.muted_style();
     // 1970-01-01 was Thursday. Use a Monday-first UTC calendar.
     let monday = |day: i64| day - (day + 3).rem_euclid(7);
@@ -20,7 +20,18 @@ fn calendar(report: &Report, width: usize, theme: &Theme) -> Vec<Line<'static>> 
     } else {
         "Replies by day".into()
     };
-    let mut rows = vec![Line::styled(truncate_display(&title, width), muted)];
+    // Activity levels are ranks among the observed counts, not fixed thresholds.
+    let mut heading = Line::styled(truncate_display(&title, width), muted);
+    if large {
+        heading.spans.extend([
+            Span::styled("    Less  · ", muted),
+            Span::styled("░ ▒ ", Style::new().fg(theme.secondary)),
+            Span::styled("▓ ", Style::new().fg(theme.accent_soft)),
+            Span::styled("█", Style::new().fg(theme.accent)),
+            Span::styled("  More", muted),
+        ]);
+    }
+    let mut rows = vec![heading];
     // Label months by the Thursday of each week. Keep partial weeks
     // within the selected range and omit labels that have no room.
     let months = [
@@ -74,7 +85,92 @@ fn calendar(report: &Report, width: usize, theme: &Theme) -> Vec<Line<'static>> 
     rows
 }
 
-fn content(menu: &View, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+// Each glyph is three cells wide. Separate thousands with one extra
+// column. The exact text alongside the digits remains readable by assistive
+// tools, and the text-only layout is used if either column would clip.
+fn digits(value: u128) -> [String; 3] {
+    const DIGITS: [[&str; 3]; 10] = [
+        ["█▀█", "█ █", "█▄█"],
+        ["▄█ ", " █ ", "▄█▄"],
+        ["▀▀█", "█▀▀", "█▄▄"],
+        ["▀▀█", " ▀█", "▄▄█"],
+        ["█ █", "▀▀█", "  █"],
+        ["█▀▀", "▀▀█", "▄▄█"],
+        ["█▀▀", "█▀█", "█▄█"],
+        ["▀▀█", " ▄▀", " █ "],
+        ["█▀█", "█▀█", "█▄█"],
+        ["█▀█", "▀▀█", "▄▄█"],
+    ];
+    let raw = value.to_string();
+    let mut lines: [String; 3] = Default::default();
+    for (i, byte) in raw.bytes().enumerate() {
+        let glyph = DIGITS[usize::from(byte - b'0')];
+        for (row, cells) in lines.iter_mut().zip(glyph) {
+            if i != 0 {
+                row.push(' ');
+                if (raw.len() - i).is_multiple_of(3) {
+                    row.push(' ');
+                }
+            }
+            row.push_str(cells);
+        }
+    }
+    lines
+}
+
+fn headline(report: &Report, width: usize, theme: &Theme, large: bool) -> Vec<Line<'static>> {
+    let normal = Style::new().fg(theme.text);
+    let bold = normal.fg(theme.secondary).add_modifier(Modifier::BOLD);
+    let total = format!(
+        "{} tokens{}",
+        report.tokens,
+        if report.partial_tokens {
+            " · recorded only"
+        } else {
+            ""
+        }
+    );
+    if large && report.tokens > 0 {
+        let numbers = digits(report.tokens);
+        let captions = [total.as_str(), &report.sessions, &report.metrics];
+        let room = numbers[0].chars().count() + 5;
+        if captions.iter().all(|s| room + s.chars().count() <= width) {
+            return numbers
+                .into_iter()
+                .zip(captions)
+                .enumerate()
+                .map(|(i, (row, text))| {
+                    Line::from(vec![
+                        Span::styled(row, Style::new().fg(theme.accent)),
+                        Span::styled("  │  ", Style::new().fg(theme.border)),
+                        Span::styled(text.to_owned(), if i == 0 { bold } else { normal }),
+                    ])
+                })
+                .collect();
+        }
+    }
+    let mut lines = render_text_block(&total, width, bold, &[]);
+    // Wrap at metric boundaries before splitting a label from its value.
+    let mut row = String::new();
+    for metric in [&report.sessions, &report.metrics]
+        .into_iter()
+        .flat_map(|s| s.split(" · "))
+    {
+        if !row.is_empty() {
+            if row.chars().count() + 3 + metric.chars().count() > width {
+                lines.extend(render_text_block(&row, width, normal, &[]));
+                row.clear();
+            } else {
+                row.push_str(" · ");
+            }
+        }
+        row.push_str(metric);
+    }
+    lines.extend(render_text_block(&row, width, normal, &[]));
+    lines
+}
+
+fn content(menu: &View, width: usize, theme: &Theme, large: bool) -> Vec<Line<'static>> {
     let normal = Style::new().fg(theme.text);
     let bold = normal.fg(theme.secondary).add_modifier(Modifier::BOLD);
     let report = match &menu.status {
@@ -111,15 +207,9 @@ fn content(menu: &View, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         ));
         return lines;
     }
-    lines.extend(render_text_block(
-        &format!("{} tokens", report.tokens),
-        width,
-        bold,
-        &[],
-    ));
-    lines.extend(render_text_block(&report.metrics, width, normal, &[]));
+    lines.extend(headline(report, width, theme, large));
     lines.push(Line::default());
-    lines.extend(calendar(report, width, theme));
+    lines.extend(calendar(report, width, theme, large));
     for section in &report.summary {
         lines.extend(render_text_block(section, width, normal, &[]));
     }
@@ -135,7 +225,12 @@ fn content(menu: &View, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     lines
 }
 
-pub(super) fn draw(frame: &mut Frame, menu: &View, theme: &Theme) -> (usize, usize) {
+pub(super) fn draw(
+    frame: &mut Frame,
+    menu: &View,
+    theme: &Theme,
+    graphics: bool,
+) -> (usize, usize) {
     let area = frame.area();
     frame.render_widget(Clear, area);
     frame.render_widget(Block::new().style(theme.base()), area);
@@ -146,7 +241,7 @@ pub(super) fn draw(frame: &mut Frame, menu: &View, theme: &Theme) -> (usize, usi
     let rect = centered_rect(area, area.width.saturating_sub(2).min(112), area.height);
     let width = usize::from(rect.width);
     let page = usize::from(rect.height - 2);
-    let rows = content(menu, width, theme);
+    let rows = content(menu, width, theme, graphics && width >= 70 && page >= 26);
     let limit = rows.len().saturating_sub(page);
     let offset = menu.offset.min(limit);
     let period = menu.period.label();
@@ -179,4 +274,27 @@ pub(super) fn draw(frame: &mut Frame, menu: &View, theme: &Theme) -> (usize, usi
     ));
     frame.render_widget(Paragraph::new(Text::from(lines)), rect);
     (page, limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_totals_separate_thousands_without_losing_or_clipping_a_digit() {
+        let unique = (0..10)
+            .map(digits)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(), 10);
+        assert_eq!(digits(0), ["█▀█", "█ █", "█▄█"]);
+        for n in [1, 12, 123, 1234, 10000, 1000000, u128::MAX] {
+            let count = n.to_string().len();
+            let expected = count * 4 - 1 + (count - 1) / 3;
+            for row in digits(n) {
+                assert_eq!(Span::raw(row).width(), expected);
+            }
+        }
+        let example = digits(1_234_567);
+        assert_eq!(example[0], "▄█   ▀▀█ ▀▀█ █ █  █▀▀ █▀▀ ▀▀█");
+    }
 }

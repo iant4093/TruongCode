@@ -152,10 +152,7 @@ fn entry_text<'a>(
             if !prompts_only {
                 return None;
             }
-            (
-                "You",
-                Cow::Owned(super::display::folded_prompt_label(text.len())),
-            )
+            ("You", Cow::Owned(state.folded_prompt_label(text.len())))
         }
         TranscriptEntry::User { text } => ("You", markdown::search_text(text, true)),
         _ if prompts_only => return None,

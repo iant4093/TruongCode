@@ -2,7 +2,10 @@ import { isPrivateCommand } from './secretCommands';
 import type { ReasoningVariantId } from '../contract';
 import { isAccessMode, loadAccessModes, saveAccessModes, type AccessMode } from './accessMode';
 import { loadDrafts, MAX_DRAFT_LENGTH, MAX_DRAFT_ENTRIES, saveDrafts } from './drafts';
-import { loadQueueStore, parseQueueStore, saveQueueStore, type QueuedPrompt } from './followups';
+import {
+  loadQueueStore, MAX_QUEUE_ITEMS, parseQueueStore, plainSteerText, saveQueueStore, type QueuedPrompt,
+} from './followups';
+import { deliveryAttemptId } from './queueDelivery';
 import { clearNewThreadDraftMeta } from './newThreadDraft';
 
 export const WORKSPACE_DRAFTS_KEY = 'truongcode.ui.workspaceDrafts.v1';
@@ -125,7 +128,7 @@ type QueueLink = {
 };
 
 function routing(row: QueuedPrompt) {
-  return JSON.stringify([row.target, row.overrides]);
+  return JSON.stringify([row.target, row.overrides, row.delivery]);
 }
 
 /** Snapshot by reference for the long strings. Only short metadata is encoded. */
@@ -218,6 +221,78 @@ function workspaceDraftWire(book: DraftBook): string {
   const entries = book.entries.slice(-MAX_DRAFT_ENTRIES).map(entry).filter(Boolean);
   const unassigned = content(book.unassigned, true);
   return JSON.stringify({ version: 1, entries, unassigned });
+}
+
+/** A new chat doesn't have a server ID yet. While awaiting that ID keep a
+ * review-only row in the saved project, independent of its editable tail.
+ * After a restart this is an ordinary unconfirmed row without a target. */
+export interface DraftDelivery {
+  workspace: string;
+  index: number;
+  pending: QueuedPrompt;
+  /** The exact live queue item is returned only after a definite refusal. */
+  original?: QueuedPrompt;
+}
+
+export function draftDelivery(
+  book: DraftBook, workspace: string, source: string | QueuedPrompt,
+): DraftDelivery | undefined {
+  const draft = draftAt(book, workspace);
+  if (!draft) return;
+  const attempt = deliveryAttemptId();
+  if (!attempt) return;
+  const delivery = { attempt, destination: { kind: 'draft' as const, workspace } };
+  const queue = draft.queue ?? [];
+  if (typeof source === 'string') {
+    if (draft.text !== source || !plainSteerText(source.trim()) || isPrivateCommand(source) ||
+        source.length > MAX_DRAFT_LENGTH || queue.length >= MAX_QUEUE_ITEMS) return;
+    return { workspace, index: 0, pending: { id: attempt, text: source, createdAt: Date.now(), delivery } };
+  }
+  const index = queue.findIndex(row => row.id === source.id);
+  const item = queue[index];
+  if (!item || item.text !== source.text || item.createdAt !== source.createdAt ||
+      routing(item) !== routing(source) || source.sending) return;
+  const { id, text, createdAt, overrides } = item;
+  return { workspace, index, original: source, pending: { id, text, createdAt, ...(overrides && { overrides }), delivery } };
+}
+
+export function withDraftDelivery(queue: QueuedPrompt[] = [], { pending, index }: DraftDelivery) {
+  if (queue.length >= MAX_QUEUE_ITEMS || queue.some(item => item.id === pending.id)) return;
+  const rows = queue.slice();
+  rows.splice(index, 0, pending);
+  return rows;
+}
+
+function pendingBook(book: DraftBook, delivery?: DraftDelivery) {
+  if (!delivery) return book;
+  const draft = draftAt(book, delivery.workspace);
+  const queue = withDraftDelivery(draft?.queue, delivery);
+  if (!queue || (!draft && book.entries.length >= MAX_DRAFT_ENTRIES)) return;
+  return patchDraft(book, delivery.workspace, { queue, held: true });
+}
+
+/** Compare the entire book, including the exact in-flight attempt, before
+ * any write. A different launch may have reviewed it and started a retry. */
+export function replaceWorkspaceDrafts(
+  current: DraftBook, next: DraftBook, workspace: string, before?: DraftDelivery, after?: DraftDelivery,
+  storage = local(),
+): boolean {
+  if (!storage) return false;
+  const previous = pendingBook(current, before);
+  const candidate = pendingBook(next, after);
+  if (!previous || !candidate || previous.entries.some(row =>
+    row.workspace !== workspace && row.queue?.some(item => item.delivery) && !draftAt(candidate, row.workspace))) {
+    return false;
+  }
+  try {
+    if (storage.getItem(WORKSPACE_DRAFTS_KEY) !== workspaceDraftWire(previous)) return false;
+    const value = workspaceDraftWire(candidate);
+    if (value.length > MAX_BOOK_LENGTH) return false;
+    storage.setItem(WORKSPACE_DRAFTS_KEY, value);
+    return storage.getItem(WORKSPACE_DRAFTS_KEY) === value;
+  } catch {
+    return false;
+  }
 }
 
 /** A recovered queue must not replace a newer draft or evict another project. */

@@ -276,6 +276,80 @@ impl Summary {
     }
 }
 
+/// Only the invoking transcript can supply this target. The palette does not
+/// look at newly exposed rows behind it or keep a copy of the summary.
+pub(super) struct PaletteSummary {
+    source: Summary,
+    pub(super) screen: Size,
+    pub(super) reviewed: bool,
+    pub(super) owner: Weak<()>,
+}
+
+impl fmt::Debug for PaletteSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PaletteSummary").finish_non_exhaustive()
+    }
+}
+
+impl PaletteSummary {
+    fn eligible(state: &AppState) -> bool {
+        state.tab_idle()
+            && state.worker_parent.is_none()
+            && state.tabs.running.is_empty()
+            && state.stream_assistant.is_none()
+            && state.stream_reasoning.is_none()
+            && !state.quiet_mini()
+            && !state.terminals.visible()
+            && !state.selection.active()
+            && !state.debug.panel
+            && !state.quit_armed
+            && !state.leader_pending()
+            && !state.composer.rejected_setup
+            && state.status_location().is_none()
+            && state.restored_review().is_none()
+            && (state.overlay.is_none() || matches!(state.overlay, Overlay::Palette(_)))
+    }
+
+    pub(super) fn painted(
+        state: &AppState,
+        screen: Size,
+        entry: usize,
+        fold: bool,
+    ) -> Option<Box<Self>> {
+        if !state.overlay.is_none() || !Self::eligible(state) {
+            return None;
+        }
+        Some(Box::new(Self {
+            source: Summary::capture(state, entry, fold)?,
+            screen,
+            reviewed: false,
+            owner: Weak::new(),
+        }))
+    }
+
+    pub(super) fn current(&self, state: &AppState) -> bool {
+        Self::eligible(state)
+            && Summary::capture(state, self.source.entry, self.source.fold).as_ref()
+                == Some(&self.source)
+    }
+
+    pub(super) fn disclose(
+        self,
+        state: &mut AppState,
+        owner: &Arc<()>,
+        check: impl FnOnce() -> Result<Guard, &'static str>,
+    ) -> Result<(), &'static str> {
+        if !self.reviewed
+            || !self.owner.ptr_eq(&Arc::downgrade(owner))
+            || !state.overlay.is_none()
+            || !self.current(state)
+        {
+            return Err("Reopen the command palette from the visible summary.");
+        }
+        self.source.disclose(state, check)
+    }
+}
+
 // A group may refer to completed cards and folded thoughts. A disclosure
 // enumerates headings only, never their results or the text of a thought.
 const MAX_ACTIVITY: usize = 64;

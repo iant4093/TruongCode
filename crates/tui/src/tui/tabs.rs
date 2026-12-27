@@ -195,20 +195,21 @@ impl Destination {
     }
 }
 
-/// The clicked source is reverified using metadata only until the picker
-/// receives a separate deliberate key. No draft, prompt or title is held.
-pub(super) struct Link {
+/// A click owns an explicit chat review. A hover can only retain the
+/// read-only database revision. The types prevent promoting a hover
+/// directly to a click. Neither holds a draft, prompt or title.
+pub(super) struct Link<Revision = Uuid> {
     pub destination: Destination,
     pub index: usize,
     pub message: Uuid,
     pub created: i64,
     pub reply: bool,
-    pub revision: Uuid,
+    pub revision: Revision,
     pub epoch: u64,
     pub screen: Option<ratatui::layout::Size>,
 }
 
-impl fmt::Debug for Link {
+impl<Revision> fmt::Debug for Link<Revision> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Link").finish_non_exhaustive()
     }

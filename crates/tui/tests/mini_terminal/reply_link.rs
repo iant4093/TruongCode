@@ -61,6 +61,9 @@ async fn completed_reply_requires_a_fresh_choice_of_an_open_chat_in_full_and_pri
         term.send(b"\x1b[200~private unsent edit\x1b[201~");
         screen.wait(&mut term, &["private unsent edit", &marker]);
         let (x, y) = tool_control(&mut term, 37, 118, &marker);
+        term.send(format!("\x1b[<35;{x};{y}M").as_bytes());
+        term.wait("@private_title");
+        term.wait("Click to review");
         let start = term.mark;
         term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\r").as_bytes());
         term.wait("Enter opens mentioned chat");
@@ -88,6 +91,8 @@ async fn completed_reply_requires_a_fresh_choice_of_an_open_chat_in_full_and_pri
             "private unsent edit",
             &marker,
             "Enter opens mentioned chat",
+            "@private_title",
+            "Click to review",
             "RECENT_REPLY",
         ] {
             assert!(!public.contains(text));

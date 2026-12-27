@@ -668,6 +668,7 @@ export function buildTurnsFromMessages(
   messages: readonly MessageDto[],
   previousTools?: ReadonlyMap<string, PreviousTool>,
   foregroundShells?: readonly [string, string][],
+  usageOwner?: string | null,
 ): TurnView[] {
   const results = new Map<string, ToolResultInfo>();
   const owners = new Map<string, { id: string; session: string; name: string; args?: unknown }>();
@@ -888,6 +889,9 @@ export function buildTurnsFromMessages(
             appendBlockDraft(turn, { kind: 'compaction', summary: part.summary });
             break;
           case 'step_meta':
+            // Match restoreContext's scope without changing the messages
+            // used for transcript identity or tool-result pairing.
+            if (usageOwner !== undefined && (!usageOwner || message.session_id !== usageOwner)) break;
             if (measured.has(message.id)) break;
             compacted ??= message.parts.some((item) => item.type === 'compaction');
             if (compacted) break;

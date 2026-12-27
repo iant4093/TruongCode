@@ -17,7 +17,7 @@ export function writeSavedQueueChange(
   return keys.length === 0 ? saveQueueAppend(before, after, storage) : replaceSavedQueues(before, after, storage);
 }
 
-function attemptId() {
+export function deliveryAttemptId() {
   try {
     return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
   } catch {
@@ -42,7 +42,7 @@ export function queueDelivery(store: QueueStore, item: QueuedPrompt, target: Des
   const rows = store[key];
   const index = rows?.indexOf(item) ?? -1;
   if (index < 0 || rows.some(row => row.sending || (row !== item && row.id === item.id))) return;
-  const attempt = attemptId();
+  const attempt = deliveryAttemptId();
   if (!attempt) return;
   const destination = { ...target };
   const { target: _owner, ...content } = item;

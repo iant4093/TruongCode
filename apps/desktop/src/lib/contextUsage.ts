@@ -17,11 +17,17 @@ export interface ContextHistory {
   recent?: { message: string; step: number };
   // Only the cache tokens that the provider excluded from input_tokens.
   additionalInput: number;
+  // Fixed counters for all observed reports. The chart itself retains only
+  // a short tail, so its visible entries cannot establish price coverage.
+  prices: { priced: number; unpriced: number; missing: number; invalid: boolean };
   policy?: ContextPolicy;
 }
 
 export function emptyContext(policy?: ContextPolicy): ContextHistory {
-  return { measurement: { status: 'empty' }, entries: [], additionalInput: 0, policy };
+  return {
+    measurement: { status: 'empty' }, entries: [], additionalInput: 0,
+    prices: { priced: 0, unpriced: 0, missing: 0, invalid: false }, policy,
+  };
 }
 
 export function afterCompaction(history: ContextHistory): ContextHistory {
@@ -46,23 +52,43 @@ function account(
   const disjoint = route?.cache_in_input === false || input === 0;
   const extra = disjoint ? cached : 0;
   const used = input + extra + tokens(usage.output_tokens);
+  const reading = contextReading(usage, used, ambiguous ? undefined : route, message, cost);
+  const prices = { ...history.prices };
+  if (cost === undefined) prices.missing++;
+  else if (!Number.isFinite(cost) || cost < 0) prices.invalid = true;
+  else if (cost === 0) prices.unpriced++;
+  else prices.priced++;
   return {
-    ...history,
+    ...history, prices,
     additionalInput: history.additionalInput + extra,
-    entries: appendContext(history.entries, contextReading(usage, used, ambiguous ? undefined : route, message, cost),
-      estimate),
-    measurement: used > 0 && model
+    entries: appendContext(history.entries, reading, estimate),
+    measurement: reading.kind === 'step' && model
       ? { status: 'measured', model, used }
       : { status: 'unreported' },
   };
 }
 
+// Live and restored readings have the same public shape. appendContext
+// keeps the exact entry objects until eviction. Tie a number to the entry
+// only, never a separate list of live message IDs or event payloads.
+const liveSteps = new WeakMap<ContextEntry, number>();
+
+export function reportedStep(history: ContextHistory, message: string, step: number) {
+  if (history.restored?.has(message) ||
+      (history.recent?.message === message && history.recent.step === step)) return true;
+  return typeof message === 'string' && Number.isSafeInteger(step) && history.entries.some(entry =>
+    (entry.kind === 'step' ? entry.message : entry.estimate?.message) === message && liveSteps.get(entry) === step);
+}
+
 export function measureStep(
   history: ContextHistory, model: string, usage: TokenUsage, models: readonly ModelDto[],
-  message?: string, cost?: number, estimate?: EstimatedInput,
+  message?: string, cost?: number, estimate?: EstimatedInput, step?: number,
 ): ContextHistory {
   const routes = models.filter((entry) => entry.id === model);
-  return account(history, model, usage, routes[0], message, cost, routes.length > 1, estimate);
+  const next = account(history, model, usage, routes[0], message, cost, routes.length > 1, estimate);
+  const entry = next.entries.at(-1);
+  if (entry && step !== undefined && Number.isSafeInteger(step)) liveSteps.set(entry, step);
+  return next;
 }
 
 export function restoreContext(
@@ -79,6 +105,9 @@ export function restoreContext(
   }
   let history = emptyContext(policy);
   const restored = new Set<string>();
+  // An older saved response can appear first as plain text and later
+  // with metadata. Count an absent receipt only once, after replay.
+  const missing = new Set<string>();
   for (const message of messages) {
     if (message.session_id !== session || (message.role !== 'assistant' && message.role !== 'user')) continue;
     if (message.parts.some((part) => part.type === 'compaction')) {
@@ -88,17 +117,30 @@ export function restoreContext(
     if (message.role !== 'assistant' || restored.has(message.id)) continue;
     const report = message.parts.find((part) => part.type === 'step_meta');
     if (report) {
+      missing.delete(message.id);
       restored.add(message.id);
       history = account(history, report.model_id, report, routes.get(report.model_id),
         message.id, report.cost_usd, ambiguous.has(report.model_id), confirmed?.get(message.id));
-    } else {
+    } else if (!missing.has(message.id)) {
+      missing.add(message.id);
       history = {
         ...history, measurement: { status: 'unreported' },
         entries: appendContext(history.entries, { kind: 'unreported' }),
       };
     }
   }
+  if (missing.size) history = {
+    ...history, prices: { ...history.prices, missing: history.prices.missing + missing.size },
+  };
   return restored.size ? { ...history, restored } : history;
+}
+
+function priceStatus(history: ContextHistory, cost: number, hasTokens: boolean) {
+  const { priced, unpriced, missing, invalid } = history.prices;
+  if (invalid || !Number.isFinite(cost) || cost < 0 || (cost === 0 && priced > 0)) return 'unavailable';
+  if (cost > 0) return unpriced || missing || !priced ? 'partial' : 'reported';
+  if (unpriced) return 'unpriced';
+  return hasTokens || missing || history.entries.length ? 'unavailable' : 'empty';
 }
 
 export function contextDetails(
@@ -122,6 +164,12 @@ export function contextDetails(
     input, output, total: input + output,
     read: tokens(totals.cacheReadTokens), written: tokens(totals.cacheWriteTokens),
     cost: Number.isFinite(totals.costUsd) ? Math.max(0, totals.costUsd) : 0,
+    price: {
+      ...history.prices,
+      status: priceStatus(history, totals.costUsd,
+        !!(input || output || totals.cacheReadTokens || totals.cacheWriteTokens)),
+      bounded: (history.entries[0]?.order ?? 1) > 1,
+    },
   };
 }
 

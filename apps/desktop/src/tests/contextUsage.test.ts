@@ -62,6 +62,32 @@ describe('last reported context and session totals', () => {
     expect(contextDetails(history, emptyTotals(), chat.id, [])).toMatchObject({ limit: 0, fraction: null });
   });
 
+  it('never attributes a foreign saved step to the displayed chat', () => {
+    const board = stateFromSnapshot(snapshot({ model_id: chat.id, models, messages: [
+      userMessage('q', 'hello'), assistantMessage('mine', [stepMetaPart({ model_id: chat.id, cost_usd: 0 })]),
+      assistantMessage('other', [stepMetaPart({ model_id: chat.id, cost_usd: 10 })], 20, SESSION_ID_2),
+    ] }));
+    const details = contextDetails(board.contextHistory, totalUsage(board.turns), chat.id, models);
+    expect(details).toMatchObject({ total: 120, cost: 0, price: { status: 'unpriced', unpriced: 1 } });
+    const next = stateFromSessionDetail(board, {
+      session: session({ id: SESSION_ID_2 }), agent: 'build', mode: 'build', model_id: chat.id, busy: false,
+      reasoning_effort: null, reasoning_variants: [], running_session_id: null,
+      messages: [
+        assistantMessage('same-id', [stepMetaPart({ model_id: chat.id, cost_usd: 0 })]),
+        assistantMessage('same-id', [stepMetaPart({ model_id: chat.id, cost_usd: 0.25 })], 1, SESSION_ID_2),
+      ],
+    });
+    expect(contextDetails(next.contextHistory, totalUsage(next.turns), chat.id, models)).toMatchObject({
+      total: 120, cost: 0.25, price: { status: 'reported', unpriced: 0 },
+    });
+    const blank = stateFromSnapshot(snapshot({
+      model_id: chat.id, models, session: null, messages: [assistantMessage('old', [stepMetaPart()])],
+    }));
+    expect(contextDetails(blank.contextHistory, totalUsage(blank.turns), chat.id, models)).toMatchObject({
+      total: 0, cost: 0, price: { status: 'empty' },
+    });
+  });
+
   it('applies live step and compaction events only to the current chat, then resets on switch', () => {
     const board = stateFromSnapshot(snapshot({ busy: true, running_session_id: SESSION_ID,
       messages: [userMessage('question', 'inspect')], models, model_id: chat.id, context_policy: policy }));
@@ -96,6 +122,61 @@ describe('last reported context and session totals', () => {
     const live = applyAgentEvent(stateFromSnapshot({ ...start, messages: [userMessage('q', 'inspect')] }), finished);
     expect(applyAgentEvent(live, finished)).toBe(live);
     expect(totalUsage(live.turns).inputTokens).toBe(100);
+  });
+
+  it('does not count a repeated live report after receiving another step', () => {
+    const board = stateFromSnapshot(snapshot({
+      model_id: chat.id, models, busy: true, running_session_id: SESSION_ID, messages: [userMessage('q', 'inspect')],
+    }));
+    const first = applyAgentEvent(board, finished);
+    const second = applyAgentEvent(first, { ...finished, message_id: 'second', step: 2 });
+    const duplicate = applyAgentEvent(second, finished);
+    expect(totalUsage(duplicate.turns)).toEqual(totalUsage(second.turns));
+    expect(duplicate.contextHistory).toBe(second.contextHistory);
+    expect(duplicate.contextHistory.prices).toEqual({ priced: 2, unpriced: 0, missing: 0, invalid: false });
+
+    // Some hosts reuse the same message ID on separate steps. Repeating
+    // the number on a different message is also a distinct receipt.
+    const third = applyAgentEvent(second, { ...finished, step: 2, cost_usd: 0 });
+    expect(third.contextHistory.prices).toMatchObject({ priced: 2, unpriced: 1 });
+    const other = applyAgentEvent(third, { ...finished, session_id: SESSION_ID_2, cost_usd: 0 });
+    expect(other.contextHistory).toBe(third.contextHistory);
+    const newBoard = stateFromSnapshot(snapshot({
+      model_id: chat.id, models, busy: true, running_session_id: SESSION_ID_2,
+      session: session({ id: SESSION_ID_2 }), messages: [],
+    }));
+    const fresh = applyAgentEvent(newBoard, { ...finished, session_id: SESSION_ID_2, cost_usd: 0 });
+    expect(fresh.contextHistory.prices).toMatchObject({ priced: 0, unpriced: 1 });
+  });
+
+  it('distinguishes no activity, tokens without a cost, zero price and missing reports', () => {
+    const blank = emptyContext();
+    const price = (history: typeof blank, costUsd = 0) =>
+      contextDetails(history, { ...emptyTotals(), costUsd }, chat.id, models).price;
+    expect(price(blank).status).toBe('empty');
+    expect(contextDetails(blank, { ...emptyTotals(), inputTokens: 2 }, chat.id, models).price.status).toBe('unavailable');
+    const unknown = measureStep(blank, chat.id, sample, models, 'one', 0);
+    expect(price(unknown)).toMatchObject({ unpriced: 1, priced: 0, status: 'unpriced' });
+    expect(price(afterCompaction(unknown))).toEqual(price(unknown));
+    const tiny = measureStep(unknown, chat.id, sample, models, 'two', Number.MIN_VALUE);
+    expect(price(tiny, Number.MIN_VALUE)).toMatchObject({ status: 'partial', priced: 1, unpriced: 1 });
+    expect(price(tiny).status).toBe('unavailable');
+    const missing = restoreContext(SESSION_ID, [assistantMessage('a', []), assistantMessage('a', [])], models);
+    expect(price(missing)).toMatchObject({ status: 'unavailable', missing: 1 });
+    expect(price(measureStep(missing, chat.id, sample, models, 'b', 0.01), 0.01).status).toBe('partial');
+    const recovered = restoreContext(SESSION_ID,
+      [assistantMessage('a', []), assistantMessage('a', [stepMetaPart()])], models);
+    expect(price(recovered, 0.001)).toMatchObject({ status: 'reported', missing: 0, priced: 1 });
+    expect(price(blank).status).toBe('empty');
+  });
+
+  it.each([-0.05, NaN, Infinity])('never turns a malformed price (%s) into an observed estimate', amount => {
+    const history = measureStep(emptyContext(), chat.id, sample, models, 'x', amount);
+    const later = measureStep(history, chat.id, sample, models, 'y', 0.5);
+    const details = contextDetails(later, { ...emptyTotals(), costUsd: 0.45 }, chat.id, models);
+    expect(details.price).toMatchObject({ invalid: true, status: 'unavailable', priced: 1, unpriced: 0 });
+    expect(contextDetails(emptyContext(), { ...emptyTotals(), costUsd: amount }, chat.id, models).price.status)
+      .toBe('unavailable');
   });
 
   it('hides IDs from unknown routes and clears stale telemetry after an unreported reply', () => {

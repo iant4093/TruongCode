@@ -2379,6 +2379,58 @@ mod pointer {
     }
 
     #[tokio::test]
+    async fn effective_fold_summary_uses_only_current_hint_cells_when_the_leader_changes() {
+        let endpoint = MockAnthropic::start().await;
+        for (profile, f11, hint) in [
+            ("{}", true, "Ctrl+X/F11 C to expand"),
+            (r#"{"leader":"f11"}"#, false, "F11 C to expand"),
+            (r#"{"leader":"f5,f11"}"#, false, "F11 C to expand"),
+            (r#"{"leader":"none"}"#, false, "Click to expand"),
+            (r#"{"prompt_queue":"<leader>c"}"#, false, "Click to expand"),
+        ] {
+            let fixture = TuiFixture::new(&endpoint.base_url);
+            let mut host = test_host(&fixture).await;
+            host.state.keymap = serde_json::from_str(profile).unwrap();
+            host.state.view.f11_leader = f11;
+            let entry = host.state.transcript.len();
+            host.state.transcript.push(summary("private tail"));
+            let size = (112, 44);
+            assert!(paint(&mut host, size, "Ctrl+X C").is_empty());
+            let row = paint(&mut host, size, hint);
+            assert_eq!(row.len(), 1, "{profile}");
+            let (x, y) = row[0];
+            click(&mut host, (x + hint.len() as u16, y)).await;
+            assert!(paint(&mut host, size, "private tail").is_empty());
+            click(&mut host, (x + hint.len() as u16 - 1, y)).await;
+            assert_eq!(paint(&mut host, size, "private tail").len(), 1);
+            let header = paint(&mut host, size, "context compacted")[0];
+            click(&mut host, header).await;
+            assert!(host.state.summary_folded(entry));
+            let action = hint
+                .strip_suffix(" to expand")
+                .filter(|key| *key != "Click")
+                .unwrap_or(hint);
+            assert_eq!(
+                paint(&mut host, size, &format!("summary folded · {action}")).len(),
+                1
+            );
+            if hint.starts_with("Click") {
+                host.state.view.mouse_capture = false;
+                assert!(paint(&mut host, size, "Click").is_empty());
+                assert!(paint(&mut host, size, "Ctrl+X C").is_empty());
+                host.state.folded_summaries.clear();
+                assert_eq!(
+                    paint(&mut host, size, "/settings compaction summaries").len(),
+                    1
+                );
+                assert!(paint(&mut host, size, "private tail").is_empty());
+            }
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
     async fn clicking_the_compaction_header_or_hint_targets_only_that_summary() {
         let endpoint = MockAnthropic::start().await;
         for mini in [false, true] {
@@ -2442,6 +2494,104 @@ mod pointer {
             assert_eq!(host.state.composer.text(), "draft kept");
             assert_eq!(host.state.view, view);
             assert!(host.state.overlay.is_none());
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn summary_palette_rechecks_the_same_protected_source_and_live_owner() {
+        let endpoint = MockAnthropic::start().await;
+        for cause in [
+            "resize",
+            "resize-event",
+            "focus",
+            "paste",
+            "reselect",
+            "repeat",
+            "synthetic",
+            "changed",
+            "same-size",
+            "owner",
+            "archive",
+            "policy",
+            "secret",
+            "joined",
+            "sensitive",
+            "controls",
+            "worker",
+            "busy",
+        ] {
+            let fixture = TuiFixture::new(&endpoint.base_url);
+            if cause == "policy" {
+                fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n");
+            }
+            let mut host = test_host(&fixture).await;
+            host.state.composer.set_text("preserve this draft");
+            let index = host.state.transcript.len();
+            let tail = match cause {
+                "secret" => "tui-test-key",
+                "joined" => "tui-test\n-key",
+                "sensitive" => "Authorization: PRIVATE_TAIL",
+                "controls" => "unsafe\u{202e}tail",
+                _ => "PRIVATE_TAIL",
+            };
+            host.state.transcript.push(summary(tail));
+            let size = (105, 41);
+            assert_eq!(paint(&mut host, size, "context compacted").len(), 1);
+            super::super::palette::search_summary(&mut host, "session.compaction.toggle").await;
+            assert_eq!(
+                paint(&mut host, size, "Toggle compaction summary").len(),
+                1,
+                "{cause}"
+            );
+            match cause {
+                "resize" => {
+                    paint(&mut host, (19, 34), "Toggle");
+                    paint(&mut host, size, "Toggle");
+                }
+                "resize-event" => {
+                    host.handle_terminal_event(Event::Resize(19, 34)).await;
+                }
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                }
+                "paste" => {
+                    host.handle_terminal_event(Event::Paste(" ".into())).await;
+                }
+                "reselect" => {
+                    key(&mut host, KeyCode::Up).await;
+                    key(&mut host, KeyCode::Down).await;
+                }
+                "changed" => host.state.transcript_epoch += 1,
+                "same-size" => host.state.transcript[index] = summary("ANOTHER_TAIL"),
+                "owner" => host.checkout_owner = Arc::new(()),
+                "archive" => {
+                    host.runtime
+                        .repository
+                        .set_session_archived(host.session_id, true)
+                        .unwrap();
+                }
+                "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+                "busy" => host.state.busy = true,
+                _ => {}
+            }
+            match cause {
+                "synthetic" => host_key_plain(&mut host, KeyCode::Enter).await,
+                "repeat" => {
+                    let mut enter = KeyEvent::from(KeyCode::Enter);
+                    enter.kind = crossterm::event::KeyEventKind::Repeat;
+                    host.handle_terminal_event(Event::Key(enter)).await;
+                }
+                _ => key(&mut host, KeyCode::Enter).await,
+            }
+            assert!(host.state.summary_preview(index), "{cause}");
+            assert!(host.state.folded_summaries.is_empty(), "{cause}");
+            assert_eq!(host.state.composer.text(), "preserve this draft", "{cause}");
+            let page = fork_picker::draw(&mut host, size.0, size.1);
+            for hidden in ["PRIVATE_TAIL", "ANOTHER_TAIL", "tui-test", "unsafe\u{202e}"] {
+                assert!(!page.contains(hidden), "{cause}");
+            }
         }
         assert!(endpoint.turn_requests().is_empty());
         endpoint.shutdown();

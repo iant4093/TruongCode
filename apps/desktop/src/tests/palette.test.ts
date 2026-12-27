@@ -87,6 +87,19 @@ const BASE: PaletteCommandInput = {
 };
 const commandInput = (overrides: Partial<PaletteCommandInput> = {}) => ({ ...BASE, ...overrides });
 
+it('prioritizes the local summary when visible and keeps model compaction distinct', () => {
+  const matching = (compaction?: PaletteCommandInput['compaction']) =>
+    filterPaletteCommands(paletteCommands(commandInput({ compaction })), 'compaction');
+  expect(matching().map(row => row.id)).toEqual(['compact']);
+  expect(matching({ open: true }).map(row => row.id)).toEqual(['toggle-compaction', 'compact']);
+  expect(matching({ open: true })[0].description).toMatch(/^Hide /);
+  expect(matching({ open: false })[0].description).toMatch(/^Show /);
+  expect(filterPaletteCommands(matching({ open: true }), 'session.compaction.toggle')).toEqual([
+    expect.objectContaining({ id: 'toggle-compaction', disabled: false }),
+  ]);
+  expect(matching({ blocked: 'Changed' })[0]).toMatchObject({ disabled: true, disabledReason: 'Changed' });
+});
+
 it('offers local references only on desktop, with the current custom binding and owner guard', () => {
   const item = (overrides: Partial<PaletteCommandInput>) =>
     paletteCommands(commandInput(overrides)).find((entry) => entry.id === 'attach-reference');

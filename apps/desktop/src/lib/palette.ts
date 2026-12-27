@@ -136,6 +136,7 @@ export type PaletteCommandId =
   | 'show-working-plan'
   | 'manage-goal'
   | 'view-context-usage'
+  | 'toggle-compaction'
   | 'workspace-stats'
   | 'session-jobs'
   | 'manage-secrets'
@@ -203,6 +204,7 @@ export interface PaletteCommandInput {
   workingPlan?: { blocked?: string };
   goal?: { blocked?: string };
   contextUsage?: { blocked?: string };
+  compaction?: { open?: boolean; blocked?: string };
   workspaceStats?: { blocked?: string };
   sessionJobs?: { blocked?: string };
   cancelling?: boolean;
@@ -538,6 +540,15 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       keywords: ['shell', 'pty', 'console', 'bash', 'zsh', 'powershell', 'terminal tab'],
       shortcut: hints.newTerminal,
     },
+    // Keep the local disclosure ahead of the model action for “compaction”.
+    ...(input.compaction ? [{
+      id: 'toggle-compaction' as const,
+      label: 'Toggle compaction summary',
+      description: input.compaction.open ? 'Hide the last visible summary' : 'Show the last visible summary',
+      keywords: ['session.compaction.toggle', 'context compacted', 'show summary', 'hide summary'],
+      disabled: !!input.compaction.blocked,
+      disabledReason: input.compaction.blocked,
+    }] : []),
     {
       id: 'compact',
       label: 'Compact context',

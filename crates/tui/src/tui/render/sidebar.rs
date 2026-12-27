@@ -54,6 +54,38 @@ pub(super) fn draw(
     (Rect { width, ..area }, controls)
 }
 
+// The folded heading is a single pointer target. Keep even a very
+// large catalog within the 37 available cells, leaving the exact totals
+// in the read-only inspector.
+fn connections(status: &crate::tui::sidebar::McpOverview, folded: bool) -> String {
+    let count = |n: usize| {
+        if n > 99 {
+            "99+".to_owned()
+        } else {
+            n.to_string()
+        }
+    };
+    let active = count(status.connected);
+    let total = count(status.configured);
+    let mut label = if folded {
+        format!("{active}/{total}")
+    } else {
+        format!("{active} of {total} connected")
+    };
+    if status.issues != 0 {
+        let issues = count(status.issues);
+        let noun = if status.issues == 1 {
+            "issue"
+        } else {
+            "issues"
+        };
+        label.push_str(&format!(" · {issues} {noun}"));
+    } else if folded {
+        label.push_str(" connected");
+    }
+    label
+}
+
 fn rows(
     state: &AppState,
     theme: &Theme,
@@ -189,7 +221,7 @@ fn rows(
         .filter(|overview| overview.workspace == state.workspace_root);
     let summary = if folds.servers {
         status
-            .map(|s| format!(" · {}/{} connected", s.connected, s.configured))
+            .map(|s| format!(" · {}", connections(s, true)))
             .unwrap_or_default()
     } else {
         String::new()
@@ -204,13 +236,7 @@ fn rows(
     if !folds.servers {
         match status {
             Some(overview) if overview.configured > 0 => {
-                push(
-                    Line::raw(format!(
-                        "{} of {} connected",
-                        overview.connected, overview.configured
-                    )),
-                    None,
-                );
+                push(Line::raw(connections(overview, false)), None);
                 push(
                     Line::raw(format!(
                         "Tools {} · Prompts {}",

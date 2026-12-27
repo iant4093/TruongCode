@@ -10,6 +10,7 @@ use crate::tui::{
     find::timeline::Source,
     media,
     state::{AppState, TranscriptEntry},
+    tabs::{Destination, Link},
     thumbnail::{session::Painted, Thumbnail},
 };
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
@@ -254,7 +255,33 @@ impl Projection {
             && self.back == state.scroll_back
             && state.pending_jump.is_none()
     }
-    // Only resolve an already visible, complete literal on release. A
+    // Both hover labels and click reviews require the same, completely
+    // visible literal. A hover receipt is never a click authorization.
+    fn reply_target(&self, state: &AppState, hit: Hit, expected: Option<&str>) -> Option<Action> {
+        let row = self.rows.get(hit.row)?;
+        let message = row.reply?;
+        let created = row.reply_time?;
+        if state.completed_reply != Some((message, created)) || row.code || state.directory_blurred
+        {
+            return None;
+        }
+        let raw = source(state, row)?;
+        if expected.is_some_and(|text| text != raw) {
+            return None;
+        }
+        let target = crate::tui::tabs::reply_mention(raw)?;
+        if row.link(hit, raw) || self.clicked_mention(hit, raw) != Some(target) {
+            return None;
+        }
+        Some(Action::ReplyLink {
+            index: row.entry,
+            message,
+            created,
+            target,
+        })
+    }
+
+    // Only resolve an already visible, complete literal. A
     // hidden prefix, a second occurrence on a different row or a Unicode
     // lookalike must never become a destination.
     fn clicked_mention(&self, hit: Hit, raw: &str) -> Option<Uuid> {
@@ -349,6 +376,8 @@ struct ImagePress {
     painted: bool,
 }
 
+pub(in crate::tui) type ReplyHover = Link<(i64, u64)>;
+
 #[derive(Default)]
 pub(in crate::tui) struct Selection {
     map: Option<Projection>,
@@ -356,6 +385,9 @@ pub(in crate::tui) struct Selection {
     screen: Option<Size>,
     images: Vec<Painted>,
     image_press: Option<ImagePress>,
+    // Retain only the checked identities and geometry. The private status
+    // row uses the current tab title, never a cached copy of the message.
+    pub(in crate::tui) hover: Option<Box<ReplyHover>>,
 }
 
 impl fmt::Debug for Selection {
@@ -399,6 +431,25 @@ impl Selection {
     pub(in crate::tui) fn clear(&mut self) {
         *self = Self::default();
     }
+    pub(in crate::tui) fn hover_title<'a>(
+        &self,
+        state: &'a AppState,
+        size: Size,
+    ) -> Option<&'a str> {
+        let link = self.hover.as_ref()?;
+        if self.screen != Some(size)
+            || state.directory_blurred
+            || !self.map.as_ref()?.current(state)
+            || state.completed_reply != Some((link.message, link.created))
+            || self.gesture.is_some()
+            || self.image_press.is_some()
+            || Destination::capture(state, link.destination.target.id)? != link.destination
+        {
+            return None;
+        }
+        Some(&state.tabs.find(link.destination.target.id)?.title)
+    }
+
     pub(in crate::tui) fn active(&self) -> bool {
         self.gesture.as_ref().is_some_and(|g| g.start != g.end)
     }
@@ -409,6 +460,7 @@ impl Selection {
         screen: Size,
     ) {
         if map != self.map || self.screen != Some(screen) {
+            self.hover = None;
             self.gesture = None;
             self.image_press = None;
         } else {
@@ -468,6 +520,7 @@ impl Selection {
 
     fn action(&mut self, state: &AppState, event: &Event) -> Action {
         use MouseEventKind::{Down, Drag, Moved, Up};
+        self.hover = None;
         let Some(map) = &self.map else {
             return Action::Skip;
         };
@@ -519,6 +572,13 @@ impl Selection {
             Event::Mouse(mouse) if mouse.kind == Moved => {
                 if let Some(gesture) = &mut self.gesture {
                     gesture.moved = true;
+                } else if mouse.modifiers.is_empty() && state.completed_reply.is_some() {
+                    if let Some(action) = map
+                        .hit(mouse.column, mouse.row)
+                        .and_then(|hit| map.reply_target(state, hit, None))
+                    {
+                        return action;
+                    }
                 }
                 Action::Skip
             }
@@ -581,24 +641,8 @@ impl Selection {
                     g.painted = false;
                 } else {
                     if !g.moved && g.painted && hit == g.start && row.reply.is_some() {
-                        if let (Some(message), Some(created), Some(target)) = (
-                            row.reply,
-                            row.reply_time,
-                            crate::tui::tabs::reply_mention(&g.raw),
-                        ) {
-                            if state.completed_reply == Some((message, created))
-                                && !row.code
-                                && source(state, row) == Some(g.raw.as_str())
-                                && !row.link(hit, &g.raw)
-                                && map.clicked_mention(hit, &g.raw) == Some(target)
-                            {
-                                return Action::ReplyLink {
-                                    index: row.entry,
-                                    message,
-                                    created,
-                                    target,
-                                };
-                            }
+                        if let Some(action) = map.reply_target(state, hit, Some(&g.raw)) {
+                            return action;
                         }
                     }
                     if !g.moved && g.painted && hit == g.start && row.reply.is_none() {

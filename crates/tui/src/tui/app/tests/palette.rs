@@ -18,6 +18,149 @@ async fn search(host: &mut Host, query: &str) {
     assert_eq!(menu(host).query, query);
 }
 
+const SUMMARY_ACTION: &str = "Toggle compaction summary";
+
+async fn summary_key(host: &mut Host, code: KeyCode) {
+    host.handle_terminal_event(Event::Key(KeyEvent::from(code)))
+        .await;
+}
+
+pub(super) async fn search_summary(host: &mut Host, query: &str) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('p'),
+        KeyModifiers::CONTROL,
+    )))
+    .await;
+    for c in query.chars() {
+        summary_key(host, KeyCode::Char(c)).await;
+    }
+    assert_eq!(menu(host).query, query);
+}
+
+#[tokio::test]
+async fn summary_palette_requires_one_active_heading_and_a_new_selected_frame() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = false;
+        host.state.mini_replay = mini.then_some(30);
+        host.state.keymap = serde_json::from_str(if mini {
+            r#"{"leader":"none"}"#
+        } else {
+            r#"{"leader":"f11"}"#
+        })
+        .unwrap();
+        host.state.composer.set_text("unsent λ");
+        let cursor = host.state.composer.cursor();
+        let index = host.state.transcript.len();
+        host.state.transcript.push(TranscriptEntry::Compaction {
+            summary: format!("{}PRIVATE_TAIL", "line\n".repeat(16)),
+        });
+        for (query, opening) in [
+            ("session.compaction.toggle", true),
+            ("toggle compaction summary", false),
+            ("toggle compaction", true),
+        ] {
+            let screen = fork_picker::draw(&mut host, 112, 44);
+            assert!(screen.contains("context compacted"));
+            search_summary(&mut host, query).await;
+            let row = menu(&host).rows.first().expect("summary command");
+            assert_eq!(row.title, SUMMARY_ACTION);
+            assert!(row.command.is_empty());
+            assert_eq!(
+                row.shortcut_hint(&host.state),
+                if mini { "" } else { "F11 C" }
+            );
+            // Typeahead cannot disclose an unseen tail or consume a draft.
+            let previous = host.state.folded_summaries.clone();
+            summary_key(&mut host, KeyCode::Enter).await;
+            assert_eq!(host.state.folded_summaries, previous);
+            assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+            assert!(fork_picker::draw(&mut host, 112, 44).contains(SUMMARY_ACTION));
+            summary_key(&mut host, KeyCode::Enter).await;
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.state.summary_folded(index), !opening);
+            assert_eq!(host.state.navigation_cursor, Some(index));
+            let screen = fork_picker::draw(&mut host, 112, 44);
+            assert_eq!(screen.contains("PRIVATE_TAIL"), opening, "{screen}");
+            assert_eq!(host.state.composer.text(), "unsent λ");
+            assert_eq!(host.state.composer.cursor(), cursor);
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn summary_palette_omits_incomplete_ambiguous_and_lookalike_rows() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "none",
+        "unpainted",
+        "offscreen",
+        "ambiguous",
+        "clipped",
+        "quiet",
+        "empty",
+        "large",
+        "worker",
+        "streaming",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.transcript = vec![TranscriptEntry::Assistant {
+            message_id: Uuid::new_v4(),
+            text: "⟳ context compacted · summary folded · Ctrl+X C".into(),
+        }];
+        let summary = TranscriptEntry::Compaction {
+            summary: "one".into(),
+        };
+        if case != "none" {
+            host.state.transcript.push(summary.clone());
+        }
+        match case {
+            "offscreen" => host.state.transcript.push(TranscriptEntry::Assistant {
+                message_id: Uuid::new_v4(),
+                text: "more\n".repeat(100),
+            }),
+            "ambiguous" => host.state.transcript.push(summary),
+            "quiet" => {
+                host.state.mini_replay = Some(25);
+                host.state.mini_quiet = true;
+            }
+            "empty" => {
+                host.state.transcript[1] = TranscriptEntry::Compaction {
+                    summary: "  ".into(),
+                }
+            }
+            "large" => {
+                host.state.transcript[1] = TranscriptEntry::Compaction {
+                    summary: "a".repeat(129 * 1024),
+                }
+            }
+            "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "streaming" => host.state.busy = true,
+            _ => {}
+        }
+        if case != "unpainted" {
+            let width = if case == "clipped" { 16 } else { 108 };
+            fork_picker::draw(&mut host, width, 34);
+        }
+        search_summary(&mut host, "session.compaction.toggle").await;
+        assert!(
+            menu(&host)
+                .rows
+                .iter()
+                .all(|row| row.title != SUMMARY_ACTION),
+            "{case}"
+        );
+        assert!(host.state.folded_summaries.is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[test]
 fn palette_assistant_aliases_rank_first_without_replacing_native_commands() {
     for (query, title, command) in [

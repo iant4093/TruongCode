@@ -11399,7 +11399,7 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   padding-block: 4px;
 }
 .context-totals dt { color: var(--text-secondary); }
-.context-totals dd { margin: 0; }
+.context-totals dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
 .context-totals > div:last-child {
   padding-top: 9px;
   border-top: 1px solid var(--border-subtle);

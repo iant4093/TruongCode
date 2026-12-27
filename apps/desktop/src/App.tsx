@@ -322,6 +322,7 @@ import { ContextMeter, UsageDialog } from './components/ContextMeter';
 import { contextDetails } from './lib/contextUsage';
 import { checkedEstimate } from './lib/contextEstimate';
 import { contextTurn, type ContextEntry } from './lib/contextHistory';
+import { toggleCompaction, visibleCompaction, type CompactionDisclosure } from './lib/compactionDisclosure';
 import { createDiagnosticCapture, type DiagnosticAction, type DiagnosticCapture } from './lib/diagnostics';
 import { FastModeDialog } from './components/FastModeDialog';
 import { WorkspaceAccessDialog } from './components/WorkspaceAccessDialog';
@@ -827,15 +828,18 @@ import {
 import { DraftRecovery } from './components/DraftRecovery';
 import {
   draftAt,
+  draftDelivery,
   loadWorkspaceDrafts,
   WORKSPACE_DRAFTS_KEY,
   migrateWorkspaceDrafts,
   patchDraft,
   projectPending,
   replaceSavedDraftQueue,
-  saveWorkspaceDrafts,
+  replaceWorkspaceDrafts,
+  withDraftDelivery,
   withoutPending,
   type DraftBook,
+  type DraftDelivery,
   type DraftContent,
   type DraftChoice,
   type WorkspaceDraft,
@@ -868,12 +872,12 @@ import {
   migrateNewThreadQueue,
   moveQueuedPrompt,
   moveQueuedPromptTo,
+  plainSteerText,
   allSessionPrompts,
   queueForSession,
   queueStorageKey,
   removeQueuedPrompt,
   replaceSavedQueues,
-  restoreQueuedPrompt,
   shouldAutoDrainFollowUp,
   updateQueuedPrompt,
   type QueueDirection,
@@ -1374,6 +1378,8 @@ interface AppState {
   paletteReference?: { anchor: HTMLElement | null; phase: 'menu' | 'launch' };
   /** Bound on opening, never reassigned to a new turn while the palette is visible. */
   paletteTurns?: { undo: string | null; redo?: string };
+  // A revoked target remains a disabled row until this palette closes.
+  paletteCompaction?: CompactionDisclosure | null;
   paletteShells?: ShellMove | null;
   /** Captured when the menu opens. Never redirect an old action to another chat. */
   chatWindowOrigin: ChatWindowTarget | null;
@@ -2536,20 +2542,31 @@ export function App() {
   const draftBookRef = useRef(draftBook);
   const worktreeDraftEpoch = useRef(0);
   const [draftQueues] = useState(() => new WorkspaceDraftQueues());
+  const pendingDraft = useRef<DraftDelivery | undefined>(undefined);
+  const unsavedBook = useRef<DraftBook | undefined>(undefined);
   const [draftStorageFailed, setDraftStorageFailed] = useState(false);
   useEffect(() => { migrateWorkspaceDrafts(draftBookRef.current); }, []);
 
-  function commitDraftBook(next: DraftBook) {
+  function commitDraftBook(next: DraftBook, saved: boolean) {
     if (next === draftBookRef.current) return;
+    unsavedBook.current = undefined;
     worktreeDraftEpoch.current++;
     draftBookRef.current = next;
     setDraftBook(next);
-    setDraftStorageFailed(!saveWorkspaceDrafts(next));
+    setDraftStorageFailed(!saved);
   }
 
   function rememberDraft(patch: Partial<Omit<WorkspaceDraft, 'workspace'>>, workspace = ref.current.board.workspacePath) {
     if ('text' in patch) composerScroll.forget(workspace, null);
-    commitDraftBook(draftQueues.patch(draftBookRef.current, workspace, patch));
+    const book = draftBookRef.current;
+    const next = draftQueues.patch(book, workspace, patch);
+    if (book === next) return;
+    // After a temporary quota failure, a shorter draft may fit again.
+    // Compare only with the last known saved value for this admission.
+    const previous = unsavedBook.current ?? book;
+    const saved = replaceWorkspaceDrafts(previous, next, workspace, pendingDraft.current, pendingDraft.current);
+    commitDraftBook(next, saved);
+    if (!saved) unsavedBook.current = previous;
   }
 
   const newThreadMeta = draftAt(draftBook, state.board.workspacePath)?.choice ?? null;
@@ -3214,6 +3231,12 @@ export function App() {
         previous.board.activeSession?.updated_at !== next.board.activeSession?.updated_at)) {
       next = { ...next, paletteTurns: undefined };
     }
+    if (!next.paletteOpen && next.paletteCompaction !== undefined) {
+      next = { ...next, paletteCompaction: undefined };
+    } else if (next.paletteCompaction && (!next.paletteTurns || usageBlocked(next) ||
+        previous.transcriptFrame !== next.transcriptFrame || dockCoversWorkbench(next.workspaceDock))) {
+      next = { ...next, paletteCompaction: null };
+    }
     // A reference command belongs to the exact draft and tab that opened
     // the palette. A round trip through another tab revokes it permanently.
     if (next.paletteReference && (next.paletteReference.phase !== (next.paletteOpen ? 'menu' : 'launch') ||
@@ -3639,15 +3662,24 @@ export function App() {
       if (!quiet) pushToast('warning', 'The saved queue changed or could not be updated. Reload before trying again.');
       return false;
     }
+    if (persist && next.new !== previous.new) {
+      const book = draftBookRef.current;
+      const workspace = ref.current.board.workspacePath;
+      const updated = draftQueues.patch(book, workspace, {
+        queue: next.new, held: heldQueuesRef.current.has(NEW_THREAD_QUEUE_KEY) || undefined,
+      }, candidate => replaceWorkspaceDrafts(book, candidate, workspace, pendingDraft.current, pendingDraft.current));
+      if (updated === book && (next.new || draftAt(book, workspace)?.queue)) {
+        if (!quiet) pushToast('warning', 'The saved project draft changed or could not be updated. Reload before trying again.');
+        return false;
+      }
+      commitDraftBook(updated, true);
+    }
     for (const toast of ref.current.toasts) {
       const undo = toast.action?.queueUndo;
       if (undo && previous[undo.key] !== next[undo.key]) dismissToast(toast.id);
     }
     queuesRef.current = next;
     setQueues(next);
-    if (persist && next.new !== previous.new) {
-      rememberDraft({ queue: next.new, held: heldQueuesRef.current.has(NEW_THREAD_QUEUE_KEY) || undefined });
-    }
     return persist;
   }, []);
   // Buckets whose auto-drain was suspended by an explicit Stop/cancel. A
@@ -3858,6 +3890,52 @@ export function App() {
     }
   }
 
+  /** Keep an already saved first message recoverable until its host receipt
+   * arrives. The next editable draft stays separate from this reservation. */
+  function reserveFirstMessage(workspace: string, source: string | QueuedPrompt) {
+    const book = draftBookRef.current;
+    const pending = draftDelivery(book, workspace, source);
+    if (!pending || pendingDraft.current || firstSendRef.current || !queueClient.current.mounted) return false;
+    const remaining = typeof source === 'string' ? undefined :
+      removeQueuedPrompt(queuesRef.current, null, source.id);
+    const next = draftQueues.patch(book, workspace,
+      remaining ? { queue: remaining.new } : { text: undefined },
+      candidate => replaceWorkspaceDrafts(book, candidate, workspace, undefined, pending));
+    if (next === book) return false;
+    pendingDraft.current = pending;
+    commitDraftBook(next, true);
+    if (remaining) commitQueues(remaining, false);
+    return true;
+  }
+
+  function settleFirstMessage(pending: DraftDelivery, outcome: 'accepted' | 'rejected' | 'unconfirmed') {
+    if (pendingDraft.current !== pending || !queueClient.current.mounted) return false;
+    pendingDraft.current = undefined;
+    const { workspace } = pending;
+    const book = draftBookRef.current;
+    if (outcome === 'accepted' || (outcome === 'rejected' && !pending.original)) {
+      if (replaceWorkspaceDrafts(book, book, workspace, pending)) return true;
+    }
+
+    // Never attach the tail to an unverified session. Only a definite
+    // refusal may restore a saved queue entry with its original target.
+    const rollback = outcome === 'rejected' && pending.original;
+    const rows = withDraftDelivery(draftQueues.project(draftAt(book, workspace)),
+      rollback ? { ...pending, pending: rollback, index: 0 } : pending);
+    if (rows) {
+      const held = draftQueues.patch(book, workspace, { queue: rows, held: true });
+      const saved = replaceWorkspaceDrafts(book, held, workspace, pending);
+      commitDraftBook(held, saved);
+      if (workspace === ref.current.board.workspacePath) {
+        heldQueuesRef.current.add(NEW_THREAD_QUEUE_KEY);
+        commitQueues(projectPending(queuesRef.current, rows), false);
+      }
+      if (rollback && saved) return true;
+    }
+    pushToast('warning', 'Delivery unconfirmed. Check your chats and reload this project before resending.');
+    return false;
+  }
+
   /** Only the host receipt can attach the early stream and parked draft to a new root. */
   async function sendFirst(
     board: WorkbenchState, send: () => Promise<SendPromptResult>,
@@ -3871,18 +3949,28 @@ export function App() {
     };
     const checkout = checkoutIntent(ref.current);
     const draftOwner = ref.current.composerOwner;
+    const pending = pendingDraft.current;
     firstSendRef.current = first;
     try {
-      const result = await send();
-      const id = result.session_id;
-      const confirmed = first.workspace && result.created_workspace === first.workspace &&
+      let result: SendPromptResult;
+      try {
+        result = await send();
+      } catch (reason) {
+        // Only a definite rejection may restore the original editor/queue.
+        if (pending) settleFirstMessage(pending, 'rejected');
+        throw reason;
+      }
+      const id = result?.session_id;
+      const confirmed = first.workspace && result?.created_workspace === first.workspace &&
         id && id !== NEW_CHAT_ACCESS_KEY && !first.known.has(id) && !first.handoffs?.has(id) &&
+        (!pending || (typeof id === 'string' && id.length <= 128 && id.trim() === id && !id.includes('\0') &&
+          (result.turn_id === undefined || (typeof result.turn_id === 'string' && !!result.turn_id.trim())))) &&
         matchesFirstSend(result, ref.current.board, first.early, goal?.createdAt);
       firstSendRef.current = null;
-      if (!confirmed) {
+      if ((pending && !settleFirstMessage(pending, confirmed ? 'accepted' : 'unconfirmed')) || !confirmed) {
         // An old host, a stale displayed session or a conflicting child id
         // cannot authorize moving the draft's permissions. Refresh from disk.
-        void resync();
+        if (queueClient.current.mounted) void resync();
         return { ...result, migrated: 0, confirmed: false };
       }
       const destination = queueTarget(first.workspace, id, result.created_session_at ?? goal?.createdAt);
@@ -4695,14 +4783,15 @@ export function App() {
     }
     const reason = item.delivery ? 'Delivery unconfirmed. Check the original chat to avoid sending this twice.'
       : item.target ? 'The original chat or project changed.' : 'This queued message has no verified destination.';
-    const question = item.delivery ? 'Resend it to the current chat?'
+    const question = item.delivery ? id ? 'Resend it to the current chat?' : 'Resend it in a new chat in this project?'
       : id ? 'Send it to the current chat?' : 'Start a new chat with it in this project?';
     const notice = pushToast('warning', reason + ' ' + question, {
       duration: 15_000,
       action: {
         queueReview: true,
         label: item.delivery ? 'Resend here' : 'Send here',
-        ariaLabel: item.delivery ? 'Resend the unconfirmed message to the current chat'
+        ariaLabel: item.delivery ? id ? 'Resend the unconfirmed message to the current chat'
+          : 'Resend the unconfirmed message in a new chat in this project'
           : id ? 'Send the reviewed queued message to the current chat'
           : 'Send the reviewed queued message in a new chat in this project',
         onClick: () => {
@@ -4764,15 +4853,18 @@ export function App() {
     }
     const sending = target.kind === 'chat' ? reserveQueuedPrompt(current, target) : undefined;
     if (targetSessionId && !sending) return;
+    if (target.kind === 'draft' && !reserveFirstMessage(target.workspace, current)) {
+      heldQueuesRef.current.add(expectedKey);
+      pushToast('warning', 'Could not verify the saved project queue. Nothing was sent. Reload before trying again.');
+      return;
+    }
     if (!options.auto) queueEdits.resume(queued);
     clearFast();
     drainingRef.current = expectedKey;
     try {
-      if (!sending) commitQueues(removeQueuedPrompt(queuesRef.current, targetSessionId, current.id));
-      const restore = () => {
-        if (sending) sending.finish('rejected');
-        else commitQueues(restoreQueuedPrompt(queuesRef.current, targetSessionId, current));
-      };
+      // A new-thread refusal has already restored the original item in
+      // settleFirstMessage. Do not restore it twice or in a new project.
+      const restore = () => sending?.finish('rejected');
       if (
         pendingDrainRef.current !== null &&
         queueStorageKey(pendingDrainRef.current.sessionId) === expectedKey
@@ -4786,15 +4878,11 @@ export function App() {
       const handleHiddenFailure = (turnId: string | null) => {
         const now = ref.current;
         if (now.composerOwner === before.composerOwner) return false;
-        if (!targetSessionId && now.board.workspacePath !== before.board.workspacePath) {
-          const workspace = before.board.workspacePath;
-          const pending = draftAt(draftBookRef.current, workspace);
-          const queue = restoreQueuedPrompt({ new: pending?.queue ?? [] }, null, current).new;
-          rememberDraft({ queue, held: true }, workspace);
+        if (!targetSessionId) {
           pushToast('error', 'A queued message failed. It is paused in its original project.');
           return true;
         }
-        if (!targetSessionId || now.pendingDelete?.hiddenIds.includes(targetSessionId) ||
+        if (now.pendingDelete?.hiddenIds.includes(targetSessionId) ||
             workerParentId(now.board, targetSessionId) !== null) {
           pushToast('error', 'A message in a previous draft could not be sent.');
           return true;
@@ -4829,7 +4917,7 @@ export function App() {
         }));
         try {
           const result = await sendDisplayed(before.board, [current.text, undefined, queuedOverrides, null, target]);
-          if (sending && !queueClient.current.mounted) return;
+          if (!queueClient.current.mounted || (!sending && !result.confirmed)) return;
           if (sending && !sending.finish(result)) return void resync();
           const nextHistory = recordPrompt(promptHistoryRef.current, current.text);
           promptHistoryRef.current = nextHistory;
@@ -4842,7 +4930,7 @@ export function App() {
           );
           void resync();
         } catch (reason) {
-          if (sending && !queueClient.current.mounted) return;
+          if (!queueClient.current.mounted) return;
           if (handleHiddenFailure(null)) return;
           const message = describeError(reason);
           restore();
@@ -4868,7 +4956,7 @@ export function App() {
       }));
       try {
         const result = await sendDisplayed(before.board, [current.text, undefined, queuedOverrides, null, target]);
-        if (sending && !queueClient.current.mounted) return;
+        if (!queueClient.current.mounted || (!sending && !result.confirmed)) return;
         if (sending && !sending.finish(result)) return void resync();
         // Prompt history records prompts when they are actually sent, never
         // when they are merely queued.
@@ -4880,7 +4968,7 @@ export function App() {
         // first-turn-finished race settles once the session is adopted.
         if (!result.stopped) afterSessionAdopted(result.session_id, result.migrated);
       } catch (reason) {
-        if (sending && !queueClient.current.mounted) return;
+        if (!queueClient.current.mounted) return;
         if (handleHiddenFailure(turnId)) return;
         const message = describeError(reason);
         let next = ref.current.board;
@@ -4993,7 +5081,7 @@ export function App() {
           : 'The queue is paused. Choose Send next to resume. Your draft is unchanged.');
         return true;
       }
-      const outstanding = !sessionId && drainingRef.current === NEW_THREAD_QUEUE_KEY ? 1 : 0;
+      const outstanding = !sessionId && pendingDraft.current?.workspace === cur.board.workspacePath ? 1 : 0;
       if (rows.length + outstanding < MAX_QUEUE_ITEMS) return false;
       pushToast('info', `Queue is full (${MAX_QUEUE_ITEMS}). Send or remove a queued prompt first.`);
       return true;
@@ -9808,7 +9896,7 @@ export function App() {
         const nextHistory = recordPrompt(promptHistoryRef.current, prompt);
         promptHistoryRef.current = nextHistory;
         savePromptHistory(nextHistory);
-        heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
+        if (startingSessionId) heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
         if (!result.stopped) afterSessionAdopted(result.session_id, result.migrated);
         lastResyncAtRef.current = Date.now();
         pushToast(
@@ -9821,6 +9909,19 @@ export function App() {
       } finally {
         sendInFlightRef.current = false;
       }
+      return;
+    }
+    // A typed first message can survive an interrupted launch. Only use
+    // the plain text already saved for this exact project, never rendered
+    // quotes, command expansions, media, or any new send permissions.
+    const recovering = !retained && startingSessionId === null && !attachments.length && !cur.quotes.length &&
+      !speed && !expanded && rawDraft === prompt && plainSteerText(rawDraft.trim()) &&
+      draftAt(draftBookRef.current, cur.board.workspacePath)?.text === rawDraft;
+    if (recovering && !reserveFirstMessage(cur.board.workspacePath, rawDraft)) {
+      pushToast('warning', allSessionPrompts(queuesRef.current, null).length >= MAX_QUEUE_ITEMS
+        ? 'Queue full. Send or remove a queued prompt first. Your draft is unchanged.'
+        : 'Could not save the first message for recovery. Your draft is unchanged.');
+      sendInFlightRef.current = false;
       return;
     }
     // Normally clear the saved draft immediately. A retained draft waits
@@ -9852,18 +9953,21 @@ export function App() {
       const result = await sendDisplayed(
         cur.board, [prompt, attachments.length > 0 ? inputs : undefined, overrides, speed?.target], retained,
       );
+      if (!queueClient.current.mounted || (recovering && !result.confirmed)) return;
       // Remember real prompts (trimmed, newest first, consecutive duplicates
       // collapsed). Slash commands never reach handleSend.
       const nextHistory = recordPrompt(promptHistoryRef.current, prompt);
       promptHistoryRef.current = nextHistory;
       savePromptHistory(nextHistory);
       if (!result.stopped) {
-        heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
+        // Adoption already moved the old new-thread hold. The currently
+        // displayed new thread may now belong to a different project.
+        if (startingSessionId) heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
         afterSessionAdopted(result.session_id, result.migrated);
       }
       lastResyncAtRef.current = Date.now();
     } catch (reason) {
-      rejectSubmission(submitted, clearedRevision, turnId, reason);
+      if (queueClient.current.mounted) rejectSubmission(submitted, clearedRevision, turnId, reason);
     } finally {
       // T63: the host has accepted or rejected the payload (or the turn ended
       // first). Clear the in-flight guard and the `Sending image…` status; the
@@ -10430,7 +10534,7 @@ export function App() {
     // turn or restore a command override or permission from unscoped data.
     const next = patchDraft({ entries: book.entries }, workspace, { ...content, held: true });
     const saved = draftAt(next, workspace);
-    if (!saved || !saveWorkspaceDrafts(next)) {
+    if (!saved || !replaceWorkspaceDrafts(draftBookRef.current, next, workspace)) {
       pushToast('error', 'The draft could not be saved. Try again after freeing some space.');
       return;
     }
@@ -13439,6 +13543,8 @@ export function App() {
       ...s,
       paletteOpen: true,
       paletteTurns: { undo: latestUndoMessage(cur.board), redo: cur.turnRedo?.preview.ticket },
+      paletteCompaction: !usageBlocked(cur) && !streamDocumentHidden()
+        ? visibleCompaction(scrollerRef.current, cur.board.turns) : undefined,
       paletteShells: shellTarget(cur),
       paletteReference: isTauri() && attachReferenceRef.current && primaryComposerAvailable(cur)
         ? { anchor: paletteReturnFocusRef.current, phase: 'menu' } : undefined,
@@ -16465,6 +16571,21 @@ export function App() {
         openForkPicker(anchor);
         return;
       }
+      case 'toggle-compaction': {
+        const target = cur.paletteCompaction;
+        if (!cur.paletteOpen || !target || target !== state.paletteCompaction || !cur.paletteTurns ||
+            cur.paletteTurns !== state.paletteTurns || cur.paletteMode !== state.paletteMode ||
+            usageBlocked(cur) || streamDocumentHidden() || getContextMenuRequest() ||
+            document.querySelector('[aria-modal="true"]:not(.palette-panel)')) return;
+        if (!toggleCompaction(target, scrollerRef.current, cur.board.turns)) {
+          update((s) => s.paletteCompaction === target ? { ...s, paletteCompaction: null } : s);
+          return;
+        }
+        // Update follow-latest before the transcript's resize observer runs.
+        handleScroll();
+        closePalette();
+        return;
+      }
       case 'background-shells': {
         if (!cur.paletteOpen || !cur.paletteShells || cur.paletteShells !== state.paletteShells) return;
         closePalette(false);
@@ -18728,6 +18849,10 @@ export function App() {
   const handleScroll = useCallback(() => {
     const el = scrollerRef.current;
     if (!el) return;
+    const summary = ref.current.paletteCompaction;
+    if (summary && summary.scrollTop !== el.scrollTop) {
+      update((s) => s.paletteCompaction === summary ? { ...s, paletteCompaction: null } : s);
+    }
     const findTop = document.activeElement?.getAttribute('data-find-focus');
     if (findTop && Math.abs(el.scrollTop - Number(findTop)) >= 1 && windowFocusedRef.current) leavePromptFocus(el);
     if (promptCursor.current && Math.abs(el.scrollTop - promptCursor.current.scrollTop) >= 1) {
@@ -22390,6 +22515,8 @@ export function App() {
     workingPlan: { blocked: workingPlanBlocked(state) },
     goal: { blocked: goalBlocked(state) },
     contextUsage: { blocked: usageBlocked(state) },
+    compaction: state.paletteCompaction === undefined ? undefined : state.paletteCompaction
+      ? { open: state.paletteCompaction.open } : { blocked: 'Reopen commands for the visible summary' },
     workspaceStats: { blocked: statsBlocked(state) },
     diagnosticsBlocked: diagnosticsBlocked(state),
     diagnosticsFiles: isTauri(),
@@ -23174,6 +23301,7 @@ export function App() {
     const disarmPanelClose = () => { panelClosedAt.current = null; };
     const onBlur = () => {
       retireWorktreeDraft();
+      if (ref.current.paletteCompaction) update((s) => ({ ...s, paletteCompaction: null }));
       focusReturnTicket.current += 1;
       disarmPanelClose();
       windowFocusedRef.current = false;
@@ -23186,6 +23314,7 @@ export function App() {
     };
     const onVisibility = () => {
       const hidden = streamDocumentHidden();
+      if (hidden && ref.current.paletteCompaction) update((s) => ({ ...s, paletteCompaction: null }));
       if (hidden) retireWorktreeDraft();
       if (hidden) windowFocusedRef.current = false;
       deltaCoalescerRef.current?.setHidden(hidden);
@@ -24426,6 +24555,7 @@ export function App() {
               <QueuedFollowUps
                 key={queueOwner}
                 items={activeQueue}
+                newThread={board.activeSessionId === null}
                 busy={board.busy}
                 cancelling={board.cancelling}
                 locked={queueLocked || !!queueEntry?.delivery || activeQueue.some(row => row.sending)}

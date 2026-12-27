@@ -1301,6 +1301,7 @@ impl Host {
             })
             || self.state.awaiting_question_frame()
             || self.state.awaiting_tool_frame()
+            || self.state.awaiting_summary_choice()
             || self.state.tab_pointer.awaiting_scroll()
             || self.state.tab_pointer.awaiting_control()
             || (pointer_list
@@ -1599,6 +1600,7 @@ impl Host {
                             self.state.push_notice(NoticeKind::Warning, "Could not change mouse capture in this terminal. Use PgUp and PgDn to scroll.");
                         }
                     }
+                    self.recheck_hovered_reply();
                     let mut tiles = Vec::new();
                     let direct = self.options.kitty_graphics && !self.options.mini_scrollback;
                     let completed = terminal
@@ -1841,6 +1843,11 @@ impl Host {
                             }
                             if self.state.lookup_screen.is_some(){
                                 self.state.check_lookup_screen(terminal.size()?);
+                            }
+                            if let Some(target)=self.state.summary_target.as_ref(){
+                                if target.screen!=terminal.size()? {
+                                    self.state.summary_target=None;
+                                }
                             }
                             if let Some(receipt)=self.state.tab_mention.as_ref() {
                                 if receipt.screen!=terminal.size()? {
@@ -2463,6 +2470,25 @@ impl Host {
                 .is_ok_and(|owners| owners == [(row.id, row.workspace_path, row.created_at)])
     }
 
+    fn toggle_visible_summary(&mut self) {
+        let Some(target) = self.state.summary_target.take() else {
+            return;
+        };
+        if !self.owns_tool_output() {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Reopen the palette from the active chat.",
+            );
+            return;
+        }
+        if let Err(error) = target.disclose(&mut self.state, &self.checkout_owner, || {
+            Guard::new(&self.runtime, &self.secret_store)
+                .map_err(|_| "Could not check protected values. Output withheld.")
+        }) {
+            self.state.push_notice(NoticeKind::Warning, error);
+        }
+    }
+
     fn inspect_tool_output(&mut self, source: super::tool_output::Source) {
         use super::tool_output::{Menu, STALE};
         let review = (|| {
@@ -2555,6 +2581,12 @@ impl Host {
     }
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
+        // Even a surface that consumes input before selection handling
+        // must retire an old link preview and restore the ordinary status.
+        let hovered = self.state.selection.hover.is_some();
+        if !matches!(&event,Event::Mouse(m) if m.kind==crossterm::event::MouseEventKind::Moved) {
+            self.state.selection.hover = None;
+        }
         match event {
             Event::FocusLost => self.state.directory_blurred = true,
             Event::FocusGained => self.state.directory_blurred = false,
@@ -2582,6 +2614,7 @@ impl Host {
         self.refresh_pip(Instant::now(), false)
             || retired
             || dirty
+            || (hovered && self.state.selection.hover.is_none())
             || (highlighted && !self.state.has_drag_highlight())
     }
 
@@ -2688,6 +2721,13 @@ impl Host {
             self.state.directory_pointer = None;
         }
         let tools = self.state.tool_pointer.take();
+        if matches!(
+            event,
+            Event::Resize(_, _) | Event::FocusLost | Event::FocusGained | Event::Paste(_)
+        ) || matches!(&event,Event::Mouse(mouse) if mouse.kind != crossterm::event::MouseEventKind::Moved)
+        {
+            self.state.summary_target = None;
+        }
         if matches!(&event, Event::Mouse(mouse) if self.state.tab_pointer.covers_preview(*mouse)) {
             self.state.tab_pointer.leave();
             self.state.scrollbar_input = None;
@@ -3223,6 +3263,16 @@ impl Host {
                 let stroke = (local && !selected && !clipboard && completion_press.is_none())
                     .then(|| self.command_stroke(key))
                     .flatten();
+                let palette = matches!(self.state.overlay, Overlay::Palette(_));
+                if !palette && key.kind != crossterm::event::KeyEventKind::Release {
+                    if direct_key && super::palette::shortcut(key) {
+                        if let Some(target) = &mut self.state.summary_target {
+                            target.owner = Arc::downgrade(&self.checkout_owner);
+                        }
+                    } else {
+                        self.state.summary_target = None;
+                    }
+                }
                 let effects = self
                     .state
                     .handle_platform_key(key, Instant::now(), windows, || {
@@ -3277,6 +3327,17 @@ impl Host {
                         }
                         Effect::ReviewInterruption(session) if direct_key => {
                             self.review_interruption(session);
+                        }
+                        Effect::ToggleVisibleSummary
+                            if palette
+                                && local
+                                && !selected
+                                && !clipboard
+                                && key.kind == crossterm::event::KeyEventKind::Press
+                                && key.code == crossterm::event::KeyCode::Enter
+                                && key.modifiers.is_empty() =>
+                        {
+                            self.toggle_visible_summary()
                         }
                         Effect::ReviewAttachment(session) if direct_key => {
                             Box::pin(self.review_attachment(session)).await;
@@ -4076,6 +4137,7 @@ impl Host {
             Effect::CopyDebug(ticket) => self.copy_debug(ticket, super::clipboard::send).await,
             // Only handle_terminal_event carries proof of a physical key.
             Effect::AsideAnswer(_)
+            | Effect::ToggleVisibleSummary
             | Effect::CopyDirectory(_)
             | Effect::ReviewAttachment(_)
             | Effect::PendingSteer(_)

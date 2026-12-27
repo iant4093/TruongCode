@@ -19,7 +19,7 @@ export type ContextReading = {
   written: number;
   cache: 'separate' | 'included' | 'unspecified';
   cost: number | null;
-} | { kind: 'compacted' } | { kind: 'unreported' };
+} | { kind: 'compacted' } | { kind: 'unreported'; cost?: number | null };
 
 export type ContextEntry = ContextReading & { order: number; estimate?: EstimatedInput };
 
@@ -34,18 +34,20 @@ export function contextReading(
   usage: TokenUsage, used: number, model?: ModelDto, message?: string, cost?: number,
 ): ContextReading {
   const { input_tokens: input, output_tokens: output, cache_read_tokens: read, cache_write_tokens: written } = usage;
+  const amount = cost !== undefined && Number.isFinite(cost) && cost >= 0 ? cost : null;
   if (used <= 0 || ![input, output, read, written, used].every((n) => Number.isSafeInteger(n) && n >= 0)) {
-    return { kind: 'unreported' };
+    // The provider may omit token counts while reporting a price.
+    return { kind: 'unreported', ...(cost !== undefined && { cost: amount }) };
   }
   const limit = model?.context_window;
   return {
     kind: 'step', used, input, output, read, written,
     limit: limit && Number.isSafeInteger(limit) && limit > 0 ? limit : null,
-    message: message && /^[A-Za-z0-9._:-]{1,96}$/u.test(message) ? message : null,
+    message: typeof message === 'string' && /^[A-Za-z0-9._:-]{1,96}$/u.test(message) ? message : null,
     model: model && /^[A-Za-z0-9._:+@/-]{1,160}$/u.test(model.id) ? model.id : null,
     cache: input === 0 || model?.cache_in_input === false ? 'separate'
       : model?.cache_in_input === true ? 'included' : 'unspecified',
-    cost: cost !== undefined && Number.isFinite(cost) && cost >= 0 ? cost : null,
+    cost: amount,
   };
 }
 

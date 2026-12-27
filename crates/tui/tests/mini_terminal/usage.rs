@@ -445,3 +445,85 @@ fn chat_usage_keeps_tiny_and_unpriced_step_labels_private_in_both_terminal_layou
         }
     }
 }
+
+#[test]
+fn stats_token_display_reflows_on_a_real_terminal_and_never_enters_scrollback() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cmd = Pty::fixture_command(
+            root,
+            "http://127.0.0.1:1",
+            &[mode, "--color=always"],
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let owner = db.list_sessions().unwrap().pop().unwrap();
+        db.append_message(&Message::new(
+            owner.id,
+            Role::Assistant,
+            vec![
+                MessagePart::text("STATS_SAMPLE"),
+                MessagePart::step_meta("fixture", 1_234_500, 67, 0, 0, 12.5),
+            ],
+            opencode_core::now_millis(),
+        ))
+        .unwrap();
+        drop(db);
+        let mut term = Pty::attach_with_size(cmd, false, geometry(30, 120));
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["STATS_SAMPLE"]);
+        term.send(b"/stats all\r");
+        let digits = "▄█   ▀▀█ ▀▀█ █ █  █▀▀ █▀▀ ▀▀█";
+        let amount = "1234567 tokens · recorded only";
+        screen.check(
+            &mut term,
+            &[
+                digits,
+                amount,
+                "Replies",
+                "Best streak",
+                "Less",
+                "More",
+                "Recorded estimate $12.50000",
+            ],
+            &["STATS_SAMPLE"],
+        );
+        term.resize(22, 66);
+        screen
+            .parser
+            .set_size(22.try_into().unwrap(), 66.try_into().unwrap());
+        screen.check(
+            &mut term,
+            &[amount, "Best streak"],
+            &[digits, "Less", "STATS_SAMPLE"],
+        );
+        term.resize(30, 120);
+        screen
+            .parser
+            .set_size(30.try_into().unwrap(), 120.try_into().unwrap());
+        screen.wait(&mut term, &[digits, amount, "Less"]);
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["STATS_SAMPLE"],
+            &[digits, amount, "Workspace statistics"],
+        );
+        term.shutdown();
+        let primary = Pty::primary(&term.bytes);
+        for private in [
+            digits,
+            amount,
+            "Workspace statistics",
+            "Recorded estimate",
+            "1234567",
+        ] {
+            assert!(!primary.contains(private), "{private}");
+        }
+    }
+}

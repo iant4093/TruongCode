@@ -21,6 +21,53 @@ fn answer() -> TranscriptEntry {
 }
 
 #[test]
+fn effective_fold_prompt_shortcut_matches_the_transcript_and_timeline_only() {
+    for (profile, f11, active) in [
+        ("{}", true, Some("Ctrl+X/F11 J")),
+        (r#"{"leader":"f11"}"#, false, Some("F11 J")),
+        (r#"{"leader":"f5,f11"}"#, false, Some("F11 J")),
+        (r#"{"leader":"none"}"#, true, None),
+        (r#"{"prompt_queue":"<leader>j"}"#, false, None),
+    ] {
+        for mini in [false, true] {
+            let mut state = AppState::new(".");
+            state.keymap = serde_json::from_str(profile).unwrap();
+            state.view.f11_leader = f11;
+            state.mini_replay = mini.then_some(15);
+            state.view.fold_prompts = true;
+            let saved = "PRIVATE Ctrl+X J · λ\n".repeat(9);
+            state.transcript = vec![prompt(saved.clone()), answer()];
+            let page = rendered_screen(&state);
+            assert!(
+                page.contains("Folded prompt") && page.contains(&format!("{} bytes", saved.len()))
+            );
+            assert!(!page.contains("PRIVATE") && !page.contains("Ctrl+X J"));
+            assert_eq!(
+                page.contains("to show"),
+                active.is_some(),
+                "{profile} {page}"
+            );
+            assert!(find::search(&state, true, "PRIVATE", 100).is_empty());
+            assert!(find::search(&state, true, "Ctrl+X J", 100).is_empty());
+            if let Some(key) = active {
+                assert!(page.contains(&format!("{key} to show")), "{profile} {page}");
+                assert_eq!(find::search(&state, true, key, 100).len(), 1);
+            }
+            state.toggle_prompt_fold();
+            let opened = rendered_screen(&state);
+            assert!(opened.contains("PRIVATE Ctrl+X J · λ"), "{opened}");
+            if !mini {
+                assert_eq!(opened.contains("to fold"), active.is_some(), "{opened}");
+                if let Some(key) = active {
+                    assert!(opened.contains(&format!("{key} to fold")));
+                }
+            }
+            assert!(matches!(&state.transcript[0],TranscriptEntry::User{text} if text==&saved));
+        }
+    }
+}
+
+#[test]
 fn unbroken_prompts_bypass_wrapping_and_scanning_and_short_rows_stay_unchanged() {
     let mut state = AppState::new(".");
     state.transcript = vec![

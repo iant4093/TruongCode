@@ -18,7 +18,9 @@ pub(crate) struct Report {
     pub(crate) first_day: i64,
     pub(crate) last_day: i64,
     pub(crate) activity: Vec<(i64, usize)>,
-    pub(crate) tokens: u64,
+    pub(crate) tokens: u128,
+    pub(crate) partial_tokens: bool,
+    pub(crate) sessions: String,
     pub(crate) metrics: String,
     pub(crate) summary: Vec<String>,
     pub(crate) models: Vec<String>,
@@ -82,7 +84,7 @@ impl Labels {
         const LIMIT: usize = 100;
         let mut models = Vec::new();
         let mut tools = Vec::new();
-        let mut extra = 0_u64;
+        let mut extra = 0_u128;
         let mut unknown = false;
         let mut other = Usage::default();
         for model in &stats.models {
@@ -91,16 +93,16 @@ impl Labels {
             // Normalize per provider, even when one chat used several models.
             // Inclusive input counts already contain cached tokens except
             // when an individual step only supplied a cache breakdown.
-            extra = extra.saturating_add(match kind {
+            extra += match kind {
                 Some(ProviderKind::Anthropic) => {
-                    u.cache_read_tokens.saturating_add(u.cache_write_tokens)
+                    u128::from(u.cache_read_tokens) + u128::from(u.cache_write_tokens)
                 }
-                Some(ProviderKind::OpenAiCompat) => model.cache_only_tokens,
+                Some(ProviderKind::OpenAiCompat) => u128::from(model.cache_only_tokens),
                 None => {
                     unknown |= u.cache_read_tokens != 0 || u.cache_write_tokens != 0;
                     0
                 }
-            });
+            };
             if kind.is_some() && models.len() < LIMIT {
                 models.push(model_line(&model.model_id, u));
             } else {
@@ -149,15 +151,13 @@ impl Labels {
         }
 
         let totals = stats.usage;
-        let tokens = totals
-            .input_tokens
-            .saturating_add(extra)
-            .saturating_add(totals.output_tokens);
+        // Combining valid input, disjoint cache and output counters can
+        // exceed a single counter's width. Keep the displayed total exact.
+        let tokens = u128::from(totals.input_tokens) + extra + u128::from(totals.output_tokens);
         let streak = streak(&stats.activity);
+        let sessions = format!("Sessions {} · Workers {}", stats.sessions, stats.subagents);
         let metrics = format!(
-            "Sessions {} · Workers {} · Active days {} · Reply days {} · Best streak {streak} {}",
-            stats.sessions,
-            stats.subagents,
+            "Active days {} · Reply days {} · Best streak {streak} {}",
             stats.active_days,
             stats.activity.len(),
             if streak == 1 { "day" } else { "days" }
@@ -246,6 +246,8 @@ impl Labels {
             last_day: to.saturating_sub(1) / DAY,
             activity: levels(&stats.activity),
             tokens,
+            partial_tokens: unknown || checks.missing_tokens > 0 || checks.missing_steps > 0,
+            sessions,
             metrics,
             summary,
             models,
@@ -402,6 +404,35 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_sums_large_disjoint_counters_without_saturating_the_token_total() {
+        let labels = Labels {
+            models: HashMap::from([("cached".into(), ProviderKind::Anthropic)]),
+            tools: Default::default(),
+        };
+        let usage = || Usage {
+            input_tokens: u64::MAX,
+            output_tokens: 8,
+            cache_read_tokens: u64::MAX,
+            cache_write_tokens: 23,
+            steps: 1,
+            ..Default::default()
+        };
+        let stats = Stats {
+            sessions: 1,
+            models: vec![ModelUsage {
+                model_id: "cached".into(),
+                cache_only_tokens: 0,
+                usage: usage(),
+            }],
+            usage: usage(),
+            ..Default::default()
+        };
+        let report = labels.summarize(stats, UsageChecks::default(), 1, DAY);
+        assert_eq!(report.tokens, 2 * u128::from(u64::MAX) + 31);
+        assert!(!report.partial_tokens);
+    }
+
+    #[test]
     fn scope_uses_disjoint_cache_only_once_and_groups_unknown_labels() {
         let labels = Labels {
             models: HashMap::from([
@@ -443,6 +474,7 @@ mod tests {
         };
         let report = labels.summarize(stats, UsageChecks::default(), 0, DAY * 10);
         assert_eq!(report.tokens, 330 + 25 + 3);
+        assert!(report.partial_tokens);
         assert_eq!(
             report.activity,
             vec![(0, 2), (1, 3), (2, 2), (7, 2), (8, 4)]

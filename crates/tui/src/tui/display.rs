@@ -14,10 +14,6 @@ pub(super) mod live;
 mod prompts;
 pub(super) mod settings;
 
-pub(super) fn folded_prompt_label(bytes: usize) -> String {
-    format!("Folded prompt · Ctrl+X J to show · {bytes} bytes")
-}
-
 const SETTINGS: &str = "tui-view.json";
 const LOCK: &str = ".tui-view.lock";
 const MAX_SETTINGS_BYTES: u64 = 4096;
@@ -452,7 +448,7 @@ impl Setting {
             Self::Tabs => "Auto shows two or more open tabs. Ctrl+X T still works with the strip hidden.",
             Self::Mouse => "Drag within a message and press Ctrl+Y to copy. Turn capture off for terminal selection. PgUp and PgDn still scroll.",
             Self::NewChatLocation => "Ctrl+N, /new and /clear start in the current project or the launch directory. Finish active work before changing projects.",
-            Self::FoldPrompts => "Hide sent prompts over 1 KiB or 8 lines. Ctrl+X J opens one. Hidden text stays out of Find, visible exports and side questions.",
+            Self::FoldPrompts => "Hide sent prompts over 1 KiB or 8 lines. Hidden text stays out of Find, visible exports and side questions.",
             Self::OutputRate => "Estimate tokens per second for the final streamed step in /usage and the Detailed Mini footer. No reading on replay.",
             Self::CopySelection => "Manual requires Ctrl+Y after selection. On release writes to the clipboard when you finish dragging inside one prompt or reply.",
             Self::Speed => "Lines per wheel tick, from 0.25 to 10. Fractions accumulate until a full line is reached.",
@@ -1092,6 +1088,26 @@ impl Latest {
 }
 
 impl AppState {
+    pub(super) fn fold_key(&self, default: &'static str) -> std::borrow::Cow<'static, str> {
+        let hint = self.key_hint("", default);
+        // With several custom leaders only the last label includes the
+        // suffix. Keep a single complete chord on the transcript row.
+        if let Some((_, chord)) = hint.rsplit_once(" / ") {
+            return std::borrow::Cow::Owned(chord.to_owned());
+        }
+        hint
+    }
+
+    pub(super) fn folded_prompt_label(&self, bytes: usize) -> String {
+        let separator = if self.ascii_mini() { " - " } else { " · " };
+        let key = self.fold_key("Ctrl+X J");
+        if key.is_empty() {
+            format!("Folded prompt{separator}{bytes} bytes")
+        } else {
+            format!("Folded prompt{separator}{key} to show{separator}{bytes} bytes")
+        }
+    }
+
     pub(super) fn offers_latest(&self) -> bool {
         self.overlay.is_none()
             && self.prompt_available()

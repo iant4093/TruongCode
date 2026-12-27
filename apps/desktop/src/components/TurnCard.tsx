@@ -71,6 +71,7 @@ import type { ReasoningBlock as Reasoning, TextBlock, ToolStepView, TurnRequest,
 import type { ImageDocument } from '../lib/markdownImage';
 import type { DraftAction } from '../lib/requestDraft';
 import { turnCopyText, turnFeed } from '../lib/ledger';
+import { compactionRef } from '../lib/compactionDisclosure';
 import { COMPACT, presentTimeline, type TimelineDetail } from '../lib/timelineDetail';
 import {
   mayContainSessionId,
@@ -911,7 +912,7 @@ function TurnCardImpl({
                       disclosures={detail.timelineReasoning === 'hidden' ? undefined : disclosures}
                       expanded={detail.timelineReasoning === 'expanded'} />
                   ) : item.block.kind === 'compaction' ? (
-                    <details className="compaction-block" key={item.block.id}>
+                    <details className="compaction-block" key={item.block.id} ref={compactionRef(turn, item.block)}>
                       <summary className="compaction-summary-row">
                         <Minimize2 size={13} className="compaction-icon" aria-hidden="true" />
                         <span className="compaction-label">Context compacted</span>

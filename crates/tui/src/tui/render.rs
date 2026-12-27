@@ -145,6 +145,20 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    // Keep only the invoking viewport while a palette is open. Its own
+    // selected label must be fully painted again on every frame.
+    if matches!(state.overlay, Overlay::Palette(_))
+        && state
+            .summary_target
+            .as_ref()
+            .is_some_and(|target| target.screen == frame.area().as_size() && target.current(state))
+    {
+        if let Some(target) = state.summary_target.as_mut() {
+            target.reviewed = false;
+        }
+    } else {
+        state.summary_target = None;
+    }
     if let Some(images) = &mut state.prompt_images {
         images.drawn.clear();
     }
@@ -570,12 +584,13 @@ fn draw_chat(
     if let Overlay::Highlights(menu) = &mut state.overlay {
         highlights::layout(menu, area);
     }
+    let stats_graphics = !state.monochrome();
     if let Overlay::Stats(menu) = &mut state.overlay {
         if state.pending_permission.is_none()
             && state.pending_question.is_none()
             && state.pending_secret.is_none()
         {
-            let (page, limit) = stats::draw(frame, menu, &Theme::default());
+            let (page, limit) = stats::draw(frame, menu, &Theme::default(), stats_graphics);
             menu.layout(page, limit);
             return;
         }
@@ -837,6 +852,9 @@ fn draw_chat(
         state.mark_delete_frame();
     }
     state.paint_drafts(frame.area().as_size(), modals.memory_visible);
+    if let Some(target) = &mut state.summary_target {
+        target.reviewed = modals.summary_visible;
+    }
     if let Some(panel) = &mut state.saved_search {
         if viewport
             .as_ref()
@@ -974,6 +992,14 @@ fn draw_chat(
             if !viewport.activity_open {
                 state.open_activity = None;
             }
+            state.summary_target = viewport.summary.and_then(|(entry, fold)| {
+                super::tool_output::PaletteSummary::painted(
+                    state,
+                    frame.area().as_size(),
+                    entry,
+                    fold,
+                )
+            });
             super::tool_output::Pointer::bind(
                 state,
                 frame.area().as_size(),
@@ -988,6 +1014,7 @@ fn draw_chat(
 }
 
 struct Viewport {
+    summary: Option<(usize, bool)>,
     groups: Vec<super::tool_output::GroupLine>,
     activity_open: bool,
     regions: Vec<super::tool_output::Region>,
@@ -1007,6 +1034,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    summary_visible: bool,
     sidebar: Option<Box<super::sidebar::Panel>>,
     overview: (usize, usize),
     failure: Option<failure::Target>,
@@ -1062,6 +1090,7 @@ fn draw_frame(
         return (
             None,
             ModalLayout {
+                summary_visible: false,
                 overview: (0, 0),
                 sidebar: None,
                 failure: None,
@@ -1352,8 +1381,27 @@ fn render_status(
         frame.render_widget(Paragraph::new(cue).style(theme.keycap()), area);
         return StatusTargets::default();
     }
-    let badge = theme.mode_badge(state.mode);
     let chrome = compact_prompts::Chrome::mini(state);
+    if interactive {
+        if let Some(title) = state.selection.hover_title(state, frame.area().as_size()) {
+            let line = Line::from(vec![
+                Span::styled(
+                    format!(" @{title}"),
+                    surface.fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    chrome.choose(" · Click to review", " - Click to review"),
+                    surface.fg(theme.secondary),
+                ),
+            ]);
+            // Never truncate a name into another tab's identity.
+            if line.width() <= usize::from(area.width) {
+                frame.render_widget(Paragraph::new(line), area);
+                return StatusTargets::default();
+            }
+        }
+    }
+    let badge = theme.mode_badge(state.mode);
     let dot = chrome.choose(" · ", " - ");
     let separator = Style::new().fg(theme.border).bg(theme.surface);
     let workspace_style = Style::new().fg(theme.muted).bg(theme.surface);
@@ -2080,6 +2128,22 @@ fn render_transcript(
             row.regions(content, top, start, &mut regions);
         }
     }
+    // Commands have no pointer coordinate to resolve competing summaries.
+    // Include partial neighbors in the ambiguity check, require the one
+    // remaining header (not just a trailing shortcut) to fit completely.
+    let summary = if state.overlay.is_none() && !state.quiet_mini() {
+        let mut visible = outputs.summaries.iter().filter(|row| {
+            row.hint.offset == 0
+                && row.hint.line < top.saturating_add(height)
+                && starts.get(row.entry + 1).copied().unwrap_or(total) > top
+        });
+        visible.next().and_then(|row| {
+            (visible.next().is_none() && row.hint.cells(content, top).is_some())
+                .then_some((row.entry, row.fold))
+        })
+    } else {
+        None
+    };
     if !outputs.summaries.is_empty() && state.selectable_chat() && !state.quiet_mini() {
         for summary in outputs.summaries {
             if let Some(cells) = summary.hint.cells(content, top) {
@@ -2092,6 +2156,7 @@ fn render_transcript(
         }
     }
     Some(Viewport {
+        summary,
         groups: outputs
             .groups
             .into_iter()
@@ -2268,7 +2333,11 @@ pub(super) fn check_summary_copy(
     let width = state.transcript_width.max(1);
     let body = message_body(state, text, width, &theme);
     if preview && body.len() > MAX_COMPACTION_LINES {
-        return Err("Ctrl+X C opens the summary. Then retype /copy.");
+        return Err(if state.fold_key("Ctrl+X C") == "Ctrl+X C" {
+            "Ctrl+X C opens the summary. Then retype /copy."
+        } else {
+            "Choose Expanded in /settings compaction summaries, then retype /copy."
+        });
     }
     // Truncated diff rows end in an ellipsis. Only compare these candidates
     // with the wrapped form, since a literal ellipsis can be part of a patch.
@@ -2499,10 +2568,7 @@ fn transcript_layout(
                 } else {
                     "▌ you · "
                 };
-                let hint = format!(
-                    "{prefix}{}",
-                    super::display::folded_prompt_label(text.len())
-                );
+                let hint = format!("{prefix}{}", state.folded_prompt_label(text.len()));
                 out.extend(render_text_block(&hint, width, theme.muted_style(), &[]));
             }
             TranscriptEntry::Assistant { message_id, .. }
@@ -2560,9 +2626,14 @@ fn transcript_layout(
                     ),
                     Span::styled(
                         if state.long_prompt(entry_index) {
-                            "you · Ctrl+X J to fold"
+                            let key = state.fold_key("Ctrl+X J");
+                            if key.is_empty() {
+                                "you".into()
+                            } else {
+                                std::borrow::Cow::Owned(format!("you · {key} to fold"))
+                            }
                         } else {
-                            "you"
+                            "you".into()
                         },
                         Style::new().fg(theme.user).add_modifier(Modifier::BOLD),
                     ),
@@ -2671,11 +2742,22 @@ fn transcript_layout(
                 let title =
                     Span::raw(chrome.choose("⟳ context compacted", "= context compacted")).width();
                 if state.summary_folded(entry_index) {
-                    let label = chrome.choose(
-                        "⟳ context compacted · summary folded · Ctrl+X C",
-                        "= context compacted - summary folded - Ctrl+X C",
-                    );
-                    let full = Span::raw(label).width();
+                    let mut label = chrome
+                        .choose(
+                            "⟳ context compacted · summary folded",
+                            "= context compacted - summary folded",
+                        )
+                        .to_owned();
+                    let key = state.fold_key("Ctrl+X C");
+                    if !key.is_empty() || state.view.mouse_capture {
+                        label.push_str(chrome.choose(" · ", " - "));
+                        label.push_str(if key.is_empty() {
+                            "Click to expand"
+                        } else {
+                            &key
+                        });
+                    }
+                    let full = Span::raw(label.as_str()).width();
                     outputs.summaries.push(SummaryControl {
                         entry: entry_index,
                         fold: false,
@@ -2724,16 +2806,25 @@ fn transcript_layout(
                     } else {
                         format!("  … {hidden} more summary lines · ")
                     };
-                    let action = "Ctrl+X C to expand";
-                    outputs.summaries.push(SummaryControl {
-                        entry: entry_index,
-                        fold: false,
-                        hint: OutputHint {
-                            line: out.len() + body.len(),
-                            offset: Span::raw(prefix.as_str()).width(),
-                            width: Span::raw(action).width(),
-                        },
-                    });
+                    let key = state.fold_key("Ctrl+X C");
+                    let action = if !key.is_empty() {
+                        format!("{key} to expand")
+                    } else if state.view.mouse_capture {
+                        "Click to expand".to_owned()
+                    } else {
+                        "/settings compaction summaries".to_owned()
+                    };
+                    if state.view.mouse_capture {
+                        outputs.summaries.push(SummaryControl {
+                            entry: entry_index,
+                            fold: false,
+                            hint: OutputHint {
+                                line: out.len() + body.len(),
+                                offset: Span::raw(prefix.as_str()).width(),
+                                width: Span::raw(action.as_str()).width(),
+                            },
+                        });
+                    }
                     body.push(Line::from(Span::styled(
                         format!("{prefix}{action}"),
                         theme.muted_style(),
@@ -5426,6 +5517,7 @@ fn render_modal_overlays(
     let mut saved_ready = false;
     let mut delete_visible = false;
     let mut memory_visible = false;
+    let mut summary_visible = false;
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => {
@@ -5474,10 +5566,10 @@ fn render_modal_overlays(
         Overlay::Overview(menu) => overview = sidebar::drawer(frame, area, state, menu, theme),
         Overlay::Highlights(menu) => highlights::draw(frame, area, menu, theme),
         Overlay::Stats(menu) => {
-            stats::draw(frame, menu, theme);
+            stats::draw(frame, menu, theme, !state.monochrome());
         }
         Overlay::Diagnostics(menu) => diagnostics::draw(frame, area, menu, &state.problems, theme),
-        Overlay::Palette(menu) => palette::draw(frame, area, state, menu, theme),
+        Overlay::Palette(menu) => summary_visible = palette::draw(frame, area, state, menu, theme),
         Overlay::Excerpt(review) if review.find.is_some() && !review.ticket.current(state) => {}
         Overlay::Excerpt(review) => excerpt::draw(frame, area, review, theme),
         Overlay::Export(menu) => export::draw(frame, area, menu, theme),
@@ -5564,6 +5656,7 @@ fn render_modal_overlays(
     let mut question_pointer = QuestionPointer::default();
     let question = render_question_modal(frame, area, state, theme, &mut question_pointer);
     ModalLayout {
+        summary_visible,
         failure: None,
         sidebar: None,
         overview,
@@ -6581,8 +6674,15 @@ fn render_view(frame: &mut Frame, area: Rect, state: &AppState, selected: usize,
     if with_hint {
         if let Some(option) = Setting::ALL.get(selected) {
             lines.push(Line::default());
+            let mut hint = std::borrow::Cow::Borrowed(option.hint(state.view));
+            if *option == Setting::FoldPrompts {
+                let key = state.fold_key("Ctrl+X J");
+                if !key.is_empty() {
+                    hint = std::borrow::Cow::Owned(format!("{key} opens one. {hint}"));
+                }
+            }
             lines.extend(render_text_block(
-                option.hint(state.view),
+                &hint,
                 width,
                 theme.muted_style(),
                 &[Span::raw("  ")],

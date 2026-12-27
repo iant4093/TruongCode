@@ -272,8 +272,12 @@ export function hiddenQueueTarget(
 function cleanItem(value: unknown, seen: Set<string>, bucket: string): QueuedPrompt | null {
   if (!isRecord(value)) return null;
   const rawId = typeof value.id === 'string' ? value.id.trim() : '';
-  const rawText = typeof value.text === 'string' ? value.text.trim() : '';
-  if (rawId.length === 0 || rawText.length === 0) return null;
+  const unconfirmed = Object.hasOwn(value, 'delivery');
+  // A direct first message was submitted exactly as typed. Preserve its
+  // indentation and terminal newlines when offering a delivery review.
+  const text = typeof value.text === 'string' ? value.text : '';
+  const rawText = unconfirmed ? text : text.trim();
+  if (rawId.length === 0 || !rawText.trim()) return null;
   if (rawText.length > MAX_QUEUE_PROMPT_LENGTH || isPrivateCommand(rawText)) return null;
   if (seen.has(rawId)) return null;
   seen.add(rawId);
@@ -284,7 +288,7 @@ function cleanItem(value: unknown, seen: Set<string>, bucket: string): QueuedPro
       ? Math.trunc(value.createdAt)
       : 0;
   const overrides = cleanCommandOverrides(value.overrides);
-  if (bucket !== NEW_THREAD_QUEUE_KEY && Object.hasOwn(value, 'delivery')) {
+  if (unconfirmed) {
     const delivery = isRecord(value.delivery) ? value.delivery : {};
     const attempt = typeof delivery.attempt === 'string' && /^[0-9a-f]{32}$/.test(delivery.attempt)
       ? delivery.attempt : 'unconfirmed';

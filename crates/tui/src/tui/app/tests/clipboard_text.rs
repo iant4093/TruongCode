@@ -485,6 +485,42 @@ async fn retype_copy(host: &mut Host) -> Option<String> {
 }
 
 #[tokio::test]
+async fn effective_fold_copy_explains_how_to_reveal_the_preview_without_stale_shortcuts() {
+    let provider = MockAnthropic::start().await;
+    for profile in [
+        r#"{"leader":"f11"}"#,
+        r#"{"leader":"none"}"#,
+        r#"{"prompt_queue":"<leader>c"}"#,
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        host.state.view.mouse_capture = false;
+        let summary = format!("{}HIDDEN_TAIL", "visible line\n".repeat(16));
+        host.state.transcript.push(TranscriptEntry::Compaction {
+            summary: summary.clone(),
+        });
+        assert!(!fork_picker::draw(&mut host, 112, 44).contains("HIDDEN_TAIL"));
+        assert_eq!(copy(&mut host, "/copy").await, None);
+        let blocked = fork_picker::draw(&mut host, 112, 44);
+        assert!(
+            blocked.contains("Expanded in /settings compaction summaries")
+                && blocked.contains("retype /copy"),
+            "{blocked}"
+        );
+        for hidden in ["Ctrl+X C", "HIDDEN_TAIL", "Click to expand"] {
+            assert!(!blocked.contains(hidden));
+        }
+        host.state
+            .change_view(crate::tui::display::Setting::Summaries, true);
+        assert!(fork_picker::draw(&mut host, 112, 44).contains("HIDDEN_TAIL"));
+        assert_eq!(retype_copy(&mut host).await, Some(summary));
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn summary_copy_refuses_unpainted_tail_until_expanded_in_both_layouts() {
     let provider = MockAnthropic::start().await;
     for mini in [false, true] {

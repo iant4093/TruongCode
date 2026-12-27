@@ -567,3 +567,69 @@ async fn overview_details_wait_for_paint_and_remain_read_only_through_focus_and_
     assert!(matches!(&host.state.overlay, Overlay::Overview(_)));
     assert_eq!(host.state.composer.text(), "draft");
 }
+
+#[tokio::test]
+async fn sidebar_health_matches_status_and_excludes_a_connected_but_ambiguous_peer() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(&format!(
+        "{}{}{}{}\n[mcp.servers.missing]\ntransport='stdio'\nenabled=true\ncommand='unknown-command-private'\n",
+        mcp::entry("private-server", true),
+        mcp::entry("private-disabled", false),
+        mcp::entry("shared-id", true),
+        mcp::entry(" shared-id", false),
+    ));
+    let mut host = test_host(&fixture).await;
+    host.state.change_view(Setting::Sidebar, false);
+    assert_eq!(host.runtime.mcp.servers().len(), 2);
+    let status = host.mcp_status_summary();
+    assert!(status.contains("1/5 connected · 3 issues"), "{status}");
+    let expanded = draw(&mut host);
+    assert!(
+        expanded.contains("1 of 5 connected · 3 issues"),
+        "{expanded}"
+    );
+    assert!(expanded.contains("Tools 1 · Prompts 1"));
+    click(&mut host, "MCP servers").await;
+    let folded = draw(&mut host);
+    assert!(
+        folded.contains("▸ MCP servers · 1/5 · 3 issues"),
+        "{folded}"
+    );
+    // A tool error can invalidate credentials without a catalog event.
+    // Stale cached totals must refresh even with no picker on screen.
+    let cache = host.state.mcp_overview.as_mut().unwrap();
+    cache.issues = 1;
+    cache.connected = 0;
+    assert!(draw(&mut host).contains("0/5 · 1 issue "));
+    host.refresh_mcp_auth_status();
+    let refreshed = draw(&mut host);
+    assert!(refreshed.contains("1/5 · 3 issues"));
+    assert!(host.runtime.mcp.disconnect("private-server").await);
+    assert!(host.sync_mcp_picker());
+    let changed = draw(&mut host);
+    assert!(changed.contains("0/5 · 3 issues"), "{changed}");
+    for screen in [expanded, folded, refreshed, changed] {
+        for hidden in [
+            "private-server",
+            "private-disabled",
+            "shared-id",
+            "missing",
+            "unknown-command",
+            "picker_stdio_peer",
+        ] {
+            assert!(!screen.contains(hidden), "{hidden}: {screen}");
+        }
+    }
+    click(&mut host, "MCP servers").await;
+    assert!(draw(&mut host).contains("Tools 0 · Prompts 0"));
+    click(&mut host, "View server status").await;
+    assert!(
+        matches!(&host.state.overlay, Overlay::Mcp(menu) if menu.status_only()
+        && menu.rows.iter().filter(|row|row.issue.is_some()).count()==3
+        && menu.rows.iter().all(|row| !row.connected))
+    );
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.mcp.shutdown().await;
+    provider.shutdown();
+}

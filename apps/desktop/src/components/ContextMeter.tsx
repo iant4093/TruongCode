@@ -22,6 +22,23 @@ function reading(details: UsageDetails): string {
   return percent + '% of context used';
 }
 
+function priceSummary({ price, cost }: UsageDetails) {
+  const { status, unpriced, missing } = price;
+  const notes: string[] = [];
+  if (unpriced) notes.push(count(unpriced) + (unpriced === 1 ? ' step' : ' steps') + ' without a reported price.');
+  if (missing) notes.push(count(missing) + (missing === 1 ? ' response has' : ' responses have') + ' no cost report.');
+  if (price.invalid) notes.push('A reported cost was invalid.');
+  const value = status === 'unavailable' ? 'Unavailable' : status === 'unpriced' ? 'Unpriced' : formatCost(cost);
+  const partial = status === 'partial';
+  const label = partial ? 'Partial cost estimate'
+    : price.bounded && status === 'reported' ? 'Recorded cost estimate' : 'Estimated chat cost';
+  const title = status === 'empty' ? 'No model usage yet'
+    : partial ? 'Partial estimate, ' + value + ' recorded'
+    : status === 'unavailable' ? 'Cost unavailable'
+    : status === 'unpriced' ? 'No price reported' : value + ' ' + label.toLowerCase();
+  return { title, label, value, note: notes.join(' '), compact: partial ? value + ' partial' : value };
+}
+
 function Ring({ details }: { details: UsageDetails }) {
   const fill = details.fraction;
   return (
@@ -41,15 +58,16 @@ export function ContextMeter({ details, open, onOpen }: {
   open: boolean;
   onOpen: (anchor: HTMLButtonElement) => void;
 }) {
-  const title = [reading(details), count(details.total) + ' session tokens',
-    formatCost(details.cost) + ' estimated chat cost'].join(' · ');
+  const price = priceSummary(details);
+  const title = [reading(details), count(details.total) + ' session tokens', price.title, price.note]
+    .filter(Boolean).join(' · ');
   return (
     <button type="button" className="session-usage context-meter tabular" title={title}
       aria-label={'Context and usage. ' + title} aria-haspopup="dialog" aria-expanded={open}
       onClick={(event) => onOpen(event.currentTarget)}>
       <Ring details={details} />
       <span className="context-price">
-        {formatTokens(details.total)} <span className="session-usage-sep" aria-hidden="true">·</span> {formatCost(details.cost)}
+        {formatTokens(details.total)} <span className="session-usage-sep" aria-hidden="true">·</span> {price.compact}
       </span>
     </button>
   );
@@ -76,6 +94,7 @@ export function UsageDialog({ details, entries, turns, onJump, onClose, onCompac
     back.current = inspect;
   }, [inspect]);
   const { policy, used, limit, last, changed } = details;
+  const price = priceSummary(details);
   const estimate = entries.at(-1)?.estimate;
   const trigger = policy?.trigger_tokens;
   const showAuto = trigger !== undefined && trigger !== null && limit > 0;
@@ -132,9 +151,14 @@ export function UsageDialog({ details, entries, turns, onJump, onClose, onCompac
               <div><dt>Output</dt><dd>{count(details.output)}</dd></div>
               <div><dt>Cache reads</dt><dd>{count(details.read)}</dd></div>
               <div><dt>Cache writes</dt><dd>{count(details.written)}</dd></div>
-              <div><dt>Estimated chat cost</dt><dd>{formatCost(details.cost)}</dd></div>
+              <div><dt>{price.label}</dt><dd>{price.value}</dd></div>
             </dl>
-            <p>Totals include earlier steps in this chat. Providers may bill tools and other services separately.</p>
+            {price.note && <p>{price.note}</p>}
+            {details.price.status === 'empty' ? <p>No model usage yet.</p> : (
+              <p>Totals use the available reports for this chat. {details.price.bounded &&
+                'Step history shows only the latest ' + count(entries.length) + ' entries. '}
+                Providers may bill tools and other services separately.</p>
+            )}
             {onWorkspace && <button type="button" className="button" onClick={onWorkspace}>Workspace usage</button>}
             {entries.length > 0 && <button type="button" ref={history} className="button"
               onClick={() => setInspect(true)}>Step history</button>}

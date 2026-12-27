@@ -66,7 +66,10 @@ async fn fixture(
     (env, server, child)
 }
 
-async fn through_wait<R: tokio::io::AsyncRead + Unpin>(input: &mut R, human: bool) -> Vec<u8> {
+pub(super) async fn through_wait<R: tokio::io::AsyncRead + Unpin>(
+    input: &mut R,
+    human: bool,
+) -> Vec<u8> {
     let mut reader = tokio::io::BufReader::new(input);
     let mut data = Vec::new();
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -95,7 +98,7 @@ async fn through_wait<R: tokio::io::AsyncRead + Unpin>(input: &mut R, human: boo
     data
 }
 
-fn rows(text: &str) -> Vec<Value> {
+pub(super) fn rows(text: &str) -> Vec<Value> {
     text.lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()

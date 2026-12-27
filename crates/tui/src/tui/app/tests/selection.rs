@@ -1565,3 +1565,160 @@ async fn prompt_session_link_rejects_changes_during_press_and_never_reveals_an_u
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn hovering_a_complete_reply_reference_shows_the_live_name_without_opening_or_copying() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_f, mut host, target, _) = linked_reply_fixture(&provider, mini, |id| {
+            format!("Review @session:{id}, please.")
+        })
+        .await;
+        let source = host.session_id;
+        let saved = host.runtime.repository.load_messages(source).unwrap();
+        host.restore_open_tabs();
+        assert!(host.state.tabs.memory.is_some());
+        let before = paint(&mut host, 110);
+        let point = at(&before, "@session:");
+        assert!(locate(&before, "@Mention target").is_none());
+        let moved = mouse(MouseEventKind::Moved, point);
+        assert!(host.state.selectable_chat());
+        assert!(host.check_tab_origin(source).is_ok());
+        assert!(host.reply_title_allowed(target));
+        let revision = host.runtime.repository.saved_search_revision().unwrap();
+        assert!(host.handle_terminal_event(moved.clone()).await);
+        assert_eq!(
+            host.runtime.repository.saved_search_revision().unwrap(),
+            revision,
+            "Hover must not start a persistent review"
+        );
+        assert!(host.state.selection.hover.is_some());
+        host.recheck_hovered_reply();
+        assert!(host.state.selection.hover.is_some());
+        let label = paint(&mut host, 110);
+        at(&label, "@Mention target");
+        at(&label, "Click to review");
+        assert_eq!(at(&label, "@session:"), point);
+        assert!(locate(&label, "UNOPENED_BODY").is_none());
+        assert!(host.state.overlay.is_none() && host.state.tab_link.is_none());
+        assert_eq!(host.session_id, source);
+        assert!(
+            host.handle_terminal_event(mouse(MouseEventKind::Moved, at(&label, "Review @")))
+                .await
+        );
+        assert!(locate(&paint(&mut host, 110), "@Mention target").is_none());
+        host.rename_session(target, "Reconnect retries".into());
+        let point = at(&paint(&mut host, 110), "@session:");
+        host.handle_terminal_event(mouse(MouseEventKind::Moved, point))
+            .await;
+        let view = paint(&mut host, 110);
+        at(&view, "@Reconnect retries");
+        assert!(locate(&view, "@Mention target").is_none());
+        assert_eq!(host.state.composer.text(), "unsent reply draft");
+        assert_eq!(
+            host.runtime.repository.load_messages(source).unwrap(),
+            saved
+        );
+        assert!(event(&mut host, mouse(Down(Left), point)).await.is_none());
+        assert!(locate(&paint(&mut host, 110), "@Reconnect retries").is_none());
+        assert!(event(&mut host, mouse(Up(Left), point)).await.is_none());
+        assert!(focused_session(&host, target));
+        assert_eq!(host.session_id, source);
+    }
+    assert_eq!(provider.turn_requests().len(), 2);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn private_reply_hover_retires_on_replacement_and_rejects_hidden_or_non_owned_titles() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "archive", "owner", "edited", "title", "prose", "policy", "partial", "blur", "resize",
+        "drag", "renamed", "closed", "modified",
+    ] {
+        let (fixture, mut host, target, mut answer) = linked_reply_fixture(&provider, true, |id| {
+            format!("linkedchatprose @session:{id}")
+        })
+        .await;
+        host.restore_open_tabs();
+        let point = at(&paint(&mut host, 104), "@session:");
+        let mut moved = mouse(MouseEventKind::Moved, point);
+        let repo = host.runtime.repository.clone();
+        host.handle_terminal_event(moved.clone()).await;
+        at(&paint(&mut host, 104), "@Mention target");
+        match case {
+            "archive" => {
+                repo.set_session_archived(target, true).unwrap();
+            }
+            "owner" => {
+                repo.set_session_archived(host.session_id, true).unwrap();
+            }
+            "edited" => {
+                answer.parts[0] = MessagePart::text("overwritten");
+                repo.save_message(&answer).unwrap();
+            }
+            "title" | "prose" => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "EXTRA_API_KEY",
+                        if case == "title" {
+                            "Mention target"
+                        } else {
+                            "linkedchatprose"
+                        },
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            "policy" => fixture.write_global_config(&format!(
+                "[permissions.read]\n'history://{target}'='deny'\n"
+            )),
+            "renamed" => {
+                repo.update_session_title(target, "unreviewed").unwrap();
+            }
+            "closed" => host.state.tabs.open.retain(|t| t.id != target),
+            "blur" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "drag" => {
+                event(&mut host, mouse(Down(Left), point)).await;
+            }
+            "partial" => {
+                let index=host.state.transcript.iter().position(|entry|matches!(entry,TranscriptEntry::Assistant{message_id,..} if *message_id==answer.id)).unwrap();
+                host.state.partial_prompts.insert(index);
+            }
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(104, 24)).await;
+            }
+            "modified" => {
+                if let Event::Mouse(mouse) = &mut moved {
+                    mouse.modifiers = KeyModifiers::SHIFT;
+                }
+            }
+            _ => unreachable!(),
+        }
+        host.recheck_hovered_reply();
+        if matches!(
+            case,
+            "archive" | "owner" | "edited" | "renamed" | "closed" | "blur" | "resize"
+        ) {
+            assert!(host.state.selection.hover.is_none(), "{case}");
+        }
+        if case != "resize" {
+            host.handle_terminal_event(mouse(MouseEventKind::Moved, (0, 0)))
+                .await;
+            host.handle_terminal_event(moved).await;
+        }
+        assert!(
+            locate(&paint(&mut host, 104), "@Mention target").is_none(),
+            "{case}"
+        );
+        assert!(
+            host.state.overlay.is_none() && host.state.tab_link.is_none(),
+            "{case}"
+        );
+        assert_eq!(host.state.composer.text(), "unsent reply draft");
+    }
+    provider.shutdown();
+}

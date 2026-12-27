@@ -195,6 +195,80 @@ async fn custom_queue_chord_controls_only_the_active_chat() {
 }
 
 #[test]
+fn effective_fold_prompt_label_follows_the_chord_that_reveals_one_saved_prompt() {
+    for mode in ["mini", "tui"] {
+        for profile in [
+            r#"{"keybinds":{"leader":"f11"}}"#,
+            r#"{"keybinds":{"leader":false}}"#,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let cmd =
+                Pty::fixture_command(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+            let paths =
+                ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+            let keys = paths.data_dir.join("tui-keys.json");
+            fs::write(&keys, profile).unwrap();
+            fs::write(
+                paths.data_dir.join("tui-view.json"),
+                r#"{"fold_prompts":true}"#,
+            )
+            .unwrap();
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            let session = db.list_sessions().unwrap().pop().unwrap().id;
+            let raw = "LONG Ctrl+X J · café\n".repeat(9);
+            db.append_message(&Message::text(
+                session,
+                Role::User,
+                raw,
+                opencode_core::now_millis(),
+            ))
+            .unwrap();
+            let before = db.load_messages(session).unwrap();
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.check(
+                &mut term,
+                &["Folded prompt", "bytes"],
+                &["LONG", "Ctrl+X J"],
+            );
+            if profile.contains("f11") {
+                screen.wait(&mut term, &["F11 J to show"]);
+                term.send(b"draft untouched\x1b[23~j");
+                screen.check(
+                    &mut term,
+                    &["LONG Ctrl+X J · café", "draft untouched"],
+                    &["F11 J to show"],
+                );
+                term.send(b"\x1b[23~j");
+                screen.check(
+                    &mut term,
+                    &["F11 J to show", "draft untouched"],
+                    &["LONG", "Ctrl+X J"],
+                );
+            } else {
+                term.send(b"/settings fold prompts\r");
+                screen.check(
+                    &mut term,
+                    &["Fold prompts", "Hide sent prompts"],
+                    &["Ctrl+X J", "LONG"],
+                );
+                term.send(b"\x1bOR");
+                screen.check(
+                    &mut term,
+                    &["Folded prompt", "bytes"],
+                    &["Hide sent prompts", "Ctrl+X J", "LONG"],
+                );
+            }
+            term.shutdown();
+            assert_eq!(db.load_messages(session).unwrap(), before);
+            assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+            assert!(!Pty::primary(&term.bytes).contains("LONG"));
+        }
+    }
+}
+
+#[test]
 fn stash_bindings_follow_custom_and_disabled_keys_in_both_layouts() {
     for mode in ["tui", "mini"] {
         let root = tempfile::tempdir().unwrap();

@@ -27,6 +27,9 @@
 
 #[path = "cli_continue/foreground_wait.rs"]
 mod foreground_wait;
+#[cfg(unix)]
+#[path = "cli_continue/interrupt_ownership.rs"]
+mod interrupt_ownership;
 #[path = "cli_continue/interrupted.rs"]
 mod interrupted;
 #[path = "cli_continue/mcp_input.rs"]
@@ -38,6 +41,8 @@ mod support;
 mod text;
 #[path = "cli_continue/tool_progress.rs"]
 mod tool_progress;
+#[path = "cli_continue/worker_wait.rs"]
+mod worker_wait;
 
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -3799,6 +3804,40 @@ async fn run_keeps_bom_and_whitespace_around_real_text_in_argv_and_stdin() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn valid_explicit_stdin_still_initializes_the_default_log_after_reading() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server =
+        MockCassetteServer::start(one_text_cassette(&env, "valid-input", "received")).await;
+    env.write_models(server.base_url());
+    for args in [
+        &["run", "--stdin", "--agent=absent"][..],
+        &["run", "--stdin", "--title="][..],
+    ] {
+        let out = env
+            .run_cli(args, Some(TEST_API_KEY), Some("Input only"))
+            .await;
+        assert_exit(&out, 1, "agent or title validation");
+        assert_eq!(server.request_count(), 0);
+        assert!(!env.data_home.join("opencode-rs").exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
+    }
+    let out = env
+        .run_cli(
+            &["run", "--stdin", "--title=Input", "--json"],
+            Some(TEST_API_KEY),
+            Some("hello"),
+        )
+        .await;
+    assert_exit(&out, 0, "completed input");
+    assert_eq!(server.request_count(), 1);
+    let id = first_session_id(&parse_events(&stdout_of(&out)));
+    assert_eq!(session_record(&env, id).title, "Input");
+    assert!(env.state_home.join("opencode-rs/debug.log").is_file());
+    server.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn signals_interrupt_open_stdin_before_session_or_provider_startup() {
@@ -3843,6 +3882,7 @@ async fn signals_interrupt_open_stdin_before_session_or_provider_startup() {
         assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
         assert!(!env.db_path().exists());
         assert!(!env.workspace.join("partial.txt").exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
     }
     assert_eq!(server.request_count(), 0);
     server.shutdown().await;
@@ -3888,6 +3928,7 @@ async fn run_stdin_refuses_invalid_bytes_before_any_session_or_provider_setup() 
         assert!(!error.contains("private"));
         assert!(!env.db_path().exists());
         assert!(!env.config_path.exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
     }
     assert_eq!(server.request_count(), 0);
     server.shutdown().await;

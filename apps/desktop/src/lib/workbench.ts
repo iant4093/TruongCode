@@ -39,7 +39,7 @@ import { rootSessionIdFor } from './accessMode';
 import { restoreToolChanges } from './toolChangesSaved';
 import { resolveTool, type ToolOwner } from './toolSelection';
 import { recentReceipts, validExternalPrompt, type ExternalPrompt, type PromptReceipts } from './sessionHandoff';
-import { afterCompaction, emptyContext, measureStep, restoreContext, type ContextHistory } from './contextUsage';
+import { afterCompaction, emptyContext, measureStep, reportedStep, restoreContext, type ContextHistory } from './contextUsage';
 import { checkedEstimate, matchedEstimate, type PendingEstimate } from './contextEstimate';
 import {
   addUsage,
@@ -895,7 +895,7 @@ export function stateFromSnapshot(
     previous.workspacePath === snapshot.workspace_path &&
     snapshot.messages.every((message) => message.session_id === previous.activeSessionId);
   const previousTools = sameSession ? collectToolExtras(previous.turns, snapshot.messages) : undefined;
-  let turns = buildTurnsFromMessages(snapshot.messages, previousTools, snapshot.foreground_shells);
+  let turns = buildTurnsFromMessages(snapshot.messages, previousTools, snapshot.foreground_shells, snapshot.session?.id ?? null);
   const settledChanges = restoreToolChanges(snapshot, turns);
   // T70: `busy` is the displayed session's own busy state; `running_session_ids`
   // lists every running session. Only the displayed session's transcript
@@ -1090,7 +1090,7 @@ export function stateFromSessionDetail(
       livePermissionRoots.has(rootSessionIdFor(knownForPermissions, request.session_id)),
   );
   let turns = settleSavedTools(
-    buildTurnsFromMessages(detail.messages, undefined, detail.foreground_shells), detail.messages, viewingRunning,
+    buildTurnsFromMessages(detail.messages, undefined, detail.foreground_shells, session.id), detail.messages, viewingRunning,
   );
   const settledChanges = restoreToolChanges({
     workspace_path: state.workspacePath, session, sessions: state.sessions, messages: detail.messages,
@@ -1732,9 +1732,7 @@ export function applyAgentEvent(
       if (!acceptsStreamingEvents(scoped)) {
         return scoped;
       }
-      const { restored, recent } = scoped.contextHistory;
-      if (restored?.has(event.message_id) ||
-          (recent?.message === event.message_id && recent.step === event.step)) return scoped;
+      if (reportedStep(scoped.contextHistory, event.message_id, event.step)) return scoped;
       const estimate = pending && pending.workspace === scoped.workspacePath &&
         pending.created === scoped.activeSession?.created_at && (!pending.turn || pending.turn === scoped.streamingTurnId) &&
         acceptsEstimate(scoped, event.session_id, event.message_id) ? matchedEstimate(pending, event) : undefined;
@@ -1742,7 +1740,7 @@ export function applyAgentEvent(
         ...scoped,
         contextHistory: {
           ...measureStep(scoped.contextHistory, event.model_id, event.usage, scoped.models,
-            event.message_id, event.cost_usd, estimate),
+            event.message_id, event.cost_usd, estimate, event.step),
           recent: { message: event.message_id, step: event.step },
         },
       }, now);
