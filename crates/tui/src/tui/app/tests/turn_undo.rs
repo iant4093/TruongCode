@@ -109,6 +109,96 @@ async fn undo(host: &mut Host, reuse: bool) {
 }
 
 #[tokio::test]
+async fn turn_boundary_shows_counts_only_and_the_owned_palette_path_keeps_review() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (f, mut host, rows) = fixture(&provider, mini, true).await;
+        undo(&mut host, false).await;
+        for width in [102, 54, 94] {
+            let frame = draw(&mut host, width, 23);
+            for label in [
+                "Turn undone",
+                "2 messages reverted",
+                "2 file paths",
+                "Redo turn",
+                "/redo turn",
+            ] {
+                assert!(frame.contains(label), "{label} missing from {frame}");
+            }
+            for hidden in [PATH, "new.txt", CELLS, "discarded reply"] {
+                assert!(!frame.contains(hidden), "{hidden} in {frame}");
+            }
+        }
+
+        // Matching generated text is not a receipt. Even another success
+        // notice cannot gain display or control of the real action.
+        let index = host.state.transcript.len() - 1;
+        let TranscriptEntry::Notice { text, .. } = &host.state.transcript[index] else {
+            panic!("missing receipt");
+        };
+        assert!(!text.contains("Redo turn"));
+        host.state.push_notice(NoticeKind::Success, text.clone());
+        let frame = draw(&mut host, 103, 24);
+        assert_eq!(frame.matches("2 messages reverted").count(), 2, "{frame}");
+        assert_eq!(frame.matches("/redo turn").count(), 1, "{frame}");
+
+        palette(&mut host, "session.redo").await;
+        assert!(host.awaiting_confirmation_frame());
+        control(&mut host, 'y').await;
+        assert_eq!(stored(&host), rows[..2]);
+        assert_eq!(f.read_workspace_file(PATH), "original");
+        let frame = draw(&mut host, 98, 21);
+        assert!(
+            frame.contains("Ctrl+Y Redo") && frame.contains(PATH),
+            "{frame}"
+        );
+        control(&mut host, 'y').await;
+        assert_eq!(stored(&host), rows);
+        assert_eq!(f.read_workspace_file(PATH), "edited");
+        let restored = draw(&mut host, 98, 21);
+        assert!(
+            !restored.contains("/redo turn") && !restored.contains("messages reverted"),
+            "{restored}"
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn turn_boundary_expires_on_workspace_loss_and_does_not_follow_replaced_notice_rows() {
+    let provider = MockAnthropic::start().await;
+    let (f, mut host, rows) = fixture(&provider, false, false).await;
+    undo(&mut host, false).await;
+    let frame = draw(&mut host, 100, 20);
+    assert!(
+        frame.contains("0 file paths") && frame.contains("/redo turn"),
+        "{frame}"
+    );
+    let index = host.state.transcript.len() - 1;
+    host.state
+        .push_notice(NoticeKind::Success, "an unrelated notice");
+    host.state.transcript.swap(index, index + 1);
+    assert!(!draw(&mut host, 100, 20).contains("/redo turn"));
+    host.state.transcript.swap(index, index + 1);
+    assert!(draw(&mut host, 100, 20).contains("/redo turn"));
+    let root = host.state.workspace_root.clone();
+    host.state.workspace_root = f.workspace.join("other");
+    assert!(!draw(&mut host, 100, 20).contains("/redo turn"));
+    host.expire_turn_redo();
+    host.state.workspace_root = root;
+    let frame = draw(&mut host, 100, 20);
+    assert!(
+        frame.contains("2 messages reverted") && !frame.contains("/redo turn"),
+        "{frame}"
+    );
+    assert!(host.turn_redo.is_none() && host.state.turn_redo.is_none());
+    assert_eq!(stored(&host), rows[..2]);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn undo_and_redo_review_exact_inverse_paths_and_only_the_original_window() {
     let provider = MockAnthropic::start().await;
     for mini in [true, false] {
@@ -554,6 +644,7 @@ async fn redo_expires_on_new_work_or_reopening_and_refuses_hidden_or_changed_pol
         let before = stored(&host);
         direct(&mut host, "/redo turn").await;
         let view = draw(&mut host, 94, 21);
+        assert!(!view.contains("Redo turn or /redo turn"), "{change} {view}");
         assert!(
             !view.contains(PATH) && !view.contains("Ctrl+Y Redo"),
             "{change} {view}"

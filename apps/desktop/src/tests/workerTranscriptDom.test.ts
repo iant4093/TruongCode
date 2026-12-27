@@ -180,6 +180,32 @@ async function enterDraft(altKey = false) {
   });
 }
 
+async function reloadCommand(term = 'config.reload') {
+  const previous = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = vi.fn();
+  try {
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    const field = container.querySelector<HTMLInputElement>('.palette-search-input')!;
+    expect(field.getAttribute('aria-label')).toBe('Search commands');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, term);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const row = container.querySelector<HTMLElement>('.palette-command-row[aria-label="Reload workspace settings"]')!;
+    expect(row).not.toBeNull();
+    const enter = (options: KeyboardEventInit = {}) => act(async () => {
+      field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...options }));
+    });
+    return { field, row, enter };
+  } finally {
+    Element.prototype.scrollIntoView = previous;
+  }
+}
+
 describe('MCP prompt delivery identity', () => {
   const initial: ComposerMcpPrompt = {
     connection: 'first-client', name: 'review', server: 'peer.one', command: 'peer_one:review',
@@ -1301,6 +1327,55 @@ describe('Selecting source in the active chat', () => {
     await act(async () => { quoteNote().dispatchEvent(event); });
     return event;
   }
+
+  it('reloads through Commands without sending or dropping the source comment, file or existing selection', async () => {
+    await mount(false, false, 'build');
+    await quoteSource();
+    await openNote();
+    await typeNote('Look at both branches');
+    await noteKey('Enter');
+    const file = await beginPdf('Keep me.pdf');
+    await file();
+    const attachment = staged()?.textContent;
+    expect(attachment).toContain('Keep-me.pdf');
+    const input = await typeDraft('Draft including 🔑 stays put');
+    act(() => { input.focus(); input.setSelectionRange(1, 6, 'backward'); });
+    bridge.invoke.mockClear();
+    let finish!: (result: WorkspaceSnapshot) => void;
+    const pending = new Promise<WorkspaceSnapshot>(resolve => { finish = resolve; });
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation((name: string, ...args: unknown[]) =>
+      name === 'reload_workspace' ? pending : host(name, ...args));
+    const { row, enter } = await reloadCommand();
+    expect(row.getAttribute('aria-disabled')).not.toBe('true');
+    for (const init of [{ repeat: true }, { isComposing: true }, { shiftKey: true }, { keyCode: 229 }]) {
+      await enter(init);
+    }
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'reload_workspace')).toBe(false);
+    await enter();
+    await enter();
+    await act(async () => row.click());
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'reload_workspace')).toEqual([
+      ['reload_workspace', { target: { workspace: '/work/demo', session_id: owner.id, model: 'test', agent: 'build' } }],
+    ]);
+    const frames: FrameRequestCallback[] = [];
+    const frame = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => frames.push(callback));
+    try {
+      await act(async () => finish(snapshot(owner, false)));
+      await act(async () => { for (const callback of frames.splice(0)) callback(0); });
+    } finally {
+      frame.mockRestore();
+    }
+    expect(container.textContent).toContain('Workspace settings reloaded.');
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('Draft including 🔑 stays put');
+    expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([1, 6, 'backward']);
+    expect(savedNote()).toBe('Look at both branches');
+    expect(staged()?.textContent).toBe(attachment);
+    expect(container.querySelector('.composer-quote')?.textContent).toContain('let x = 2;');
+    expect(bridge.invoke.mock.calls.filter(([cmd]) => ['load_session', 'search_workspace_files', 'read_workspace_file'].includes(cmd))).toEqual([]);
+    expectNoSubmissions();
+  });
 
   it('edits, cancels and clears an annotation without changing the source quote, prompt or send rule', async () => {
     await mount(false, false, 'build');
@@ -4851,6 +4926,61 @@ describe('Configuration reload in the current chat', () => {
     expect(container.querySelector('.composer-popup-name')?.textContent).toBe('/reload');
     await enterDraft();
   }
+
+  it('keeps a new thread unsaved after a failed palette reload', async () => {
+    await mount(false, false, 'build', true);
+    const editor = await typeDraft('Private unsent request');
+    handleReload(async () => { throw new Error('Check the global settings.'); });
+    const { row } = await reloadCommand('/reload');
+    await act(async () => row.click());
+    expect(requests('reload_workspace')).toEqual([['reload_workspace', {
+      target: { workspace: '/work/demo', session_id: null, model: 'test', agent: 'build' },
+    }]]);
+    expect(editor.value).toBe('Private unsent request');
+    expect(container.textContent).toContain('Check the global settings.');
+    expect(container.textContent).not.toContain('Workspace settings reloaded.');
+    expect(requests('new_session')).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it.each(['busy', 'worker'])('keeps reload disabled for %s', async kind => {
+    await mount(kind === 'busy', false, kind === 'busy' ? 'build' : undefined);
+    const { row, enter } = await reloadCommand();
+    expect(row.getAttribute('aria-disabled')).toBe('true');
+    await act(async () => row.click());
+    await enter();
+    expect(requests('reload_workspace')).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it('retires an offered reload when a new turn starts, even before React draws the disabled row', async () => {
+    await mount(false, false, 'build');
+    const { row, enter } = await reloadCommand();
+    expect(row.getAttribute('aria-disabled')).not.toBe('true');
+    await act(async () => {
+      bridge.agentEvent?.({ payload: {
+        type: 'external_prompt', session_id: owner.id, workspace_path: '/work/demo',
+        message_id: '81230000-1111-4111-8111-222233334444', text: 'New message from this project',
+      } });
+      row.click();
+    });
+    await enter();
+    expect(requests('reload_workspace')).toEqual([]);
+    expect(requests('cancel_turn')).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it('rejects a reused chat id, keeps the prompt and avoids the stale success notice', async () => {
+    await mount(false, false, 'build');
+    const editor = await typeDraft('Keep local');
+    handleReload(async () => snapshot({ ...owner, created_at: 888 }, false));
+    const { enter } = await reloadCommand('Reload workspace settings');
+    await enter();
+    expect(requests('reload_workspace')).toHaveLength(1);
+    expect(container.textContent).not.toContain('Workspace settings reloaded.');
+    expect(editor.value).toBe('Keep local');
+    expectNoSubmissions();
+  });
 
   it('loads the runtime on explicit request, then refreshes the menu without posting a message', async () => {
     await mount(false, false, 'build');

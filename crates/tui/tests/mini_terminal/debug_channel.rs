@@ -176,3 +176,91 @@ fn local_channel_never_writes_diagnostics_into_mini_scrollback_or_json_commands(
     assert_eq!(regular.stdout, local.stdout);
     assert!(!String::from_utf8_lossy(&local.stderr).contains("DEBUG"));
 }
+
+#[test]
+fn first_palette_wraps_discovers_updates_and_copies_only_the_painted_debug_overview() {
+    for (args, home) in [
+        (&[][..], "Ask opencode-rs"),
+        (&["mini"][..], "Ask or type /"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut cmd, _) = Pty::session_fixture(
+            temp.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            None,
+        );
+        // Capture the summary inside this simulated remote terminal.
+        cmd.env("SSH_CONNECTION", "fixture");
+        let mut term = Pty::attach_at_width(cmd, false, 100);
+        let mut frame = startup_screen();
+        frame.wait(&mut term, &[home, "ready"]);
+        term.send(b"PRIVATE_DRAFT");
+        frame.wait(&mut term, &["PRIVATE_DRAFT"]);
+        term.send(b"\x10");
+        frame.wait(
+            &mut term,
+            &["Commands · 1/", "Search commands", "Switch session"],
+        );
+        let first = frame.parser.screen().contents();
+        let count = first
+            .split_once("Commands · 1/")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .trim_end_matches('+')
+            .parse::<usize>()
+            .unwrap();
+        assert!(count > 10);
+        term.send(b"\x1b[A");
+        frame.wait(&mut term, &[&format!("Commands · {count}/{count}")]);
+        term.send(b"\x1b[B");
+        frame.wait(&mut term, &["Commands · 1/", "Switch session"]);
+        term.send(b"update");
+        frame.wait(&mut term, &["update", "Check for a signed CLI update"]);
+        term.send(b"\x1b");
+        frame.check(&mut term, &["PRIVATE_DRAFT"], &["Commands ·"]);
+        term.send(b"\x10opencode.debug");
+        frame.wait(&mut term, &["View debug info", "opencode.debug"]);
+        term.send(b"\rc");
+        frame.wait(
+            &mut term,
+            &[
+                "Debug info",
+                "Ctrl+Y copy summary (or c)",
+                "Share this when reporting an issue",
+            ],
+        );
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]52;"));
+        term.send(b"c");
+        frame.wait(
+            &mut term,
+            &["Copy sent to", "Requires OSC 52 clipboard support."],
+        );
+        term.send(b"\x03");
+        frame.check(&mut term, &["PRIVATE_DRAFT"], &["Debug info"]);
+        term.shutdown();
+        let raw = String::from_utf8_lossy(&term.bytes);
+        assert_eq!(raw.matches("\x1b]52;").count(), 1);
+        let encoded = raw
+            .split_once("\x1b]52;c;")
+            .unwrap()
+            .1
+            .split_once('\x07')
+            .unwrap()
+            .0;
+        let summary = String::from_utf8(opencode_core::decode_base64(encoded).unwrap()).unwrap();
+        assert!(summary.starts_with("TruongCode diagnostics\n"));
+        assert!(summary.contains("Terminal  100 × 30 cells"));
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("Debug info") && !public.contains("\x1b]52;"));
+        for hidden in ["PRIVATE_DRAFT", "fixture", KEY] {
+            assert!(!summary.contains(hidden) && !public.contains(hidden));
+        }
+    }
+}

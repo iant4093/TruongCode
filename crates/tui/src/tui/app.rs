@@ -1974,6 +1974,9 @@ impl Host {
                                 }
                             }
                             // A key and resize can become ready together in either order.
+                            if let Overlay::Debug(view) = &mut self.state.overlay {
+                                view.check_overview_size(terminal.size()?);
+                            }
                             if self.review_screen.drawn.is_some() || self.state.painted_tool.is_some() {
                                 self.review_screen.verify(terminal.size()?, &mut self.state);
                             }

@@ -2,6 +2,10 @@
 //! here is never interpreted as the underlying preview's shortcuts.
 use super::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Review};
 
+// Enough for every complete action label, including the longest one,
+// and the compact search title at the minimum preview width.
+pub(in crate::tui) const QUERY_LIMIT: usize = 32;
+
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::tui) enum Action {
     Jump,
@@ -28,6 +32,7 @@ impl Action {
 #[derive(Clone, Default, PartialEq)]
 pub(in crate::tui) struct Menu {
     pub(in crate::tui) query: String,
+    pub(in crate::tui) rejected: bool,
     pub(in crate::tui) index: usize,
     restore: Option<Action>,
 }
@@ -44,17 +49,33 @@ impl Menu {
         ]
         .into_iter()
         .chain(self.restore)
-        .filter(move |action| action.label().to_ascii_lowercase().contains(&query))
+        .filter(move |action| {
+            !self.rejected && action.label().to_ascii_lowercase().contains(&query)
+        })
     }
 
     fn edit(&mut self, key: KeyEvent) {
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('u' | 'U')) {
+            self.query.clear();
+            self.index = 0;
+            self.rejected = false;
+            return;
+        }
+        if self.rejected {
+            return;
+        }
         match key.code {
             KeyCode::Char(c)
-                if (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
-                    && (c.is_ascii_graphic() || c == ' ')
-                    && self.query.len() < 20 =>
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
             {
-                self.query.push(c);
+                if (c.is_ascii_graphic() || c == ' ') && self.query.len() < QUERY_LIMIT {
+                    self.query.push(c);
+                } else {
+                    // Never activate a prefix after discarding input, even
+                    // if a later arrow, Backspace or Enter is buffered.
+                    self.rejected = true;
+                    self.query.clear();
+                }
                 self.index = 0;
             }
             KeyCode::Backspace if key.modifiers.is_empty() => {

@@ -20,6 +20,7 @@ vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 const overview: SettingsOverview = {
   config_path: 'config.toml', title_model: null, subagent_model: null, general_model: null,
   anthropic_thinking_titles: false, thinking_titles_blocked: false, mcp_app_views: false, mcp_app_views_blocked: false,
+  anthropic_thinking_updates: false, thinking_updates_blocked: false,
   openai_responses_websocket: false, openai_responses_websocket_blocked: false,
   auto_resume: true, local_artifacts: false, openai_decisions: false, decisions_blocked: false,
   format_on_edit: false, session_control: false, session_control_blocked: false,
@@ -36,6 +37,7 @@ const save = vi.fn();
 const checkRelease = vi.fn();
 const installRelease = vi.fn();
 const titles = 'Anthropic thinking titles';
+const updates = 'Claude progress updates';
 const socket = 'OpenAI Responses WebSocket';
 const apps = 'MCP App previews';
 const toggle = (label: string) =>
@@ -368,6 +370,7 @@ it('names the global choices and their limits with searchable, descriptive switc
   await mount();
   for (const [label, term, keywords] of [
     [titles, 'anthropic_thinking_titles', 'progress adaptive effort'],
+    [updates, 'anthropic_thinking_updates', 'claude progress notes'],
     [socket, 'openai_responses_websocket', 'direct connection reuse'],
     [apps, 'mcp_app_views', 'trusted server previews'],
   ]) {
@@ -380,7 +383,14 @@ it('names the global choices and their limits with searchable, descriptive switc
   }
   for (const word of ['direct Anthropic', 'adaptive thinking', 'effort', 'beta', 'summaries']) {
     expect(note(titles)).toContain(word);
+    expect(note(updates)).toContain(word);
   }
+  expect(note(titles)).toContain('still apply on other eligible models');
+  for (const word of ['priority over titles', 'Fable 5/5.1/5.2', 'Mythos 5.1/5.2', 'Opus 5.5/5.6', 'Sonnet 5.5/5.6']) {
+    expect(note(updates)).toContain(word);
+    if (word !== 'priority over titles') expect(searchSettings(word).flat()[0]?.label).toBe(updates);
+  }
+  expect(paletteSettings('settings updates')[0]).toMatchObject({ tab: 'about', label: 'Updates' });
   for (const word of ['WebSocket', 'OpenAI Responses API', 'gateways use HTTP', 'reloads', 'idle']) {
     expect(note(socket)).toContain(word);
   }
@@ -391,6 +401,7 @@ it('names the global choices and their limits with searchable, descriptive switc
 
 it.each([
   { label: titles, key: 'anthropic_thinking_titles', veto: 'thinking_titles_blocked', sibling: apps },
+  { label: updates, key: 'anthropic_thinking_updates', veto: 'thinking_updates_blocked', sibling: titles },
   { label: apps, key: 'mcp_app_views', veto: 'mcp_app_views_blocked', sibling: titles },
   { label: socket, key: 'openai_responses_websocket', veto: 'openai_responses_websocket_blocked', sibling: apps },
 ])('saves only $key under its reviewed workspace and honors vetoes', async ({ label, key, veto, sibling }) => {
@@ -402,19 +413,20 @@ it.each([
     workspacePath: snapshot().workspace_path, feature: key, enabled: true,
   });
   expect(checked(label)).toBe('false');
-  for (const option of [titles, apps, socket, 'Chat handoffs', 'OpenAI classifications', 'Local artifacts', 'Format on edit']) {
+  for (const option of [titles, updates, apps, socket, 'Chat handoffs', 'OpenAI classifications', 'Local artifacts', 'Format on edit']) {
     expect(toggle(option).disabled).toBe(true);
     await click(option);
   }
   expect(save).toHaveBeenCalledTimes(1);
   await act(async () => finish({
     ...settings, local_artifacts: true, mcp_app_views: true, anthropic_thinking_titles: true,
-    openai_responses_websocket: true, [veto]: true,
+    openai_responses_websocket: true, anthropic_thinking_updates: true, [veto]: true,
   }));
   expect(checked(label)).toBe('true');
   expect(note(label)).toContain('disabled in this project');
   expect(checked(sibling)).toBe('false');
   if (label !== socket) expect(checked(socket)).toBe('false');
+  if (label !== updates) expect(checked(updates)).toBe('false');
   expect(checked('Local artifacts')).toBe('false');
   save.mockResolvedValueOnce(settings);
   await click(label);
@@ -423,6 +435,52 @@ it.each([
   });
   expect(checked(label)).toBe('false');
   expect(note(label)).not.toContain('disabled in this project');
+});
+
+it('retains titles, active effort and prompt privacy while progress updates are saved or refused', async () => {
+  settings.anthropic_thinking_titles = true;
+  await mount();
+  const confirmed = { ...settings, anthropic_thinking_updates: true };
+  save.mockRejectedValueOnce(new Error('private config contents'))
+    .mockResolvedValueOnce({ ...confirmed, thinking_updates_blocked: undefined })
+    .mockResolvedValueOnce({ ...confirmed, anthropic_thinking_updates: 'true' })
+    .mockResolvedValueOnce(settings)
+    .mockResolvedValueOnce(confirmed);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await click(updates);
+    expect(checked(updates)).toBe('false');
+    expect(checked(titles)).toBe('true');
+    expect(container.textContent).toContain('Could not save Claude progress updates');
+    expect(container.textContent).not.toContain('private config');
+  }
+  await click(updates);
+  expect(checked(updates)).toBe('true');
+  expect(checked(titles)).toBe('true');
+  expect(container.textContent).not.toContain('Could not save');
+  expect(host.invoke.mock.calls.some(([cmd]) => ['set_model', 'set_reasoning_effort'].includes(cmd))).toBe(false);
+  expect(localStorage.getItem(PREFS_STORAGE_KEY) ?? '').not.toContain('anthropic_thinking_updates');
+});
+
+it.each(['approved', 'failed'])('does not accept a stale %s progress save after reopening Settings', async result => {
+  await mount();
+  let finish!: (saved: SettingsOverview) => void;
+  let fail!: (error: Error) => void;
+  save.mockReturnValueOnce(new Promise((resolve, reject) => { finish = resolve; fail = reject; }));
+  toggle(updates).focus();
+  await click(updates);
+  settings = { ...overview, anthropic_thinking_updates: true, thinking_updates_blocked: true };
+  await open();
+  const search = container.querySelector<HTMLInputElement>('[aria-label="Search settings"]')!;
+  act(() => search.focus());
+  await act(async () => {
+    if (result === 'approved') finish({ ...settings, thinking_updates_blocked: false });
+    else fail(new Error('private config details'));
+  });
+  expect(document.activeElement).toBe(search);
+  expect(checked(updates)).toBe('true');
+  expect(note(updates)).toContain('disabled in this project');
+  expect(container.textContent).not.toContain('Could not save');
+  expect(save).toHaveBeenCalledTimes(1);
 });
 
 it('leaves WebSocket off when a save omits the project veto or confirms a different value', async () => {
@@ -475,6 +533,7 @@ it('rechecks effective project state if the settings overview changes during a s
 it.each(['missing', 'partial', 'malformed', 'running', 'background'])('keeps unavailable switches inert for %s state', async (state) => {
   if (state === 'missing') {
     delete settings.anthropic_thinking_titles;
+    delete settings.anthropic_thinking_updates;
     delete settings.mcp_app_views;
     delete settings.openai_responses_websocket;
   }
@@ -482,9 +541,11 @@ it.each(['missing', 'partial', 'malformed', 'running', 'background'])('keeps una
     delete settings.mcp_app_views_blocked;
     delete settings.openai_responses_websocket_blocked;
     delete settings.thinking_titles_blocked;
+    delete settings.thinking_updates_blocked;
   }
   if (state === 'malformed') {
     settings.thinking_titles_blocked = true;
+    settings.thinking_updates_blocked = true;
     settings.mcp_app_views_blocked = true;
     settings.openai_responses_websocket_blocked = true;
   }
@@ -492,7 +553,10 @@ it.each(['missing', 'partial', 'malformed', 'running', 'background'])('keeps una
     sessions: [session(), session({ id: SESSION_ID_2 })],
     running_session_ids: [SESSION_ID_2], running_session_id: SESSION_ID_2,
   } : { busy: state === 'running' });
-  for (const label of [titles, apps, socket]) {
+  if (['missing', 'partial', 'malformed'].includes(state)) {
+    expect(note(updates)).toContain('Refresh Settings or update TruongCode');
+  }
+  for (const label of [titles, updates, apps, socket]) {
     expect(toggle(label).disabled).toBe(true);
     await click(label);
   }

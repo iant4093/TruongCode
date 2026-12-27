@@ -1630,6 +1630,7 @@ fn apply_mcp_oauth(
 #[serde(rename_all = "snake_case")]
 pub(crate) enum LocalFeature {
     AnthropicThinkingTitles,
+    AnthropicThinkingUpdates,
     #[serde(rename = "openai_responses_websocket")]
     OpenAiResponsesWebSocket,
     McpAppViews,
@@ -1646,6 +1647,7 @@ impl LocalFeature {
     fn key(self) -> &'static str {
         match self {
             Self::AnthropicThinkingTitles => "anthropic_thinking_titles",
+            Self::AnthropicThinkingUpdates => "anthropic_thinking_updates",
             Self::OpenAiResponsesWebSocket => "openai_responses_websocket",
             Self::McpAppViews => "mcp_app_views",
             Self::CompatibleSkills => "compatible_skills",
@@ -1661,6 +1663,7 @@ impl LocalFeature {
     pub(crate) fn effective(self, config: &opencode_integrations::config::Config) -> bool {
         match self {
             Self::AnthropicThinkingTitles => config.anthropic_thinking_titles,
+            Self::AnthropicThinkingUpdates => config.anthropic_thinking_updates,
             Self::OpenAiResponsesWebSocket => config.openai_responses_websocket,
             Self::McpAppViews => config.mcp_app_views,
             Self::CompatibleSkills => config.compatible_skills,
@@ -1734,6 +1737,8 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         compatible_skill_rows: Vec::new(),
         anthropic_thinking_titles: LocalFeature::AnthropicThinkingTitles.saved(table),
         thinking_titles_blocked: false,
+        anthropic_thinking_updates: LocalFeature::AnthropicThinkingUpdates.saved(table),
+        thinking_updates_blocked: false,
         openai_responses_websocket: LocalFeature::OpenAiResponsesWebSocket.saved(table),
         openai_responses_websocket_blocked: false,
         mcp_app_views: LocalFeature::McpAppViews.saved(table),

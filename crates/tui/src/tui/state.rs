@@ -640,6 +640,68 @@ impl LiveProgress {
     }
 }
 
+// A ToolCallCompleted event alone cannot distinguish Skip from a reply.
+// Keep only the live owner and the broker's verdict, never the answers.
+#[derive(Clone, PartialEq)]
+struct QuestionReceipt {
+    owner: super::tabs::Identity,
+    workspace: PathBuf,
+    epoch: u64,
+    message: Uuid,
+    call: Box<str>,
+    label: Option<Box<str>>,
+}
+
+impl QuestionReceipt {
+    fn start(state: &mut AppState, session: Uuid, message: Uuid, call: &str) -> Option<Box<Self>> {
+        if !state.busy
+            || state.cancelling
+            || state.worker_parent.is_some()
+            || state.session_id != Some(session)
+            || session.is_nil()
+            || message.is_nil()
+            || call.len() > opencode_core::agent::MAX_TOOL_IDENTITY_BYTES
+            || call.trim().is_empty()
+        {
+            return None;
+        }
+        // PendingQuestion carries no assistant id. Reusing a call id
+        // inside the live turn makes even a previously paired row ambiguous.
+        if let Some(first) = state.first_live_tool {
+            for entry in state.transcript.get_mut(first..)? {
+                if let TranscriptEntry::Tool(card) = entry {
+                    if card.call_id == call {
+                        card.question_receipt = None;
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(Box::new(Self {
+            owner: state.tabs.find(session)?.identity(),
+            workspace: state.workspace_root.clone(),
+            epoch: state.transcript_epoch,
+            message,
+            call: call.into(),
+            label: None,
+        }))
+    }
+
+    fn current(&self, state: &AppState, card: &ToolCard) -> bool {
+        state.session_id == Some(self.owner.id)
+            && state.transcript_epoch == self.epoch
+            && state.workspace_root == self.workspace
+            && state.worker_parent.is_none()
+            && state
+                .tabs
+                .find(self.owner.id)
+                .is_some_and(|tab| tab.identity() == self.owner)
+            && card.name == "question"
+            && card.call_id == self.call.as_ref()
+            && card.message_id == Some(self.message)
+    }
+}
+
 /// One collapsible tool-call card.
 #[derive(Clone, PartialEq)]
 pub struct ToolCard {
@@ -670,6 +732,7 @@ pub struct ToolCard {
     saved_change: Option<Box<opencode_storage::repository::SavedChangeKey>>,
     patch_heading: Option<Box<diff::PatchHeading>>,
     task_receipt: Option<Box<super::todos::Receipt>>,
+    question_receipt: Option<Box<QuestionReceipt>>,
     /// Whether the tool reported an error.
     pub is_error: bool,
     /// Whether the tool output was truncated by the runtime.
@@ -849,6 +912,21 @@ impl ToolCard {
         receipt.label(state, room)
     }
 
+    pub(super) fn question_label(&self, state: &AppState, entry: usize) -> Option<&str> {
+        let receipt = self.question_receipt.as_ref()?;
+        if !receipt.current(state, self)
+            || self.status != ToolStatus::Completed
+            || self.is_error
+            || self.truncated
+            || state.quiet_mini()
+            || state.view.hide_tool_details
+            || state.paired_outputs.get(&entry) != Some(&receipt.message)
+        {
+            return None;
+        }
+        receipt.label.as_deref()
+    }
+
     pub(super) fn patch_labels(&self, state: &AppState, entry: usize) -> Option<(&[String], &str)> {
         let heading = self.patch_heading.as_deref()?;
         if state.quiet_mini()
@@ -913,6 +991,7 @@ impl ToolCard {
             saved_change: None,
             patch_heading: None,
             task_receipt: None,
+            question_receipt: None,
             is_error: false,
             truncated: false,
             images: Vec::new(),
@@ -1783,6 +1862,8 @@ pub(super) struct QuestionPage {
     review: bool,
     // One slot per unmodified digit. Only a painted label marks its slot.
     pub(super) numbered: [bool; 9],
+    // Count and clear/select direction of the visible multi-choice action.
+    pub(super) all_choices: Option<(usize, bool)>,
     size: (usize, usize),
     total: usize,
     pub(super) offset: usize,
@@ -1829,6 +1910,32 @@ impl AppState {
             .is_some_and(|p| p.shown && p.numbered.get(index) == Some(&true))
     }
 
+    pub(super) fn toggle_question_options(&mut self) {
+        let visible = self
+            .current_question_page()
+            .filter(|page| page.shown && page.ready && !page.review)
+            .and_then(|page| page.all_choices);
+        // Consume the receipt even if the question has become stale. A
+        // buffered Enter cannot submit the old selection or the new one.
+        self.question_page = None;
+        let Some(modal) = self.pending_question.as_mut() else {
+            return;
+        };
+        let Some((count, clear)) =
+            visible.filter(|&action| modal.toggle_options_action() == Some(action))
+        else {
+            return;
+        };
+        let Some(draft) = modal.drafts.get_mut(modal.index) else {
+            return;
+        };
+        draft.selected.clear();
+        if !clear {
+            draft.selected.extend(0..count);
+        }
+        modal.error = None;
+    }
+
     pub(super) fn question_frame_ready(&self) -> bool {
         self.current_question_page()
             .is_some_and(|p| p.shown && p.ready)
@@ -1857,6 +1964,7 @@ impl AppState {
                 editing: modal.editing_custom,
                 review: self.reviewing_questions(),
                 numbered: [false; 9],
+                all_choices: None,
                 size,
                 total,
                 offset: focus,
@@ -1894,6 +2002,45 @@ impl AppState {
 }
 
 impl QuestionModal {
+    fn matches_call(&self, args: &Value) -> bool {
+        use crate::questions::{validate_questions, MAX_OPTIONS, MAX_QUESTION_CHARS};
+        use serde::Deserialize;
+        // Bound each question, options array and option object before
+        // reusing the native parser. Only compare to the validated form.
+        fn bounded(value: &Value, depth: u8) -> bool {
+            match value {
+                Value::Object(items) => {
+                    depth > 0
+                        && items.len() <= 5
+                        && !items.contains_key("mcp")
+                        && items.values().all(|v| bounded(v, depth - 1))
+                }
+                Value::Array(items) => {
+                    depth > 0
+                        && items.len() <= MAX_OPTIONS
+                        && items.iter().all(|v| bounded(v, depth - 1))
+                }
+                Value::String(text) => text.len() <= 4 * MAX_QUESTION_CHARS,
+                _ => true,
+            }
+        }
+        if args.get("mcp").is_some() {
+            return false;
+        }
+        let Some(raw) = args.get("questions").and_then(Value::as_array) else {
+            return false;
+        };
+        raw.len() == self.questions.len()
+            && raw.iter().zip(&self.questions).all(|(item, prompt)| {
+                item.is_object()
+                    && bounded(item, 3)
+                    && QuestionPrompt::deserialize(item).is_ok_and(|question| {
+                        validate_questions(&[question])
+                            .is_ok_and(|checked| checked.first() == Some(prompt))
+                    })
+            })
+    }
+
     /// Open a pending question set at its first question. A custom-only first
     /// question (no options) starts directly in the Other… editor.
     pub fn open(pending: PendingQuestion) -> Self {
@@ -1939,6 +2086,22 @@ impl QuestionModal {
     pub fn other_row(&self) -> Option<usize> {
         let question = self.question()?;
         question.custom.then_some(question.options.len())
+    }
+
+    /// Local choices only. Keep any separately entered custom answer intact.
+    pub(super) fn toggle_options_action(&self) -> Option<(usize, bool)> {
+        let question = self.question()?;
+        let count = question.options.len();
+        if !question.multiple
+            || count < 2
+            || self.mcp.is_some()
+            || !self.choice_shortcuts()
+            || self.highlighted >= count
+            || self.error.as_deref() == Some(crate::questions::UNSUPPORTED_ANSWER)
+        {
+            return None;
+        }
+        Some((count, self.draft()?.selected.iter().copied().eq(0..count)))
     }
 
     /// Other accepts the first printable key even before its editor opens.
@@ -2520,6 +2683,21 @@ impl AppState {
     }
 }
 
+// The host owns this small display marker for exactly the lifetime of
+// the inverse. It never grants access to saved rows, files or their names.
+pub(super) struct UndoBoundary {
+    pub(super) id: Uuid,
+    pub(super) epoch: u64,
+    pub(super) agent: Option<String>,
+    session: Uuid,
+    created: i64,
+    workspace: PathBuf,
+    mode: AgentMode,
+    model: String,
+    entry: usize,
+    notice: String,
+}
+
 /// Complete TUI state (transcript, composer, overlays, modal, status).
 #[derive(Debug)]
 pub struct AppState {
@@ -2663,6 +2841,7 @@ pub struct AppState {
     pub(super) rewind_window: opencode_storage::history::RewindWindow,
     // A public view can request a review but cannot hold the private receipt.
     pub(super) turn_redo: Option<Uuid>,
+    undo_boundary: std::sync::Weak<UndoBoundary>,
     pub(super) history_barrier: bool,
     // Drain buffered submits after a picker, history recall or tab switch.
     pub(super) picker_barrier: bool,
@@ -3009,6 +3188,7 @@ impl AppState {
             bookmark_rows_valid: true,
             rewind_window: Default::default(),
             turn_redo: None,
+            undo_boundary: Default::default(),
             history_barrier: false,
             picker_barrier: false,
             paging_chats: false,
@@ -3444,6 +3624,7 @@ impl AppState {
         self.bookmark_rows_valid = true;
         self.rewind_window = Default::default();
         self.turn_redo = None;
+        self.undo_boundary = Default::default();
         self.history_barrier = false;
         self.command_input = None;
         self.picker_barrier = false;
@@ -4071,6 +4252,10 @@ impl AppState {
                 });
                 card.message_id = Some(*message_id);
                 card.started_at = Some(Instant::now());
+                if name == "question" {
+                    card.question_receipt =
+                        QuestionReceipt::start(self, *session_id, *message_id, call_id);
+                }
                 if name == "todowrite" && !message_id.is_nil() {
                     // Keep counts pending until an exact successful completion.
                     // Reusing a call ID within one batch invalidates both candidates.
@@ -4183,11 +4368,14 @@ impl AppState {
                     })
                 });
                 if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
-                    if card.task_receipt.is_some()
+                    if (card.task_receipt.is_some() || card.question_receipt.is_some())
                         && (card.status != ToolStatus::Running
                             || card.started_at.is_none()
                             || card.message_id != Some(*message_id)
-                            || name != "todowrite"
+                            || card.name != *name
+                            || (card.question_receipt.is_some()
+                                && (name != "question" || !self.busy || self.cancelling))
+                            || (card.task_receipt.is_some() && name != "todowrite")
                             || *is_error
                             || *cancelled
                             || *truncated
@@ -4196,6 +4384,7 @@ impl AppState {
                             || diff.is_some())
                     {
                         card.task_receipt = None;
+                        card.question_receipt = None;
                     }
                     if card.message_id != Some(*message_id)
                         || card.name != *name
@@ -4439,6 +4628,71 @@ impl AppState {
         }
     }
 
+    pub(super) fn record_undo_boundary(
+        &mut self,
+        row: &SessionRecord,
+        agent: Option<String>,
+        messages: usize,
+        paths: usize,
+        verified: bool,
+    ) -> std::sync::Arc<UndoBoundary> {
+        let notice = format!(
+            "Turn undone. {messages} message{} reverted, {paths} file path{}.",
+            if messages == 1 { "" } else { "s" },
+            if paths == 1 { "" } else { "s" },
+        );
+        let boundary = std::sync::Arc::new(UndoBoundary {
+            id: Uuid::new_v4(),
+            epoch: self.transcript_epoch,
+            agent,
+            session: row.id,
+            created: row.created_at,
+            workspace: self.workspace_root.clone(),
+            mode: row.mode,
+            model: row.model_id.clone(),
+            entry: self.transcript.len(),
+            notice,
+        });
+        self.turn_redo = Some(boundary.id);
+        self.undo_boundary = if verified {
+            std::sync::Arc::downgrade(&boundary)
+        } else {
+            Default::default()
+        };
+        self.push_notice(NoticeKind::Success, boundary.notice.clone());
+        boundary
+    }
+
+    /// Presentation only. Disk, policy and the inverse are still checked
+    /// by the host at both the review and confirmation gestures.
+    pub(super) fn reviewable_turn(&self) -> Option<(Uuid, usize)> {
+        let boundary = self.undo_boundary.upgrade()?;
+        let session = boundary.session;
+        (self.turn_redo == Some(boundary.id)
+            && self.session_id == Some(session)
+            && self.workspace_root == boundary.workspace
+            && self.transcript_epoch == boundary.epoch
+            && self.active_agent == boundary.agent
+            && self.mode == boundary.mode
+            && self.model_id == boundary.model
+            && self.worker_parent.is_none()
+            && self.tab_idle()
+            && self.tabs.running.is_empty()
+            && self.queued().is_none()
+            && self.goal_run.is_none()
+            && !self.followups.delivery_pending(session)
+            && !self.followups.has_direct(session)
+            && !self.followups.waiting(session)
+            && self
+                .tabs
+                .find(session)
+                .is_some_and(|tab| tab.matches_primary(session, boundary.created))
+            && matches!(self.transcript.get(boundary.entry), Some(TranscriptEntry::Notice {
+                kind: NoticeKind::Success, text
+            }) if text == &boundary.notice))
+        .then_some((boundary.id, boundary.entry))
+    }
+
     /// Append an inline notice to the transcript.
     pub fn push_notice(&mut self, kind: NoticeKind, text: impl Into<String>) {
         self.transcript.push(TranscriptEntry::Notice {
@@ -4535,6 +4789,7 @@ impl AppState {
                     card.progress.clear();
                     card.live_progress = None;
                     card.diff_origin = None;
+                    card.question_receipt = None;
                 }
             }
         }
@@ -6253,7 +6508,9 @@ impl AppState {
             .as_ref()
             .is_some_and(|modal| modal.question_id == resolved.id);
         if matches_active {
-            self.pending_question = None;
+            if let Some(modal) = self.pending_question.take() {
+                self.record_question_outcome(&modal, resolved.status);
+            }
             self.promote_question_backlog();
         } else if let Some(position) = self
             .question_backlog
@@ -6261,6 +6518,67 @@ impl AppState {
             .position(|pending| pending.id == resolved.id)
         {
             self.question_backlog.remove(position);
+        }
+    }
+
+    fn record_question_outcome(
+        &mut self,
+        form: &QuestionModal,
+        result: crate::questions::QuestionResolution,
+    ) {
+        use crate::questions::{QuestionResolution, MAX_QUESTIONS};
+        let verb = match result {
+            QuestionResolution::Answered => "answered",
+            QuestionResolution::Skipped => "skipped",
+            QuestionResolution::Cancelled => return,
+        };
+        let count = form.questions.len();
+        if !self.busy
+            || self.cancelling
+            || !form.submitting
+            || form.mcp.is_some()
+            || form.question_id.is_nil()
+            || self.session_id != Some(form.session_id)
+            || !(1..=MAX_QUESTIONS).contains(&count)
+        {
+            return;
+        }
+        // Either channel may arrive first. The label remains invisible
+        // until a unique, matching, successful completion is paired.
+        let Some(first) = self.first_live_tool else {
+            return;
+        };
+        let mut rows = self
+            .transcript
+            .iter()
+            .enumerate()
+            .skip(first)
+            .filter_map(|(index, row)| match row {
+                TranscriptEntry::Tool(card) if card.call_id == form.call_id => Some((index, card)),
+                _ => None,
+            });
+        let Some((index, card)) = rows.next() else {
+            return;
+        };
+        if rows.next().is_some()
+            || !card
+                .question_receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.current(self, card))
+            || !form.matches_call(&card.arguments)
+        {
+            return;
+        }
+        if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
+            if let Some(receipt) = &mut card.question_receipt {
+                receipt.label = Some(
+                    format!(
+                        "{count} question{} {verb}",
+                        if count == 1 { "" } else { "s" }
+                    )
+                    .into(),
+                );
+            }
         }
     }
 

@@ -211,7 +211,9 @@ export function useSwitchFocusRestore(pending: boolean, locked: boolean) {
 
 const LOCAL_FEATURE_ROWS = [
   ['anthropic_thinking_titles',
-    'Replace thinking summaries with brief progress titles in direct Anthropic chats with adaptive thinking and a selected effort. This beta may be unavailable on your account.'],
+    'Replace thinking summaries with brief titles in direct Anthropic chats with adaptive thinking and a selected effort. Titles still apply on other eligible models when progress updates are on. This beta may be unavailable on your account.'],
+  ['anthropic_thinking_updates',
+    'Show progress notes instead of thinking summaries in direct Anthropic chats with adaptive thinking and a selected effort. This beta takes priority over titles on Claude Fable 5/5.1/5.2, Mythos 5.1/5.2, Opus 5.5/5.6 and Sonnet 5.5/5.6. Availability depends on your account.'],
   ['openai_responses_websocket',
     'Reuse a WebSocket for eligible requests to the OpenAI Responses API. Custom gateways use HTTP. Saving reloads the provider while chats are idle.'],
   ['mcp_app_views',
@@ -225,20 +227,24 @@ function LocalFeatureRows({ controls, locked }: { controls: LocalFeatureControls
     <>
       {LOCAL_FEATURE_ROWS.map(([key, note]) => {
         const { label, veto } = TOOL_OPT_INS[key];
+        const available = hasOptInState(overview, key);
         const blocked = overview?.[key] === true && overview[veto] === true;
+        const status = !available && key === 'anthropic_thinking_updates'
+          ? ' This option is unavailable. Refresh Settings or update TruongCode.'
+          : blocked ? ' Enabled globally but disabled in this project.' : ' Applies across projects unless a project opts out.';
         const descriptionId = key + '-note';
         return (
           <Row
             key={key}
             title={label}
             descriptionId={descriptionId}
-            description={note + (blocked ? ' Enabled globally but disabled in this project.' : ' Applies across projects unless a project opts out.')}
+            description={note + status}
           >
             <ToggleSwitch
               label={label}
               descriptionId={descriptionId}
               checked={overview?.[key] === true}
-              disabled={locked || pending || !hasOptInState(overview, key)}
+              disabled={locked || pending || !available}
               onChange={(enabled) => {
                 remember(descriptionId);
                 onSet(key, enabled);

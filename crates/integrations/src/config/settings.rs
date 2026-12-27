@@ -218,6 +218,9 @@ pub struct Config {
     /// Show progress titles in place of summaries on direct Claude adaptive
     /// thinking requests. This beta must be enabled in the global config.
     pub anthropic_thinking_titles: bool,
+    /// Prefer intermediate progress notes to thinking summaries or titles
+    /// where supported. A project can disable this global opt-in.
+    pub anthropic_thinking_updates: bool,
     /// Reuse direct OpenAI Responses connections over WebSocket. Only a
     /// trusted global opt-in enables this, and the project may disable it.
     pub openai_responses_websocket: bool,
@@ -270,6 +273,7 @@ impl Default for Config {
             google_decisions: false,
             compatible_skills: false,
             anthropic_thinking_titles: false,
+            anthropic_thinking_updates: false,
             openai_responses_websocket: false,
             mcp_app_views: false,
             subagent_depth: 1,
@@ -438,6 +442,7 @@ struct RawConfig {
     google_decisions: Option<toml::Value>,
     compatible_skills: Option<toml::Value>,
     anthropic_thinking_titles: Option<toml::Value>,
+    anthropic_thinking_updates: Option<toml::Value>,
     openai_responses_websocket: Option<toml::Value>,
     mcp_app_views: Option<toml::Value>,
     experimental: Option<toml::Value>,
@@ -583,6 +588,7 @@ struct ConfigLayer {
     google_decisions: Option<bool>,
     compatible_skills: Option<bool>,
     anthropic_thinking_titles: Option<bool>,
+    anthropic_thinking_updates: Option<bool>,
     openai_responses_websocket: Option<bool>,
     mcp_app_views: Option<bool>,
     subagent_depth: Option<u8>,
@@ -622,6 +628,7 @@ fn load_layer(
             google_decisions: None,
             compatible_skills: None,
             anthropic_thinking_titles: None,
+            anthropic_thinking_updates: None,
             openai_responses_websocket: None,
             mcp_app_views: None,
             subagent_depth: None,
@@ -799,6 +806,9 @@ fn parse_layer(
         compatible_skills: raw.compatible_skills.map(|v| v.as_bool() == Some(true)),
         anthropic_thinking_titles: raw
             .anthropic_thinking_titles
+            .map(|v| v.as_bool() == Some(true)),
+        anthropic_thinking_updates: raw
+            .anthropic_thinking_updates
             .map(|v| v.as_bool() == Some(true)),
         openai_responses_websocket: raw
             .openai_responses_websocket
@@ -1056,6 +1066,8 @@ fn merge_layers(
             && project.compatible_skills != Some(false),
         anthropic_thinking_titles: global.anthropic_thinking_titles == Some(true)
             && project.anthropic_thinking_titles != Some(false),
+        anthropic_thinking_updates: global.anthropic_thinking_updates == Some(true)
+            && project.anthropic_thinking_updates != Some(false),
         openai_responses_websocket: global.openai_responses_websocket == Some(true)
             && project.openai_responses_websocket != Some(false),
         mcp_app_views: global.mcp_app_views == Some(true) && project.mcp_app_views != Some(false),

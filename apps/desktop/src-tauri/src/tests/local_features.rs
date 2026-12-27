@@ -34,6 +34,26 @@ fn local_features_edit_only_the_explicit_top_level_boolean() {
 }
 
 #[test]
+fn claude_progress_updates_edit_only_the_global_boolean() {
+    let updates = LocalFeature::AnthropicThinkingUpdates;
+    let source = "\u{feff}# keep\r\n'anthropic_thinking_updates' = false # opt in\r\nanthropic_thinking_titles = true\r\n[other]\r\nanthropic_thinking_updates = false\r\n";
+    let edited = updates.edit(source, true).unwrap().unwrap();
+    assert_eq!(edited, source.replacen("false", "true", 1));
+    assert!(updates.edit(&edited, true).unwrap().is_none());
+    assert_eq!(
+        updates.edit(&edited, false).unwrap().as_deref(),
+        Some(source)
+    );
+    assert!(updates.edit("", false).unwrap().is_none());
+    for bad in ["'private-value'", "[true]", "{ enabled = true }"] {
+        let error = updates
+            .edit(&format!("anthropic_thinking_updates = {bad}"), true)
+            .unwrap_err();
+        assert!(!error.contains("private-value"));
+    }
+}
+
+#[test]
 fn responses_websocket_edits_preserve_toml_and_reject_invalid_global_preferences() {
     let setting = LocalFeature::OpenAiResponsesWebSocket;
     let source = "# keep\r\n'openai_responses_websocket' = false # opt in\r\n[other]\r\nopenai_responses_websocket = false\r\n";
@@ -60,7 +80,7 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
         let here = workspace_key(&fixture.workspace);
         let project = std::fs::read_to_string(&fixture.paths.project_config).unwrap();
         let project = format!(
-            "anthropic_thinking_titles = {}\nmcp_app_views = {block_titles}\nopenai_responses_websocket = {block_titles}\n{project}",
+            "anthropic_thinking_titles = {}\nanthropic_thinking_updates = {block_titles}\nmcp_app_views = {block_titles}\nopenai_responses_websocket = {block_titles}\n{project}",
             !block_titles
         );
         fixture.write_workspace_file("opencode.toml", &project);
@@ -83,12 +103,18 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
         let before = runtime.bootstrap().await.unwrap();
         let initial = runtime.settings_overview().await.unwrap();
         assert!(!initial.anthropic_thinking_titles && !initial.thinking_titles_blocked);
+        assert!(!initial.anthropic_thinking_updates && !initial.thinking_updates_blocked);
         assert!(!initial.mcp_app_views && !initial.mcp_app_views_blocked);
         assert!(!initial.openai_responses_websocket && !initial.openai_responses_websocket_blocked);
         let args = |feature: &str, enabled: bool| json!({"workspacePath":here,"feature":feature,"enabled":enabled});
         let apps = "mcp_app_views";
         let titles = "anthropic_thinking_titles";
+        let updates = "anthropic_thinking_updates";
         let socket = "openai_responses_websocket";
+        assert_eq!(
+            invoke_ipc(&settings, "set_local_feature", args(updates, true)).unwrap_err(),
+            "This command is unavailable from this window."
+        );
         assert_eq!(
             invoke_ipc(&settings, "set_local_feature", args(socket, true)).unwrap_err(),
             "This command is unavailable from this window."
@@ -104,6 +130,9 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
             json!({"workspacePath":"/different","feature":socket,"enabled":true}),
             json!({"workspacePath":here,"feature":socket,"enabled":"true"}),
             json!({"workspacePath":"/different","feature":titles,"enabled":true}),
+            json!({"workspacePath":"/different","feature":updates,"enabled":true}),
+            json!({"workspacePath":here,"feature":updates,"enabled":"true"}),
+            json!({"feature":updates,"enabled":true}),
             json!({"workspacePath":here,"feature":apps,"enabled":"true"}),
             json!({"feature":titles,"enabled":true}),
         ] {
@@ -116,6 +145,8 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
             for _ in 0..2 {
                 let result = invoke_ipc(&view, "set_local_feature", payload.clone()).unwrap();
                 assert_eq!(result[titles], title);
+                assert_eq!(result[updates], false);
+                assert_eq!(result["thinking_updates_blocked"], false);
                 assert_eq!(result["thinking_titles_blocked"], title && block_titles);
                 assert_eq!(result[apps], view_enabled);
                 assert_eq!(
@@ -143,7 +174,9 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
         let preserved = std::fs::read_to_string(path).unwrap();
         for enabled in [true, false] {
             let saved = invoke_ipc(&view, "set_local_feature", args(socket, enabled)).unwrap();
-            assert_eq!(saved.as_object().unwrap().len(), 46);
+            assert_eq!(saved.as_object().unwrap().len(), 48);
+            assert_eq!(saved[updates], false);
+            assert_eq!(saved["thinking_updates_blocked"], false);
             assert_eq!(saved[socket], enabled);
             assert_eq!(
                 saved["openai_responses_websocket_blocked"],
@@ -164,8 +197,59 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
             assert_eq!(active.session.unwrap().id, id);
             assert_eq!(active.model_id, before.model_id);
         }
+        invoke_ipc(&view, "set_local_feature", args(titles, true)).unwrap();
+        let kept = std::fs::read_to_string(path).unwrap();
+        for enabled in [true, true, false] {
+            let saved = invoke_ipc(&view, "set_local_feature", args(updates, enabled)).unwrap();
+            assert_eq!(saved[updates], enabled);
+            assert_eq!(saved["thinking_updates_blocked"], enabled && !block_titles);
+            assert_eq!(saved[titles], true);
+            assert_eq!(saved["thinking_titles_blocked"], block_titles);
+            assert_eq!(saved[apps], false);
+            assert_eq!(saved[socket], false);
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                format!("{updates} = {enabled}\r\n{kept}")
+            );
+            assert_eq!(
+                std::fs::read_to_string(&fixture.paths.project_config).unwrap(),
+                project
+            );
+            let active = runtime.bootstrap().await.unwrap();
+            assert_eq!(active.session.unwrap().id, id);
+            assert_eq!(active.model_id, before.model_id);
+            assert_eq!(active.reasoning_effort, before.reasoning_effort);
+        }
         runtime.shutdown().await;
     }
+    assert_eq!(provider.request_count(), 0);
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_progress_updates_recheck_the_project_on_an_unchanged_save() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let here = workspace_key(&fixture.workspace);
+    let project = std::fs::read_to_string(&fixture.paths.project_config).unwrap();
+    let (runtime, _) = start_runtime(&fixture).await;
+    let save = || runtime.set_local_feature(&here, LocalFeature::AnthropicThinkingUpdates, true);
+    let initial = save().await.unwrap();
+    assert!(initial.anthropic_thinking_updates && !initial.thinking_updates_blocked);
+    let saved = std::fs::read(&fixture.paths.global_config).unwrap();
+    for allowed in [false, true] {
+        let policy = format!("anthropic_thinking_updates = {allowed}\n{project}");
+        fixture.write_workspace_file("opencode.toml", &policy);
+        let result = save().await.unwrap();
+        assert!(result.anthropic_thinking_updates);
+        assert_eq!(result.thinking_updates_blocked, !allowed);
+        assert_eq!(std::fs::read(&fixture.paths.global_config).unwrap(), saved);
+        assert_eq!(
+            std::fs::read_to_string(&fixture.paths.project_config).unwrap(),
+            policy
+        );
+    }
+    runtime.shutdown().await;
     assert_eq!(provider.request_count(), 0);
     provider.shutdown().await;
 }
@@ -215,6 +299,11 @@ async fn local_features_refuse_even_hidden_work_and_restore_failed_rebuild_witho
     app.load_session(&visible.to_string()).await.unwrap();
     assert!(!app.bootstrap().await.unwrap().busy);
     assert!(toggle().await.unwrap_err().contains("Finish running chats"));
+    assert!(app
+        .set_local_feature(&here, LocalFeature::AnthropicThinkingUpdates, true)
+        .await
+        .unwrap_err()
+        .contains("Finish running chats"));
     assert!(app
         .set_local_feature(&here, LocalFeature::OpenAiResponsesWebSocket, true)
         .await

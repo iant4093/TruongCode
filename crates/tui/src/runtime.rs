@@ -3226,6 +3226,7 @@ fn primary_allows_subagent(policy: &CustomAgentToolPolicy) -> bool {
 #[derive(Clone, Copy)]
 struct ProviderPreferences {
     anthropic_thinking_titles: bool,
+    anthropic_thinking_updates: bool,
     openai_responses_websocket: bool,
 }
 
@@ -3233,6 +3234,7 @@ impl ProviderPreferences {
     fn from_loaded(loaded: &LoadedConfig) -> Self {
         Self {
             anthropic_thinking_titles: loaded.config.anthropic_thinking_titles,
+            anthropic_thinking_updates: loaded.config.anthropic_thinking_updates,
             openai_responses_websocket: loaded.config.openai_responses_websocket,
         }
     }
@@ -3256,7 +3258,8 @@ fn build_provider(
                 roots,
             )
             .with_provider_id(&provider.id)
-            .with_thinking_titles(preferences.anthropic_thinking_titles),
+            .with_thinking_titles(preferences.anthropic_thinking_titles)
+            .with_thinking_updates(preferences.anthropic_thinking_updates),
         ),
         ProviderKind::OpenAiCompat => Arc::new(
             OpenAiCompatProvider::with_responses_transport(

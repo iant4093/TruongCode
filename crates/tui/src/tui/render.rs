@@ -2666,6 +2666,7 @@ fn transcript_layout(
     let mut card_ranges: Vec<(usize, usize)> = Vec::new();
     let total_entries = state.transcript.len();
     let turns = super::usage::turns::by_reply(state);
+    let redo_hint = state.reviewable_turn().map(|(_, entry)| entry);
     let quiet = state.quiet_mini();
     let hidden = quiet.then(|| super::mini::quiet::hidden(state, 0, total_entries));
     let mut index = 0;
@@ -2943,6 +2944,18 @@ fn transcript_layout(
             }
             TranscriptEntry::Notice { kind, text } => {
                 render_notice(&mut out, *kind, text, width, theme, chrome);
+                if redo_hint == Some(entry_index) {
+                    let hint = chrome.choose(
+                        "  Ctrl+P → Redo turn or /redo turn before new work, changing chats or exit.",
+                        "  Ctrl+P > Redo turn or /redo turn before new work, changing chats or exit.",
+                    );
+                    out.extend(markdown::wrap_line(
+                        Line::styled(hint, theme.muted_style()),
+                        width,
+                        WrapMode::Word,
+                        &[Span::raw("  ")],
+                    ));
+                }
             }
             TranscriptEntry::Compaction { summary } => {
                 let line = out.len();
@@ -3320,9 +3333,13 @@ fn render_tool_card(
         }
         spans.push(Span::styled(label, theme.muted_style()));
     }
-    if card.name == "todowrite" {
+    if matches!(card.name.as_str(), "todowrite" | "question") {
         let used = spans.iter().map(Span::width).sum::<usize>() + Span::raw(separator).width();
-        if let Some(label) = card.task_label(state, entry, width.saturating_sub(used)) {
+        let room = width.saturating_sub(used);
+        if let Some(label) = card.task_label(state, entry, room).or_else(|| {
+            card.question_label(state, entry)
+                .filter(|text| text.len() <= room)
+        }) {
             spans.push(Span::styled(
                 format!("{separator}{label}"),
                 theme.muted_style(),
@@ -9745,6 +9762,22 @@ fn render_question_modal(
             add("h/l fields");
         }
     }
+    // One key can change the whole list only when every label and
+    // description plus the shortcut itself are visible on this page.
+    let all_hint = |clear| {
+        if clear {
+            "Space toggles · a clear choices · Enter to continue"
+        } else {
+            "Space toggles · a select all · Enter to continue"
+        }
+    };
+    page.all_choices = modal.toggle_options_action().filter(|_| {
+        fits && page.ready
+            && !review
+            && !more_above
+            && !more_below
+            && Span::raw(all_hint(true)).width() + 2 <= inner_width
+    });
     let hint = if modal.submitting {
         ""
     } else if !fits {
@@ -9771,6 +9804,8 @@ fn render_question_modal(
         }
     } else if more_above || more_below {
         "PgUp/PgDn · Enter"
+    } else if let Some((_, clear)) = page.all_choices {
+        all_hint(clear)
     } else if !modal.editing_custom
         && modal.question().is_some_and(|q| q.multiple)
         && inner_width >= 38

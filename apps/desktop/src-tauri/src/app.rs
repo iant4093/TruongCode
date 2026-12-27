@@ -1667,6 +1667,8 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
     }
     overview.thinking_titles_blocked =
         overview.anthropic_thinking_titles && !runtime.loaded.config.anthropic_thinking_titles;
+    overview.thinking_updates_blocked =
+        overview.anthropic_thinking_updates && !runtime.loaded.config.anthropic_thinking_updates;
     overview.openai_responses_websocket_blocked =
         overview.openai_responses_websocket && !runtime.loaded.config.openai_responses_websocket;
     overview.mcp_app_views_blocked = overview.mcp_app_views && !runtime.loaded.config.mcp_app_views;
@@ -6764,10 +6766,16 @@ impl AppRuntime {
     /// MCP env/header secrets are never included.
     pub async fn settings_overview(&self) -> Result<SettingsOverview, String> {
         let runtime = self.require_runtime().await?;
+        self.settings_for_runtime(&runtime).await
+    }
+
+    async fn settings_for_runtime(
+        &self,
+        runtime: &Arc<Runtime>,
+    ) -> Result<SettingsOverview, String> {
         let raw = read_global_config(&runtime.loaded.paths.global_config)?;
-        let mut overview = overview_with_custom_agents(&runtime, &raw);
-        self.apply_live_settings(&runtime, &raw, &mut overview)
-            .await;
+        let mut overview = overview_with_custom_agents(runtime, &raw);
+        self.apply_live_settings(runtime, &raw, &mut overview).await;
         Ok(overview)
     }
 
@@ -7191,6 +7199,13 @@ impl AppRuntime {
                         load_config(&runtime.loaded.paths).map_err(|_| FAILED.to_owned())?;
                     fresh.openai_decisions == loaded.openai_decisions
                         && fresh.google_decisions == loaded.google_decisions
+                } else if matches!(feature, LocalFeature::AnthropicThinkingUpdates) {
+                    // A repeated save can observe a new project veto or an
+                    // edited title fallback even when the global value matches.
+                    let fresh =
+                        load_config(&runtime.loaded.paths).map_err(|_| FAILED.to_owned())?;
+                    fresh.anthropic_thinking_updates == loaded.anthropic_thinking_updates
+                        && fresh.anthropic_thinking_titles == loaded.anthropic_thinking_titles
                 } else {
                     feature.effective(loaded) == enabled
                 };
@@ -7212,10 +7227,28 @@ impl AppRuntime {
         .await;
         self.end_transition().await;
         result?;
-        let overview = self
-            .settings_overview()
+        let active = self
+            .require_runtime()
             .await
             .map_err(|_| FAILED.to_owned())?;
+        let overview = self
+            .settings_for_runtime(&active)
+            .await
+            .map_err(|_| FAILED.to_owned())?;
+        if matches!(feature, LocalFeature::AnthropicThinkingUpdates) {
+            let live = self
+                .require_runtime()
+                .await
+                .map_err(|_| FAILED.to_owned())?;
+            if active.workspace_key != workspace_path
+                || overview.anthropic_thinking_updates != enabled
+                || !Arc::ptr_eq(&active, &live)
+            {
+                return Err(
+                    "The project or setting changed. Reopen Settings and try again.".to_owned(),
+                );
+            }
+        }
         if feature.is_classification() {
             if overview.openai_decisions_workspace.as_deref() != Some(workspace_path)
                 || overview.google_decisions_workspace.as_deref() != Some(workspace_path)

@@ -1603,3 +1603,165 @@ async fn ambiguous_withdrawals_invalidate_the_batch_and_never_echo_input() {
     ));
     assert!(!format!("{chunks:?}").contains(SECRET));
 }
+
+#[test]
+fn progress_updates_require_a_native_supported_model_and_explicit_adaptive_thinking() {
+    let supported = [
+        "claude-fable-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
+    ];
+    let native = client("anthropic", BASE, KEY).with_thinking_updates(true);
+    for model in supported {
+        let mut req = request(model);
+        let (plain, _) = native.prepare(&req, false).unwrap();
+        assert!(plain.body.thinking.is_none() && plain.beta_header.is_none());
+        req.reasoning_effort = Some(opencode_core::provider::ReasoningEffort::Low);
+        let (prepared, _) = native.prepare(&req, false).unwrap();
+        let body = serde_json::to_value(prepared.body).unwrap();
+        assert_eq!(
+            prepared.beta_header,
+            Some("thinking-display-updates-2026-08-18"),
+            "{model}"
+        );
+        assert_eq!(
+            body["thinking"],
+            json!({"type":"adaptive","display":"updates"})
+        );
+        assert_eq!(body["output_config"]["effort"], "low");
+    }
+    for model in [
+        "claude-opus-5",
+        "claude-haiku-5-5",
+        "claude-sonnet-4-6",
+        "claude-haiku-4-5",
+        "relay/claude-fable-5-2",
+        "claude-sonnet-5-6-latest",
+    ] {
+        let req = signed_request(model);
+        let (ordinary, _) = client("anthropic", BASE, KEY).prepare(&req, false).unwrap();
+        let (opt_in, _) = native.prepare(&req, false).unwrap();
+        assert_eq!(ordinary.beta_header, opt_in.beta_header);
+        assert_eq!(
+            serde_json::to_value(ordinary.body).unwrap(),
+            serde_json::to_value(opt_in.body).unwrap(),
+            "{model}"
+        );
+    }
+    for candidate in [
+        client("anthropic", "https://example.invalid", KEY).with_thinking_updates(true),
+        client("custom", BASE, KEY).with_thinking_updates(true),
+        client("anthropic", BASE, KEY)
+            .with_thinking_updates(true)
+            .with_thinking_updates(false),
+    ] {
+        let (result, _) = candidate.prepare(&signed_request(MODEL), false).unwrap();
+        assert!(result.beta_header.is_none());
+        assert_eq!(
+            serde_json::to_value(result.body).unwrap()["thinking"]["display"],
+            "summarized"
+        );
+    }
+    let both = client("anthropic", BASE, KEY)
+        .with_thinking_updates(true)
+        .with_thinking_titles(true);
+    let (fallback, _) = both
+        .prepare(&signed_request("claude-opus-5"), false)
+        .unwrap();
+    assert_eq!(
+        fallback.beta_header,
+        Some("thinking-display-titles-2026-12-01")
+    );
+    assert_eq!(
+        serde_json::to_value(fallback.body).unwrap()["thinking"]["display"],
+        "titles"
+    );
+}
+
+#[tokio::test]
+async fn progress_updates_keep_their_single_beta_and_fast_signed_replay_after_prefix_repair() {
+    let mut req = history("claude-opus-5-6").await;
+    req.reasoning_effort = Some(opencode_core::provider::ReasoningEffort::High);
+    let original = serde_json::to_vec(&req).unwrap();
+    let provider = client("anthropic", BASE, KEY)
+        .with_thinking_titles(true)
+        .with_thinking_updates(true);
+    let rejection = prefix_rejection("messages.1.content.0");
+    let (response, attempts) = binding_attempts(
+        provider,
+        &req,
+        true,
+        &[(400, "", &rejection), (200, "", "")],
+    )
+    .await;
+    response.unwrap();
+    assert_eq!(attempts.len(), 2);
+    let mut expected = attempts[0].body.clone();
+    assert_eq!(
+        attempts[0].beta.as_deref(),
+        Some("thinking-display-updates-2026-08-18")
+    );
+    assert_eq!(
+        expected["thinking"],
+        json!({"type":"adaptive","display":"updates"})
+    );
+    assert_eq!(expected["speed"], "fast");
+    assert_eq!(expected["output_config"]["effort"], "high");
+    assert_eq!(expected["messages"][1]["content"][0]["data"], SECRET);
+    assert_eq!(
+        expected["messages"][1]["content"][1]["signature"],
+        SIGNATURE
+    );
+    expected["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior":"drop_block"});
+    assert_eq!(
+        attempts[1].beta.as_deref(),
+        Some("thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18")
+    );
+    assert_eq!(attempts[1].body, expected);
+    assert_eq!(serde_json::to_vec(&req).unwrap(), original);
+}
+
+#[tokio::test]
+async fn progress_updates_keep_empty_signed_blocks_separate_and_out_of_answer_text() {
+    let provider = client("anthropic", BASE, KEY).with_thinking_updates(true);
+    let req = signed_request(MODEL);
+    let blank = json!({"type":"thinking","thinking":"","signature":""});
+    let note = "The tests passed. Checking the build.";
+    let mut frames = vec![
+        start(0, blank.clone()),
+        event(
+            "content_block_delta",
+            json!({"index":0,"delta":{"type":"signature_delta","signature":"first"}}),
+        ),
+        end(0),
+        start(1, blank),
+        event(
+            "content_block_delta",
+            json!({"index":1,"delta":{"type":"thinking_delta","thinking":note}}),
+        ),
+        event(
+            "content_block_delta",
+            json!({"index":1,"delta":{"type":"signature_delta","signature":"second"}}),
+        ),
+        end(1),
+        start(2, json!({"type":"text","text":"Built."})),
+        end(2),
+    ];
+    frames.extend(stop("end_turn"));
+    let chunks = decode(&provider, &req, frames)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(matches!(&chunks[..],[
+        StreamChunk::ReasoningSignature(a),StreamChunk::ReasoningBoundary,
+        StreamChunk::ReasoningDelta(progress),StreamChunk::ReasoningSignature(b),
+        StreamChunk::TextDelta(answer),StreamChunk::Usage(_),StreamChunk::Done{..}
+    ] if a=="first" && progress==note && b=="second" && answer=="Built."));
+}

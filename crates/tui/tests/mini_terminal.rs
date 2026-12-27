@@ -14,6 +14,9 @@ mod auth_picker;
 #[path = "mini_terminal/debug_channel.rs"]
 mod debug_channel;
 
+#[path = "mini_terminal/question_all.rs"]
+mod question_all;
+
 #[path = "mini_terminal/compact_prompts.rs"]
 mod compact_prompts;
 #[path = "mini_terminal/composer_drag.rs"]
@@ -3065,6 +3068,41 @@ fn timeline_previews_keep_chat_privacy_and_filter_on_both_terminals() {
         ] {
             assert!(!review.contains(hidden), "{review}");
         }
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(19.try_into().unwrap(), 101.try_into().unwrap(), 0),
+            parsed: start,
+        };
+        term.send(b"/");
+        screen.wait(&mut term, &["Search actions", "Jump to prompt"]);
+        term.send(b"review permanent rewindx");
+        screen.check(
+            &mut term,
+            &[
+                "review permanent rewindx",
+                "No matching actions",
+                "Ctrl+U Clear",
+            ],
+            &["Enter Open", "private_followup"],
+        );
+        term.send(b"\r\x15");
+        screen.wait(&mut term, &["Search actions", "Jump to prompt"]);
+        term.send("forké".as_bytes());
+        screen.check(
+            &mut term,
+            &["No matching actions", "Ctrl+U Clear"],
+            &["Fork before prompt", "Enter Open"],
+        );
+        term.send(b"\x15");
+        screen.wait(&mut term, &["Search actions", "Jump to prompt"]);
+        term.send(b"fork");
+        screen.check(
+            &mut term,
+            &["Search actions", "Fork before prompt", "Enter Open"],
+            &["Jump to prompt", "Review permanent rewind"],
+        );
+        term.send(b"\x1b");
+        screen.wait(&mut term, &["Timeline", "private_followup", "Ctrl+Y Copy"]);
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
         term.send(b"f");
         term.wait("Fork");
         term.wait("\x1b[?25l");
@@ -3113,6 +3151,9 @@ fn timeline_previews_keep_chat_privacy_and_filter_on_both_terminals() {
             "Ctrl+Y Copy",
             "Fork before prompt",
             "Ctrl+Y Fork",
+            "Search actions",
+            "review permanent rewindx",
+            "Ctrl+U Clear",
         ] {
             assert!(!public.contains(marker), "released {marker}");
         }
@@ -3190,9 +3231,37 @@ fn timeline_turn_undo_and_redo_separate_fresh_scopes_and_keep_removed_content_pr
         assert_eq!(db.load_messages(row.id).unwrap(), before);
         term.send(b"\x15\x15\r");
         term.wait_for_draft_frame("Restored prompt");
+        let start = term.mark;
         term.resize(23, 108);
         term.wait("private_followup");
         term.wait_for_draft_frame("Restored prompt");
+        assert_eq!(db.load_messages(row.id).unwrap(), before[..2]);
+
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(23.try_into().unwrap(), 108.try_into().unwrap(), 0),
+            parsed: start,
+        };
+        screen.check(
+            &mut term,
+            &[
+                "2 messages reverted",
+                "0 file paths",
+                "Redo turn or /redo turn",
+            ],
+            &["RECENT_REPLY"],
+        );
+        term.send(b"\x10");
+        screen.wait(&mut term, &["Commands"]);
+        term.send(b"session.redo");
+        screen.wait(&mut term, &["session.redo", "Review the last undone turn"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["Redo the undone turn?", "Ctrl+Y Redo"]);
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["Restored prompt", "private_followup"],
+            &["Ctrl+Y Redo"],
+        );
         assert_eq!(db.load_messages(row.id).unwrap(), before[..2]);
 
         // The palette keeps the opt-in draft intact while opening Redo.
@@ -3242,6 +3311,9 @@ fn timeline_turn_undo_and_redo_separate_fresh_scopes_and_keep_removed_content_pr
             "Ctrl+Y Redo",
             "Restored prompt",
             "Redo the undone turn?",
+            "messages reverted",
+            "session.redo",
+            "Redo turn or /redo turn",
         ] {
             assert!(!public.contains(hidden), "released {hidden}");
         }
@@ -13015,6 +13087,37 @@ async fn terminal_question_requires_fresh_input_after_advancing_or_editing_a_hid
     }
 }
 
+fn check_question_receipt(term: &mut Pty, mini: bool, outcome: &str) {
+    if mini {
+        term.send(F12);
+        term.wait(ENTER);
+        term.wait("\x1b[?25h");
+    }
+    let mut screen = WorkbenchScreen {
+        parser: vt100::Parser::new(31.try_into().unwrap(), 109.try_into().unwrap(), 0),
+        parsed: term.mark,
+    };
+    term.resize(31, 109);
+    screen.check(
+        term,
+        &["All done", outcome],
+        &[
+            "Which destination?",
+            "Choose a workflow",
+            "READ_FILES",
+            "VERIFY_FILES",
+            "REMOTE_ENV",
+            "h1j2k3l",
+            "PRIVATE_SKIP",
+        ],
+    );
+    if mini {
+        term.send(F12);
+        term.wait(LEAVE);
+        term.wait("Scrollback on");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_question_review_skip_never_sends_a_partial_custom_answer() {
     for mini in [true, false] {
@@ -13050,13 +13153,19 @@ async fn terminal_question_review_skip_never_sends_a_partial_custom_answer() {
         assert_eq!(server.request_count(), 1);
         term.send(b"\x1b");
         wait_for_approval_reply(&mut term, mini);
+        check_question_receipt(&mut term, mini, "2 questions skipped");
         term.shutdown();
         assert_eq!(server.request_count(), 2);
         let requests = server.recorded_requests();
         assert!(requests[1].body.contains("The user declined to answer"));
         assert!(!requests.iter().any(|r| r.body.contains("PRIVATE_SKIP")));
         let primary = Pty::primary(&term.bytes);
-        for marker in ["Review answers", "PRIVATE_SKIP", "Enter fill missing"] {
+        for marker in [
+            "Review answers",
+            "PRIVATE_SKIP",
+            "Enter fill missing",
+            "2 questions skipped",
+        ] {
             assert!(!primary.contains(marker), "{primary}");
         }
         server.shutdown().await;
@@ -13309,6 +13418,7 @@ async fn terminal_question_shortcuts_keep_the_custom_answer_and_require_a_separa
         review(&mut term, Some("\x1b[20;24H"));
         term.send(b"\r");
         wait_for_approval_reply(&mut term, mini);
+        check_question_receipt(&mut term, mini, "2 questions answered");
         term.shutdown();
         assert_eq!(server.request_count(), 2);
         let requests = server.recorded_requests();
@@ -13333,6 +13443,7 @@ async fn terminal_question_shortcuts_keep_the_custom_answer_and_require_a_separa
             "DO_NOT_PICK",
             "h1j2k3l",
             "Review answers",
+            "2 questions answered",
         ] {
             assert!(!primary.contains(marker), "{primary}");
         }

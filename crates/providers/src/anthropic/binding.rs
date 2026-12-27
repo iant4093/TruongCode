@@ -3,11 +3,13 @@
 
 use super::{
     AnthropicProvider, PreparedRequest, WireBlock, WireThinking, MAX_ERROR_EXCERPT_BYTES,
-    TITLES_BETA,
+    TITLES_BETA, UPDATES_BETA,
 };
 use serde::{Deserialize, Serialize};
 
 const BETA: &str = "thinking-binding-controls-2026-08-01";
+const WITH_UPDATES: &str =
+    "thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18";
 const WITH_TITLES: &str = "thinking-binding-controls-2026-08-01,thinking-display-titles-2026-12-01";
 const MISMATCH: &str = "The block is bound to a different conversation";
 
@@ -140,6 +142,7 @@ pub(super) fn recover(
     let beta = match request.beta_header {
         None => BETA,
         Some(TITLES_BETA) => WITH_TITLES,
+        Some(UPDATES_BETA) => WITH_UPDATES,
         Some(_) => return false,
     };
     // Never enable thinking or replace its configuration. A second mismatch

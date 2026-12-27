@@ -3486,3 +3486,44 @@ fn mcp_timeouts_keep_default_servers_unchanged_and_reject_unsafe_global_values()
         }
     }
 }
+
+#[test]
+fn claude_progress_requires_an_independent_global_opt_in_and_respects_project_vetoes() {
+    assert!(!Config::default().anthropic_thinking_updates);
+    for (global, project, expected) in [
+        ("", "", false),
+        ("", "true", false),
+        ("false", "true", false),
+        ("'true'", "true", false),
+        ("true", "", true),
+        ("true", "true", true),
+        ("true", "false", false),
+        ("true", "'true'", false),
+        ("true", "[]", false),
+    ] {
+        let f = Fixture::new();
+        let field = |value: &str| {
+            if value.is_empty() {
+                String::new()
+            } else {
+                format!("anthropic_thinking_updates = {value}\n")
+            }
+        };
+        f.write_global(&format!(
+            "anthropic_thinking_titles = true\n{}",
+            field(global)
+        ));
+        f.write_project(&field(project));
+        let config = load_config(&f.paths).unwrap();
+        assert_eq!(
+            config.anthropic_thinking_updates, expected,
+            "{global} / {project}"
+        );
+        assert!(config.anthropic_thinking_titles);
+    }
+    let f = Fixture::new();
+    f.write_global("anthropic_thinking_updates = true\n");
+    let config = load_config(&f.paths).unwrap();
+    assert!(config.anthropic_thinking_updates && !config.anthropic_thinking_titles);
+    assert!(config.reasoning_effort.is_none());
+}

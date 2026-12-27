@@ -30,6 +30,7 @@ import {
   LockKeyhole,
   PanelLeft,
   Paperclip,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Square,
@@ -123,8 +124,8 @@ import { parseSessionMention } from '../lib/sessionMentions';
 import type { ClosedHit } from '../lib/closedTabs';
 import type { WorkerChoice } from '../lib/workerTranscript';
 
-function transcriptCommand(id: PaletteCommandId) {
-  return id === 'toggle-compaction' || id === 'collapse-group' || id === 'jump-message' ||
+function boundCommand(id: PaletteCommandId) {
+  return id === 'reload-workspace' || id === 'toggle-compaction' || id === 'collapse-group' || id === 'jump-message' ||
     id === 'previous-message' || id === 'next-message' || id === 'first-user-message' || id === 'last-user-message';
 }
 
@@ -226,6 +227,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'toggle-terminal': SquareTerminal,
   'new-terminal': SquareTerminal,
   compact: Minimize2,
+  'reload-workspace': RefreshCw,
   'open-model': Cpu,
   'cycle-variant': Gauge,
   'fast-mode': Zap,
@@ -604,9 +606,9 @@ export function CommandPalette({
     if (restoreChat || (checkingClosed && entries[0]?.kind === 'recent')) return -1;
     // Commands appended to All need a deliberate pick. Never let Enter run
     // one while the user is waiting for file results or after a late miss.
-    // A revoked transcript action must never arm an adjacent command, even if the
+    // A revoked action must never arm an adjacent command, even if the
     // search text changes during revocation.
-    if (entries[0]?.kind === 'command' && transcriptCommand(entries[0].command.id) &&
+    if (entries[0]?.kind === 'command' && boundCommand(entries[0].command.id) &&
         !isPaletteEntrySelectable(entries[0])) return -1;
     const first = firstSelectableIndex(entries);
     if (entries[first]?.kind === 'message' && filesLoading) return -1;
@@ -642,7 +644,7 @@ export function CommandPalette({
   useLayoutEffect(() => {
     if (typeof activeKey === 'string' && activeKey.startsWith('draft:') && !draftProject) setActiveKey(null);
     if (!activeKey && activeEntry && (project || (activeEntry.kind === 'filter' && requestedRoot === undefined) ||
-        (activeEntry.kind === 'command' && transcriptCommand(activeEntry.command.id)) ||
+        (activeEntry.kind === 'command' && boundCommand(activeEntry.command.id)) ||
         (directFile && activeEntry.kind === 'file') ||
         activeEntry.kind === 'message' ||
         (activeEntry.kind === 'session' && (activeEntry.reference || activeEntry.verified)))) {
@@ -778,7 +780,7 @@ export function CommandPalette({
       return;
     }
     if (entry.kind === 'command') {
-      if (entry.command.id === 'toggle-compaction' &&
+      if ((entry.command.id === 'toggle-compaction' || entry.command.id === 'reload-workspace') &&
           (!entries.includes(entry) || !inputRef.current?.isConnected || !optionVisible(entry))) return;
       onCommand(entry.command.id);
     } else if (entry.kind === 'worker') {

@@ -2120,6 +2120,9 @@ impl AppState {
             return None;
         }
         match key.code {
+            KeyCode::Char('a') if !review && modal.toggle_options_action().is_some() => {
+                Some(key.code)
+            }
             KeyCode::Char('1'..='9') if !review => Some(key.code),
             KeyCode::Char('h') if self.question_tab().is_some() => Some(KeyCode::Left),
             KeyCode::Char('l') if self.question_tab().is_some() => Some(KeyCode::Right),
@@ -2165,6 +2168,10 @@ impl AppState {
             // Never type a held shortcut into the user's answer.
             self.suppress_repeat = true;
             if self.awaiting_question_frame() {
+                return Vec::new();
+            }
+            if shortcut == KeyCode::Char('a') {
+                self.toggle_question_options();
                 return Vec::new();
             }
             if let KeyCode::Char(ch) = shortcut {

@@ -82,6 +82,7 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 const MESSAGES_PATH: &str = "/v1/messages";
 /// Beta flag required for interleaved / extended thinking.
 const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+const UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
 const TITLES_BETA: &str = "thinking-display-titles-2026-12-01";
 /// Anthropic's minimum `thinking.budget_tokens`.
 const MIN_THINKING_BUDGET: u32 = 1024;
@@ -149,6 +150,7 @@ impl Default for RetryPolicy {
 /// Native Anthropic Messages API streaming provider.
 pub struct AnthropicProvider {
     thinking_titles: bool,
+    thinking_updates: bool,
     config: AnthropicConfig,
     provider_id: Option<String>,
     retry: RetryPolicy,
@@ -169,6 +171,7 @@ impl AnthropicProvider {
             config,
             provider_id: None,
             thinking_titles: false,
+            thinking_updates: false,
             retry: RetryPolicy::default(),
             client: http_client(roots),
             timeouts: ProviderTimeouts::default(),
@@ -179,6 +182,13 @@ impl AnthropicProvider {
     /// Never enable thinking or change effort just to obtain a title.
     pub fn with_thinking_titles(mut self, enabled: bool) -> Self {
         self.thinking_titles = enabled;
+        self
+    }
+
+    /// Request just progress notes between tool calls on supported direct
+    /// Claude models. On other routes the configured display is unchanged.
+    pub fn with_thinking_updates(mut self, enabled: bool) -> Self {
+        self.thinking_updates = enabled;
         self
     }
 
@@ -389,13 +399,17 @@ impl AnthropicProvider {
         }
         let scope = redacted::Scope::new(self.provider_id.as_deref(), &self.config, request);
         let mut prepared = PreparedRequest::build_scoped(&self.config, request, scope)?;
-        // This beta replaces summaries, not the signed thinking blocks.
-        // Never send it to relays, for budgeted legacy thinking, or when
-        // the user left reasoning at the provider default.
-        if self.thinking_titles && self.is_direct() {
+        // Select at most one beta. A signed block with no visible text
+        // still belongs to the conversation, so leave replay untouched.
+        if self.is_direct() {
             if let Some(WireThinking::Adaptive { display, .. }) = &mut prepared.body.thinking {
-                *display = "titles";
-                prepared.beta_header = Some(TITLES_BETA);
+                if self.thinking_updates && supports_progress_updates(&request.model_id) {
+                    *display = "updates";
+                    prepared.beta_header = Some(UPDATES_BETA);
+                } else if self.thinking_titles {
+                    *display = "titles";
+                    prepared.beta_header = Some(TITLES_BETA);
+                }
             }
         }
         // Fable 5.2 and eligible Opus models accept speed without a beta
@@ -837,6 +851,24 @@ impl AdaptiveModel {
             _ => effort,
         }
     }
+}
+
+// Other Claude models may put notes directly in answer text. Match
+// native IDs exactly, even if a custom name looks like a recent model.
+// https://platform.claude.com/docs/en/build-with-claude/thinking/progress-updates/reference
+fn supports_progress_updates(model: &str) -> bool {
+    matches!(
+        model,
+        "claude-fable-5"
+            | "claude-fable-5-1"
+            | "claude-fable-5-2"
+            | "claude-mythos-5-1"
+            | "claude-mythos-5-2"
+            | "claude-opus-5-5"
+            | "claude-opus-5-6"
+            | "claude-sonnet-5-5"
+            | "claude-sonnet-5-6"
+    )
 }
 
 fn persistent_unsupported() -> ProviderError {

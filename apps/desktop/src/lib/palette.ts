@@ -86,6 +86,7 @@ export type PaletteCommandId =
   | 'toggle-terminal'
   | 'new-terminal'
   | 'compact'
+  | 'reload-workspace'
   | 'open-model'
   | 'cycle-variant'
   | 'fast-mode'
@@ -172,6 +173,7 @@ export interface PaletteCommandInput {
   modelPresets?: readonly ModelPresetChoice[];
   canGoForward?: boolean;
   settingsLocked?: boolean;
+  reloadWorkspace?: { blocked?: string };
   settingsWindow?: { blocked: boolean };
   chatWindow?: { blocked?: string; reopenBlocked?: string };
   textRenderingBlocked?: string;
@@ -247,6 +249,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   const nextPrompt = relative ?? (input.promptNavigation?.next === false ? 'Already at the latest message' : undefined);
   const primaryOnly = noSession ?? (input.worker ? 'Open a primary chat' : undefined);
   const busyReason = busy ? 'Unavailable while a turn is running' : undefined;
+  const reloadBlocked = input.reloadWorkspace?.blocked ?? busyReason ??
+    (input.worker ? 'Open a primary chat' : input.settingsLocked ? 'Another action is in progress' : undefined);
   const undoTurnBlocked = primaryOnly ?? busyReason ?? input.turnHistory?.undoBlocked;
   const redoTurnBlocked = primaryOnly ?? busyReason ?? input.turnHistory?.redoBlocked;
   const importBlocked = busyReason ?? input.importBlocked;
@@ -566,6 +570,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       keywords: ['shell', 'pty', 'console', 'bash', 'zsh', 'powershell', 'terminal tab'],
       shortcut: hints.newTerminal,
     },
+    ...(input.reloadWorkspace ? [{
+      id: 'reload-workspace' as const,
+      label: 'Reload workspace settings',
+      description: 'Apply global and project changes and keep your draft',
+      keywords: ['config.reload', '/reload', 'reload config', 'reload configuration', 'reload project settings'],
+      disabled: !!reloadBlocked,
+      disabledReason: reloadBlocked,
+    }] : []),
     ...(input.pinnedTools ? [{
       id: 'collapse-group' as const,
       label: 'Collapse group',

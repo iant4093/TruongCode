@@ -1384,6 +1384,7 @@ interface AppState {
   paletteReference?: { anchor: HTMLElement | null; phase: 'menu' | 'launch' };
   /** Bound on opening, never reassigned to a new turn while the palette is visible. */
   paletteTurns?: { undo: string | null; redo?: string };
+  paletteReload?: boolean;
   // A revoked target remains a disabled row until this palette closes.
   paletteCompaction?: CompactionDisclosure | null;
   paletteTools?: ToolDisclosure | null;
@@ -3271,6 +3272,12 @@ export function App() {
         previous.board.activeSession?.updated_at !== next.board.activeSession?.updated_at)) {
       next = { ...next, paletteTurns: undefined };
     }
+    // A change and subsequent return to the same chat or model cannot
+    // reactivate a reload from a previously opened command list.
+    if (next.paletteReload && (!next.paletteTurns || !samePickerOwner(previous, next) ||
+        reloadBlocked(next))) {
+      next = { ...next, paletteReload: false };
+    }
     if (!next.paletteOpen && (next.paletteCompaction !== undefined || next.paletteTools !== undefined)) {
       next = { ...next, paletteCompaction: undefined, paletteTools: undefined };
     } else if ((next.paletteCompaction || next.paletteTools) && (!next.paletteTurns || usageBlocked(next) ||
@@ -4502,6 +4509,13 @@ export function App() {
         }
         if (preserveDisplay && (!sameComposerOrigin(origin, s.board) ||
             origin.workspacePath !== snapshot.workspace_path || origin.activeSessionId !== nextSessionId)) {
+          return { ...s, resyncing: false };
+        }
+        if (reload && (beforeRefresh.composerOwner !== s.composerOwner ||
+            beforeRefresh.preferences.activeTabId !== s.preferences.activeTabId ||
+            !sameSetupDraft(beforeRefresh, s.board) || !sameSelectionOwner(origin, s.board) ||
+            origin.mode !== snapshot.mode || origin.activeSession?.created_at !== snapshot.session?.created_at ||
+            origin.activeSession?.parent_id !== snapshot.session?.parent_id)) {
           return { ...s, resyncing: false };
         }
         const switched = s.board.activeSessionId !== nextSessionId;
@@ -7304,7 +7318,10 @@ export function App() {
     if (key === 'lsp_navigation' &&
         languageServerStatus(cur.settingsOverview, cur.board.workspacePath)?.locked !== false) return;
     const { veto, error, label } = TOOL_OPT_INS[key];
-    if (error === 'localFeatureError' && (cur.settingsError || !cur.board.workspacePath)) return;
+    const local = error === 'localFeatureError';
+    if (local && (cur.settingsError || !cur.board.workspacePath || cur.settingsTab !== 'preferences' ||
+        cur.settingsWorkspace !== cur.board.workspacePath || review?.workspace !== cur.board.workspacePath ||
+        review.overview !== cur.settingsOverview)) return;
     const sequence = ++settingsSeqRef.current;
     update((s) => ({ ...s, toolOptInPending: true, [error]: null }));
     try {
@@ -7334,7 +7351,7 @@ export function App() {
       if (key === 'compatible_skills') refreshSkillChoices(cur.board.workspacePath);
       if (settingsSeqRef.current !== sequence || ref.current.board.workspacePath !== cur.board.workspacePath ||
           (key === 'openai_decisions' && ref.current.requireDecisionWorkspace !== cur.requireDecisionWorkspace) ||
-          (scoped && ref.current.settingsOverview !== review?.overview)) {
+          ((scoped || local) && ref.current.settingsOverview !== review?.overview)) {
         // A project's veto must never appear in another workspace.
         void refreshSettingsOverview();
         return;
@@ -7352,7 +7369,7 @@ export function App() {
       }));
     } catch (reason) {
       if (ref.current.board.workspacePath === cur.board.workspacePath &&
-          (!scoped || settingsSeqRef.current === sequence)) {
+          ((!scoped && !local) || settingsSeqRef.current === sequence)) {
         if (key === 'lsp_navigation') {
           if (ref.current.settingsOverview !== review?.overview) return;
           const message = reason === 'Language settings changed. Reload the workspace before saving.'
@@ -13660,6 +13677,7 @@ export function App() {
       ...s,
       paletteOpen: true,
       paletteTurns: { undo: latestUndoMessage(cur.board), redo: cur.turnRedo?.preview.ticket },
+      paletteReload: !reloadBlocked(cur),
       paletteCompaction: transcriptAvailable
         ? visibleCompaction(scrollerRef.current, cur.board.turns) : undefined,
       paletteTools: transcriptAvailable ? pinnedTools(scrollerRef.current, cur.board) : undefined,
@@ -16706,6 +16724,9 @@ export function App() {
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
     switch (id) {
+      case 'reload-workspace':
+        void reloadFromCommands(cur);
+        return;
       case 'import-session':
       case 'import-opencode':
       case 'import-opencode-files': {
@@ -19457,6 +19478,46 @@ export function App() {
     }
     rememberPanel('terminal', anchor);
     update((s) => ({ ...s, view: 'workbench', terminalOpen: true }));
+  }
+
+  function reloadBlocked(s: AppState): string | undefined {
+    if (s.view !== 'workbench' || s.shellMode || !s.board.workspacePath) return 'Open a workspace chat';
+    if (s.board.busy || s.board.cancelling || s.sendingTurnId || runningSessionIdsOf(s.board).length) {
+      return 'Wait for all running chats to finish';
+    }
+    const unavailable = selectionDisabledReason(s.board);
+    if (unavailable) return unavailable;
+    if (!primaryComposerAvailable(s.paletteOpen ? { ...s, paletteOpen: false } : s) ||
+        s.pendingDelete || s.worktreeSettingsSaving || s.renameBusy) return 'Finish the current action first';
+  }
+
+  async function reloadFromCommands(cur: AppState) {
+    if (!cur.paletteOpen || !cur.paletteTurns || cur.paletteTurns !== state.paletteTurns ||
+        !cur.paletteReload || !state.paletteReload || cur.paletteMode !== state.paletteMode ||
+        cur.composerRevision !== state.composerRevision || !samePickerOwner(state, cur) ||
+        reloadBlocked(cur) || resyncInFlightRef.current || streamDocumentHidden() || getContextMenuRequest() ||
+        document.querySelector('[aria-modal="true"]:not(.palette-panel),dialog[open]')) return;
+    const anchor = paletteReturnFocusRef.current;
+    const returnFocus = shellFocusGuard(anchor);
+    const editor = anchor instanceof HTMLTextAreaElement && anchor.matches('.composer-input') ? anchor : null;
+    const selection = editor && {
+      start: editor.selectionStart, end: editor.selectionEnd, direction: editor.selectionDirection,
+    };
+    // While the runtime reloads the composer may briefly be disabled.
+    // Return to the original control only if nothing else took focus.
+    closePalette(false);
+    await handleReloadWorkspace();
+    requestAnimationFrame(() => {
+      const live = ref.current;
+      if (!anchor?.isConnected || anchor.closest('[inert],[hidden],[aria-hidden="true"]') ||
+          !returnFocus() || !sameSetupDraft(cur, live.board) ||
+          cur.preferences.activeTabId !== live.preferences.activeTabId ||
+          cur.composerRevision !== live.composerRevision) return;
+      anchor.focus({ preventScroll: true });
+      if (editor && selection && document.activeElement === editor && editor.value === live.draft) {
+        editor.setSelectionRange(selection.start, selection.end, selection.direction);
+      }
+    });
   }
 
   /** Explicit reload is bound to the chat that requested it. Ordinary event
@@ -22738,6 +22799,8 @@ export function App() {
   const sectionUndo = paletteScope && sectionOffer(paletteScope, sectionProject, 'undo');
   const sectionRedo = paletteScope && sectionOffer(paletteScope, sectionProject, 'redo');
   const paletteCommandList = state.paletteOpen ? paletteCommands({
+    reloadWorkspace: { blocked: reloadBlocked(state) ??
+      (!state.paletteReload || !state.paletteTurns ? 'Reopen commands for this workspace' : undefined) },
     turnHistory: paletteScope && state.paletteTurns ? {
       undoBlocked: turnCommandBlocked(paletteScope, 'undo', false, sameWorkspaceRunningIds),
       redoBlocked: turnCommandBlocked(paletteScope, 'redo', false, sameWorkspaceRunningIds),
@@ -24368,9 +24431,12 @@ export function App() {
           }),
         } : undefined}
         localFeatures={{
-          pending: toolOptInLocked || !board.workspacePath || !!state.settingsError,
+          pending: toolOptInLocked || !board.workspacePath || !!state.settingsError ||
+            state.settingsWorkspace !== board.workspacePath,
           error: state.localFeatureError,
-          onSet: (key, enabled) => void saveToolOptIn(key, enabled),
+          onSet: (key, enabled) => void saveToolOptIn(key, enabled, {
+            workspace: board.workspacePath, overview: state.settingsOverview,
+          }),
         }}
         decisionsPending={toolOptInLocked}
         openaiDecisionsCurrent={openaiCurrent}

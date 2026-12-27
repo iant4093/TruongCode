@@ -2532,6 +2532,8 @@ export interface SettingsOverview {
   /** Explicit global preferences and the active project's restrictions. */
   anthropic_thinking_titles?: boolean;
   thinking_titles_blocked?: boolean;
+  anthropic_thinking_updates?: boolean;
+  thinking_updates_blocked?: boolean;
   openai_responses_websocket?: boolean;
   openai_responses_websocket_blocked?: boolean;
   mcp_app_views?: boolean;
@@ -3165,7 +3167,8 @@ export function setOpenaiDecisions(enabled: boolean): Promise<SettingsOverview> 
   return invoke<SettingsOverview>('set_openai_decisions', { enabled });
 }
 
-export type LocalFeature = 'anthropic_thinking_titles' | 'openai_responses_websocket' | 'mcp_app_views';
+export type LocalFeature = 'anthropic_thinking_titles' | 'anthropic_thinking_updates'
+  | 'openai_responses_websocket' | 'mcp_app_views';
 
 export function setLspNavigation(workspacePath: string, enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_lsp_navigation', { workspacePath, enabled });

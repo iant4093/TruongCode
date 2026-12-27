@@ -1310,6 +1310,260 @@ async fn live_and_replayed_argument_checks_are_lazy_bounded_and_closed_without_a
     assert!(provider.turn_requests().is_empty());
 }
 
+fn question_events(session_id: Uuid, arguments: Value) -> (AgentEvent, AgentEvent) {
+    let message_id = Uuid::new_v4();
+    (
+        AgentEvent::ToolCallStarted {
+            session_id,
+            message_id,
+            call_id: "PRIVATE_CALL".into(),
+            name: "question".into(),
+            arguments,
+        },
+        AgentEvent::ToolCallCompleted {
+            session_id,
+            message_id,
+            call_id: "PRIVATE_CALL".into(),
+            name: "question".into(),
+            // A result can contain arbitrary prose. The broker, never this
+            // text, is authoritative about whether a form was skipped.
+            output: "PRIVATE_RESULT User has answered your questions".into(),
+            is_error: false,
+            cancelled: false,
+            exit_code: None,
+            truncated: false,
+            diff: None,
+            images: vec![],
+        },
+    )
+}
+
+fn ask_and_resolve(host: &mut Host, args: &Value, case: &str) {
+    use opencode_integrations::mcp::{McpFormOrigin, McpTransport};
+    let wait = host
+        .questions
+        .ask(
+            host.session_id,
+            "PRIVATE_CALL".into(),
+            serde_json::from_value(args["questions"].clone()).unwrap(),
+        )
+        .unwrap();
+    pump_question_events(host);
+    let modal = host.state.pending_question.as_mut().unwrap();
+    modal.submitting = case != "unsubmitted";
+    match case {
+        "call" => modal.call_id.push('x'),
+        "child" => modal.session_id = Uuid::new_v4(),
+        "mcp" => {
+            modal.mcp = Some(McpFormOrigin {
+                server: "private".into(),
+                tool: "form".into(),
+                transport: McpTransport::StreamableHttp,
+            })
+        }
+        "form" => modal.questions[0].question.push('x'),
+        _ => {}
+    }
+    if case == "answered" {
+        let answers = vec![
+            QuestionAnswerInput {
+                selected: vec![0],
+                custom: None
+            };
+            modal.questions.len()
+        ];
+        host.questions.answer(wait.id(), &answers).unwrap();
+    } else if case == "cancel" {
+        assert!(host.questions.abandon(wait.id()));
+    } else {
+        host.questions.skip(wait.id()).unwrap();
+    }
+    // The successful completion and broker event use independent channels.
+    // Leave the resolved event queued until the caller chooses its order.
+}
+
+#[tokio::test]
+async fn question_receipt_pairs_the_live_broker_outcome_in_either_order_without_answer_text() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        for resolved_first in [false, true] {
+            for (case, args, label) in [
+                ("answered", question_args_two(), "2 questions answered"),
+                ("skipped", question_args_one(), "1 question skipped"),
+            ] {
+                let f = TuiFixture::new(&provider.base_url);
+                let mut host = test_host(&f).await;
+                host.state.mini_replay = mini.then_some(3);
+                host.state.busy = true;
+                let (start, finish) = question_events(host.session_id, args.clone());
+                host.handle_agent_event(start);
+                ask_and_resolve(&mut host, &args, case);
+                if resolved_first {
+                    pump_question_events(&mut host);
+                } else {
+                    host.handle_agent_event(finish.clone());
+                }
+                assert!(!progress_header(&host.state, 104).contains(label));
+                if resolved_first {
+                    host.handle_agent_event(finish.clone());
+                } else {
+                    pump_question_events(&mut host);
+                }
+                assert!(host.state.pending_question.is_none());
+                host.state.busy = false;
+                let screen = progress_header(&host.state, 104);
+                assert!(
+                    screen.contains(label),
+                    "{case} {mini} {resolved_first}: {screen}"
+                );
+                for hidden in [
+                    "PRIVATE",
+                    "User has answered",
+                    "React",
+                    "Which",
+                    "Runtime",
+                    "Billing",
+                ] {
+                    assert!(!screen.contains(hidden), "{hidden}: {screen}");
+                }
+                for width in 16..68 {
+                    let view = progress_header(&host.state, width);
+                    if view.contains("1 ques") || view.contains("2 ques") {
+                        assert!(view.contains(label), "{view}");
+                    }
+                }
+                host.state.view.hide_tool_details = true;
+                assert!(!progress_header(&host.state, 104).contains(label));
+                host.state.view.hide_tool_details = false;
+                if mini {
+                    host.state.mini_quiet = true;
+                    assert!(!progress_header(&host.state, 104).contains(label));
+                    host.state.mini_quiet = false;
+                }
+                host.state.worker_parent = Some(Uuid::new_v4());
+                assert!(!progress_header(&host.state, 104).contains(label));
+                host.state.worker_parent = None;
+                let path = host.state.workspace_root.clone();
+                host.state.workspace_root.push("other");
+                assert!(!progress_header(&host.state, 104).contains(label));
+                host.state.workspace_root = path;
+                assert!(progress_header(&host.state, 104).contains(label));
+                host.handle_agent_event(finish);
+                assert!(!progress_header(&host.state, 104).contains(label));
+            }
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn question_receipt_rejects_untrusted_stale_interrupted_and_ambiguous_successes() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let owner = host
+        .runtime
+        .repository
+        .get_session(host.session_id)
+        .unwrap()
+        .unwrap();
+    for case in [
+        "no_form",
+        "call",
+        "child",
+        "form",
+        "unsubmitted",
+        "mcp",
+        "cancel",
+        "interrupted",
+        "duplicate",
+        "epoch",
+        "error",
+        "truncated",
+        "wrong_owner",
+        "same_call",
+        "late_duplicate",
+    ] {
+        host.state.begin_session(&owner, &[]);
+        host.state.busy = true;
+        let args = question_args_two();
+        let (start, mut finish) = question_events(host.session_id, args.clone());
+        host.handle_agent_event(start.clone());
+        match case {
+            "duplicate" => host.handle_agent_event(start.clone()),
+            "interrupted" => host.state.cancelling = true,
+            "epoch" => host.state.transcript_epoch += 1,
+            "same_call" => {
+                let mut other = start.clone();
+                if let AgentEvent::ToolCallStarted { message_id, .. } = &mut other {
+                    *message_id = Uuid::new_v4();
+                }
+                host.handle_agent_event(other);
+            }
+            _ => {}
+        }
+        if case != "no_form" {
+            ask_and_resolve(&mut host, &args, case);
+            pump_question_events(&mut host);
+        }
+        if let AgentEvent::ToolCallCompleted {
+            message_id,
+            is_error,
+            truncated,
+            ..
+        } = &mut finish
+        {
+            *is_error = case == "error";
+            *truncated = case == "truncated";
+            if case == "wrong_owner" {
+                *message_id = Uuid::new_v4();
+            }
+        }
+        host.handle_agent_event(finish);
+        if case == "late_duplicate" {
+            host.handle_agent_event(start);
+        }
+        host.state.cancelling = false;
+        let screen = progress_header(&host.state, 110);
+        assert!(
+            !screen.contains("questions skipped") && !screen.contains("questions answered"),
+            "{case}: {screen}"
+        );
+    }
+    // Replayed prose has no live broker outcome, even when it looks native.
+    let history = [
+        Message::new(
+            host.session_id,
+            Role::Assistant,
+            vec![MessagePart::tool_call("a", "question", question_args_two())],
+            1,
+        ),
+        Message::new(
+            host.session_id,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "a",
+                "question",
+                "User has answered your questions: ...",
+                false,
+                false,
+            )],
+            2,
+        ),
+    ];
+    host.state.begin_session(&owner, &history);
+    let view = progress_header(&host.state, 110);
+    assert!(
+        view.contains("question")
+            && !view.contains("questions answered")
+            && !view.contains("questions skipped"),
+        "{view}"
+    );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 fn progress_call(name: &str) -> (AppState, Uuid, Uuid) {
     let mut state = AppState::new(".");
     let session = Uuid::new_v4();

@@ -1628,3 +1628,157 @@ async fn question_reflow_cannot_outlive_a_changed_or_unpainted_screen() {
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn question_all_toggles_visible_choices_in_order_and_preserves_a_separate_answer() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    host.state.view.mouse_capture = false;
+    host.state.composer.set_text("draft kept");
+    let wait = ask_form(&mut host, session, question_args_two());
+    let a = KeyCode::Char('a');
+    assert!(!paint(&mut host).contains("a select all"));
+    terminal_key(&mut host, a).await;
+    assert!(!host
+        .state
+        .pending_question
+        .as_ref()
+        .unwrap()
+        .draft()
+        .unwrap()
+        .has_answer());
+    // A non-shortcut on a single choice also retires the previous frame.
+    assert!(host.awaiting_confirmation_frame());
+    assert!(paint(&mut host).contains("Which framework"));
+    assert!(host.can_answer_question());
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.question_tab(), Some(1));
+    terminal_key(&mut host, a).await;
+    let frame = paint(&mut host);
+    assert!(
+        frame.contains("a select all") && frame.contains("☐ Search"),
+        "{frame}"
+    );
+    terminal_key(&mut host, KeyCode::Char('3')).await;
+    assert!(paint(&mut host).contains("☑ Search"));
+    terminal_key(&mut host, a).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.question_tab(), Some(1));
+    assert!(host.awaiting_confirmation_frame());
+    let frame = paint(&mut host);
+    for text in [
+        "a clear choices",
+        "☑ Auth",
+        "☑ Billing",
+        "☑ Search",
+        "☐ Other…",
+    ] {
+        assert!(frame.contains(text), "{frame}");
+    }
+    host.handle_terminal_event(held(a)).await;
+    assert!(paint(&mut host).contains("a clear choices"));
+    terminal_key(&mut host, a).await;
+    assert!(paint(&mut host).contains("a select all"));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(paint(&mut host).contains("Select at least one option"));
+    terminal_key(&mut host, KeyCode::Char('4')).await;
+    let other = paint(&mut host);
+    assert!(!other.contains("a select all"));
+    terminal_key(&mut host, a).await;
+    assert!(paint(&mut host).contains("a▏"));
+    terminal_key(&mut host, KeyCode::Up).await;
+    assert!(paint(&mut host).contains("a select all"));
+    for hint in ["a clear choices", "a select all", "a clear choices"] {
+        terminal_key(&mut host, a).await;
+        assert!(paint(&mut host).contains(hint));
+        assert_eq!(
+            host.state
+                .pending_question
+                .as_ref()
+                .unwrap()
+                .draft()
+                .unwrap()
+                .custom_text(),
+            "a"
+        );
+    }
+    terminal_key(&mut host, KeyCode::Enter).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(paint(&mut host).contains("Review answers"));
+    assert_eq!(host.questions.pending().len(), 1);
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let result = answers(wait);
+    assert_eq!(result[0].labels, ["React"]);
+    assert_eq!(result[1].labels, ["Auth", "Billing", "Search"]);
+    assert_eq!(result[1].custom.as_deref(), Some("a"));
+    assert_eq!(host.state.composer.text(), "draft kept");
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn question_all_ignores_unpainted_hidden_stale_modified_and_server_forms() {
+    use opencode_integrations::mcp::{McpFormOrigin, McpTransport};
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let wait = ask_form(&mut host, session, question_args_two());
+    paint(&mut host);
+    terminal_key(&mut host, KeyCode::Enter).await;
+    for case in [
+        "initial", "short", "narrow", "paste", "alt", "focus", "resize", "epoch", "call", "server",
+        "retired",
+    ] {
+        if case != "initial" {
+            assert!(paint(&mut host).contains("a select all"));
+        }
+        let mut prior = None;
+        let mut key = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        match case {
+            "short" | "narrow" => {
+                let (w, h) = if case == "short" { (110, 9) } else { (44, 30) };
+                assert!(!super::fork_picker::draw(&mut host, w, h).contains("a select all"));
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("a".into())).await;
+            }
+            "alt" => key.modifiers = KeyModifiers::ALT,
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(43, 10)).await;
+            }
+            "epoch" => host.state.transcript_epoch = host.state.transcript_epoch.wrapping_add(1),
+            "call" => {
+                prior = Some(std::mem::take(
+                    &mut host.state.pending_question.as_mut().unwrap().call_id,
+                ))
+            }
+            "server" => {
+                let modal = host.state.pending_question.as_mut().unwrap();
+                modal.mcp = Some(McpFormOrigin {
+                    server: "fixture".into(),
+                    tool: "read".into(),
+                    transport: McpTransport::Stdio,
+                });
+                assert!(modal.toggle_options_action().is_none());
+            }
+            "retired" => assert!(host.questions.abandon(wait.id())),
+            _ => {}
+        }
+        host.handle_terminal_event(Event::Key(key)).await;
+        let modal = host.state.pending_question.as_mut().unwrap();
+        assert!(!modal.drafts[1].has_answer(), "{case}");
+        assert_eq!(modal.index, 1);
+        if let Some(id) = prior {
+            modal.call_id = id;
+        }
+        modal.mcp = None;
+    }
+    assert!(host.questions.pending().is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

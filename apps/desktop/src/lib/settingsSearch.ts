@@ -20,6 +20,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['OpenAI classifications', 'decisions gpt-6 luna classify tool billed permission'],
     ['Google classifications', 'google_decisions Gemini Decision 2 1 classify tool billed permission subagent'],
     ['Anthropic thinking titles', 'adaptive thinking progress summaries reasoning effort beta messages'],
+    ['Claude progress updates', 'anthropic_thinking_updates direct adaptive effort summaries notes messages beta Fable 5 5.1 5.2 Mythos Opus 5.5 5.6 Sonnet'],
     ['OpenAI Responses WebSocket', 'direct connection reuse transport streaming gateway HTTP'],
     ['MCP App previews', 'mcp apps app views trusted server desktop resources sandbox tools network'],
     ['Chat handoffs', 'session control desktop agent chats workspace prompt steer interrupt rename move chat worker history reset title changes confirmation managed worktrees list create creation remove removal checkout branch Git'],

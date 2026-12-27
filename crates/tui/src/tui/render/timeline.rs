@@ -1,7 +1,7 @@
 //! Review the exact loaded prompt, not its clipped Timeline snippet.
 //! A page counts only when all its rows and the action footer fit.
 use super::{markdown, modal_block, workspace_paths, Theme, WrapMode};
-use crate::tui::find::timeline::{Page, Redo, Review, Rewind};
+use crate::tui::find::timeline::{actions::QUERY_LIMIT, Page, Redo, Review, Rewind};
 use opencode_storage::snapshots::RewindAction;
 use ratatui::{
     style::Style,
@@ -33,10 +33,18 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
         {
             return small(frame);
         }
-        let title = if menu.query.is_empty() {
+        // Leave room for both borders and the title glyph. The filter
+        // only retains printable ASCII, so each byte needs one cell.
+        let room = usize::from(area.width.saturating_sub(4));
+        const SEARCH: &str = "Search actions · ";
+        let title = if menu.rejected {
+            format!("{SEARCH}{QUERY_LIMIT} ASCII chars max")
+        } else if menu.query.is_empty() {
             "Message actions · Search actions".to_string()
+        } else if menu.query.len() + SEARCH.chars().count() > room {
+            format!("Find · {}", menu.query)
         } else {
-            format!("Search actions · {}", menu.query)
+            format!("{SEARCH}{}", menu.query)
         };
         let block = modal_block(title, theme.accent, &theme);
         let inner = block.inner(area);
@@ -60,8 +68,12 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
         }
         lines.resize(rows, Line::default());
         lines.push(Line::styled(
-            if start + rows < count {
+            if count == 0 {
+                "Ctrl+U Clear · Esc Back"
+            } else if start + rows < count {
                 "↑↓ Select · Enter Open · Esc Back · ↓ More"
+            } else if !menu.query.is_empty() {
+                "↑↓ · Enter Open · Ctrl+U Clear · Esc Back"
             } else {
                 "↑↓ Select · Enter Open · Esc Back"
             },

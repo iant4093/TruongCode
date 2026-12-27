@@ -205,6 +205,15 @@ impl Row {
         )
     }
 
+    fn debug_binding(&self) -> Option<&'static str> {
+        match self.action {
+            Action::Native(Builtin::Debug) | Action::Debug("") => Some("opencode.debug"),
+            Action::Debug("panel") => Some("app.debug"),
+            Action::Debug("console") => Some("app.console"),
+            _ => None,
+        }
+    }
+
     pub(super) fn shortcut_hint(&self, state: &AppState) -> std::borrow::Cow<'static, str> {
         if self.transcript_command().is_some() {
             return state.fold_key(self.key);
@@ -212,7 +221,6 @@ impl Row {
         let id = match self.action {
             Action::Native(Builtin::Workers) => "session.child.first",
             Action::Native(Builtin::Status) => "opencode.status",
-            Action::Native(Builtin::Debug) => "opencode.debug",
             Action::Native(Builtin::Stats) => "stats.show",
             Action::Native(Builtin::Media) => "session.media.view",
             Action::Native(Builtin::Export) => "session.export",
@@ -255,8 +263,9 @@ impl Row {
             Action::RestorePrompt => "prompt.stash.pop",
             Action::Unread => "session.tab.next_unread",
             Action::Reopen => "session.tab.reopen",
-            Action::Debug("panel") => "app.debug",
-            Action::Debug("console") => "app.console",
+            Action::Native(Builtin::Debug) | Action::Debug(_) => {
+                self.debug_binding().unwrap_or_default()
+            }
             other => other.navigation_binding().map_or("", Edit::id),
         };
         if matches!(self.action, Action::Previous | Action::Next) {
@@ -308,6 +317,11 @@ impl Row {
                 _ => Some(0),
             };
         }
+        // The binding name routes to the native view even if a custom
+        // command owns /debug. Searching never runs a command.
+        if self.debug_binding() == Some(query) {
+            return Some(10_100);
+        }
         if !self.command.is_empty() && self.command.eq_ignore_ascii_case(canonical) {
             return Some(10_000);
         }
@@ -357,6 +371,8 @@ impl Row {
             Action::LastPrompt => &["last prompt", "jump to last prompt"],
             Action::Transcript(TranscriptCommand::Summary) => &["session.compaction.toggle"],
             Action::Transcript(TranscriptCommand::CollapseGroup) => &["session.group.collapse"],
+            Action::UndoTurn => &["session.undo"],
+            Action::RedoTurn(_) => &["session.redo"],
             Action::Native(Workers) => &["view subagents"],
             Action::ClearPrompt => &["prompt.clear", "input_clear", "clear input"],
             Action::CycleVariant => &["variant cycle", "cycle variant", "variant.cycle"],
@@ -531,7 +547,9 @@ impl Row {
             {
                 return Some("Stash the current draft before undoing a turn.");
             }
-            Action::RedoTurn(id) if id.is_none() || id != state.turn_redo => {
+            Action::RedoTurn(id)
+                if id.is_none() || id != state.reviewable_turn().map(|(id, _)| id) =>
+            {
                 return Some("No undone turn available in this chat.");
             }
             Action::ClearPrompt => return state.clear_blocked(),
@@ -1019,7 +1037,7 @@ impl AppState {
             "/undo turn",
         ));
         add(Row::new(
-            Action::RedoTurn(self.turn_redo),
+            Action::RedoTurn(self.reviewable_turn().map(|(id, _)| id)),
             "Redo turn",
             "Session",
             "/redo turn",

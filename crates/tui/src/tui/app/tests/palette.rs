@@ -38,6 +38,53 @@ pub(super) async fn search_transcript(host: &mut Host, query: &str) {
 }
 
 #[tokio::test]
+async fn turn_boundary_ids_only_target_the_reviewed_actions_and_keep_live_guards() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(30);
+        for (id, label) in [
+            ("session.undo", "Undo turn from a saved prompt"),
+            ("session.redo", "Redo turn"),
+        ] {
+            search_transcript(&mut host, id).await;
+            assert_eq!(menu(&host).rows.len(), 1, "{id}");
+            let row = &menu(&host).rows[0];
+            assert_eq!(row.title, label);
+            assert!(row.command.is_empty());
+            assert_eq!(row.blocked(&host.state).is_none(), id == "session.undo");
+            host.state.busy = true;
+            assert!(menu(&host).rows[0].blocked(&host.state).is_some());
+            host.state.busy = false;
+            host.state.worker_parent = Some(Uuid::new_v4());
+            assert!(menu(&host).rows[0].blocked(&host.state).is_some());
+            host.state.worker_parent = None;
+            host.state.composer.set_text("a draft stays here");
+            assert!(menu(&host).rows[0].blocked(&host.state).is_some());
+            transcript_key(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.state.composer.text(), "a draft stays here");
+            host.state.composer.clear();
+            for q in [&id[..id.len() - 1], &format!("{id}.extra")] {
+                search_transcript(&mut host, q).await;
+                assert!(
+                    !menu(&host).rows.iter().any(|row| row.title == label),
+                    "{q}"
+                );
+                transcript_key(&mut host, KeyCode::Esc).await;
+            }
+        }
+        search_transcript(&mut host, "session.undo").await;
+        let frame = fork_picker::draw(&mut host, 105, 25);
+        assert!(frame.contains("Undo turn from a saved prompt"), "{frame}");
+        transcript_key(&mut host, KeyCode::Enter).await;
+        assert!(host.state.timeline_menu().is_some());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn summary_palette_requires_one_active_heading_and_a_new_selected_frame() {
     let provider = MockAnthropic::start().await;
     for mini in [false, true] {
@@ -1551,4 +1598,33 @@ async fn session_literal_palette_looks_up_only_the_indicated_chat_and_never_an_i
     assert_ne!(host.session_id, impostor.id);
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
+}
+
+#[test]
+fn palette_debug_binding_names_work_with_or_without_the_builtin_slash_command() {
+    for native in [true, false] {
+        for (id, title) in [
+            ("opencode.debug", "View debug info"),
+            ("app.debug", "Toggle debug panel"),
+            ("app.console", "Toggle activity console"),
+        ] {
+            let mut state = AppState::new(".");
+            state.session_id = Some(Uuid::new_v4());
+            if !native {
+                state.commands.retain(|entry| entry.name != "debug");
+            }
+            state.keymap = serde_json::from_value(serde_json::json!({(id):"f11"})).unwrap();
+            state.composer.set_text("original draft");
+            state.open_palette();
+            state.handle_paste(&id.to_ascii_uppercase());
+            let Overlay::Palette(menu) = &state.overlay else {
+                panic!("lost {id}")
+            };
+            let row = menu.rows.first().unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(row.title, title, "{id}");
+            assert_eq!(row.shortcut_hint(&state), "F11", "{id}");
+            assert_eq!(menu.selected, 0);
+            assert_eq!(state.composer.text(), "original draft");
+        }
+    }
 }

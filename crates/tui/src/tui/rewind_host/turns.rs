@@ -3,7 +3,7 @@
 use super::{Host, NoticeKind, RewindPreview, RewindWindow, STALE};
 use crate::tui::{
     find::timeline::Redo,
-    state::{stash::Stamp, Overlay, RestoredSteer},
+    state::{stash::Stamp, Overlay, RestoredSteer, UndoBoundary},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_core::{FileTracker, Message, ModelSpec, Provider};
@@ -16,11 +16,9 @@ const UNDO_STOPPED: &str = "Turn undo stopped. Saved chat kept. Check the worksp
 const REDO_STOPPED: &str = "Turn redo stopped. Check the saved chat, changed files and any .truongcode-rewind-* recovery folder.";
 
 pub(in crate::tui::app) struct Receipt {
-    id: Uuid,
+    boundary: Arc<UndoBoundary>,
     point: Arc<TurnRedo>,
-    epoch: u64,
     revision: Option<Uuid>,
-    agent: Option<String>,
     model: ModelSpec,
     provider: Arc<dyn Provider>,
     original: RewindWindow,
@@ -32,15 +30,17 @@ impl Receipt {
         let row = self.point.session();
         let state = &host.state;
         let config = host.runner.config();
-        state.turn_redo == Some(self.id)
+        state.turn_redo == Some(self.boundary.id)
             && state.session_id == Some(row.id)
-            && state.transcript_epoch == self.epoch
+            && state.workspace_root == host.runtime.workspace_root
+            && state.tabs.find(row.id).is_some_and(|tab| tab.owns(row))
+            && state.transcript_epoch == self.boundary.epoch
             && state.mode == row.mode
             && state.model_id == row.model_id
-            && state.active_agent == self.agent
+            && state.active_agent == self.boundary.agent
             && state.worker_parent.is_none()
             && host.session_id == row.id
-            && host.active_agent == self.agent
+            && host.active_agent == self.boundary.agent
             && config.session_id == row.id
             && config.model == self.model
             && Arc::ptr_eq(&self.provider, &config.provider)
@@ -147,21 +147,22 @@ impl Host {
             .ok()
             .flatten();
         let config = self.runner.config();
-        let id = Uuid::new_v4();
+        let boundary = self.state.record_undo_boundary(
+            point.session(),
+            self.active_agent.clone(),
+            point.restored_messages(),
+            point.files().len(),
+            revision.is_some(),
+        );
         self.turn_redo = Some(Receipt {
-            id,
+            boundary,
             point: Arc::new(point),
-            epoch: self.state.transcript_epoch,
             revision,
-            agent: self.active_agent.clone(),
             model: config.model.clone(),
             provider: config.provider.clone(),
             original,
             reused: reuse.map(|_| self.state.stash_stamp()),
         });
-        self.state.turn_redo = Some(id);
-        self.state.push_notice(NoticeKind::Success,
-            "Turn undone. Ctrl+P → Redo turn or /redo turn before new work, changing chats or exit.");
         Ok(())
     }
 
@@ -180,7 +181,11 @@ impl Host {
             );
             return;
         }
-        let Some(receipt) = self.turn_redo.as_ref().filter(|point| point.id == id) else {
+        let Some(receipt) = self
+            .turn_redo
+            .as_ref()
+            .filter(|point| point.boundary.id == id)
+        else {
             return;
         };
         if !receipt.authorized(self) {
@@ -221,7 +226,7 @@ impl Host {
         };
         let ready = self.check_rewind_idle().is_ok()
             && self.turn_redo.as_ref().is_some_and(|receipt| {
-                receipt.id == menu.id
+                receipt.boundary.id == menu.id
                     && receipt.clear_draft(self) == menu.clear
                     && self.state.stash_stamp() == menu.draft
                     && receipt.point.restored_messages() == menu.messages

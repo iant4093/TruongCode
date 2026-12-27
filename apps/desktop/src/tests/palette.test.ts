@@ -87,6 +87,23 @@ const BASE: PaletteCommandInput = {
 };
 const commandInput = (overrides: Partial<PaletteCommandInput> = {}) => ({ ...BASE, ...overrides });
 
+it('finds the explicit workspace reload by action id, label or slash command, including in an idle draft', () => {
+  const reload = (input: Partial<PaletteCommandInput> = {}) =>
+    paletteCommands(commandInput({ reloadWorkspace: {}, ...input }));
+  for (const name of ['config.reload', '/reload', 'Reload workspace settings', 'Reload configuration']) {
+    expect(filterPaletteCommands(reload({ hasSession: false }), name)).toMatchObject([
+      { id: 'reload-workspace', disabled: false, label: 'Reload workspace settings' },
+    ]);
+  }
+  for (const input of [{ busy: true }, { worker: true }, { settingsLocked: true },
+    { reloadWorkspace: { blocked: 'Chat changed' } }]) {
+    expect(filterPaletteCommands(reload(input), 'config.reload')[0]).toMatchObject({
+      id: 'reload-workspace', disabled: true, disabledReason: expect.any(String),
+    });
+  }
+  expect(filterPaletteCommands(paletteCommands(commandInput()), 'config.reload')).toEqual([]);
+});
+
 it('matches canonical user navigation aliases without exposing unavailable prompts', () => {
   const commands = (options: Partial<PaletteCommandInput> = {}) => paletteCommands(commandInput(options));
   for (const [name, id] of [

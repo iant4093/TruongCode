@@ -11,7 +11,7 @@ use crossterm::event::{
 };
 use opencode_core::AgentEvent;
 use ratatui::{
-    layout::Rect,
+    layout::{Rect, Size},
     style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
@@ -264,6 +264,8 @@ pub(super) struct Layout {
     limit: usize,
     sequence: u64,
     console: Option<ConsolePage>,
+    // The plain copy key is offered only when the entire overview fits.
+    overview_key: Option<Size>,
     // Built only from the allowlisted overview or selected activity rows.
     summary: Option<String>,
 }
@@ -307,6 +309,7 @@ impl View {
 
     fn set_selection(&mut self, selection: Option<Selection>) {
         self.layout.summary = None;
+        self.layout.overview_key = None;
         self.ticket = None;
         self.status = None;
         self.selection = selection.filter(|&selection| {
@@ -383,9 +386,18 @@ impl View {
     }
 
     pub(super) fn awaiting_highlight(&self) -> bool {
-        self.console
-            && self.selection.is_some_and(|mark| mark.pressed.is_none())
-            && self.layout.summary.is_none()
+        self.layout.summary.is_none()
+            && (!self.console || self.selection.is_some_and(|mark| mark.pressed.is_none()))
+    }
+
+    pub(super) fn check_overview_size(&mut self, physical: Size) {
+        if self
+            .layout
+            .overview_key
+            .is_some_and(|shown| shown != physical)
+        {
+            self.disarm();
+        }
     }
 
     fn can_copy(&self, sequence: u64) -> bool {
@@ -508,7 +520,17 @@ impl AppState {
             return Vec::new();
         }
         let pressed = key.kind == KeyEventKind::Press;
-        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('y' | 'Y')) {
+        let overview_key = key.code == KeyCode::Char('c')
+            && key.modifiers.is_empty()
+            && !view.console
+            && view.status.is_none()
+            && view.layout.overview_key.is_some()
+            && view.layout.sequence == self.debug.sequence
+            && !self.directory_blurred;
+        if overview_key
+            || (key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('y' | 'Y')))
+        {
             if !pressed || !view.can_copy(self.debug.sequence) || view.ticket.is_some() {
                 return Vec::new();
             }
@@ -800,6 +822,14 @@ pub(super) fn draw(frame: &mut Frame, state: &AppState) -> Option<Layout> {
     let page = usize::from(inner.height.saturating_sub(2));
     let limit = rows.len().saturating_sub(page);
     let sequence = state.debug.sequence;
+    const OVERVIEW_HINT: &str =
+        "Tab console · P panel · ↑↓ scroll · Ctrl+Y copy summary (or c) · Esc";
+    let overview_key = (!view.console
+        && view.status.is_none()
+        && limit == 0
+        && Span::raw(OVERVIEW_HINT).width() <= width
+        && rows.iter().all(|line| line.width() <= width))
+    .then_some(area.as_size());
     let mut offset = view.layout.offset;
     if view.console && offset > 0 {
         offset = offset.saturating_add(sequence.saturating_sub(view.layout.sequence) as usize);
@@ -807,6 +837,8 @@ pub(super) fn draw(frame: &mut Frame, state: &AppState) -> Option<Layout> {
     offset = offset.min(limit);
     let info = if view.console {
         "Newest first · job elapsed time"
+    } else if overview_key.is_some() && width >= 82 {
+        "Local summary · no chat content · Share this when reporting an issue"
     } else {
         "Local summary · no chat content"
     };
@@ -868,6 +900,8 @@ pub(super) fn draw(frame: &mut Frame, state: &AppState) -> Option<Layout> {
         }
     } else if view.console {
         "Tab overview · Del clear · Esc back"
+    } else if overview_key.is_some() {
+        OVERVIEW_HINT
     } else if width >= 65 {
         "Tab console · P panel · ↑↓ scroll · Ctrl+Y copy summary · Esc back"
     } else {
@@ -884,6 +918,7 @@ pub(super) fn draw(frame: &mut Frame, state: &AppState) -> Option<Layout> {
         limit,
         sequence,
         console,
+        overview_key,
         summary,
     })
 }

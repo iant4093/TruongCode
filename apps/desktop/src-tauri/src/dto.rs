@@ -752,6 +752,10 @@ pub struct SettingsOverview {
     #[serde(default)]
     pub thinking_titles_blocked: bool,
     #[serde(default)]
+    pub anthropic_thinking_updates: bool,
+    #[serde(default)]
+    pub thinking_updates_blocked: bool,
+    #[serde(default)]
     pub openai_responses_websocket: bool,
     #[serde(default)]
     pub openai_responses_websocket_blocked: bool,

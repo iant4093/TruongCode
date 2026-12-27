@@ -270,6 +270,106 @@ async fn restore_is_absent_for_unverified_or_active_text_and_cannot_replace_an_e
 }
 
 #[tokio::test]
+async fn action_query_matches_complete_labels_and_never_a_truncated_prefix() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_fixture, mut host, row) = source(&provider, "ORIGINAL prompt").await;
+        host.state.mini_replay = mini.then_some(8);
+        actions(&mut host).await;
+        for phrase in ["Review permanent rewind", "Review prompt for copying"] {
+            filter(&mut host, phrase).await;
+            let matched = draw(&mut host, 44, 8);
+            assert_eq!(matched.matches(phrase).count(), 2, "{matched}");
+            filter(&mut host, "x").await;
+            let empty = draw(&mut host, 44, 8);
+            assert!(empty.contains(&format!("{phrase}x")), "{empty}");
+            assert!(
+                empty.contains("No matching actions") && !empty.contains("Enter Open"),
+                "{empty}"
+            );
+            physical(&mut host, KeyCode::Enter).await;
+            assert_eq!(gesture(&mut host, confirm()).await, None);
+            physical(&mut host, KeyCode::Backspace).await;
+            let matched = draw(&mut host, 44, 8);
+            assert!(matched.contains(&format!("› {phrase}")), "{matched}");
+            host.handle_terminal_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+            )))
+            .await;
+            physical(&mut host, KeyCode::Enter).await;
+            assert_eq!(host.state.pending_jump, None);
+            let cleared = draw(&mut host, 44, 8);
+            assert!(
+                cleared.contains("› Jump to prompt") && cleared.contains("Search actions"),
+                "{cleared}"
+            );
+        }
+        assert_eq!(
+            host.runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap(),
+            vec![row]
+        );
+        assert!(host.state.composer.is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn action_query_invalid_text_requires_explicit_clear_and_fresh_review() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_fixture, mut host, row) = source(&provider, "ORIGINAL prompt").await;
+        host.state.mini_replay = mini.then_some(8);
+        host.state.composer.set_text("unchanged draft");
+        actions(&mut host).await;
+        let clear = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        for query in ["東京", "forké", &format!("undo{}x", " ".repeat(40))] {
+            filter(&mut host, query).await;
+            for key in [KeyCode::Enter, KeyCode::Backspace, KeyCode::Down] {
+                let rejected = draw(&mut host, 44, 8);
+                assert!(
+                    rejected.contains("No matching actions") && rejected.contains("Ctrl+U Clear"),
+                    "{rejected}"
+                );
+                assert!(
+                    !rejected.contains("Enter Open") && !rejected.contains("› "),
+                    "{rejected}"
+                );
+                physical(&mut host, key).await;
+            }
+            let mut repeat = clear;
+            repeat.kind = KeyEventKind::Repeat;
+            host.handle_terminal_event(Event::Key(repeat)).await;
+            assert!(draw(&mut host, 44, 8).contains("No matching actions"));
+            host.handle_terminal_event(Event::Key(clear)).await;
+            physical(&mut host, KeyCode::Enter).await;
+            assert_eq!(host.state.pending_jump, None);
+            assert!(draw(&mut host, 44, 8).contains("› Jump to prompt"));
+        }
+        filter(&mut host, "fork").await;
+        assert!(draw(&mut host, 44, 8).contains("› Fork before prompt"));
+        host.runtime.repository.save_message(&row).unwrap();
+        physical(&mut host, KeyCode::Enter).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), "unchanged draft");
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+        assert_eq!(
+            host.runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap(),
+            vec![row]
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn filtered_message_actions_own_text_and_leave_the_original_draft_and_query_intact() {
     let provider = MockAnthropic::start().await;
     for mini in [false, true] {

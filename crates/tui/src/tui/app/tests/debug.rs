@@ -730,3 +730,77 @@ async fn invalid_debug_arguments_remain_local_and_project_commands_keep_slash_pr
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn plain_debug_copy_key_requires_a_complete_current_overview_and_never_owns_ctrl_c() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.session_title = "PRIVATE".to_owned();
+    submit_draft(&mut host, "/debug").await;
+    let key = |host: &mut Host, modifiers, kind| {
+        host.state.handle_key(
+            KeyEvent::new_with_kind(KeyCode::Char('c'), modifiers, kind),
+            Instant::now(),
+        )
+    };
+    let plain = |host: &mut Host| key(host, KeyModifiers::NONE, KeyEventKind::Press);
+    assert!(host.awaiting_confirmation_frame());
+    assert!(plain(&mut host).is_empty());
+    for (width, height) in [(100, 8), (42, 31), (32, 6)] {
+        let frame = fork_picker::draw(&mut host, width, height);
+        assert!(!frame.contains("(or c)"));
+        assert!(plain(&mut host).is_empty());
+    }
+    let overview = draw(&mut host);
+    assert!(
+        overview.contains("Ctrl+Y copy summary (or c)")
+            && overview.contains("Share this when reporting an issue")
+    );
+    assert!(!host.awaiting_confirmation_frame());
+    for (mods, kind) in [
+        (KeyModifiers::SHIFT, KeyEventKind::Press),
+        (KeyModifiers::ALT, KeyEventKind::Press),
+        (KeyModifiers::NONE, KeyEventKind::Repeat),
+        (KeyModifiers::NONE, KeyEventKind::Release),
+    ] {
+        assert!(key(&mut host, mods, kind).is_empty());
+    }
+    let Overlay::Debug(view) = &mut host.state.overlay else {
+        panic!("expected debug overview")
+    };
+    view.check_overview_size(ratatui::layout::Size::new(100, 24));
+    assert!(plain(&mut host).is_empty());
+    draw(&mut host);
+    host.handle_terminal_event(Event::Paste("PRIVATE c".to_owned()))
+        .await;
+    assert!(plain(&mut host).is_empty());
+    draw(&mut host);
+    host.handle_agent_event(AgentEvent::Error {
+        session_id: Some(host.session_id),
+        message: "PRIVATE".into(),
+        fatal: false,
+    });
+    assert!(plain(&mut host).is_empty());
+    draw(&mut host);
+    let Effect::CopyDebug(ticket) = plain(&mut host).pop().unwrap() else {
+        panic!("expected a summary copy")
+    };
+    assert!(plain(&mut host).is_empty());
+    let summary = host.state.take_debug_summary(ticket).unwrap();
+    assert!(summary.starts_with("TruongCode diagnostics\n"));
+    check_redacted(&host, &summary);
+    assert!(host.state.take_debug_summary(ticket).is_none());
+    assert!(plain(&mut host).is_empty());
+    draw(&mut host);
+    host_key_plain(&mut host, KeyCode::Tab).await;
+    assert!(draw(&mut host).contains("Activity console"));
+    host_key(&mut host, KeyCode::Down, KeyModifiers::SHIFT).await;
+    assert!(draw(&mut host).contains("Ctrl+Y copy"));
+    assert!(plain(&mut host).is_empty());
+    host_key_plain(&mut host, KeyCode::Tab).await;
+    assert!(draw(&mut host).contains("Ctrl+Y copy summary"));
+    assert!(key(&mut host, KeyModifiers::CONTROL, KeyEventKind::Press).is_empty());
+    assert!(host.state.overlay.is_none());
+    provider.shutdown();
+}
