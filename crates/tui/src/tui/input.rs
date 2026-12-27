@@ -3001,6 +3001,9 @@ impl AppState {
                     KeyCode::Char('m' | 'M') if key.modifiers == KeyModifiers::CONTROL && press => {
                         return self.choose_workspace(true)
                     }
+                    KeyCode::Char('d' | 'D') if key.modifiers == KeyModifiers::CONTROL && press => {
+                        return self.inspect_removal();
+                    }
                     KeyCode::F(5) if press => return self.refresh_workspaces(false),
                     KeyCode::Char('r' | 'R') if ctrl && press => {
                         return self.refresh_workspaces(false)

@@ -614,10 +614,13 @@ fn draw_chat(
         if let Some(form) = menu.checkout.as_mut() {
             form.visible = checkout_ready
                 && state.session_id == Some(menu.session)
-                && form
-                    .review
-                    .as_ref()
-                    .is_some_and(|review| checkout::fits(area, review));
+                && if let Some(removal) = &form.removal {
+                    allow_chat && form.error.is_none() && checkout::remove::fits(area, removal)
+                } else {
+                    form.review
+                        .as_ref()
+                        .is_some_and(|review| checkout::fits(area, review))
+                };
         }
         let owns = allow_chat && state.session_id == Some(menu.session);
         let browsing = owns && menu.checkout.is_none() && menu.review.is_none();
@@ -859,7 +862,10 @@ fn draw_chat(
     }
     state.paint_drafts(frame.area().as_size(), modals.memory_visible);
     if let Some(target) = &mut state.transcript_palette {
-        target.reviewed = modals.visible_command;
+        target.review(
+            modals.visible_command,
+            viewport.as_ref().and_then(|view| view.single_group),
+        );
     }
     if let Some(panel) = &mut state.saved_search {
         if viewport
@@ -1011,6 +1017,7 @@ fn draw_chat(
                 state,
                 frame.area().as_size(),
                 viewport.summary,
+                viewport.single_group,
             );
             state.output_target = viewport.output.and_then(|(entry, ordinal)| {
                 super::tool_output::Source::painted(state, entry, ordinal).map(Box::new)
@@ -1023,6 +1030,7 @@ struct Viewport {
     resume_follow: bool,
     summary: Option<(usize, bool)>,
     groups: Vec<super::tool_output::GroupLine>,
+    single_group: Option<super::tool_output::GroupLine>,
     activity_open: bool,
     regions: Vec<super::tool_output::Region>,
     output: Option<(usize, usize)>,
@@ -1271,7 +1279,7 @@ fn draw_frame(
             &theme,
             images,
             offset.as_mut().map(|view| &mut view.image_hits),
-            (interactive && state.queue_label_ready()).then_some(&mut queue_labels),
+            (interactive && state.dock_ready()).then_some(&mut queue_labels),
         )
     };
     let (background_hint, goal_hint) = render_footer(frame, footer_area, state, &theme);
@@ -1863,6 +1871,8 @@ struct OutputRows {
 }
 
 struct GroupHeader {
+    has_cards: bool,
+    complete: bool,
     entry: usize,
     ordinal: usize,
     end: usize,
@@ -1900,7 +1910,7 @@ impl GroupHeader {
         true
     }
 
-    fn visible(self, top: usize, content: Rect) -> Option<super::tool_output::GroupLine> {
+    fn visible(&self, top: usize, content: Rect) -> Option<super::tool_output::GroupLine> {
         let y = self.line.checked_sub(top)?;
         // Keep a complete title and its arrow in view before either input
         // can act. Never match the words "Activity" in the message body.
@@ -2206,14 +2216,25 @@ fn render_transcript(
             }
         }
     }
+    // The palette has no pointer location. Count every visible generated
+    // title, even a clipped neighbor or a thought-only Activity summary.
+    let mut groups = Vec::new();
+    let mut single_group = None;
+    let mut seen = false;
+    for header in outputs.groups {
+        if let Some(line) = header.visible(top, content) {
+            single_group = (!seen && header.has_cards && header.complete).then_some(line);
+            seen = true;
+            if header.has_cards {
+                groups.push(line);
+            }
+        }
+    }
     Some(Viewport {
         resume_follow,
         summary,
-        groups: outputs
-            .groups
-            .into_iter()
-            .filter_map(|header| header.visible(top, content))
-            .collect(),
+        groups,
+        single_group,
         activity_open: outputs.open_group.is_some(),
         regions,
         output,
@@ -2587,11 +2608,13 @@ fn transcript_layout(
                 starts.resize(group.end, line);
                 card_ranges.resize(card_ranges.len() + group.cards, (line, line + 1));
             }
-            if group.cards > 0 && !state.view.hide_tool_details {
+            if !state.view.hide_tool_details {
                 if opened {
                     outputs.open_group = Some((outputs.groups.len(), out.len()));
                 }
                 outputs.groups.push(GroupHeader {
+                    has_cards: group.cards > 0,
+                    complete: Span::raw(summary).width() <= width,
                     entry: index,
                     ordinal,
                     end: group.end,
@@ -3358,7 +3381,10 @@ fn file_columns(width: usize) -> usize {
 }
 
 fn compact_prompt(state: &AppState) -> bool {
-    state.mini_replay.is_some() && !state.has_files() && state.queued().is_none()
+    state.mini_replay.is_some()
+        && !state.has_files()
+        && state.queued().is_none()
+        && state.steer_label().is_none()
 }
 
 // Size the private Mini editor and its painted selection grid together.
@@ -3392,7 +3418,8 @@ fn composer_height(state: &AppState, width: u16) -> u16 {
             .len()
             .div_ceil(file_columns(inner))
     };
-    let queued_rows = state.queued().map_or(0, |queue| queue.len().min(2));
+    let queued_rows = state.queued().map_or(0, |queue| queue.len().min(2))
+        + usize::from(state.steer_label().is_some());
     u16::try_from(visible + 2 + file_rows + queued_rows).unwrap_or(u16::MAX)
 }
 
@@ -3561,6 +3588,29 @@ fn render_composer(
     if inner.height == 0 || inner.width == 0 {
         return None;
     }
+    if let Some((_, count)) = state.steer_label().filter(|_| inner.height > 1) {
+        // Only a complete label is actionable. The instruction itself stays
+        // inside the review. An active draft still owns the editor.
+        let control = if count == 1 {
+            "Pending steer".to_owned()
+        } else {
+            format!("Last pending steer ({count})")
+        };
+        if control.len() <= usize::from(inner.width) {
+            let mut style = Style::new().fg(theme.accent_soft);
+            if let Some(hits) = labels.as_deref_mut() {
+                hits[super::queue::STEER_LABEL] =
+                    Some(Rect::new(inner.x, inner.y, control.len() as u16, 1));
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            frame.render_widget(
+                Span::styled(control, style),
+                Rect::new(inner.x, inner.y, inner.width, 1),
+            );
+            inner.y += 1;
+            inner.height -= 1;
+        }
+    }
     if let (Some(queue), Some(session)) = (state.queued(), state.session_id) {
         let status = if state.followups.running(session) {
             "queued"
@@ -3603,10 +3653,11 @@ fn render_composer(
             let mut highlight = style;
             let number = control.trim_start();
             let padding = control.len() - number.len();
-            if let Some(hits) = labels
-                .as_deref_mut()
-                .filter(|hits| control.len() <= width && (index == 0 || hits[0].is_some()))
-            {
+            if let Some(hits) = labels.as_deref_mut().filter(|hits| {
+                state.queue_label_ready()
+                    && control.len() <= width
+                    && (index == 0 || hits[0].is_some())
+            }) {
                 hits[index] = Some(Rect::new(
                     inner.x + padding as u16,
                     inner.y,
@@ -4503,7 +4554,11 @@ fn footer_with_hint(
         }
         Overlay::Workspaces(menu) if menu.checkout.is_some() => {
             if let Some(form) = &menu.checkout {
-                if form.visible {
+                if form.removal.is_some() {
+                    if form.visible {
+                        add_key_hint(&mut spans, "Ctrl+D", "confirm removal", theme);
+                    }
+                } else if form.visible {
                     add_key_hint(&mut spans, "Enter", "create and open", theme);
                 } else if form.stage.as_ref().is_some_and(|stage| !stage.editing) {
                     add_key_hint(&mut spans, "Enter", "stage", theme);
@@ -4577,6 +4632,9 @@ fn footer_with_hint(
             {
                 add_key_hint(&mut spans, "Ctrl+A", "stage", theme);
                 add_key_hint(&mut spans, "Ctrl+N", "new worktree", theme);
+                if menu.visible_folder.as_ref().is_some_and(|row| !row.current) {
+                    add_key_hint(&mut spans, "Ctrl+D", "review removal", theme);
+                }
             }
             if menu.list == super::workspace::WorkspaceList::Projects {
                 add_key_hint(&mut spans, "Ctrl+F", "chats", theme);

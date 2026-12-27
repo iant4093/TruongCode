@@ -57,6 +57,21 @@ enum Action {
     Closed,
 }
 
+impl TranscriptMotion {
+    fn palette_binding(self) -> Edit {
+        match self {
+            Self::First => Edit::First,
+            Self::Latest => Edit::Latest,
+            Self::PageUp => Edit::PageUp,
+            Self::PageDown => Edit::PageDown,
+            Self::HalfPageUp => Edit::HalfPageUp,
+            Self::HalfPageDown => Edit::HalfPageDown,
+            Self::LineUp => Edit::LineUp,
+            Self::LineDown => Edit::LineDown,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Row {
     action: Action,
@@ -216,7 +231,7 @@ impl Row {
             Action::Native(Builtin::Sessions) => "session.list",
             Action::Native(Builtin::Clear) => "session.new",
             Action::Native(Builtin::Tabs) => "session.tab.list",
-            Action::Native(Builtin::View) => "settings.open",
+            Action::Native(Builtin::View) | Action::Setting(_) => "settings.open",
             Action::Native(Builtin::Reload) => "location.reload",
             Action::Native(Builtin::Parent) => "session.parent",
             Action::Native(Builtin::Child) => "session.child.open",
@@ -231,13 +246,26 @@ impl Row {
             Action::Reopen => "session.tab.reopen",
             Action::Debug("panel") => "app.debug",
             Action::Debug("console") => "app.console",
-            Action::Motion(TranscriptMotion::First) => "session.first",
-            Action::Motion(TranscriptMotion::Latest) => "session.last",
-            Action::Motion(TranscriptMotion::PageUp) => "session.page.up",
-            Action::Motion(TranscriptMotion::PageDown) => "session.page.down",
+            Action::Motion(motion) => motion.palette_binding().id(),
             _ => "",
         };
-        state.key_hint(id, self.key)
+        let hint = state.key_hint(id, self.key);
+        // These four remaps add a shortcut. Their fixed Ctrl+Alt chords
+        // stay available if the extra shortcut is disabled or unreachable.
+        if hint.is_empty()
+            && matches!(
+                self.action,
+                Action::Motion(
+                    TranscriptMotion::HalfPageUp
+                        | TranscriptMotion::HalfPageDown
+                        | TranscriptMotion::LineUp
+                        | TranscriptMotion::LineDown
+                )
+            )
+        {
+            return std::borrow::Cow::Borrowed(self.key);
+        }
+        hint
     }
 
     fn score(&self, query: &str, canonical: &str, state: &AppState) -> Option<i64> {
@@ -286,8 +314,14 @@ impl Row {
                 }
             }
         }
+        if query.starts_with("session.")
+            && matches!(self.action, Action::Motion(motion) if motion.palette_binding().matches_search_id(query))
+        {
+            return Some(9_000);
+        }
         // Palette search terms are not slash commands.
         let aliases: &[&str] = match self.action {
+            Action::Motion(TranscriptMotion::Latest) => &["last message"],
             Action::Transcript(TranscriptCommand::Summary) => &["session.compaction.toggle"],
             Action::Transcript(TranscriptCommand::CollapseGroup) => &["session.group.collapse"],
             Action::Native(Workers) => &["view subagents"],
@@ -358,7 +392,7 @@ impl Row {
             if !state.offers_transcript_command(command) {
                 return Some(match command {
                     TranscriptCommand::Summary => "Reopen the palette from the visible summary.",
-                    TranscriptCommand::CollapseGroup => {
+                    TranscriptCommand::OpenGroup | TranscriptCommand::CollapseGroup => {
                         "Reopen the palette from the visible group."
                     }
                 });
@@ -524,6 +558,7 @@ impl Row {
             Action::RedoTurn(_) => "Review the last undone turn before restoring its chat and file changes.",
             Action::Output => "Page through the visible tool result. Press / to find text.",
             Action::Transcript(TranscriptCommand::Summary) => "Expand or fold the compaction summary on this screen.",
+            Action::Transcript(TranscriptCommand::OpenGroup) => "Show the tool headings in the visible group. Results stay folded.",
             Action::Transcript(TranscriptCommand::CollapseGroup) => "Fold the open tool group at the top of the transcript.",
             Action::StashPrompt => "Keep this prompt and staged files in memory for this workspace.",
             Action::ClearPrompt => "Move the entire draft and staged files to memory. Restore from stashed drafts.",
@@ -990,6 +1025,7 @@ impl AppState {
                 "Toggle compaction summary",
                 "Ctrl+X C",
             ),
+            (TranscriptCommand::OpenGroup, "Open tool group", "Ctrl+X K"),
             (
                 TranscriptCommand::CollapseGroup,
                 "Collapse group",
@@ -1456,8 +1492,8 @@ impl AppState {
             Action::Transcript(TranscriptCommand::Summary) => {
                 return vec![Effect::ToggleVisibleSummary]
             }
-            Action::Transcript(TranscriptCommand::CollapseGroup) => {
-                return vec![Effect::CollapseVisibleGroup]
+            Action::Transcript(TranscriptCommand::OpenGroup | TranscriptCommand::CollapseGroup) => {
+                return vec![Effect::ToggleVisibleGroup]
             }
             Action::Motion(motion) => motion.apply(self),
             Action::Previous | Action::Next => self.adjacent_prompt(row.action == Action::Next),

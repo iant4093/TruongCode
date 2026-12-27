@@ -2447,6 +2447,212 @@ mod pointer {
     }
 
     #[tokio::test]
+    async fn open_group_palette_exposes_only_the_reviewed_headings_without_pointer_or_leader() {
+        let endpoint = MockAnthropic::start().await;
+        for mini in [false, true] {
+            let fixture = TuiFixture::new(&endpoint.base_url);
+            let mut host = test_host(&fixture).await;
+            let size = (96, 26);
+            host.state.mini_replay = mini.then_some(30);
+            host.state.view.mouse_capture = false;
+            host.state.keymap = serde_json::from_str(r#"{"leader":"none"}"#).unwrap();
+            let view = host.state.view;
+            grouped(&host, "read", "reviewed.rs");
+            grouped(&host, "read", "tui-test-key");
+            host.load_session(host.session_id).await;
+            host.state.composer.set_text("draft λ");
+            let cursor = host.state.composer.cursor();
+            let header = paint(&mut host, size, "▸ Explored")[0];
+            assert!(host.state.tool_pointer.is_none());
+            assert!(paint(&mut host, size, "reviewed.rs").is_empty());
+            super::super::palette::search_transcript(&mut host, "open tool group").await;
+            let Overlay::Palette(menu) = &host.state.overlay else {
+                panic!("palette")
+            };
+            let selected = menu.rows.get(menu.selected).expect("open group command");
+            assert_eq!(selected.title, "Open tool group");
+            assert_eq!(selected.shortcut_hint(&host.state), "");
+            key(&mut host, KeyCode::Enter).await;
+            assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+            assert!(host.state.open_activity.is_none());
+            assert_eq!(paint(&mut host, size, "Open tool group").len(), 1);
+            key(&mut host, KeyCode::Enter).await;
+            assert!(host.state.overlay.is_none());
+            assert_eq!(paint(&mut host, size, "▾ Explored"), [header]);
+            assert_eq!(paint(&mut host, size, "reviewed.rs").len(), 1);
+            for hidden in ["HIDDEN_OUTPUT", "tui-test-key"] {
+                assert!(paint(&mut host, size, hidden).is_empty());
+            }
+            assert!(!expanded(&host, 0) && !expanded(&host, 1));
+            assert_eq!(host.state.view, view);
+            assert_eq!(host.state.composer.text(), "draft λ");
+            assert_eq!(host.state.composer.cursor(), cursor);
+            super::super::palette::search_transcript(&mut host, "open tool group").await;
+            assert!(paint(&mut host, size, "Open tool group").is_empty());
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn open_group_palette_requires_one_complete_heading_and_rechecks_its_live_owner() {
+        let provider = MockAnthropic::start().await;
+        for cause in [
+            "two",
+            "thought",
+            "clipped",
+            "unpaired",
+            "worker",
+            "quiet",
+            "owner",
+            "denied",
+            "archived",
+            "new neighbor",
+            "reflowed",
+            "changed",
+            "epoch",
+            "paste",
+            "resize",
+            "synthetic",
+            "repeat",
+        ] {
+            let fixture = TuiFixture::new(&provider.base_url);
+            if cause == "denied" {
+                fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n");
+            }
+            let mut host = test_host(&fixture).await;
+            let size = (if cause == "clipped" { 20 } else { 98 }, 30);
+            if cause == "reflowed" {
+                host.runtime
+                    .repository
+                    .append_message(&Message::text(
+                        host.session_id,
+                        Role::User,
+                        "preamble",
+                        opencode_core::now_millis(),
+                    ))
+                    .unwrap();
+            }
+            grouped(&host, "read", "first.rs");
+            grouped(&host, "read", "second.rs");
+            if matches!(cause, "two" | "thought" | "new neighbor") {
+                append(&host, "separator", "OTHER".into(), true);
+            }
+            if cause == "two" {
+                grouped(&host, "glob", "third.rs");
+                grouped(&host, "list", "fourth.rs");
+            }
+            host.load_session(host.session_id).await;
+            host.state.composer.set_text("preserve");
+            match cause {
+                "unpaired" => {
+                    host.state.paired_outputs.remove(&0);
+                }
+                "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+                "quiet" => {
+                    host.state.mini_replay = Some(30);
+                    host.state.mini_quiet = true;
+                }
+                "thought" => {
+                    host.state
+                        .change_view(crate::tui::display::Setting::Verbosity, true);
+                    host.state.transcript.push(TranscriptEntry::Reasoning {
+                        message_id: Uuid::new_v4(),
+                        text: "HIDDEN_THOUGHT".into(),
+                    });
+                }
+                "new neighbor" => {
+                    host.state
+                        .transcript
+                        .push(TranscriptEntry::User { text: "one".into() });
+                    host.state
+                        .transcript
+                        .push(TranscriptEntry::User { text: "two".into() });
+                }
+                _ => {}
+            }
+            let view = host.state.view;
+            let closed = paint(&mut host, size, "▸ Explored");
+            match cause {
+                "two" => assert_eq!(closed.len(), 2),
+                "thought" => assert_eq!(paint(&mut host, size, "▸ Activity").len(), 2),
+                "clipped" => assert_eq!(closed.len(), 1),
+                _ => {}
+            }
+            super::super::palette::search_transcript(&mut host, "open tool group").await;
+            let Overlay::Palette(menu) = &host.state.overlay else {
+                panic!("palette")
+            };
+            let offered = menu.rows.iter().any(|row| row.title == "Open tool group");
+            if matches!(
+                cause,
+                "two" | "thought" | "clipped" | "unpaired" | "worker" | "quiet"
+            ) {
+                assert!(!offered, "{cause}");
+                continue;
+            }
+            assert!(offered, "{cause}");
+            assert_eq!(
+                paint(&mut host, size, "Open tool group").len(),
+                1,
+                "{cause}"
+            );
+            match cause {
+                "owner" => host.checkout_owner = Arc::new(()),
+                "archived" => host
+                    .runtime
+                    .repository
+                    .set_session_archived(host.session_id, true)
+                    .unwrap(),
+                "epoch" => host.state.transcript_epoch += 1,
+                "new neighbor" => {
+                    // A second title appears without changing the original pair.
+                    host.state.transcript[3] = host.state.transcript[0].clone();
+                    host.state.transcript[4] = host.state.transcript[1].clone();
+                    paint(&mut host, size, "Open tool group");
+                }
+                "reflowed" => {
+                    host.state.transcript[0] = TranscriptEntry::User {
+                        text: "new\npreamble".into(),
+                    };
+                    paint(&mut host, size, "Open tool group");
+                }
+                "changed" => {
+                    let TranscriptEntry::Tool(card) = &mut host.state.transcript[0] else {
+                        panic!("card")
+                    };
+                    card.argument_label = "changed".into();
+                }
+                "paste" => {
+                    host.handle_terminal_event(Event::Paste(" ".into())).await;
+                }
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(97, 30)).await;
+                }
+                _ => {}
+            }
+            match cause {
+                "synthetic" => host_key_plain(&mut host, KeyCode::Enter).await,
+                "repeat" => {
+                    let mut enter = KeyEvent::from(KeyCode::Enter);
+                    enter.kind = crossterm::event::KeyEventKind::Repeat;
+                    host.handle_terminal_event(Event::Key(enter)).await;
+                }
+                _ => key(&mut host, KeyCode::Enter).await,
+            }
+            assert!(host.state.open_activity.is_none(), "{cause}");
+            assert!(!expanded(&host, 0) && !expanded(&host, 1));
+            assert_eq!(host.state.view, view);
+            assert_eq!(host.state.composer.text(), "preserve");
+            for marker in ["first.rs", "HIDDEN_OUTPUT"] {
+                assert!(paint(&mut host, size, marker).is_empty(), "{cause}");
+            }
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
     async fn grouped_tool_disclosure_opens_only_the_requested_headers_and_can_close_by_keyboard() {
         let endpoint = MockAnthropic::start().await;
         for mini in [false, true] {

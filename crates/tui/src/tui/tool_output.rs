@@ -279,6 +279,7 @@ impl Summary {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TranscriptCommand {
     Summary,
+    OpenGroup,
     CollapseGroup,
 }
 
@@ -321,6 +322,7 @@ impl PaletteTranscript {
         state: &AppState,
         screen: Size,
         summary: Option<(usize, bool)>,
+        single_group: Option<GroupLine>,
     ) -> Option<Box<Self>> {
         if !state.overlay.is_none() || !Self::eligible(state) {
             return None;
@@ -329,7 +331,11 @@ impl PaletteTranscript {
         let group = state
             .activity_target
             .as_deref()
-            .filter(|target| target.screen == screen && target.can_collapse(state))
+            .filter(|target| {
+                target.screen == screen
+                    && (target.opened || single_group == Some(target.line))
+                    && target.palette_ready(state)
+            })
             .cloned();
         if summary.is_none() && group.is_none() {
             return None;
@@ -343,6 +349,23 @@ impl PaletteTranscript {
         }))
     }
 
+    pub(super) fn review(
+        &mut self,
+        command: Option<TranscriptCommand>,
+        single_group: Option<GroupLine>,
+    ) {
+        // A changed viewport may withdraw a candidate but never supply
+        // one the user didn't see before invoking the palette.
+        if self
+            .group
+            .as_ref()
+            .is_some_and(|group| !group.opened && single_group != Some(group.line))
+        {
+            self.group = None;
+        }
+        self.reviewed = command;
+    }
+
     pub(super) fn current(&self, state: &AppState) -> bool {
         Self::eligible(state)
             && self.summary.as_ref().is_none_or(|source| {
@@ -351,13 +374,16 @@ impl PaletteTranscript {
             && self
                 .group
                 .as_ref()
-                .is_none_or(|group| group.can_collapse(state))
+                .is_none_or(|group| group.palette_ready(state))
     }
 
     pub(super) fn offers(&self, command: TranscriptCommand, state: &AppState) -> bool {
         let present = match command {
             TranscriptCommand::Summary => self.summary.is_some(),
-            TranscriptCommand::CollapseGroup => self.group.is_some(),
+            TranscriptCommand::OpenGroup => self.group.as_ref().is_some_and(|group| !group.opened),
+            TranscriptCommand::CollapseGroup => {
+                self.group.as_ref().is_some_and(|group| group.opened)
+            }
         };
         present && self.current(state)
     }
@@ -369,8 +395,13 @@ impl PaletteTranscript {
             && self.offers(command, state)
     }
 
-    pub(super) fn collapse(self, state: &AppState, owner: &Arc<()>) -> Option<ActivityTarget> {
-        if !self.approved(TranscriptCommand::CollapseGroup, state, owner) {
+    pub(super) fn take_group(self, state: &AppState, owner: &Arc<()>) -> Option<ActivityTarget> {
+        let command = if self.group.as_ref()?.opened {
+            TranscriptCommand::CollapseGroup
+        } else {
+            TranscriptCommand::OpenGroup
+        };
+        if !self.approved(command, state, owner) {
             return None;
         }
         self.group
@@ -506,22 +537,26 @@ impl ActivityTarget {
         state.overlay.is_none() && self.unchanged(state)
     }
 
-    fn can_collapse(&self, state: &AppState) -> bool {
+    fn palette_ready(&self, state: &AppState) -> bool {
+        if state.transcript_width != usize::from(self.line.content.width)
+            || state.viewport_rows != usize::from(self.line.content.height)
+            || !self.unchanged(state)
+        {
+            return false;
+        }
+        let Some(open) = &state.open_activity else {
+            return !self.opened;
+        };
         self.opened
             && self.line.cells.y == self.line.content.y
-            && state.transcript_width == usize::from(self.line.content.width)
-            && state.viewport_rows == usize::from(self.line.content.height)
-            && self.unchanged(state)
-            && state.open_activity.as_ref().is_some_and(|open| {
-                open.covers(
-                    state,
-                    self.screen,
-                    self.line.content,
-                    self.line.entry,
-                    self.line.ordinal,
-                    self.line.end,
-                )
-            })
+            && open.covers(
+                state,
+                self.screen,
+                self.line.content,
+                self.line.entry,
+                self.line.ordinal,
+                self.line.end,
+            )
     }
 
     fn unchanged(&self, state: &AppState) -> bool {

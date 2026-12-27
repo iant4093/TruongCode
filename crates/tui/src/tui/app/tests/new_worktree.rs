@@ -644,3 +644,149 @@ async fn staged_worktree_never_replaces_a_broken_model_preference_or_sends_the_d
     host.runtime.shutdown().await;
     provider.shutdown();
 }
+
+async fn removal_checkout(f: &TuiFixture) -> (Host, PathBuf) {
+    init(f, &f.read_workspace_file("opencode.toml"));
+    let host = test_host(f).await;
+    let removal = crate::worktrees::review_worktree_create(
+        &host.runtime.workspace_root,
+        &f.paths.data_dir,
+        "temporary-branch",
+    )
+    .unwrap();
+    let path = PathBuf::from(removal.destination());
+    removal.create(|| true).unwrap();
+    assert!(path
+        .canonicalize()
+        .unwrap()
+        .starts_with(f._root.path().canonicalize().unwrap()));
+    (host, path)
+}
+
+async fn choose_removal(host: &mut Host, path: &std::path::Path) {
+    submit_draft(host, "/worktrees").await;
+    if menu(host).selection().unwrap().current {
+        host_key_plain(host, KeyCode::Down).await;
+    }
+    assert_eq!(menu(host).selection().unwrap().target.path, path);
+    // No key between a row change and the next paint can reserve a checkout.
+    host_key(host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert!(menu(host).checkout.is_none());
+    let frame = fork_picker::draw(host, 148, 40);
+    assert!(
+        frame.contains("temporary-branch") && frame.contains("Ctrl+D"),
+        "{frame}"
+    );
+    host_key(host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+}
+
+#[tokio::test]
+async fn picker_removes_only_a_freshly_reviewed_managed_worktree_and_keeps_the_branch() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, path) = removal_checkout(&f).await;
+    let source = host.session_id;
+    let head = git(&f, &["rev-parse", "HEAD"]);
+    choose_removal(&mut host, &path).await;
+    host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert!(path.exists());
+    let review = fork_picker::draw(&mut host, 148, 40);
+    assert!(
+        review.contains("again to confirm")
+            && review.contains("cannot be undone")
+            && review.contains(&head),
+        "{review}"
+    );
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert!(menu(&host).selection().unwrap().current && menu(&host).checkout.is_none());
+    host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert!(path.exists());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    choose_removal(&mut host, &path).await;
+    let small = fork_picker::draw(&mut host, 36, 12);
+    assert!(!small.contains("again to confirm"));
+    host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert!(path.exists());
+    let review = fork_picker::draw(&mut host, 148, 40);
+    assert!(
+        review.contains("truongcode/temporary-branch") && review.contains("again to confirm"),
+        "{review}"
+    );
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(path.exists());
+    host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert!(!path.exists(), "{}", rendered_screen(&host.state));
+    assert_eq!(git(&f, &["rev-parse", "truongcode/temporary-branch"]), head);
+    assert_eq!(f.read_workspace_file("tracked.txt"), "committed");
+    assert_eq!(host.session_id, source);
+    assert!(host.state.composer.is_empty() && provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn picker_dirty_review_names_only_allowed_changes_and_never_accepts_force() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, path) = removal_checkout(&f).await;
+    std::fs::write(
+        path.join("opencode.toml"),
+        "[permissions.read]\n'protected.txt'='deny'\n",
+    )
+    .unwrap();
+    std::fs::write(path.join("protected.txt"), "body-not-for-display").unwrap();
+    std::fs::write(path.join("old.txt"), "body-not-for-display").unwrap();
+    std::fs::write(path.join(".env"), "body-not-for-display").unwrap();
+    std::fs::write(path.join("tracked.txt"), "changed").unwrap();
+    choose_removal(&mut host, &path).await;
+    let view = fork_picker::draw(&mut host, 148, 40);
+    assert!(
+        view.contains("Local changes") && view.contains("old.txt") && view.contains("tracked.txt"),
+        "{view}"
+    );
+    for hidden in [
+        "body-not-for-display",
+        "protected.txt",
+        ".env",
+        "again to confirm",
+    ] {
+        assert!(!view.contains(hidden), "{hidden}: {view}");
+    }
+    for modifiers in [KeyModifiers::NONE, KeyModifiers::CONTROL] {
+        host_key(&mut host, KeyCode::Char('d'), modifiers).await;
+        assert_eq!(
+            std::fs::read_to_string(path.join("tracked.txt")).unwrap(),
+            "changed"
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn picker_removal_rechecks_dirty_policy_owner_and_paste_after_review() {
+    for new in ["dirty", "policy", "renamed", "paste"] {
+        let provider = MockAnthropic::start().await;
+        let f = TuiFixture::new(&provider.base_url);
+        let (mut host, path) = removal_checkout(&f).await;
+        choose_removal(&mut host, &path).await;
+        let view = fork_picker::draw(&mut host, 148, 40);
+        assert!(view.contains("again to confirm"), "{view}");
+        match new {
+            "dirty" => std::fs::write(path.join("keep.txt"), "save").unwrap(),
+            "policy" => f.write_global_config("[permissions]\nedit='deny'\n"),
+            "renamed" => host.rename_session(host.session_id, "New owner revision".to_owned()),
+            _ => host.state.handle_paste("d"),
+        }
+        host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+        assert!(path.join(".git").is_file(), "{new}");
+        assert_eq!(
+            std::fs::read_to_string(path.join("tracked.txt")).unwrap(),
+            "committed"
+        );
+        assert!(provider.turn_requests().is_empty());
+        host.runtime.shutdown().await;
+        provider.shutdown();
+    }
+}

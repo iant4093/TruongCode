@@ -861,6 +861,73 @@ it('changes a whole activity preset in one edit and persists a custom preference
   expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Keep this local text');
 });
 
+it.each(['accept', 'scroll', 'session', 'blur', 'permission'])('rechecks the exact pinned activity on Commands (%s)', async mode => {
+  displayed = snapshot({
+    messages: [
+      userMessage(MESSAGE_ID, 'Check two files', NOW),
+      assistantMessage(MESSAGE_ID_2, [
+        toolCallPart('a', 'read', { path: 'a' }), toolCallPart('b', 'read', { path: 'b' }),
+      ], NOW + 1),
+      toolMessage('dddddddd-dddd-4ddd-8ddd-dddddddddddd', [
+        toolResultPart('a', 'read', 'private output'), toolResultPart('b', 'read', 'another output'),
+      ], NOW + 2),
+    ],
+  });
+  await act(async () => root.render(createElement(App)));
+  await click('.tool-summary-toggle');
+  const scroll = get('.workbench-scroll');
+  scroll.getBoundingClientRect = () => new DOMRect(0, 60, 400, 240);
+  get('.tool-timeline').getBoundingClientRect = () => new DOMRect(0, -120, 400, 500);
+  const row = get('.tool-summary-row');
+  row.style.position = 'sticky';
+  row.getBoundingClientRect = () => new DOMRect(0, get('.tool-steps') ? 60 : -120, 400, 32);
+  const button = get('.tool-summary-toggle');
+  button.getBoundingClientRect = () => new DOMRect(0, 61, 120, 30);
+  scroll.scrollTop = 250;
+  await key('k', { ctrlKey: true, shiftKey: true, code: 'KeyK' });
+  await type('.palette-search-input', 'session.group.collapse');
+  const command = get('.palette-command-row[aria-label="Collapse group"]');
+  expect(command.getAttribute('aria-selected')).toBe('true');
+  expect(get('.palette-panel').textContent).not.toContain('private output');
+  const field = get('.palette-search-input');
+  if (mode === 'scroll') {
+    await act(async () => {
+      scroll.scrollTop = 130;
+      scroll.dispatchEvent(new Event('scroll'));
+      scroll.scrollTop = 250;
+      scroll.dispatchEvent(new Event('scroll'));
+    });
+  } else if (mode === 'session') {
+    // Even if the final session metadata matches again before the next render.
+    await act(async () => {
+      for (const updated_at of [NOW, displayed.session!.updated_at]) {
+        bridge.agent?.({ payload: { type: 'session_updated', session_id: SESSION_ID, updated_at } });
+      }
+    });
+  } else if (mode === 'blur') {
+    await act(async () => { window.dispatchEvent(new Event('blur')); });
+  } else if (mode === 'permission') {
+    await act(async () => bridge.agent?.({ payload: { type: 'permission_requested', request: {
+      id: 'approval', session_id: SESSION_ID, action: 'read', target: 'scope',
+    } } }));
+  }
+  await key('Enter', { code: 'Enter' }, field);
+  if (mode === 'accept') {
+    expect(get('.palette-panel')).toBeNull();
+    expect(button.getAttribute('aria-expanded')).toBe('false');
+    expect(get('.tool-steps')).toBeNull();
+    expect(scroll.scrollTop).toBe(70);
+  } else {
+    await act(async () => command.click());
+    if (mode !== 'permission') {
+      expect(command.getAttribute('aria-disabled')).toBe('true');
+      expect(get('.palette-panel')).not.toBeNull();
+    }
+    expect(button.getAttribute('aria-expanded')).toBe('true');
+  }
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('send_prompt');
+});
+
 async function readerTabs(rememberTranscriptPosition = false, activity?: 'compact' | 'expanded') {
   const chats = [session(), session({ id: SESSION_ID_2, title: 'Other chat' })];
   const detail = (index: number) => {

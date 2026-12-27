@@ -1,5 +1,6 @@
 //! Local Git checkout review. The host owns the operation, while this
 //! form stays separate from both the prompt and the worktree filter.
+pub(super) mod remove;
 mod stage;
 use super::{
     state::{AppState, Effect, NoticeKind, Overlay},
@@ -31,6 +32,7 @@ impl Eq for Review {}
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Form {
     pub(super) name: String,
+    pub(super) removal: Option<Box<remove::Prompt>>,
     pub(super) stage: Option<Stage>,
     pub(super) review: Option<Arc<Review>>,
     pub(super) visible: bool,
@@ -50,6 +52,12 @@ impl Form {
 
     pub(super) fn append(&mut self, text: &str) {
         self.disarm();
+        if let Some(removal) = self.removal.as_mut() {
+            removal.review = None;
+            removal.examples.clear();
+            self.error = Some("Paste cancelled removal. Press Esc to return.");
+            return;
+        }
         if self.stage.as_ref().is_some_and(|stage| stage.editing) {
             if self.review.take().is_some() {
                 self.error = Some("Paste cancelled the review. Check the draft before continuing.");
@@ -181,6 +189,9 @@ impl AppState {
             self.close_overlay();
             self.push_notice(NoticeKind::Warning, BLOCKED);
             return Vec::new();
+        }
+        if form.removal.is_some() {
+            return self.removal_key(key);
         }
         if form.stage_key(key) {
             self.suppress_repeat = press && key.code == KeyCode::Enter;

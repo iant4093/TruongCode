@@ -824,6 +824,16 @@ pub fn review_worktree_move(
 }
 
 impl ReviewedWorktreeMove {
+    // A change preview belongs to a single pinned, explicitly chosen
+    // checkout. The caller also applies both workspaces' path policies.
+    pub(crate) fn change_examples(&self) -> Result<Vec<String>, WorktreeError> {
+        self.recheck()?;
+        let names =
+            removal::change_examples(Path::new(self.repo_root()), Path::new(self.destination()))?;
+        self.recheck()?;
+        Ok(names)
+    }
+
     pub fn repo_root(&self) -> &str {
         &self.scope.main
     }

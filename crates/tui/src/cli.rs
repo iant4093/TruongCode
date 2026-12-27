@@ -1214,31 +1214,25 @@ async fn run_command(
     }
     *stage = RunStage::Output;
     let output = final_output::RunOutput::load(&args)?;
-    let explicit_text_count = args.context_files.len();
-    args.files.retain(|path| {
-        if attachments::media_type(path).is_some() {
-            true
-        } else {
-            args.context_files.push(path.clone());
-            false
-        }
-    });
+    // Keep the original --file order for diagnostics, even though text
+    // is added to the prompt before the separately validated media parts.
+    let has_context = !args.context_files.is_empty()
+        || !args.references.is_empty()
+        || args
+            .files
+            .iter()
+            .any(|path| attachments::media_type(path).is_none());
     let mut context_bytes = 0;
-    if args.stdin || !args.context_files.is_empty() || !args.references.is_empty() {
+    if args.stdin || has_context {
         let mut text = (!args.prompt.is_empty()).then(|| args.prompt.join(" "));
         if args.stdin {
             *stage = RunStage::Input;
             text = Some(stdin::read_prompt(text)?);
         }
-        if !args.context_files.is_empty() || !args.references.is_empty() {
+        if has_context {
             *stage = RunStage::Attachments;
-            let (with_context, bytes) = context::append(
-                text,
-                &args.context_files,
-                explicit_text_count,
-                args.files.len(),
-                &args.references,
-            )?;
+            let (with_context, bytes) =
+                context::append(text, &args.context_files, &args.files, &args.references)?;
             context_bytes = bytes;
             text = Some(with_context);
         }
@@ -1346,9 +1340,9 @@ async fn run_command(
             None => loaded.resolve_mode_model(mode)?,
         };
     }
-    if let Some(requested) = args.agent.as_deref() {
+    let explicit_agent = if let Some(requested) = args.agent.as_deref() {
         *stage = RunStage::Agent;
-        primary_agent(loaded.custom_agents.values(), requested)?;
+        let selected = primary_agent(loaded.custom_agents.values(), requested)?;
         if !args.ephemeral && log_level.is_some() {
             logging::init(log_level);
         }
@@ -1357,9 +1351,35 @@ async fn run_command(
                 SqliteRepository::open_existing(runtime::database_path(&loaded.paths))?;
         }
         *stage = RunStage::Model;
-    }
-    if implicit_log {
+        selected
+    } else {
+        None
+    };
+    let check_route = args.fast || !attachments.is_empty();
+    if implicit_log && !check_route {
         logging::init(None);
+    }
+    let prepared = runtime::PreparedRuntime::new(options, loaded)?;
+    if check_route {
+        // Resolve credentials and custom model fallbacks once. An impossible
+        // request must not start MCP, snapshots, or a new local history.
+        *stage = RunStage::Agent;
+        let candidate = match (args.agent.as_ref(), existing.as_ref()) {
+            (None, Some(source)) => prepared.session_agent(source.id)?,
+            _ => explicit_agent,
+        };
+        validate_run_route(
+            &prepared.primary_models(),
+            candidate.as_deref(),
+            &args,
+            model_note.is_some(),
+            &attachments,
+            stage,
+        )?;
+        *stage = RunStage::Model;
+        if implicit_log {
+            logging::init(None);
+        }
     }
     if args.ephemeral {
         let _ = writeln!(
@@ -1367,7 +1387,7 @@ async fn run_command(
             "Temporary run. No saved chat, usage stats or undo. Edits, tool actions, provider charges and requested output files still apply."
         );
     }
-    let mut runtime = Runtime::build_loaded(options, loaded).await?;
+    let mut runtime = Runtime::build_prepared(prepared).await?;
 
     let result = Box::pin(run_with_runtime(
         &mut runtime,
@@ -1564,6 +1584,36 @@ impl LaunchNotice {
     }
 }
 
+/// Keep the final capability check and the subsequent launch bound to
+/// the same primary selection. An explicit Build overrides a saved agent.
+struct SessionSelection {
+    existing: Option<SessionRecord>,
+    explicit_agent: Option<Option<String>>,
+    stored: Option<String>,
+}
+
+fn read_session_selection(
+    runtime: &Runtime,
+    existing: Option<SessionRecord>,
+    requested_agent: Option<&str>,
+) -> Result<SessionSelection, CliError> {
+    // Validate `--agent` before any session mutation: an invalid name must
+    // never clear or rewrite the persisted sidecar.
+    let explicit_agent: Option<Option<String>> = match requested_agent {
+        Some(requested) => Some(resolve_requested_agent(runtime, requested)?),
+        None => None,
+    };
+    let stored = match &existing {
+        Some(session) => runtime.repository.get_session_agent(session.id)?,
+        None => None,
+    };
+    Ok(SessionSelection {
+        existing,
+        explicit_agent,
+        stored,
+    })
+}
+
 /// Apply the same agent selection and session changes in both CLI modes.
 /// A new session is left to the caller so its event subscriber is ready.
 fn select_session(
@@ -1573,18 +1623,27 @@ fn select_session(
     requested_agent: Option<&str>,
     fork: bool,
     title: Option<&str>,
+    report: impl FnMut(LaunchNotice),
+) -> Result<(Option<SessionRecord>, Option<String>), CliError> {
+    let selection = read_session_selection(runtime, existing, requested_agent)?;
+    apply_session_selection(runtime, selection, mode, fork, title, report)
+}
+
+fn apply_session_selection(
+    runtime: &Runtime,
+    selection: SessionSelection,
+    mode: AgentMode,
+    fork: bool,
+    title: Option<&str>,
     mut report: impl FnMut(LaunchNotice),
 ) -> Result<(Option<SessionRecord>, Option<String>), CliError> {
-    // Validate `--agent` before any session mutation: an invalid name must
-    // never clear or rewrite the persisted sidecar.
-    let explicit_agent: Option<Option<String>> = match requested_agent {
-        Some(requested) => Some(resolve_requested_agent(runtime, requested)?),
-        None => None,
-    };
-
+    let SessionSelection {
+        existing,
+        explicit_agent,
+        stored,
+    } = selection;
     let (existing, agent) = match existing {
         Some(mut session) => {
-            let stored = runtime.repository.get_session_agent(session.id)?;
             let agent = match &explicit_agent {
                 Some(selected) => selected.clone(),
                 None => match &stored {
@@ -1650,6 +1709,46 @@ fn select_session(
     Ok((existing, agent))
 }
 
+fn validate_run_route<'a>(
+    models: &runtime::PrimaryModels<'a>,
+    candidate: Option<&str>,
+    args: &RunArgs,
+    fallback: bool,
+    attachments: &[UserAttachment],
+    stage: &mut RunStage,
+) -> Result<&'a ModelSpec, CliError> {
+    let name = candidate.unwrap_or("build");
+    let model = models.effective_model_for_agent(name);
+    if !attachments.is_empty() {
+        *stage = RunStage::Attachments;
+        if attachments
+            .iter()
+            .any(|file| matches!(file, UserAttachment::Recording(_)))
+            && (fallback
+                || models
+                    .exact_primary_model(name)
+                    .is_none_or(|selected| selected.id != model.id)
+                || args.model.is_some() && model.id != models.selected.id)
+        {
+            return Err(CliError::Message("Recording input requires the selected agent and model. Resolve model overrides or fallback first.".into()));
+        }
+        opencode_core::agent::validate_model_attachments(model, attachments)
+            .map_err(|error| CliError::Message(error.to_string()))?;
+    }
+    if args.fast {
+        *stage = RunStage::Model;
+        let effective = models.exact_primary_model(name)
+            .ok_or_else(|| CliError::Message("Fast mode requires the original agent and its model. Select --agent build or restore the missing configuration.".into()))?;
+        if fallback || (args.model.is_some() && effective.id != models.selected.id) {
+            return Err(CliError::Message("Fast mode requires the selected model. Resolve the model override or fallback first.".into()));
+        }
+        if !models.supports_fast_model(effective) {
+            return Err(CliError::Message("Fast mode is unavailable on this model and provider. Omit --fast to use the default tier.".into()));
+        }
+    }
+    Ok(model)
+}
+
 /// Apply `--agent` / model / mode handling for the run, print non-fatal
 /// warnings, then drive one turn through [`execute_run`].
 async fn run_with_runtime(
@@ -1671,60 +1770,38 @@ async fn run_with_runtime(
         eprintln!("warning: {note}");
     }
 
+    *setup.stage = RunStage::Agent;
+    let selection = read_session_selection(runtime, existing, args.agent.as_deref())?;
     if args.fast || !attachments.is_empty() {
-        *setup.stage = RunStage::Agent;
-        // Resolve exactly the same agent as select_session before changing
-        // the session sidecar, creating a fork or falling back to a model.
-        let candidate = match (args.agent.as_deref(), existing.as_ref()) {
-            (Some(requested), _) => resolve_requested_agent(runtime, requested)?,
-            (None, Some(source)) => runtime.repository.get_session_agent(source.id)?,
-            _ => None,
-        };
-        let name = candidate.as_deref().unwrap_or("build");
-        if !attachments.is_empty() {
-            *setup.stage = RunStage::Attachments;
-            let model = runtime.effective_model_for_agent(name);
-            if attachments
+        let candidate = selection
+            .explicit_agent
+            .as_ref()
+            .unwrap_or(&selection.stored);
+        // A saved primary can change while project services start. Recheck
+        // the live selection before changing history or issuing a paid request.
+        let model = validate_run_route(
+            &runtime.primary_models(),
+            candidate.as_deref(),
+            args,
+            model_note.is_some(),
+            attachments,
+            setup.stage,
+        )?;
+        if model.input_media.as_ref().and_then(|rules| rules.pdf)
+            == Some(opencode_core::PdfInput::Gateway)
+            && attachments
                 .iter()
-                .any(|file| matches!(file, UserAttachment::Recording(_)))
-                && (model_note.is_some()
-                    || runtime
-                        .exact_primary_model(name)
-                        .is_none_or(|selected| selected.id != model.id)
-                    || args.model.is_some() && model.id != runtime.model.id)
-            {
-                return Err(CliError::Message("Recording input requires the selected agent and model. Resolve model overrides or fallback first.".into()));
-            }
-            opencode_core::agent::validate_model_attachments(&model, attachments)
-                .map_err(|error| CliError::Message(error.to_string()))?;
-            if model.input_media.as_ref().and_then(|rules| rules.pdf)
-                == Some(opencode_core::PdfInput::Gateway)
-                && attachments
-                    .iter()
-                    .any(|file| matches!(file, UserAttachment::Document(_)))
-            {
-                eprintln!("warning: the gateway may charge for PDF parsing on each request.");
-            }
-        }
-        if args.fast {
-            *setup.stage = RunStage::Model;
-            let effective = runtime.exact_primary_model(name)
-            .ok_or_else(|| CliError::Message("Fast mode requires the original agent and its model. Select --agent build or restore the missing configuration.".into()))?;
-            if model_note.is_some() || (args.model.is_some() && effective.id != runtime.model.id) {
-                return Err(CliError::Message("Fast mode requires the selected model. Resolve the model override or fallback first.".into()));
-            }
-            if !runtime.supports_fast_model(effective) {
-                return Err(CliError::Message("Fast mode is unavailable on this model and provider. Omit --fast to use the default tier.".into()));
-            }
+                .any(|file| matches!(file, UserAttachment::Document(_)))
+        {
+            eprintln!("warning: the gateway may charge for PDF parsing on each request.");
         }
     }
 
     *setup.stage = RunStage::Agent;
-    let (existing, agent) = select_session(
+    let (existing, agent) = apply_session_selection(
         runtime,
-        existing,
+        selection,
         mode,
-        args.agent.as_deref(),
         args.fork,
         args.title.as_deref(),
         LaunchNotice::stderr,

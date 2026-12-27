@@ -404,6 +404,7 @@ use background_pointer::BackgroundPointer;
 // painted. No draft or prompt text is retained by a pointer.
 struct QueuePointer {
     labels: super::queue::Labels,
+    steer: Option<(Uuid, usize)>,
     screen: ratatui::layout::Size,
     tab: super::tabs::Identity,
     owner: std::sync::Weak<()>,
@@ -430,7 +431,8 @@ impl QueuePointer {
             && self.epoch == state.transcript_epoch
             && self.revision == state.followups.revision()
             && self.labels == state.queue_labels
-            && state.queue_label_ready()
+            && self.steer == state.steer_label()
+            && state.dock_ready()
             && state.workspace_root == host.runtime.workspace_root
             && host.active_clipboard.is_none()
             && host.terminal_action.is_none()
@@ -443,7 +445,7 @@ impl Host {
     fn paint_queue_labels(&mut self, screen: ratatui::layout::Size) {
         let prior = self.queue_pointer.take();
         let labels = self.state.queue_labels;
-        if labels[0].is_none() {
+        if labels.iter().all(Option::is_none) {
             return;
         }
         if let Some(pointer) = prior.filter(|p| p.screen == screen && p.current(self)) {
@@ -455,6 +457,7 @@ impl Host {
         };
         let pointer = QueuePointer {
             labels,
+            steer: self.state.steer_label(),
             screen,
             tab: tab.identity(),
             owner: Arc::downgrade(&self.checkout_owner),
@@ -509,6 +512,23 @@ impl Host {
         if mouse.kind == Down(Left) {
             target.pressed = Some(point);
             self.queue_pointer = Some(target);
+            Some(Vec::new())
+        } else if index == super::queue::STEER_LABEL {
+            let (receipt, _) = target.steer?;
+            // A pointer may select a pending receipt. It cannot withdraw
+            // one. That still requires a fresh page and a real key event.
+            if let Some(menu) = self
+                .fresh_pending_steers()
+                .and_then(|menu| menu.at_receipt(receipt))
+            {
+                self.state.overlay = Overlay::PendingSteers(Box::new(menu));
+                self.state.suppress_repeat = true;
+            } else {
+                self.state.push_notice(
+                    NoticeKind::Warning,
+                    "Cannot verify this pending steer. No instruction was withdrawn.",
+                );
+            }
             Some(Vec::new())
         } else {
             Some(self.state.inspect_clicked_prompt(index))
@@ -2489,16 +2509,16 @@ impl Host {
         }
     }
 
-    fn collapse_visible_group(&mut self) {
+    fn toggle_visible_group(&mut self) {
         let Some(group) = self
             .state
             .transcript_palette
             .take()
-            .and_then(|target| target.collapse(&self.state, &self.checkout_owner))
+            .and_then(|target| target.take_group(&self.state, &self.checkout_owner))
         else {
             return;
         };
-        // A modal clears pointer targets. Restore only the verified, open
+        // A modal clears pointer targets. Restore only the reviewed
         // heading and use the ordinary host ownership and toggle checks.
         self.state.activity_target = Some(Box::new(group.clone()));
         self.toggle_activity(group);
@@ -3343,7 +3363,7 @@ impl Host {
                         Effect::ReviewInterruption(session) if direct_key => {
                             self.review_interruption(session);
                         }
-                        Effect::ToggleVisibleSummary | Effect::CollapseVisibleGroup
+                        Effect::ToggleVisibleSummary | Effect::ToggleVisibleGroup
                             if palette
                                 && local
                                 && !selected
@@ -3352,8 +3372,8 @@ impl Host {
                                 && key.code == crossterm::event::KeyCode::Enter
                                 && key.modifiers.is_empty() =>
                         {
-                            if matches!(effect, Effect::CollapseVisibleGroup) {
-                                self.collapse_visible_group()
+                            if matches!(effect, Effect::ToggleVisibleGroup) {
+                                self.toggle_visible_group()
                             } else {
                                 self.toggle_visible_summary()
                             }
@@ -4157,7 +4177,7 @@ impl Host {
             // Only handle_terminal_event carries proof of a physical key.
             Effect::AsideAnswer(_)
             | Effect::ToggleVisibleSummary
-            | Effect::CollapseVisibleGroup
+            | Effect::ToggleVisibleGroup
             | Effect::CopyDirectory(_)
             | Effect::ReviewAttachment(_)
             | Effect::PendingSteer(_)

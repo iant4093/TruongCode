@@ -70,7 +70,7 @@ fn policy_current(paths: &ConfigPaths, rules: &Rules) -> bool {
     })
 }
 
-struct Access {
+pub(super) struct Access {
     paths: ConfigPaths,
     anchor: (PathBuf, DirectoryId),
     events: EventBus,
@@ -198,8 +198,51 @@ impl Access {
             .all(|policy| policy.allows(root, relative))
     }
 
-    fn current(&self) -> bool {
+    pub(super) fn current(&self) -> bool {
         policy_current(&self.paths, &self.rules)
+    }
+
+    // A rejected removal may name examples of changes. Enforce the same
+    // two-sided filters as a project inspection, including the selected
+    // checkout's own read and glob rules. Never start another runtime.
+    pub(super) fn for_removal(host: &Host, target: &WorkspaceTarget, name: &str) -> Option<Self> {
+        let source = host.git_owner()?;
+        let owner = Owner {
+            anchor: source.clone(),
+            source,
+            epoch: host.state.transcript_epoch,
+            agent: None,
+            directory: host.workspaces.current?,
+        };
+        let root = &target.path;
+        let main = Path::new(target.repository.as_ref()?);
+        let mut access = Self::new(host, &owner)?;
+        access.check_root(main)?;
+        access.check_root(root)?;
+        let destination = normalize_path(root);
+        for policy in access.active.iter().chain(access.destinations.values()) {
+            let denied = |action, value: &str| policy.requester.is_explicitly_denied(action, value);
+            if denied(Action::Edit, &destination)
+                || denied(Action::Edit, &format!(".git/worktrees/{name}"))
+                || denied(Action::Read, &format!(".git/worktrees/{name}"))
+                || [
+                    "git status",
+                    "git worktree remove",
+                    "git ls-files",
+                    &format!("git worktree remove {name}"),
+                    &format!("git worktree remove -- {destination}"),
+                ]
+                .iter()
+                .any(|cmd| denied(Action::Shell, cmd))
+            {
+                return None;
+            }
+        }
+        access.current().then_some(access)
+    }
+
+    pub(super) fn show_change(&mut self, root: &Path, name: &str) -> bool {
+        git_path(name, &self.protected, &self.redactor) && self.allows(root, name) && self.current()
     }
 }
 

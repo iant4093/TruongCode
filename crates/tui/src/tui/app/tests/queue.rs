@@ -1843,7 +1843,7 @@ async fn direct_steer_turn_finalizes_only_after_the_same_job_result_and_keeps_in
 mod pending_steers {
     use super::*;
 
-    async fn held_turn() -> (
+    pub(super) async fn held_turn() -> (
         TuiFixture,
         Box<Host>,
         MockAnthropic,
@@ -1876,7 +1876,7 @@ mod pending_steers {
     async fn press(host: &mut Host, key: KeyEvent) {
         host.handle_terminal_event(Event::Key(key)).await;
     }
-    async fn direct(host: &mut Host, text: &str) {
+    pub(super) async fn direct(host: &mut Host, text: &str) {
         host.state.composer.set_text(text);
         press(host, ctrl('s')).await;
         assert!(host.state.composer.is_empty());
@@ -2282,6 +2282,91 @@ mod pointer {
     }
     async fn left(host: &mut Host, kind: MouseEventKind, point: Point) {
         mouse(host, kind, point, KeyModifiers::NONE).await;
+    }
+
+    #[tokio::test]
+    async fn clicked_pending_steer_reviews_only_the_last_receipt_and_keeps_its_queue_slot() {
+        let (_fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
+        pending_steers::direct(&mut host, "direct private").await;
+        for text in ["first", "reviewed second", "last"] {
+            queue_text(&mut host, text).await;
+        }
+        workspace_shortcut(&mut host, 'q').await;
+        host_key_plain(&mut host, KeyCode::Down).await;
+        review_steer(&mut host).await;
+        ctrl_key(&mut host, 'y').await;
+        assert_eq!(host.runner.pending_steers(), 2);
+        let p = point(&mut host, 2, "Last pending steer (2)");
+        assert_eq!(&host.state.queue_labels[..2], &[None, None]);
+        left(&mut host, Down(Left), p).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(point(&mut host, 2, "Last pending steer (2)"), p);
+        left(&mut host, Up(Left), p).await;
+        assert!(host.awaiting_confirmation_frame());
+        host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)))
+            .await;
+        assert_eq!(host.runner.pending_steers(), 2);
+        let screen = display(&mut host, 80, 18);
+        assert!(
+            screen.contains("Pending steer 2 of 2")
+                && screen.contains("reviewed second")
+                && !screen.contains("direct private"),
+            "{screen}"
+        );
+        host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)))
+            .await;
+        assert_eq!(host.runner.pending_steers(), 1);
+        assert_eq!(waiting(&host), ["first", "reviewed second", "last"]);
+        assert!(!host.state.followups.running(host.session_id));
+        release.send(()).unwrap();
+        next_turn(&mut host).await;
+        host.drain_events();
+        let requests = endpoint.turn_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].matches("direct private").count(), 1);
+        assert!(requests
+            .iter()
+            .all(|body| !body.contains("reviewed second")));
+        assert_eq!(waiting(&host), ["first", "reviewed second", "last"]);
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn pending_label_never_retargets_after_motion_resize_draft_or_delivery() {
+        let (_fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
+        pending_steers::direct(&mut host, "secret one").await;
+        assert!(!display(&mut host, 80, 18).contains("secret one"));
+        for change in 0..4 {
+            let p = point(&mut host, 2, "Pending steer");
+            left(&mut host, Down(Left), p).await;
+            match change {
+                0 => left(&mut host, MouseEventKind::Moved, p).await,
+                1 => {
+                    paint(&mut host, 115, 27);
+                }
+                2 => host.state.composer.set_text("new draft"),
+                _ => host.state.view.mouse_capture = false,
+            }
+            left(&mut host, Up(Left), p).await;
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.runner.pending_steers(), 1);
+            if change == 2 {
+                assert_eq!(host.state.composer.text(), "new draft");
+                host.state.composer.set_text("");
+            }
+            host.state.view.mouse_capture = true;
+        }
+        let p = point(&mut host, 2, "Pending steer");
+        left(&mut host, Down(Left), p).await;
+        release.send(()).unwrap();
+        next_turn(&mut host).await;
+        host.drain_events();
+        left(&mut host, Up(Left), p).await;
+        assert!(host.state.overlay.is_none());
+        assert!(host.state.steer_label().is_none());
+        assert_eq!(endpoint.turn_requests().len(), 2);
+        assert!(host.state.queued().is_none());
+        endpoint.shutdown();
     }
 
     #[tokio::test]

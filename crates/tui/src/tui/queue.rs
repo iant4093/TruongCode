@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use super::state::{AppState, Effect, NoticeKind, Overlay};
 
-pub(super) type Labels = [Option<ratatui::layout::Rect>; 2];
+pub(super) const STEER_LABEL: usize = 2;
+pub(super) type Labels = [Option<ratatui::layout::Rect>; STEER_LABEL + 1];
 
 const QUERY_CHARS: usize = 256;
 const OCCUPIED: &str = "Empty the draft and detach files before restoring a follow-up.";
@@ -125,7 +126,7 @@ impl AppState {
         }
     }
 
-    pub(super) fn queue_label_ready(&self) -> bool {
+    fn dock_available(&self) -> bool {
         self.view.mouse_capture
             && self.overlay.is_none()
             && self.worker_parent.is_none()
@@ -134,6 +135,25 @@ impl AppState {
             && self.status_location().is_none()
             && self.restored_review().is_none()
             && !self.selection.active()
+    }
+
+    pub(super) fn dock_ready(&self) -> bool {
+        self.queue_label_ready() || (self.dock_available() && self.steer_label().is_some())
+    }
+
+    // A steer taken from the queue retains its slot while pending and
+    // follows the direct receipts. Show only a count and receipt identity.
+    pub(super) fn steer_label(&self) -> Option<(Uuid, usize)> {
+        self.pending_steer_id()?;
+        self.followups
+            .pending(self.session_id?)
+            .enumerate()
+            .last()
+            .map(|(i, item)| (item.receipt, i + 1))
+    }
+
+    pub(super) fn queue_label_ready(&self) -> bool {
+        self.dock_available()
             && self.queued().is_some()
             && self
                 .session_id

@@ -485,6 +485,61 @@ async fn compact_tab_preview_is_local_consent_merged_only_on_an_explicit_change(
 }
 
 #[tokio::test]
+async fn settings_action_id_identifies_only_exact_or_unique_canonical_settings() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let prefs = fixture.paths.data_dir.join("tui-view.json");
+    host.state.composer.set_text("keep the draft λ");
+    host.state.composer.move_left();
+    let draft = host.state.composer.clone();
+    let view = host.state.view;
+    let matches = |query| {
+        Setting::ALL
+            .into_iter()
+            .filter(|s| s.score(query).is_some())
+            .collect::<Vec<_>>()
+    };
+    for (query, expected) in [
+        ("session.toggle.exploration_grouping", Setting::Exploration),
+        ("session.toggle.expl", Setting::Exploration),
+        ("session.toggle.scrollbar", Setting::Scrollbar),
+        ("session.toggle.sc", Setting::Scrollbar),
+        ("session.verbosity.cycle", Setting::Verbosity),
+        ("session.verb", Setting::Verbosity),
+    ] {
+        assert_eq!(matches(query), [expected], "{query}");
+        press(&mut host, KeyCode::F(3)).await;
+        press(&mut host, KeyCode::Char('/')).await;
+        host_type(&mut host, query).await;
+        let screen = settings_screen(&mut host);
+        assert!(screen.contains(expected.label()), "{screen}");
+        press(&mut host, KeyCode::Enter).await;
+        let Overlay::Transcript { selected } = host.state.overlay else {
+            panic!("expected settings for {query}")
+        };
+        assert_eq!(Setting::ALL[selected], expected, "{query}");
+        press(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.view, view);
+    }
+    for query in [
+        "session.",
+        "session.toggle.",
+        "session.toggle.thinking",
+        "session.toggle.scrollbar.extra",
+        "session.verbosity..cycle",
+        "session.toggle.exploration_groupinGG",
+    ] {
+        assert!(matches(query).is_empty(), "{query}");
+    }
+    assert_eq!(host.state.composer.text(), draft.text());
+    assert_eq!(host.state.composer.cursor(), draft.cursor());
+    assert!(!prefs.exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn settings_filter_matches_palette_keywords_without_saving_or_touching_a_draft() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

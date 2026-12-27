@@ -33,7 +33,7 @@ macro_rules! actions {
         pub(super) enum Action { $($action),+ }
         impl Action {
             const ALL:&'static [Self]=&[$(Self::$action),+];
-            fn id(self)->&'static str {match self {$(Self::$action => $id),+}}
+            pub(super) fn id(self)->&'static str {match self {$(Self::$action => $id),+}}
             fn label(self)->&'static str {match self {$(Self::$action => $name),+}}
             fn defaults(self)->&'static str {match self {$(Self::$action => $defaults),+}}
         }
@@ -219,6 +219,15 @@ enum Scope {
 }
 
 impl Action {
+    // Search only. Dispatch and configuration still require a complete ID.
+    pub(super) fn matches_search_id(self, query: &str) -> bool {
+        self.id() == query
+            || (self.id().starts_with(query)
+                && !Self::ALL
+                    .iter()
+                    .any(|other| *other != self && other.id().starts_with(query)))
+    }
+
     fn scope(self) -> Scope {
         match self {
             Self::QueueUndo | Self::QueueDelete => Scope::Queue,

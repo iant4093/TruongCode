@@ -1,5 +1,7 @@
 //! The visible form owns an immutable, pinned Git review. The ticket is
 //! consumed before validation. No worker, provider turn or setup script is run.
+#[path = "checkout/remove.rs"]
+mod remove;
 use super::*;
 use crate::{
     tui::{
@@ -162,6 +164,9 @@ impl Host {
             || Some(current.target.identity) != self.workspaces.current
         {
             return Err(STALE);
+        }
+        if form.removal.is_some() {
+            return self.advance_removal(menu, form, source, repo).await;
         }
         // Only plain text that is safe to carry between projects may
         // enter the next composer. It will still require a separate send.

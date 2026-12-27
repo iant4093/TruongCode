@@ -42,6 +42,20 @@ pub(crate) fn recording_path(path: &Path) -> bool {
     media_type(path).and_then(recording_kind).is_some()
 }
 
+/// Keep local validation details, but never copy a path from an OS diagnostic.
+pub(super) fn read_reason(error: io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::NotFound => "file not found".into(),
+        io::ErrorKind::PermissionDenied => "permission denied".into(),
+        io::ErrorKind::InvalidData | io::ErrorKind::Other if error.raw_os_error().is_none() => {
+            error.to_string()
+        }
+        _ => error.kind().to_string(),
+    }
+}
+
+/// Stage only the media from the original --file selections. Text and
+/// folder listings have already been validated and count toward the budget.
 pub(super) fn load(
     paths: &[PathBuf],
     context_bytes: usize,
@@ -50,8 +64,12 @@ pub(super) fn load(
         return Err(too_many());
     }
     let mut staged = PendingFiles::default();
-    for path in paths {
-        staged.append(path)?;
+    for (index, path) in paths.iter().enumerate() {
+        if media_type(path).is_some() {
+            staged.append(path).map_err(|error| {
+                CliError::Message(format!("cannot attach --file #{} ({error})", index + 1))
+            })?;
+        }
     }
     if context_bytes > staged.remaining_budget().0 {
         return Err(CliError::Message(
@@ -273,8 +291,8 @@ impl PendingFiles {
             return self.append_recording(path, self.remaining_budget().0.min(MAX_RECORDING_BYTES));
         }
         let (mime, limit) = self.image_or_document(path)?;
-        let bytes = read_bounded(path, limit)
-            .map_err(|error| CliError::Message(format!("cannot attach {path:?}: {error}")))?;
+        let bytes =
+            read_bounded(path, limit).map_err(|error| CliError::Message(read_reason(error)))?;
         let file = Self::validate_file(path, mime, &bytes)?;
         self.stage(file, bytes.len());
         Ok(())
@@ -312,8 +330,7 @@ impl PendingFiles {
             return Err(too_many());
         }
         let (remaining, image_remaining, images) = self.remaining_budget();
-        let invalid =
-            |message: &str| CliError::Message(format!("cannot attach {path:?}: {message}"));
+        let invalid = |message: &str| CliError::Message(message.to_owned());
         let mime = media_type(path)
             .filter(|mime| recording_kind(mime).is_none())
             .ok_or_else(|| invalid("expected a PNG, JPEG, WebP, GIF, PDF, audio or video file"))?;
@@ -331,8 +348,7 @@ impl PendingFiles {
     }
 
     fn validate_file(path: &Path, mime: &str, bytes: &[u8]) -> Result<UserAttachment, CliError> {
-        let invalid =
-            |message: &str| CliError::Message(format!("cannot attach {path:?}: {message}"));
+        let invalid = |message: &str| CliError::Message(message.to_owned());
         let name = path.file_name().and_then(|s| s.to_str());
         let attachment = if mime == PDF_MEDIA_TYPE {
             if !is_pdf_bytes(bytes) {

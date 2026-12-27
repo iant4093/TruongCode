@@ -137,6 +137,7 @@ export type PaletteCommandId =
   | 'manage-goal'
   | 'view-context-usage'
   | 'toggle-compaction'
+  | 'collapse-group'
   | 'workspace-stats'
   | 'session-jobs'
   | 'manage-secrets'
@@ -205,6 +206,7 @@ export interface PaletteCommandInput {
   goal?: { blocked?: string };
   contextUsage?: { blocked?: string };
   compaction?: { open?: boolean; blocked?: string };
+  pinnedTools?: { blocked?: string };
   workspaceStats?: { blocked?: string };
   sessionJobs?: { blocked?: string };
   cancelling?: boolean;
@@ -540,6 +542,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       keywords: ['shell', 'pty', 'console', 'bash', 'zsh', 'powershell', 'terminal tab'],
       shortcut: hints.newTerminal,
     },
+    ...(input.pinnedTools ? [{
+      id: 'collapse-group' as const,
+      label: 'Collapse group',
+      description: 'Hide the tool calls pinned at the top of this chat',
+      keywords: ['session.group.collapse', 'collapse tool group', 'hide activity'],
+      disabled: !!input.pinnedTools.blocked,
+      disabledReason: input.pinnedTools.blocked,
+    }] : []),
     // Keep the local disclosure ahead of the model action for “compaction”.
     ...(input.compaction ? [{
       id: 'toggle-compaction' as const,

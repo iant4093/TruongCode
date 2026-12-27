@@ -323,6 +323,7 @@ import { contextDetails } from './lib/contextUsage';
 import { checkedEstimate } from './lib/contextEstimate';
 import { contextTurn, type ContextEntry } from './lib/contextHistory';
 import { toggleCompaction, visibleCompaction, type CompactionDisclosure } from './lib/compactionDisclosure';
+import { currentPinnedTools, pinnedTools, type ToolDisclosure } from './lib/toolDisclosure';
 import { createDiagnosticCapture, type DiagnosticAction, type DiagnosticCapture } from './lib/diagnostics';
 import { FastModeDialog } from './components/FastModeDialog';
 import { WorkspaceAccessDialog } from './components/WorkspaceAccessDialog';
@@ -1383,6 +1384,7 @@ interface AppState {
   paletteTurns?: { undo: string | null; redo?: string };
   // A revoked target remains a disabled row until this palette closes.
   paletteCompaction?: CompactionDisclosure | null;
+  paletteTools?: ToolDisclosure | null;
   paletteShells?: ShellMove | null;
   /** Captured when the menu opens. Never redirect an old action to another chat. */
   chatWindowOrigin: ChatWindowTarget | null;
@@ -2051,6 +2053,14 @@ function diagnosticsBlocked(s: AppState): string | undefined {
       s.deleteTarget || s.rewindTarget || s.moveTarget || s.secretRequests.pending.length ||
       s.questions.pending.length || currentPermission(s.board.permissions) ||
       isUpdateInFlight(s.update.phase)) return 'Another action is in progress';
+}
+
+function retirePaletteDisclosures(s: AppState): AppState {
+  return {
+    ...s,
+    paletteCompaction: s.paletteCompaction === undefined ? undefined : null,
+    paletteTools: s.paletteTools === undefined ? undefined : null,
+  };
 }
 
 function usageBlocked(s: AppState) {
@@ -3234,11 +3244,14 @@ export function App() {
         previous.board.activeSession?.updated_at !== next.board.activeSession?.updated_at)) {
       next = { ...next, paletteTurns: undefined };
     }
-    if (!next.paletteOpen && next.paletteCompaction !== undefined) {
-      next = { ...next, paletteCompaction: undefined };
-    } else if (next.paletteCompaction && (!next.paletteTurns || usageBlocked(next) ||
+    if (!next.paletteOpen && (next.paletteCompaction !== undefined || next.paletteTools !== undefined)) {
+      next = { ...next, paletteCompaction: undefined, paletteTools: undefined };
+    } else if ((next.paletteCompaction || next.paletteTools) && (!next.paletteTurns || usageBlocked(next) ||
         previous.transcriptFrame !== next.transcriptFrame || dockCoversWorkbench(next.workspaceDock))) {
-      next = { ...next, paletteCompaction: null };
+      next = retirePaletteDisclosures(next);
+    } else if (next.paletteTools && previous.board.sessions !== next.board.sessions &&
+        timelineFamily(next.board) !== next.paletteTools.family) {
+      next = { ...next, paletteTools: null };
     }
     // A reference command belongs to the exact draft and tab that opened
     // the palette. A round trip through another tab revokes it permanently.
@@ -13586,12 +13599,14 @@ export function App() {
     const active = anchor ?? document.activeElement;
     paletteReturnFocusRef.current =
       active instanceof HTMLElement && active !== document.body ? active : null;
+    const transcriptAvailable = !usageBlocked(cur) && !streamDocumentHidden() && !dockCoversWorkbench(cur.workspaceDock);
     update((s) => ({
       ...s,
       paletteOpen: true,
       paletteTurns: { undo: latestUndoMessage(cur.board), redo: cur.turnRedo?.preview.ticket },
-      paletteCompaction: !usageBlocked(cur) && !streamDocumentHidden()
+      paletteCompaction: transcriptAvailable
         ? visibleCompaction(scrollerRef.current, cur.board.turns) : undefined,
+      paletteTools: transcriptAvailable ? pinnedTools(scrollerRef.current, cur.board) : undefined,
       paletteShells: shellTarget(cur),
       paletteReference: isTauri() && attachReferenceRef.current && primaryComposerAvailable(cur)
         ? { anchor: paletteReturnFocusRef.current, phase: 'menu' } : undefined,
@@ -16618,6 +16633,34 @@ export function App() {
         openForkPicker(anchor);
         return;
       }
+      case 'collapse-group': {
+        const target = cur.paletteTools;
+        if (!cur.paletteOpen || !target || target !== state.paletteTools || !cur.paletteTurns ||
+            cur.paletteTurns !== state.paletteTurns || cur.paletteMode !== state.paletteMode ||
+            usageBlocked(cur) || streamDocumentHidden() || getContextMenuRequest() ||
+            document.querySelector('[aria-modal="true"]:not(.palette-panel),dialog[open]')) return;
+        if (!currentPinnedTools(target, scrollerRef.current, cur.board, true)) {
+          update(s => s.paletteTools === target ? { ...s, paletteTools: null } : s);
+          return;
+        }
+        // Let React remove inert, then verify the same visible control again.
+        // Use its normal click path so disclosure state and scroll stay paired.
+        const anchor = paletteReturnFocusRef.current;
+        flushSync(() => closePalette(false));
+        const after = ref.current;
+        if (after.paletteOpen || after.preferences.activeTabId !== cur.preferences.activeTabId ||
+            after.board.turns !== cur.board.turns || after.transcriptFrame !== cur.transcriptFrame ||
+            after.composerOwner !== cur.composerOwner || usageBlocked(after) || streamDocumentHidden() ||
+            !sameComposerOrigin(cur.board, after.board) || getContextMenuRequest() ||
+            document.querySelector('[aria-modal="true"],dialog[open]') ||
+            !currentPinnedTools(target, scrollerRef.current, after.board, false)) return;
+        target.button.click();
+        deferShellFocus(anchor, () => {
+          const focus = anchor?.isConnected && !anchor.closest('[inert],[hidden]') ? anchor : target.button;
+          if (focus.isConnected) focus.focus({ preventScroll: true });
+        });
+        return;
+      }
       case 'toggle-compaction': {
         const target = cur.paletteCompaction;
         if (!cur.paletteOpen || !target || target !== state.paletteCompaction || !cur.paletteTurns ||
@@ -18896,9 +18939,10 @@ export function App() {
   const handleScroll = useCallback(() => {
     const el = scrollerRef.current;
     if (!el) return;
-    const summary = ref.current.paletteCompaction;
-    if (summary && summary.scrollTop !== el.scrollTop) {
-      update((s) => s.paletteCompaction === summary ? { ...s, paletteCompaction: null } : s);
+    const { paletteCompaction, paletteTools } = ref.current;
+    if ((paletteCompaction && paletteCompaction.scrollTop !== el.scrollTop) ||
+        (paletteTools && paletteTools.scrollTop !== el.scrollTop)) {
+      update(retirePaletteDisclosures);
     }
     const findTop = document.activeElement?.getAttribute('data-find-focus');
     if (findTop && Math.abs(el.scrollTop - Number(findTop)) >= 1 && windowFocusedRef.current) leavePromptFocus(el);
@@ -22564,6 +22608,8 @@ export function App() {
     contextUsage: { blocked: usageBlocked(state) },
     compaction: state.paletteCompaction === undefined ? undefined : state.paletteCompaction
       ? { open: state.paletteCompaction.open } : { blocked: 'Reopen commands for the visible summary' },
+    pinnedTools: state.paletteTools === undefined ? undefined : state.paletteTools
+      ? {} : { blocked: 'Reopen commands for the pinned group' },
     workspaceStats: { blocked: statsBlocked(state) },
     diagnosticsBlocked: diagnosticsBlocked(state),
     diagnosticsFiles: isTauri(),
@@ -23348,7 +23394,7 @@ export function App() {
     const disarmPanelClose = () => { panelClosedAt.current = null; };
     const onBlur = () => {
       retireWorktreeDraft();
-      if (ref.current.paletteCompaction) update((s) => ({ ...s, paletteCompaction: null }));
+      if (ref.current.paletteCompaction || ref.current.paletteTools) update(retirePaletteDisclosures);
       focusReturnTicket.current += 1;
       disarmPanelClose();
       windowFocusedRef.current = false;
@@ -23361,7 +23407,7 @@ export function App() {
     };
     const onVisibility = () => {
       const hidden = streamDocumentHidden();
-      if (hidden && ref.current.paletteCompaction) update((s) => ({ ...s, paletteCompaction: null }));
+      if (hidden && (ref.current.paletteCompaction || ref.current.paletteTools)) update(retirePaletteDisclosures);
       if (hidden) retireWorktreeDraft();
       if (hidden) windowFocusedRef.current = false;
       deltaCoalescerRef.current?.setHidden(hidden);

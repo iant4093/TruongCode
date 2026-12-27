@@ -217,8 +217,8 @@ pub enum Effect {
     InspectToolOutput(Box<super::tool_output::Source>),
     /// Consume the visible summary command on the originating physical key.
     ToggleVisibleSummary,
-    /// Collapse the painted activity group through an explicit palette choice.
-    CollapseVisibleGroup,
+    /// Open or collapse the painted group through an explicit palette choice.
+    ToggleVisibleGroup,
     /// Toggle just the collapsed headings of a painted activity group.
     ToggleActivity(Box<super::tool_output::ActivityTarget>),
     /// Revalidate both sides before switching or closing an open session.

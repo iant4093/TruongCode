@@ -87,6 +87,18 @@ const BASE: PaletteCommandInput = {
 };
 const commandInput = (overrides: Partial<PaletteCommandInput> = {}) => ({ ...BASE, ...overrides });
 
+it('offers the canonical collapse command only for a pinned tool group', () => {
+  const result = (pinnedTools?: PaletteCommandInput['pinnedTools']) =>
+    filterPaletteCommands(paletteCommands(commandInput({ pinnedTools })), 'session.group.collapse');
+  expect(result()).toEqual([]);
+  expect(result({})).toEqual([expect.objectContaining({
+    id: 'collapse-group', label: 'Collapse group', disabled: false,
+  })]);
+  expect(result({ blocked: 'Reopen' })).toEqual([expect.objectContaining({
+    id: 'collapse-group', disabled: true, disabledReason: 'Reopen',
+  })]);
+});
+
 it('prioritizes the local summary when visible and keeps model compaction distinct', () => {
   const matching = (compaction?: PaletteCommandInput['compaction']) =>
     filterPaletteCommands(paletteCommands(commandInput({ compaction })), 'compaction');

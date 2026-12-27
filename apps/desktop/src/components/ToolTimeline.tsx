@@ -17,6 +17,8 @@ import { useTimelineDisclosure, type DisclosureControls } from '../lib/timelineD
 import { CANCELLED_TOOL_OUTCOME, UNKNOWN_TOOL_OUTCOME, visibleToolRows, type TurnView, type ToolStepView } from '../lib/ledger';
 import type { Placement } from '../lib/timelineDetail';
 import { newestDiffTool, summarizeTools } from '../lib/toolSummary';
+import { pinnedToolHeading, revealFocusedTool } from '../lib/toolTimelinePosition';
+import { toolGroupRef } from '../lib/toolDisclosure';
 import { formatDuration, summarizeToolCall } from '../lib/format';
 import { ToolElapsed } from './ElapsedTime';
 import { ToolResultImageGrid } from './ToolResultImages';
@@ -103,6 +105,14 @@ export function ToolTimeline({
     ? { kind: 'tools' as const, turn: stable, rows: tools, placement } : null, [disclosures, stable, tools, placement]);
   const [choice, setChoice] = useTimelineDisclosure(disclosures, item, scope);
   const open = choice.open ?? (automatic || placement === 'separate' || placement === 'expanded');
+  const groupRef = useMemo(() => turn && open && tools.length > 1
+    ? toolGroupRef(turn, tools) : undefined, [turn, open, tools, scope]);
+  const closing = useRef<{ scope: symbol; restore: () => void } | null>(null);
+  useLayoutEffect(() => {
+    const pending = closing.current;
+    closing.current = null;
+    if (!open && pending?.scope === scope) pending.restore();
+  }, [open, scope]);
   const latest = newestDiffTool(rows);
   const targets = useMemo(() => {
     const result = new Map<ToolStepView, TimelineTargets & { patch?: ReturnType<typeof patchCallSummary> }>();
@@ -143,17 +153,23 @@ export function ToolTimeline({
   return (
     <section
       className={`tool-timeline${open ? ' is-open' : ''}`}
+      data-tool-group={open && rows.length > 1 || undefined}
       aria-label="Tool calls"
     >
       <div className="tool-summary-row">
         <button
           type="button"
           className="tool-summary-toggle"
+          ref={groupRef}
           data-active-workers={summary.workers || undefined}
           aria-expanded={open}
           aria-controls={listId}
           title={open ? 'Hide tool calls' : 'Show tool calls'}
-          onClick={() => setChoice({ ...choice, open: !open })}
+          onClick={event => {
+            const restore = open && rows.length > 1 && pinnedToolHeading(event.currentTarget);
+            closing.current = restore ? { scope, restore } : null;
+            setChoice({ ...choice, open: !open });
+          }}
         >
           <ChevronRight
             size={13}
@@ -207,7 +223,7 @@ export function ToolTimeline({
       </div>
 
       {open && (
-        <ol id={listId} className="tool-steps">
+        <ol id={listId} className="tool-steps" onFocus={event => revealFocusedTool(event.currentTarget, event.target)}>
           {rows.map((tool) => {
             const { file, change, choices, patch } = targets.get(tool) ?? {};
             const request = patch ?? (navigation?.showReadRequests && file

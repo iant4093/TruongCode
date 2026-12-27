@@ -156,6 +156,101 @@ fn screen() -> WorkbenchScreen {
 }
 
 #[test]
+fn open_group_palette_works_without_mouse_or_leader_and_keeps_private_results_folded() {
+    for (args, closed, opened) in [
+        (&["tui"][..], "▸ Explored", "▾ Explored"),
+        (
+            &["mini", "--mono", "--replay-limit", "12"][..],
+            "> Explored",
+            "v Explored",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut command, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        fs::write(
+            paths.data_dir.join("tui-keys.json"),
+            r#"{"keybinds":{"leader":false}}"#,
+        )
+        .unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            r#"{"mouse_capture":false}"#,
+        )
+        .unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let at = opencode_core::now_millis() + 10;
+        db.append_message(&Message::new(
+            id,
+            Role::Assistant,
+            vec![
+                MessagePart::tool_call("a", "read", json!({"path":"visible.rs"})),
+                // "mask-" contains the protected "sk-" marker. The tool
+                // heading is eligible, but this particular argument isn't.
+                MessagePart::tool_call("b", "glob", json!({"pattern":"mask-*.rs"})),
+                MessagePart::tool_call("c", "glob", json!({"pattern":"src/**/*.rs"})),
+            ],
+            at,
+        ))
+        .unwrap();
+        db.append_message(&Message::new(
+            id,
+            Role::Tool,
+            vec![
+                MessagePart::tool_result("b", "glob", "PRIVATE_GLOB", false, false),
+                MessagePart::tool_result("a", "read", "PRIVATE_READ", false, false),
+                MessagePart::tool_result("c", "glob", "PRIVATE_GLOB_OTHER", false, false),
+            ],
+            at + 1,
+        ))
+        .unwrap();
+        let stored = db.load_messages(id).unwrap();
+        command.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach_at_width(command, false, 70);
+        let mut screen = screen();
+        screen.check(
+            &mut term,
+            &[closed, "RECENT_REPLY"],
+            &["visible.rs", "mask-*.rs", "src/**/*.rs"],
+        );
+        term.send(b"draft");
+        screen.wait(&mut term, &["draft", closed]);
+        term.send(b"\x10open tool group");
+        screen.check(
+            &mut term,
+            &["Open tool group", "open tool group▌"],
+            &["visible.rs", "mask-*.rs", "src/**/*.rs", "Ctrl+X K"],
+        );
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &[opened, "visible.rs", "src/**/*.rs", "draft"],
+            &["Open tool group", "mask-*.rs"],
+        );
+        assert_eq!(screen.parser.screen().contents().matches("glob").count(), 2);
+        term.shutdown();
+        let raw = String::from_utf8_lossy(&term.bytes);
+        assert!(!raw.contains("mask-*.rs"));
+        assert!(!raw.contains("PRIVATE_READ") && !raw.contains("PRIVATE_GLOB"));
+        let primary = Pty::primary(&term.bytes);
+        for hidden in [
+            "draft",
+            "Explored",
+            "Open tool group",
+            "visible.rs",
+            "mask-*.rs",
+            "src/**/*.rs",
+        ] {
+            assert!(!primary.contains(hidden), "{hidden}");
+        }
+        assert_eq!(db.load_messages(id).unwrap(), stored);
+    }
+}
+
+#[test]
 fn sticky_activity_keeps_the_only_collapse_control_above_scrolled_cards() {
     inspect_activity(|term, _, x, y| {
         term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());

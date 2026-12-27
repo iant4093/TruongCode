@@ -578,6 +578,107 @@ pub fn session_date_range(
     Ok(opencode_storage::recall::RecallRange { since, until })
 }
 
+/// Resolved local routes, before opening new storage or starting project services.
+/// Keep the catalog, credentials and providers together through activation.
+pub(crate) struct PreparedRuntime {
+    options: RuntimeOptions,
+    loaded: LoadedConfig,
+    change_root: Option<(u64, u64)>,
+    models: ChatModels,
+}
+
+impl PreparedRuntime {
+    pub(crate) fn new(options: RuntimeOptions, loaded: LoadedConfig) -> Result<Self, RuntimeError> {
+        if options.ephemeral
+            && (options.permission_mode == PermissionMode::Interactive
+                || options.repository.is_some()
+                || options.snapshot_manager.is_some()
+                || options.desktop_app_views
+                || options.desktop_mockups)
+        {
+            return Err(RuntimeError::TemporaryStorage);
+        }
+        let change_root = crate::worktrees::WorkspaceDirectory::open(&options.workspace_root)
+            .ok()
+            .map(|dir| dir.identity());
+        let models = ChatModels::resolve(
+            &loaded,
+            &options.workspace_root,
+            options.mode,
+            options.model.as_deref(),
+            options.reasoning_effort,
+        )?;
+        Ok(Self {
+            options,
+            loaded,
+            change_root,
+            models,
+        })
+    }
+
+    pub(crate) fn session_agent(&self, id: Uuid) -> Result<Option<String>, RuntimeError> {
+        let repository = self
+            .options
+            .repository
+            .as_ref()
+            .ok_or(RuntimeError::SessionNotFound(id))?;
+        Ok(repository.get_session_agent(id)?)
+    }
+
+    pub(crate) fn primary_models(&self) -> PrimaryModels<'_> {
+        PrimaryModels {
+            loaded: &self.loaded,
+            selected: &self.models.model,
+            custom_agents: &self.models.custom_agents,
+        }
+    }
+}
+
+/// Share primary agent lookup, fallback and paid-route checks between local
+/// request validation and the live runtime.
+pub(crate) struct PrimaryModels<'a> {
+    loaded: &'a LoadedConfig,
+    pub(crate) selected: &'a ModelSpec,
+    custom_agents: &'a [ResolvedCustomAgent],
+}
+
+impl<'a> PrimaryModels<'a> {
+    fn custom_primary_agent(&self, name: &str) -> Option<&'a ResolvedCustomAgent> {
+        self.custom_agents
+            .iter()
+            .find(|custom| custom.definition.name == name && custom.is_primary_selectable())
+    }
+
+    pub(crate) fn effective_model_for_agent(&self, agent: &str) -> &'a ModelSpec {
+        self.custom_primary_agent(agent)
+            .map(|custom| &custom.model)
+            .unwrap_or(self.selected)
+    }
+
+    pub(crate) fn supports_fast_model(&self, model: &ModelSpec) -> bool {
+        self.loaded
+            .catalog
+            .provider(&model.provider)
+            .is_some_and(|provider| opencode_providers::supports_fast_mode(provider, &model.id))
+    }
+
+    pub(crate) fn exact_primary_model(&self, agent: &str) -> Option<&'a ModelSpec> {
+        if agent == "build" {
+            return Some(self.selected);
+        }
+        let custom = self.custom_primary_agent(agent)?;
+        if let Some(declared) = &custom.definition.model {
+            let requested = self.loaded.resolve_model(declared).ok()?;
+            if requested.model.id != custom.model.id
+                || requested.provider.id != custom.model.provider
+            {
+                return None;
+            }
+        }
+        Some(&custom.model)
+    }
+}
+
 /// Shared runtime wiring for one workspace: config, providers, tools, permissions,
 /// persistence, snapshots, LSP and MCP.
 ///
@@ -886,19 +987,18 @@ impl Runtime {
         options: RuntimeOptions,
         loaded: LoadedConfig,
     ) -> Result<Self, RuntimeError> {
-        if options.ephemeral
-            && (options.permission_mode == PermissionMode::Interactive
-                || options.repository.is_some()
-                || options.snapshot_manager.is_some()
-                || options.desktop_app_views
-                || options.desktop_mockups)
-        {
-            return Err(RuntimeError::TemporaryStorage);
-        }
+        Self::build_prepared(PreparedRuntime::new(options, loaded)?).await
+    }
+
+    /// Start local services with exactly the providers and models already checked.
+    pub(crate) async fn build_prepared(prepared: PreparedRuntime) -> Result<Self, RuntimeError> {
+        let PreparedRuntime {
+            options,
+            loaded,
+            change_root,
+            models,
+        } = prepared;
         let workspace_root = options.workspace_root;
-        let change_root = crate::worktrees::WorkspaceDirectory::open(&workspace_root)
-            .ok()
-            .map(|dir| dir.identity());
         let workspace_key = opencode_core::normalize_path(&workspace_root);
         let ChatModels {
             provider,
@@ -911,13 +1011,7 @@ impl Runtime {
             custom_agents,
             title_generation,
             compaction_route,
-        } = ChatModels::resolve(
-            &loaded,
-            &workspace_root,
-            options.mode,
-            options.model.as_deref(),
-            options.reasoning_effort,
-        )?;
+        } = models;
 
         // --- persistence, snapshots, events -----------------------------------
         let (temporary, db_path, repository, snapshot_manager, stored_approvals) =
@@ -1599,21 +1693,27 @@ impl Runtime {
             .collect()
     }
 
+    pub(crate) fn primary_models(&self) -> PrimaryModels<'_> {
+        PrimaryModels {
+            loaded: &self.loaded,
+            selected: &self.model,
+            custom_agents: &self.custom_agents,
+        }
+    }
+
     /// T65: resolve a custom **primary** agent by id. `None` for unknown names
     /// and for subagent-only definitions (`mode: subagent`).
     pub fn custom_primary_agent(&self, name: &str) -> Option<&ResolvedCustomAgent> {
-        self.custom_agents
-            .iter()
-            .find(|custom| custom.definition.name == name && custom.is_primary_selectable())
+        self.primary_models().custom_primary_agent(name)
     }
 
     /// T65: effective chat model for a selected agent id: the custom primary's
     /// resolved model override (or its Automatic fallback) when selectable,
     /// otherwise the runtime's selected chat model (Build).
     pub fn effective_model_for_agent(&self, agent: &str) -> ModelSpec {
-        self.custom_primary_agent(agent)
-            .map(|custom| custom.model.clone())
-            .unwrap_or_else(|| self.model.clone())
+        self.primary_models()
+            .effective_model_for_agent(agent)
+            .clone()
     }
 
     /// Consult the same endpoint and model checks used on the wire.
@@ -1628,29 +1728,14 @@ impl Runtime {
 
     /// Check the exact direct route before offering paid priority.
     pub fn supports_fast_model(&self, model: &ModelSpec) -> bool {
-        self.loaded
-            .catalog
-            .provider(&model.provider)
-            .is_some_and(|provider| opencode_providers::supports_fast_mode(provider, &model.id))
+        self.primary_models().supports_fast_model(model)
     }
 
     /// Require the exact selected primary and any model declared by that
     /// primary. Ordinary turns can fall back to Build or Automatic, but
     /// those substitutions must never receive a premium request.
     pub fn exact_primary_model(&self, agent: &str) -> Option<&ModelSpec> {
-        if agent == "build" {
-            return Some(&self.model);
-        }
-        let custom = self.custom_primary_agent(agent)?;
-        if let Some(declared) = &custom.definition.model {
-            let requested = self.loaded.resolve_model(declared).ok()?;
-            if requested.model.id != custom.model.id
-                || requested.provider.id != custom.model.provider
-            {
-                return None;
-            }
-        }
-        Some(&custom.model)
+        self.primary_models().exact_primary_model(agent)
     }
 
     /// T85: build the permission requester for one custom agent definition.

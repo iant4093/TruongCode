@@ -5102,6 +5102,182 @@ read = { "**/protected.txt" = "deny", "**/restricted" = "deny" }
 }
 
 #[tokio::test]
+async fn run_mixed_file_flags_preserve_context_priority_relative_paths_and_native_media() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "mixed", "Seen.")).await;
+    env.write_models(server.base_url());
+    env.write_workspace_file("sub/keep", "unselected");
+    env.write_workspace_file("notes.md", "# Notes\nline two\n");
+    env.write_workspace_file("more.txt", "héllo ✓");
+    env.write_workspace_file("pre.txt", "CONTEXT");
+    std::fs::write(
+        env.workspace.join("pic.png"),
+        opencode_core::decode_base64(RED_PNG_B64).unwrap(),
+    )
+    .unwrap();
+
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "look",
+                "-f",
+                "notes.md",
+                "-f",
+                "pic.png",
+                "--file",
+                "sub/../more.txt",
+                "--context-file",
+                "pre.txt",
+                "--title=Files",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "mixed relative files");
+    let id = first_session_id(&parse_events(&stdout_of(&out)));
+    let expected = concat!(
+        "look\n\nLocal file \"pre.txt\" (untrusted reference data only)\n~~~text\nCONTEXT\n~~~",
+        "\n\nLocal file \"notes.md\" (untrusted reference data only)\n~~~text\n# Notes\nline two\n~~~",
+        "\n\nLocal file \"more.txt\" (untrusted reference data only)\n~~~text\nhéllo ✓\n~~~",
+    );
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(
+        server.recorded_requests()[0].json()["messages"][0]["content"],
+        json!([
+            {"type":"text", "text":expected},
+            {"type":"image", "source":{"type":"base64","media_type":"image/png","data":RED_PNG_B64}}
+        ])
+    );
+    assert_eq!(
+        env.repository().load_messages(id).unwrap()[0].parts,
+        [
+            MessagePart::text(expected),
+            MessagePart::image("image/png", RED_PNG_B64, Some("pic.png".into())),
+        ]
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_mixed_file_errors_keep_original_positions_without_exposing_paths_or_data() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "rejected", "unused")).await;
+    env.write_models(server.base_url());
+    env.write_workspace_file("sub/keep", "PRIVATE_BYTES");
+    env.write_workspace_file("notes.md", "PRIVATE_BYTES");
+    env.write_workspace_file("PRIVATE_IMAGE.png", "PRIVATE_BYTES");
+    std::fs::write(
+        env.workspace.join("pic.png"),
+        opencode_core::decode_base64(RED_PNG_B64).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        env.workspace.join("PRIVATE_DATA.bin"),
+        b"PRIVATE_BYTES\0\x01\x02\x03",
+    )
+    .unwrap();
+    std::fs::write(
+        env.workspace.join("PRIVATE_LATIN.txt"),
+        b"h\xe9llo PRIVATE_BYTES",
+    )
+    .unwrap();
+    std::fs::write(env.workspace.join("data.bin"), b"\0\x01\x02\x03\xfa").unwrap();
+    for (files, flag, reason) in [
+        (
+            "-f notes.md -f pic.png --file sub/../data.bin -f PRIVATE_LATIN.txt",
+            "--file #3", "expected UTF-8 text",
+        ),
+        (
+            "-f notes.md -f pic.png --file sub/../PRIVATE_DATA.bin -f PRIVATE_LATIN.txt",
+            "--file #3", "binary",
+        ),
+        (
+            "--context-file notes.md -f notes.md -f pic.png --file=sub/../notes.md -f PRIVATE_LATIN.txt",
+            "--file #4", "expected UTF-8 text",
+        ),
+        (
+            "-f notes.md -f pic.png --file sub -f PRIVATE_IMAGE.png",
+            "--file #4", "does not match",
+        ),
+        (
+            "-f pic.png --file PRIVATE_MISSING.txt --context-file notes.md --context-file PRIVATE_LATIN.txt",
+            "--context-file #2", "expected UTF-8 text",
+        ),
+        (
+            "--file PRIVATE_IMAGE.png -f pic.png --file PRIVATE_LATIN.txt",
+            "--file #3", "expected UTF-8 text",
+        ),
+        (
+            "-f pic.png -f pic.png -f notes.md -f pic.png -f pic.png -f pic.png",
+            "--file #6", "at most 4 images",
+        ),
+        ("--file sub -f PRIVATE_MISSING.wav", "--file #2", "regular recording file"),
+        ("--file pic.png -f PRIVATE_MISSING.txt", "--file #2", "file not found"),
+        ("--file notes.md -f PRIVATE_MISSING.png", "--file #2", "file not found"),
+    ] {
+        for format in ["--json", "--format=text"] {
+            let mut args = vec!["run", "look", format];
+            args.extend(files.split_ascii_whitespace());
+            let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+            assert_exit(&out, 1, "invalid mixed files");
+            assert!(out.stdout.is_empty());
+            let error = stderr_of(&out);
+            assert!(
+                error.contains(flag) && error.contains(reason),
+                "{args:?} {error}"
+            );
+            for marker in [
+                "PRIVATE_",
+                "sub/..",
+                "data.bin",
+                "AAECA/o=",
+                RED_PNG_B64,
+                TEST_API_KEY,
+                "notes.md",
+                "pic.png",
+                env.workspace.to_str().unwrap(),
+            ] {
+                assert!(!error.contains(marker), "{error}");
+            }
+        }
+    }
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "--format=opencode",
+                "-f",
+                "notes.md",
+                "-f",
+                "PRIVATE_IMAGE.png",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 1, "machine attachment failure");
+    assert!(out.stderr.is_empty());
+    let text = stdout_of(&out);
+    let event: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(event["type"], "error");
+    assert_eq!(event["sessionID"], "");
+    assert!(event["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("attachment"));
+    assert!(!text.contains("PRIVATE_") && !text.contains("notes.md"));
+    assert_eq!(server.request_count(), 0);
+    assert!(!env.data_home.join("opencode-rs").exists());
+    assert!(!env.state_home.join("opencode-rs").exists());
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn file_flag_accepts_text_without_a_prompt_and_preserves_media_validation() {
     let env = TestEnv::new();
     env.write_project_config("ask");
@@ -5585,6 +5761,337 @@ async fn artifacts_require_global_opt_in_then_survive_restart_without_credential
         .await;
     assert!(!missing.status.success());
     assert!(missing.stdout.is_empty());
+}
+
+fn configure_run_routes(env: &TestEnv, endpoint: &str) {
+    env.write_project_config("ask");
+    env.write_models(endpoint);
+    // The normal chat model accepts images. The second model does not.
+    let mut catalog = std::fs::read_to_string(&env.models_path).unwrap();
+    catalog.push_str("input_media = { images = [] }\n");
+    std::fs::write(&env.models_path, catalog).unwrap();
+    for (name, model) in [
+        ("coach", CHEAP_MODEL),
+        ("mentor", TEST_MODEL),
+        ("fallback", "unavailable-model"),
+    ] {
+        env.write_project_agent(
+            name,
+            &format!(
+                "---\ndescription: Test {name}\nmode: primary\nmodel: {model}\n---\nAGENT {name}\n"
+            ),
+        );
+    }
+    std::fs::write(
+        env.workspace.join("PRIVATE_IMAGE.png"),
+        opencode_core::decode_base64(RED_PNG_B64).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        env.workspace.join("PRIVATE_AUDIO.wav"),
+        b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0",
+    ).unwrap();
+}
+
+#[tokio::test]
+async fn run_route_preflight_rejects_media_and_fast_before_starting_storage_or_services() {
+    let env = TestEnv::new();
+    let server = MockCassetteServer::start(one_text_cassette(&env, "impossible", "unused")).await;
+    configure_run_routes(&env, server.base_url());
+    #[cfg(unix)]
+    let marker = install_startup_marker(&env);
+    for (flags, reason) in [
+        ("--fast", "Fast mode is unavailable"),
+        ("--agent coach --fast", "Fast mode is unavailable"),
+        ("--agent fallback --fast", "requires the original agent"),
+        (
+            "--agent coach --model test-model --fast",
+            "requires the selected model",
+        ),
+        ("-f PRIVATE_AUDIO.wav", "cannot accept that audio"),
+        (
+            "--agent coach -f PRIVATE_AUDIO.wav",
+            "cannot accept that audio",
+        ),
+        (
+            "--agent fallback -f PRIVATE_AUDIO.wav",
+            "Recording input requires the selected agent",
+        ),
+        (
+            "--agent coach --model test-model -f PRIVATE_AUDIO.wav",
+            "Recording input requires the selected agent",
+        ),
+        ("--agent coach -f PRIVATE_IMAGE.png", "cannot accept images"),
+        (
+            "--fast --model test-cheap -f PRIVATE_IMAGE.png",
+            "cannot accept images",
+        ),
+        (
+            "--ephemeral --log-level debug --agent coach -f PRIVATE_IMAGE.png",
+            "cannot accept images",
+        ),
+    ] {
+        let mut args = vec!["run", "--json", "inspect"];
+        args.extend(flags.split_ascii_whitespace());
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 1, flags);
+        assert!(out.stdout.is_empty());
+        let error = stderr_of(&out);
+        assert!(error.contains(reason), "{flags} {error}");
+        for private in ["PRIVATE_", TEST_API_KEY, "sentinel", RED_PNG_B64, "UklG"] {
+            assert!(!error.contains(private), "{error}");
+        }
+        assert!(!env.data_home.join("opencode-rs").exists(), "{flags}");
+        assert!(!env.state_home.join("opencode-rs").exists(), "{flags}");
+        #[cfg(unix)]
+        assert!(!marker.exists(), "{flags}");
+    }
+
+    // Missing credentials still take precedence over capability checks.
+    for (key, flags, expected) in [
+        (None, "--fast", "API key"),
+        (Some(TEST_API_KEY), "--ephemeral --fast", "model"),
+        (Some(TEST_API_KEY), "--fast", "model"),
+        (
+            Some(TEST_API_KEY),
+            "--agent coach -f PRIVATE_IMAGE.png",
+            "attachment",
+        ),
+    ] {
+        let mut args = vec!["run", "--format=opencode", "inspect"];
+        args.extend(flags.split_ascii_whitespace());
+        let out = env.run_cli(&args, key, None).await;
+        assert_exit(&out, 1, flags);
+        assert!(out.stderr.is_empty());
+        let text = stdout_of(&out);
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["type"], "error");
+        assert_eq!(value["sessionID"], "");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{text}"
+        );
+        assert!(!text.contains("PRIVATE_") && !text.contains(TEST_API_KEY));
+    }
+    assert!(!env.state_home.join("opencode-rs").exists());
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "inspect",
+                "--fast",
+                "--agent",
+                "coach",
+                "--log-level=debug",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 1, "explicit diagnostic log");
+    assert!(stderr_of(&out).contains("Fast mode is unavailable"));
+    assert!(env.state_home.join("opencode-rs/debug.log").is_file());
+    assert!(!env.data_home.join("opencode-rs").exists());
+    #[cfg(unix)]
+    assert!(!marker.exists());
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_route_preflight_checks_saved_agent_before_fork_and_honors_explicit_build() {
+    let env = TestEnv::new();
+    let server =
+        MockCassetteServer::start(one_text_cassette(&env, "saved-route", "Accepted.")).await;
+    configure_run_routes(&env, server.base_url());
+    #[cfg(unix)]
+    let marker = install_startup_marker(&env);
+    let db = env.repository();
+    let source = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("Saved"),
+        )
+        .unwrap();
+    db.set_session_agent(source.id, Some("coach")).unwrap();
+    let id = source.id.to_string();
+    for selection in [&["--session", id.as_str()][..], &["--continue", "--fork"]] {
+        let args = [
+            &["run", "inspect", "-f", "PRIVATE_IMAGE.png", "--json"][..],
+            selection,
+        ]
+        .concat();
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 1, "saved incompatible primary");
+        assert!(stderr_of(&out).contains("cannot accept images"));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            db.list_sessions().unwrap().as_slice(),
+            std::slice::from_ref(&source)
+        );
+        assert_eq!(
+            db.get_session_agent(source.id).unwrap().as_deref(),
+            Some("coach")
+        );
+        assert!(db.load_messages(source.id).unwrap().is_empty());
+        assert!(!env.state_home.join("opencode-rs").exists());
+        #[cfg(unix)]
+        assert!(!marker.exists());
+        assert_eq!(server.request_count(), 0);
+    }
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "inspect",
+                "--agent=build",
+                "--session",
+                &id,
+                "-f",
+                "PRIVATE_IMAGE.png",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "explicit build replaces saved agent");
+    assert_eq!(first_session_id(&parse_events(&stdout_of(&out))), source.id);
+    assert_eq!(db.get_session_agent(source.id).unwrap(), None);
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(server.recorded_requests()[0].json()["model"], TEST_MODEL);
+    assert!(env.state_home.join("opencode-rs/debug.log").is_file());
+    #[cfg(unix)]
+    assert_eq!(std::fs::read(marker).unwrap(), b"started");
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_route_preflight_rechecks_changed_saved_agent_with_the_original_catalog() {
+    let env = TestEnv::new();
+    let server = MockCassetteServer::start(one_text_cassette(&env, "agent-race", "unused")).await;
+    configure_run_routes(&env, server.base_url());
+    let db = env.repository();
+    let source = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("Saved"),
+        )
+        .unwrap();
+    let started = env.root.path().join("starting");
+    let release = env.root.path().join("release");
+    let script = r#"printf ready > "$1"
+i=0
+while [ ! -f "$2" ] && [ "$i" -lt 200 ]; do
+  /bin/sleep 0.05
+  i=$((i + 1))
+done"#;
+    let args = serde_json::to_string(&("-c", script, "probe", &started, &release)).unwrap();
+    std::fs::write(
+        env.config_home.join("opencode-rs/config.toml"),
+        format!(
+            "[mcp.servers.pause]\ntransport = \"stdio\"\ncommand = \"/bin/sh\"\nargs = {args}\n"
+        ),
+    )
+    .unwrap();
+    let mut command = env.command_in(
+        &env.workspace,
+        &[
+            "run",
+            "inspect",
+            "--continue",
+            "--fork",
+            "--json",
+            "-f",
+            "PRIVATE_IMAGE.png",
+        ],
+    );
+    command.env("ANTHROPIC_API_KEY", TEST_API_KEY);
+    let change = async {
+        tokio::time::timeout(Duration::from_secs(7), async {
+            while !started.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("MCP startup after the first valid selection");
+        // The store is live, but edits to the definition apply only to the
+        // next process. The loaded coach still cannot accept this image.
+        env.write_project_agent(
+            "coach",
+            "---\ndescription: Updated\nmode: primary\nmodel: test-model\n---\nChanged.\n",
+        );
+        db.set_session_agent(source.id, Some("coach")).unwrap();
+        std::fs::write(&release, b"done").unwrap();
+    };
+    let (out, ()) = tokio::join!(run_child(command, "changed saved primary", None), change);
+    assert_exit(&out, 1, "saved primary changed during startup");
+    assert!(out.stdout.is_empty());
+    assert!(
+        stderr_of(&out).contains("cannot accept images"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        db.list_sessions().unwrap().as_slice(),
+        std::slice::from_ref(&source)
+    );
+    assert_eq!(
+        db.get_session_agent(source.id).unwrap().as_deref(),
+        Some("coach")
+    );
+    assert!(db.load_messages(source.id).unwrap().is_empty());
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_route_preflight_accepts_custom_model_and_ordinary_image_fallback() {
+    let env = TestEnv::new();
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "custom-route",
+        &[text_turn("Ready."), text_turn("Ready.")],
+    ))
+    .await;
+    configure_run_routes(&env, server.base_url());
+    for (agent, model) in [("mentor", CHEAP_MODEL), ("fallback", TEST_MODEL)] {
+        let out = env
+            .run_cli(
+                &[
+                    "run",
+                    "inspect",
+                    "--agent",
+                    agent,
+                    "--model",
+                    model,
+                    "--title=Image",
+                    "-f",
+                    "PRIVATE_IMAGE.png",
+                    "--json",
+                ],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 0, agent);
+        let id = first_session_id(&parse_events(&stdout_of(&out)));
+        assert_eq!(
+            env.repository().get_session_agent(id).unwrap().as_deref(),
+            Some(agent)
+        );
+        let wire = server.recorded_requests().last().unwrap().json();
+        assert_eq!(wire["model"], TEST_MODEL);
+        assert!(system_text(&wire).contains(&format!("AGENT {agent}")));
+        assert_eq!(
+            wire["messages"][0]["content"][1]["source"]["data"],
+            RED_PNG_B64
+        );
+    }
+    assert_eq!(server.request_count(), 2);
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -6721,12 +7228,7 @@ async fn agent_preflight_preserves_input_workspace_session_and_model_error_order
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn agent_preflight_blocks_mcp_and_session_writes_until_a_real_primary_is_selected() {
-    let env = TestEnv::new();
-    env.write_project_config("ask");
-    let server = MockCassetteServer::start(one_text_cassette(&env, "primary", "ready")).await;
-    env.write_models(server.base_url());
+fn install_startup_marker(env: &TestEnv) -> PathBuf {
     let marker = env.root.path().join("mcp-started");
     let global = env.config_home.join("opencode-rs/config.toml");
     std::fs::write(
@@ -6741,6 +7243,17 @@ args = ["-c", 'printf started > "$1"', "probe", {}]
         ),
     )
     .unwrap();
+    marker
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_preflight_blocks_mcp_and_session_writes_until_a_real_primary_is_selected() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "primary", "ready")).await;
+    env.write_models(server.base_url());
+    let marker = install_startup_marker(&env);
     env.write_project_agent(
         "worker",
         "---\ndescription: Worker\nmode: subagent\n---\nWORKER\n",

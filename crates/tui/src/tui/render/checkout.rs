@@ -5,6 +5,7 @@ use super::{
     Paragraph, Rect, Style, Theme,
 };
 use crate::tui::checkout::{Form, Review};
+pub(super) mod remove;
 
 fn bounds(area: Rect) -> Rect {
     centered_rect(
@@ -150,6 +151,10 @@ fn draft_lines(
 }
 
 pub(super) fn draw(frame: &mut Frame, area: Rect, form: &Form, theme: &Theme) {
+    if let Some(prompt) = &form.removal {
+        remove::draw(frame, area, prompt, form.error, theme);
+        return;
+    }
     let outer = bounds(area);
     let width = usize::from(outer.width.saturating_sub(2)).max(1);
     let (title, content) = if let Some(review) = &form.review {

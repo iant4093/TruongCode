@@ -94,6 +94,11 @@ impl Menu {
         })
     }
 
+    pub(in crate::tui) fn at_receipt(mut self, receipt: Uuid) -> Option<Self> {
+        self.selected = self.rows.iter().position(|row| row.receipt == receipt)?;
+        Some(self)
+    }
+
     pub(in crate::tui) fn position(&self) -> (usize, usize) {
         (self.selected + 1, self.rows.len())
     }

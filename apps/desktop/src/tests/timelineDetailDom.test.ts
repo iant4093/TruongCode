@@ -114,3 +114,33 @@ it('reveals a new tool failure even after closing a previously expanded group', 
   expect(get('.tool-summary-toggle').getAttribute('aria-expanded')).toBe('true');
   expect(get('.tool-preview-pre').textContent).toBe('failed');
 });
+
+it('pins only an expanded group of visible tools and restores the same toggle on manual collapse', () => {
+  container.className = 'workbench-scroll';
+  render(COMPACT);
+  click('.tool-summary-toggle');
+  // todowrite is hidden. An otherwise single tool must never pin.
+  expect(get('[data-tool-group]')).toBeNull();
+  turn = { ...turn, tools: [turn.tools[0]!, { ...turn.tools[0]!, seq: 4, callId: 'second' }] };
+  render(COMPACT);
+  const group = get('[data-tool-group]');
+  const row = get('.tool-summary-row');
+  const button = get('.tool-summary-toggle');
+  expect(group.contains(row)).toBe(true);
+  expect(container.querySelectorAll('.tool-summary-toggle')).toHaveLength(1);
+  row.style.position = 'sticky';
+  container.scrollTop = 525;
+  container.getBoundingClientRect = () => new DOMRect(0, 90, 720, 405);
+  Object.defineProperty(container, 'offsetWidth', { value: 600 });
+  group.getBoundingClientRect = () => new DOMRect(0, -390, 720, 825);
+  row.getBoundingClientRect = () => new DOMRect(0, group.hasAttribute('data-tool-group') ? 90 : -390, 720, 32);
+  button.focus();
+  click('.tool-summary-toggle');
+  expect(container.scrollTop).toBeCloseTo(125);
+  expect(get('[data-tool-group]')).toBeNull();
+  expect(get('.tool-summary-toggle')).toBe(button);
+  expect(document.activeElement).toBe(button);
+  expect(get('.tool-steps')).toBeNull();
+  click('.tool-summary-toggle');
+  expect(container.scrollTop).toBeCloseTo(125);
+});

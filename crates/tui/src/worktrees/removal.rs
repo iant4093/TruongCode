@@ -140,7 +140,7 @@ impl TextSettings {
 }
 
 // Stream both pipes. A warning (for instance an unreadable directory) makes
-// even a successful empty status inconclusive. Never return Git's file names.
+// even a successful empty status inconclusive. Never put paths in errors.
 fn inspect<T>(
     root: &Path,
     args: &[&str],
@@ -359,6 +359,72 @@ pub(super) fn check(
 }
 
 pub(super) fn verified_clean(main: &Path, root: &Path) -> Result<TextSettings, WorktreeError> {
+    checked_status(main, root, |settings| clean_status(root, settings))
+        .map(|(settings, ())| settings)
+}
+
+// Only for a refusal in the local user interface. A list of examples (even
+// an empty list) must never serve as proof that a checkout can be removed.
+pub(super) fn change_examples(main: &Path, root: &Path) -> Result<Vec<String>, WorktreeError> {
+    checked_status(main, root, |settings| {
+        inspect_command(
+            settings.command(root),
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
+            0,
+            |mut out| {
+                let mut names = Vec::new();
+                let mut row = Vec::new();
+                let mut left = 64 * 1024;
+                while left > 0 && names.len() < 32 {
+                    row.clear();
+                    let read = out
+                        .by_ref()
+                        .take(left)
+                        .read_until(0, &mut row)
+                        .map_err(|_| unverified())?;
+                    if read == 0 || row.pop() != Some(0) {
+                        break;
+                    }
+                    left -= read as u64;
+                    if row.get(2) != Some(&b' ') || row.starts_with(b"!!") {
+                        continue;
+                    }
+                    if let Ok(name) = std::str::from_utf8(&row[3..]) {
+                        if name.len() <= 512
+                            && !name.is_empty()
+                            && !name.contains('\\')
+                            && name
+                                .split('/')
+                                .all(|part| !matches!(part, "" | "." | ".." | ".git"))
+                            && Path::new(name)
+                                .components()
+                                .all(|p| matches!(p, Component::Normal(_)))
+                        {
+                            names.push(name.to_owned());
+                        }
+                    }
+                }
+                // Read remaining output without allocating the full listing.
+                io::copy(&mut out, &mut io::sink()).map_err(|_| unverified())?;
+                Ok(names)
+            },
+        )
+    })
+    .map(|(_, names)| names)
+}
+
+fn checked_status<T>(
+    main: &Path,
+    root: &Path,
+    inspect_status: impl FnOnce(&TextSettings) -> Result<T, WorktreeError>,
+) -> Result<(TextSettings, T), WorktreeError> {
     let admin = linked_admin(&admin_dir(main)?, root)?;
     // Status itself can execute repository-defined conversion programs.
     // An absent key yields status 1. Treat lookup errors as unsafe too.
@@ -384,12 +450,12 @@ pub(super) fn verified_clean(main: &Path, root: &Path) -> Result<TextSettings, W
         check_index(root, rows)
     })?;
     let settings = TextSettings::read(root)?;
-    clean_status(root, &settings)?;
+    let value = inspect_status(&settings)?;
     if canonical_path(root).map_err(|_| unverified())? != root || admin_dir(root)? != admin {
         return Err(unverified());
     }
     verify_links(root, &admin)?;
-    Ok(settings)
+    Ok((settings, value))
 }
 
 fn clean_status(root: &Path, settings: &TextSettings) -> Result<(), WorktreeError> {

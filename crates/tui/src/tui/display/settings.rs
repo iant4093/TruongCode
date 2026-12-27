@@ -85,8 +85,22 @@ impl Setting {
 
     // Both the settings picker and command palette use this ranking.
     pub(in crate::tui) fn score(self, query: &str) -> Option<i64> {
+        use crate::tui::keymap::Action;
         if query.is_empty() {
             return Some(0);
+        }
+        // These keymap actions have a corresponding settings row. Only
+        // navigate to that row, never apply the binding while filtering.
+        if query.starts_with("session.") {
+            let action = match self {
+                Self::Verbosity => Some(Action::Verbosity),
+                Self::Scrollbar => Some(Action::Scrollbar),
+                Self::Exploration => Some(Action::Exploration),
+                _ => None,
+            };
+            if action.is_some_and(|a| a.matches_search_id(query)) {
+                return Some(9_000);
+            }
         }
         let label = self.label().to_lowercase();
         if label == query {

@@ -115,6 +115,8 @@ mod silent_video;
 mod splash;
 #[path = "mini_terminal/split_input.rs"]
 mod split_input;
+#[path = "mini_terminal/steer_label.rs"]
+mod steer_label;
 #[path = "mini_terminal/strike.rs"]
 mod strike;
 mod support;

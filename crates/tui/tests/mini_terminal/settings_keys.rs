@@ -314,6 +314,169 @@ fn stash_bindings_follow_custom_and_disabled_keys_in_both_layouts() {
 }
 
 #[test]
+fn motion_action_id_and_shortcut_navigate_the_private_transcript_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let args: &[&str] = if mode == "mini" {
+            &["mini", "--replay-limit", "8"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(dir, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let profile = r#"{"keybinds":{"session.half.page.up":"f5"}}"#;
+        fs::write(&keys, profile).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db.list_sessions().unwrap().pop().unwrap();
+        let reply = (1..=64)
+            .map(|i| format!("MOTION_LINE_{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        db.append_message(&Message::text(
+            session.id,
+            Role::User,
+            "MOTION_PROMPT",
+            session.created_at + 5,
+        ))
+        .unwrap();
+        db.append_message(&Message::text(
+            session.id,
+            Role::Assistant,
+            reply,
+            session.created_at + 6,
+        ))
+        .unwrap();
+        let before = db.load_messages(session.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.check(&mut term, &["MOTION_LINE_64"], &["private_question"]);
+        term.send(b"MOTION_DRAFT");
+        screen.wait(&mut term, &["MOTION_DRAFT"]);
+        term.send(b"\x10session.half.page.u");
+        screen.wait(
+            &mut term,
+            &["Commands", "session.half.page.u▌", "Half page up", "F5"],
+        );
+        assert!(screen
+            .parser
+            .screen()
+            .contents()
+            .lines()
+            .any(|line| line.contains("Half page up") && line.contains("F5")));
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["Jump to latest", "MOTION_DRAFT"],
+            &["Commands", "MOTION_LINE_64"],
+        );
+        term.send(b"\x10session.first");
+        screen.wait(&mut term, &["Commands", "session.first▌", "First message"]);
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["private_question", "MOTION_DRAFT"],
+            &["Commands", "MOTION_LINE_64"],
+        );
+        for query in ["session.last", "last message"] {
+            term.send(format!("\x10{query}").as_bytes());
+            screen.wait(
+                &mut term,
+                &["Commands", &format!("{query}▌"), "Follow latest message"],
+            );
+            term.send(b"\r");
+            screen.check(
+                &mut term,
+                &["MOTION_LINE_64", "MOTION_DRAFT"],
+                &["Commands", "private_question", "Jump to latest"],
+            );
+            term.send(b"\x1b[15~");
+            screen.check(
+                &mut term,
+                &["Jump to latest", "MOTION_DRAFT"],
+                &["Commands", "MOTION_LINE_64"],
+            );
+        }
+        term.shutdown();
+        assert_eq!(db.load_messages(session.id).unwrap(), before);
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        let primary = Pty::primary(&term.bytes);
+        for private in ["MOTION_", "session.half.page.", "private_question"] {
+            assert!(!primary.contains(private));
+        }
+    }
+}
+
+#[test]
+fn settings_action_id_search_opens_the_selected_setting_only_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, session) = Pty::session_fixture(
+            dir,
+            "http://127.0.0.1:1",
+            &[mode],
+            Some("1"),
+            None,
+            None,
+            None,
+        );
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let prefs = paths.data_dir.join("tui-view.json");
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(session).unwrap();
+        cmd.args(["-s", &session.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"ACTION_ID_DRAFT");
+        screen.wait(&mut term, &["ACTION_ID_DRAFT"]);
+        term.send(b"\x10session.verbosity.cycle");
+        screen.wait(
+            &mut term,
+            &["Commands", "session.verbosity.cycle▌", "Verbosity"],
+        );
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["Transcript display", "› Verbosity"],
+            &["Commands"],
+        );
+        for (query, label) in [
+            ("session.toggle.sc", "Scrollbar"),
+            (
+                "session.toggle.exploration_grouping",
+                "Group reads & searches",
+            ),
+        ] {
+            term.send(format!("/{query}").as_bytes());
+            let choice = format!("› {label}");
+            screen.wait(
+                &mut term,
+                &["Search settings · 1 match", &format!("{query}▏"), &choice],
+            );
+            term.send(b"\r");
+            screen.check(
+                &mut term,
+                &["Transcript display", &choice],
+                &["Search settings"],
+            );
+        }
+        term.send(b"\x1b");
+        screen.check(&mut term, &["ACTION_ID_DRAFT"], &["Transcript display"]);
+        term.shutdown();
+        assert!(!prefs.exists());
+        assert_eq!(db.load_messages(session).unwrap(), before);
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("ACTION_ID_DRAFT"));
+        assert!(!primary.contains("session.toggle."));
+    }
+}
+
+#[test]
 fn system_settings_shortcuts_work_in_both_layouts_without_submitting_the_draft() {
     for mode in ["tui", "mini"] {
         let root = tempfile::tempdir().unwrap();

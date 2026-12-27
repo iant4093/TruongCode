@@ -161,6 +161,58 @@ async fn summary_palette_omits_incomplete_ambiguous_and_lookalike_rows() {
     provider.shutdown();
 }
 
+#[tokio::test]
+async fn palette_settings_action_id_opens_the_setting_without_cycling_or_mutating_the_draft() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("unchanged draft λ");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    let view = host.state.view;
+    for (binding, label, query, expected) in [
+        (
+            "{}",
+            "F3",
+            "SESSION.TOGGLE.EXPLORATION_GROUPING",
+            Setting::Exploration,
+        ),
+        (
+            r#"{"settings.open":"f10"}"#,
+            "F10",
+            "settings session.toggle.sc",
+            Setting::Scrollbar,
+        ),
+        (
+            r#"{"settings.open":"none"}"#,
+            "",
+            "session.verbosity.cycle",
+            Setting::Verbosity,
+        ),
+    ] {
+        host.state.keymap = serde_json::from_str(binding).unwrap();
+        search_transcript(&mut host, query).await;
+        let row = &menu(&host).rows[0];
+        assert_eq!(row.title, expected.label());
+        assert_eq!(row.shortcut_hint(&host.state), label);
+        assert!(row.command.is_empty());
+        assert!(row.blocked(&host.state).is_none());
+        assert_eq!(host.state.view, view);
+        transcript_key(&mut host, KeyCode::Enter).await;
+        let Overlay::Transcript { selected } = host.state.overlay else {
+            panic!("expected settings for {query}")
+        };
+        assert_eq!(Setting::ALL[selected], expected);
+        transcript_key(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.view, view);
+        assert_eq!(host.state.composer.text(), "unchanged draft λ");
+        assert_eq!(host.state.composer.cursor(), cursor);
+    }
+    assert!(!fixture.paths.data_dir.join("tui-view.json").exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[test]
 fn palette_assistant_aliases_rank_first_without_replacing_native_commands() {
     for (query, title, command) in [
@@ -516,6 +568,121 @@ fn palette_caret_stays_painted_through_narrow_unicode_resizes() {
         }
     }
     assert_eq!(query(&state).query_sides(), (half.as_str(), half.as_str()));
+}
+
+#[test]
+fn palette_motion_action_id_reuses_native_navigation_and_rejects_ambiguous_or_stale_rows() {
+    fn setup(busy: bool, worker: bool) -> AppState {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.composer.set_text("private draft");
+        state.transcript.push(TranscriptEntry::User {
+            text: "first".into(),
+        });
+        state.busy = busy;
+        state.worker_parent = worker.then(Uuid::new_v4);
+        state.viewport_rows = 9;
+        state.scroll_up(20);
+        state
+    }
+    for (keyword, title, expected) in [
+        ("session.first", "First message", 0),
+        ("session.last", "Follow latest message", 0),
+        ("last message", "Follow latest message", 0),
+        ("session.page.up", "Page up", 29),
+        ("session.page.down", "Page down", 11),
+        ("session.half.page.up", "Half page up", 24),
+        ("session.half.page.down", "Half page down", 16),
+        ("SESSION.HALF.PAGE.D", "Half page down", 16),
+        ("session.line.up", "Line up", 21),
+        ("session.line.u", "Line up", 21),
+        ("session.line.down", "Line down", 19),
+    ] {
+        for (busy, worker) in [(false, false), (true, false), (false, true)] {
+            let mut state = setup(busy, worker);
+            state.open_palette();
+            state.handle_paste(keyword);
+            let row = query(&state)
+                .rows
+                .first()
+                .unwrap_or_else(|| panic!("missing {keyword}"));
+            assert_eq!(row.title, title, "{keyword}");
+            assert!(row.command.is_empty());
+            assert!(row.blocked(&state).is_none());
+            assert_eq!(state.scroll_back, 20);
+            assert!(state.accept_overlay_selection().is_empty());
+            assert!(state.overlay.is_none());
+            assert_eq!(state.scroll_back, expected, "{keyword}");
+            assert_eq!(state.follow_latest, title == "Follow latest message");
+            assert_eq!(state.pending_jump, (title == "First message").then_some(0));
+            assert_eq!(state.composer.text(), "private draft");
+        }
+    }
+    for keyword in [
+        "session.half.page.",
+        "session.page.",
+        "session.line.",
+        "session.line.up.extra",
+    ] {
+        let mut state = setup(false, false);
+        state.open_palette();
+        state.handle_paste(keyword);
+        assert!(query(&state).rows.is_empty(), "{keyword}");
+    }
+    let mut state = setup(false, false);
+    state.open_palette();
+    state.handle_paste("session.line.up");
+    state.session_id = Some(Uuid::new_v4());
+    assert!(state.accept_overlay_selection().is_empty());
+    assert_eq!(state.scroll_back, 20);
+    assert_eq!(state.composer.text(), "private draft");
+}
+
+#[test]
+fn palette_motion_action_id_prefers_an_additional_binding_and_keeps_the_fixed_chord() {
+    for (id, title, key, fallback) in [
+        ("session.line.up", "Line up", 'y', "Ctrl+Alt+Y"),
+        ("session.line.down", "Line down", 'e', "Ctrl+Alt+E"),
+        ("session.half.page.up", "Half page up", 'u', "Ctrl+Alt+U"),
+        (
+            "session.half.page.down",
+            "Half page down",
+            'd',
+            "Ctrl+Alt+D",
+        ),
+    ] {
+        for extra in ["f5", "none"] {
+            let mut state = AppState::new(".");
+            state.session_id = Some(Uuid::new_v4());
+            state.keymap = serde_json::from_value(serde_json::json!({(id): extra})).unwrap();
+            state.viewport_rows = 8;
+            state.scroll_up(12);
+            state.open_palette();
+            state.handle_paste(title);
+            let row = &query(&state).rows[0];
+            assert_eq!(
+                row.shortcut_hint(&state),
+                if extra == "f5" { "F5" } else { fallback }
+            );
+            assert!(state.accept_overlay_selection().is_empty());
+            let desired = state.scroll_back;
+            assert_ne!(desired, 12);
+            state.scroll_back = 12;
+            let fixed = KeyEvent::new(
+                KeyCode::Char(key),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            );
+            assert!(state.handle_key(fixed, Instant::now()).is_empty());
+            assert_eq!(state.scroll_back, desired, "{id}");
+            if extra == "f5" {
+                state.scroll_back = 12;
+                assert!(state
+                    .handle_key(KeyEvent::from(KeyCode::F(5)), Instant::now())
+                    .is_empty());
+                assert_eq!(state.scroll_back, desired, "{id}");
+            }
+        }
+    }
 }
 
 #[test]
