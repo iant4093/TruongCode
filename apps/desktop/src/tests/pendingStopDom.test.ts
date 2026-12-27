@@ -101,6 +101,28 @@ function dismiss(name: 'g' | 'Escape', repeat = false) {
   return act(async () => { document.activeElement!.dispatchEvent(event); });
 }
 
+it.each(['composer', 'worker'])('requires fresh keyboard activation on the %s Stop button', async surface => {
+  const chat = surface === 'worker' ? { ...own, parent_id: existing.id } : own;
+  displayed = snapshot({ session: chat, sessions: [existing, chat], busy: true,
+    running_session_id: chat.id, running_session_ids: [chat.id] });
+  await act(async () => root.render(createElement(App)));
+  const target = container.querySelector<HTMLButtonElement>(surface === 'worker'
+    ? '.worker-transcript .worker-transcript-actions button' : '.composer-stop')!;
+  await act(async () => target.focus());
+  for (const name of ['Enter', ' ']) {
+    for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }, {}]) {
+      const event = new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true, ...init });
+      await act(async () => { target.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(Object.keys(init).length > 0);
+      expect(document.activeElement).toBe(target);
+    }
+  }
+  expect(calls('cancel_turn')).toHaveLength(0);
+  await act(async () => target.click());
+  expect(calls('cancel_turn')).toEqual([['cancel_turn', { sessionId: chat.id }]]);
+  expect(calls('send_prompt')).toHaveLength(0);
+});
+
 it.each(['Escape', 'g'] as const)('requires a fresh %s after dismissing a suggestion during admission', async name => {
   await start(false);
   await edit('@unlisted');

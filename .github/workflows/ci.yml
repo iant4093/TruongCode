@@ -327,6 +327,16 @@ jobs:
           $env:XDG_STATE_HOME = Join-Path $profileRoot 'state'
           $env:XDG_DATA_HOME = Join-Path $profileRoot 'data'
           New-Item -ItemType Directory -Path $env:TRUONGCODE_WORKSPACE -Force | Out-Null
+          # Exercise the actual installed HWND. The second process must
+          # restore this same window, with no new workbench or browser.
+          Add-Type -Name Workbench -Namespace TruongCode -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("user32.dll")]
+          public static extern bool ShowWindowAsync(System.IntPtr hwnd, int command);
+          [System.Runtime.InteropServices.DllImport("user32.dll")]
+          public static extern bool IsWindowVisible(System.IntPtr hwnd);
+          [System.Runtime.InteropServices.DllImport("user32.dll")]
+          public static extern bool IsIconic(System.IntPtr hwnd);
+          '@
           # Close immediately when the native workbench first appears, then
           # exercise shutdown after the same installation has initialized.
           # Each launch must create its own WebView2 host and exit cleanly.
@@ -369,6 +379,51 @@ jobs:
               }
               $originalWindow = $desktop.MainWindowHandle
               Write-Host "Windows $phase main handle $originalWindow, application title $($desktop.MainWindowTitle -eq 'TruongCode')"
+              if ($phase -eq 'reopen') {
+                foreach ($state in @('hidden', 'minimized')) {
+                  $command = if ($state -eq 'hidden') { 0 } else { 6 }
+                  if (-not [TruongCode.Workbench]::ShowWindowAsync($originalWindow, $command)) {
+                    throw "Could not arrange the $state workbench"
+                  }
+                  $limit = [DateTime]::UtcNow.AddSeconds(8)
+                  do {
+                    Start-Sleep -Milliseconds 100
+                    $arranged = if ($state -eq 'hidden') {
+                      -not [TruongCode.Workbench]::IsWindowVisible($originalWindow)
+                    } else {
+                      [TruongCode.Workbench]::IsIconic($originalWindow)
+                    }
+                  } while (-not $arranged -and [DateTime]::UtcNow -lt $limit)
+                  if (-not $arranged) { throw "Workbench never became $state" }
+                  $secondTrace = Join-Path $profileRoot "second-$state.stderr"
+                  $second = Start-Process -FilePath $installed -WorkingDirectory $env:TRUONGCODE_WORKSPACE -RedirectStandardError $secondTrace -PassThru
+                  try {
+                    if (-not $second.WaitForExit(25000) -or $second.ExitCode -ne 0) {
+                      throw "Second launch did not exit successfully for the $state window"
+                    }
+                    # Drain redirected output after the bounded wait succeeds.
+                    $second.WaitForExit()
+                    $events = @(Get-Content -LiteralPath $secondTrace)
+                    if ($events -cnotcontains 'tc-window reopened-existing' -or $events -ccontains 'tc-window creating-main') {
+                      throw 'Second launch did not hand off to the original workbench'
+                    }
+                  } finally {
+                    if (-not $second.HasExited) { $second.Kill($true) }
+                    $second.Dispose()
+                  }
+                  $limit = [DateTime]::UtcNow.AddSeconds(8)
+                  do {
+                    Start-Sleep -Milliseconds 100
+                    $desktop.Refresh()
+                    if ($desktop.HasExited) { throw 'The original workbench exited during relaunch' }
+                    $restored = $desktop.MainWindowHandle -eq $originalWindow -and
+                      [TruongCode.Workbench]::IsWindowVisible($originalWindow) -and
+                      -not [TruongCode.Workbench]::IsIconic($originalWindow) -and $desktop.Responding
+                  } while (-not $restored -and [DateTime]::UtcNow -lt $limit)
+                  if (-not $restored) { throw "The $state workbench was not restored" }
+                  Write-Host "Second launch restored the original $state workbench"
+                }
+              }
               $stopwatch = [Diagnostics.Stopwatch]::StartNew()
               if (-not $desktop.CloseMainWindow()) { throw "Close request was refused during $phase" }
               if (-not $desktop.WaitForExit(30000)) {
@@ -380,9 +435,13 @@ jobs:
               Write-Host "Windows $phase closed after $($stopwatch.ElapsedMilliseconds) ms"
               if ($desktop.ExitCode -ne 0) { throw "Desktop exited with $($desktop.ExitCode)" }
               if ($phase -eq 'reopen') {
+                $desktop.WaitForExit()
                 $finished = @(Get-Content -LiteralPath $trace)
                 if ($finished -cnotcontains 'tc-window onboarding-ready') {
                   throw 'The installed workbench did not reach provider selection'
+                }
+                if (@($finished | Where-Object { $_ -ceq 'tc-window restored-from-launch' }).Count -lt 2) {
+                  throw 'Both relaunches must reach the original UI thread'
                 }
                 Write-Host 'Windows installer opened the provider chooser'
               }
@@ -392,7 +451,7 @@ jobs:
               if (Test-Path -LiteralPath $trace) {
                 # Emit only fixed lifecycle names, never arbitrary native output.
                 $stages = @(Get-Content -LiteralPath $trace | Where-Object {
-                  $_ -cmatch '^tc-window (creating-main|native-ready|setup-complete|onboarding-ready|close-requested|request-exit|destroyed|exit-requested|shutdown-started|shutdown-finished)$'
+                  $_ -cmatch '^tc-window (creating-main|native-ready|setup-complete|onboarding-ready|restored-from-launch|close-requested|request-exit|destroyed|exit-requested|shutdown-started|shutdown-finished)$'
                 })
                 Write-Host "Windows $phase window stages $($stages -join ', ')"
               }

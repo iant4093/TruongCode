@@ -829,9 +829,9 @@ fn draw_chat(
     if let Some(can_dock) = modals.can_dock {
         state.bind_sidebar_dock(can_dock);
     }
-    state.sidebar.panel = modals.sidebar;
+    state.sidebar.panel = modals.overview.links.or(modals.sidebar);
     if let Overlay::Overview(menu) = &mut state.overlay {
-        menu.layout(modals.overview);
+        menu.layout(modals.overview.paging);
     }
     state.debug.mark_local_bar(modals.status.local_debug);
     if let Some(banner) = &mut state.failure {
@@ -1055,7 +1055,7 @@ struct ModalLayout {
     visible_command: Option<super::tool_output::TranscriptCommand>,
     can_dock: Option<bool>,
     sidebar: Option<Box<super::sidebar::Panel>>,
-    overview: (usize, usize),
+    overview: sidebar::DrawerLayout,
     failure: Option<failure::Target>,
     media: Option<super::media::PanelFrame>,
     pip: Option<super::media::pip::Paint>,
@@ -1111,7 +1111,7 @@ fn draw_frame(
             ModalLayout {
                 visible_command: None,
                 can_dock: None,
-                overview: (0, 0),
+                overview: sidebar::DrawerLayout::default(),
                 sidebar: None,
                 failure: None,
                 media: None,
@@ -1493,7 +1493,7 @@ fn render_status(
             ),
             Span::styled("  ", surface),
             Span::styled(
-                state.total_cost(4),
+                state.status_cost(),
                 Style::new().fg(theme.success).bg(theme.surface),
             ),
         ]);
@@ -1784,6 +1784,11 @@ fn render_status(
             local_debug = true;
         }
     }
+    if state.mini_replay.is_none() && hovered.is_none() {
+        // The price immediately precedes the workspace separator. Fit it
+        // only after allocating complete hit targets at normal precision.
+        fit_status_totals(&mut left, workspace_at - 2, usize::from(left_width));
+    }
     if left_width > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(left)),
@@ -1803,6 +1808,35 @@ fn render_status(
         activity,
         directory,
     }
+}
+
+fn fit_status_totals(left: &mut Vec<Span<'static>>, price: usize, width: usize) {
+    let tokens = price - 2;
+    let token_end = left[..=tokens].iter().map(Span::width).sum::<usize>();
+    if token_end > width {
+        // A clipped suffix on e.g. 120.0k would shrink it to 120.
+        left.truncate(tokens);
+        return;
+    }
+    let room = width.saturating_sub(token_end + left[price - 1].width());
+    if left[price].width() <= room {
+        return;
+    }
+    // Never allow clipping to change an amount. Only insignificant
+    // fractional zeroes may be dropped. The shortened label is inert,
+    // and nothing beyond the clipped price moves into the free cells.
+    left.truncate(price + 1);
+    let label = &mut left[price].content;
+    let short = if label.contains('.') {
+        label.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        ""
+    };
+    *label = if Span::raw(short).width() <= room {
+        short.to_owned().into()
+    } else {
+        "".into()
+    };
 }
 
 fn activity_glyph(state: &AppState) -> &'static str {
@@ -2788,13 +2822,12 @@ fn transcript_layout(
             TranscriptEntry::User { text }
                 if opencode_core::agent::starts_with_background_result(text) =>
             {
-                let report =
-                    background_report::describe(text, quiet || state.view.hide_tool_details);
+                let report = background_report::for_view(state, text);
                 out.extend(render_text_block(
                     &report.label,
                     width,
                     report.style(theme),
-                    &[Span::styled("↳ ", theme.muted_style())],
+                    &[Span::styled(chrome.choose("↳ ", "| "), theme.muted_style())],
                 ));
             }
             TranscriptEntry::User { text } if state.prompt_folded(entry_index) => {
@@ -3393,12 +3426,13 @@ fn render_tool_card(
             ));
         }
     }
-    if let Some((paths, count)) = card.patch_labels(state, entry) {
+    if let Some((paths, count, lines)) = card.patch_labels(state, entry) {
         let remaining = width.saturating_sub(spans.iter().map(Span::width).sum::<usize>());
         // A clipped path could look like another file. Prefer an accurate
         // count on narrow layouts, keeping the status and payload size.
         let separator_width = Span::raw(separator).width();
         let label_width = |label: &str| separator_width + Span::raw(label).width();
+        let labels_start = spans.len();
         if !paths.is_empty() && paths.iter().map(|s| label_width(s)).sum::<usize>() <= remaining {
             for path in paths {
                 spans.push(Span::styled(
@@ -3409,6 +3443,17 @@ fn render_tool_card(
         } else if label_width(count) <= remaining {
             spans.push(Span::styled(
                 format!("{separator}{count}"),
+                theme.muted_style(),
+            ));
+        }
+        // A line total must never displace a filename or stand alone.
+        let labels = &spans[labels_start..];
+        if let Some(delta) = lines.filter(|delta| {
+            !labels.is_empty()
+                && labels.iter().map(Span::width).sum::<usize>() + label_width(delta) <= remaining
+        }) {
+            spans.push(Span::styled(
+                format!("{separator}{delta}"),
                 theme.muted_style(),
             ));
         }
@@ -4341,7 +4386,14 @@ fn footer_with_hint(
             }
         }
         Overlay::Fork(menu) => {
-            if menu.preview.is_some() {
+            if let Some(page) = &menu.undo {
+                if menu.visible && page.complete() {
+                    add_key_hint(&mut spans, "Ctrl+D", "move to draft", theme);
+                } else {
+                    add_key_hint(&mut spans, "PgUp/Dn", "read", theme);
+                }
+                add_key_hint(&mut spans, "Backspace", "back", theme);
+            } else if menu.preview.is_some() {
                 add_key_hint(&mut spans, "Ctrl+Y", "fork", theme);
                 add_key_hint(&mut spans, "PgUp/Dn", "read", theme);
                 add_key_hint(&mut spans, "Backspace", "back", theme);
@@ -5924,7 +5976,7 @@ fn render_modal_overlays(
     let mut agent_page = None;
     let mut painted_skill = None;
     let mut media = None;
-    let mut overview = (0, 0);
+    let mut overview = sidebar::DrawerLayout::default();
     let mut tab_picker = None;
     let mut local_session = None;
     let mut saved_ready = false;

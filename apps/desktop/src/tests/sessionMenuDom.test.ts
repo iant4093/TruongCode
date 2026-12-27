@@ -177,6 +177,39 @@ describe('SessionMenu — cross-project row policy (T62)', () => {
 });
 
 describe('SessionMenu — T78 background Stop', () => {
+  it.each(['session', 'context'])('requires a new key press only on the %s Stop action', mode => {
+    const stop = vi.fn();
+    const onClose = vi.fn();
+    if (mode === 'session') render({ running: true, onAction: () => stop(), onClose });
+    else act(() => root.render(createElement(ContextMenu, {
+      request: { id: 1, x: 10, y: 20, label: 'Actions', anchor, sections: [{ id: 'row', items: [
+        { id: 'tab-stop', label: 'Stop turn', onSelect: stop },
+        { id: 'other', label: 'Open', onSelect: vi.fn() },
+      ] }] },
+      onDismiss: onClose,
+    })));
+    const [target, other] = document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
+    expect(target.textContent).toContain('Stop turn');
+    const blocked = (button: HTMLButtonElement, init: KeyboardEventInit) => {
+      const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init });
+      act(() => { button.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    act(() => target.focus());
+    expect(blocked(target, { repeat: true })).toBe(true);
+    expect(blocked(target, { key: ' ', isComposing: true })).toBe(true);
+    expect(blocked(target, { keyCode: 229 })).toBe(true);
+    expect(blocked(target, {})).toBe(false);
+    expect(document.activeElement).toBe(target);
+    expect(blocked(target, { key: 'ArrowDown', repeat: true })).toBe(true);
+    expect(document.activeElement).toBe(other);
+    expect(blocked(other, { repeat: true })).toBe(false);
+    expect(stop).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    act(() => target.click());
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
   it('offers Stop turn first for a running row (including cross-project) and dispatches stop', () => {
     const props = render({ running: true });
     expect(actionIds()[0]).toBe('stop');

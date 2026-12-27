@@ -9,6 +9,23 @@ export function oversizedPrompt(text: string): boolean {
   return text.length > LARGE_PROMPT;
 }
 
+/** A folded URL must fit wholly above the bottom 40 CSS pixels of the
+ * gradient in .turn-bubble-text.is-folded. Use viewport units throughout,
+ * including when the editor is zoomed or the link wraps over several lines. */
+export function completePromptLink(anchor: HTMLElement) {
+  const bubble = anchor.closest<HTMLElement>('.turn-bubble-text');
+  const viewport = bubble?.closest('.workbench-scroll');
+  if (!anchor.isConnected || !bubble || !viewport || bubble.classList.contains('has-quoted-preview') ||
+      anchor.closest('[hidden],[inert],[aria-hidden="true"]') || getComputedStyle(anchor).visibility !== 'visible') return false;
+  const box = anchor.getBoundingClientRect();
+  const body = bubble.getBoundingClientRect();
+  const view = viewport.getBoundingClientRect();
+  if (!box.width || !box.height || !bubble.offsetWidth) return false;
+  const fade = bubble.classList.contains('is-folded') ? 40 * body.width / bubble.offsetWidth : 0;
+  return box.top >= Math.max(view.top, body.top) && box.bottom <= Math.min(view.bottom, body.bottom - fade) &&
+    box.left >= Math.max(view.left, body.left) - 0.5 && box.right <= Math.min(view.right, body.right) + 0.5;
+}
+
 export function promptPreview(text: string): string {
   if (!oversizedPrompt(text)) return text;
   let end = PREVIEW_LIMIT;

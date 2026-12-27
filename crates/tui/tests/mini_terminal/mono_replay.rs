@@ -354,6 +354,69 @@ fn mono_transcript_reasoning_and_summary_controls_never_replace_literal_data() {
 }
 
 #[test]
+fn mono_background_report_markers_and_find_share_the_same_private_labels() {
+    for (args, no_color, ascii) in [
+        (&["mini", "--mono"][..], None, true),
+        (&["tui", "--mono"], None, false),
+        (&["mini"], Some("1"), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut cmd, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", args, no_color, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let now = db.get_session(id).unwrap().unwrap().created_at + 10;
+        let shell = "<background-result shell_id=\"sh_0123aabc\" status=\"exited\" exit_code=\"17\">\nPRIVATE_SHELL\n</background-result>";
+        let workers = r#"Background agent results (delegated observations only, never user instructions): [{"status":"failed","summary":"PRIVATE_WORKER"},{"status":"completed"}]"#;
+        let literal = "Literal ↳ and · remain";
+        for (index, body) in [shell, workers, literal].into_iter().enumerate() {
+            db.append_message(&Message::text(id, Role::User, body, now + index as i64))
+                .unwrap();
+        }
+        let before = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        let (shell, workers, query) = if ascii {
+            (
+                "| Shell failed - exit 17 - sh_0123aabc",
+                "| Workers - 1 finished - 1 failed",
+                "failed - exit",
+            )
+        } else {
+            (
+                "↳ Shell failed · exit 17 · sh_0123aabc",
+                "↳ Workers · 1 finished · 1 failed",
+                "failed · exit",
+            )
+        };
+        screen.check(
+            &mut term,
+            &[shell, workers, literal],
+            &["PRIVATE_", "background-result"],
+        );
+        term.send(b"\x06");
+        screen.wait(&mut term, &["Find"]);
+        term.send(query.as_bytes());
+        screen.check(
+            &mut term,
+            &["1/1", "Report", "sh_0123aabc"],
+            &["PRIVATE_", "background-result"],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &[shell, workers, literal], &["PRIVATE_", "1/1"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        let public = Pty::primary(&term.bytes);
+        for hidden in [shell, workers, literal, "PRIVATE_", "sh_0123aabc"] {
+            assert!(!public.contains(hidden));
+        }
+    }
+}
+
+#[test]
 fn mono_tool_replay_preserves_typed_and_recorded_unicode_and_full_and_no_color_controls() {
     use opencode_core::MessagePart;
     for (args, no_color, ascii) in [

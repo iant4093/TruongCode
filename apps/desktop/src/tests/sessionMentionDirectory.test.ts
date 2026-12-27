@@ -114,6 +114,24 @@ it('requires an unambiguous sibling of the active visible workspace root', () =>
   }
 });
 
+it('limits additional hover metadata to safe, loaded siblings of the visible current chat', () => {
+  const read = (record = board, hidden: string[] = [], archived: string[] = [], pending: string[] = []) =>
+    sessionMentionDirectory(record, overview, first.id, hidden, archived, pending);
+  expect(read().preview(latest.id)).toEqual({
+    hint: 'Open session: Latest title · project', title: latest.title, updated: NOW,
+  });
+  for (const id of [first.id, remote.id, 'unavailable']) expect(read().preview(id)).toBeUndefined();
+  for (const id of [first.id, latest.id]) {
+    expect(read(board, [id]).preview(latest.id)).toBeUndefined();
+    expect(read(board, [], [id]).preview(latest.id)).toBeUndefined();
+    expect(read(board, [], [], [id]).preview(latest.id)).toBeUndefined();
+  }
+  for (const title of ['not\na name', 'Bidi\u202e title', 'A'.repeat(65) + first.id]) {
+    expect(read({ ...board, sessions: [first, { ...latest, title }] }).preview(latest.id)).toBeUndefined();
+  }
+  expect(read({ ...board, sessions: [first, latest, latest] }).preview(latest.id)).toBeUndefined();
+});
+
 it('ranks exact IDs and titles before prefixes, choosing newest ties without reordering caller data', () => {
   const rows = Array.from({ length: 300 }, (_, i) => ({
     ...remote,

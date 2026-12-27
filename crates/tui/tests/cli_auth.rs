@@ -1943,6 +1943,8 @@ async fn login_shortcut_help_matches_auth_login_options_without_loading_private_
             "--method <METHOD>",
             "api, api-key",
             "api, api-key, env",
+            "api, api-key, env, profile",
+            "guided login",
             "offline",
             "takes precedence",
         ] {
@@ -2278,6 +2280,156 @@ async fn offline_login(command: &mut TokioCommand, expected: &str) {
     } else {
         assert!(output.stdout.is_empty());
         assert_eq!(stderr_of(&output), answer);
+    }
+}
+
+#[tokio::test]
+async fn guided_profile_login_requires_a_terminal_and_accepts_no_presupplied_fields() {
+    let env = TestEnv::new();
+    env.write_global_config("HIDDEN invalid [");
+    for prefix in [&["login"][..], &["auth", "login"][..]] {
+        for target in [&[][..], &["openai"][..]] {
+            let args = [prefix, target, &["--method=profile"]].concat();
+            offline_login(
+                &mut env.command(&args),
+                "error: Use --method profile in a terminal. For scripts, use --answer with an action and profile.",
+            )
+            .await;
+        }
+        for fields in [
+            ["--answer", "action=create"],
+            ["--answer", "profile=HIDDEN"],
+            ["--answer", "region=[]"],
+            ["--answer", "region=\"west\""],
+            ["--answer", "team=HIDDEN"],
+            ["--profile", "HIDDEN"],
+        ] {
+            let args = [prefix, &["openai", "--method", "profile"], &fields].concat();
+            offline_login(
+                &mut env.command(&args),
+                "error: Omit --profile and --answer with --method profile.",
+            )
+            .await;
+        }
+        for value in [
+            "region=[]",
+            "region=\"west\"",
+            "team=HIDDEN",
+            "hidden=HIDDEN",
+        ] {
+            let args = [prefix, &["openai", "--answer", value]].concat();
+            offline_login(
+                &mut env.command(&args),
+                "error: Unknown login field. Use only action and profile.",
+            )
+            .await;
+        }
+    }
+    assert!(!env.auth_path().exists() && !env.oauth_store_path().exists());
+    assert!(!env.data_home.join("opencode-rs").exists());
+    assert!(!env.state_home.join("opencode-rs").exists());
+}
+
+#[tokio::test]
+async fn login_profile_labels_reject_bound_values_and_private_names_before_key_input() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    for label in ["team-token", "xNorthAreax", "xSouthAreax", "xOlderAreax"] {
+        if label == "xOlderAreax" {
+            store.save_profile("other", "old", "OlderArea").unwrap();
+            store.save_profile("other", "new", "LatestArea").unwrap();
+        }
+        let before = std::fs::read(env.auth_path()).ok();
+        let answer = format!("profile={label}");
+        for args in [
+            &["login", "openai", "--profile", label][..],
+            &[
+                "auth",
+                "login",
+                "openai",
+                "--answer",
+                "action=create",
+                "--answer",
+                &answer,
+            ],
+        ] {
+            let mut cmd = env.command(args);
+            cmd.env("META_API_KEY", "NorthArea")
+                .env("META_MODEL_API_KEY", " SouthArea ");
+            offline_login(
+                &mut cmd,
+                "error: Choose a public profile name without credential material.",
+            )
+            .await;
+            assert!(std::fs::read(env.auth_path()).ok() == before);
+        }
+    }
+    assert!(!env.state_home.join("opencode-rs").exists());
+
+    let before = std::fs::read(env.auth_path()).unwrap();
+    let mut explicit = env.command(&[
+        "auth",
+        "login",
+        "openai",
+        "--profile",
+        "xOlderAreax",
+        "--log-level=debug",
+    ]);
+    offline_login(
+        &mut explicit,
+        "error: Choose a public profile name without credential material.",
+    )
+    .await;
+    let log = std::fs::read_to_string(env.state_home.join("opencode-rs/debug.log")).unwrap();
+    assert!(!log.contains("OlderArea") && !log.contains("LatestArea"));
+    assert!(std::fs::read(env.auth_path()).unwrap() == before);
+}
+
+#[tokio::test]
+async fn login_profile_labels_never_store_a_new_key_or_break_account_listing() {
+    let env = TestEnv::new();
+    env.write_models();
+    let name = "TeamLake";
+    let create = ["login", "openai", "--profile", name];
+    let first = env.run_cli(&create, Some(" Lake "), &[]).await;
+    assert_exit(&first, 1, "first login");
+    assert!(!env.auth_path().exists());
+    assert_no_secret(&first, &["Lake"], "first login");
+
+    let saved = env.run_cli(&create, Some(OPENAI_SECRET), &[]).await;
+    assert_exit(&saved, 0, "save profile");
+    let before = std::fs::read(env.auth_path()).unwrap();
+    for args in [
+        &create[..],
+        &["auth", "login", "openai", "--answer", "action=current"],
+        &[
+            "login",
+            "openai",
+            "--answer",
+            "action=replace",
+            "--answer",
+            "profile=TeamLake",
+        ],
+    ] {
+        let output = env.run_cli(args, Some("Lake"), &[]).await;
+        assert_exit(&output, 1, "key overlaps the profile name");
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            stderr_of(&output),
+            "error: Choose a profile name that does not contain the key.\n"
+        );
+        assert!(std::fs::read(env.auth_path()).unwrap() == before);
+    }
+    for args in [
+        &["auth", "list", "--json"][..],
+        &["auth", "list", "--json", "--connected"],
+    ] {
+        let output = env.run_cli(args, None, &[]).await;
+        assert_exit(&output, 0, "profile remains visible");
+        assert_no_secret(&output, &[OPENAI_SECRET], "profile remains visible");
+        let reports: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(reports.to_string().contains(name));
     }
 }
 

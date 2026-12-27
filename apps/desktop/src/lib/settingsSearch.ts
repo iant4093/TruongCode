@@ -45,6 +45,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Turn tokens', 'usage per reply steps cache hit cached input output total counts'],
     ['Wrap code blocks', 'lines horizontal scroll long line wrapping snippets markdown'],
     ['Wrap file lines', 'source viewer editor files horizontal scrolling long text word wrapping'],
+    ['Wrap prose lines', 'markdown md mdx text txt readme document prose wrapping paragraphs rst asciidoc adoc'],
     ['Collapse long messages', 'fold user prompts requests read more expand show less'],
     ['Find previews', 'in session search match snippets hover transcript timeline'],
     ['Scroll to bottom on send', 'auto scroll submit jump latest follow stay in place'],

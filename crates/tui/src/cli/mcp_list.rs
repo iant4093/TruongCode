@@ -2,10 +2,66 @@
 //! cannot fit. Only human output consults the terminal width.
 use super::{
     display, mcp_timeout, render_table,
-    stats::layout::{cells, line},
+    stats::layout::{cells, line, wrap},
     yes_no,
 };
 use std::io::{self, Write};
+
+fn public_label(name: &str) -> &str {
+    if name.chars().count() <= opencode_integrations::mcp::MAX_NAME_CHARS
+        && !name.contains("://")
+        && !name.contains(['@', '?', '='])
+        && super::auth_picker::public_name(name)
+        && cells(name) > 0
+    {
+        name
+    } else {
+        "[hidden]"
+    }
+}
+
+/// The manager has settled every startup attempt. A rejected login has
+/// its own typed state, independent of server error and auth message text.
+pub(super) fn short(
+    out: &mut impl Write,
+    list: &mcp_timeout::Report,
+    columns: Option<usize>,
+) -> io::Result<()> {
+    let width = columns.unwrap_or(usize::MAX);
+    if list.servers.is_empty() {
+        return wrap(out, width, "", "No MCP servers configured");
+    }
+    let rows = list
+        .servers
+        .iter()
+        .map(|entry| {
+            let server = &entry.server;
+            let (icon, status) =
+                match (server.enabled, server.connected, server.auth.state.as_str()) {
+                    (false, _, _) => ("○", "disabled"),
+                    (true, _, "needs_auth") => ("⚠", "needs authentication"),
+                    (true, true, _) => ("✓", "connected"),
+                    _ => ("✗", "failed"),
+                };
+            (icon, public_label(&server.name), status)
+        })
+        .collect::<Vec<_>>();
+    let longest = rows
+        .iter()
+        .map(|(_, name, _)| cells(name))
+        .max()
+        .unwrap_or_default();
+    for (icon, name, status) in rows {
+        if cells(icon) + 1 + longest + 2 + cells(status) <= width {
+            let space = longest - cells(name) + 2;
+            writeln!(out, "{icon} {name}{:space$}{status}", "")?;
+        } else {
+            wrap(out, width, "", &format!("{icon} {name}"))?;
+            wrap(out, width, if width >= 20 { "  " } else { "" }, status)?;
+        }
+    }
+    Ok(())
+}
 
 const GUIDE: &str = concat!(
     "`mcp list` connects enabled servers to report live counts. Disabled servers remain stopped. ",
@@ -246,6 +302,48 @@ mod tests {
         let mut bytes = Vec::new();
         render(&mut bytes, report, width).unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn short_status_uses_final_state_only_and_withholds_private_or_unbounded_names() {
+        let mut failed = entry("broken", "failed");
+        failed.server.auth.state = "authorized".into();
+        failed.server.error = Some("401 Unauthorized PRIVATE_URL".into());
+        let mut login = entry("login", "failed");
+        login.server.error = None;
+        login.server.auth.message = None;
+        let report = Report {
+            servers: vec![
+                failed,
+                login,
+                entry("online", "connected"),
+                entry("pause", "disabled"),
+                entry("secret-CONTENT", "disabled"),
+                entry("https://example.invalid/private", "disabled"),
+                entry("inert\u{202e}line", "disabled"),
+                entry("control\nrow", "disabled"),
+                entry(&"x".repeat(257), "disabled"),
+            ],
+        };
+        let expected = format!(
+            "✗ broken    failed\n⚠ login     needs authentication\n✓ online    connected\n○ pause     disabled\n{}",
+            "○ [hidden]  disabled\n".repeat(5)
+        );
+        for columns in [None, Some(512), Some(36), Some(18), Some(9)] {
+            let mut out = Vec::new();
+            short(&mut out, &report, columns).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            if let Some(width) = columns {
+                assert!(text.lines().all(|row| cells(row) <= width));
+            }
+            if columns.is_none_or(|width| width >= 36) {
+                assert_eq!(text, expected);
+            } else {
+                let compact = |value: &str| value.split_whitespace().collect::<String>();
+                assert_eq!(compact(&text), compact(&expected));
+            }
+            assert!(!text.contains("pending") && !text.contains("PRIVATE_"));
+        }
     }
 
     #[test]

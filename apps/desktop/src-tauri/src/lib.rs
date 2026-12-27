@@ -65,6 +65,10 @@ pub mod terminal;
 pub mod updater;
 mod window_placement;
 mod window_trace;
+#[cfg(any(windows, test))]
+mod windows_activation;
+#[cfg(windows)]
+pub use windows_activation::Unavailable as ActivationUnavailable;
 pub mod workspace_files;
 pub mod workspace_watch;
 pub mod worktrees;
@@ -200,12 +204,20 @@ use window_trace::stage as trace_window;
 /// (for example a malformed config at compile time); runtime/config/auth
 /// problems are surfaced to the frontend through `bootstrap` instead.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    let activation = match windows_activation::acquire()? {
+        windows_activation::Launch::Forwarded => {
+            trace_window("reopened-existing");
+            return Ok(());
+        }
+        windows_activation::Launch::Start(service) => service,
+    };
     opencode_integrations::config::provider_roots::capture();
     let builder = tauri::Builder::default();
     #[cfg(windows)]
     let builder = system_tray::attach(builder);
     let application = with_commands(builder)
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
             let activity = activity::Activity::desktop(handle.clone());
             let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(handle.clone()));
@@ -265,6 +277,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.manage(browser);
             trace_window("creating-main");
             create_main_window(app)?;
+            #[cfg(windows)]
+            if let Some(activation) = activation {
+                app.manage(activation.listen(handle)?);
+            }
             trace_window("setup-complete");
             Ok(())
         })
@@ -286,6 +302,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let tauri::RunEvent::Exit = event {
             trace_window("shutdown-started");
+            #[cfg(windows)]
+            if let Some(listener) = handle.try_state::<windows_activation::Listener>() {
+                listener.stop();
+            }
             if let Some(runtime) = handle.try_state::<Arc<AppRuntime>>() {
                 tauri::async_runtime::block_on(shutdown_desktop(handle, runtime.inner()));
                 trace_window("shutdown-finished");

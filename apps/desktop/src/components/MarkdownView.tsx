@@ -37,7 +37,7 @@ import { bindInlineFiles, guardPreviewCode } from '../lib/inlineFile';
 import { replyImagePlan } from '../lib/replyImage';
 import { splitMermaidFences } from '../lib/mermaidFences';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
-import { bindSessionChip, sessionChipToken, type ChipToken } from '../lib/sessionChip';
+import { bindSessionChip, sessionChipHint, sessionChipToken, type ChipToken } from '../lib/sessionChip';
 import {
   MAX_SESSION_MENTIONS_PER_TEXT,
   sessionLinkLabel,
@@ -177,7 +177,7 @@ const MarkdownViewImpl: FC<{
           const title = links?.get(id)?.title;
           token.sibling = button => !!siblingSource && !!root.current?.contains(button) && siblingSource.owner(id) === created &&
             links?.get(id)?.title === title && button.textContent === sessionLinkLabel(id, title) &&
-            button.title === sessionLinkTitle(id, links?.get(id)) && siblingSource.current(button);
+            sessionChipHint(button) === sessionLinkTitle(id, links?.get(id)) && siblingSource.current(button);
         }
         chips.push(token);
       },

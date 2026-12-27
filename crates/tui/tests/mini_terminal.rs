@@ -195,11 +195,15 @@ impl Drop for Pty {
 }
 
 fn flags(file: &File) -> libc::tcflag_t {
+    tty_attributes(file).c_lflag
+}
+
+fn tty_attributes(file: &File) -> libc::termios {
     let mut value = std::mem::MaybeUninit::<libc::termios>::uninit();
     // SAFETY: a successful query initializes this owned terminal's attributes.
     unsafe {
         assert_eq!(libc::tcgetattr(file.as_raw_fd(), value.as_mut_ptr()), 0);
-        value.assume_init().c_lflag
+        value.assume_init()
     }
 }
 
@@ -371,11 +375,33 @@ impl Pty {
     fn attach_with_size(cmd: Command, capture_stdout: bool, size: libc::winsize) -> Self {
         Self::attach_input(cmd, capture_stdout, size, false)
     }
-    fn attach_input(
+    fn attach_input(cmd: Command, capture_stdout: bool, size: libc::winsize, piped: bool) -> Self {
+        Self::attach_configured(cmd, capture_stdout, size, piped, |_| {})
+    }
+
+    // Inspect the exact CLI bytes while keeping a real terminal, size,
+    // input and stderr. Darwin can insert CR twice when ONLCR expands a
+    // newline with just one byte free in the slave output queue. Disable
+    // output translation before spawn instead of scrubbing captured bytes.
+    fn listing(cmd: Command, columns: u16, piped: bool) -> Self {
+        Self::attach_configured(cmd, false, geometry(30, columns), piped, |slave| {
+            let mut modes = tty_attributes(slave);
+            modes.c_oflag &= !libc::OPOST;
+            // SAFETY: this fresh PTY has no child yet. Set its own attributes
+            // synchronously without changing the caller's terminal.
+            assert_eq!(
+                unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &modes) },
+                0
+            );
+        })
+    }
+
+    fn attach_configured(
         mut cmd: Command,
         capture_stdout: bool,
         mut size: libc::winsize,
         piped: bool,
+        configure: impl FnOnce(&File),
     ) -> Self {
         let (mut a, mut b) = (-1, -1);
         // SAFETY: valid descriptor outputs, no name buffer, default modes
@@ -400,6 +426,7 @@ impl Pty {
                 0
             );
         }
+        configure(&slave);
         let initial = flags(&slave);
         if piped {
             cmd.stdin(std::process::Stdio::piped());
@@ -11143,6 +11170,67 @@ fn export_workspace(root: &Path) -> ConfigPaths {
 }
 
 #[test]
+fn terminal_export_picker_never_replaces_a_late_file_or_follows_a_replaced_directory() {
+    for sanitize in [false, true] {
+        for replace_parent in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = export_workspace(root.path());
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            let row = db
+                .create_session(
+                    &NewSession::new(normalize_path(&paths.workspace_root), "test")
+                        .with_title("Export me"),
+                )
+                .unwrap();
+            db.append_message(&Message::text(
+                row.id,
+                Role::User,
+                "PRIVATE_PAYLOAD",
+                row.created_at,
+            ))
+            .unwrap();
+            let folder = root.path().join("PRIVATE_EXPORT");
+            let original = root.path().join("original");
+            fs::create_dir(&folder).unwrap();
+            let output = folder.join("backup");
+            let mut args = vec![
+                "session",
+                "export",
+                "--pick",
+                "-o",
+                output.to_str().unwrap(),
+                "--json",
+            ];
+            if sanitize {
+                args.push("--sanitize");
+            }
+            let mut term = launch_export(root.path(), &paths.workspace_root, &args);
+            term.wait("Export me");
+            term.wait("Enter Export");
+            term.wait("\x1b[?25h");
+            assert!(!output.exists());
+            if replace_parent {
+                fs::rename(&folder, &original).unwrap();
+                fs::create_dir(&folder).unwrap();
+            } else {
+                fs::write(&output, b"other writer").unwrap();
+            }
+            term.send(b"\r");
+            assert!(finish_export(&mut term, 1).is_empty());
+            assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_"));
+            assert!(Pty::primary(&term.bytes).contains("new export file"));
+            if replace_parent {
+                assert_eq!(fs::read_dir(&original).unwrap().count(), 0);
+                assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+            } else {
+                assert_eq!(fs::read(&output).unwrap(), b"other writer");
+                assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+            }
+        }
+    }
+}
+
+#[test]
 fn terminal_recording_export_picker_only_publishes_confirmed_bytes_to_a_new_file() {
     use opencode_core::{encode_base64, MessagePart};
     for case in ["cancel", "changed", "raced", "save"] {
@@ -12516,6 +12604,98 @@ async fn mini_pty_only_spends_on_a_painted_goal_and_never_prints_private_reviews
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn side_answer_source_is_a_separate_private_view_in_both_terminal_layouts() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("fixture.jsonl");
+        let answer = "**PRIVATE_FORMATTING**";
+        let turn = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap()
+            .replace("All done", answer);
+        fs::write(&cassette, format!("{turn}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(root.path(), server.base_url(), &["--no-replay"])
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"\x1b[200~/btw PRIVATE_SOURCE_QUESTION\x1b[201~\r");
+        screen.wait(&mut term, &["Review side question", "Ctrl+Y"]);
+        assert_eq!(server.request_count(), 0);
+        term.send(b"\x19");
+        screen.check(
+            &mut term,
+            &["PRIVATE_FORMATTING", "S Source"],
+            &[answer, "C Copy"],
+        );
+        // Only toggle the presentation here. Copying is exercised with
+        // a fake sink in unit tests, never a system clipboard.
+        term.send(b"s");
+        screen.wait(
+            &mut term,
+            &["Answer source", answer, "S Markdown", "C Copy"],
+        );
+        for (cols, rows) in [(44_u16, 12_u16), (76, 20)] {
+            screen = WorkbenchScreen {
+                parser: vt100::Parser::new(rows.try_into().unwrap(), cols.try_into().unwrap(), 0),
+                parsed: term.bytes.len(),
+            };
+            term.resize(rows, cols);
+            if cols < 50 {
+                screen.check(&mut term, &["Resize for /btw"], &[answer, "C Copy"]);
+            } else {
+                screen.wait(
+                    &mut term,
+                    &["Answer source", answer, "S Markdown", "C Copy"],
+                );
+            }
+        }
+        term.send(b"s");
+        screen.check(
+            &mut term,
+            &["PRIVATE_FORMATTING", "S Source"],
+            &[answer, "C Copy"],
+        );
+        term.send(b"r");
+        screen.check(
+            &mut term,
+            &["PRIVATE_SOURCE_QUESTION", "Enter Review"],
+            &[answer],
+        );
+        term.send(b"\x1b");
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        term.shutdown();
+        let primary = Pty::primary(&term.bytes);
+        for private in [
+            "PRIVATE_FORMATTING",
+            "PRIVATE_SOURCE_QUESTION",
+            "Answer source",
+            "S Markdown",
+        ] {
+            assert!(!primary.contains(private), "{private}");
+        }
+        assert_eq!(server.request_count(), 1);
+        assert!(!server.recorded_requests()[0]
+            .json()
+            .to_string()
+            .contains("PRIVATE_FORMATTING"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mini_pty_side_question_and_answer_never_enter_native_scrollback() {
     let root = tempfile::tempdir().unwrap();
     let cassette = root.path().join("fixture.jsonl");
@@ -12715,6 +12895,78 @@ fn mini_pty_clear_visible_screen_restores_footer_without_replaying_history() {
     assert_eq!(public.matches("RECENT_REPLY").count(), 1);
     assert!(!public.contains("\x1b[3J"));
     assert_eq!(public.matches("\x1b[H\x1b[0m\r\x1b[J").count(), 1);
+}
+
+#[test]
+fn terminal_copy_projection_refuses_protected_markdown_and_keeps_safe_source_exact() {
+    for mode in ["tui", "mini"] {
+        for (command, blocked) in [("/copy", true), ("/copy chat", true), ("/copy", false)] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let mut child =
+                Pty::fixture_command(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+            // Deliberately force the test-owned PTY sink. Never use a
+            // system clipboard or forward these bytes to an actual terminal.
+            child.env("SSH_CONNECTION", "test-only");
+            let paths =
+                ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            let session = db.list_sessions().unwrap().pop().unwrap();
+            let source = if blocked {
+                "CHECK_BODY synthetic-**pty**-credential"
+            } else {
+                "CHECK_BODY **Résumé** [label](https://example.org)"
+            };
+            db.append_message(&Message::text(
+                session.id,
+                Role::Assistant,
+                source,
+                session.created_at + 10,
+            ))
+            .unwrap();
+            let before = db.load_messages(session.id).unwrap();
+            let mut term = Pty::attach(child, false);
+            term.wait_for_draft_frame("CHECK_BODY");
+            term.send(format!("{command}\r").as_bytes());
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let receipt = if blocked {
+                "Copy blocked"
+            } else {
+                "Copy sent to terminal."
+            };
+            while !term
+                .bytes
+                .windows(receipt.len())
+                .any(|chunk| chunk == receipt.as_bytes())
+            {
+                assert!(
+                    Instant::now() < deadline && term.child.try_wait().unwrap().is_none(),
+                    "Missing private copy receipt in {mode}"
+                );
+                term.pump();
+            }
+            term.shutdown();
+            let private = String::from_utf8_lossy(&term.bytes);
+            assert_eq!(private.matches("\x1b]52;").count(), usize::from(!blocked));
+            if !blocked {
+                let encoded = private
+                    .split_once("\x1b]52;c;")
+                    .unwrap()
+                    .1
+                    .split_once('\x07')
+                    .unwrap()
+                    .0;
+                assert!(opencode_core::decode_base64(encoded).unwrap() == source.as_bytes());
+            }
+            let primary = Pty::primary(&term.bytes);
+            assert!(
+                !primary.contains("\x1b]52;")
+                    && !primary.contains("CHECK_BODY")
+                    && !primary.contains(receipt)
+            );
+            assert_eq!(db.load_messages(session.id).unwrap(), before);
+        }
+    }
 }
 
 #[test]
@@ -15924,6 +16176,88 @@ impl WorkbenchScreen {
         term.send(word.as_bytes());
         self.wait(term, &[&format!("› {word}  ↵")]);
         term.send(b"\r");
+    }
+}
+
+#[test]
+fn empty_terminal_picker_from_slash_and_palette_needs_a_separate_launch_review() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut cmd, session) = Pty::session_fixture(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[mode],
+            None,
+            None,
+            None,
+            None,
+        );
+        cmd.args(["-s", &session.to_string()])
+            .env("SHELL", "/bin/sh");
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            canonicalize_workspace(&root.path().join("project")).unwrap(),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(session).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY", "● ready"]);
+        let menu = [
+            "Local terminals",
+            "› + New terminal",
+            "Enter / click",
+            "Esc Hide",
+        ];
+        let no_shell = [
+            "x Close",
+            "1–4 Focus",
+            "Working directory",
+            "Type OPEN",
+            "Terminal 1",
+        ];
+        term.send(b"/terminal list\r\r");
+        screen.check(&mut term, &menu, &no_shell);
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &[
+                "Open local terminal",
+                "Working directory",
+                "Type OPEN then Enter",
+            ],
+            &["Terminal 1", "Local terminals"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["RECENT_REPLY", "● ready"],
+            &["Open local terminal"],
+        );
+        term.send(b"private_picker_draft\x10terminal.select");
+        screen.wait(&mut term, &["Select terminal", "terminal.select"]);
+        term.send(b"\r\r");
+        screen.check(&mut term, &menu, &no_shell);
+        // Both surfaces have their own paint barrier. A trailing Enter
+        // must neither open a review nor send the draft on dismissal.
+        term.send(&[F12, b"\r"].concat());
+        screen.check(
+            &mut term,
+            &["private_picker_draft", "● ready"],
+            &["Local terminals", "Open local terminal", "Terminal 1"],
+        );
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "New terminal",
+            "Type OPEN",
+            "Working directory",
+            "private_picker_draft",
+        ] {
+            assert!(!public.contains(hidden), "{mode} leaked {hidden}");
+        }
+        assert_eq!(db.load_messages(session).unwrap(), before);
     }
 }
 

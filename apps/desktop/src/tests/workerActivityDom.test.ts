@@ -137,6 +137,25 @@ describe('Active worker review', () => {
     expect(host.invoke).toHaveBeenCalledWith('dismiss_session_workers', { reviewId });
   });
 
+  it('does not arm or confirm a worker stop with a repeated or composing key', async () => {
+    await mount();
+    await click(trigger());
+    for (const item of [choose, confirm]) {
+      const button = item();
+      await act(async () => button.focus());
+      for (const init of [{ repeat: true }, { isComposing: true }, { key: ' ', keyCode: 229 }]) {
+        const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init });
+        await act(async () => { button.dispatchEvent(event); });
+        expect(event.defaultPrevented).toBe(true);
+        expect(document.activeElement).toBe(button);
+        expect(item()).toBe(button);
+        expect(stop).not.toHaveBeenCalled();
+      }
+      await click(button);
+    }
+    expect(stop.mock.calls).toEqual([[{ target, id: row.id, ticket, reviewId }]]);
+  });
+
   it('confirms explicitly and sends one stop for exactly the reviewed launch', async () => {
     let resolve!: (ok: boolean) => void;
     stop.mockReturnValueOnce(new Promise<boolean>((done) => { resolve = done; }));

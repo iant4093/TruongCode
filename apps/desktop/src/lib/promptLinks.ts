@@ -1,6 +1,6 @@
 import { replyTarget } from './fileNavigation';
 import { sanitizeNotificationText } from './notifications';
-import { oversizedPrompt } from './promptLayout';
+import { oversizedPrompt, promptPreview } from './promptLayout';
 import { sessionMentions, tokenizeSessionMentions, type SessionTextSegment } from './sessionMentions';
 
 export interface PromptLink {
@@ -73,26 +73,48 @@ type Segment = SessionTextSegment | PromptLink;
 /** No Markdown interpretation. The ranges stay in UTF-16 offsets in the
  * exact prompt. Session tokens keep precedence even inside a candidate. */
 export function promptSegments(text: string, links: boolean): Segment[] {
-  if (!links || oversizedPrompt(text) || !/https?:\/\//i.test(text) || DIRECTION.test(text)) {
-    return tokenizeSessionMentions(text);
-  }
+  if (!links || oversizedPrompt(text)) return tokenizeSessionMentions(text);
+  return withLinks(text, text, text);
+}
+
+/** The first layout chunk, expanded prompt and collapsed prefix share
+ * offsets. Never scan the rest of an oversized message for URLs. */
+export function displayedPromptSegments(text: string, original?: string): Segment[] {
+  if (!original || !oversizedPrompt(original)) return promptSegments(text, text === original);
+  const prefix = promptPreview(original);
+  if (!text.startsWith(prefix) || text.length > original.length) return tokenizeSessionMentions(text);
+  return withLinks(text, prefix, original);
+}
+
+/** Check the exact URL against the raw request again at activation. */
+export function ownsPromptLink(original: string, link: PromptLink) {
+  const prefix = promptPreview(original);
+  return withLinks(prefix, prefix, original).some(item => item.kind === 'web' &&
+    item.start === link.start && item.raw === link.raw && item.url === link.url);
+}
+
+function withLinks(text: string, scan: string, original: string): Segment[] {
+  if (!/https?:\/\//i.test(scan) || DIRECTION.test(scan)) return tokenizeSessionMentions(text);
   const sessions = sessionMentions(text);
   const ranges: { start: number; end: number; item: Segment }[] = sessions.map(({ start, end, raw, id }) =>
     ({ start, end, item: { kind: 'session', raw, id } }));
   const urls = /https?:\/\/[^\s<>"'\x60«»‹›—‘-‟…、。〈-】〔-〟﹐-﹫！-／：-＠［-｀｛-･]+/giu;
   let attempts = 0;
   let count = 0;
-  for (const match of text.matchAll(urls)) {
+  for (const match of scan.matchAll(urls)) {
     if (++attempts > MAX_CANDIDATES || count === PROMPT_LINK_LIMIT) break;
     const start = match.index;
     if (match[0].length > MAX_URL || !boundary(text, start)) continue;
     const stop = start + match[0].length;
+    // A layout cut is not punctuation. Inspect the next two original
+    // characters even when they fall just outside the rendered prefix.
+    if (stop === scan.length && stop < original.length && !/\s/u.test(original[stop])) continue;
     // A Unicode dot or quote inside a hostname can look like a normal
     // separator or hide a userinfo delimiter. Never activate a prefix.
-    if (stop + 1 < text.length && !/\s/u.test(text[stop]) && /^https?:\/\/[^/?#]+$/i.test(match[0]) &&
-        /[a-z0-9@/%_-]/i.test(text[stop + 1])) continue;
-    if (stop + 1 < text.length && /[<>"'\x60]/.test(text[stop]) &&
-        !/[\s.,;:!?)\]}]/.test(text[stop + 1])) continue;
+    if (stop + 1 < original.length && !/\s/u.test(original[stop]) && /^https?:\/\/[^/?#]+$/i.test(match[0]) &&
+        /[a-z0-9@/%_-]/i.test(original[stop + 1])) continue;
+    if (stop + 1 < original.length && /[<>"'\x60]/.test(original[stop]) &&
+        !/[\s.,;:!?)\]}]/.test(original[stop + 1])) continue;
     const raw = match[0].slice(0, proseEnd(match[0]));
     const end = start + raw.length;
     if (sessions.some(session => start < session.end && end > session.start)) continue;

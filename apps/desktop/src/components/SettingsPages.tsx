@@ -1334,11 +1334,18 @@ export function TimelinePanel({ preferences, onChangePreferences }: DisplayPanel
             onChange={(wrapCodeBlocks) => onChangePreferences({ wrapCodeBlocks })}
           />
         </Row>
-        <Row title="Wrap file lines" description="Fit long source lines to the width of the file viewer.">
+        <Row title="Wrap file lines" description="Fit long lines of code to the viewer or dock.">
           <ToggleSwitch
             label="Wrap file lines"
             checked={preferences.wrapFileLines}
             onChange={(wrapFileLines) => onChangePreferences({ wrapFileLines })}
+          />
+        </Row>
+        <Row title="Wrap prose lines" description="Wrap plain text, Markdown and other prose when viewing the source.">
+          <ToggleSwitch
+            label="Wrap prose lines"
+            checked={preferences.wrapProseLines}
+            onChange={(wrapProseLines) => onChangePreferences({ wrapProseLines })}
           />
         </Row>
         <Row title="Collapse long messages" description="Show the first eight lines of your messages over 12 lines.">

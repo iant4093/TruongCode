@@ -76,7 +76,20 @@ fn error(text: &str) -> CliError {
 }
 
 impl<'a> Form<'a> {
-    pub(in crate::cli) fn parse(values: &'a [String]) -> Result<Option<Self>, CliError> {
+    pub(in crate::cli) fn parse(args: &'a crate::cli::LoginArgs) -> Result<Option<Self>, CliError> {
+        let values = &args.answer;
+        if args.guided_profile() {
+            if args.profile.is_some() || !values.is_empty() {
+                return Err(error("Omit --profile and --answer with --method profile."));
+            }
+            if !interactive() {
+                return Err(error("Use --method profile in a terminal. For scripts, use --answer with an action and profile."));
+            }
+            return Ok(Some(Self {
+                action: None,
+                profile: None,
+            }));
+        }
         if values.is_empty() {
             return Ok(None);
         }
@@ -127,18 +140,40 @@ impl<'a> Form<'a> {
         auth: &AuthFile,
         provider: &str,
         environment: &super::Environment<'_>,
+        reviewed_account: impl Fn() -> Result<AuthFile, CliError>,
     ) -> Result<String, CliError> {
-        let action = match self.action {
-            Some(action) => action,
-            None if interactive() => choose_action()?,
-            None => {
-                return Err(error(
-                    "Supply --answer action=create or action=replace without a terminal.",
-                ))
-            }
-        };
+        if self.action.is_none() && !interactive() {
+            return Err(error(
+                "Supply --answer action=create or action=replace without a terminal.",
+            ));
+        }
+        // Only --method profile starts with both fields unset.
+        let guided = self.action.is_none() && self.profile.is_none();
+        // Provider selection may itself have taken place in a picker.
+        let fresh = guided.then(&reviewed_account).transpose()?;
+        let auth = fresh.as_ref().unwrap_or(auth);
         let entry = auth.providers.get(provider);
         let names = entry.map(profile_choices).transpose()?.unwrap_or_default();
+        let candidates = if guided {
+            Some(replacements(&names, auth, store, provider, environment)?)
+        } else {
+            None
+        };
+        let action = match self.action {
+            Some(action) => action,
+            None => choose_action(candidates.as_ref().is_none_or(|c| !c.is_empty()))?,
+        };
+        // Do not display any names or enter the next field if the chosen
+        // provider, route or visible replacements changed during review.
+        if let Some(choices) = &candidates {
+            let current = reviewed_account()?;
+            if action == Action::Replace
+                && current != *auth
+                && *choices != replacements(&names, &current, store, provider, environment)?
+            {
+                return Err(error("Saved profiles changed. Review them again."));
+            }
+        }
         if action != Action::Create && entry.is_none() {
             return Err(error(
                 "No saved profile to replace. Use action=create to add one.",
@@ -155,17 +190,17 @@ impl<'a> Form<'a> {
             (_, None) if !interactive() => {
                 return Err(error("Supply --answer profile=NAME without a terminal."))
             }
-            (Action::Replace, None) => {
-                pick_profile(&names, auth, store, provider, environment)?.to_owned()
-            }
+            (Action::Replace, None) => pick_profile(
+                candidates.as_deref().unwrap_or(&names),
+                auth,
+                store,
+                provider,
+                environment,
+            )?
+            .to_owned(),
             (Action::Create, None) => new_name()?,
         };
-        store.validate_profile(provider, &name)?;
-        if auth.contains_saved_key(&name) || crate::tui::sensitive_line(&name) {
-            return Err(error(
-                "Choose a public profile name without credential material.",
-            ));
-        }
+        environment.validate_login_profile(auth, store, provider, &name)?;
 
         // For key replacement require an exact, unique spelling. Also
         // reserve case and padding variants so a creation cannot shadow it.
@@ -191,9 +226,43 @@ impl<'a> Form<'a> {
     }
 }
 
-// An action can be missing only when a profile was supplied. In that
-// case the implicit current profile is not an eligible choice.
-fn choose_action() -> Result<Action, CliError> {
+// Match the final exact-name check. Even a private, padded or empty-key
+// entry can make a public label ambiguous, so count it before filtering.
+fn replacements<'a>(
+    names: &[&'a str],
+    auth: &AuthFile,
+    store: &AuthStore,
+    provider: &str,
+    environment: &super::Environment<'_>,
+) -> Result<Vec<&'a str>, CliError> {
+    let Some(entry) = auth.providers.get(provider) else {
+        return Ok(Vec::new());
+    };
+    if names.len() > crate::cli::auth_picker::MAX_CHOICES {
+        return Err(error(
+            "Too many saved profiles for guided login. Use --answer with the exact profile name.",
+        ));
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    for name in names {
+        let trimmed = name.trim();
+        if trimmed.len() <= MAX_NAME {
+            *counts.entry(trimmed.to_ascii_lowercase()).or_insert(0usize) += 1;
+        }
+    }
+    Ok(names
+        .iter()
+        .copied()
+        .filter(|name| {
+            name.len() <= MAX_NAME
+                && counts.get(&name.to_ascii_lowercase()) == Some(&1)
+                && entry.has_profile_key(name)
+                && environment.public_profile(auth, store, provider, name)
+        })
+        .collect())
+}
+
+fn choose_action(allow_replace: bool) -> Result<Action, CliError> {
     let labels = Labels {
         title: "Choose a profile action",
         prompt: "Action number or name",
@@ -209,7 +278,7 @@ fn choose_action() -> Result<Action, CliError> {
         Choice {
             name: "replace",
             hint: " (saved profile)",
-            private: false,
+            private: !allow_replace,
         },
     ];
     match choose(labels, &choices)? {

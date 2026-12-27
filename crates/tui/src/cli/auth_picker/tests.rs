@@ -114,6 +114,73 @@ fn search_never_echoes_unmatched_input_hidden_names_or_pasted_secrets() {
 }
 
 #[test]
+fn account_rows_wrap_entire_graphemes_without_changing_the_selected_name() {
+    for symbol in [
+        "❤\u{fe0f}",
+        "1\u{fe0f}\u{20e3}",
+        "🇦🇺",
+        "👍🏽",
+        "e\u{301}",
+        "社",
+    ] {
+        // The marker and name prefix leave a single cell on the first row.
+        let name = format!("server-x{symbol}-lab");
+        let text = format!(">   1. {name}");
+        let lines = split_row(&text, 16);
+        assert_eq!(lines.concat(), text);
+        assert!(lines.iter().all(|line| Span::raw(*line).width() <= 16));
+        assert!(lines.iter().any(|line| line.contains(symbol)), "{lines:?}");
+
+        let rows = [choice(&name)];
+        let mut menu = Menu::new(labels(), &rows);
+        menu.field = Some(AccountField::McpServer);
+        input(&mut menu, "lab");
+        let screen = paint(&mut menu, 18, 14);
+        assert!(
+            screen.contains(symbol) && screen.contains("-lab"),
+            "{screen}"
+        );
+        assert!(matches!(
+            menu.handle(key(KeyCode::Enter)),
+            ControlFlow::Break(Ok(Some(0)))
+        ));
+    }
+}
+
+#[test]
+fn compact_mcp_selection_needs_the_entire_server_and_sign_in_status() {
+    // Six rows for the complete name and three for its saved-state hint.
+    let long = "a".repeat(76) + "-tail";
+    let rows = [Choice {
+        hint: " (saved sign-in, needs authentication)",
+        ..choice(&long)
+    }];
+    let mut menu = Menu::new(labels(), &rows);
+    menu.field = Some(AccountField::McpServer);
+    input(&mut menu, "aa");
+    for (width, height) in [(17, 14), (18, 13), (18, 14)] {
+        let screen = paint(&mut menu, width, height);
+        assert!(screen.contains("Enlarge") && !screen.contains("Enter selects"));
+        assert_eq!(menu.painted, None);
+        assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    }
+    let screen = paint(&mut menu, 18, 15);
+    for text in [
+        "MCP server",
+        "-tail",
+        "(saved sign-in,",
+        "tion)",
+        "Enter selects",
+    ] {
+        assert!(screen.contains(text), "{screen}");
+    }
+    assert!(matches!(
+        menu.handle(key(KeyCode::Enter)),
+        ControlFlow::Break(Ok(Some(0)))
+    ));
+}
+
+#[test]
 fn selection_requires_a_complete_current_frame_and_deliberate_keypress() {
     let names = (0..55).map(|n| format!("provider-{n}")).collect::<Vec<_>>();
     let rows = names.iter().map(|s| choice(s)).collect::<Vec<_>>();

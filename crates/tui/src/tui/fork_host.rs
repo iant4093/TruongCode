@@ -248,7 +248,7 @@ impl Host {
         }
     }
 
-    fn stage_fork(
+    pub(super) fn stage_fork(
         &self,
         menu: &Picker,
         source: &SessionRecord,
@@ -310,7 +310,8 @@ impl Host {
                 menu.preview = Some(preview);
                 return Ok(false);
             }
-            Action::Confirm(_) if menu.preview.as_ref() == Some(&preview) => {}
+            Action::Confirm(_)
+                if menu.undo.is_none() && menu.preview.as_ref() == Some(&preview) => {}
             _ => return Err(STALE),
         }
         let (fork, copied) = self

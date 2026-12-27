@@ -54,8 +54,8 @@ import { liveRun } from '../lib/liveText';
 import { copyToClipboard } from '../lib/clipboard';
 import { estimateContextMenuHeight, messageMenuSections } from '../lib/contextMenu';
 import { composerFallback, findCodeBlockText, pointFromElement, selectElementText } from '../lib/fieldEdit';
-import { oversizedPrompt, promptChunks, promptPreview } from '../lib/promptLayout';
-import { promptSegments, type PromptLink } from '../lib/promptLinks';
+import { completePromptLink, oversizedPrompt, promptChunks, promptPreview } from '../lib/promptLayout';
+import { displayedPromptSegments, type PromptLink } from '../lib/promptLinks';
 import { promptQuotePreview } from '../lib/promptQuotes';
 import { useTimelineDisclosure, type DisclosureControls } from '../lib/timelineDisclosure';
 import type { PromptFoldControls } from '../lib/promptFold';
@@ -210,71 +210,113 @@ function SessionChip({
  */
 function UserMessageText({
   text,
+  original,
+  folded,
   finding,
   sessionLinks,
   onOpenSessionLink,
   onOpenLink,
 }: {
   text: string;
+  original: string;
+  folded: boolean;
   finding: boolean;
   sessionLinks: SessionLinkLookup;
   onOpenSessionLink: (sessionId: string) => void;
   onOpenLink?: (link: PromptLink, anchor: HTMLElement) => void;
 }) {
   const chunks = useMemo(() => finding ? null : promptChunks(text), [finding, text]);
-  const linked = !!onOpenLink;
-  const segments = useMemo(() => chunks ? [] : promptSegments(text, linked), [text, chunks, linked]);
-  if (chunks) {
-    return <>{chunks.map((chunk) => (
-      <span key={chunk.offset} className="prompt-chunk"
-        style={{ containIntrinsicBlockSize: 'auto ' + chunk.lines + 'lh' }}>{chunk.text}</span>
-    ))}</>;
-  }
-  if (segments.every((segment) => segment.kind === 'text')) {
-    return <>{text}</>;
-  }
-  return (
-    <>
-      {segments.map((segment, index) => {
-        if (segment.kind === 'text') {
-          return <span key={`text:${index}`}>{segment.text}</span>;
+  const linked = !!onOpenLink && (original === text || (folded && promptPreview(original) === text));
+  // The first chunk always includes the complete preview. Keep later
+  // chunks as literal text without scanning them for links.
+  const first = chunks?.[0]?.text ?? text;
+  const segments = useMemo(() => displayedPromptSegments(first, linked ? original : undefined),
+    [first, original, linked]);
+  const measure = folded || oversizedPrompt(original);
+  const candidates = useRef<Map<PromptLink, HTMLSpanElement> | null>(null);
+  const [visible, setVisible] = useState<ReadonlySet<PromptLink> | null>(null);
+  useLayoutEffect(() => {
+    const nodes = candidates.current;
+    const bubble = nodes?.values().next().value?.closest<HTMLElement>('.turn-bubble-text');
+    const root = bubble?.closest('.workbench-scroll');
+    if (!measure || !nodes || !bubble || !root) {
+      setVisible(null);
+      return;
+    }
+    let retired = false;
+    const check = () => {
+      if (retired || !bubble.isConnected) return;
+      const next = new Set<PromptLink>();
+      for (const [item, node] of nodes) {
+        if (completePromptLink(node)) next.add(item);
+        else if (document.activeElement === node && document.hasFocus()) {
+          const toggle = bubble.nextElementSibling;
+          if (toggle instanceof HTMLButtonElement && toggle.matches('.turn-fold-toggle')) toggle.focus({ preventScroll: true });
         }
-        if (segment.kind === 'web') {
-          return (
-            <span key={`url:${segment.start}:${segment.url}`} className="turn-prompt-link" role="link" tabIndex={0} dir="ltr"
-              onAuxClick={event => event.preventDefault()}
-              onClick={event => {
-                if (event.defaultPrevented || event.button !== 0 || event.detail > 1 || event.ctrlKey ||
-                    event.altKey || event.metaKey || event.shiftKey || window.getSelection()?.isCollapsed === false) return;
-                event.preventDefault();
-                event.stopPropagation();
-                onOpenLink?.(segment, event.currentTarget);
-              }}
-              onKeyDown={event => {
-                if (event.defaultPrevented || event.key !== 'Enter' || event.nativeEvent.isComposing ||
-                    event.nativeEvent.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
-                event.preventDefault();
-                event.stopPropagation();
-                if (!event.repeat && document.activeElement === event.currentTarget) onOpenLink?.(segment, event.currentTarget);
-              }}
-            >{segment.raw}</span>
-          );
-        }
-        const target = sessionLinks.get(segment.id);
-        const label = sessionLinkLabel(segment.id, target?.title);
-        return (
-          <SessionChip
-            key={`session:${segment.id}:${index}`}
-            id={segment.id}
-            raw={segment.raw}
-            label={label}
-            title={sessionLinkTitle(segment.id, target)}
-            onOpen={onOpenSessionLink}
-          />
-        );
-      })}
-    </>
-  );
+      }
+      setVisible(before => before?.size === next.size && [...next].every(link => before.has(link)) ? before : next);
+    };
+    check();
+    const resize = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(check) : null;
+    resize?.observe(bubble);
+    resize?.observe(root);
+    const observer = typeof IntersectionObserver !== 'undefined'
+      ? new IntersectionObserver(check, { root, threshold: [0, 1] }) : null;
+    for (const node of nodes.values()) observer?.observe(node);
+    return () => { retired = true; resize?.disconnect(); observer?.disconnect(); };
+  }, [segments, folded, measure]);
+
+  function render(segment: (typeof segments)[number], index: number) {
+    if (segment.kind === 'text') {
+      return <span key={`text:${index}`}>{segment.text}</span>;
+    }
+    if (segment.kind === 'web') {
+      const enabled = !measure || visible?.has(segment);
+      return (
+        <span key={`url:${segment.start}:${segment.url}`} dir="ltr"
+          ref={measure ? node => {
+            if (node) (candidates.current ??= new Map()).set(segment, node);
+            else candidates.current?.delete(segment);
+          } : undefined}
+          className={enabled ? 'turn-prompt-link' : undefined}
+          role={enabled ? 'link' : undefined} tabIndex={enabled ? 0 : undefined}
+          onAuxClick={event => { if (enabled) event.preventDefault(); }}
+          onClick={event => {
+            if (!enabled || event.defaultPrevented || event.button !== 0 || event.detail > 1 || event.ctrlKey ||
+                event.altKey || event.metaKey || event.shiftKey || window.getSelection()?.isCollapsed === false) return;
+            event.preventDefault();
+            event.stopPropagation();
+            onOpenLink?.(segment, event.currentTarget);
+          }}
+          onKeyDown={event => {
+            if (!enabled || event.defaultPrevented || event.key !== 'Enter' || event.nativeEvent.isComposing ||
+                event.nativeEvent.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.repeat && document.activeElement === event.currentTarget) onOpenLink?.(segment, event.currentTarget);
+          }}
+        >{segment.raw}</span>
+      );
+    }
+    const target = sessionLinks.get(segment.id);
+    const label = sessionLinkLabel(segment.id, target?.title);
+    return (
+      <SessionChip
+        key={`session:${segment.id}:${index}`}
+        id={segment.id}
+        raw={segment.raw}
+        label={label}
+        title={sessionLinkTitle(segment.id, target)}
+        onOpen={onOpenSessionLink}
+      />
+    );
+  }
+  const content = segments.every(segment => segment.kind === 'text') ? first : segments.map(render);
+  if (!chunks) return <>{content}</>;
+  return <>{chunks.map((chunk, index) => (
+    <span key={chunk.offset} className="prompt-chunk"
+      style={{ containIntrinsicBlockSize: 'auto ' + chunk.lines + 'lh' }}>{index === 0 ? content : chunk.text}</span>
+  ))}</>;
 }
 
 /** Keep ordinary prompts intact for selection. Render oversized folded
@@ -382,7 +424,9 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, request, 
     <>
       <div id={id} data-find-message-id={reveal ? request?.id ?? undefined : undefined}
         className={`turn-bubble-text${folded ? ' is-folded' : ''}${folded && quotes ? ' has-quoted-preview' : ''}`}
-        onFocusCapture={() => { if (folded) change(true); }}>
+        onFocusCapture={event => {
+          if (folded && !(event.target instanceof Element && event.target.matches('.turn-prompt-link'))) change(true);
+        }}>
         <div ref={body}>
           {folded && quotes ? quotes.map((part, index) => (
             part.kind === 'quote' || part.kind === 'excerpt' ? (
@@ -775,8 +819,9 @@ function TurnCardImpl({
   const request = turn.request;
   const report = request?.report;
   const prompt = (text: string, folded = false) => (
-    <UserMessageText text={text} finding={revealPrompts} sessionLinks={sessionLinks}
-      onOpenLink={!folded && !history && request?.id && !turn.steerPending && request.text === text && navigation?.openPromptLink
+    <UserMessageText text={text} original={request?.text ?? text} folded={folded}
+      finding={revealPrompts} sessionLinks={sessionLinks}
+      onOpenLink={!history && request?.id && !turn.steerPending && navigation?.openPromptLink
         ? (link, anchor) => navigation.openPromptLink?.(link, request, anchor) : undefined}
       onOpenSessionLink={onOpenSessionLink} />
   );

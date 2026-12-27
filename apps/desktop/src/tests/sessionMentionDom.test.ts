@@ -3,13 +3,20 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import type { AgentEvent } from '../contract';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { assistantMessage, MESSAGE_ID, MESSAGE_ID_2, NOW, session, SESSION_ID_2, snapshot, userMessage } from './fixtures';
 
 const invoke = vi.hoisted(() => vi.fn());
+const events = vi.hoisted(() => ({ receive: null as null | ((event: { payload: AgentEvent }) => void) }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, callback: typeof events.receive) => {
+    if (name === 'agent-event') events.receive = callback;
+    return () => { if (events.receive === callback) events.receive = null; };
+  },
+}));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -81,6 +88,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  vi.useRealTimers();
   host.remove();
   if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard);
   else Reflect.deleteProperty(navigator, 'clipboard');
@@ -108,6 +116,164 @@ const openMenu = (anchor: HTMLButtonElement, key?: string) => act(async () => {
     }));
   }
 });
+
+const card = () => document.querySelector<HTMLElement>('.session-chip-preview');
+const tick = (ms = 350) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+function previewSurface() {
+  vi.useFakeTimers({ toFake: ['Date', 'clearTimeout', 'setTimeout'] });
+  vi.setSystemTime(NOW + 120_000);
+  const viewport = host.querySelector<HTMLElement>('.workbench-scroll')!;
+  viewport.getBoundingClientRect = () => new DOMRect(0, 0, 400, 360);
+  for (const chip of chips()) chip.getBoundingClientRect = () => new DOMRect(20, 60, 90, 20);
+  act(() => viewport.focus());
+  return viewport;
+}
+const hover = (button: HTMLButtonElement, leave = false) => act(() => {
+  button.querySelector('span')!.dispatchEvent(new MouseEvent(leave ? 'pointerout' : 'pointerover', {
+    cancelable: true, bubbles: true,
+  }));
+});
+
+it('previews only loaded metadata after dwell, transfers between prompt and reply, and preserves Copy title', async () => {
+  const title = 'Résumé 東京 ' + 'Test '.repeat(16) + 'last line';
+  await render([current, { ...next, title }]);
+  const viewport = previewSurface();
+  const [question, answer] = chips();
+  const labels = chips().map(chip => chip.title);
+  expect(chips().map(chip => chip.getAttribute('tabindex'))).toEqual(['0', '0']);
+  const before = invoke.mock.calls.length;
+  hover(question);
+  await tick(349);
+  expect(card()).toBeNull();
+  await tick(1);
+  expect(card()?.textContent).toContain(title);
+  expect(card()?.textContent).toContain('Updated 2m ago');
+  expect(card()?.textContent).toContain('22222222…2222');
+  expect(card()?.textContent).not.toContain(here);
+  expect(card()?.textContent).not.toContain(next.id);
+  expect(card()?.getAttribute('role')).toBe('tooltip');
+  expect(card()?.querySelector('button, a, [tabindex]')).toBeNull();
+  expect(question.title).toBe('');
+  expect(question.getAttribute('aria-describedby')).toBe(card()?.id);
+  expect(document.activeElement).toBe(viewport);
+  hover(question, true);
+  expect(card()).toBeNull();
+  expect(question.title).toBe(labels[0]);
+  await tick(300);
+  hover(answer);
+  expect(card()?.textContent).toContain(title);
+  expect(answer.getAttribute('aria-describedby')).toBe(card()?.id);
+  expect(invoke.mock.calls).toHaveLength(before);
+  await openMenu(answer);
+  expect(card()).toBeNull();
+  expect(chips().map(chip => chip.title)).toEqual(labels);
+  await choose('copy-title');
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(title);
+});
+
+it('dismisses keyboard previews on Escape without trapping focus or leaving a native hint detached', async () => {
+  await render();
+  const viewport = previewSurface();
+  const [chip] = chips();
+  const initial = chip.title;
+  act(() => chip.focus());
+  await tick();
+  expect(card()?.textContent).toContain(next.title);
+  const key = (key: string) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+    act(() => { chip.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  expect(key('Escape')).toBe(true);
+  expect(document.activeElement).toBe(chip);
+  expect(card()).toBeNull();
+  expect(chip.title).toBe(initial);
+  expect(chip.hasAttribute('aria-describedby')).toBe(false);
+  act(() => { viewport.focus(); chip.focus(); });
+  await tick();
+  expect(card()).not.toBeNull();
+  expect(key('Tab')).toBe(false);
+  expect(card()).toBeNull();
+  expect(calls('open_session_anywhere')).toEqual([]);
+  expect(writeText).not.toHaveBeenCalled();
+});
+
+it.each([100, 350])('drops a preview on a native rename after %i ms even if its visible prefix stays identical', async delay => {
+  const prefix = 'An extended description '.repeat(3);
+  await render([current, { ...next, title: prefix + 'First' }]);
+  previewSurface();
+  const [anchor] = chips();
+  const original = anchor.textContent;
+  hover(anchor);
+  await tick(delay);
+  if (delay === 350) expect(card()?.textContent).toContain('First');
+  await act(async () => events.receive!({ payload: {
+    type: 'session_updated', session_id: next.id, title: prefix + 'Second', updated_at: NOW + 100,
+  } }));
+  await tick(500);
+  expect(card()).toBeNull();
+  const [replacement] = chips();
+  expect(replacement.textContent).toBe(original);
+  hover(replacement);
+  await tick();
+  expect(card()?.textContent).toContain('Second');
+  expect(card()?.textContent).not.toContain('First');
+  expect(calls('open_session_anywhere')).toEqual([]);
+  expect(calls('closed_chat_owners')).toEqual([]);
+});
+
+it.each(['renamed', 'changed address', 'scrolled', 'archived', 'hidden', 'detached', 'covered'])(
+  'retires a shown preview when the chip is %s', async reason => {
+    await render();
+    const viewport = previewSurface();
+    const chip = chips()[1];
+    hover(chip);
+    await tick();
+    expect(card()?.textContent).toContain(next.title);
+    await act(async () => {
+      if (reason === 'renamed') chip.firstElementChild!.firstChild!.textContent = 'Changed name';
+      if (reason === 'changed address') chip.dataset.sessionId = current.id;
+      if (reason === 'scrolled') viewport.dispatchEvent(new Event('scroll'));
+      if (reason === 'archived' || reason === 'hidden') {
+        localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ [reason]: [next.id] }));
+        window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY }));
+      }
+      if (reason === 'detached') chip.remove();
+      if (reason === 'covered') viewport.setAttribute('inert', '');
+    });
+    expect(card()).toBeNull();
+    expect(chip.hasAttribute('aria-describedby')).toBe(false);
+    if (reason === 'renamed') expect(chip.title).not.toContain(next.title);
+    await tick(600);
+    expect(card()).toBeNull();
+    expect(calls('open_session_anywhere')).toEqual([]);
+    expect(calls('closed_chat_owners')).toEqual([]);
+  },
+);
+
+it.each(['unknown', 'remote', 'child', 'ambiguous', 'clipped', 'copied', 'unsafe', 'hidden while pending'])(
+  'never opens a preview or looks up a %s chip', async reason => {
+    const row = { ...next, parent_id: reason === 'child' ? current.id : null,
+      title: reason === 'unsafe' ? 'avoid\u202e controls' : next.title };
+    await render(['unknown', 'remote'].includes(reason) ? [current] :
+      reason === 'ambiguous' ? [current, row, row] : [current, row], reason === 'remote' ? [remote] : []);
+    previewSurface();
+    const [chip] = chips();
+    const clone = chip.cloneNode(true) as HTMLButtonElement;
+    clone.getBoundingClientRect = chip.getBoundingClientRect;
+    if (reason === 'clipped') chip.getBoundingClientRect = () => new DOMRect(0, 400, 40, 20);
+    if (reason === 'copied') chip.after(clone);
+    hover(reason === 'copied' ? clone : chip);
+    if (reason === 'hidden while pending') {
+      localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [next.id] }));
+    }
+    await tick(500);
+    expect(card()).toBeNull();
+    expect(calls('open_session_anywhere')).toEqual([]);
+    expect(calls('closed_chat_owners')).toEqual([]);
+    expect(writeText).not.toHaveBeenCalled();
+  },
+);
 
 it('offers exact ID and full title from the named chat on both kinds of chip without loading any chat', async () => {
   const title = '  Tokyo 東京  •  ' + 'résumé '.repeat(12) + 'End  ';

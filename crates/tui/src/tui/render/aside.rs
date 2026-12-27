@@ -1,7 +1,26 @@
 //! A side answer replaces the review in the same private surface. Only
 //! contiguous, fully painted pages of the exact request enable sending.
 use super::{centered_rect, modal_block, render_text_block, Frame, Line, Paragraph, Style, Theme};
-use crate::tui::aside::{Menu, Paint, Phase};
+use crate::tui::{
+    aside::{escaped_source, AnswerView, Menu, Paint, Phase},
+    markdown::{wrap_ranges, WrapMode},
+};
+
+fn literal_layout(view: AnswerView, answer: &str) -> bool {
+    match view {
+        AnswerView::Markdown => false,
+        AnswerView::Source => true,
+        // A plain answer can be copied directly. Keep meaningful blank
+        // rows and indentation that ordinary paragraph wrapping trims.
+        AnswerView::Plain => {
+            answer.ends_with('\n')
+                || answer.contains("  ")
+                || answer
+                    .lines()
+                    .any(|row| row.is_empty() || row.trim() != row)
+        }
+    }
+}
 
 pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
     let area = frame.area();
@@ -90,7 +109,23 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
             ));
             "Asking · /btw"
         }
-        Phase::Answer(_, answer) => {
+        Phase::Answer(_, answer, view) if literal_layout(*view, answer) => {
+            let escaped = escaped_source(answer);
+            let source = escaped.as_deref().unwrap_or(answer);
+            for row in source.split('\n') {
+                for range in wrap_ranges(row, columns, WrapMode::Word) {
+                    lines.push(Line::styled(row[range].to_owned(), text));
+                }
+            }
+            if *view == AnswerView::Plain {
+                "Side answer · /btw"
+            } else if escaped.is_some() {
+                "Answer source · tabs and backslashes escaped"
+            } else {
+                "Answer source · /btw"
+            }
+        }
+        Phase::Answer(_, answer, _) => {
             lines.extend(crate::tui::markdown::render_markdown(
                 answer, columns, &theme,
             ));
@@ -156,7 +191,15 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
             (format!("{status}   {scroll}"), hint)
         }
         Phase::Waiting(_, _) => ("".to_owned(), "Esc Cancel request"),
-        Phase::Answer(..) => {
+        Phase::Answer(_, _, AnswerView::Markdown) => (
+            if scroll.is_empty() {
+                "Review the source before copying".to_owned()
+            } else {
+                scroll
+            },
+            "S Source · C Review · R Edit · Esc Close",
+        ),
+        Phase::Answer(_, _, view) => {
             let detail = if !paint.visible {
                 "Resize to review".to_owned()
             } else if paint.offset > paint.reviewed {
@@ -166,10 +209,11 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
             } else {
                 menu.error.map_or(scroll, str::to_owned)
             };
-            let keys = if paint.complete {
-                "C Copy · R Edit and retry · Esc Close"
-            } else {
-                "R Edit and retry · Esc Close"
+            let keys = match (view, paint.complete) {
+                (AnswerView::Source, true) => "C Copy · S Markdown · R Edit · Esc Close",
+                (AnswerView::Source, false) => "S Markdown · R Edit · Esc Close",
+                (_, true) => "C Copy · R Edit and retry · Esc Close",
+                (_, false) => "R Edit and retry · Esc Close",
             };
             (detail, keys)
         }

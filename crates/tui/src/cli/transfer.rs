@@ -321,7 +321,7 @@ impl std::io::Write for RecordingBuffer {
     }
 }
 
-// Both recording exports and final answers can contain private text.
+// Session exports and final answers can contain private text.
 // Keep the chosen directory open across the read or provider turn.
 pub(super) struct OutputTarget {
     path_error: &'static str,
@@ -331,6 +331,26 @@ pub(super) struct OutputTarget {
 }
 
 impl OutputTarget {
+    pub(super) fn select_export(destination: &Path) -> Result<Self, TransferError> {
+        let target = Self::resolve(
+            destination,
+            "Choose a new export file in an existing local parent directory without links.",
+            "Could not save the session export. Check that the destination is still available.",
+        )?;
+        // Do not open or read an existing destination, including a link.
+        if let Ok(metadata) = target.path.symlink_metadata() {
+            return Err(invalid(
+                if metadata.is_dir() && !crate::local_context::is_link(&metadata) {
+                    "The export destination is a directory. Choose a new file."
+                } else {
+                    "The export destination already exists. Choose a new file."
+                },
+            ));
+        }
+        target.check()?;
+        Ok(target)
+    }
+
     pub(super) fn select_recording(destination: &Path) -> Result<Self, TransferError> {
         if !destination
             .extension()
@@ -355,9 +375,25 @@ impl OutputTarget {
         &self,
         paths: &opencode_integrations::config::ConfigPaths,
     ) -> Result<(), TransferError> {
-        let bad = || {
-            invalid("Use --output-last-message outside the app data, settings and state folders for a temporary run.")
-        };
+        self.check_profile(paths, "Use --output-last-message outside the app data, settings and state folders for a temporary run.")
+    }
+
+    pub(super) fn outside_export_profile(
+        &self,
+        paths: &opencode_integrations::config::ConfigPaths,
+    ) -> Result<(), TransferError> {
+        self.check_profile(
+            paths,
+            "Choose an export file outside the app data, settings and state folders.",
+        )
+    }
+
+    fn check_profile(
+        &self,
+        paths: &opencode_integrations::config::ConfigPaths,
+        message: &'static str,
+    ) -> Result<(), TransferError> {
+        let bad = || invalid(message);
         let state =
             opencode_storage::snapshots::default_state_root().map(|root| root.join("opencode-rs"));
         for root in [
@@ -386,6 +422,16 @@ impl OutputTarget {
         path_error: &'static str,
         io_error: &'static str,
     ) -> Result<Self, TransferError> {
+        let target = Self::resolve(destination, path_error, io_error)?;
+        target.check()?;
+        Ok(target)
+    }
+
+    fn resolve(
+        destination: &Path,
+        path_error: &'static str,
+        io_error: &'static str,
+    ) -> Result<Self, TransferError> {
         let bad = || invalid(path_error);
         crate::local_context::validate_user_path(destination).map_err(|_| bad())?;
         let raw = destination.to_str().ok_or_else(bad)?;
@@ -400,14 +446,12 @@ impl OutputTarget {
         let parent = crate::worktrees::checked_user_directory(absolute.parent().ok_or_else(bad)?)
             .map_err(|_| bad())?;
         let directory = crate::worktrees::WorkspaceDirectory::open(&parent).map_err(|_| bad())?;
-        let target = Self {
+        Ok(Self {
             path_error,
             io_error,
             path: parent.join(name),
             directory,
-        };
-        target.check()?;
-        Ok(target)
+        })
     }
 
     fn check(&self) -> Result<(), TransferError> {
@@ -420,13 +464,12 @@ impl OutputTarget {
     }
 
     pub(super) fn save(
-        self,
-        repository: SqliteRepository,
+        &self,
+        repository: opencode_storage::repository::ExportReader,
         session: &SessionRecord,
     ) -> Result<(usize, usize), TransferError> {
         self.check()?;
-        let export = export_history(&repository, session, true)?;
-        drop(repository);
+        let export = repository.materialize(|db| export_history(db, session, true))?;
         let mut body = RecordingBuffer::default();
         serde_json::to_writer_pretty(&mut body, &export).map_err(|_| invalid(RECORDING_LIMIT))?;
         body.write_all(b"\n")
@@ -516,73 +559,10 @@ pub fn export_sanitized_session_json(
     Ok((payload, summary.message_count))
 }
 
-/// Atomically write an export payload to `destination` (sibling temp file +
-/// `sync_all` + rename). The parent directory must already exist. A directory
-/// destination is rejected with a clean error.
+/// Write an export to a new private file in an existing local directory.
+/// Callers spanning a picker hold the same checked target across the choice.
 pub fn write_export_atomic(destination: &Path, payload: &str) -> Result<(), TransferError> {
-    let display = destination.display().to_string();
-    if destination.as_os_str().is_empty() {
-        return Err(invalid("the export path is empty"));
-    }
-    match std::fs::metadata(destination) {
-        Ok(metadata) if metadata.is_dir() => {
-            return Err(invalid(format!(
-                "`{display}` is a directory; choose a file path for the export"
-            )));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(TransferError::Write {
-                path: display,
-                source,
-            })
-        }
-    }
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty());
-    let parent = match parent {
-        Some(parent) => parent,
-        None => Path::new("."),
-    };
-    if !parent.is_dir() {
-        return Err(invalid(format!(
-            "the parent directory of `{display}` does not exist"
-        )));
-    }
-    let file_name = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("session");
-    let temp = parent.join(format!(".{file_name}.tmp-{}", Uuid::new_v4()));
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(payload.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(windows)]
-        {
-            // std::fs::rename does not replace an existing destination on
-            // Windows; remove the old file only after the temp file is safely
-            // on disk.
-            if destination.exists() {
-                let _ = std::fs::remove_file(destination);
-            }
-        }
-        std::fs::rename(&temp, destination)
-    })();
-    if let Err(source) = write_result {
-        let _ = std::fs::remove_file(&temp);
-        return Err(TransferError::Write {
-            path: display,
-            source,
-        });
-    }
-    Ok(())
+    OutputTarget::select_export(destination)?.write_new(payload.as_bytes())
 }
 
 // ---------------------------------------------------------------------------

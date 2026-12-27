@@ -19,6 +19,7 @@ use crate::tui::theme::Theme;
 mod tests;
 
 const LIMIT: usize = 128;
+pub(super) const MAX_CHOICES: usize = 4096;
 
 pub(super) struct Labels {
     pub title: &'static str,
@@ -82,13 +83,14 @@ fn ambiguous_name() -> CliError {
     CliError::Message("Ambiguous saved name. Use its exact spelling or check auth.toml.".into())
 }
 
-// Only named account rows have a compact presentation. Authorization and
-// account-action prompts continue to require their full labels and hints.
+// Only named account and server rows have a compact presentation. Authorization
+// and account-action prompts continue to require their full labels and hints.
 #[derive(Clone, Copy)]
 pub(super) enum AccountField {
     Provider,
     SavedProvider,
     Profile,
+    McpServer,
 }
 
 pub(super) fn choose_account(
@@ -108,7 +110,7 @@ fn select(
     choices: &[Choice<'_>],
     field: Option<AccountField>,
 ) -> Result<Option<usize>, CliError> {
-    if choices.len() > 4096 {
+    if choices.len() > MAX_CHOICES {
         return Err(CliError::Message(
             "Too many choices. Supply the exact name on the command line.".into(),
         ));
@@ -301,11 +303,19 @@ impl<'a> Menu<'a> {
 fn split_row(text: &str, width: usize) -> Vec<&str> {
     let mut lines = Vec::new();
     let mut start = 0;
-    for (i, c) in text.char_indices() {
-        if Span::raw(&text[start..i + c.len_utf8()]).width() > width {
-            lines.push(&text[start..i]);
-            start = i;
+    let mut end = 0;
+    let mut cells = 0;
+    // Measure whole terminal symbols. A variation selector can turn a
+    // single-cell character at the edge into a two-cell emoji.
+    for part in Span::raw(text).styled_graphemes(Style::default()) {
+        let size = Span::raw(part.symbol).width();
+        if end > start && cells + size > width {
+            lines.push(&text[start..end]);
+            start = end;
+            cells = 0;
         }
+        end += part.symbol.len();
+        cells += size;
     }
     lines.push(&text[start..]);
     lines
@@ -351,6 +361,7 @@ fn draw(frame: &mut Frame, menu: &mut Menu<'_>, mono: bool) {
             Some(AccountField::Provider) => "Provider",
             Some(AccountField::SavedProvider) => "Saved provider",
             Some(AccountField::Profile) => "Profile",
+            Some(AccountField::McpServer) => "MCP server",
             None => menu.labels.title,
         });
     let area = block.inner(panel);
@@ -409,7 +420,12 @@ fn draw(frame: &mut Frame, menu: &mut Menu<'_>, mono: bool) {
                     frame.render_widget(Paragraph::new(*content).style(selected), line(y));
                     y += 1;
                 }
-                if selected_lines.len() <= capacity && !menu.invalid {
+                if !menu.invalid
+                    && selected_lines.len() <= capacity
+                    && selected_lines
+                        .iter()
+                        .all(|row| Span::raw(*row).width() <= usize::from(area.width))
+                {
                     menu.painted = Some(index);
                 }
             } else {

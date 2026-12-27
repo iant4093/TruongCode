@@ -3,11 +3,11 @@
 use super::{AppState, Frame, Rect, Theme};
 use crate::tui::{
     markdown::{wrap_line, WrapMode},
-    sidebar::{Action, Folds, Overview, Panel, TaskCounts},
+    sidebar::{Action, Folds, Overview, Panel, Picker, Setup, TaskCounts},
 };
 use ratatui::{
     style::{Modifier, Style},
-    text::Line,
+    text::{Line, Span},
     widgets::{Block, Borders, Clear, Padding, Paragraph},
 };
 
@@ -128,40 +128,39 @@ fn rows(
 ) -> Vec<Line<'static>> {
     let heading = style.fg(theme.accent).add_modifier(Modifier::BOLD);
     let muted = style.fg(theme.muted);
-    let mut rows = vec![Line::styled("Session usage", heading)];
+    let (scope, total) = state.sidebar_usage_scope();
+    let mut rows = vec![Line::styled(scope, heading)];
     if let Some(meter) = state.meter() {
-        let context = if meter.context.ends_with('%') {
-            meter.context
-        } else {
-            format!("{} tokens", meter.context)
-        };
         let (mark, ink) = if meter.warning {
             (" !", style.fg(theme.warning))
         } else {
             ("", style.fg(theme.secondary))
         };
-        rows.push(Line::styled(
-            format!("Last context     {context}{mark}"),
-            ink,
-        ));
-        rows.push(Line::raw(format!(
-            "Cache read       {}",
-            meter.cache.as_deref().unwrap_or("—")
-        )));
+        let context = if meter.context.ends_with('%') {
+            let reading = format!("{}{mark}", meter.context);
+            let paired = format!("{reading} · {} tok", meter.tokens);
+            if paired.chars().count() <= 19 {
+                paired
+            } else {
+                reading
+            }
+        } else {
+            format!("{} tokens{mark}", meter.context)
+        };
+        rows.push(Line::styled(format!("Last context     {context}"), ink));
+        let cache = match meter.cache.as_deref() {
+            Some("0%") => "0% · no hits",
+            Some(rate) => rate,
+            None => "—",
+        };
+        rows.push(Line::raw(format!("Cache read       {cache}")));
     } else {
         rows.push(Line::styled("Last context     Not reported", muted));
         rows.push(Line::styled("Cache read       —", muted));
     }
-    rows.push(Line::raw(format!(
-        "Total            {}",
-        state.token_label()
-    )));
-    // An unpriced model can yield a zero estimate. Never label that free.
-    if state.tokens.cost_usd > 0.0 {
-        rows.push(Line::raw(format!(
-            "Tracked cost     {}",
-            state.total_cost(4)
-        )));
+    rows.push(Line::raw(format!("{total:<17}{}", state.token_label())));
+    if let Some(cost) = state.sidebar_cost() {
+        rows.push(Line::raw(format!("Tracked cost     {cost}")));
     } else {
         rows.push(Line::styled("Tracked cost     —", muted));
     }
@@ -310,8 +309,62 @@ fn rows(
         } else {
             push(Line::styled("/mcps · Manage connections", muted), None);
         }
+        if let (Some(panel), Some(overview)) = (panel.as_deref_mut(), status) {
+            let room = usize::from(panel.area.height).saturating_sub(rows.len() + 1);
+            let count = room
+                .min(crate::tui::sidebar::SERVER_LIMIT)
+                .min(overview.configured);
+            if count > 0 && panel.bind_servers(state) {
+                let screen = panel.screen;
+                let preview = state.server_labels(screen);
+                let show = preview.is_none();
+                let mut label = if show {
+                    "Show server labels".to_owned()
+                } else {
+                    "Hide server labels".to_owned()
+                };
+                if overview.configured > count {
+                    label.push_str(&format!(" · +{} more", overview.configured - count));
+                }
+                let link = Line::styled(label, style.fg(theme.secondary));
+                panel.add(
+                    rows.len(),
+                    link.width(),
+                    Action::ServerLabels { screen, show },
+                );
+                rows.push(link);
+                if let Some(labels) = preview {
+                    rows.extend(labels.iter().take(count).cloned().map(Line::raw));
+                }
+            }
+        }
+    }
+    if let Some(panel) = panel {
+        if let Some(setup) = Setup::capture(state) {
+            let items = [
+                ("/model   Choose a model", Picker::Model),
+                ("/agent   Choose an agent", Picker::Agent),
+            ];
+            // Keep all established controls and their hit areas in place.
+            if rows.len() + items.len() + 3 <= usize::from(panel.area.height) {
+                rows.push(Line::default());
+                rows.push(Line::styled("Getting started", heading));
+                for (text, picker) in items {
+                    let label = Line::styled(text, style.fg(theme.secondary));
+                    panel.add(rows.len(), label.width(), Action::Setup(setup, picker));
+                    rows.push(label);
+                }
+                rows.push(Line::styled("Ctrl+A in Models opens Connect.", muted));
+            }
+        }
     }
     rows
+}
+
+#[derive(Default)]
+pub(super) struct DrawerLayout {
+    pub(super) paging: (usize, usize),
+    pub(super) links: Option<Box<Panel>>,
 }
 
 /// Return the page and maximum scroll for this exact frame. Do not
@@ -322,9 +375,9 @@ pub(super) fn drawer(
     state: &AppState,
     menu: &Overview,
     theme: &Theme,
-) -> (usize, usize) {
+) -> DrawerLayout {
     if !menu.current(state) || area.is_empty() {
-        return (0, 0);
+        return DrawerLayout::default();
     }
     let width = WIDTH.min(area.width);
     let panel = Rect::new(area.right() - width, area.y, width, area.height);
@@ -335,7 +388,7 @@ pub(super) fn drawer(
     frame.render_widget(Clear, panel);
     if width < 12 || area.height < 3 {
         frame.render_widget(Paragraph::new("Esc · Close").style(style), panel);
-        return (0, 0);
+        return DrawerLayout::default();
     }
     let block = Block::bordered()
         .border_style(style.fg(theme.border))
@@ -354,10 +407,39 @@ pub(super) fn drawer(
         .collect();
     let end = lines.len().saturating_sub(page);
     let first = menu.offset.min(end);
-    let hint = if end == 0 && width >= 36 {
-        " t Tasks · m Servers · Esc close ".into()
+    let mut links = None;
+    let hint: Line<'static> = if end == 0 && width >= 36 {
+        let mut line = Line::from(vec![
+            Span::raw(" "),
+            Span::raw("t Tasks"),
+            Span::raw(" · "),
+            Span::raw("m Servers"),
+            Span::raw(" · Esc close "),
+        ]);
+        // The title starts after the lower left corner. Only the two
+        // complete action spans are clickable, never their separators.
+        let bar = Rect::new(panel.x + 1, panel.bottom() - 1, width - 2, 1);
+        if line.width() <= usize::from(bar.width) {
+            let target = |i: usize| {
+                Rect::new(
+                    bar.x + line.spans[..i].iter().map(Span::width).sum::<usize>() as u16,
+                    bar.y,
+                    line.spans[i].width() as u16,
+                    1,
+                )
+            };
+            links = Panel::links(state, frame.area().as_size(), bar, target(1), target(3));
+            if links.is_some() {
+                let link = Style::new()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::UNDERLINED);
+                line.spans[1].style = link;
+                line.spans[3].style = link;
+            }
+        }
+        line
     } else if end != 0 && width >= 34 {
-        format!(" ↑↓ {}/{} · Esc close ", first + page, lines.len())
+        format!(" ↑↓ {}/{} · Esc close ", first + page, lines.len()).into()
     } else if end != 0 && width >= 16 {
         " ↑↓ · Esc ".into()
     } else if width >= 16 {
@@ -370,5 +452,8 @@ pub(super) fn drawer(
         Paragraph::new(lines).style(style).scroll((first as u16, 0)),
         body,
     );
-    (page, end)
+    DrawerLayout {
+        paging: (page, end),
+        links,
+    }
 }

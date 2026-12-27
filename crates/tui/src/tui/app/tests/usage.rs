@@ -724,6 +724,111 @@ async fn detailed_mini_output_rate_fits_as_one_field_and_expires_on_replay_or_ag
 mod mini_failure;
 
 #[tokio::test]
+async fn status_cost_keeps_the_token_suffix_or_hides_a_clipped_total() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    for (used, grouped) in [(120_000, "120.0k"), (7_500_000, "7.5M")] {
+        let mut host = test_host(&fixture).await;
+        for lagged in [false, true] {
+            if lagged {
+                host.state.usage.missed();
+            } else {
+                host.handle_agent_event(step(
+                    host.session_id,
+                    Uuid::new_v4(),
+                    "test-model",
+                    [used, 0, 0, 0],
+                    0.2501,
+                ));
+            }
+            let count = format!("tok {}{grouped}", if lagged { "≥" } else { "" });
+            let mut saw_count = false;
+            let mut saw_cutoff = false;
+            let mut saw_context = false;
+            for width in 45..=113 {
+                let header: String = fork_picker::draw(&mut host, width, 29)
+                    .chars()
+                    .take(usize::from(width))
+                    .collect();
+                if header.contains("tok") {
+                    assert!(header.contains(&count), "{header}");
+                    saw_count = true;
+                } else {
+                    saw_cutoff = true;
+                    assert!(!header.contains('$'), "{header}");
+                    saw_context |= header.contains("ctx ");
+                }
+            }
+            assert!(saw_count && saw_cutoff);
+            assert_eq!(saw_context, !lagged);
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_cost_preserves_receipts_and_only_shows_qualified_subtotals_in_full() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let header = |host: &mut Host| {
+        fork_picker::draw(host, 142, 29)
+            .chars()
+            .take(142)
+            .collect::<String>()
+    };
+    assert!(header(&mut host).contains("$0.0000"));
+    host.handle_agent_event(step(
+        session,
+        Uuid::new_v4(),
+        "test-model",
+        [7, 1, 0, 0],
+        0.0,
+    ));
+    assert!(header(&mut host).contains("unpriced"));
+    assert!(!header(&mut host).contains('$'));
+    let paid = step(
+        session,
+        Uuid::new_v4(),
+        "test-model",
+        [7, 1, 0, 0],
+        0.000001,
+    );
+    host.handle_agent_event(paid.clone());
+    host.handle_agent_event(paid);
+    assert!(header(&mut host).contains("partial <$0.0001"));
+    assert!(host
+        .state
+        .usage_details()
+        .contains("1 step without a reported price · partial cost"));
+    host.handle_agent_event(step(
+        session,
+        Uuid::new_v4(),
+        "test-model",
+        [7, 1, 0, 0],
+        0.25,
+    ));
+    assert!(header(&mut host).contains("partial $0.2500"));
+    host.state.usage.missed();
+    assert!(header(&mut host).contains("partial $0.2500"));
+    for quiet in [false, true] {
+        host.state.mini_replay = Some(1);
+        host.state.mini_quiet = quiet;
+        let mini = header(&mut host);
+        assert!(!mini.contains('$') && !mini.contains("partial") && !mini.contains("tok "));
+    }
+    host.state.mini_replay = None;
+    host.handle_agent_event(step(
+        session,
+        Uuid::new_v4(),
+        "test-model",
+        [7, 1, 0, 0],
+        f64::NAN,
+    ));
+    let invalid = header(&mut host);
+    assert!(invalid.contains("cost unavailable"));
+    assert!(!invalid.contains('$') && !invalid.contains("partial"));
+}
+
+#[tokio::test]
 async fn usage_reports_only_visible_unique_unpriced_steps_and_never_rounds_tiny_charges_to_zero() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);

@@ -89,7 +89,7 @@ import { PaletteWorktrees } from './PaletteWorktrees';
 import { projectChoices, projectInput, projectOptions, projectToken, type ProjectInput } from '../lib/quickProject';
 import { projectRoot } from '../lib/projectQuery';
 import type { SidebarProject } from '../lib/sidebarProjects';
-import { edgeScope, quickMessageKey, SCOPE_LABELS, type QuickScope } from '../lib/quickSwitch';
+import { edgeScope, quickArchiveOwner, quickMessageKey, SCOPE_LABELS, type QuickScope } from '../lib/quickSwitch';
 import { useQuickMessages } from '../lib/quickSwitchMessages';
 import type { SearchTarget } from '../lib/search';
 import { useQuickSwitchRows } from '../lib/quickSwitchRows';
@@ -251,6 +251,7 @@ const LISTBOX_ID = 'command-palette-listbox';
 // null allows the first match to be selected. Scrolling it out of view
 // must not hand Enter to that default, even after a results refresh.
 type PaletteSelection = string | null | typeof SCROLLED_AWAY;
+type ArchiveChoice = { generation: object; index: number; row: HomeSession; key: string; title: HomeSession['title'] };
 
 // A session ID can reappear in a refreshed inventory. Keep the row's visible
 // DOM identity stable without transferring an explicit pick to another owner.
@@ -313,6 +314,7 @@ export function CommandPalette({
   inventory,
   onPickProjectChat,
   onPickArchived,
+  onUnarchive,
   archiveBlocked,
   onRefreshProjects,
   commands,
@@ -338,6 +340,7 @@ export function CommandPalette({
   inventory?: PaletteInventory;
   onPickProjectChat?: (row: HomeSession, source: HomeOverview) => void;
   onPickArchived?: (row: HomeSession, source: HomeOverview) => void;
+  onUnarchive?: (row: HomeSession, source: HomeOverview, current: () => boolean) => Promise<boolean>;
   archiveBlocked?: string;
   onRefreshProjects?: () => void;
   /**
@@ -620,6 +623,61 @@ export function CommandPalette({
     !activeEntry && entries.length > 0;
   const activeOptionId = activeEntry ? optionDomId(paletteEntryKey(activeEntry)) : undefined;
 
+  // Restoring without opening is a separate action. Keep the choice bound
+  // to a deliberate pick, its visible position and this exact inventory.
+  const archiveBar = restoreChat && !picker && !!onUnarchive;
+  const archiveSource = archiveBar && !blocked && !projectBlocked && !archiveBlocked && !scoped.status &&
+    !chats.loading && !chats.unavailable && !chats.error && !chats.truncated ? inventory?.source : undefined;
+  const generation = useMemo(() => archiveSource ? {} : null,
+    [archiveSource, query, project, inventory?.board.activeSession, owner]);
+  const [archivePick, setArchivePick] = useState<ArchiveChoice | null>(null);
+  const [archivePending, setArchivePending] = useState(false);
+  const [archiveFailed, setArchiveFailed] = useState<ArchiveChoice | null>(null);
+  const pendingArchive = useRef(false);
+  const liveArchive = useRef<ArchiveChoice | null>(null);
+  const pressedArchive = useRef<ArchiveChoice | false | null>(null);
+  const archiveButtonPress = useRef<ArchiveChoice | null>(null);
+  const choice = archivePick && archivePick.generation === generation && activeIndex === archivePick.index &&
+    activeEntry?.kind === 'session' && activeEntry.session === archivePick.row && activeEntry.session.title === archivePick.title &&
+    selectionKey(activeEntry) === archivePick.key && inventory && quickArchiveOwner(activeEntry.session, inventory)
+    ? archivePick : null;
+  useLayoutEffect(() => {
+    liveArchive.current = choice;
+    if (archivePick && !choice) {
+      setArchivePick(null);
+      if (activeKey === archivePick.key) setActiveKey(SCROLLED_AWAY);
+    }
+    if (archiveFailed && archiveFailed !== choice) setArchiveFailed(null);
+    return () => { liveArchive.current = null; };
+  }, [choice, archivePick, archiveFailed, activeKey]);
+
+  async function unarchive() {
+    const input = inputRef.current;
+    if (!onUnarchive || !choice || !archiveSource || !activeEntry || !input || pendingArchive.current) return;
+    const visible = () => liveArchive.current === choice && !composing.current && input.isConnected &&
+      input.value === query && !input.closest('[hidden],[inert],[aria-hidden="true"]') &&
+      optionVisible(activeEntry, true);
+    const reviewed = () => document.activeElement === input && visible();
+    if (!visible()) return;
+    input.focus({ preventScroll: true });
+    if (!reviewed()) return;
+    pendingArchive.current = true;
+    setArchivePending(true);
+    setArchiveFailed(null);
+    let applied = false;
+    try {
+      applied = (await onUnarchive(choice.row, archiveSource, reviewed)) === true;
+    } catch { /* Leave the verified row available for a deliberate retry. */ }
+    pendingArchive.current = false;
+    setArchivePending(false);
+    if (liveArchive.current !== choice) return;
+    if (!applied) setArchiveFailed(choice);
+    else {
+      setArchivePick(null);
+      setActiveKey(SCROLLED_AWAY);
+    }
+  }
+
   const projectChoice = !drill && canBrowse && activeEntry?.kind === 'project' && !activeEntry.disabledReason
     ? activeEntry : null;
   const checkoutProject = canBrowse && !projectBlocked && checkouts && fileOwner &&
@@ -737,6 +795,12 @@ export function CommandPalette({
     const entry = entries[index];
     if (entry && isPaletteEntrySelectable(entry)) {
       setActiveKey(selectionKey(entry));
+      if (generation && inventory && entry.kind === 'session' && (entry.verified || entry.scoped) &&
+          quickArchiveOwner(entry.session, inventory)) {
+        const pick = { generation, index, row: entry.session, key: selectionKey(entry), title: entry.session.title };
+        setArchivePick(pick);
+        return pick;
+      }
     }
   }
 
@@ -755,6 +819,7 @@ export function CommandPalette({
 
   function execute(entry: PaletteEntry | undefined) {
     if (composing.current || !entry || inputRef.current?.value !== query || !isPaletteEntrySelectable(entry)) return;
+    if (restoreChat && pendingArchive.current) return;
     if (entry.kind === 'filter') {
       if (!picker || !entries.includes(entry)) return;
       setFilter(entry.project && inventory?.source ? {
@@ -870,6 +935,12 @@ export function CommandPalette({
       }
       case 'Enter': {
         event.preventDefault();
+        if (archiveBar && event.shiftKey) {
+          event.stopPropagation();
+          if (!event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey && !altGraph &&
+              document.activeElement === inputRef.current) void unarchive();
+          return;
+        }
         if (worktreesAction && projectChoice && !event.repeat && !event.shiftKey && !event.altKey && !altGraph &&
             (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)) {
           event.stopPropagation();
@@ -1108,7 +1179,35 @@ export function CommandPalette({
     const relative = formatRelativeTime(session.updated_at, now);
     const match = entry.reference ? 'ID match · ' : requestedId ? 'Text match · ' : '';
     return (
-      <div key={requestedId ? selectionKey(entry) : key} {...common} title={`${title} — ${match}${session.workspace_path} · ${relative}`}>
+      <div key={requestedId ? selectionKey(entry) : key} {...common} title={`${title} — ${match}${session.workspace_path} · ${relative}`}
+        aria-description={archiveBar ? 'Enter to restore and open. Shift Enter to unarchive without opening.' : undefined}
+        onPointerDown={event => {
+          pressedArchive.current = null;
+          // A second click may start while saving and finish after the row
+          // was removed. Neither move focus nor open its replacement.
+          if (archiveBar && pendingArchive.current) {
+            event.preventDefault();
+            pressedArchive.current = false;
+            return;
+          }
+          if (!archiveBar || !event.shiftKey) return;
+          pressedArchive.current = false;
+          if (event.button || event.ctrlKey || event.metaKey || event.altKey ||
+              composing.current || !optionVisible(entry)) return;
+          event.preventDefault();
+          pressedArchive.current = activate(entries.indexOf(entry)) ?? false;
+        }}
+        onPointerCancel={() => { if (archiveBar) pressedArchive.current = false; }}
+        onClick={event => {
+          const pressed = pressedArchive.current;
+          pressedArchive.current = null;
+          if (pressed !== null || (archiveBar && event.shiftKey)) {
+            if (pressed && pressed === choice && entry === activeEntry && event.shiftKey && !event.ctrlKey &&
+                !event.altKey && !event.metaKey && !event.button && event.detail <= 1) void unarchive();
+            return;
+          }
+          execute(entry);
+        }}>
         <span className="palette-row-icon" aria-hidden="true"><MessageSquare size={15} strokeWidth={1.7} /></span>
         <span className="palette-row-label">{title}</span>
         <span className="palette-row-meta">{match}{homeSessionProject(session)} · {relative}</span>
@@ -1168,6 +1267,7 @@ export function CommandPalette({
             aria-keyshortcuts={[
               canFilter && !pick && filterShortcut,
               projectChoice && 'Alt+Enter',
+              choice && 'Shift+Enter',
               worktreesAction && worktreesShortcut,
               sections.length > 1 && 'Alt+ArrowUp Alt+ArrowDown',
               mac && sections.length > 1 && 'Meta+ArrowUp Meta+ArrowDown',
@@ -1343,7 +1443,36 @@ export function CommandPalette({
         </div>
         </div>
 
-        <div className="palette-footer palette-steps" aria-hidden="true">
+        {archiveBar ? (
+          <div className="palette-footer palette-steps palette-archive-actions">
+            <span role="status">
+              {archivePending ? 'Unarchiving…' : archiveFailed ? 'Could not verify the change. Try again.' :
+                choice ? 'Enter to restore and open' : 'Use ↑↓ to select or Shift-click to unarchive.'}
+            </span>
+            <button type="button" className="button palette-unarchive" disabled={!choice || archivePending}
+              aria-keyshortcuts="Shift+Enter" aria-description={choice ? homeSessionTitle(choice.row) : undefined}
+              onMouseDown={event => event.preventDefault()}
+              onPointerDown={() => { archiveButtonPress.current = choice; }}
+              onPointerCancel={() => { archiveButtonPress.current = null; }}
+              onKeyDown={event => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                if (event.repeat || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+                  event.preventDefault();
+                  return;
+                }
+                archiveButtonPress.current = choice;
+              }}
+              onClick={event => {
+                const down = archiveButtonPress.current;
+                archiveButtonPress.current = null;
+                if ((event.detail && !down) || (down && down !== choice)) return;
+                if (!event.button && event.detail <= 1 && !event.metaKey && !event.ctrlKey && !event.altKey) void unarchive();
+              }}>
+              <ArchiveRestore size={14} aria-hidden="true" />
+              Unarchive without opening <kbd aria-hidden="true">⇧ ↵</kbd>
+            </button>
+          </div>
+        ) : <div className="palette-footer palette-steps" aria-hidden="true">
           <span className="palette-footer-keys">
             <kbd>↑↓</kbd> {chooseResult ? 'choose a result' : 'navigate'}
           </span>
@@ -1367,7 +1496,7 @@ export function CommandPalette({
           <span className="palette-footer-brand">
             <CornerDownLeft size={11} aria-hidden="true" /> TruongCode
           </span>
-        </div>
+        </div>}
       </div>
     </div>
   );

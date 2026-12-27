@@ -326,6 +326,164 @@ async fn overview_tracks_narrow_frames_without_changing_the_draft_sidebar_or_scr
 }
 
 #[tokio::test]
+async fn overview_links_open_only_the_read_only_picker_and_current_tasks() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(3);
+        host.state.composer.set_text("keep my draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        let before = host.state.view;
+        sidebar_tasks(&mut host, "Inspect this item");
+        for (label, last) in [
+            ("t Tasks", false),
+            ("m Servers", false),
+            ("t Tasks", true),
+            ("m Servers", true),
+        ] {
+            overview(&mut host).await;
+            let mut point = locate(&mut host, label);
+            if last {
+                point.0 += (label.len() - 1) as u16;
+            }
+            mouse(&mut host, point, MouseEventKind::Down(MouseButton::Left)).await;
+            assert!(matches!(host.state.overlay, Overlay::Overview(_)));
+            assert!(!draw(&mut host).contains("Inspect this item"));
+            mouse(&mut host, point, MouseEventKind::Up(MouseButton::Left)).await;
+            if label.starts_with('t') {
+                assert!(matches!(host.state.overlay, Overlay::Todos(_)));
+                assert!(draw(&mut host).contains("Inspect this item"));
+            } else {
+                assert!(matches!(&host.state.overlay,Overlay::Mcp(menu) if menu.status_only()));
+                let frame = draw(&mut host);
+                assert!(frame.contains("MCP status") && !frame.contains("Ctrl+D"));
+            }
+            press(&mut host, KeyCode::Esc).await;
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.state.composer.text(), "keep my draft");
+            assert_eq!(host.state.composer.cursor(), cursor);
+            assert_eq!(host.state.view, before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn overview_links_require_live_catalog_even_before_the_host_processes_a_disconnect() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    fixture.write_global_config(&mcp::entry("private-server", true));
+    let mut host = test_host(&fixture).await;
+    overview(&mut host).await;
+    assert!(draw(&mut host).contains("1 of 1 connected"));
+    let point = locate(&mut host, "m Servers");
+    mouse(&mut host, point, MouseEventKind::Down(MouseButton::Left)).await;
+    assert!(host.runtime.mcp.disconnect("private-server").await);
+    mouse(&mut host, point, MouseEventKind::Up(MouseButton::Left)).await;
+    assert!(matches!(host.state.overlay, Overlay::Overview(_)));
+    assert!(!draw(&mut host).contains("private-server"));
+    host.sync_mcp_picker();
+    assert!(draw(&mut host).contains("0 of 1 connected"));
+    click(&mut host, "m Servers").await;
+    assert!(
+        matches!(&host.state.overlay,Overlay::Mcp(menu) if menu.status_only() && menu.rows.iter().all(|r| !r.connected))
+    );
+    host.runtime.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn overview_links_retire_on_mismatched_clicks_or_changed_private_frames() {
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Drag, Up};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    for event in [
+        "move",
+        "drag",
+        "gap",
+        "modified",
+        "resize",
+        "narrow",
+        "short",
+        "focus",
+        "paste",
+        "other",
+        "archive",
+        "worker",
+        "tasks",
+        "catalog",
+        "disabled",
+        "permission",
+    ] {
+        let mut host = test_host(&fixture).await;
+        host.state.composer.set_text("keep me");
+        sidebar_tasks(&mut host, "First label");
+        overview(&mut host).await;
+        let mut point = locate(
+            &mut host,
+            if event == "catalog" {
+                "m Servers"
+            } else {
+                "t Tasks"
+            },
+        );
+        if event == "gap" {
+            point.0 -= 1;
+        }
+        mouse(&mut host, point, Down(Left)).await;
+        let mut up = MouseEvent {
+            kind: Up(Left),
+            column: point.0,
+            row: point.1,
+            modifiers: KeyModifiers::NONE,
+        };
+        match event {
+            "move" => up.column += 1,
+            "drag" => mouse(&mut host, point, Drag(Left)).await,
+            "gap" => {}
+            "modified" => up.modifiers = KeyModifiers::ALT,
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(144, 30)).await;
+            }
+            "narrow" => {
+                assert!(!fork_picker::draw(&mut host, 32, 25).contains("t Tasks"));
+            }
+            "short" => {
+                assert!(!fork_picker::draw(&mut host, 120, 9).contains("t Tasks"));
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("m".into())).await;
+            }
+            "other" => host.state.session_id = Some(Uuid::new_v4()),
+            "archive" => host
+                .runtime
+                .repository
+                .set_session_archived(host.session_id, true)
+                .unwrap(),
+            "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "tasks" => sidebar_tasks(&mut host, "Replacement with same totals"),
+            "catalog" => host.state.mcp_overview.as_mut().unwrap().issues += 1,
+            "disabled" => host.state.view.mouse_capture = false,
+            "permission" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: host.session_id,
+                action: PermissionAction::Read,
+                target: "requested.txt".into(),
+                description: None,
+            }),
+            _ => unreachable!(),
+        }
+        host.handle_terminal_event(Event::Mouse(up)).await;
+        assert!(
+            !matches!(host.state.overlay, Overlay::Mcp(_) | Overlay::Todos(_)),
+            "{event}"
+        );
+        assert_eq!(host.state.composer.text(), "keep me", "{event}");
+    }
+}
+
+#[tokio::test]
 async fn overview_palette_enforces_owner_and_yields_to_decisions_while_streaming() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);
@@ -450,6 +608,109 @@ fn add_meter_step(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn usage_scope_marks_only_recorded_prices_and_observed_cache_reads() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.state.view.sidebar = true;
+    let model = host.state.model_id.clone();
+    let initial = draw(&mut host);
+    assert!(initial.contains("Tracked cost     —") && initial.contains("Cache read       —"));
+    assert!(!initial.contains("no hits"));
+    let unpriced = Uuid::new_v4();
+    for _ in 0..2 {
+        host.state.usage_step(
+            unpriced,
+            &model,
+            TokenUsage {
+                input_tokens: 12,
+                output_tokens: 4,
+                cache_write_tokens: 8,
+                cache_read_tokens: 0,
+            },
+            0.0,
+        );
+    }
+    let cold = draw(&mut host);
+    for label in [
+        "Last context     <1% · 24 tok",
+        "Cache read       0% · no hits",
+        "Tracked cost     —",
+        "Total            tok 24",
+    ] {
+        assert!(cold.contains(label), "{label}");
+    }
+    add_meter_step(&mut host);
+    let warm = draw(&mut host);
+    for label in [
+        "Last context     <1% · 450 tok",
+        "Cache read       50%",
+        "Tracked cost     $0.2500 partial",
+        "Total            tok 474",
+    ] {
+        assert!(warm.contains(label), "{label}");
+    }
+    assert!(!warm.contains("no hits"));
+    assert!(host
+        .state
+        .usage_details()
+        .contains("1 step without a reported price · partial cost"));
+    host.state.usage.missed();
+    let missed = draw(&mut host);
+    for label in [
+        "Session usage · incomplete",
+        "Last context     Not reported",
+        "Cache read       —",
+        "Recorded         tok ≥474",
+        "Tracked cost     $0.2500 partial",
+    ] {
+        assert!(missed.contains(label), "{label}");
+    }
+    host.state.mini_replay = Some(1);
+    overview(&mut host).await;
+    let mini = draw(&mut host);
+    assert!(mini.contains("Session usage · partial display"));
+    assert!(mini.contains("Displayed        tok ≥474"));
+    assert!(!mini.contains("Total            tok"));
+    for (w, h) in [(48, 21), (27, 12), (14, 8), (1, 1)] {
+        let frame = fork_picker::draw(&mut host, w, h);
+        assert!(!frame.contains("no hits"));
+        assert!(matches!(host.state.overlay, Overlay::Overview(_)));
+    }
+}
+
+#[tokio::test]
+async fn usage_scope_never_promotes_a_missing_price_to_free_or_truncates_a_tiny_subtotal() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.state.view.sidebar = true;
+    let model = host.state.model_id.clone();
+    let usage = TokenUsage {
+        input_tokens: 2,
+        output_tokens: 1,
+        ..Default::default()
+    };
+    host.state
+        .usage_step(Uuid::new_v4(), &model, usage, 0.000001);
+    host.state.usage_step(Uuid::new_v4(), &model, usage, 0.0);
+    let subtotal = draw(&mut host);
+    assert!(subtotal.contains("Tracked cost     <$0.0001 partial"));
+    assert!(!subtotal.contains("Tracked cost     $0.0000"));
+    host.state
+        .usage_step(Uuid::new_v4(), &model, usage, f64::NAN);
+    let invalid = draw(&mut host);
+    assert!(invalid.contains("Tracked cost     cost unavailable"));
+    assert!(!invalid.contains("partial"));
+    host.new_session();
+    let fresh = draw(&mut host);
+    assert!(fresh.contains("Tracked cost     —"));
+    assert!(!fresh.contains("incomplete") && !fresh.contains("partial"));
+    add_meter_step(&mut host);
+    let current = draw(&mut host);
+    assert!(current.contains("Tracked cost     $0.2500"));
+    assert!(!current.contains("partial"));
+}
+
+#[tokio::test]
 async fn usage_meter_opens_only_a_transient_overview_from_painted_values() {
     let fixture = TuiFixture::new("http://127.0.0.1:1");
     for mini in [false, true] {
@@ -485,6 +746,127 @@ async fn usage_meter_opens_only_a_transient_overview_from_painted_values() {
             assert_eq!(host.state.composer.cursor(), cursor);
         }
     }
+}
+
+#[tokio::test]
+async fn status_cost_hides_only_inexact_prefixes_and_never_enables_a_short_price() {
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Up};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    for (amounts, expected, allowed) in [
+        ([0.125, 0.1251], "$0.2501", &["$0.2501"][..]),
+        ([0.0, 0.2501], "$0.2501", &["$0.2501"]),
+        ([0.0, 0.000001], "<$0.0001", &["<$0.0001"]),
+        ([0.0, 10.0], "$10.0000", &["$10.0000", "$10"]),
+        ([0.0, 0.25], "$0.2500", &["$0.2500", "$0.25"]),
+    ] {
+        let mut host = test_host(&fixture).await;
+        add_status_steps(&mut host, amounts);
+        let mut first_full = None;
+        let mut short = false;
+        for width in 40..=130 {
+            let frame = fork_picker::draw(&mut host, width, 29);
+            let header: String = frame.chars().take(usize::from(width)).collect();
+            if !header.contains('$') {
+                assert!(first_full.is_none(), "{header}");
+                assert!(!header.contains("partial"), "{header}");
+                continue;
+            }
+            assert_eq!(header.contains("partial "), amounts[0] == 0.0, "{header}");
+            let price = header
+                .split(|ch: char| !ch.is_ascii_digit() && !matches!(ch, '<' | '$' | '.'))
+                .find(|text| text.contains('$'))
+                .unwrap();
+            assert!(allowed.contains(&price), "{header}");
+            if price == expected {
+                if first_full.is_none() {
+                    first_full = Some(width);
+                    let x = header.split_once('$').unwrap().0.chars().count() as u16;
+                    mouse(&mut host, (x, 0), Down(Left)).await;
+                    mouse(&mut host, (x, 0), Up(Left)).await;
+                    assert!(
+                        matches!(host.state.overlay, Overlay::Overview(_)),
+                        "{header}"
+                    );
+                    press(&mut host, KeyCode::Esc).await;
+                }
+            } else {
+                short = true;
+                assert!(first_full.is_none());
+                let x = header.split_once('$').unwrap().0.chars().count() as u16;
+                mouse(&mut host, (x, 0), Down(Left)).await;
+                mouse(&mut host, (x, 0), Up(Left)).await;
+                assert!(host.state.overlay.is_none(), "{header}");
+            }
+        }
+        assert!(first_full.is_some(), "{expected}");
+        assert_eq!(short, allowed.len() > 1, "{expected}");
+    }
+}
+
+fn add_status_steps(host: &mut Host, amounts: [f64; 2]) {
+    let model = host.state.model_id.clone();
+    for amount in amounts {
+        host.state.usage_step(
+            Uuid::new_v4(),
+            &model,
+            TokenUsage {
+                input_tokens: 10,
+                output_tokens: 2,
+                ..Default::default()
+            },
+            amount,
+        );
+    }
+}
+
+#[tokio::test]
+async fn status_cost_disarms_a_press_when_coverage_changes_or_a_tab_preview_takes_the_header() {
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Moved, Up};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let first = host.session_id;
+    host.rename_session(
+        first,
+        "Review this long title before returning to the previous chat".into(),
+    );
+    host.state.composer.set_text("parked draft");
+    live_turns::new_tab(&mut host).await;
+    // Install the same workspace-bound store used by real title hovers.
+    host.restore_open_tabs();
+    host.state.view.vertical_tabs = true;
+    host.state.view.tab_width = 24;
+    host.state.composer.set_text("keep draft");
+    add_status_steps(&mut host, [0.125, 0.125]);
+    let totals = host.state.tokens;
+    let point = locate(&mut host, "$0.2500");
+    mouse(&mut host, point, Down(Left)).await;
+    // The same model, tokens and cost were restored, but one step no
+    // longer reports a price. The displayed receipt is now different.
+    host.state.tokens = Default::default();
+    host.state.usage.reset();
+    host.state.bind_usage(&host.runner);
+    add_status_steps(&mut host, [0.0, 0.25]);
+    assert_eq!(host.state.tokens, totals);
+    mouse(&mut host, point, Up(Left)).await;
+    assert!(host.state.overlay.is_none());
+    let point = locate(&mut host, "partial $0.2500");
+    mouse(&mut host, (8, 2), Moved).await;
+    assert_eq!(host.state.hovered_tab().map(|(_, tab)| tab.id), Some(first));
+    assert!(host.finish_tab_hover((142, 29).into()));
+    let header: String = draw(&mut host).chars().take(142).collect();
+    assert!(
+        header.contains("Tab 1") && !header.contains('$'),
+        "{header}"
+    );
+    mouse(&mut host, point, Down(Left)).await;
+    mouse(&mut host, point, Up(Left)).await;
+    assert!(host.state.overlay.is_none());
+    mouse(&mut host, point, Moved).await;
+    click(&mut host, "partial $0.2500").await;
+    assert!(matches!(host.state.overlay, Overlay::Overview(_)));
+    assert_eq!(host.state.composer.text(), "keep draft");
 }
 
 #[tokio::test]
@@ -1175,4 +1557,258 @@ async fn sidebar_task_labels_do_not_follow_replacements_interruptions_or_other_o
     mouse(&mut host, point, Up(Left)).await;
     assert!(!draw(&mut host).contains("Next list"));
     assert!(host.state.overlay.is_none());
+}
+
+#[tokio::test]
+async fn sidebar_server_labels_are_explicit_bounded_and_filtered_against_newly_saved_values() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let names = [
+        "alpha-tools",
+        "beta-web",
+        "gamma-credential",
+        "my-api-key",
+        "overly-long-local-server-name",
+        "public-dev",
+        "seventh",
+    ];
+    fixture.write_global_config(
+        &names
+            .iter()
+            .map(|name| mcp::entry(name, *name == "alpha-tools"))
+            .collect::<String>(),
+    );
+    fixture.write_workspace_file(
+        "opencode.toml",
+        &(fixture.read_workspace_file("opencode.toml") + &mcp::entry("untrusted", true)),
+    );
+    let mut host = test_host(&fixture).await;
+    host.restore_open_tabs();
+    host.state.change_view(Setting::Sidebar, false);
+    host.state.composer.set_text("quiet draft");
+    let point = locate(&mut host, "Show server labels");
+    mouse(&mut host, point, MouseEventKind::Moved).await;
+    let initial = draw(&mut host);
+    assert!(
+        initial.contains("1 of 7 connected") && initial.contains("Show server labels · +1 more"),
+        "{initial}"
+    );
+    for name in names {
+        assert!(!initial.contains(name));
+    }
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "MY_SERVER",
+            "gamma-credential",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    click(&mut host, "Show server labels").await;
+    let full = draw(&mut host);
+    for value in [
+        "Hide server labels · +1 more",
+        "Connected · alpha-tools",
+        "Disabled  · beta-web",
+        "Disabled  · Server #3",
+        "Disabled  · Server #4",
+        "Disabled  · Server #5",
+        "Disabled  · public-dev",
+        "View server status",
+    ] {
+        assert!(full.contains(value), "{value} in {full}");
+    }
+    for value in [
+        "gamma-credential",
+        "my-api-key",
+        "overly-long",
+        "seventh",
+        "untrusted",
+        "picker_stdio_peer",
+        "local-transport-only",
+    ] {
+        assert!(!full.contains(value));
+    }
+    let debug = format!("{:?}", host.state.sidebar);
+    assert!(!debug.contains("alpha-tools") && !debug.contains("public-dev"));
+    click(&mut host, "Hide server labels").await;
+    assert!(!draw(&mut host).contains("alpha-tools"));
+    click(&mut host, "Show server labels").await;
+    press(&mut host, KeyCode::Char('!')).await;
+    let hidden = draw(&mut host);
+    assert!(hidden.contains("quiet draft!") && !hidden.contains("alpha-tools"));
+    click(&mut host, "Show server labels").await;
+    click(&mut host, "MCP servers").await;
+    assert!(!draw(&mut host).contains("alpha-tools"));
+    click(&mut host, "MCP servers").await;
+    assert!(draw(&mut host).contains("Show server labels"));
+    assert!(host
+        .runtime
+        .mcp
+        .servers()
+        .iter()
+        .all(|s| s.name == "alpha-tools"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn sidebar_server_labels_reject_catalog_or_registration_changes_and_retire_with_the_frame() {
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Up};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let config = mcp::entry("shown-once", true) + &mcp::entry("disabled", false);
+    fixture.write_global_config(&config);
+    let mut host = test_host(&fixture).await;
+    host.restore_open_tabs();
+    host.state.change_view(Setting::Sidebar, false);
+    let p = locate(&mut host, "Show server labels");
+    mouse(&mut host, p, Down(Left)).await;
+    fixture.write_global_config(&config.replace("disabled", "adjusted"));
+    mouse(&mut host, p, Up(Left)).await;
+    assert!(!draw(&mut host).contains("shown-once"));
+    fixture.write_global_config(&config);
+    click(&mut host, "Show server labels").await;
+    assert!(draw(&mut host).contains("Connected · shown-once"));
+    assert!(host.runtime.mcp.disconnect("shown-once").await);
+    assert!(host.sync_mcp_picker());
+    let after = draw(&mut host);
+    assert!(after.contains("0 of 2 connected") && !after.contains("shown-once"));
+    click(&mut host, "Show server labels").await;
+    assert!(draw(&mut host).contains("Offline   · shown-once"));
+    assert!(!fork_picker::draw(&mut host, 142, 28).contains("shown-once"));
+    assert!(!draw(&mut host).contains("shown-once"));
+    click(&mut host, "Show server labels").await;
+    host.state.view.hide_tool_details = true;
+    let private = draw(&mut host);
+    assert!(!private.contains("shown-once") && !private.contains("server labels"));
+    host.state.view.hide_tool_details = false;
+    assert!(!draw(&mut host).contains("shown-once"));
+    mouse(&mut host, p, Down(Left)).await;
+    host.state.model_id.push_str("-changed");
+    mouse(&mut host, p, Up(Left)).await;
+    assert!(!draw(&mut host).contains("shown-once"));
+    assert!(host.runtime.mcp.servers().is_empty() && provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn sidebar_first_chat_opens_only_the_selected_picker_and_keeps_unsent_work() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.sidebar = true;
+    host.state.composer.set_text("my unsent request");
+    host.state.composer.move_left();
+    let caret = host.state.composer.cursor();
+    let id = host.session_id;
+    let model = host.state.model_id.clone();
+    let mode = host.state.mode;
+    let auth = std::fs::read(&fixture.paths.auth_file).unwrap();
+    let intro = draw(&mut host);
+    for label in [
+        "Getting started",
+        "/model   Choose a model",
+        "/agent   Choose an agent",
+        "Ctrl+A in Models opens Connect.",
+        "View tasks",
+        "View server status",
+    ] {
+        assert!(intro.contains(label), "{label}: {intro}");
+    }
+    for model_menu in [true, false] {
+        let label = if model_menu {
+            "/model   Choose"
+        } else {
+            "/agent   Choose"
+        };
+        click(&mut host, label).await;
+        if model_menu {
+            assert!(matches!(host.state.overlay, Overlay::Model { .. }));
+        } else {
+            assert!(matches!(host.state.overlay, Overlay::Agent { .. }));
+        }
+        assert!(!draw(&mut host).contains("Getting started"));
+        press(&mut host, KeyCode::Esc).await;
+        assert!(draw(&mut host).contains("Getting started"));
+        assert_eq!(host.state.composer.text(), "my unsent request");
+        assert_eq!(host.state.composer.cursor(), caret);
+        assert_eq!(host.state.model_id, model);
+        assert_eq!(host.state.mode, mode);
+        assert_eq!(host.session_id, id);
+        assert!(host.active_job.is_none());
+    }
+    assert_eq!(std::fs::read(&fixture.paths.auth_file).unwrap(), auth);
+    assert!(host
+        .runtime
+        .repository
+        .load_messages(id)
+        .unwrap()
+        .is_empty());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn first_chat_setup_needs_a_full_panel_and_a_current_idle_owner() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for case in [
+        "worker", "busy", "reply", "epoch", "resize", "drag", "focus", "hidden", "mini", "mode",
+        "model", "moved",
+    ] {
+        let mut host = test_host(&fixture).await;
+        host.state.view.sidebar = true;
+        let target = locate(&mut host, "/agent   Choose");
+        let model = locate(&mut host, "/model   Choose");
+        mouse(&mut host, target, MouseEventKind::Down(MouseButton::Left)).await;
+        match case {
+            "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "busy" => host.state.busy = true,
+            "reply" => host.state.push_notice(NoticeKind::Info, "A new message"),
+            "epoch" => host.state.transcript_epoch += 1,
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(90, 19)).await;
+            }
+            "drag" => mouse(&mut host, model, MouseEventKind::Drag(MouseButton::Left)).await,
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "hidden" => host.state.view.sidebar = false,
+            "mini" => host.state.mini_replay = Some(5),
+            "mode" => host.state.mode = opencode_core::AgentMode::Plan,
+            "model" => host.state.model_id = "changed".into(),
+            "moved" => {}
+            _ => unreachable!(),
+        }
+        mouse(
+            &mut host,
+            if case == "moved" { model } else { target },
+            MouseEventKind::Up(MouseButton::Left),
+        )
+        .await;
+        assert!(host.state.overlay.is_none(), "{case}");
+        if matches!(
+            case,
+            "worker" | "busy" | "reply" | "hidden" | "mini" | "focus"
+        ) {
+            assert!(!draw(&mut host).contains("Getting started"), "{case}");
+        }
+    }
+    let mut host = test_host(&fixture).await;
+    host.state.view.sidebar = true;
+    for height in 16..36 {
+        let frame = fork_picker::draw(&mut host, 142, height);
+        let shown = frame.contains("Getting started");
+        for label in [
+            "/agent   Choose",
+            "/model   Choose",
+            "Ctrl+A in Models opens Connect.",
+        ] {
+            assert_eq!(frame.contains(label), shown, "{height}: {frame}");
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
 }

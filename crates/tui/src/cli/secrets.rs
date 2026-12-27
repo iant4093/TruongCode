@@ -34,6 +34,8 @@ use opencode_integrations::env_secrets::{
     MAX_ENV_SECRET_NAME_LEN, MAX_ENV_SECRET_VALUE_BYTES,
 };
 
+use super::display::label;
+use super::stats::layout::{cells, columns, wrap};
 use crate::cli::{read_masked_input, CliError, ListArgs, SecretsArgs, SecretsCommand};
 use crate::runtime;
 
@@ -142,18 +144,32 @@ fn list_command(args: ListArgs) -> Result<i32, CliError> {
     if args.json {
         return super::print_json_listing(&payload);
     }
+    let width = columns().unwrap_or(usize::MAX);
     super::print_listing(|out| {
-        writeln!(out, "Env secrets (write-only; values are never listed)")?;
-        writeln!(out, "Store: {}", super::display::label(&payload.store_path))?;
-        writeln!(
+        wrap(
             out,
-            "Workspace: {}",
-            super::display::label(&payload.workspace_path)
+            width,
+            "",
+            "Env secrets (write-only; values are never listed)",
+        )?;
+        wrap(
+            out,
+            width,
+            "",
+            &format!("Store: {}", label(&payload.store_path)),
+        )?;
+        wrap(
+            out,
+            width,
+            "",
+            &format!("Workspace: {}", label(&payload.workspace_path)),
         )?;
         if payload.global.is_empty() && payload.project.is_empty() {
-            return writeln!(
+            return wrap(
                 out,
-                "No env secrets are configured for this workspace or globally."
+                width,
+                "",
+                "No env secrets are configured for this workspace or globally.",
             );
         }
         for row in payload.global.iter().chain(payload.project.iter()) {
@@ -162,15 +178,32 @@ fn list_command(args: ListArgs) -> Result<i32, CliError> {
             } else {
                 "PROJECT"
             };
-            writeln!(
-                out,
-                "{scope:<7} {:<36} updated {}",
-                super::display::label(&row.name),
-                format_utc(row.updated_at)
-            )?;
+            let name = label(&row.name);
+            let updated = format!("updated {}", format_utc(row.updated_at));
+            let full = format!("{scope:<7} {name:<36} {updated}");
+            if cells(&full) <= width {
+                writeln!(out, "{full}")?;
+            } else {
+                wrap(out, width, "", &format!("{scope} {name}"))?;
+                wrap(out, width, if width >= 20 { "  " } else { "" }, &updated)?;
+            }
         }
         Ok(())
     })
+}
+
+// Wrap only the human receipt. Preserve the original line endings for pipes
+// and the committed-change diagnostic even if rendering or writing fails.
+fn receipt(text: String, failed: &'static str) -> Result<i32, CliError> {
+    let Some(width) = columns() else {
+        return super::write_mutation_receipt(io::stdout().lock(), text, failed);
+    };
+    let mut bytes = Vec::new();
+    for line in text.lines() {
+        wrap(&mut bytes, width, "", line).map_err(|_| CliError::Message(failed.into()))?;
+    }
+    let output = String::from_utf8_lossy(&bytes);
+    super::write_mutation_receipt(io::stdout().lock(), output.trim_end_matches('\n'), failed)
 }
 
 /// `opencode-rs secrets set <name>` — store or rotate one secret.
@@ -185,14 +218,13 @@ fn set_command(name: &str, global: bool, workspace: Option<&Path>) -> Result<i32
         .set(&workspace_root, name, &value, scope)
         .map_err(store_error)?;
     // Never print the value: only the name, scope, store path and update time.
-    super::write_mutation_receipt(
-        io::stdout().lock(),
-        format_args!(
+    receipt(
+        format!(
             "Saved {scope} secret `{name}` (updated {}) to {}\n\
              Shell commands in `{}` receive it on their next spawn; the value is write-only and was not printed.",
             format_utc(meta.updated_at),
-            store.path().display(),
-            workspace_root.display()
+            label(&store.path().to_string_lossy()),
+            label(&workspace_root.to_string_lossy())
         ),
         "The secret was saved but printing failed. Check secrets list before retrying.",
     )
@@ -249,18 +281,20 @@ fn remove_command(name: &str, global: bool, workspace: Option<&Path>) -> Result<
         .remove(&workspace_root, name, scope)
         .map_err(store_error)?;
     if !removed {
+        let width = columns().unwrap_or(usize::MAX);
         return super::print_listing(|out| {
-            writeln!(
+            wrap(
                 out,
-                "No {scope} secret named `{name}` is stored (nothing to remove)."
+                width,
+                "",
+                &format!("No {scope} secret named `{name}` is stored (nothing to remove)."),
             )
         });
     }
-    super::write_mutation_receipt(
-        io::stdout().lock(),
-        format_args!(
+    receipt(
+        format!(
             "Removed {scope} secret `{name}` from {}",
-            store.path().display()
+            label(&store.path().to_string_lossy())
         ),
         "The secret was removed but printing failed. Check secrets list before retrying.",
     )

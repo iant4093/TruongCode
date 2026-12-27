@@ -34,7 +34,8 @@ pub enum DebugCommand {
         #[arg(long)]
         json: bool,
     },
-    /// List agent identities and scopes without prompts, descriptions or model IDs.
+    /// List agent identities, scopes and how --agent plan resolves.
+    /// Prompts, descriptions and model IDs are omitted.
     Agents {
         /// Print compact JSON instead of pretty-printed JSON.
         #[arg(long)]
@@ -173,7 +174,8 @@ pub(super) fn config_error(paths: &ConfigPaths, error: &ConfigError) -> CliError
 }
 
 fn agent_report(paths: &ConfigPaths) -> Result<Value, CliError> {
-    let mut list = inventory::agents_list(paths).map_err(|err| config_error(paths, &err))?;
+    let (mut list, plan) =
+        inventory::agent_inventory(paths).map_err(|err| config_error(paths, &err))?;
     list.agents.sort_by(|a, b| a.name.cmp(&b.name));
     let agents: Vec<_> = list
         .agents
@@ -188,7 +190,7 @@ fn agent_report(paths: &ConfigPaths) -> Result<Value, CliError> {
             })
         })
         .collect();
-    Ok(json!({"agents": agents, "notice_count":list.notices.len()}))
+    Ok(json!({"agents": agents, "notice_count":list.notices.len(), "plan_selection": plan}))
 }
 
 fn permission_report(paths: &ConfigPaths) -> Result<Value, CliError> {

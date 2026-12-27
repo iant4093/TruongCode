@@ -454,6 +454,130 @@ async fn configured_credentials_split_across_roles_or_fragments_and_unsafe_contr
 }
 
 #[tokio::test]
+async fn copy_projection_blocks_markdown_credentials_in_both_views_and_refreshes_the_guard() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    // The local renderer includes a parenthesized link destination. Check
+    // the actual displayed join as well as labels and raw link targets.
+    let protected = "tui-test (https://example.org)-key";
+    assert_eq!(
+        crate::tui::markdown::search_text("tui-[test](https://example.org)-key", false),
+        protected
+    );
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("secondary", protected)
+        .unwrap();
+    for source in [false, true] {
+        host.state.view.markdown_source = source;
+        for body in [
+            "tui-**test**-key",
+            "tui-[test](https://example.org)-key",
+            "tui-[test-key](https://example.org)",
+            "[safe label](https://example.org/tui-test-key)",
+            "~~~rust tui-test-key\ncode\n~~~",
+        ] {
+            host.state.transcript = vec![reply(Uuid::new_v4(), body)];
+            for command in ["/copy", "/copy chat"] {
+                assert_eq!(copy(&mut host, command).await, None);
+                assert_eq!(host.state.composer.text(), command);
+                host.state.composer.clear();
+            }
+        }
+        host.state.transcript = vec![TranscriptEntry::Compaction {
+            summary: "tui-**test**-key".into(),
+        }];
+        let _ = fork_picker::draw(&mut host, 90, 38);
+        assert_eq!(copy(&mut host, "/copy").await, None);
+        host.state.composer.clear();
+    }
+    host.state.transcript = vec![reply(Uuid::new_v4(), "rotated-**sample**-token")];
+    host_type(&mut host, "/copy").await;
+    let target = effect(&mut host, enter()).unwrap();
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("anthropic", "rotated-sample-token")
+        .unwrap();
+    assert!(deliver(&mut host, enter(), target).await.is_none());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn copy_projection_checks_separate_bodies_and_rejoined_markdown() {
+    let provider = MockAnthropic::start().await;
+    for (first, last) in [
+        // The first unmatched fence must not prevent the second body from
+        // being checked as a separately rendered Markdown fragment.
+        ("~~~rust\n", "tui-**test**-key"),
+        ("tui-**te**", "**st**-key"),
+        ("tui-**te", "st**-key"),
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        continued(&mut host, first, last);
+        for command in ["/copy", "/copy chat"] {
+            assert_eq!(copy(&mut host, command).await, None);
+            host.state.composer.clear();
+        }
+    }
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.transcript = vec![
+        TranscriptEntry::User {
+            text: "tui-".into(),
+        },
+        reply(Uuid::new_v4(), "**test**-key"),
+    ];
+    assert_eq!(copy(&mut host, "/copy chat").await, None);
+    host.state.composer.clear();
+    assert_eq!(
+        copy(&mut host, "/copy").await.as_deref(),
+        Some("**test**-key")
+    );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn copy_projection_preserves_safe_markdown_and_bounds_expanded_text() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let body = "**Résumé** [label](https://example.org)\n~~~rust\nlet x = 1;\n~~~";
+    host.state.transcript = vec![
+        TranscriptEntry::User {
+            text: "plain *question*".into(),
+        },
+        reply(Uuid::new_v4(), body),
+    ];
+    assert_eq!(copy(&mut host, "/copy").await.as_deref(), Some(body));
+    assert_eq!(
+        copy(&mut host, "/copy chat").await,
+        Some(format!(
+            "## You\n\nplain *question*\n\n## Assistant\n\n{body}"
+        ))
+    );
+    let limit = crate::tui::clipboard::MAX_BYTES;
+    let raw = format!("a{}xyz", "\t".repeat(limit / 4 - 1));
+    host.state.transcript = vec![reply(Uuid::new_v4(), &raw)];
+    assert_eq!(
+        copy(&mut host, "/copy").await.as_deref().map(str::len),
+        Some(raw.len())
+    );
+    host.state.transcript = vec![reply(Uuid::new_v4(), &format!("{raw}!"))];
+    assert!(copy(&mut host, "/copy").await.is_none());
+    host.state.composer.clear();
+    host.state.transcript = vec![reply(Uuid::new_v4(), &raw), reply(Uuid::new_v4(), "!")];
+    assert!(copy(&mut host, "/copy chat").await.is_none());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn copy_chat_uses_only_explicitly_open_long_prompts() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

@@ -474,7 +474,13 @@ impl AuthStore {
             return Err(self.invalid("API key must not be empty."));
         }
         let (writer, mut auth) = Writer::open(&self.path)?;
+        let reviewed = matches!(expected, Expected::Reviewed(_));
         expected.check(&self.path, auth.providers.get(provider.trim()))?;
+        // Another provider may have saved a matching key since the label
+        // was reviewed. Check the full current file under this writer lease.
+        if reviewed && (auth.contains_saved_key(name) || name.contains(key.trim())) {
+            return Err(self.invalid("Choose a public profile name without credential material."));
+        }
         auth.providers
             .entry(provider.trim().to_owned())
             .or_default()

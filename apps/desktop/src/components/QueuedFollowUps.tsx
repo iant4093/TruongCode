@@ -31,6 +31,7 @@ import type { ActiveSteer } from '../lib/steering';
 import type { QueueSteer, Withdrawal } from '../lib/queueSteer';
 import { queueEditContent, type QueueEdit, type QueueEditor } from '../lib/queueEdits';
 import { useQueueDrag } from './QueueDrag';
+import { firstPromptVisible, useQueueFocus } from '../lib/queueFocus';
 import { WithdrawSteer } from './PendingSteers';
 
 const COMPACT_QUEUE = '(max-height: 560px)';
@@ -39,16 +40,6 @@ const EDIT_EMPTY = 'Prompt cannot be empty.';
 
 function keepComposerSelection(event: MouseEvent<HTMLButtonElement>) {
   if (event.button === 0 && document.activeElement?.matches('.composer-input')) event.preventDefault();
-}
-
-function visibleDraftAction(button: HTMLButtonElement) {
-  const list = button.closest('.followup-queue-list');
-  if (!button.isConnected || !list || document.hidden || button.disabled ||
-      button.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
-  const area = list.getBoundingClientRect();
-  const box = button.getBoundingClientRect();
-  return box.top >= Math.max(0, area.top) - 1 && box.bottom <= Math.min(innerHeight, area.bottom) + 1 &&
-    box.left >= Math.max(0, area.left) - 1 && box.right <= Math.min(innerWidth, area.right) + 1;
 }
 
 function reviewKeys(event: KeyboardEvent<HTMLElement>) {
@@ -60,7 +51,7 @@ function reviewKeys(event: KeyboardEvent<HTMLElement>) {
   }
   // WebKit may otherwise skip both buttons. Tab can still leave either end.
   if (event.key !== 'Tab' || modified || event.defaultPrevented) return;
-  const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('pre[tabindex="0"],button:enabled'))
+  const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('pre[tabindex="0"],textarea:enabled,button:enabled'))
     .filter(el => !el.closest('[hidden]'));
   const index = controls.findIndex(el => document.activeElement === el);
   const next = controls[index + (event.shiftKey ? -1 : 1)];
@@ -102,18 +93,21 @@ export interface QueuedFollowUpsProps {
   onSendNext: (reviewed?: QueuedPrompt) => void;
 }
 
-const QueueLabel = memo(function QueueLabel({ item }: { item: QueuedPrompt }) {
+const QueueLabel = memo(function QueueLabel({ item, check }: { item: QueuedPrompt; check: boolean }) {
   const context = item.quotePreview;
   const preview = queuePreview(context ? item.text.slice(context.offset) : item.text);
   const summary = commandOverrideSummary(item.overrides);
   return (
-    <span
-      className={'followup-queue-text' + (context ? ' has-context' : '')}
+    <div
+      className={'followup-queue-text' + (check ? ' is-checking' : context ? ' has-context' : '')}
       title={item.text}
       data-queue-text={preview}
     >
       {item.delivery && <strong>{item.sending ? 'Sending… ' : 'Unconfirmed · '}</strong>}
-      {context ? <>
+      {check ? (
+        <pre className="followup-steer-preview" tabIndex={0} role="region"
+          aria-label="First queued prompt">{item.text}</pre>
+      ) : context ? <>
         <span className="followup-queue-question">{preview}</span>
         <span className="followup-queue-context">
           <span>{context.source}</span>
@@ -129,7 +123,7 @@ const QueueLabel = memo(function QueueLabel({ item }: { item: QueuedPrompt }) {
           {summary}
         </span>
       )}
-    </span>
+    </div>
   );
 });
 
@@ -160,9 +154,6 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   const preview = useRef<HTMLPreElement>(null);
   const restoreSteer = useRef<QueuedPrompt | null>(null);
   const restoreEdit = useRef<string | null>(null);
-  const draftPress = useRef<{
-    item: QueuedPrompt; action: QueuedFollowUpsProps['onDraft']; button: HTMLButtonElement;
-  } | null>(null);
   const [compact, setCompact] = useState(() =>
     typeof window !== 'undefined' && !!window.matchMedia?.(COMPACT_QUEUE).matches);
   const [expanded, setExpanded] = useState(false);
@@ -181,6 +172,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   const [editError, setEditError] = useState<string | null>(null);
   const [resend, setResend] = useState<{ rows: typeof items; send: typeof onSendNext }>();
   const reviewButton = useRef<HTMLButtonElement>(null);
+  const [inspecting, setInspecting] = useState<typeof items>();
   const returnToReview = useRef(false);
   const recovery = resend?.rows === items && resend.send === onSendNext && !locked && !busy &&
     !cancelling && !review && !editingId && items[0]?.delivery && !items[0].sending ? items[0] : undefined;
@@ -374,8 +366,6 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   const editing = editingId !== null || reviewing || !!recovery;
   const visible = !compact || expanded || editing;
   const moveDisabled = locked || !!reorderLocked || !!review || editing || cancelling || !visible;
-  const draftActions = !!onDraft && !editing && !locked && !reorderLocked && !cancelling && items.some(canReturnToDraft);
-  useLayoutEffect(() => () => { draftPress.current = null; }, [items, onDraft, moveDisabled]);
   const steerMove = useMemo(() => {
     const target = steer?.target;
     if (!target || !busy || cancelling || moveDisabled) return;
@@ -389,7 +379,17 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
     };
   }, [steer, busy, cancelling, moveDisabled]);
   const drag = useQueueDrag(items, moveDisabled, onMove, onReorder, steerMove);
+  const focus = useQueueFocus(rootRef, items, drag.pointerDrag);
+  // A release must still belong to the queue and operation that was pressed.
+  useLayoutEffect(() => focus.invalidate, [
+    items, moveDisabled, editor, steer, onSendNext, onRemove, onMove, onClear, onDraft, onEdit,
+  ]);
+  const browse = !editing && !locked;
   const canSendNext = !busy && !cancelling && !locked && !editing;
+  const checkFirst = inspecting === items && canSendNext && visible;
+  useLayoutEffect(() => {
+    if (!checkFirst && inspecting) setInspecting(undefined);
+  }, [checkFirst, inspecting]);
   const sending = items.some(row => row.sending);
   const unconfirmed = items.some(row => row.delivery && !row.sending);
   const sendNextTitle = busy
@@ -404,8 +404,9 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
     <section
       ref={rootRef}
       className={`followup-queue${compact ? ' is-compact' : ''}`}
-      tabIndex={draftActions ? 0 : undefined}
-      aria-description={draftActions ? 'Press Tab to browse prompt actions.' : undefined}
+      {...focus.handlers}
+      tabIndex={browse ? 0 : -1}
+      aria-description={browse ? 'Press Tab to browse prompt actions.' : undefined}
       onBlur={(event) => {
         if (compact && !editing && event.relatedTarget instanceof Node &&
             !event.currentTarget.contains(event.relatedTarget)) setExpanded(false);
@@ -413,7 +414,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
       onKeyDown={(event) => {
         // WebKit can skip all of this region's buttons during native Tab
         // traversal. Keep one entry point and a natural exit at each end.
-        if (event.key === 'Tab' && draftActions) return reviewKeys(event);
+        if (event.key === 'Tab' && (browse || editingId !== null || event.target === event.currentTarget)) return reviewKeys(event);
         if (event.key !== 'Escape' || !visible || (!compact && !editing)) return;
         event.preventDefault();
         event.stopPropagation();
@@ -468,10 +469,21 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
               type="button"
               className="followup-queue-action followup-queue-send-next"
               ref={reviewButton}
+              aria-describedby={checkFirst ? listId + '-check' : undefined}
               onClick={(event) => {
-                if (event.detail > 1 || !canSendNext) return;
-                if (items[0]?.delivery) setResend({ rows: items, send: onSendNext });
-                else onSendNext();
+                if (!canSendNext || !items[0]) return;
+                if (items[0].delivery) setResend({ rows: items, send: onSendNext });
+                else if (!firstPromptVisible(drag.list.current, items[0])) {
+                  // A scrolled or compact queue can hide the actual recipient
+                  // of Send next. Reveal that prompt, with no deferred send.
+                  setExpanded(true);
+                  setInspecting(items);
+                  if (drag.list.current) drag.list.current.scrollTop = 0;
+                  event.currentTarget.focus({ preventScroll: true });
+                } else {
+                  setInspecting(undefined);
+                  onSendNext();
+                }
               }}
               disabled={!canSendNext}
               title={sendNextTitle}
@@ -496,6 +508,9 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
           </button>
         </div>
       </div>
+      {checkFirst && <div id={listId + '-check'} className="followup-queue-check" role="status">
+        Check the first prompt, then choose Send next.
+      </div>}
       {visible && drag.help}
       <ol ref={drag.list} id={listId} className={reviewing || recovery ? 'followup-queue-list has-steer-review' : 'followup-queue-list'} hidden={!visible}>
         {visible && items.map((item, index) => {
@@ -628,7 +643,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
               {...drag.rowProps(index)}
             >
               {drag.handle(index)}
-              <QueueLabel item={item} />
+              <QueueLabel item={item} check={checkFirst && index === 0} />
               <div className="followup-queue-row-actions">
                 {steer?.target && busy && !cancelling && canSteerQueued(item, steer.target.turn) && (
                   <button type="button" className="followup-queue-icon followup-queue-steer"
@@ -670,29 +685,14 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                     aria-label={`Move queued prompt ${position} to draft`}
                     title="Move to draft and pause the remaining queue"
                     disabled={moveDisabled}
-                    onPointerDown={event => {
-                      draftPress.current = event.button === 0 ?
-                        { item, action: onDraft, button: event.currentTarget } : null;
-                    }}
-                    onPointerCancel={() => { draftPress.current = null; }}
                     onMouseDown={keepComposerSelection}
                     onKeyDown={event => {
                       if (event.key !== 'Enter' && event.key !== ' ') return;
                       event.preventDefault();
                       event.stopPropagation();
-                      if (!event.repeat && !event.ctrlKey && !event.altKey && !event.metaKey &&
-                          !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229 &&
-                          event.currentTarget === document.activeElement && visibleDraftAction(event.currentTarget)) onDraft(item);
-                    }}
-                    onClick={event => {
-                      const down = draftPress.current;
-                      draftPress.current = null;
-                      if (event.detail > 1 || event.button !== 0 || event.ctrlKey || event.altKey ||
-                          event.metaKey || event.shiftKey || !visibleDraftAction(event.currentTarget) ||
-                          (event.detail && (down?.item !== item || down.action !== onDraft ||
-                            down.button !== event.currentTarget))) return;
                       onDraft(item);
                     }}
+                    onClick={() => onDraft(item)}
                   >
                     <Undo2 size={13} aria-hidden="true" />
                     <span>Move to draft</span>

@@ -91,12 +91,36 @@ impl Drop for Running {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AnswerView {
+    Plain,
+    Markdown,
+    Source,
+}
+
+// Only a source containing tabs needs escaping. Quote backslashes there
+// too so a literal \t is distinct from an actual tab in the copied text.
+pub(super) fn escaped_source(answer: &str) -> Option<Zeroizing<String>> {
+    if !answer.contains('\t') {
+        return None;
+    }
+    let mut escaped = Zeroizing::new(String::with_capacity(answer.len()));
+    for ch in answer.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '\t' => escaped.push_str("\\t"),
+            _ => escaped.push(ch),
+        }
+    }
+    Some(escaped)
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) enum Phase {
     Edit,
     Review(Arc<Review>),
     Waiting(Arc<Review>, Arc<Running>),
-    Answer(Arc<Review>, Zeroizing<String>),
+    Answer(Arc<Review>, Zeroizing<String>, AnswerView),
     Failed(&'static str),
 }
 
@@ -221,12 +245,15 @@ impl Menu {
     }
 
     pub(super) fn answer_gesture(&self, key: KeyEvent) -> bool {
-        matches!(self.phase, Phase::Answer(..))
-            && self.paint.visible
+        let Phase::Answer(_, _, view) = &self.phase else {
+            return false;
+        };
+        self.paint.visible
             && key.kind == KeyEventKind::Press
             && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
             && match key.code {
-                KeyCode::Char('c' | 'C') => self.paint.complete,
+                KeyCode::Char('c' | 'C') => *view == AnswerView::Markdown || self.paint.complete,
+                KeyCode::Char('s' | 'S') => *view != AnswerView::Plain,
                 KeyCode::Char('r' | 'R') => true,
                 _ => false,
             }

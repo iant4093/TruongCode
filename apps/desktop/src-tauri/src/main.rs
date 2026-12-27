@@ -31,7 +31,11 @@ fn main() {
     if let Err(error) = truongcode_desktop_lib::run() {
         eprintln!("TruongCode failed to start: {error}");
         #[cfg(windows)]
-        startup_dialog("TruongCode could not open its desktop window. Restart the app. If the problem persists, reinstall TruongCode.");
+        if error.is::<truongcode_desktop_lib::ActivationUnavailable>() {
+            startup_dialog("The existing TruongCode window did not respond. Try opening it from the taskbar or system tray.");
+        } else {
+            startup_dialog("TruongCode could not open its desktop window. Restart the app. If the problem persists, reinstall TruongCode.");
+        }
         std::process::exit(1);
     }
 }

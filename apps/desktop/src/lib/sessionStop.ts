@@ -7,6 +7,21 @@
 // session.` rejection — that is not an error to scare the user with, just a
 // silent refresh. No React/DOM/Tauri here so the rules stay unit-testable.
 
+/** A native button can gain focus after Enter or Space was pressed on a
+ * different control. Cancel the browser's default activation on that repeat
+ * or on an input-method confirmation. Leave clicks and fresh keys alone. */
+export function guardStopKey(event: {
+  key: string;
+  repeat: boolean;
+  nativeEvent: { isComposing: boolean; keyCode: number };
+  preventDefault(): void;
+}) {
+  if ((event.key === 'Enter' || event.key === ' ') &&
+      (event.repeat || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)) {
+    event.preventDefault();
+  }
+}
+
 /** The host's clean targeted-cancel error when the target session is idle. */
 export const STOP_IDLE_ERROR = 'No turn is running in this session.';
 

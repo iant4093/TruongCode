@@ -6,7 +6,7 @@ use opencode_tools::terminal::ALLOWED_SHELL_IDS;
 use ratatui::layout::Size;
 
 impl Host {
-    fn same_terminal_owner(&self) -> bool {
+    fn current_terminal_runner(&self) -> bool {
         !self.quitting
             && self.state.session_id == Some(self.session_id)
             && self.state.worker_parent.is_none()
@@ -18,11 +18,15 @@ impl Host {
             && self.state.displayed_model() == self.runner.config().model.id
             && self.runtime.workspace_root == self.state.workspace_root
             && self.runtime.workspace_root == self.runner.config().workspace_root
-            && self.state.terminals.owns(&self.runner)
+    }
+
+    fn same_terminal_owner(&self) -> bool {
+        self.current_terminal_runner() && self.state.terminals.owns(&self.runner)
     }
 
     fn terminal_ready(&self) -> bool {
         self.state.terminal_available()
+            && !self.state.directory_blurred
             && self.state.overlay.is_none()
             && self.active_clipboard.is_none()
             && self.active_job.is_none()
@@ -75,22 +79,38 @@ impl Host {
             self.terminal_warning("The active chat changed. Open the terminal again.");
             return;
         };
-        if self.state.terminals.bound() && !self.same_terminal_owner() {
+        if !self.current_terminal_runner()
+            || (self.state.terminals.bound() && !self.state.terminals.owns(&self.runner))
+        {
             self.state.terminals.retire();
             self.terminal_warning("The terminal no longer belongs to this chat.");
             return;
         }
         self.clear_terminal_pointers();
+        let authorize = || {
+            self.runtime.prepare_terminal_session(
+                &self.runner,
+                &owner,
+                self.active_agent.as_deref(),
+            )
+        };
+        if action == Some("list") && !self.state.terminals.bound() {
+            // Check current policy, but retain no launch access. Choosing
+            // New later repeats authorization before preparing the review.
+            let result = authorize()
+                .map(drop)
+                .and_then(|()| self.state.terminals.first_menu(&self.runner));
+            if let Err(message) = result {
+                self.terminal_warning(message);
+            }
+            return;
+        }
         let result = self.state.terminals.command(action).and_then(|new| {
             if !new {
                 return Ok(());
             }
             let shell = action.filter(|name| ALLOWED_SHELL_IDS.contains(name));
-            let access = self.runtime.prepare_terminal_session(
-                &self.runner,
-                &owner,
-                self.active_agent.as_deref(),
-            )?;
+            let access = authorize()?;
             self.state
                 .terminals
                 .propose(&self.runner, access, &self.runtime.workspace_root, shell)

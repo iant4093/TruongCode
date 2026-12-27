@@ -54,6 +54,85 @@ fn base_command(root: &Path, args: &[&str]) -> tokio::process::Command {
 }
 
 #[tokio::test]
+async fn worktree_lists_keep_profiles_absent_on_lookup_errors_success_and_closed_output() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let list = |extra: &[&str]| {
+        let mut cmd = base_command(root, &["worktree", "list"]);
+        cmd.env_remove("ANTHROPIC_API_KEY")
+            .env("OPENCODE_RS_LOG", "trace")
+            .env("GIT_CEILING_DIRECTORIES", root)
+            .args(extra);
+        cmd
+    };
+    for extra in [&[][..], &["--json"]] {
+        let failed = list(extra).output().await.unwrap();
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(failed.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("Not a git repository."));
+        assert!(!root.join("state").exists());
+    }
+    git(&source, &["init", "-q", "-b", "main"]);
+    git(&source, &["commit", "-qm", "fixture", "--allow-empty"]);
+    fs::write(source.join("opencode.toml"), "private_invalid = [").unwrap();
+    let before = git(&source, &["rev-parse", "HEAD"]);
+    let mut receipts = Vec::new();
+    for extra in [&[][..], &["--json"]] {
+        let out = list(extra).output().await.unwrap();
+        assert!(out.status.success() && out.stderr.is_empty());
+        if extra.is_empty() {
+            let table = String::from_utf8_lossy(&out.stdout);
+            let mut lines = table.lines();
+            assert_eq!(
+                lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+                ["STATE", "BRANCH", "DIRECTORY"]
+            );
+            assert!(lines.next().unwrap().starts_with("current, main  main"));
+            assert!(lines.next().is_none());
+        } else {
+            let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let row = &data["worktrees"][0];
+            assert_eq!(row["branch"], "main");
+            assert_eq!(row["is_current"], true);
+            assert_eq!(row["is_main"], true);
+            assert_eq!(row["head"], before);
+        }
+        receipts.push((extra, out.stdout));
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let closed = list(extra)
+            .stdout(std::process::Stdio::from(writer))
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+            .wait_with_output()
+            .await
+            .unwrap();
+        assert!(closed.status.success() && closed.stderr.is_empty());
+        assert!(!root.join("state").exists());
+    }
+    let log = root.join("state/opencode-rs/debug.log");
+    for (extra, expected) in receipts {
+        let logged = list(extra).arg("--log-level=debug").output().await.unwrap();
+        assert!(logged.status.success() && logged.stderr.is_empty());
+        assert_eq!(logged.stdout, expected);
+    }
+    let entries = fs::read(&log).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&entries)
+            .matches("Local CLI diagnostics enabled")
+            .count(),
+        2
+    );
+    assert!(list(&[]).output().await.unwrap().status.success());
+    assert_eq!(fs::read(&log).unwrap(), entries);
+    assert!(!root.join("data").exists() && !root.join("config").exists());
+    assert_eq!(git(&source, &["rev-parse", "HEAD"]), before);
+}
+
+#[tokio::test]
 async fn worktree_turn_uses_committed_checkout_and_never_runs_project_startup() {
     let temp = TempDir::new().unwrap();
     let root = temp.path();

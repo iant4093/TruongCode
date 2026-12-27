@@ -3,6 +3,7 @@ import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { FileViewer } from '../components/FileViewer';
+import { READER_WIDTH_KEY } from '../lib/readerWidth';
 import type { FileTabControls } from '../components/FileTabsBar';
 import type { WorkspaceFileContent } from '../contract';
 
@@ -60,6 +61,7 @@ function type(value: string, field = filter()) {
 }
 
 beforeEach(() => {
+  localStorage.removeItem(READER_WIDTH_KEY);
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.spyOn(document, 'hasFocus').mockReturnValue(false);
   vi.clearAllMocks();
@@ -73,6 +75,7 @@ afterEach(() => {
   document.getSelection()?.removeAllRanges();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  localStorage.removeItem(READER_WIDTH_KEY);
 });
 
 it.each([md, html])('uses actual heading order in $name, handling duplicate and Unicode headings locally', file => {
@@ -199,6 +202,112 @@ it('hides reader actions when the preview is empty or incomplete', () => {
   }
   expect(ipc).not.toHaveBeenCalled();
 });
+
+it('remembers only the deliberate width across Markdown and HTML without choosing a preview or writing on mount', () => {
+  const writes = vi.spyOn(Storage.prototype, 'setItem');
+  render();
+  expect(width().getAttribute('aria-pressed')).toBe('false');
+  expect(writes).not.toHaveBeenCalled();
+  activate(width());
+  expect(writes.mock.calls).toEqual([[READER_WIDTH_KEY, 'full']]);
+  act(() => root.render(null));
+  render(html);
+  expect(width()).toBeNull();
+  expect(region()).toBeNull();
+  expect(get('[data-reader-wide]')).toBeNull();
+  expect(get('iframe[data-html-preview]')).toBeTruthy();
+  activate(get('[data-file-view-mode=reader]'));
+  expect(width().getAttribute('aria-pressed')).toBe('true');
+  expect(region().closest('[data-reader-wide]')).toBeTruthy();
+  activate(get('[data-file-view-mode=source]'));
+  expect(get('[data-reader-wide]')).toBeNull();
+  activate(get('[data-file-view-mode=reader]'));
+  expect(writes).toHaveBeenCalledTimes(1);
+  activate(width());
+  act(() => root.render(null));
+  render();
+  expect(width().getAttribute('aria-pressed')).toBe('false');
+  expect(writes.mock.calls).toEqual([[READER_WIDTH_KEY, 'full'], [READER_WIDTH_KEY, 'column']]);
+  expect(ipc).not.toHaveBeenCalled();
+  expect(action).not.toHaveBeenCalled();
+});
+
+it('ignores a malformed width without rewriting it or letting it affect an incomplete preview', () => {
+  localStorage.setItem(READER_WIDTH_KEY, '{"full":true,"path":"private.md"}');
+  const writes = vi.spyOn(Storage.prototype, 'setItem');
+  render();
+  expect(width().getAttribute('aria-pressed')).toBe('false');
+  expect(container.textContent).not.toContain('private.md');
+  expect(writes).not.toHaveBeenCalled();
+  activate(width());
+  expect(writes.mock.calls).toEqual([[READER_WIDTH_KEY, 'full']]);
+  render({ ...md, truncated: true });
+  expect(width()).toBeNull();
+  expect(get('[data-reader-wide]')).toBeNull();
+  expect(writes).toHaveBeenCalledTimes(1);
+  expect(ipc).not.toHaveBeenCalled();
+});
+
+it('still reflows the current reader when width storage is unavailable', () => {
+  const getItem = Storage.prototype.getItem;
+  const setItem = Storage.prototype.setItem;
+  vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key: string) {
+    if (key === READER_WIDTH_KEY) throw new Error('private storage failure');
+    return getItem.call(this, key);
+  });
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+    if (key === READER_WIDTH_KEY) throw new Error('private storage failure');
+    setItem.call(this, key, value);
+  });
+  render();
+  const first = region();
+  expect(width().getAttribute('aria-pressed')).toBe('false');
+  activate(width());
+  expect(region()).toBe(first);
+  expect(width().getAttribute('aria-pressed')).toBe('true');
+  expect(container.textContent).not.toContain('private storage failure');
+  expect(ipc).not.toHaveBeenCalled();
+});
+
+it.each(['replacement', 'owner', 'stale', 'interrupted', 'cancelled', 'hidden', 'keyboard'])(
+  'rejects a reader width press across %s without changing storage', cause => {
+    render();
+    const press = (name: string) => act(() => {
+      width().dispatchEvent(new MouseEvent(name, { bubbles: true, cancelable: true, detail: 1 }));
+    });
+    if (cause === 'keyboard') {
+      act(() => width().focus());
+      key(' ');
+    } else press('pointerdown');
+    if (cause === 'replacement') render({ ...md, content: '# Updated' });
+    if (cause === 'stale') render(md, { currentFile: () => false });
+    if (cause === 'owner' || cause === 'keyboard') {
+      render(md, { tabs: owner(md, 'two') });
+      render();
+    }
+    if (cause === 'cancelled') press('pointercancel');
+    if (cause === 'interrupted') {
+      render(md, { suspended: true });
+      render();
+    }
+    if (cause === 'hidden') {
+      const hidden = vi.spyOn(document, 'hidden', 'get');
+      for (const state of [true, false]) {
+        hidden.mockReturnValue(state);
+        act(() => document.dispatchEvent(new Event('visibilitychange')));
+      }
+    }
+    if (cause === 'keyboard') activate(width());
+    else press('click');
+    expect(width().getAttribute('aria-pressed')).toBe('false');
+    expect(localStorage.getItem(READER_WIDTH_KEY)).toBeNull();
+    expect(ipc).not.toHaveBeenCalled();
+    expect(action).not.toHaveBeenCalled();
+    render();
+    press('pointerdown');
+    press('click');
+    expect(localStorage.getItem(READER_WIDTH_KEY)).toBe('full');
+  });
 
 it('changes width without remounting, dropping the backwards selection or resetting Find', () => {
   render();

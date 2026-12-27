@@ -131,6 +131,8 @@ export interface UiPreferences extends TimelineDetail {
   wrapCodeBlocks: boolean;
   /** Wrap the workspace source viewer independently of transcript code. */
   wrapFileLines: boolean;
+  /** Prose in source mode has a separate wrapping choice. */
+  wrapProseLines: boolean;
   foldUserMessages: boolean;
   scrollToBottomOnSubmit: boolean;
   /** Opt in to keeping primary chat reading positions after a restart. */
@@ -234,6 +236,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   timelineWidth: 'comfortable',
   wrapCodeBlocks: false,
   wrapFileLines: false,
+  wrapProseLines: true,
   foldUserMessages: true,
   scrollToBottomOnSubmit: true,
   rememberTranscriptPosition: false,
@@ -487,6 +490,8 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
       ?? DEFAULT_PREFERENCES.timelineWidth,
     wrapCodeBlocks: boolOr(raw.wrapCodeBlocks, DEFAULT_PREFERENCES.wrapCodeBlocks),
     wrapFileLines: boolOr(raw.wrapFileLines, DEFAULT_PREFERENCES.wrapFileLines),
+    wrapProseLines: boolOr(Object.hasOwn(raw, 'wrapProseLines') ? raw.wrapProseLines : raw.wrapFileLines,
+      DEFAULT_PREFERENCES.wrapProseLines),
     foldUserMessages: boolOr(raw.foldUserMessages, DEFAULT_PREFERENCES.foldUserMessages),
     scrollToBottomOnSubmit: boolOr(raw.scrollToBottomOnSubmit, DEFAULT_PREFERENCES.scrollToBottomOnSubmit),
     rememberTranscriptPosition: raw.rememberTranscriptPosition === true,
@@ -823,6 +828,11 @@ export function savePreferenceEdit(
         current.activeTabId !== normalizeActiveTabId(expected.openTabs, expected.activeTabId))) return 'stale';
 
     const merged = { ...record };
+    // An old record has one explicit choice for both kinds. Freeze that
+    // inherited prose choice before changing the source field independently.
+    if (changes.includes('wrapFileLines') && !Object.hasOwn(merged, 'wrapProseLines')) {
+      merged.wrapProseLines = current.wrapProseLines;
+    }
     for (const key of changes) {
       // Shortcut moves have their own per-action validation and atomic write.
       if (key === 'keymapOverrides') return 'failed';
@@ -847,10 +857,17 @@ export function savePreferenceEdit(
       }
     }
     let applied = prefs;
+    // A different window can change the other half of the old shared
+    // setting. Acknowledge the saved pair without adopting unrelated edits.
+    if (changes.includes('wrapFileLines') && !changes.includes('wrapProseLines')) {
+      applied = { ...applied, wrapProseLines: current.wrapProseLines };
+    } else if (changes.includes('wrapProseLines') && !changes.includes('wrapFileLines')) {
+      applied = { ...applied, wrapFileLines: current.wrapFileLines };
+    }
     if (changes.includes('snoozedTabs') || (tabs && prefs.snoozeTabs) || prefs.snoozeTabs !== expected.snoozeTabs) {
       const snoozedTabs = prefs.snoozeTabs ? parseSnoozes(prefs.snoozedTabs, prefs.openTabs, now) : [];
       merged.snoozedTabs = snoozedTabs;
-      if (!sameValue(snoozedTabs, prefs.snoozedTabs)) applied = { ...prefs, snoozedTabs };
+      if (!sameValue(snoozedTabs, prefs.snoozedTabs)) applied = { ...applied, snoozedTabs };
     }
     const body = JSON.stringify(merged);
     if (storage.getItem(PREFS_STORAGE_KEY) !== raw) return 'stale';

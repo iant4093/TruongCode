@@ -34,7 +34,7 @@ use opencode_integrations::mcp::{
     StoredServerAuth, MCP_OAUTH_FILE_NAME, REVOCATION_TIMEOUT,
 };
 
-use crate::cli::auth_picker::{choose, Choice, Labels};
+use crate::cli::auth_picker::{choose_account, AccountField, Choice, Labels};
 use crate::cli::{display, CliError, McpAuthArgs, McpLogoutArgs};
 use crate::runtime::{EXIT_CANCELLED, EXIT_SUCCESS};
 
@@ -156,7 +156,7 @@ fn pick_server<'a>(
         empty: "No MCP servers found",
         invalid_number: "Choose a listed MCP server number.",
     };
-    let Some(index) = choose(labels, &rows)? else {
+    let Some(index) = choose_account(AccountField::McpServer, labels, &rows)? else {
         eprintln!("Cancelled.");
         return Ok(None);
     };

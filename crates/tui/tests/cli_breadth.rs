@@ -30,8 +30,8 @@ use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 use opencode_storage::snapshots::{workspace_hash, GitSnapshotManager};
 use opencode_tui::cli::{
     AgentsArgs, AgentsCommand, Cli, CliReviewSource, Command as CliCommand, CommandsArgs,
-    CommandsCommand, DoctorArgs, ExportArgs, ImportArgs, ListArgs, McpArgs, McpCommand, ModelsArgs,
-    ReviewArgs, SessionsArgs, UndoArgs,
+    CommandsCommand, DoctorArgs, ExportArgs, ImportArgs, ListArgs, McpArgs, McpCommand,
+    McpListArgs, ModelsArgs, ReviewArgs, SessionsArgs, UndoArgs,
 };
 use opencode_tui::runtime::canonicalize_workspace;
 
@@ -89,6 +89,16 @@ fn run_mock_mcp_server() {
             // Notification (for example `notifications/initialized`).
             continue;
         };
+        if method == "initialize" && std::env::var(MCP_MODE_ENV).as_deref() == Ok("list-gate") {
+            // Keep this test server live while the parent changes its isolated
+            // configuration. An unexpected second connection cannot reuse the gate.
+            std::fs::create_dir("listing-started").unwrap();
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !Path::new("listing-resume").is_dir() {
+                assert!(std::time::Instant::now() < limit);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         let result = match method {
             "initialize" => json!({
                 "protocolVersion": "2025-06-18",
@@ -574,7 +584,19 @@ fn help_and_parse_cover_every_new_subcommand() {
         (
             vec!["opencode-rs", "mcp", "list", "--json"],
             CliCommand::Mcp(McpArgs {
-                command: McpCommand::List(ListArgs { json: true }),
+                command: McpCommand::List(McpListArgs {
+                    json: true,
+                    short: false,
+                }),
+            }),
+        ),
+        (
+            vec!["opencode-rs", "mcp", "list", "--short"],
+            CliCommand::Mcp(McpArgs {
+                command: McpCommand::List(McpListArgs {
+                    json: false,
+                    short: true,
+                }),
             }),
         ),
         (
@@ -621,6 +643,7 @@ fn help_and_parse_cover_every_new_subcommand() {
     assert_eq!(
         parsed.command,
         Some(CliCommand::Sessions(SessionsArgs {
+            ids: false,
             no_pager: false,
             since: None,
             until: None,
@@ -780,6 +803,115 @@ async fn models_json_lists_catalog_costs_caps_default_and_providers() {
 // ---------------------------------------------------------------------------
 // 3. `agents list` + `commands list`
 // ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_inspection_explains_plan_from_the_effective_scan_without_an_extra_role() {
+    let env = CliEnv::new();
+    let global = env.config_home.join("opencode-rs/agents");
+    let project = env.workspace.join(".opencode/agents");
+    // Advance one workspace through the built-in alias, inactive files,
+    // global primary and two project overrides, including a child-only role.
+    for (directory, setting, expected, guidance, mode) in [
+        (
+            &global,
+            "",
+            "builtin_alias",
+            "uses the built-in build agent",
+            None,
+        ),
+        (
+            &global,
+            "disabled: true",
+            "unavailable",
+            "is unavailable",
+            None,
+        ),
+        (
+            &global,
+            "mode: invalid",
+            "unavailable",
+            "is unavailable",
+            None,
+        ),
+        (
+            &global,
+            "mode: primary",
+            "custom_primary",
+            "uses the custom plan agent",
+            Some("primary"),
+        ),
+        (
+            &project,
+            "mode: subagent",
+            "unavailable",
+            "is unavailable",
+            Some("subagent"),
+        ),
+        (
+            &project,
+            "mode: all",
+            "custom_primary",
+            "uses the custom plan agent",
+            Some("all"),
+        ),
+    ] {
+        if !setting.is_empty() {
+            std::fs::create_dir_all(directory).unwrap();
+            std::fs::write(
+                directory.join("plan.md"),
+                format!("---\n{setting}\ndescription: PRIVATE_DESCRIPTION\n---\nPRIVATE_PROMPT\n"),
+            )
+            .unwrap();
+        }
+        let text = env.run(&["agents", "list"], &[]).await;
+        assert_success(&text, "inspect Plan selection");
+        let human = stdout_of(&text);
+        assert!(
+            human.contains(&format!("--agent plan {guidance}")),
+            "{human}"
+        );
+        assert!(human.contains("read-only"));
+        assert!(!human.contains("PRIVATE_PROMPT"));
+        if expected == "unavailable" {
+            assert!(human.contains("--agent build --mode plan"));
+        }
+        let list = env.run_json(&["agents", "list", "--json"], &[]).await;
+        assert_eq!(list.as_object().unwrap().len(), 2);
+        assert!(list["notices"].is_array());
+        let report = env.run_json(&["debug", "agents", "--json"], &[]).await;
+        assert_eq!(report, env.run_json(&["debug", "agents"], &[]).await);
+        assert_eq!(report["plan_selection"], expected);
+        assert_eq!(
+            report["notice_count"],
+            list["notices"].as_array().unwrap().len()
+        );
+        assert!(!report.to_string().contains("PRIVATE_"));
+        for output in [&list, &report] {
+            let rows = output["agents"].as_array().unwrap();
+            assert_eq!(rows.len(), 3 + usize::from(mode.is_some()));
+            assert_eq!(
+                rows.iter()
+                    .filter(|agent| agent["built_in"] == true)
+                    .count(),
+                3
+            );
+            let plan = rows.iter().find(|agent| agent["name"] == "plan");
+            assert_eq!(plan.map(|row| row["mode"].as_str().unwrap()), mode);
+            if let Some(row) = plan {
+                assert_eq!(row["built_in"], false);
+                assert_eq!(
+                    row["scope"],
+                    if directory == &project {
+                        "project"
+                    } else {
+                        "global"
+                    }
+                );
+            }
+        }
+        assert!(!env.db_path().exists() && !env.state_home.join("opencode-rs").exists());
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agents_and_commands_list_builtins_custom_scopes_templates_and_notices() {
@@ -2826,6 +2958,14 @@ async fn export_filters_only_the_human_confirmation_and_preserves_the_real_path(
         std::fs::read(env.workspace.join(path)).unwrap(),
         original.stdout
     );
+    let duplicate = env.run(&["export", "-o", path, "--json"], &[]).await;
+    assert_clean_failure(&duplicate, "repeated export", "already exists");
+    assert!(!stderr_of(&duplicate).contains("report") && !stderr_of(&duplicate).contains("hello"));
+    assert_eq!(
+        std::fs::read(env.workspace.join(path)).unwrap(),
+        original.stdout
+    );
+    std::fs::remove_file(env.workspace.join(path)).unwrap();
     let json = env.run_json(&["export", "-o", path, "--json"], &[]).await;
     assert_eq!(json["title"], title);
     assert_eq!(json["path"], path);
@@ -3445,6 +3585,86 @@ async fn sessions_search_ranks_titles_filters_transcripts_and_limits() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_list_rechecks_full_registrations_behind_both_outputs_after_startup() {
+    use std::{fs, time::Duration};
+
+    for (flag, prior, changed) in [
+        (None, "PRIVATE_EAST", "PRIVATE_WEST"),
+        (Some("--json"), "PRIVATE_EAST", "PRIVATE_WEST"),
+        (Some("--json"), "PRIVATE_HEADER_1", "PRIVATE_HEADER_2"),
+        (Some("--short"), "PRIVATE_HEADER_1", "PRIVATE_HEADER_2"),
+        (Some("--json"), TEST_MODEL, "test-cheap"),
+    ] {
+        let env = CliEnv::new();
+        let command = std::env::current_exe().unwrap();
+        let original = format!(
+            r#"default_model = "{TEST_MODEL}"
+[mcp.servers.demo]
+transport = "stdio"
+command = "{}"
+args = ["--exact", "cli_breadth_mcp_stdio_entrypoint", "--nocapture", "--format", "terse", "--test-threads=1"]
+cwd = "{}"
+[mcp.servers.demo.env]
+{MCP_MODE_ENV} = "list-gate"
+LOCATION = "PRIVATE_EAST"
+[mcp.servers.off]
+enabled = false
+transport = "streamable_http"
+url = "https://example.invalid/PRIVATE_NEVER_CONNECT"
+headers = {{ "X-Label" = "PRIVATE_HEADER_1" }}
+"#,
+            escape_toml(command.to_str().unwrap()),
+            escape_toml(env.workspace.to_str().unwrap())
+        );
+        env.set_global_config(&original);
+        let revised = original.replacen(prior, changed, 1);
+        assert_ne!(original, revised);
+        assert_eq!(original.len(), revised.len());
+        let modified = fs::metadata(env.global_config_path())
+            .unwrap()
+            .modified()
+            .unwrap();
+        let mut args = vec!["mcp", "list"];
+        args.extend(flag);
+        let output = tokio::time::timeout(Duration::from_secs(20), async {
+            let change = async {
+                let started = env.workspace.join("listing-started");
+                while !started.is_dir() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                env.set_global_config(&revised);
+                fs::File::options()
+                    .write(true)
+                    .open(env.global_config_path())
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(modified))
+                    .unwrap();
+                fs::create_dir(env.workspace.join("listing-resume")).unwrap();
+            };
+            tokio::join!(env.run(&args, &[]), change).0
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(env.global_config_path()).unwrap(),
+            revised
+        );
+        assert!(
+            !stdout_of(&output).contains("PRIVATE_") && !stderr_of(&output).contains("PRIVATE_")
+        );
+        if prior == TEST_MODEL {
+            assert_success(&output, "unrelated configuration change");
+            let list: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(list["servers"][0]["status"], "connected");
+            assert_eq!(list["servers"][1]["status"], "disabled");
+        } else {
+            assert_clean_failure(&output, "changed registration", "same global MCP settings");
+            assert!(output.stdout.is_empty());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registered_mcp_stdio_reports_phase_overrides_and_inherited_defaults() {
     let env = CliEnv::new();
     env.set_global_config("[mcp.timeout]\nstartup=20500\ncatalog=20600\nexecution=20700\n");
@@ -3639,6 +3859,15 @@ async fn mcp_list_reports_connected_disabled_and_failed_servers_without_secrets(
         stderr_of(&human)
     );
 
+    let short = env.run(&["mcp", "list", "--short"], &[]).await;
+    assert_success(&short, "mcp list --short");
+    assert!(short.stderr.is_empty());
+    assert_eq!(
+        stdout_of(&short),
+        "✗ broken  failed\n✓ demo    connected\n○ off     disabled\n"
+    );
+    closed_stdout(&env, &["mcp", "list", "--short"]).await;
+
     // Empty config: friendly human message; JSON is an empty array.
     let empty_env = CliEnv::new();
     let empty_human = empty_env.run(&["mcp", "list"], &[]).await;
@@ -3646,6 +3875,15 @@ async fn mcp_list_reports_connected_disabled_and_failed_servers_without_secrets(
     assert!(stdout_of(&empty_human).contains("No MCP servers configured"));
     let empty_json = empty_env.run_json(&["mcp", "list", "--json"], &[]).await;
     assert_eq!(empty_json, json!({ "servers": [] }));
+    let brief = empty_env.run(&["mcp", "list", "--short"], &[]).await;
+    assert_success(&brief, "empty mcp list --short");
+    assert_eq!(stdout_of(&brief), "No MCP servers configured\n");
+
+    empty_env.set_global_config("[mcp.servers.'https://example.invalid/PRIVATE']\nenabled=false\n");
+    let invalid = empty_env.run(&["mcp", "list", "--short"], &[]).await;
+    assert_clean_failure(&invalid, "invalid mcp list --short", "Check config.toml");
+    assert!(invalid.stdout.is_empty());
+    assert!(!stderr_of(&invalid).contains("PRIVATE") && !stderr_of(&invalid).contains("://"));
 }
 
 // ---------------------------------------------------------------------------

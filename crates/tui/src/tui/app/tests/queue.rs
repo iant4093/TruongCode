@@ -1,6 +1,7 @@
 use super::*;
 use crossterm::event::KeyEventKind;
 use opencode_core::permission::{PermissionAction, PermissionRequest};
+use opencode_core::SnapshotManager;
 
 fn display(host: &mut Host, width: u16, height: u16) -> String {
     let mut terminal =
@@ -3116,5 +3117,341 @@ mod append {
         assert_eq!(waiting(&host), ["typed source", "pasted source"]);
         assert!(endpoint.turn_requests().is_empty());
         endpoint.shutdown();
+    }
+}
+
+async fn recovery_key(host: &mut Host, ch: char) {
+    physical_key(host, KeyCode::Char(ch), KeyModifiers::CONTROL).await;
+}
+
+async fn saved_interrupt(
+    prompt: &str,
+    mini: Option<usize>,
+    prior: bool,
+) -> (MockAnthropic, TuiFixture, Host, Vec<Message>) {
+    let (arrived, started) = tokio::sync::oneshot::channel();
+    let (unblock, hold) = tokio::sync::oneshot::channel();
+    let provider = MockAnthropic::start_with_gate(Vec::new(), Some((arrived, hold))).await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut options = f.options();
+    options.mini_replay = mini;
+    let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+    let mut host = Host::new(runtime, options).unwrap();
+    let id = host.session_id;
+    host.rename_session(id, "Interrupt test".into());
+    f.write_workspace_file("kept.txt", "unchanged");
+    if prior {
+        let rows = [
+            Message::text(id, Role::User, "OLDER_HIDDEN", 10),
+            Message::text(id, Role::Assistant, "earlier reply", 11),
+            Message::text(id, Role::User, "earlier visible", 12),
+            Message::text(id, Role::Assistant, "retained answer", 13),
+        ];
+        for row in &rows {
+            host.runtime.repository.append_message(row).unwrap();
+        }
+        host.runtime
+            .snapshot_manager
+            .snapshot(id, rows[3].id, &[f.workspace.join("kept.txt")])
+            .await
+            .unwrap();
+        f.write_workspace_file("kept.txt", "prior edit");
+        let row = host.runtime.repository.get_session(id).unwrap().unwrap();
+        host.state.begin_session(&row, &rows);
+    }
+    host.state.composer.set_text(prompt);
+    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    tokio::time::timeout(Duration::from_secs(12), started)
+        .await
+        .unwrap()
+        .unwrap();
+    host.handle_agent_event(AgentEvent::ReasoningDelta {
+        session_id: id,
+        message_id: Uuid::new_v4(),
+        delta: "working".into(),
+    });
+    physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+    let _ = unblock.send(());
+    let stored = host.runtime.repository.load_messages(id).unwrap();
+    assert_eq!(stored.len(), if prior { 5 } else { 1 });
+    assert!(display(&mut host, 100, 30).contains("Ctrl+X S"));
+    recover_shortcut(&mut host).await;
+    // The first Ctrl+U cannot queue a review before its button appears.
+    recovery_key(&mut host, 'u').await;
+    let page = display(&mut host, 100, 26);
+    assert!(
+        page.contains("Ctrl+U review undo") && page.contains("Ctrl+Y fork"),
+        "{page}"
+    );
+    recovery_key(&mut host, 'u').await;
+    (provider, f, host, stored)
+}
+
+#[tokio::test]
+async fn interrupted_prompt_can_move_to_its_own_draft_and_redo_without_refilling_mini() {
+    let prompt = "reword this Ω request";
+    for (mini, prior) in [(None, false), (None, true), (Some(2), true)] {
+        let (provider, f, mut host, stored) = saved_interrupt(prompt, mini, prior).await;
+        let id = host.session_id;
+        let before = host.state.rewind_window.clone();
+        let snapshots = host.runtime.repository.list_snapshots(id).unwrap();
+        let unchanged = f.read_workspace_file("kept.txt");
+        recovery_key(&mut host, 'd').await;
+        assert_eq!(host.runtime.repository.load_messages(id).unwrap(), stored);
+        let page = display(&mut host, 96, 25);
+        for label in [
+            "Remove from this chat.",
+            "Files stay unchanged.",
+            "Ctrl+D move to draft",
+            "/redo turn",
+            prompt,
+        ] {
+            assert!(page.contains(label), "{label}: {page}");
+        }
+        assert!(!page.contains("Ctrl+Y fork"));
+        // Fork and redo shortcuts cannot confirm this operation.
+        recovery_key(&mut host, 'y').await;
+        let key = KeyEvent::new_with_kind(
+            KeyCode::Char('d'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        );
+        host.handle_terminal_event(Event::Key(key)).await;
+        assert_eq!(host.session_id, id);
+        assert_eq!(host.runtime.repository.load_messages(id).unwrap(), stored);
+        host.handle_terminal_event(Event::Resize(28, 9)).await;
+        recovery_key(&mut host, 'd').await;
+        assert!(!display(&mut host, 28, 9).contains("Ctrl+D"));
+        recovery_key(&mut host, 'd').await;
+        assert_eq!(host.runtime.repository.load_messages(id).unwrap(), stored);
+        assert!(display(&mut host, 96, 25).contains("Ctrl+D move to draft"));
+        recovery_key(&mut host, 'd').await;
+        assert_eq!(host.session_id, id);
+        assert_eq!(
+            host.runtime.repository.load_messages(id).unwrap(),
+            stored[..stored.len() - 1],
+            "{:?}",
+            host.state.transcript.last()
+        );
+        assert_eq!(
+            host.runtime.repository.list_snapshots(id).unwrap(),
+            snapshots
+        );
+        assert_eq!(f.read_workspace_file("kept.txt"), unchanged);
+        assert_eq!(host.state.rewind_window, before);
+        assert_eq!(host.state.composer.text(), prompt);
+        assert!(host.turn_redo.is_some());
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(host.active_job.is_none());
+        let frame = display(&mut host, 110, 30);
+        for label in [
+            "Restored prompt",
+            "1 message reverted",
+            "0 file paths",
+            "/redo turn",
+        ] {
+            assert!(frame.contains(label), "{label}: {frame}");
+        }
+        assert_eq!(frame.contains("OLDER_HIDDEN"), prior && mini.is_none());
+        if prior {
+            assert!(frame.contains("retained answer"), "{frame}");
+        }
+        recovery_key(&mut host, 'p').await;
+        host_type(&mut host, "redo turn").await;
+        assert!(display(&mut host, 100, 22)
+            .to_lowercase()
+            .contains("redo turn"));
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        let page = display(&mut host, 100, 22);
+        assert!(
+            page.contains("Clear the unchanged draft") && page.contains("Ctrl+Y Redo"),
+            "{page}"
+        );
+        recovery_key(&mut host, 'y').await;
+        assert_eq!(host.runtime.repository.load_messages(id).unwrap(), stored);
+        assert_eq!(
+            host.runtime.repository.list_snapshots(id).unwrap(),
+            snapshots
+        );
+        assert_eq!(f.read_workspace_file("kept.txt"), unchanged);
+        assert!(host.state.composer.is_empty());
+        assert!(host.turn_redo.is_none());
+        assert_eq!(
+            host.state.rewind_window.message_count(),
+            before.message_count() + 1
+        );
+        assert_eq!(
+            display(&mut host, 110, 30).contains("OLDER_HIDDEN"),
+            prior && mini.is_none()
+        );
+        assert_eq!(provider.turn_requests().len(), 1);
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn interrupted_prompt_undo_requires_contiguous_fresh_pages() {
+    let prompt = (0..33)
+        .map(|i| format!("Line {i} here 東京"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (provider, _f, mut host, stored) = saved_interrupt(&prompt, None, false).await;
+    let id = host.session_id;
+    let page = display(&mut host, 60, 15);
+    assert!(
+        page.contains("Read all rows") && !page.contains("Ctrl+D"),
+        "{page}"
+    );
+    physical_key(&mut host, KeyCode::End, KeyModifiers::NONE).await;
+    let skipped = display(&mut host, 60, 15);
+    assert!(
+        skipped.contains("Skipped rows") && !skipped.contains("Ctrl+D"),
+        "{skipped}"
+    );
+    recovery_key(&mut host, 'd').await;
+    assert_eq!(host.runtime.repository.load_messages(id).unwrap(), stored);
+    for pass in 0..2 {
+        physical_key(&mut host, KeyCode::Home, KeyModifiers::NONE).await;
+        let mut page = display(&mut host, 60, 15);
+        for _ in 0..10 {
+            if page.contains("Ctrl+D move to draft") {
+                break;
+            }
+            physical_key(&mut host, KeyCode::PageDown, KeyModifiers::NONE).await;
+            page = display(&mut host, 60, 15);
+        }
+        assert!(
+            page.contains("Ctrl+D move to draft") && page.contains("Line 32"),
+            "{page}"
+        );
+        if pass == 0 {
+            host.handle_terminal_event(Event::FocusLost).await;
+            recovery_key(&mut host, 'd').await;
+            assert_eq!(host.runtime.repository.load_messages(id).unwrap(), stored);
+            host.handle_terminal_event(Event::FocusGained).await;
+            assert!(!display(&mut host, 60, 15).contains("Ctrl+D"));
+        }
+    }
+    recovery_key(&mut host, 'd').await;
+    assert!(host
+        .runtime
+        .repository
+        .load_messages(id)
+        .unwrap()
+        .is_empty());
+    assert_eq!(host.state.composer.text(), prompt);
+    assert_eq!(provider.turn_requests().len(), 1);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn interrupted_prompt_undo_refuses_stale_or_nonphysical_decisions() {
+    for case in [
+        "draft",
+        "snapshot",
+        "append",
+        "credentials",
+        "changed",
+        "owner",
+        "epoch",
+        "job",
+        "paste",
+        "back",
+        "cancel",
+        "effect",
+    ] {
+        let text = "recover this specific prompt";
+        let (provider, f, mut host, stored) = saved_interrupt(text, None, false).await;
+        let id = host.session_id;
+        let page = display(&mut host, 80, 21);
+        assert!(page.contains("Ctrl+D move to draft"), "{case}: {page}");
+        match case {
+            "draft" => host.state.composer.set_text("unrelated draft"),
+            "snapshot" => {
+                host.runtime
+                    .snapshot_manager
+                    .snapshot(id, stored[0].id, &[f.workspace.join("kept.txt")])
+                    .await
+                    .unwrap();
+                f.write_workspace_file("kept.txt", "edited after stop");
+            }
+            "append" => {
+                host.runtime
+                    .repository
+                    .append_message(&Message::text(
+                        id,
+                        Role::Assistant,
+                        "late response",
+                        opencode_core::now_millis(),
+                    ))
+                    .unwrap();
+            }
+            "credentials" => f
+                .paths
+                .auth_store()
+                .save_api_key("anthropic", text)
+                .unwrap(),
+            "changed" => {
+                let entry = host
+                    .state
+                    .transcript
+                    .iter_mut()
+                    .find(|x| matches!(x, TranscriptEntry::User { .. }))
+                    .unwrap();
+                *entry = TranscriptEntry::User {
+                    text: "changed".into(),
+                };
+            }
+            "owner" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "epoch" => host.state.transcript_epoch += 1,
+            "job" => host.job_seq += 1,
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("\u{4}".into()))
+                    .await;
+            }
+            "back" => {
+                physical_key(&mut host, KeyCode::Backspace, KeyModifiers::NONE).await;
+                let page = display(&mut host, 80, 21);
+                assert!(
+                    page.contains("Ctrl+Y fork") && !page.contains("Ctrl+D move"),
+                    "{page}"
+                );
+            }
+            "cancel" => physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await,
+            "effect" => {
+                let key = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+                assert!(host.state.handle_key(key, Instant::now()).is_empty());
+                host.execute_effect(Effect::ForkPicker {
+                    session: id,
+                    action: crate::tui::fork_picker::Action::Confirm(Uuid::new_v4()),
+                })
+                .await;
+            }
+            _ => unreachable!(),
+        }
+        let before = host.runtime.repository.load_messages(id).unwrap();
+        let snapshots = host.runtime.repository.list_snapshots(id).unwrap();
+        let file = f.read_workspace_file("kept.txt");
+        let draft = host.state.composer.text();
+        if case != "effect" && case != "cancel" {
+            recovery_key(&mut host, 'd').await;
+        }
+        assert_eq!(
+            host.runtime.repository.load_messages(id).unwrap(),
+            before,
+            "{case}"
+        );
+        assert_eq!(
+            host.runtime.repository.list_snapshots(id).unwrap(),
+            snapshots,
+            "{case}"
+        );
+        assert_eq!(f.read_workspace_file("kept.txt"), file, "{case}");
+        assert_eq!(host.session_id, id, "{case}");
+        assert_eq!(host.state.composer.text(), draft, "{case}");
+        assert!(host.turn_redo.is_none(), "{case}");
+        assert_eq!(provider.turn_requests().len(), 1);
+        provider.shutdown();
     }
 }

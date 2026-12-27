@@ -56,10 +56,19 @@ struct TuiEnv {
 
 impl TuiEnv {
     fn new() -> Self {
+        let env = Self::without_auth("workspace", "data-home");
+        env.paths
+            .auth_store()
+            .save_api_key("anthropic", "t107-tui-test-key")
+            .expect("seed auth");
+        env
+    }
+
+    fn without_auth(workspace: &str, data_home: &str) -> Self {
         let root = TempDir::new().expect("temp root");
-        let workspace = root.path().join("workspace");
+        let workspace = root.path().join(workspace);
         let config_home = root.path().join("config-home");
-        let data_home = root.path().join("data-home");
+        let data_home = root.path().join(data_home);
         let state_home = root.path().join("state-home");
         let home = root.path().join("home");
         for dir in [&workspace, &config_home, &data_home, &state_home, &home] {
@@ -96,10 +105,6 @@ impl TuiEnv {
         .expect("write project config");
         let paths = ConfigPaths::from_roots(&config_home, &data_home, &workspace)
             .with_model_catalog(&models_path);
-        paths
-            .auth_store()
-            .save_api_key("anthropic", "t107-tui-test-key")
-            .expect("seed auth");
         Self {
             _root: root,
             workspace,
@@ -182,6 +187,47 @@ fn stdout_text(output: &Output) -> String {
 
 fn stderr_text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[tokio::test]
+async fn cli_secrets_pipe_receipts_filter_path_controls_but_json_preserves_paths() {
+    let data = if cfg!(unix) {
+        "data\u{202e}home\n\x1b[31m"
+    } else {
+        "data\u{202e}home"
+    };
+    let env = TuiEnv::without_auth("project\u{2066}name", data);
+    let name = "LOCAL_DISPLAY_TEST";
+    let checked = |output: Output| {
+        assert!(output.status.success() && output.stderr.is_empty());
+        let text = stdout_text(&output);
+        assert!(!text.contains(SECRET_A));
+        assert!(text.contains(name));
+        text
+    };
+    let saved = checked(env.run_cli(&["secrets", "set", name], Some(SECRET_A)).await);
+    let table = checked(env.run_cli(&["secrets", "list"], None).await);
+    let json = checked(env.run_cli(&["secrets", "list", "--json"], None).await);
+    let removed = checked(env.run_cli(&["secrets", "remove", name], None).await);
+    for (text, lines) in [(&saved, 2), (&table, 4), (&removed, 1)] {
+        assert_eq!(text.lines().count(), lines);
+        assert!(text.contains("data home") && text.contains("secrets.json"));
+        assert!(!text.contains(['\u{202e}', '\u{2066}']));
+        assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
+    }
+    assert!(saved.contains("project name") && table.contains("project name"));
+    assert!(table.contains(&format!("PROJECT {name:<36} updated ")));
+    let value: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        value["store_path"],
+        opencode_core::normalize_path(env.store().path())
+    );
+    assert_eq!(
+        value["workspace_path"],
+        opencode_core::normalize_path(&env.workspace)
+    );
+    assert_eq!(value["project"][0]["name"], name);
+    assert!(!env.paths.auth_file.exists());
 }
 
 fn tool_context(workspace: &Path, session: Uuid) -> ToolContext {

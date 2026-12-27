@@ -35,7 +35,7 @@ struct ListArgs {
     #[arg(short = 'n', long, conflicts_with = "limit", value_parser = clap::value_parser!(u32).range(1..))]
     max_count: Option<u32>,
     /// Output format. Defaults to a table.
-    #[arg(long, value_enum, conflicts_with = "json")]
+    #[arg(long, value_enum, conflicts_with_all = ["json","ids"])]
     format: Option<ListFormat>,
 }
 

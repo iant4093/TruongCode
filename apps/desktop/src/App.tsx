@@ -404,6 +404,7 @@ import {
   type FilePosition, type FileTabAction, type FileTabs,
 } from './lib/fileTabs';
 import { canPreviewSource, sourceFromRead, type DockRead, type FileSnapshot } from './lib/fileSnapshot';
+import { fileWrapPreference } from './lib/fileWrap';
 import type { TreePosition } from './lib/fileTree';
 import type { CommentProject } from './lib/commentFiles';
 import { filePaths } from './lib/filePathCopy';
@@ -515,6 +516,7 @@ import { SidebarRail } from './components/SidebarRail';
 import { useSidebarPeek } from './lib/sidebarPeek';
 import { TopTabsBar } from './components/TopTabsBar';
 import { TurnCard, type SessionChipMenu } from './components/TurnCard';
+import { SessionChipPreview } from './components/SessionChipPreview';
 import { timelineFamily, TimelineDisclosures } from './lib/timelineDisclosure';
 import { timelineDetail } from './lib/timelineDetail';
 import { useMcpAppViews } from './lib/mcpAppViews';
@@ -664,7 +666,7 @@ import {
 import { paletteCommands, type PaletteCommandId, type PaletteMode } from './lib/palette';
 import type { PaletteInventory } from './lib/paletteProject';
 import type { PaletteCheckouts } from './lib/paletteWorktrees';
-import { quickScopeRows } from './lib/quickSwitch';
+import { quickArchiveOwner, quickScopeRows } from './lib/quickSwitch';
 import { closedSearchRows, sameClosedHit, type ClosedHit, type ClosedSearch } from './lib/closedTabs';
 import {
   CLOSED_TAB_AGE, availableClosedTabs, checkingClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths, loadClosedTabs,
@@ -997,7 +999,8 @@ import { composerFallback, pointFromElement } from './lib/fieldEdit';
 import { subscribeToasts } from './lib/toastBus';
 import { watchToastPlacement } from './lib/toastPlacement';
 import { isTauri, openExternalUrl } from './lib/tauri';
-import { promptSegments } from './lib/promptLinks';
+import { ownsPromptLink } from './lib/promptLinks';
+import { completePromptLink, oversizedPrompt } from './lib/promptLayout';
 import { listedTreeTarget, replyFolder, type FileNavigation, type TreeNavigation } from './lib/fileNavigation';
 import { imageBudget } from './lib/markdownImage';
 import { replyMediaSlot } from './lib/replyMedia';
@@ -2575,6 +2578,7 @@ export function App() {
   const [archiveHistory] = useState(() => new ArchiveHistory());
   const archiveToast = useRef<{ id: number; batch: ArchiveBatch; direction: SectionDirection } | null>(null);
   const archiveReplay = useRef<ArchiveBatch | null>(null);
+  const restoringInPlace = useRef(false);
   const sectionToast = useRef<{ token: number; id: number } | null>(null);
   const [transcriptPlaces] = useState(() => new TranscriptPlaces());
   const [promptFolds] = useState(() => new PromptFolds());
@@ -11384,7 +11388,7 @@ export function App() {
   }
 
   /** Retain the local overlay even if native archive storage is unavailable. */
-  function commitSessionUi(next: SessionUiState, requireSave: boolean | 'restore' | 'hide' = false) {
+  function commitSessionUi(next: SessionUiState, requireSave: boolean | 'restore' | 'hide' | 'native-restored' = false) {
     const saved = saveSessionUpdate(ref.current.sessionUi, next);
     if (saved === 'stale') syncPinLayout();
     if (requireSave === 'restore' && saved !== 'ok') {
@@ -11395,7 +11399,11 @@ export function App() {
       pushToast('warning', 'Could not update hidden sessions. Try again.');
       return false;
     }
-    if (requireSave && saved !== 'ok') {
+    if (requireSave === 'native-restored' && saved !== 'ok') {
+      // The checked host mutation already completed. Keep the live list
+      // accurate without retrying a write against a different stored list.
+      pushToast('warning', 'Session unarchived. Reopen the app to refresh the saved list.');
+    } else if (requireSave && saved !== 'ok') {
       pushToast('warning', saved === 'stale' ? 'Pins changed in another window. Try again.'
         : 'Could not save pinned chats. Your previous pins are unchanged.');
       return false;
@@ -13382,6 +13390,46 @@ export function App() {
     }, true).length) return;
     const owner = closedOwner(cur, row.id);
     return owner?.workspace === row.workspace_path && owner.createdAt === row.created_at ? owner : undefined;
+  }
+
+  // Recheck the archived owner even though no navigation will happen.
+  async function unarchiveInPlace(row: HomeSession, source: HomeOverview, reviewed: () => boolean) {
+    if (restoringInPlace.current) return false;
+    const workspace = source.workspace_path;
+    const { id, workspace_path, created_at } = row;
+    function current() {
+      const cur = ref.current;
+      return cur.paletteOpen && cur.paletteMode === 'quick' && cur.overview === source &&
+        cur.board.workspacePath === workspace && samePickerDraft(state, cur) &&
+        !archiveReplay.current && !cur.pendingDelete && !cur.sendingTurnId && !cur.board.busy &&
+        !cur.board.cancelling && !runningSessionIdsOf(cur.board).includes(id) && !navigationLocked(cur) &&
+        !archiveBlocked({ ...cur, paletteOpen: false }) && !!archivedOwner(cur, row) &&
+        quickArchiveOwner(row, {
+          board: cur.board, source, loading: cur.overviewLoading, error: !!cur.overviewError,
+          hidden: cur.sessionUi.hidden, archived: cur.sessionUi.archived, pending: [],
+        });
+    }
+    if (!reviewed() || !current()) return false;
+    restoringInPlace.current = true;
+    try {
+      const committed = await archiveSync.replay([id], async () => {
+        if (!reviewed() || !current()) return false;
+        return replaySessionArchives(workspace, [{ id, workspace_path, created_at }], false);
+      });
+      if (!committed) return false;
+      if (!current()) {
+        // The host accepted the exact row, but the palette has since
+        // closed or moved. Reconcile without adopting that old selection.
+        if (ref.current.board.workspacePath === workspace) void refreshSessionArchives(true);
+        return false;
+      }
+      const next = mergeSessionArchives(ref.current.sessionUi, { [id]: false });
+      commitSessionUi(next, 'native-restored');
+      forgetArchive(id);
+      return true;
+    } finally {
+      restoringInPlace.current = false;
+    }
   }
 
   // Open the cross-workspace session from Home/Search: the host switches the
@@ -21450,6 +21498,12 @@ export function App() {
       filesForBoard(cur.fileTabs, cur.board) === openFiles && openFiles.active === cur.fileViewerPath;
   }
 
+  const viewerWrap = fileWrapPreference(state.fileViewerPath);
+  const dockWrap = fileWrapPreference(state.sourceSnapshot?.file.path ?? '');
+  function changeFileWrap(key: 'wrapFileLines' | 'wrapProseLines', value: boolean) {
+    if (state.preferences[key] === ref.current.preferences[key]) updatePreferences({ [key]: value });
+  }
+
   async function openFileAndProject(file: WorkspaceFileContent, editor: string) {
     const workspace = state.board.workspacePath;
     const id = projectEditor(state.openInEditors);
@@ -22281,9 +22335,10 @@ export function App() {
               !workbenchInputAvailable(cur.findOpen ? { ...cur, findOpen: false } : cur) || getContextMenuRequest() ||
               !windowVisible() || !document.hasFocus() || !viewport?.contains(anchor) || !anchor.isConnected ||
               !anchor.matches('.turn-request-row .turn-bubble-text .turn-prompt-link[role="link"]') ||
-              anchor.closest('.is-folded,[hidden],[inert],[aria-hidden="true"]') || anchor.textContent !== link.raw ||
+              anchor.closest('[hidden],[inert],[aria-hidden="true"]') || anchor.textContent !== link.raw ||
               anchor.childNodes.length !== 1 || anchor.firstChild?.nodeType !== Node.TEXT_NODE ||
               getComputedStyle(anchor).visibility !== 'visible') return false;
+          if ((anchor.closest('.is-folded') || oversizedPrompt(request.text)) && !completePromptLink(anchor)) return false;
           const label = anchor.getBoundingClientRect();
           const area = viewport.getBoundingClientRect();
           if (!label.width || !label.height || label.bottom <= area.top || label.top >= area.bottom ||
@@ -22297,8 +22352,7 @@ export function App() {
           }
           return found;
         };
-        if (!available() || !promptSegments(request.text, true).some(part => part.kind === 'web' &&
-            part.start === link.start && part.raw === link.raw && part.url === link.url)) return;
+        if (!available() || !ownsPromptLink(request.text, link)) return;
         openWebLink(link.url, anchor, available);
       } : undefined,
       openFolder: primaryTranscript ? (path, anchor) => {
@@ -22577,6 +22631,19 @@ export function App() {
   // when hidden; pinned sessions carry a pin mark; hidden finishes stay unread.
   const runningTabIds = useMemo(() => runningSessionIdsForTabs(board),
     [board.busy, board.runningSessionId, board.runningSessionIds, board.activeSessionId]);
+  const previewSessionChip = useCallback((id: string) => {
+    const s = ref.current;
+    const source = s.board.activeSessionId;
+    if (!source || s.composerOwner !== state.composerOwner || !workbenchInputAvailable(s) || selectionTransition(s) ||
+        s.workspaceDock.expanded || getContextMenuRequest() || s.preferences.activeTabId !== state.preferences.activeTabId ||
+        !sessionLinkIndex.sameSources(s.board, s.overview)) return;
+    const preview = sessionLinkIndex.preview(id);
+    if (!preview || !currentSessionLink(s, id, sessionLinkIndex.owner(id))) return;
+    const saved = readSessionState();
+    const unavailable = (value: string) => value.toLowerCase() === id || value.toLowerCase() === source;
+    if (!saved || saved.hidden.some(unavailable) || saved.archived.some(unavailable)) return;
+    return { ...preview, running: runningTabIds.has(id) };
+  }, [sessionLinkIndex, state.composerOwner, state.preferences.activeTabId, runningTabIds]);
   const tabDetailsFor = useMemo(
     () => indexSessionTabs(board.workspacePath, board.sessions, state.backgroundTabs.length
       ? [...(state.overview?.sessions ?? []), ...state.backgroundTabs] : state.overview?.sessions),
@@ -25416,6 +25483,8 @@ export function App() {
                   )}
                 </div>
 
+                {workbenchInputAvailable(state) && !state.workspaceDock.expanded && !selectionTransition(state) &&
+                  <SessionChipPreview key={'chips-' + state.transcriptFrame} scroll={scrollerRef} read={previewSessionChip} />}
                 {state.showJump && (
                   <button
                     type="button"
@@ -25492,6 +25561,8 @@ export function App() {
         sourceBelow={sourceBelowReview(state.workspaceDock)}
         onSourceClose={closeReviewSnapshot}
         sourcePanel={state.sourceSnapshot && <SourceSnapshot snapshot={state.sourceSnapshot} files={dockFiles}
+          wrapLines={state.preferences[dockWrap]}
+          onWrapLinesChange={value => { if (activeSnapshot()) changeFileWrap(dockWrap, value); }}
           belowReview={sourceBelowReview(state.workspaceDock)} keymap={currentKeymap} findRef={snapshotFind}
           active={activeSnapshot} showTree={() => showSnapshotTarget()} reopen={showSnapshotTarget} />}
         split={state.workspaceDock.split}
@@ -26001,8 +26072,8 @@ export function App() {
               } : undefined}
               onRefresh={refreshFileViewer}
               watchEvent={state.fileViewerWatch}
-              wrapLines={state.preferences.wrapFileLines}
-              onWrapLinesChange={(wrapFileLines) => updatePreferences({ wrapFileLines })}
+              wrapLines={state.preferences[viewerWrap]}
+              onWrapLinesChange={value => { if (currentFileLink()) changeFileWrap(viewerWrap, value); }}
               fileContext={workerParent !== null || state.shellMode || settingsActionLocked(state) ? undefined : {
                   shortcut: shortcuts.addFileSelection,
                   ariaShortcut: shortcutAriaMap.addFileSelection,
@@ -26524,6 +26595,7 @@ export function App() {
           archiveBlocked={state.pendingDelete ? 'Finish or undo the pending deletion first.'
             : state.questions.pending.length || state.secretRequests.pending.length || state.permissionPending
               ? 'Answer the pending request first.' : undefined}
+          onUnarchive={unarchiveInPlace}
           onPickArchived={(row, source) => {
             const cur = ref.current;
             if (!cur.paletteOpen || cur.paletteMode !== 'quick' || cur.composerOwner !== state.composerOwner ||

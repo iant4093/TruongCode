@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::{
     editor::ProtectedValues,
+    find::timeline::Page,
     state::{AppState, Effect, NoticeKind, Overlay},
 };
 
@@ -58,6 +59,10 @@ pub struct Picker {
     pub(super) offset: usize,
     pub(super) height: usize,
     pub(super) preview: Option<Preview>,
+    // This ticket is useful only to the issuing host. It identifies a
+    // cancelled, saved prompt whose other recovery option is still a fork.
+    pub(super) interruption: Option<Uuid>,
+    pub(super) undo: Option<Page>,
     pub(super) armed: Option<Action>,
     pub(super) warning: Option<&'static str>,
 }
@@ -194,6 +199,8 @@ impl Picker {
             offset: 0,
             height: 0,
             preview: None,
+            interruption: None,
+            undo: None,
             armed: None,
             warning: None,
         }
@@ -219,6 +226,8 @@ impl Picker {
         self.armed = None;
         self.warning = warning;
         self.preview = None;
+        self.interruption = None;
+        self.undo = None;
         self.offset = 0;
     }
 
@@ -337,7 +346,11 @@ impl AppState {
         } else if key.code == KeyCode::BackTab {
             menu.navigate(KeyCode::BackTab);
         } else if plain && key.code == KeyCode::Backspace {
-            if menu.preview.is_some() {
+            if menu.undo.take().is_some() {
+                menu.visible = false;
+                menu.armed = None;
+                menu.offset = 0;
+            } else if menu.preview.is_some() {
                 menu.reset(None);
             } else {
                 menu.edit(None);
@@ -352,7 +365,19 @@ impl AppState {
             if let KeyCode::Char(ch) = key.code {
                 menu.edit(Some(&ch.to_string()));
             }
-        } else if press && menu.visible && menu.warning != Some(FILTER) {
+        } else if press && menu.visible && menu.warning != Some(FILTER) && menu.undo.is_none() {
+            if menu.interruption.is_some()
+                && menu.preview.is_some()
+                && ctrl
+                && matches!(key.code, KeyCode::Char('u' | 'U'))
+            {
+                menu.undo = Some(Page::default());
+                menu.offset = 0;
+                menu.visible = false;
+                menu.armed = None;
+                self.suppress_repeat = true;
+                return Vec::new();
+            }
             let action =
                 if menu.preview.is_some() && ctrl && matches!(key.code, KeyCode::Char('y' | 'Y')) {
                     Action::Confirm(Uuid::new_v4())

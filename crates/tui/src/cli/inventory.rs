@@ -144,8 +144,45 @@ pub struct AgentsList {
 
 /// Load built-in and custom agents for `paths` without touching providers.
 pub fn agents_list(paths: &ConfigPaths) -> Result<AgentsList, ConfigError> {
+    agent_inventory(paths).map(|(list, _)| list)
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PlanSelection {
+    BuiltinAlias,
+    CustomPrimary,
+    Unavailable,
+}
+
+impl PlanSelection {
+    pub(super) fn guidance(self) -> &'static str {
+        match self {
+            Self::BuiltinAlias => "--agent plan uses the built-in build agent in read-only Plan mode.",
+            Self::CustomPrimary => "--agent plan uses the custom plan agent in read-only Plan mode.",
+            Self::Unavailable => "--agent plan is unavailable. Check plan.md or use --agent build --mode plan for read-only planning.",
+        }
+    }
+}
+
+// A plan.md entry reserves this spelling even if its definition was skipped.
+// Resolve it from the same scan as the rows without adding a fourth built-in.
+pub(super) fn agent_inventory(
+    paths: &ConfigPaths,
+) -> Result<(AgentsList, PlanSelection), ConfigError> {
     let config = load_config(paths)?;
     let loaded: LoadedCustomAgents = load_custom_agents(paths)?;
+    let plan = if !loaded.plan_file_present {
+        PlanSelection::BuiltinAlias
+    } else if loaded
+        .agents
+        .get("plan")
+        .is_some_and(|agent| agent.mode.is_primary_selectable())
+    {
+        PlanSelection::CustomPrimary
+    } else {
+        PlanSelection::Unavailable
+    };
     let mut agents = vec![
         AgentRow {
             name: "build".to_owned(),
@@ -191,10 +228,13 @@ pub fn agents_list(paths: &ConfigPaths) -> Result<AgentsList, ConfigError> {
             tools: definition.tools.summary(),
         });
     }
-    Ok(AgentsList {
-        agents,
-        notices: loaded.notices,
-    })
+    Ok((
+        AgentsList {
+            agents,
+            notices: loaded.notices,
+        },
+        plan,
+    ))
 }
 
 fn custom_agent_mode_label(mode: CustomAgentMode) -> &'static str {
@@ -377,6 +417,10 @@ pub struct McpList {
 /// before returning so stdio children are reaped.
 pub async fn mcp_list(paths: &ConfigPaths) -> Result<McpList, ConfigError> {
     let config = load_config(paths)?;
+    Ok(mcp_inventory(&config).await)
+}
+
+pub(super) async fn mcp_inventory(config: &opencode_integrations::config::Config) -> McpList {
     let manager = McpManager::new();
     let enabled: Vec<McpServerConfig> = config.enabled_mcp_servers().cloned().collect();
     let outcomes = if enabled.is_empty() {
@@ -440,10 +484,10 @@ pub async fn mcp_list(paths: &ConfigPaths) -> Result<McpList, ConfigError> {
         rows.push(row);
     }
     manager.shutdown().await;
-    Ok(McpList { servers: rows })
+    McpList { servers: rows }
 }
 
-fn transport_label(transport: McpTransport) -> &'static str {
+pub(super) fn transport_label(transport: McpTransport) -> &'static str {
     match transport {
         McpTransport::Stdio => "stdio",
         McpTransport::StreamableHttp => "streamable_http",

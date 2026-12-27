@@ -82,6 +82,124 @@ fn seed(repo: &SqliteRepository, workspace: &str, parent: Option<Uuid>) -> Uuid 
 }
 
 #[test]
+fn file_exports_accept_only_new_private_files_and_leave_profiles_untouched() {
+    use std::fs;
+
+    let lab = Lab::new();
+    let db = database_path(&lab.paths);
+    let repo = SqliteRepository::open(&db).unwrap();
+    let id = seed(&repo, &normalize_path(&lab.paths.workspace_root), None).to_string();
+    drop(repo);
+    let state = lab.root.path().join("state/opencode-rs");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&lab.paths.global_config_dir).unwrap();
+    let keep = lab.paths.workspace_root.join("PRIVATE_EXISTING");
+    fs::write(&keep, b"private contents").unwrap();
+    let alias = keep.with_file_name("PRIVATE_ALIAS");
+    fs::hard_link(&keep, &alias).unwrap();
+    let original = fs::read(&db).unwrap();
+    for path in [
+        db.clone(),
+        db.with_file_name("opencode.db-wal"),
+        db.with_file_name("opencode.db-shm"),
+        db.with_file_name("opencode.db-journal"),
+        lab.paths.auth_file.clone(),
+        lab.paths.global_config.clone(),
+        state.join("debug.log"),
+        keep.clone(),
+        alias,
+    ] {
+        let before = fs::read(&path).ok();
+        for flags in [&[][..], &["--sanitize"], &["--include-recordings"]] {
+            let args = [
+                &["export", &id, "-o", path.to_str().unwrap(), "--json"][..],
+                flags,
+            ]
+            .concat();
+            let result = lab.offline(&args);
+            assert_eq!(result.status.code(), Some(1), "{args:?}");
+            assert!(result.stdout.is_empty());
+            let message = String::from_utf8(result.stderr).unwrap();
+            assert!(!message.contains("PRIVATE_") && !message.contains("private "));
+            assert!(!message.contains(&*lab.root.path().to_string_lossy()));
+            assert!(!message.contains("no recordings"), "{message}");
+            assert_eq!(fs::read(&path).ok(), before);
+        }
+    }
+    assert_eq!(fs::read(&db).unwrap(), original);
+    assert_eq!(fs::read(&keep).unwrap(), b"private contents");
+    let recording = state.join("PRIVATE_FILE.json");
+    let result = lab.offline(&[
+        "session",
+        "export",
+        &id,
+        "--include-recordings",
+        "-o",
+        recording.to_str().unwrap(),
+    ]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty() && !recording.exists());
+    assert!(String::from_utf8(result.stderr)
+        .unwrap()
+        .contains("outside the app"));
+
+    for (name, flags) in [
+        ("no_extension", &[][..]),
+        ("example.notes", &["--sanitize"][..]),
+    ] {
+        let args = [&["session", "export", &id][..], flags].concat();
+        let expected = lab.offline(&args);
+        assert!(expected.status.success());
+        let result = lab.offline(&[&args[..], &["-o", name, "--json"]].concat());
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        let output = lab.paths.workspace_root.join(name);
+        assert_eq!(fs::read(&output).unwrap(), expected.stdout);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(output).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+    }
+    assert_eq!(fs::read_dir(state).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_export_never_follows_or_replaces_links_even_when_the_target_is_absent() {
+    use std::{fs, os::unix::fs::symlink};
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    seed(&repo, &normalize_path(&lab.paths.workspace_root), None);
+    let folder = lab.root.path().join("outside");
+    fs::create_dir(&folder).unwrap();
+    let existing = folder.join("keep");
+    fs::write(&existing, "preserved").unwrap();
+    let project = &lab.paths.workspace_root;
+    symlink(&folder, project.join("alias")).unwrap();
+    symlink(&existing, project.join("valid")).unwrap();
+    symlink(folder.join("missing"), project.join("dangling")).unwrap();
+    for name in ["alias/new", "alias/keep", "valid", "dangling"] {
+        let result = lab.offline(&["session", "export", "-o", name]);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(!String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("private"));
+    }
+    for name in ["alias", "valid", "dangling"] {
+        assert!(project.join(name).is_symlink());
+    }
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+    assert_eq!(fs::read(existing).unwrap(), b"preserved");
+}
+
+#[test]
 fn implicit_export_selects_the_latest_active_primary_in_this_workspace() {
     let lab = Lab::new();
     let path = database_path(&lab.paths);
@@ -2749,4 +2867,166 @@ fn session_new_plan_agent_saves_the_read_only_mode_and_respects_inactive_files()
         Some("plan")
     );
     assert!(!lab.paths.auth_file.exists());
+}
+
+#[test]
+fn explicit_export_and_sanitized_review_leave_closed_history_exactly_as_found() {
+    let lab = Lab::new();
+    let path = database_path(&lab.paths);
+    let repo = SqliteRepository::open(&path).unwrap();
+    let owner = normalize_path(&lab.paths.workspace_root);
+    let first = seed(&repo, &owner, None);
+    let worker = seed(&repo, &owner, Some(first));
+    let other = seed(&repo, "other", None);
+    repo.set_session_archived(first, true).unwrap();
+    let last = seed(&repo, &owner, None);
+    drop(repo);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP INDEX idx_sessions_primary_updated;")
+        .unwrap();
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+    let check = || {
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&lab.paths.data_dir).unwrap().count(), 1);
+        assert!(!lab.root.path().join("state").exists());
+    };
+    check();
+    for id in [first, worker, other, last] {
+        let result = lab.offline(&["session", "export", "--session", &id.to_string()]);
+        assert!(result.status.success(), "{result:?}");
+        let body: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(body["session"]["id"], json!(id));
+        check();
+        let scrubbed = lab.offline(&["export", &id.to_string(), "--sanitize"]);
+        assert!(scrubbed.status.success(), "{scrubbed:?}");
+        let shape: Value = serde_json::from_slice(&scrubbed.stdout).unwrap();
+        assert_eq!(shape["message_count"], 1);
+        assert!(!shape.to_string().contains("private"));
+        check();
+    }
+    assert!(lab.offline(&["export"]).status.success());
+    check();
+    let missing = lab.offline(&["export", &Uuid::new_v4().to_string()]);
+    assert!(!missing.status.success() && missing.stdout.is_empty());
+    check();
+    let wal = path.with_file_name(format!(
+        "{}-wal",
+        path.file_name().unwrap().to_str().unwrap()
+    ));
+    std::fs::write(&wal, b"interrupted").unwrap();
+    let last = last.to_string();
+    for args in [&["export"][..], &["export", &last]] {
+        let out = lab.offline(args);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("private"));
+        assert_eq!(std::fs::read(&wal).unwrap(), b"interrupted");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&lab.paths.data_dir).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn session_id_pipes_are_empty_on_absence_and_refuse_ambiguous_output_or_incomplete_queries() {
+    let lab = Lab::new();
+    for prefix in [&["sessions"][..], &["session", "list"]] {
+        let run = |args: &[&str]| lab.offline(&[prefix, &["--ids"], args].concat());
+        for flags in [
+            &[][..],
+            &["--search", "PRIVATE"],
+            &["--archived"],
+            &["--limit", "0"],
+        ] {
+            let output = run(flags);
+            assert!(
+                output.status.success() && output.stdout.is_empty() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+        }
+        let short = run(&["--search", "x"]);
+        assert_eq!(short.status.code(), Some(1));
+        assert!(
+            short.stdout.is_empty()
+                && String::from_utf8_lossy(&short.stderr).contains("at least 2")
+        );
+        assert_eq!(run(&["--json"]).status.code(), Some(2));
+    }
+    for format in ["json", "table", "opencode"] {
+        let out = lab.offline(&["session", "list", "--format", format, "--ids"]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+    }
+    for name in ["cfg", "data", "state"] {
+        assert!(!lab.root.path().join(name).exists());
+    }
+}
+
+#[test]
+fn session_id_pipes_keep_scope_filters_archive_and_search_order_without_copying_labels() {
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let active = seed(&db, &key, None);
+    let second = db
+        .create_session(&NewSession::new(&key, "model").with_title("private private"))
+        .unwrap()
+        .id;
+    seed(&db, &key, Some(active));
+    let foreign = seed(&db, "PRIVATE_OTHER", None);
+    let archived = seed(&db, &key, None);
+    db.set_session_archived(archived, true).unwrap();
+    let before = db.list_sessions().unwrap();
+    for prefix in [&["session", "list"][..], &["sessions"]] {
+        let run = |flags: &[&str]| lab.offline(&[prefix, flags].concat());
+        for flags in [
+            &[][..],
+            &["--limit", "1"],
+            &["--search", "private"],
+            &["--search", "private", "--match-offset", "1", "--limit", "1"],
+            &["--search", "private", "--sort", "updated"],
+            &["--archived"],
+            &["--since", "2020-02-29", "--until", "2020-03-01"],
+        ] {
+            let reference = run(&[flags, &["--json"]].concat());
+            assert!(reference.status.success());
+            let rows: Vec<Value> = serde_json::from_slice(&reference.stdout).unwrap();
+            let expected: String = rows
+                .iter()
+                .map(|row| format!("{}\n", row["id"].as_str().unwrap().parse::<Uuid>().unwrap()))
+                .collect();
+            let ids = run(&[flags, &["--ids"]].concat());
+            assert!(ids.status.success(), "{ids:?}");
+            assert_eq!(ids.stderr, reference.stderr);
+            assert_eq!(ids.stdout, expected.as_bytes());
+            assert!(!String::from_utf8_lossy(&ids.stderr)
+                .to_lowercase()
+                .contains("private"));
+        }
+    }
+    let run = |suffix: &[&str]| lab.offline(&[&["session", "list", "--ids"][..], suffix].concat());
+    let response = String::from_utf8(run(&[]).stdout).unwrap();
+    assert_eq!(response.lines().count(), 2);
+    assert!(response.contains(&active.to_string()) && response.contains(&second.to_string()));
+    assert!(!response.contains(&foreign.to_string()));
+    assert_eq!(
+        run(&["--archived"]).stdout,
+        format!("{archived}\n").as_bytes()
+    );
+    assert_eq!(
+        run(&["-n", "1"]).stdout,
+        format!("{}\n", response.lines().next().unwrap()).as_bytes()
+    );
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let closed = lab
+        .command(&["session", "list", "--ids"])
+        .stdout(write)
+        .output()
+        .unwrap();
+    assert!(
+        closed.status.success() && closed.stderr.is_empty(),
+        "{closed:?}"
+    );
+    assert_eq!(db.list_sessions().unwrap(), before);
+    assert!(!lab.root.path().join("state").exists());
 }

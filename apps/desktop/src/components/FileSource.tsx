@@ -1,4 +1,4 @@
-import { PureComponent, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { PureComponent, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from 'react';
 import type { WorkspaceFileContent } from '../contract';
 import { splitFileLines } from '../lib/files';
 import type { FileFindPosition, FileHit } from '../lib/fileSearch';
@@ -42,10 +42,40 @@ interface SourceRowsProps {
   tokens: ReturnType<typeof tokenizeLines>;
   blocked: boolean;
   jump?: OutlineJump;
+  line?: number;
+  wrapLines: boolean;
+  followingHit: boolean;
   children: ReactNode;
 }
 type Endpoint = { code: Element; text: string; offset: number };
 type SourceSelection = { focus: Element | null; anchor: Endpoint; extent: Endpoint };
+type WrapAnchor = { row: Element; offset: number; left: number };
+type SourcePaint = { layout: WrapAnchor | null; selection: SourceSelection | null };
+
+export function keepSourceSelection(event: MouseEvent<HTMLButtonElement>) {
+  if (event.button !== 0) return;
+  const selection = document.getSelection();
+  if (!selection || selection.isCollapsed) return;
+  const root = event.currentTarget.closest('.file-viewer-panel, .source-snapshot')?.querySelector('.file-viewer-code');
+  if (root?.contains(selection.anchorNode) && root.contains(selection.focusNode)) event.preventDefault();
+}
+
+// Read one visible logical line just before the wrap class changes. Prefer a
+// selected or requested line only while it is still in view. Find has its own
+// exact hit anchor, including horizontal positioning within a very long line.
+function wrapAnchor({ root: { current: root }, lines, line }: SourceRowsProps): WrapAnchor | null {
+  const scroll = root?.parentElement;
+  if (!root || !scroll?.isConnected || !lines.length || root.closest('[hidden], [aria-hidden="true"]')) return null;
+  const view = scroll.getBoundingClientRect();
+  if (!view.height) return null;
+  let row = line ? root.children[line - 1] : undefined;
+  const top = row?.getBoundingClientRect().top;
+  if (top === undefined || top < view.top || top >= view.bottom) {
+    row = root.children[firstVisible(0, lines.length - 1, i =>
+      root.children[i].getBoundingClientRect().bottom <= view.top + 1)];
+  }
+  return row ? { row, offset: row.getBoundingClientRect().top - view.top, left: scroll.scrollLeft } : null;
+}
 
 function endpoint(root: Element, lines: readonly string[], node: Node | null, offset: number): Endpoint | null {
   if (!node) return null;
@@ -73,7 +103,9 @@ function resolveEndpoint(root: Element, { code, text, offset }: Endpoint): [Node
 /** Capture just before React replaces plain text with syntax spans. Keep
  * anchor and focus separately so backwards selections stay backwards. The
  * snapshot lasts only for this commit, never across a refresh or focus move. */
-class SourceRows extends PureComponent<SourceRowsProps, object, SourceSelection | null> {
+class SourceRows extends PureComponent<SourceRowsProps, object, SourcePaint | null> {
+  private unwrappedLeft = 0;
+
   private activeRoot() {
     const root = this.props.root.current;
     return root?.isConnected && !document.hidden && document.hasFocus() &&
@@ -81,10 +113,16 @@ class SourceRows extends PureComponent<SourceRowsProps, object, SourceSelection 
       (document.activeElement === document.body || root.contains(document.activeElement)) ? root : null;
   }
 
-  getSnapshotBeforeUpdate(previous: SourceRowsProps): SourceSelection | null {
-    const { blocked, file, lines, tokens, jump } = this.props;
-    if (blocked || previous.blocked || previous.file !== file || previous.jump !== jump ||
-        previous.tokens === tokens) return null;
+  getSnapshotBeforeUpdate(previous: SourceRowsProps): SourcePaint | null {
+    const { blocked, file, tokens, jump, wrapLines, followingHit } = this.props;
+    if (blocked || previous.blocked || previous.file !== file || previous.jump !== jump) return null;
+    const layout = previous.wrapLines !== wrapLines && !followingHit ? wrapAnchor(this.props) : null;
+    const selection = previous.tokens !== tokens ? this.captureSelection() : null;
+    return layout || selection ? { layout, selection } : null;
+  }
+
+  private captureSelection() {
+    const { lines } = this.props;
     const root = this.activeRoot();
     const selection = document.getSelection();
     if (!root || !selection || selection.rangeCount !== 1 || selection.isCollapsed) return null;
@@ -93,7 +131,24 @@ class SourceRows extends PureComponent<SourceRowsProps, object, SourceSelection 
     return anchor && extent ? { focus: document.activeElement, anchor, extent } : null;
   }
 
-  componentDidUpdate(_previous: SourceRowsProps, _state: object, saved: SourceSelection | null) {
+  componentDidUpdate(previous: SourceRowsProps, _state: object, paint: SourcePaint | null) {
+    if (previous.file !== this.props.file) this.unwrappedLeft = 0;
+    const layout = paint?.layout;
+    const scroll = this.props.root.current?.parentElement;
+    if (layout && scroll && layout.row.parentElement === this.props.root.current) {
+      const view = scroll.getBoundingClientRect();
+      const scale = scroll.currentCSSZoom || (scroll.offsetWidth && view.width / scroll.offsetWidth) || 1;
+      const row = layout.row.getBoundingClientRect();
+      const offset = Math.max(layout.offset, -row.height / 2);
+      scroll.scrollTop += (row.top - view.top - offset) / scale;
+      // WebKit rounds scrollTop at fractional zoom. Keep the preceding
+      // row from becoming the anchor on the next toggle.
+      const drift = offset <= 1 ? layout.row.getBoundingClientRect().top - view.top : 0;
+      if (drift > 1) scroll.scrollTop += Math.ceil(drift / scale);
+      if (this.props.wrapLines) this.unwrappedLeft = layout.left;
+      else scroll.scrollLeft = this.unwrappedLeft;
+    }
+    const saved = paint?.selection;
     if (!saved || document.activeElement !== saved.focus) return;
     const root = this.activeRoot();
     const selection = document.getSelection();
@@ -184,7 +239,7 @@ function FileHighlights({ find, tokens, suspended, wrapLines }: {
     const limit = 768;
     const redraw = () => {
       const viewport = scroll.getBoundingClientRect();
-      const scale = (scroll.offsetWidth && viewport.width / scroll.offsetWidth) || 1;
+      const scale = scroll.currentCSSZoom || (scroll.offsetWidth && viewport.width / scroll.offsetWidth) || 1;
       const active = bounds(current);
       if (active && (find !== last.current?.find || wrapLines !== last.current.wrapLines)) {
         last.current = { find, wrapLines };
@@ -594,6 +649,7 @@ export function FileSource({
             if ((event.target as Element).closest('.file-viewer-text')) setSelection(null);
           }}>
           <SourceRows root={root} file={file} lines={lines} tokens={tokens}
+            wrapLines={wrapLines} line={selection?.focus ?? jump} followingHit={!!highlight}
             blocked={!!suspended || editingComment} jump={symbolJump}>{rows}</SourceRows>
           {highlight && <FileHighlights find={highlight} tokens={tokens} suspended={suspended} wrapLines={wrapLines} />}
         </div>

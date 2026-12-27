@@ -103,6 +103,15 @@ fn unavailable() -> CliError {
     )
 }
 
+/// Label and revision checks return fixed messages. The enclosing file
+/// path can itself contain private data and is unnecessary for those errors.
+pub(super) fn profile_error(error: super::ConfigError) -> CliError {
+    match error {
+        super::ConfigError::Invalid { message, .. } => CliError::Message(message),
+        other => other.into(),
+    }
+}
+
 /// Effective catalog bindings only. Membership drives the status hint, while
 /// even shadowed values are protected from display. No keychain reads.
 #[derive(Default)]
@@ -146,6 +155,24 @@ impl<'a> Environment<'a> {
 
     fn public_profile(&self, auth: &AuthFile, store: &AuthStore, id: &str, name: &str) -> bool {
         self.public(auth, name) && store.validate_profile(id, name).is_ok()
+    }
+
+    /// Login labels become public in both the chooser and account listings.
+    /// Check all saved and environment keys, including inactive alternatives.
+    pub(super) fn validate_login_profile(
+        &self,
+        auth: &AuthFile,
+        store: &AuthStore,
+        id: &str,
+        name: &str,
+    ) -> Result<(), CliError> {
+        store.validate_profile(id, name).map_err(profile_error)?;
+        if !self.public(auth, name) {
+            return Err(CliError::Message(
+                "Choose a public profile name without credential material.".into(),
+            ));
+        }
+        Ok(())
     }
 
     // Canonical bindings and aliases routinely contain API_KEY. Validate
@@ -629,10 +656,13 @@ fn pick_profile<'a>(
     let entry = auth.providers.get(provider).ok_or_else(unavailable)?;
     let choices: Vec<_> = names
         .iter()
-        .enumerate()
-        .map(|(i, name)| Choice {
+        .map(|name| Choice {
             name,
-            hint: if i == 0 { " (selected)" } else { "" },
+            hint: if *name == entry.active_profile() {
+                " (selected)"
+            } else {
+                ""
+            },
             private: !entry.has_profile_key(name)
                 || !environment.public_profile(auth, store, provider, name),
         })

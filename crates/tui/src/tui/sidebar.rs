@@ -1,5 +1,6 @@
-//! Session sidebar input. Keep connection information aggregate-only
-//! and refresh it with the live catalog, never during frame rendering.
+//! Session sidebar input. Keep the default connection summary anonymous.
+//! Read the live catalog outside frame rendering, only reveal labels on request.
+mod servers;
 use super::state::{AppState, Overlay};
 use crate::runtime::Runtime;
 use crossterm::event::{
@@ -7,32 +8,49 @@ use crossterm::event::{
 };
 use opencode_core::todo::{TodoItem, TodoStatus};
 use ratatui::layout::{Position, Rect, Size};
+pub(super) use servers::SERVER_LIMIT;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct McpOverview {
     pub(super) workspace: PathBuf,
+    revision: (u64, u64),
     pub(super) configured: usize,
     pub(super) connected: usize,
     pub(super) issues: usize,
     pub(super) tools: usize,
     pub(super) prompts: usize,
+    health: [Option<servers::Health>; SERVER_LIMIT],
 }
 
 impl McpOverview {
+    fn revision(runtime: &Runtime) -> (u64, u64) {
+        (
+            runtime.mcp.tool_generation(),
+            runtime.mcp.catalog_generation(),
+        )
+    }
+
     pub(super) fn capture(runtime: &Runtime) -> Self {
         let registrations = &runtime.loaded.config.mcp_servers;
         let mut summary = Self {
             workspace: runtime.workspace_root.clone(),
+            revision: Self::revision(runtime),
             configured: registrations.len(),
             connected: 0,
             issues: 0,
             tools: 0,
             prompts: 0,
+            health: [None; SERVER_LIMIT],
         };
         let servers = runtime.mcp.servers();
-        for status in super::mcp::connections(runtime, &servers, super::mcp::View::Status) {
+        for (index, status) in
+            super::mcp::connections(runtime, &servers, super::mcp::View::Status).enumerate()
+        {
+            if let Some(slot) = summary.health.get_mut(index) {
+                *slot = Some(servers::Health::of(&status));
+            }
             summary.issues += usize::from(status.issue.is_some());
             if let Some(server) = status.active {
                 summary.connected += 1;
@@ -44,7 +62,7 @@ impl McpOverview {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct TaskCounts {
     pub(super) pending: usize,
     pub(super) active: usize,
@@ -72,9 +90,44 @@ pub(super) enum Action {
     Overview,
     Tasks,
     Servers,
+    Setup(Setup, Picker),
     FoldTasks,
     FoldServers,
     TaskLabels { screen: Size, show: bool },
+    ServerLabels { screen: Size, show: bool },
+}
+
+/// Bind the first-chat shortcuts to an actual primary and its empty
+/// transcript. There is no model, provider or agent choice in this receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Setup {
+    owner: super::tabs::Identity,
+    epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Picker {
+    Model,
+    Agent,
+}
+
+impl Setup {
+    pub(super) fn capture(state: &AppState) -> Option<Self> {
+        if !state.sidebar_enabled()
+            || !state.tab_idle()
+            || !state.transcript.is_empty()
+            || state.rewind_window.message_count() != 0
+            || state.queued().is_some()
+            || state.catalog_models.is_empty()
+            || state.followups.running(state.session_id?)
+        {
+            return None;
+        }
+        Some(Self {
+            owner: state.sidebar_owner()?,
+            epoch: state.transcript_epoch,
+        })
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +139,43 @@ pub(super) struct Folds {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Press(Action, Position);
 
+// Task replacement also retires the panel, including when the new rows
+// have the same counts. No row names or content enter a click receipt.
+#[derive(Debug, PartialEq, Eq)]
+struct Drawer {
+    owner: super::tabs::Identity,
+    mini: bool,
+    tasks: TaskCounts,
+    servers: McpOverview,
+}
+
+impl Drawer {
+    fn capture(state: &AppState) -> Option<Self> {
+        let Overlay::Overview(menu) = &state.overlay else {
+            return None;
+        };
+        if !menu.current(state)
+            || !state.view.mouse_capture
+            || state.directory_blurred
+            || state.permission_note.is_some()
+            || state.terminals.visible()
+            || state.selection.active()
+        {
+            return None;
+        }
+        let servers = state
+            .mcp_overview
+            .as_ref()
+            .filter(|s| s.workspace == state.workspace_root)?;
+        Some(Self {
+            owner: state.tabs.find(state.session_id?)?.identity(),
+            mini: state.mini_replay.is_some(),
+            tasks: TaskCounts::from_list(state.current_todos()),
+            servers: servers.clone(),
+        })
+    }
+}
+
 /// A press can cross an animation redraw only if the same controls still
 /// occupy the same cells on the same chat. No task or server text is cached.
 #[derive(Debug, PartialEq, Eq)]
@@ -95,6 +185,8 @@ pub(super) struct Panel {
     pub(super) screen: Size,
     pub(super) area: Rect,
     folds: Folds,
+    drawer: Option<Drawer>,
+    servers: Option<Box<servers::Scope>>,
     targets: Vec<(Rect, Action)>,
     pressed: Option<Press>,
 }
@@ -109,10 +201,65 @@ impl Panel {
                 screen,
                 area,
                 folds: state.sidebar_folds(),
+                drawer: None,
+                servers: None,
                 targets: Vec::with_capacity(5),
                 pressed: None,
             })
         })
+    }
+
+    pub(super) fn links(
+        state: &AppState,
+        screen: Size,
+        area: Rect,
+        tasks: Rect,
+        servers: Rect,
+    ) -> Option<Box<Self>> {
+        let drawer = Drawer::capture(state)?;
+        Some(Box::new(Self {
+            session: drawer.owner.id,
+            workspace: state.workspace_root.clone(),
+            screen,
+            area,
+            folds: state.sidebar_folds(),
+            drawer: Some(drawer),
+            servers: None,
+            targets: vec![(tasks, Action::Tasks), (servers, Action::Servers)],
+            pressed: None,
+        }))
+    }
+
+    pub(super) fn catalog_changed(&self, runtime: &Runtime) -> bool {
+        self.drawer
+            .as_ref()
+            .is_some_and(|links| links.servers.revision != McpOverview::revision(runtime))
+            || self
+                .servers
+                .as_ref()
+                .is_some_and(|s| s.generation_changed(runtime))
+    }
+
+    fn current(&self, state: &AppState) -> bool {
+        if Some(self.session) != state.session_id
+            || self.workspace != state.workspace_root
+            || self.folds != state.sidebar_folds()
+        {
+            return false;
+        }
+        match &self.drawer {
+            Some(links) => {
+                matches!(&state.overlay, Overlay::Overview(menu) if menu.page>0 && menu.end==0)
+                    && Drawer::capture(state).as_ref() == Some(links)
+            }
+            None => {
+                state.sidebar_enabled()
+                    && self
+                        .servers
+                        .as_ref()
+                        .is_none_or(|s| s.current(state, self.screen))
+            }
+        }
     }
 
     pub(super) fn add(&mut self, line: usize, width: usize, action: Action) {
@@ -174,7 +321,7 @@ impl Reading {
             totals: state.tokens,
             total_tokens: state.total_tokens(),
             tokens: state.token_label(),
-            cost: state.total_cost(4),
+            cost: state.status_cost(),
             context: state.meter().map(|m| (m.context, m.cache, m.warning)),
         })
     }
@@ -233,11 +380,13 @@ pub(super) struct Sidebar {
     // A transient view, never labels. A new task list retires both the
     // open preview and a press that has not yet reached mouse-up.
     labels: Option<(Uuid, Size)>,
+    server_preview: Option<Box<servers::Preview>>,
 }
 
 impl AppState {
     pub(super) fn retire_task_labels(&mut self) {
         self.sidebar.labels = None;
+        self.sidebar.server_preview = None;
         self.sidebar.panel = None;
         self.sidebar.meter = None;
     }
@@ -261,6 +410,16 @@ impl AppState {
     // A covered or absent sidebar must never reveal a previous preview
     // once the draft, focus, size or layout returns.
     pub(super) fn finish_sidebar_frame(&mut self) {
+        if self.sidebar.server_preview.is_some()
+            && !self.sidebar.panel.as_ref().is_some_and(|panel| {
+                panel
+                    .targets
+                    .iter()
+                    .any(|(_, action)| matches!(action, Action::ServerLabels { show: false, .. }))
+            })
+        {
+            self.sidebar.server_preview = None;
+        }
         if self.sidebar.labels.is_some()
             && !self.sidebar.panel.as_ref().is_some_and(|panel| {
                 panel
@@ -420,17 +579,10 @@ impl AppState {
             }
             (Action::Overview, &mut meter.pressed)
         } else {
-            if !self.sidebar_enabled() {
+            if !self.sidebar.panel.as_ref()?.current(self) {
                 return None;
             }
-            let folds = self.sidebar_folds();
             let panel = self.sidebar.panel.as_mut()?;
-            if Some(panel.session) != self.session_id
-                || panel.workspace != self.workspace_root
-                || panel.folds != folds
-            {
-                return None;
-            }
             let (_, action) = panel
                 .targets
                 .iter()

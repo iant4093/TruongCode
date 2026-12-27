@@ -13,6 +13,13 @@ const REPORTS: &[&[&str]] = &[
     &["models", "--provider", "test"],
     &["agents", "list"],
     &["commands", "list"],
+    &["auth", "list"],
+    &["auth", "list", "--json"],
+    &["auth", "list", "--connected"],
+    &["auth", "list", "--connected", "--json"],
+    &["auth", "list", "--connected", "--format", "json"],
+    &["secrets", "list"],
+    &["secrets", "list", "--json"],
 ];
 
 fn unopened() -> CliEnv {
@@ -34,7 +41,7 @@ async fn offline_reports_leave_profile_roots_absent_even_on_validation_errors() 
         let output = env.run(args, &[("OPENCODE_RS_LOG", "trace")]).await;
         assert_success(&output, args[0]);
         assert!(output.stderr.is_empty() && !output.stdout.is_empty());
-        if args.contains(&"--json") {
+        if args.contains(&"--json") || args.ends_with(&["--format", "json"]) {
             let value: Value = serde_json::from_slice(&output.stdout).unwrap();
             match args {
                 ["debug", "paths", ..] => assert_eq!(value, json!({"db": env.db_path()})),
@@ -42,6 +49,25 @@ async fn offline_reports_leave_profile_roots_absent_even_on_validation_errors() 
                 ["debug", "agents", ..] => assert_eq!(value["notice_count"], 0),
                 ["references", ..] => assert_eq!(value, json!({"references": [], "omitted": 0})),
                 ["models", ..] => assert_eq!(value["models"][0]["id"], TEST_MODEL),
+                ["auth", "list", "--connected", ..] => assert_eq!(value, json!([])),
+                ["auth", "list", ..] => {
+                    let providers = value["providers"].as_array().unwrap();
+                    assert_eq!(providers.len(), 1);
+                    assert_eq!(providers[0]["provider"], "test");
+                    assert_eq!(providers[0]["usable"], false);
+                    assert_eq!(providers[0]["stored"], false);
+                    assert_eq!(providers[0]["source"], Value::Null);
+                    assert!(value["auth_path"].as_str().unwrap().ends_with("auth.toml"));
+                }
+                ["secrets", "list", ..] => {
+                    assert_eq!(value["global"], json!([]));
+                    assert_eq!(value["project"], json!([]));
+                    assert_eq!(value["workspace_path"], normalize_path(&env.workspace));
+                    assert!(value["store_path"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("secrets.json"));
+                }
                 _ => unreachable!(),
             }
         } else if args.contains(&"--ids") {
@@ -66,6 +92,32 @@ async fn offline_reports_leave_profile_roots_absent_even_on_validation_errors() 
     );
     assert!(!stderr_of(&invalid).contains("PRIVATE_INVALID"));
     assert!(!profile.exists());
+}
+
+#[tokio::test]
+async fn offline_metadata_errors_preserve_invalid_stores_without_creating_diagnostics() {
+    let env = unopened();
+    let data = env.data_home.join("opencode-rs");
+    std::fs::create_dir_all(&data).unwrap();
+    let auth = data.join("auth.toml");
+    let secrets = data.join("secrets.json");
+    for file in [&auth, &secrets] {
+        fs::write(file, b"PRIVATE_INVALID[").unwrap();
+    }
+    for args in [
+        &["auth", "list"][..],
+        &["auth", "list", "--connected", "--format", "json"],
+        &["secrets", "list", "--json"],
+    ] {
+        let out = env.run(args, &[("OPENCODE_RS_LOG", "trace")]).await;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+        assert!(!stderr_of(&out).contains("PRIVATE_INVALID"));
+        assert!(!env.state_home.exists() && !env.db_path().exists());
+    }
+    for file in [&auth, &secrets] {
+        assert_eq!(fs::read(file).unwrap(), b"PRIVATE_INVALID[");
+    }
 }
 
 #[tokio::test]

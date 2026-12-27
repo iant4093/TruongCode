@@ -96,6 +96,29 @@ const menuItem = (label: string) =>
     (button) => button.textContent?.trim() === label,
   );
 
+it.each(['side', 'top'])('applies the repeat guard only to Stop in the %s layout tab menu', layout => {
+  const tabs = TABS.map(tab => ({ ...tab, busy: tab.active }));
+  const onStopTabTurn = vi.fn();
+  if (layout === 'side') renderStrip({ tabs, onStopTabTurn });
+  else act(() => root.render(createElement(TopTabsBar, topProps({ tabs, onStopTabTurn }))));
+  act(() => container.querySelector<HTMLButtonElement>('[class$="tabs-menu-trigger"]')!.click());
+  const stop = container.querySelector<HTMLButtonElement>('[data-testid="' + layout + '-tabs-stop-turn"]')!;
+  const other = container.querySelector<HTMLButtonElement>('[role="menuitem"]:enabled')!;
+  const blocked = (item: HTMLButtonElement, init: KeyboardEventInit) => {
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init });
+    act(() => { item.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  expect(blocked(stop, { repeat: true })).toBe(true);
+  expect(blocked(stop, { key: ' ', keyCode: 229 })).toBe(true);
+  expect(blocked(stop, { isComposing: true })).toBe(true);
+  expect(blocked(stop, {})).toBe(false);
+  expect(blocked(other, { repeat: true })).toBe(false);
+  expect(onStopTabTurn).not.toHaveBeenCalled();
+  act(() => stop.click());
+  expect(onStopTabTurn).toHaveBeenCalledExactlyOnceWith('b');
+});
+
 describe('SessionTabsStrip — compact Side-layout tab strip (T73)', () => {
   it('prevents middle autoscroll and closes on release, preserving focus, modifiers and blocked states', () => {
     const props = renderStrip();

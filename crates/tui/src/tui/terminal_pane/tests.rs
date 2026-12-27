@@ -35,6 +35,44 @@ fn choice(panel: &Panel, index: u16) -> Position {
 const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
 const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
 
+#[test]
+fn empty_terminal_picker_arms_only_the_painted_new_row_and_disarms_on_resize_or_focus() {
+    let (mut panel, _receivers) = menu(0);
+    let window = Window::new(44, 12);
+    assert_eq!(panel.input(&key(KeyCode::Enter), window), Intent::Taken);
+    let text = paint_panel(&mut panel, window);
+    assert!(text.contains("› + New terminal") && text.contains("n New"));
+    for absent in [
+        "Close",
+        "1–4",
+        "Scroll",
+        "Active",
+        "OPEN",
+        "Working directory",
+    ] {
+        assert!(!text.contains(absent), "{text}");
+    }
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        let next = KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, kind);
+        assert_eq!(panel.input(&Event::Key(next), window), Intent::Taken);
+    }
+    let row = choice(&panel, 0);
+    assert_eq!(panel.input(&pointer(DOWN, row), window), Intent::Taken);
+    let tiny = Window::new(31, 7);
+    assert_eq!(panel.input(&Event::Resize(31, 7), tiny), Intent::Pass);
+    assert!(paint_panel(&mut panel, tiny).contains("Enlarge"));
+    assert_eq!(panel.input(&key(KeyCode::Char('n')), tiny), Intent::Taken);
+    paint_panel(&mut panel, window);
+    assert_eq!(panel.input(&pointer(UP, row), window), Intent::Taken);
+    assert_eq!(panel.input(&pointer(DOWN, row), window), Intent::Taken);
+    assert_eq!(panel.input(&pointer(UP, row), window), Intent::New);
+    assert_eq!(panel.input(&key(KeyCode::Enter), window), Intent::Taken);
+    assert!(panel.waiting());
+    assert!(panel.sessions.is_empty() && panel.prepared.is_none());
+    assert_eq!(panel.input(&Event::FocusLost, window), Intent::Pass);
+    assert!(!panel.visible());
+}
+
 #[tokio::test]
 async fn terminal_list_only_selects_a_fully_painted_row_and_new_only_requests_review() {
     let w = Window::new(84, 20);

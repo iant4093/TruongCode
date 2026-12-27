@@ -285,10 +285,47 @@ struct Text {
     // Formatting must not let two pieces of a protected value slip past
     // the check merely because a heading or blank line separates them.
     unformatted: Zeroizing<String>,
+    // The same check for rows painted independently. An unclosed fence in
+    // an earlier message must not hide a protected value in a later one.
+    visible: Zeroizing<String>,
     previous: Option<Uuid>,
 }
 
+fn projection(raw: &str, literal: bool) -> Result<Zeroizing<String>, &'static str> {
+    // The existing Markdown projection expands each tab into four spaces.
+    // Limit that literal view before parsing, even in rendered mode.
+    let tabs = raw.bytes().filter(|b| *b == b'\t').count();
+    if raw.len().saturating_add(tabs.saturating_mul(3)) > MAX_BYTES {
+        return Err(TOO_LONG);
+    }
+    let shown = Zeroizing::new(super::markdown::search_text(raw, literal).into_owned());
+    if shown.len() > MAX_BYTES {
+        return Err(TOO_LONG);
+    }
+    Ok(shown)
+}
+
 impl Text {
+    fn contribute(
+        &mut self,
+        prefix: &str,
+        text: &str,
+        group: Option<Uuid>,
+        literal: bool,
+    ) -> Result<(), &'static str> {
+        let start = self.unformatted.len();
+        self.append(prefix, text, group)?;
+        let body = &self.unformatted[start..];
+        if !body.is_empty() {
+            let shown = projection(body, literal)?;
+            if self.visible.len() + shown.len() > MAX_BYTES {
+                return Err(TOO_LONG);
+            }
+            self.visible.push_str(&shown);
+        }
+        Ok(())
+    }
+
     fn append(
         &mut self,
         prefix: &str,
@@ -348,9 +385,11 @@ fn collect(state: &AppState, target: CopyTarget) -> Result<Text, &'static str> {
                     continue;
                 };
                 match entry {
-                    TranscriptEntry::User { .. } => out.append("## You\n\n", text, None)?,
+                    TranscriptEntry::User { .. } => {
+                        out.contribute("## You\n\n", text, None, true)?
+                    }
                     TranscriptEntry::Assistant { message_id, .. } => {
-                        out.append("## Assistant\n\n", text, group(index, *message_id))?
+                        out.contribute("## Assistant\n\n", text, group(index, *message_id), false)?
                     }
                     _ => {}
                 }
@@ -364,7 +403,7 @@ fn collect(state: &AppState, target: CopyTarget) -> Result<Text, &'static str> {
                             return Err(TOO_LONG);
                         }
                         super::render::check_summary_copy(state, index, summary)?;
-                        out.append("", summary, None)?;
+                        out.contribute("", summary, None, false)?;
                         break;
                     }
                     TranscriptEntry::Assistant {
@@ -390,7 +429,7 @@ fn collect(state: &AppState, target: CopyTarget) -> Result<Text, &'static str> {
                                         || answer.is_some()
                                             && group(first + n, *message_id) == answer)
                                 {
-                                    out.append("", text, answer)?;
+                                    out.contribute("", text, answer, false)?;
                                 }
                             }
                         }
@@ -417,6 +456,26 @@ pub(super) fn checked(
     let text = collect(state, target)?;
     if !guard.safe(&text.output) || !guard.safe(&text.unformatted) {
         return Err(PRIVATE);
+    }
+    if matches!(target, CopyTarget::Reply | CopyTarget::Chat) {
+        // Separate rows can also join into valid markup when concatenated.
+        // Check both the joined fragments and the exact Markdown destination,
+        // even in source view. Only the original bytes reach the clipboard.
+        if !guard.safe(&text.visible) {
+            return Err(PRIVATE);
+        }
+        let check = |raw: &str| -> Result<(), &'static str> {
+            if !guard.safe(&projection(raw, false)?)
+                || raw.contains('\t') && !guard.safe(&projection(raw, true)?)
+            {
+                return Err(PRIVATE);
+            }
+            Ok(())
+        };
+        check(&text.unformatted)?;
+        if text.output != text.unformatted {
+            check(&text.output)?;
+        }
     }
     Ok(text.output)
 }

@@ -66,6 +66,7 @@ import {
 } from '../lib/fieldEdit';
 import { copyToClipboard } from '../lib/clipboard';
 import { keyboardMessageMenuTrigger } from '../lib/messageQuotesDom';
+import { guardStopKey } from '../lib/sessionStop';
 import { openExternalUrl } from '../lib/tauri';
 import { emitToast } from '../lib/toastBus';
 
@@ -582,6 +583,7 @@ export function ContextMenu({
                   item.danger ? ' is-danger' : ''
                 }`}
                 data-menu-item={item.id}
+                onKeyDown={item.id === 'tab-stop' ? guardStopKey : undefined}
                 title={item.description}
                 disabled={item.enabled === false}
                 tabIndex={-1}

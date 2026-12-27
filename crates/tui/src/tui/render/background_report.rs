@@ -1,7 +1,7 @@
 //! Synthetic observations use the user transport. A copied envelope can
 //! look exactly like one, so this projection grants no authority. It only
 //! emits fixed labels, bounded counts, numeric statuses and native IDs.
-use super::{Style, Theme};
+use super::{AppState, Style, Theme};
 use opencode_core::background_shells::is_valid_shell_id;
 use serde::Deserialize;
 
@@ -27,6 +27,16 @@ impl Report {
             Tone::Stopped => theme.warning,
         })
     }
+}
+
+/// Find and the transcript must agree on the same displayed label. The
+/// checked ID is ASCII and no free-form body text enters this projection.
+pub(in crate::tui) fn for_view(state: &AppState, text: &str) -> Report {
+    let mut report = describe(text, state.quiet_mini() || state.view.hide_tool_details);
+    if state.ascii_mini() {
+        report.label = report.label.replace(" · ", " - ");
+    }
+    report
 }
 
 pub(in crate::tui) fn describe(text: &str, private: bool) -> Report {

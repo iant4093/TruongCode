@@ -80,7 +80,149 @@ it('enters the action strip by Tab and refuses a Draft action outside the scroll
   expect(props.onSendNext).not.toHaveBeenCalled();
   render({ items: [{ ...result.item }] });
   expect(button('draft')).toBeNull();
-  expect(strip.tabIndex).toBe(-1);
+  expect(strip.tabIndex).toBe(0);
+  expect(action.isConnected).toBe(false);
+  action.focus();
+  action.click();
+  expect(document.activeElement).not.toBe(action);
+  expect(onDraft).toHaveBeenCalledTimes(1);
+  strip.focus();
+  key('Tab');
+  key('Tab');
+  key('Tab');
+  expect(document.activeElement).toBe(button('edit'));
+  expect(onDraft).toHaveBeenCalledTimes(1);
+});
+
+it('keeps restored queues keyboard reachable and releases stale focus when a row leaves view', () => {
+  short = false;
+  render();
+  const strip = host.querySelector('section')!;
+  strip.focus();
+  key('Tab');
+  expect(document.activeElement).toBe(button('clear'));
+  key('Tab');
+  expect(document.activeElement).toBe(button('move-down'));
+  key('Tab');
+  expect(document.activeElement).toBe(button('edit'));
+  key('Tab');
+  const remove = button('remove');
+  expect(document.activeElement).toBe(remove);
+  list().getBoundingClientRect = () => new DOMRect(10, 80, 260, 55);
+  remove.getBoundingClientRect = () => new DOMRect(240, 66, 22, 22);
+  const activation = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+  act(() => { remove.dispatchEvent(activation); remove.click(); });
+  expect(activation.defaultPrevented).toBe(true);
+  expect(props.onRemove).not.toHaveBeenCalled();
+  act(() => { list().dispatchEvent(new Event('scroll')); });
+  expect(document.activeElement).toBe(strip);
+  remove.getBoundingClientRect = () => new DOMRect(240, 94, 22, 22);
+  act(() => { list().dispatchEvent(new Event('scroll')); });
+  key('Enter');
+  expect(document.activeElement).toBe(strip);
+  expect(props.onRemove).not.toHaveBeenCalled();
+  act(() => { remove.focus(); remove.click(); });
+  expect(props.onRemove).toHaveBeenCalledExactlyOnceWith('first', true);
+});
+
+it('rejects stale row and header presses even if an earlier item comes back under a held pointer', () => {
+  short = false;
+  render({ busy: false });
+  const strip = host.querySelector('section')!;
+  const first = button('remove');
+  const rows = props.items;
+  const replacement = [{ ...rows[0], text: 'Different' }, rows[1]];
+  for (const target of [first, button('send-next'), button('clear')]) {
+    target.focus();
+    pointer(target, 'pointerdown', 20);
+    render({ items: replacement });
+    render({ items: rows });
+    expect(document.activeElement).toBe(strip);
+    key('Enter');
+    act(() => { target.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true })); });
+  }
+  expect(button('remove')).toBe(first);
+  expect(props.onRemove).not.toHaveBeenCalled();
+  expect(props.onSendNext).not.toHaveBeenCalled();
+  expect(props.onClear).not.toHaveBeenCalled();
+  pointer(first, 'pointerdown', 20);
+  act(() => { first.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true })); });
+  expect(props.onRemove).toHaveBeenCalledExactlyOnceWith('first', false);
+});
+
+it('blocks modified and repeated queue activations and a pointer cancelled or invalidated by scrolling', () => {
+  short = false;
+  render();
+  const remove = button('remove');
+  remove.focus();
+  for (const key of ['Enter', ' ']) {
+    for (const flags of [{ repeat: true }, { isComposing: true }, { altKey: true },
+      { ctrlKey: true }, { metaKey: true }, { shiftKey: true }]) {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...flags });
+      act(() => { remove.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+    }
+  }
+  pointer(remove, 'pointerdown', 20);
+  pointer(remove, 'pointercancel', 20);
+  act(() => { remove.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
+  pointer(remove, 'pointerdown', 20);
+  act(() => {
+    list().dispatchEvent(new Event('scroll'));
+    remove.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+  });
+  expect(props.onRemove).not.toHaveBeenCalled();
+  expect(props.onClear).not.toHaveBeenCalled();
+});
+
+it('reveals a hidden first prompt without sending, with the complete message available for review', () => {
+  const text = 'First line\n' + 'Details\n'.repeat(120) + 'Last line';
+  render({ busy: false, items: [{ ...props.items[0], text }, props.items[1]] });
+  expect(list().hidden).toBe(true);
+  click('send-next');
+  const next = button('send-next');
+  expect(document.activeElement).toBe(next);
+  expect(list().hidden).toBe(false);
+  expect(list().querySelector('pre')?.textContent).toBe(text);
+  expect(document.getElementById(next.getAttribute('aria-describedby')!)?.textContent).toContain('Check the first');
+  const repeated = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, repeat: true, key: 'Enter' });
+  act(() => {
+    next.dispatchEvent(repeated);
+    next.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }));
+  });
+  expect(repeated.defaultPrevented).toBe(true);
+  expect(props.onSendNext).not.toHaveBeenCalled();
+  key('Tab');
+  key('Tab');
+  expect(document.activeElement).toBe(list().querySelector('pre'));
+  click('send-next');
+  expect(props.onSendNext).toHaveBeenCalledExactlyOnceWith();
+  expect(host.querySelector('.followup-queue-check')).toBeNull();
+});
+
+it('rechecks the first prompt after another scroll and retires its notice on replacement', () => {
+  short = false;
+  render({ busy: false });
+  const current = button('text');
+  list().getBoundingClientRect = () => new DOMRect(10, 60, 270, 90);
+  current.getBoundingClientRect = () => new DOMRect(35, 38, 120, 22);
+  list().scrollTop = 90;
+  click('send-next');
+  expect(list().scrollTop).toBe(0);
+  expect(list().querySelector('pre')?.textContent).toBe('Review');
+  list().scrollTop = 90;
+  click('send-next');
+  expect(list().scrollTop).toBe(0);
+  expect(props.onSendNext).not.toHaveBeenCalled();
+  render({ items: [{ ...props.items[0], text: 'New prompt' }] });
+  expect(document.activeElement).toBe(host.querySelector('section'));
+  expect(host.querySelector('.followup-queue-check')).toBeNull();
+  expect(list().querySelector('pre')).toBeNull();
+  key('Enter');
+  expect(props.onSendNext).not.toHaveBeenCalled();
+  button('text').getBoundingClientRect = () => new DOMRect(35, 66, 120, 22);
+  click('send-next');
+  expect(props.onSendNext).toHaveBeenCalledExactlyOnceWith();
 });
 
 it('discloses a short queue and handles successive Escape presses before a running turn can be stopped', () => {
@@ -155,6 +297,30 @@ it('keeps a rejected edit open, cancels from its buttons, and drops an auto-drai
   expect(button('clear').disabled).toBe(true);
   expect(button('send-next').disabled).toBe(true);
   expect(props.onEdit).toHaveBeenCalledTimes(1);
+  expect(props.onSendNext).not.toHaveBeenCalled();
+});
+
+it('tabs from the editor through Cancel and Save and leaves the queue at either end', () => {
+  render();
+  click('toggle');
+  click('edit');
+  const tab = (shiftKey: boolean) => {
+    const event = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true });
+    act(() => { document.activeElement!.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  expect(tab(true)).toBe(false);
+  expect(tab(false)).toBe(true);
+  expect(document.activeElement).toBe(button('edit-cancel'));
+  expect(tab(false)).toBe(true);
+  expect(document.activeElement).toBe(button('edit-save'));
+  expect(tab(false)).toBe(false);
+  expect(tab(true)).toBe(true);
+  expect(tab(true)).toBe(true);
+  expect(document.activeElement).toBe(editor());
+  key('Tab', { isComposing: true });
+  expect(document.activeElement).toBe(editor());
+  expect(props.onEdit).not.toHaveBeenCalled();
   expect(props.onSendNext).not.toHaveBeenCalled();
 });
 
@@ -316,6 +482,26 @@ function arrange() {
 
 const handle = (index: number) => list().querySelectorAll<HTMLButtonElement>('[data-queue-handle]')[index];
 const lifted = () => list().querySelector('[data-queue-lifted]');
+
+it('releases a lifted handle when the user scrolls away, without dropping or snapping back', () => {
+  const { reorder } = arrange();
+  const anchor = handle(1);
+  anchor.focus();
+  key(' ');
+  key('ArrowDown');
+  expect(lifted()?.contains(anchor)).toBe(true);
+  list().getBoundingClientRect = () => new DOMRect(0, 100, 300, 90);
+  list().scrollTop = 70;
+  anchor.getBoundingClientRect = () => new DOMRect(0, 55, 22, 22);
+  act(() => { list().dispatchEvent(new Event('scroll')); });
+  expect(lifted()).toBeNull();
+  expect(document.activeElement).toBe(host.querySelector('section'));
+  expect(list().scrollTop).toBe(70);
+  key('Enter');
+  expect(reorder).not.toHaveBeenCalled();
+  expect(props.onMove).not.toHaveBeenCalled();
+  expect(props.onSendNext).not.toHaveBeenCalled();
+});
 
 it.each([' ', 'Enter', 'Tab'])('previews keyboard moves and commits once on %s', drop => {
   const { items, reorder } = arrange();

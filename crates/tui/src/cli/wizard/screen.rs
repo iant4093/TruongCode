@@ -143,7 +143,7 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
     let w = viewport.width.min(100);
     // Short lists need only a heading, a description and two rows of
     // controls. Give validation errors their full three rows after resize.
-    let detail_rows = if compact && wizard.error.is_none() {
+    let detail_rows = if compact && wizard.error.is_none() && wizard.browsing.is_none() {
         1
     } else {
         3
@@ -283,8 +283,38 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
         };
     } else {
         let mut list = Vec::new();
-        let selected = wizard.selected;
-        if let Some(fields) = &wizard.fields {
+        let selected = wizard.browsing.unwrap_or(wizard.selected);
+        let current = wizard
+            .fields
+            .as_ref()
+            .and_then(|fields| fields.get(wizard.selected));
+        if let (Some(_), Some(field)) = (wizard.browsing, current) {
+            section = format!(
+                "Choose {} · {} of {}",
+                field.label,
+                selected + 1,
+                field.choices.len()
+            );
+            let value = field.choices.get(selected);
+            wizard.choice_clipped =
+                value.is_none_or(|s| Span::raw(s.as_str()).width() + 2 > usize::from(body.width));
+            list.clone_from(&field.choices);
+            if wizard.choice_clipped {
+                details = "Enlarge to see the complete choice.".into();
+                hint = "↑↓ j/k Move   Esc Back   Ctrl+C Cancel";
+            } else {
+                details = field
+                    .arg
+                    .get_possible_values()
+                    .into_iter()
+                    .filter(|item| !item.is_hide_set())
+                    .nth(selected)
+                    .and_then(|item| item.get_help().map(ToString::to_string))
+                    .or_else(|| field.arg.get_help().map(ToString::to_string))
+                    .unwrap_or_default();
+                hint = "↑↓ j/k Move   Enter Save\nEsc Back   Ctrl+C Cancel";
+            }
+        } else if let Some(fields) = &wizard.fields {
             section = format!("Options · {} of {}", selected + 1, fields.len() + 1);
             for (index, field) in fields.iter().enumerate() {
                 let value = field.values.get(field.selected).map_or_else(
@@ -341,6 +371,8 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
                 "↑↓ j/k Move   F10 Review\nEsc Back   Ctrl+C Cancel"
             } else if focused.is_none() {
                 "↑↓ j/k Move   Enter Review\nEsc Back   Ctrl+C Cancel"
+            } else if focused.is_some_and(|field| field.browsable() && !field.repeatable()) {
+                "↑↓ j/k Move  Enter Edit  Space Choose\nDel  F10 Review  Esc Back  Ctrl+C Cancel"
             } else if focused.is_some_and(|field| field.repeatable()) {
                 "↑↓ j/k Move  Enter Edit  ←→ Item  + Add\nDel  F10 Review  Esc Back  Ctrl+C Cancel"
             } else if focused.is_some_and(|field| field.switch()) {
@@ -403,10 +435,9 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
             };
             let prefix = if focused {
                 "› "
-            } else if compact && i == 0 && start > 0 {
+            } else if i == 0 && start > 0 {
                 "↑ "
-            } else if compact && i + 1 == wizard.page_size && start + wizard.page_size < list.len()
-            {
+            } else if i + 1 == wizard.page_size && start + wizard.page_size < list.len() {
                 "↓ "
             } else {
                 "  "

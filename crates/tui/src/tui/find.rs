@@ -142,10 +142,7 @@ fn entry_text<'a>(
         TranscriptEntry::User { text }
             if opencode_core::agent::starts_with_background_result(text) =>
         {
-            let report = render::background_report::describe(
-                text,
-                state.quiet_mini() || state.view.hide_tool_details,
-            );
+            let report = render::background_report::for_view(state, text);
             ("Report", Cow::Owned(report.label))
         }
         TranscriptEntry::User { text } if state.prompt_folded(index) => {

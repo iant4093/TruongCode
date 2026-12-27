@@ -10879,7 +10879,7 @@ where
 }
 
 /// Resolve the workspace opened by [`AppRuntime::start`].
-fn startup_workspace(options: &DesktopOptions) -> PathBuf {
+pub(crate) fn startup_workspace(options: &DesktopOptions) -> PathBuf {
     if let Some(workspace) = &options.workspace_root {
         return workspace.clone();
     }

@@ -10,12 +10,12 @@ const preferences = displayPrefs({
   openTabs: [{ id: 'tab', sessionId: 'private' }], activeTabId: 'tab',
 });
 
-it('exports exactly the twenty-six presentation fields and accepts each valid full update and patch', () => {
+it('exports exactly the twenty-seven presentation fields and accepts each valid full update and patch', () => {
   expect(Object.keys(preferences).sort()).toEqual([
     'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'reduceMotion', 'screenReader',
     'timelineShell', 'timelineEdits', 'timelineReasoning', 'timelineWorkers', 'timelineTools',
     'timelineNotices', 'timelineCommentary',
-    'timelineWidth', 'turnTokens', 'wrapCodeBlocks', 'wrapFileLines', 'foldUserMessages', 'scrollToBottomOnSubmit',
+    'timelineWidth', 'turnTokens', 'wrapCodeBlocks', 'wrapFileLines', 'wrapProseLines', 'foldUserMessages', 'scrollToBottomOnSubmit',
     'rememberTranscriptPosition', 'findPreviews', 'interfaceLayout', 'sidebarVisible', 'rememberChatPanels',
   ].sort());
   for (const [key, value] of Object.entries(preferences)) {
@@ -26,6 +26,14 @@ it('exports exactly the twenty-six presentation fields and accepts each valid fu
   for (const tab of [null, 'layout', 'appearance', 'timeline']) expect(validDisplayUpdate({ tab, preferences })).toBe(true);
   for (const { id } of SETTINGS_TABS) expect(validSettingsWindowAction({ type: 'open', tab: id })).toBe(true);
   expect(validDisplayPatch({ rememberTranscriptPosition: true })).toBe(true);
+  for (const wrapProseLines of [true, false]) expect(validDisplayPatch({ wrapProseLines })).toBe(true);
+  for (const wrapProseLines of ['true', 1, null, {}, undefined]) {
+    expect(validDisplayPatch({ wrapProseLines })).toBe(false);
+    expect(validDisplayUpdate({ preferences: { ...preferences, wrapProseLines }, tab: 'timeline' })).toBe(false);
+  }
+  const old: Partial<typeof preferences> = { ...preferences };
+  delete old.wrapProseLines;
+  expect(validDisplayUpdate({ preferences: old, tab: 'timeline' })).toBe(false);
   for (const turnTokens of ['off', 'summary', 'detailed']) expect(validDisplayPatch({ turnTokens })).toBe(true);
   const missing: Partial<typeof preferences> = { ...preferences };
   delete missing.turnTokens;

@@ -58,6 +58,51 @@ fn reviewed_named_login_respects_additions_rotation_and_unrelated_writers() {
 }
 
 #[test]
+fn reviewed_named_login_rechecks_public_labels_after_independent_profile_changes() {
+    let root = tempdir().unwrap();
+    let store = AuthStore::new(root.path().join("auth.toml"));
+    let peer = AuthStore::new(store.path());
+    store
+        .save_profile("local", "work", "sample-original")
+        .unwrap();
+    let review = snapshot(&store);
+    // Neither addition invalidates the revision of the reviewed provider.
+    peer.save_profile("other", "old", "sample-hidden").unwrap();
+    peer.save_profile("other", "new", "sample-active").unwrap();
+    let disk = std::fs::read(store.path()).unwrap();
+    for label in [
+        "left-sample-hidden-right",
+        "sample-active",
+        "sample-original",
+        "left-sample-entered-right",
+    ] {
+        for (provider, expected) in [("local", Some(&review)), ("absent", None)] {
+            let error = store
+                .save_profile_if_current(provider, label, " sample-entered ", expected)
+                .unwrap_err();
+            assert!(error.to_string().contains("public profile name"));
+            assert!(!error.to_string().contains("sample-"));
+            assert!(std::fs::read(store.path()).unwrap() == disk);
+        }
+    }
+    peer.save_profile("other", "old", "sample-rotated").unwrap();
+    store
+        .save_profile_if_current(
+            "local",
+            "left-sample-hidden-right",
+            "sample-entered",
+            Some(&review),
+        )
+        .unwrap();
+    let saved = store.load().unwrap();
+    assert_eq!(
+        saved.providers["local"].active_profile(),
+        "left-sample-hidden-right"
+    );
+    assert_eq!(saved.providers["other"].active_profile(), "old");
+}
+
+#[test]
 fn stale_removals_and_switches_preserve_added_profiles_and_rotated_keys() {
     let root = tempdir().unwrap();
     let store = AuthStore::new(root.path().join("auth.toml"));

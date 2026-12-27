@@ -2,6 +2,7 @@
 //! stderr. A choice is a candidate for revalidation, never an export grant.
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use opencode_core::agent::TaskTextCheck;
+use opencode_storage::repository::{ExportCandidates, ExportReader};
 use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
@@ -17,7 +18,6 @@ use zeroize::Zeroizing;
 
 use super::{
     format_utc_millis, runtime, short_id, wizard, CliError, ConfigPaths, ExportArgs, SessionRecord,
-    SqliteRepository,
 };
 use crate::tui::{sensitive_line, theme::Theme};
 
@@ -37,7 +37,7 @@ pub(super) enum Mode {
 pub(super) enum Choice {
     Empty,
     Cancelled,
-    Selected(SqliteRepository, SessionRecord),
+    Selected(ExportReader, SessionRecord),
 }
 
 fn checked_title<'a>(title: &'a str, check: &TaskTextCheck) -> &'a str {
@@ -68,7 +68,7 @@ fn safe(text: &str, check: &TaskTextCheck) -> bool {
 struct Candidates {
     directory: crate::worktrees::WorkspaceDirectory,
     path: std::path::PathBuf,
-    rows: Vec<SessionRecord>,
+    selection: ExportCandidates,
 }
 
 impl Candidates {
@@ -85,13 +85,9 @@ impl Candidates {
             None
         };
         let path = data.join(runtime::DB_FILENAME);
-        let rows = match mode {
-            Mode::Required => SqliteRepository::export_candidates(&path, workspace),
-            Mode::BareConsole => SqliteRepository::verified_export_candidates(&path, workspace),
-        }
-        .map_err(|_| unavailable())?;
+        let selection = ExportCandidates::read(&path, workspace).map_err(|_| unavailable())?;
         let Some(directory) = directory else {
-            if !rows.is_empty() || data.try_exists().map_err(|_| unavailable())? {
+            if selection.is_some() || data.try_exists().map_err(|_| unavailable())? {
                 return Err(unavailable());
             }
             return Ok(None);
@@ -99,22 +95,24 @@ impl Candidates {
         if !directory.is_current() {
             return Err(unavailable());
         }
-        if rows.is_empty() {
+        let Some(selection) = selection.filter(|list| !list.rows().is_empty()) else {
             return Ok(None);
-        }
+        };
         Ok(Some(Self {
             directory,
             path,
-            rows,
+            selection,
         }))
     }
 
-    fn reviewed(&self, workspace: &str, selected: &SessionRecord) -> Option<SqliteRepository> {
+    fn reviewed(&self, workspace: &str, selected: &SessionRecord) -> Option<ExportReader> {
         if !self.directory.is_current() {
             return None;
         }
-        let snapshot =
-            SqliteRepository::reviewed_export(&self.path, workspace, selected).ok()??;
+        let snapshot = self
+            .selection
+            .reviewed(&self.path, workspace, selected)
+            .ok()??;
         self.directory.is_current().then_some(snapshot)
     }
 }
@@ -122,12 +120,12 @@ impl Candidates {
 pub(super) fn latest(
     paths: &ConfigPaths,
     workspace: &str,
-) -> Result<(SqliteRepository, SessionRecord), CliError> {
+) -> Result<(ExportReader, SessionRecord), CliError> {
     const EMPTY: &str = "no sessions in this workspace available for export. Pass a session ID or start an active chat.";
     let choices = Candidates::read(paths, workspace, Mode::Required)?
         .ok_or_else(|| CliError::Message(EMPTY.into()))?;
     let changed = || CliError::Message("The chat or workspace changed. Run export again.".into());
-    let selected = choices.rows.first().ok_or_else(changed)?;
+    let selected = choices.selection.rows().first().ok_or_else(changed)?;
     if runtime::current_workspace_root()? != paths.workspace_root {
         return Err(changed());
     }
@@ -160,7 +158,12 @@ pub(super) fn choose(
     };
     let check = runtime::reference_text_check(paths)
         .ok_or_else(|| CliError::Message(UNAVAILABLE.into()))?;
-    let mut picker = Picker::new(&choices.rows, check, args.sanitize, args.output.is_some());
+    let mut picker = Picker::new(
+        choices.selection.rows(),
+        check,
+        args.sanitize,
+        args.output.is_some(),
+    );
     picker.recordings = args.include_recordings;
     let Some(index) =
         wizard::screen::interact(&mut picker, draw, Picker::handle).map_err(|_| {
@@ -171,7 +174,7 @@ pub(super) fn choose(
     };
 
     let changed = || CliError::Message(STALE.into());
-    let selected = choices.rows.get(index).ok_or_else(changed)?;
+    let selected = choices.selection.rows().get(index).ok_or_else(changed)?;
     let fresh = runtime::reference_text_check(paths).ok_or_else(changed)?;
     if runtime::current_workspace_root().map_err(|_| changed())? != paths.workspace_root
         || checked_title(&selected.title, &fresh) != picker.labels[index]
@@ -457,7 +460,7 @@ fn draw(frame: &mut Frame, picker: &mut Picker<'_>, mono: bool) {
 mod tests {
     use super::*;
     use crossterm::event::KeyEvent;
-    use opencode_storage::repository::NewSession;
+    use opencode_storage::repository::{NewSession, SqliteRepository};
     use ratatui::{backend::TestBackend, Terminal};
 
     #[cfg(unix)]
@@ -476,7 +479,7 @@ mod tests {
         let choices = Candidates::read(&paths, "here", Mode::Required)
             .unwrap()
             .unwrap();
-        assert_eq!(choices.rows.as_slice(), std::slice::from_ref(&selected));
+        assert_eq!(choices.selection.rows(), std::slice::from_ref(&selected));
         let old = root.path().join("old");
         std::fs::rename(&paths.data_dir, &old).unwrap();
         std::fs::create_dir(&paths.data_dir).unwrap();

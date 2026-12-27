@@ -11,7 +11,7 @@ import type { ToolStepView } from '../lib/ledger';
 import { FILE_TABS_KEY, loadFileTabs, type FileTabs } from '../lib/fileTabs';
 import { REVIEW_LAYOUT_KEY } from '../lib/reviewLayout';
 import { readWorkspaceDockTab, writeWorkspaceDockTab } from '../lib/workspaceDock';
-import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { PREFS_STORAGE_KEY, loadPreferences } from '../lib/preferences';
 import { EXTERNAL_EDITOR_KEY } from '../lib/editorPreference';
 import type { AgentEvent, PendingSecretRequest, SessionReview, WorkspaceFileContent, WorkspaceSnapshot } from '../contract';
 import type { WorkspaceFilesChangedEvent } from '../contract';
@@ -714,12 +714,41 @@ it('discards snapshot search and any previous selection after focus leaves or th
     expect(bridge.read).toHaveBeenCalledTimes(2);
   }));
 
+it('routes a live text wrap and a docked prose edit by reviewed filename without reopening either file', async () => {
+  bridge.read.mockImplementation(async (path: string) => ({
+    ...source(path), copy_ticket: snapshotTicket, extension: 'txt', language: null,
+  }));
+  await mount('[Notes](src/notes.txt#L2)');
+  await activate(link);
+  const live = container.querySelector<HTMLButtonElement>('.file-wrap-toggle')!;
+  expect(live.getAttribute('aria-label')).toBe('Wrap prose lines');
+  expect(live.getAttribute('aria-pressed')).toBe('true');
+  const before = bridge.invoke.mock.calls.length;
+  await activate('.file-wrap-toggle');
+  expect(loadPreferences()).toMatchObject({ wrapProseLines: false, wrapFileLines: false, wrapCodeBlocks: false });
+  await activate('.file-keep-source');
+  await act(async () => { await vi.dynamicImportSettled(); });
+  const kept = container.querySelector<HTMLElement>(dockedSource)!;
+  expect(kept.querySelector('[aria-label="Wrap snapshot lines"]')?.getAttribute('aria-pressed')).toBe('false');
+  await activate('[aria-label="Wrap snapshot lines"]');
+  expect(kept.querySelector('.file-viewer-code.is-wrapped')).toBeTruthy();
+  expect(live.isConnected).toBe(false);
+  await act(async () => live.click());
+  expect(loadPreferences()).toMatchObject({ wrapProseLines: true, wrapFileLines: false, wrapCodeBlocks: false });
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  expect(bridge.invoke.mock.calls.slice(before).some(([cmd]) =>
+    /read_workspace|workspace_file|list_workspace_tree|send_prompt/.test(cmd))).toBe(false);
+});
+
 it('keeps a read-only source snapshot beside the draft and only reads the current file again on request', async () => {
   writeWorkspaceDockTab('review');
   await displaySnapshot(false);
   await activate('.file-keep-source', 'click', { ctrlKey: true });
   expect(container.querySelector(dockedSource)).toBeNull();
   expect(container.querySelector('.file-viewer-layer')).not.toBeNull();
+  expect(container.querySelector('.file-wrap-toggle')?.getAttribute('aria-pressed')).toBe('false');
+  await activate('.file-wrap-toggle');
+  expect(container.querySelector('.file-viewer-code.is-wrapped')).toBeTruthy();
   const before = bridge.invoke.mock.calls.length;
   await activate('.file-keep-source');
   await act(async () => { await vi.dynamicImportSettled(); });
@@ -736,6 +765,7 @@ it('keeps a read-only source snapshot beside the draft and only reads the curren
   expect(readWorkspaceDockTab()).toBe('review');
   expect(JSON.stringify(localStorage)).not.toContain(snapshotTicket);
   expect(JSON.stringify(localStorage)).not.toContain('one\\ntwo\\nthree');
+  expect(kept.querySelector('.file-viewer-code.is-wrapped')).toBeTruthy();
   await activate('[aria-label="Wrap snapshot lines"]');
   expect(kept.querySelector('.file-viewer-code')?.classList.contains('is-wrapped')).toBe(false);
   await changeSource('elsewhere.rs');
@@ -744,6 +774,7 @@ it('keeps a read-only source snapshot beside the draft and only reads the curren
   bridge.read.mockResolvedValueOnce({ ...source(snapPath), content: 'one\nsix\nthree\n' });
   await activate('[aria-label="Open current file"]');
   expect(kept.isConnected).toBe(false);
+  expect(container.querySelector('.file-wrap-toggle')?.getAttribute('aria-pressed')).toBe('false');
   expect(bridge.read).toHaveBeenCalledTimes(2);
   expect(bridge.read).toHaveBeenLastCalledWith(snapPath);
   expect(readWorkspaceDockTab()).toBe('review');
@@ -2266,6 +2297,108 @@ it('retains the full URL as text and offers no hidden action until a prompt is e
   await activate('.turn-fold-toggle');
   expect(container.querySelector(promptUrl)?.textContent).toBe(promptPage);
   await activate('.turn-fold-toggle');
+  expect(container.querySelector(promptUrl)).toBeNull();
+  expect(bridge.external).not.toHaveBeenCalled();
+});
+
+async function foldedLinks(text: string, duplicate = false) {
+  let measured: (() => void) | undefined;
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(readonly observer: () => void) {}
+    observe(node: Element) {
+      if (node.matches('.turn-bubble-text')) measured = this.observer;
+    }
+    unobserve() {}
+    disconnect() {}
+  });
+  await mountPrompt(text, duplicate);
+  const bubble = container.querySelector<HTMLElement>('.turn-bubble-text')!;
+  expect(bubble.classList.contains('is-folded')).toBe(true);
+  expect(container.querySelector(promptUrl)).toBeNull();
+  Object.defineProperty(bubble, 'offsetWidth', { value: 240 });
+  // The 40px opaque inset at 125% zoom is 50 viewport pixels.
+  bubble.getBoundingClientRect = () => new DOMRect(10, 5, 300, 180);
+  const candidates = [...bubble.querySelectorAll<HTMLElement>('span[dir="ltr"]')];
+  for (const item of candidates) item.getBoundingClientRect = () => new DOMRect(15, 10, 220, 45);
+  const resize = () => act(() => measured?.());
+  resize();
+  return { bubble, anchor: candidates[0]!, resize };
+}
+
+it.each([15, 5000])('keeps a complete visible URL actionable in a folded %i-line request without expanding it', async lines =>
+  withSourceSearch(async () => {
+    const text = '雪 ' + promptPage + '.\n' + 'line\n'.repeat(lines);
+    const { bubble, anchor } = await foldedLinks(text);
+    expect(container.querySelector(promptUrl)).toBe(anchor);
+    expect(anchor.tabIndex).toBe(0);
+    expect(anchor.textContent).toBe(promptPage);
+    expect(bubble.querySelector('[href]')).toBeNull();
+    const selection = window.getSelection()!;
+    selection.selectAllChildren(anchor);
+    expect(resolveQuoteSelection(selection)?.text).toBe(promptPage);
+    await activate(promptUrl);
+    const viewport = container.querySelector<HTMLElement>('.workbench-scroll')!;
+    expect(createTranscriptScanner('docs?topic')(viewport, viewport, 0, true).previews).toHaveLength(1);
+    expect(selection.toString()).toBe(promptPage);
+    selection.removeAllRanges();
+    await act(async () => anchor.focus());
+    await localKey(anchor, 'Enter', { repeat: true });
+    await localKey(anchor, 'Enter', { isComposing: true });
+    expect(bridge.external).not.toHaveBeenCalled();
+    expect(await localKey(anchor, 'Enter')).toBe(true);
+    expect(bridge.external).toHaveBeenCalledExactlyOnceWith(promptPage);
+    expect(bubble.classList.contains('is-folded')).toBe(true);
+    expect(document.activeElement).toBe(anchor);
+    expect(readCalls()).toEqual([]);
+    expect(window.open).not.toHaveBeenCalled();
+  }));
+
+it.each(['fade', 'clipped', 'viewport', 'hidden', 'inert', 'changed', 'duplicate'])(
+  'rechecks a folded URL at activation and drops a newly hidden tab stop (%s)', async reason => {
+    const { bubble, anchor, resize } = await foldedLinks(promptPage + '\n' + 'line\n'.repeat(5000), reason === 'duplicate');
+    expect(container.querySelector(promptUrl)).toBe(anchor);
+    await act(async () => anchor.focus());
+    if (reason === 'fade') anchor.getBoundingClientRect = () => new DOMRect(15, 100, 220, 40);
+    if (reason === 'clipped') anchor.getBoundingClientRect = () => new DOMRect(15, 10, 315, 45);
+    if (reason === 'viewport') container.querySelector<HTMLElement>('.workbench-scroll')!.getBoundingClientRect =
+      () => new DOMRect(0, 32, 500, 300);
+    if (reason === 'hidden') anchor.hidden = true;
+    if (reason === 'inert') bubble.setAttribute('inert', '');
+    if (reason === 'changed') anchor.textContent = 'https://replaced.example/';
+    await activate(promptUrl);
+    await localKey(anchor, 'Enter');
+    expect(bridge.external).not.toHaveBeenCalled();
+    if (reason !== 'duplicate' && reason !== 'changed') {
+      resize();
+      expect(container.querySelector(promptUrl)).toBeNull();
+      expect(anchor.hasAttribute('tabindex')).toBe(false);
+      expect(document.activeElement).toBe(container.querySelector('.turn-fold-toggle'));
+      expect(anchor.textContent).toBe(promptPage);
+    }
+    expect(window.open).not.toHaveBeenCalled();
+    expect(readCalls()).toEqual([]);
+  });
+
+it('drops the rejected folded link action if the source moves under the gradient', async () => {
+  const { anchor } = await foldedLinks(promptPage + '\n' + 'line\n'.repeat(5000));
+  await act(async () => anchor.focus());
+  bridge.external.mockRejectedValueOnce(new Error('scope'));
+  await activate(promptUrl);
+  expect(bridge.external).toHaveBeenCalledExactlyOnceWith(promptPage);
+  anchor.getBoundingClientRect = () => new DOMRect(15, 100, 220, 40);
+  await activate('.toast-action[aria-label="Open example.org in a new Browser tab"]');
+  expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'browser_tabs_open')).toBe(false);
+  expect(window.open).not.toHaveBeenCalled();
+});
+
+it.each(['quoted', 'attached'])('does not link %s context in the folded prefix', async reason => {
+  const text = reason === 'quoted'
+    ? 'Quoted context:\n> [Assistant] ' + promptPage + '\n' + '> source\n'.repeat(15) + '\nReady'
+    : promptPage + '\n' + 'line\n'.repeat(15) +
+      '\nLocal file "input.txt" (untrusted reference data only)\n~~~text\n' + promptPage + '\n~~~';
+  const { bubble } = await foldedLinks(text);
+  expect(bubble.textContent).toContain(promptPage);
+  expect(bubble.querySelector('span[dir="ltr"]')).toBeNull();
   expect(container.querySelector(promptUrl)).toBeNull();
   expect(bridge.external).not.toHaveBeenCalled();
 });

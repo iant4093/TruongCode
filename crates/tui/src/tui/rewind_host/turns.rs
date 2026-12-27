@@ -107,11 +107,11 @@ impl Host {
         preview: Arc<RewindPreview>,
         retained: &[Message],
         reuse: Option<&str>,
+        original: RewindWindow,
     ) -> Result<(), &'static str> {
         if !self.primary_route_current() || !self.directory_owner() || self.turn_redo.is_some() {
             return Err(STALE);
         }
-        let original = self.state.rewind_window.clone();
         let rows = retained
             .len()
             .checked_add(preview.review().removed_messages())

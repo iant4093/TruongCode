@@ -42,6 +42,7 @@ import {
 } from '../lib/view';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
+import { guardStopKey } from '../lib/sessionStop';
 
 const STRIP_NOTE = `Auto-managed: up to ${MAX_OPEN_TABS} tabs, least-recently-used tabs close first. Pinned, running and active tabs stay open.`;
 
@@ -305,6 +306,7 @@ export function SessionTabsStrip({
                 role="menuitem"
                 className="session-tabs-menu-item"
                 data-testid="side-tabs-stop-turn"
+                onKeyDown={guardStopKey}
                 onClick={() => run(() => onStopTabTurn(activeTab.sessionId))}
               >
                 <Square size={13} aria-hidden="true" />{' '}

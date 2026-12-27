@@ -369,3 +369,85 @@ async fn human_progress_redacts_private_names_and_keeps_a_safe_mcp_identifier() 
     assert_eq!(server.request_count(), 4);
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transcript_shows_a_short_failure_before_its_typed_exit_status_but_never_a_denied_target() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    #[cfg(unix)]
+    let command = "printf 'FAIL test_one\\n'; exit 2";
+    #[cfg(windows)]
+    let command = "echo FAIL test_one& exit /b 2";
+    let script = [
+        tool_use_turn("check", "bash", &json!({"command":command})),
+        text_turn("Tried."),
+    ];
+    let server = MockCassetteServer::start(write_cassette(&env, "short-failure", &script)).await;
+    env.write_models(server.base_url());
+    let mut call = temporary_command(
+        &env,
+        &[
+            "run",
+            "--ephemeral",
+            "--format=transcript",
+            "--yes",
+            "check",
+        ],
+    );
+    #[cfg(unix)]
+    call.env("TRUONGCODE_SHELL", "sh");
+    #[cfg(windows)]
+    call.env("TRUONGCODE_SHELL", "cmd");
+    let output = run_child(call, "transcript failure", None).await;
+    assert_exit(&output, 0, "recovered tool failure");
+    assert_eq!(
+        stdout_of(&output),
+        "tool bash started\n  | FAIL test_one\ntool bash failed (exit code 2)\nTried.\n"
+    );
+    server.shutdown().await;
+
+    env.write_workspace_file(
+        "opencode.toml",
+        "default_model = 'test-model'\n[permissions]\nshell = 'deny'\n",
+    );
+    let script = [
+        tool_use_turn("check", "bash", &json!({"command":"echo PRIVATE_TARGET"})),
+        text_turn("Skipped."),
+    ];
+    let server = MockCassetteServer::start(write_cassette(&env, "denied-failure", &script)).await;
+    env.write_models(server.base_url());
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "--ephemeral",
+                "--format=transcript",
+                "--yes",
+                "check",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 2, "denied tool");
+    assert!(
+        !stdout_of(&out).contains("PRIVATE_TARGET") && !stderr_of(&out).contains("PRIVATE_TARGET")
+    );
+    assert!(!stdout_of(&out).contains("exit code"));
+    assert!(stdout_of(&out).ends_with("Skipped.\n"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transcript_omits_forged_exit_lines_and_spilled_output_without_losing_the_true_status() {
+    for spill in [false, true] {
+        let out = shell_run(23, spill, &["--format=transcript"]).await;
+        assert_eq!(stdout_of(&out),"tool bash started\n  [shell output omitted]\ntool bash failed (exit code 23)\nReviewed.\n");
+        let diagnostics = stderr_of(&out);
+        assert!(
+            !diagnostics.contains("PRIVATE")
+                && !diagnostics.contains("output://")
+                && !diagnostics.contains("tool bash")
+        );
+    }
+}

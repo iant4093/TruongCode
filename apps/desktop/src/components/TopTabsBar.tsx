@@ -41,6 +41,7 @@ import { GroupSelected, sectionTabs, type TabSectionControls } from './TabSectio
 import { useSessionTabPreview, type SessionPreviewTab } from './SessionTabPreview';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
+import { guardStopKey } from '../lib/sessionStop';
 
 export function TopTabsBar({
   hints,
@@ -320,6 +321,7 @@ export function TopTabsBar({
                   role="menuitem"
                   className="top-tabs-menu-item"
                   data-testid="top-tabs-stop-turn"
+                  onKeyDown={guardStopKey}
                   onClick={() => run(() => onStopTabTurn(activeTab.sessionId))}
                 >
                   <Square size={13} aria-hidden="true" />{' '}

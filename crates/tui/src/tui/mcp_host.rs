@@ -213,8 +213,12 @@ impl Host {
         if fresh.route != menu.route || fresh.rows != menu.rows {
             return false;
         }
-        // Only explicit troubleshooting actions check that the trusted
-        // registration is unchanged. Do not connect, resolve auth or retry.
+        self.reviewed_mcp_config()
+    }
+
+    // Only an explicit detail request checks registration on disk.
+    // Do not connect, resolve auth or retry.
+    pub(super) fn reviewed_mcp_config(&self) -> bool {
         opencode_integrations::config::load_config(&self.runtime.loaded.paths).is_ok_and(
             |current| {
                 current.mcp_servers == self.runtime.loaded.config.mcp_servers

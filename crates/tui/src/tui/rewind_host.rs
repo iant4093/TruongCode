@@ -259,6 +259,7 @@ impl Host {
                 preview,
                 &replay,
                 keep.then_some(source.text.as_str()),
+                self.state.rewind_window.clone(),
             ))
             .await;
         }
@@ -336,6 +337,7 @@ pub(super) struct InterruptedPrompt {
     epoch: u64,
     index: usize,
     stamp: RewindWindow,
+    saved: RewindWindow,
     revision: (i64, u64),
     phase: Interruption,
 }
@@ -345,6 +347,7 @@ enum Interruption {
     Sent,
     Requested,
     Ready(Option<Uuid>),
+    Reviewing { ticket: Uuid, message: Uuid },
 }
 
 fn prompt_stamp(session: Uuid, text: &str, id: Uuid, created_at: i64) -> RewindWindow {
@@ -379,6 +382,7 @@ impl Host {
             epoch: live.epoch,
             index: live.index,
             stamp: prompt_stamp(live.session, text, Uuid::nil(), 0),
+            saved: RewindWindow::default(),
             revision,
             phase: Interruption::Sent,
         }));
@@ -502,12 +506,13 @@ impl Host {
             _ => return,
         };
         pending.phase = Interruption::Ready(message);
+        pending.saved = saved.window;
         pending.revision = revision;
         self.interrupted_prompt = Some(pending);
         self.state.push_notice(
             NoticeKind::Info,
             if message.is_some() {
-                "Ctrl+X S to review this prompt in a new branch. This chat stays unchanged."
+                "Ctrl+X S to review the interrupted prompt. Fork or move it to your draft."
             } else {
                 "Ctrl+X S to recover the unsent prompt."
             },
@@ -529,7 +534,131 @@ impl Host {
                 NoticeKind::Warning,
                 "The interrupted prompt is no longer available. Nothing changed.",
             );
+        } else if let (Some(message), Overlay::Fork(menu)) = (message, &mut self.state.overlay) {
+            if self.turn_redo.is_none() {
+                let ticket = Uuid::new_v4();
+                let mut pending = pending;
+                pending.phase = Interruption::Reviewing { ticket, message };
+                self.interrupted_prompt = Some(pending);
+                menu.interruption = Some(ticket);
+            }
         }
+    }
+
+    // This is intentionally a physical key path, never an Effect. A fork
+    // ticket, a clicked row or a queued action cannot request deletion.
+    pub(super) async fn confirm_interruption_undo(&mut self) {
+        let Overlay::Fork(menu) = &self.state.overlay else {
+            return;
+        };
+        let Some(page) = menu.undo.as_ref() else {
+            return;
+        };
+        if !menu.visible
+            || !page.complete()
+            || page.top != menu.offset
+            || menu.armed.is_some()
+            || menu.interruption.is_none()
+        {
+            return;
+        }
+        let menu = menu.clone();
+        self.state.close_overlay();
+        self.state.suppress_repeat = true;
+        self.state.history_barrier = true;
+        let pending = self.interrupted_prompt.take();
+        let result = match pending {
+            Some(pending) => self.undo_interruption(&menu, &pending).await,
+            None => Err(STALE),
+        };
+        if let Err(warning) = result {
+            self.state.push_notice(NoticeKind::Warning, warning);
+        }
+    }
+
+    fn interruption_owner(
+        &self,
+        menu: &fork_picker::Picker,
+        pending: &InterruptedPrompt,
+        message: Uuid,
+    ) -> Result<SessionRecord, &'static str> {
+        let text = self.interrupted_text(pending).ok_or(STALE)?;
+        if self.turn_redo.is_some()
+            || self.state.has_files()
+            || !self.state.composer.is_empty()
+            || !self.primary_route_current()
+            || !self.directory_owner()
+            || !self.directory_policy_current()
+            || self.runtime.repository.saved_search_revision().ok() != Some(pending.revision)
+        {
+            return Err(STALE);
+        }
+        let source = self.fork_source(menu.session)?;
+        if self.git_owner().as_ref() != Some(&source) {
+            return Err(STALE);
+        }
+        let (preview, _) = self.stage_fork(menu, &source)?;
+        if preview.before != Some(message)
+            || !preview.files.is_empty()
+            || preview.text.as_ref() != text
+            || menu.preview.as_ref() != Some(&preview)
+        {
+            return Err(STALE);
+        }
+        Ok(source)
+    }
+
+    async fn undo_interruption(
+        &mut self,
+        menu: &fork_picker::Picker,
+        pending: &InterruptedPrompt,
+    ) -> Result<(), &'static str> {
+        let Interruption::Reviewing { ticket, message } = pending.phase else {
+            return Err(STALE);
+        };
+        if menu.interruption != Some(ticket)
+            || menu.session != pending.session
+            || menu.command.as_deref() != Some("")
+            || menu.rows.len() != 1
+        {
+            return Err(STALE);
+        }
+        let source = self.interruption_owner(menu, pending, message)?;
+        let text = &menu.preview.as_ref().ok_or(STALE)?.text;
+        let repo = self.runtime.repository.clone();
+        let owner = source.clone();
+        let window = pending.saved.clone();
+        let prompt = text.clone();
+        let (review, replay) = tokio::task::spawn_blocking(move || {
+            repo.review_prompt_rewind(&owner, message, &prompt, &window)
+        })
+        .await
+        .map_err(|_| STALE)?
+        .map_err(|_| STALE)?;
+        let mut prefix = RewindWindow::default();
+        prefix.include(&replay);
+        // Do not even resolve a path for this operation. The review must
+        // also exclude snapshots with no visible paths and orphan records.
+        if prefix != self.state.rewind_window || !review.removes_only_message(message) {
+            return Err(STALE);
+        }
+        let preview = self
+            .runtime
+            .snapshot_manager
+            .preview_rewind(&self.runtime.repository, review)
+            .await
+            .map_err(|_| STALE)?;
+        if preview.files().len() != 0 || self.interruption_owner(menu, pending, message)? != source
+        {
+            return Err(STALE);
+        }
+        Box::pin(self.commit_turn_undo(
+            Arc::new(preview),
+            &replay,
+            Some(text),
+            pending.saved.clone(),
+        ))
+        .await
     }
 
     fn restore_interruption(

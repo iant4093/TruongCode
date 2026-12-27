@@ -7,7 +7,7 @@
 //! opencode-rs run ["<prompt>"] [--stdin] [--context-file <path>]... [--file <path>]...
 //!                 [--continue|-c | --session <uuid>] [--fork] [--worktree[=name]]
 //!                 [--ephemeral | --title <text>] [--archived] [--agent <name>] [--model <id>] [--mode <build|plan>] [--yes]
-//!                 [--json | --format <default|json>] [--thinking]
+//!                 [--json | --format <default|text|transcript|json|opencode>] [--thinking]
 //! opencode-rs sessions [--json] [--full] [--archived] [--search <query> [--search-offset <n>]] [--limit <n>]
 //! opencode-rs session list [--json] [--full] [--archived] [--search <query> [--search-offset <n>]] [--limit <n>]
 //! opencode-rs session new [--title <text>] [--model <id>] [--mode <build|plan>] [--agent <name>] [--json]
@@ -24,7 +24,7 @@
 //! opencode-rs export [session | --pick] [-o <file>] [--include-recordings] [--json]
 //! opencode-rs import <file> [--json]
 //! opencode-rs review [session] [--source session|uncommitted|branch|committed] [--base <ref>] [--ignore-whitespace] [--json]
-//! opencode-rs mcp list [--json]
+//! opencode-rs mcp list [--json | --short]
 //! opencode-rs mcp auth <server> [--no-browser] [--timeout <seconds>]
 //! opencode-rs mcp logout <server>
 //! opencode-rs agents list [--json]
@@ -41,7 +41,8 @@
 //! compact JSON object per line on stdout. Human-readable output streams the
 //! parent answer to stdout. The summary goes to stdout by default or stderr
 //! with `--format text`. Tool progress and optional parent
-//! reasoning (`--thinking`) go to stderr. Errors are
+//! reasoning (`--thinking`) normally go to stderr. Transcript mode groups
+//! parent progress and the answer on stdout, leaving totals on stderr. Errors are
 //! always written to stderr. Tracing logs go to
 //! `${XDG_STATE_HOME:-~/.local/state}/opencode-rs/debug.log`, never stdout.
 //!
@@ -160,6 +161,7 @@ pub mod shell_completions;
 pub mod stats;
 mod stdin;
 mod tool_progress;
+mod transcript;
 pub mod transfer;
 mod ui_outline;
 pub mod wizard;
@@ -307,6 +309,10 @@ pub enum RunFormat {
     OpenCode,
     /// Stream only the parent answer to stdout. Progress and costs go to stderr.
     Text,
+    /// Stream the parent answer, tool status, short failed shell output and
+    /// requested reasoning together. May include private text. Costs go to stderr.
+    #[value(alias = "opencode-text")]
+    Transcript,
 }
 
 /// One headless turn with a prompt, attachments or both.
@@ -450,11 +456,11 @@ pub struct RunArgs {
     /// classifications require an exact approval and one-time prompts stay blocked.
     #[arg(long, visible_alias = "auto", aliases = ["yolo", "dangerously-skip-permissions"])]
     pub yes: bool,
-    /// Select human-readable output, answer text, native JSON or OpenCode-compatible JSON lines.
+    /// Choose answer text, a human transcript, native JSON or OpenCode-compatible JSON lines.
     #[arg(long, value_enum, conflicts_with = "json")]
     pub format: Option<RunFormat>,
-    /// Include parent reasoning on stderr in default or text mode, or as reasoning events
-    /// in opencode mode. Human and text displays are limited to 64 KiB per run.
+    /// Include parent reasoning on stderr in default or text mode, on stdout in
+    /// transcript mode or as opencode events. Human displays are limited to 64 KiB per run.
     /// The native JSON event stream always includes reasoning.
     #[arg(long)]
     pub thinking: bool,
@@ -528,6 +534,10 @@ pub struct SessionsArgs {
     /// Maximum rows shown. Searches return up to 50 matches per page by default, capped at 100.
     #[arg(long, value_name = "N")]
     pub limit: Option<u32>,
+    /// Print one full session UUID per line, with no header, pager or previews.
+    /// No matches produce an empty stdout. Search pagination notes go to stderr.
+    #[arg(long, conflicts_with = "json")]
+    pub ids: bool,
 }
 
 /// `opencode-rs undo|redo [--session <uuid>] [--json]`.
@@ -564,7 +574,8 @@ pub struct ExportArgs {
     /// Select a session UUID or --pick in this workspace and a new local .json output.
     #[arg(long, requires = "output", conflicts_with = "sanitize")]
     pub include_recordings: bool,
-    /// Write the export atomically to this file instead of stdout.
+    /// Save to a new file in an existing local directory outside the app
+    /// profile. Existing files and links are never replaced.
     #[arg(short = 'o', long = "output", value_name = "FILE")]
     pub output: Option<PathBuf>,
     /// With -o, print a JSON result summary instead of a human confirmation
@@ -686,13 +697,24 @@ pub struct McpLogoutArgs {
     pub server: String,
 }
 
+/// Output options for `opencode-rs mcp list`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct McpListArgs {
+    /// Emit the full server inventory as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Show only server names and live status. Enabled servers still connect.
+    #[arg(long, conflicts_with = "json")]
+    pub short: bool,
+}
+
 /// `opencode-rs mcp <command>`.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum McpCommand {
     /// Register a trusted global MCP server without connecting to it.
     Add(mcp_add::McpAddArgs),
     /// List trusted global servers and effective timeouts. Connect enabled servers for live counts.
-    List(ListArgs),
+    List(McpListArgs),
     /// Inspect skills from enabled global MCP registrations with explicit Skills access.
     Skills(mcp_skills::McpSkillsArgs),
     /// Sign in to a remote HTTP MCP server with OAuth 2.1 (authorization code + PKCE).
@@ -817,13 +839,21 @@ pub struct LoginArgs {
     /// Use env with an exact provider ID to check for a nonblank environment
     /// key offline. This never prompts, saves a key or verifies it with the
     /// provider. Omit --profile and --answer for this check.
-    #[arg(long, value_parser = ["api", "api-key", "env"])]
+    ///
+    /// Use profile in a terminal to create a named key or replace a saved
+    /// one. Choose an action and a profile before entering the key. Omit
+    /// --profile and --answer for this guided login.
+    #[arg(long, value_parser = ["api", "api-key", "env", "profile"])]
     pub method: Option<String>,
 }
 
 impl LoginArgs {
     fn checks_environment(&self) -> bool {
         self.method.as_deref() == Some("env")
+    }
+
+    fn guided_profile(&self) -> bool {
+        self.method.as_deref() == Some("profile")
     }
 }
 
@@ -1105,13 +1135,21 @@ pub async fn run(cli: Cli) -> i32 {
                 | Command::Commands(CommandsArgs {
                     command: CommandsCommand::List(_)
                 })
+                | Command::Auth(AuthArgs {
+                    command: AuthCommand::List(_)
+                })
+                | Command::Secrets(SecretsArgs {
+                    command: SecretsCommand::List(_)
+                })
+                | Command::Worktree(worktree::WorktreeCommand::List { .. })
                 | Command::Review(_)
                 | Command::Artifact(_)
-        ) || matches!(&command, Command::Session(args) if args.explicit_log_only());
+        ) || matches!(&command, Command::Session(args) if args.explicit_log_only())
+            || login.is_some_and(|args| args.profile.is_some());
         if !check_launch
             && !matches!(&command, Command::Run(args) if args.ephemeral)
             && !matches!(&command, Command::Session(args) if args.creates_session())
-            && login.is_none_or(|args| args.answer.is_empty())
+            && login.is_none_or(|args| args.answer.is_empty() && !args.guided_profile())
             && (!explicit_log_only || cli.log_level.is_some())
         {
             logging::init(cli.log_level);
@@ -1251,6 +1289,9 @@ async fn run_command(
         return Err(CliError::Message(
             "--ephemeral requires a new chat without --continue, --session, --fork, --archived, --title or --worktree.".into(),
         ));
+    }
+    if args.format == Some(RunFormat::Transcript) && (args.output_schema.is_some() || args.json) {
+        return Err(CliError::Message("Use --format text or json for structured answers. A transcript includes tool activity.".into()));
     }
     args.mode = CliMode::requested(args.mode, args.agent.as_deref())?;
     if args.archived && !args.fork && (args.continue_session || args.session.is_some()) {
@@ -2005,8 +2046,11 @@ async fn execute_run(
         // event-draining path, especially during large tool batches.
         renderer.tool_names = runtime::reference_text_check(&runtime.loaded.paths);
     }
-    if args.format == Some(RunFormat::Text) {
+    if matches!(args.format, Some(RunFormat::Text | RunFormat::Transcript)) {
         renderer.text = Some(TextStream::default());
+    }
+    if args.format == Some(RunFormat::Transcript) {
+        renderer.transcript = Some(Box::new(transcript::Stream::new(args.thinking)));
     }
     if opencode {
         // Once the parent renderer owns the stream, it also owns its only
@@ -2240,11 +2284,18 @@ struct TextStream {
 
 impl TextStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.send(|out| out.write_all(bytes))
+    }
+
+    fn send(
+        &mut self,
+        emit: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.closed {
             return Ok(());
         }
         let mut out = io::stdout().lock();
-        match out.write_all(bytes).and_then(|()| out.flush()) {
+        match emit(&mut out).and_then(|()| out.flush()) {
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
                 self.closed = true;
                 Ok(())
@@ -2330,6 +2381,7 @@ struct EventRenderer {
     waiting: Option<progress::Line>,
     structured: bool,
     text: Option<TextStream>,
+    transcript: Option<Box<transcript::Stream>>,
     streamed_text: bool,
     text_ends_with_newline: bool,
     input_tokens: u64,
@@ -2349,6 +2401,7 @@ impl EventRenderer {
             waiting: None,
             structured: false,
             text: None,
+            transcript: None,
             streamed_text: false,
             text_ends_with_newline: false,
             input_tokens: 0,
@@ -2364,7 +2417,13 @@ impl EventRenderer {
             return stream.incomplete(&mut io::stdout().lock());
         }
         if self.json || self.text.is_some() {
-            let stream = if self.json { "JSON event" } else { "answer" };
+            let stream = if self.json {
+                "JSON event"
+            } else if self.transcript.is_some() {
+                "transcript"
+            } else {
+                "answer"
+            };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Incomplete {stream} stream. {skipped} events were dropped."),
@@ -2418,6 +2477,15 @@ impl EventRenderer {
     }
 
     fn render_human(&mut self, event: &AgentEvent, parent: Uuid) -> io::Result<()> {
+        if let (Some(stream), Some(output)) = (&mut self.transcript, &mut self.text) {
+            if transcript::child_metadata(event, parent) {
+                return Ok(());
+            }
+            if transcript::handles(event) {
+                return output
+                    .send(|out| stream.render(out, event, parent, self.tool_names.as_ref()));
+            }
+        }
         if let Some(line) = &self.waiting {
             // SessionCreated normally announces the session before the first
             // tick. Any later visible output takes ownership of the line.
@@ -2557,6 +2625,9 @@ impl EventRenderer {
     /// Keep the diagnostic or the next shell prompt off a partial answer's
     /// last line. An interrupted turn has no successful summary to print.
     fn end_answer(&mut self) -> io::Result<()> {
+        if let (Some(stream), Some(output)) = (&mut self.transcript, &mut self.text) {
+            return output.send(|out| stream.close(out));
+        }
         self.end_reasoning()?;
         if self.streamed_text && !self.text_ends_with_newline {
             match &mut self.text {
@@ -2692,6 +2763,15 @@ fn write_mutation_receipt(
     Ok(EXIT_SUCCESS)
 }
 
+fn print_session_ids(ids: impl Iterator<Item = Uuid>) -> Result<i32, CliError> {
+    print_listing(|out| {
+        for id in ids {
+            writeln!(out, "{id}")?;
+        }
+        Ok(())
+    })
+}
+
 enum SessionInventory {
     Global,
     Workspace,
@@ -2760,7 +2840,7 @@ async fn sessions_command(
         let match_offset = args.match_offset.unwrap_or_default();
         // Check complete borrowed fields before shortening a preview. Keep
         // machine output and redirected tables independent of local credentials.
-        let check = (terminal && !args.json).then(|| session_pager::row_check(&paths));
+        let check = (terminal && !args.json && !args.ids).then(|| session_pager::row_check(&paths));
         let preview_allowed = check.as_ref().map(|f| f as &dyn Fn(&str) -> bool);
         let page = search::search_sessions_scoped(
             &repository,
@@ -2780,6 +2860,14 @@ async fn sessions_command(
         let short = normalized.chars().count() < search::SEARCH_MIN_QUERY_CHARS;
         if !short {
             search_notes(&page, archive, offset, match_offset);
+        }
+        if args.ids {
+            if short {
+                return Err(CliError::Message(
+                    "Search needs at least 2 characters.".into(),
+                ));
+            }
+            return print_session_ids(page.hits.iter().map(|hit| hit.session.id));
         }
         if args.json {
             return print_json_listing(&page.hits);
@@ -2827,6 +2915,9 @@ async fn sessions_command(
             .collect(),
         None => sessions,
     };
+    if args.ids {
+        return print_session_ids(sessions.iter().map(|session| session.id));
+    }
     if matches!(inventory, SessionInventory::OpenCode) {
         let json = session::opencode_summaries(&sessions)?;
         return print_listing(|out| writeln!(out, "{json}"));
@@ -3374,22 +3465,23 @@ fn explicit_or_latest_export(
     args: &ExportArgs,
     paths: &ConfigPaths,
     workspace_key: &str,
-) -> Result<(SqliteRepository, SessionRecord), CliError> {
+) -> Result<(opencode_storage::repository::ExportReader, SessionRecord), CliError> {
     let Some(id) = args.session.or(args.session_flag) else {
         return export_pick::latest(paths, workspace_key);
     };
     // An explicit ID can also refer to archived chats, workers and other
     // workspaces. It must never initialize a database just to look up a row.
     let missing = || CliError::Message(format!("session `{id}` was not found"));
-    let repository = session::existing_repository(paths)?.ok_or_else(missing)?;
-    let session = repository.get_session(id)?.ok_or_else(missing)?;
-    Ok((repository, session))
+    let path = session::history_directory(paths)?.join(runtime::DB_FILENAME);
+    opencode_storage::repository::ExportReader::by_id(&path, id)
+        .map_err(|_| session::history_unavailable())?
+        .ok_or_else(missing)
 }
 
 async fn export_command(args: ExportArgs, mode: export_pick::Mode) -> Result<i32, CliError> {
     // Resolve the exact file before entering an interactive picker. The
     // private recording path never returns payload bytes to stdout.
-    let recording_target = if args.include_recordings {
+    let file_target = if args.include_recordings {
         let path = args
             .output
             .as_deref()
@@ -3401,13 +3493,18 @@ async fn export_command(args: ExportArgs, mode: export_pick::Mode) -> Result<i32
                     "Use --include-recordings with a session ID or --pick and -o NEW.json.".into(),
                 )
             })?;
-        Some(transfer::OutputTarget::select_recording(path)?)
+        Some((path, transfer::OutputTarget::select_recording(path)?))
+    } else if let Some(path) = args.output.as_deref() {
+        Some((path, transfer::OutputTarget::select_export(path)?))
     } else {
         None
     };
     let workspace_root = runtime::current_workspace_root()?;
     let workspace_key = opencode_core::normalize_path(&workspace_root);
     let paths = runtime::config_paths(&workspace_root)?;
+    if let Some((_, target)) = &file_target {
+        target.outside_export_profile(&paths)?;
+    }
     let (repository, session) = if args.pick {
         match export_pick::choose(&paths, &workspace_key, &args, mode)? {
             export_pick::Choice::Selected(repository, session) => (repository, session),
@@ -3430,7 +3527,7 @@ async fn export_command(args: ExportArgs, mode: export_pick::Mode) -> Result<i32
     } else {
         explicit_or_latest_export(&args, &paths, &workspace_key)?
     };
-    if let Some(target) = recording_target {
+    if let Some((_, target)) = file_target.as_ref().filter(|_| args.include_recordings) {
         if session.workspace_path != workspace_key {
             return Err(CliError::Message(
                 "Select a chat in the current workspace to save recordings.".into(),
@@ -3449,17 +3546,17 @@ async fn export_command(args: ExportArgs, mode: export_pick::Mode) -> Result<i32
             )
         });
     }
-    let (payload, message_count) = if args.sanitize {
-        transfer::export_sanitized_session_json(&repository, &session)?
-    } else {
-        transfer::ordinary_session_json(&repository, &session)?
-    };
-    // Release the read snapshot before writing to a potentially slow pipe.
-    drop(repository);
-    let Some(path) = &args.output else {
+    let (payload, message_count) = repository.materialize(|db| {
+        if args.sanitize {
+            transfer::export_sanitized_session_json(db, &session)
+        } else {
+            transfer::ordinary_session_json(db, &session)
+        }
+    })?;
+    let Some((path, target)) = file_target else {
         return print_listing(|out| out.write_all(payload.as_bytes()));
     };
-    transfer::write_export_atomic(path, &payload)?;
+    target.write_new(payload.as_bytes())?;
     if args.sanitize {
         if args.json {
             return print_json_listing(
@@ -3833,13 +3930,25 @@ async fn mcp_command(args: McpArgs) -> Result<i32, CliError> {
     }
 }
 
-async fn mcp_list_command(args: ListArgs) -> Result<i32, CliError> {
+async fn mcp_list_command(args: McpListArgs) -> Result<i32, CliError> {
     let paths = mcp_add::global_paths()?;
-    let list = mcp_timeout::report(&paths).await?;
+    let list = mcp_timeout::report(&paths)
+        .await
+        .map_err(|error| match error {
+            // Config errors can quote a malformed registration before the
+            // compact renderer gets a chance to check the server label.
+            CliError::Config(_) if args.short => CliError::Message(
+                "Could not read the global MCP configuration. Check config.toml and retry.".into(),
+            ),
+            other => other,
+        })?;
     if args.json {
         return print_json_listing(&list);
     }
     let columns = stats::layout::columns();
+    if args.short {
+        return print_listing(|out| mcp_list::short(out, &list, columns));
+    }
     if list.servers.is_empty() {
         return print_listing(|out| {
             stats::layout::line(
@@ -3864,7 +3973,7 @@ async fn agents_command(args: AgentsArgs) -> Result<i32, CliError> {
 async fn agents_list_command(args: ListArgs) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
     let paths = runtime::config_paths(&workspace_root)?;
-    let loaded = inventory::agents_list(&paths)?;
+    let (loaded, plan) = inventory::agent_inventory(&paths)?;
     if args.json {
         return print_json_listing(&loaded);
     }
@@ -3896,7 +4005,8 @@ async fn agents_list_command(args: ListArgs) -> Result<i32, CliError> {
         writeln!(out)?;
         stats::layout::line(out, width.unwrap_or(usize::MAX),
             "Built-ins: `build` (main chat), `explore` and `general` (subagent tool). `automatic` model = the selected chat model; custom agents live in `.opencode/agents/*.md` (project) and the global agents directory."
-        )
+        )?;
+        stats::layout::line(out, width.unwrap_or(usize::MAX), plan.guidance())
     })?;
     inventory::print_notices(&loaded.notices);
     Ok(EXIT_SUCCESS)
@@ -3975,7 +4085,7 @@ async fn login_command(args: LoginArgs) -> Result<i32, CliError> {
     if args.checks_environment() {
         return auth::login::check_environment(&args);
     }
-    let form = auth::login::Form::parse(&args.answer)?;
+    let form = auth::login::Form::parse(&args)?;
     if form.is_some() && args.profile.is_some() {
         return Err(CliError::Message(
             "Choose either --profile or --answer.".into(),
@@ -4076,32 +4186,36 @@ async fn auth_set(
     }
 
     if let Some(name) = profile {
-        auth_store.validate_profile(provider, name)?;
+        preview.validate_login_profile(&auth, &auth_store, provider, name)?;
     }
     let expected = auth.providers.get(provider).map(|entry| entry.revision());
+    let reviewed_catalog =
+        || auth::reviewed_catalog(&paths, &catalog, requested, provider, auth::Target::Login);
+    let reviewed_account = || {
+        reviewed_catalog()?;
+        let fresh = auth_store.load()?;
+        if fresh.providers.get(provider).map(|entry| entry.revision()) != expected {
+            return Err(CliError::Message(
+                "The saved provider profile changed. Review it again.".into(),
+            ));
+        }
+        Ok(fresh)
+    };
     let reviewed = form
-        .map(|answers| answers.profile(&auth_store, &auth, provider, &preview))
+        .map(|answers| answers.profile(&auth_store, &auth, provider, &preview, reviewed_account))
         .transpose()?;
     let profile = reviewed.as_deref().or(profile);
     let name = login_label(provider);
     let receipt_path = preview.path_label(&auth, &auth_store);
     let overridden =
         interactive && io::stderr().is_terminal() && preview.active(&catalog, provider);
-    drop(preview);
     if requested.is_none() || reviewed.is_some() {
-        auth::reviewed_catalog(&paths, &catalog, requested, provider, auth::Target::Login)?;
-        if auth_store
-            .load()?
-            .providers
-            .get(provider)
-            .map(|entry| entry.revision())
-            != expected
-        {
-            return Err(CliError::Message(
-                "The saved provider profile changed. Review it again.".into(),
-            ));
+        let fresh = reviewed_account()?;
+        if let Some(label) = profile {
+            preview.validate_login_profile(&fresh, &auth_store, provider, label)?;
         }
     }
+    drop(preview);
     drop(auth);
     let raw = if interactive {
         // Present the notice with the prompt, after disabling echo.
@@ -4131,17 +4245,16 @@ async fn auth_set(
         )));
     }
 
-    if reviewed
-        .as_deref()
-        .is_some_and(|profile| profile.contains(key))
-    {
+    if profile.is_some_and(|label| label.contains(key)) {
         return Err(CliError::Message(
             "Choose a profile name that does not contain the key.".into(),
         ));
     }
-    auth::reviewed_catalog(&paths, &catalog, requested, provider, auth::Target::Login)?;
+    reviewed_catalog()?;
     if let Some(profile) = profile {
-        auth_store.save_profile_if_current(provider, profile, key, expected.as_ref())?;
+        auth_store
+            .save_profile_if_current(provider, profile, key, expected.as_ref())
+            .map_err(auth::profile_error)?;
     } else {
         auth_store.save_api_key_if_current(provider, key, expected.as_ref())?;
     }

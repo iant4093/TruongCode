@@ -1071,6 +1071,257 @@ async fn answer_action(host: &mut Host, key: KeyEvent, id: Uuid) -> Option<Strin
 }
 
 #[tokio::test]
+async fn side_answer_source_requires_a_fresh_review_of_unpainted_markdown_before_copy() {
+    let text = "Read **this**\n```rust HIDDEN_FENCE_DETAILS\nlet value = 42;\n```";
+    let provider = MockAnthropic::start_scripted(vec![text_sse(text)]).await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    submit_draft(&mut host, "/btw explain").await;
+    draw(&mut host);
+    approve(&mut host).await;
+    reply(&mut host).await;
+    let copy = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+    let toggle = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+    let rendered = draw(&mut host);
+    assert!(rendered.contains("Read this") && !rendered.contains("HIDDEN_FENCE_DETAILS"));
+    let ticket = answer_ticket(&mut host, copy).unwrap();
+    assert!(answer_action(&mut host, copy, ticket).await.is_none());
+    assert!(rendered.contains("S Source") && !rendered.contains("C Copy"));
+    assert!(host.awaiting_confirmation_frame());
+    assert!(answer_ticket(&mut host, copy).is_none());
+    assert!(answer_action(&mut host, copy, ticket).await.is_none());
+    let source = draw(&mut host);
+    for label in [
+        "Answer source",
+        "**this**",
+        "HIDDEN_FENCE_DETAILS",
+        "S Markdown",
+        "C Copy",
+    ] {
+        assert!(source.contains(label), "{label}");
+    }
+    let mut repeat = copy;
+    repeat.kind = KeyEventKind::Repeat;
+    assert!(answer_ticket(&mut host, repeat).is_none());
+    let ticket = answer_ticket(&mut host, copy).unwrap();
+    assert_eq!(
+        answer_action(&mut host, copy, ticket).await.as_deref(),
+        Some(text)
+    );
+    assert!(answer_action(&mut host, copy, ticket).await.is_none());
+    let ticket = answer_ticket(&mut host, toggle).unwrap();
+    assert!(answer_action(&mut host, toggle, ticket).await.is_none());
+    assert!(answer_ticket(&mut host, copy).is_none());
+    let rendered = draw(&mut host);
+    assert!(rendered.contains("S Source") && !rendered.contains("HIDDEN_FENCE_DETAILS"));
+    assert!(!rendered.contains("Copied."));
+    let ticket = answer_ticket(&mut host, toggle).unwrap();
+    assert!(answer_action(&mut host, toggle, ticket).await.is_none());
+    assert!(draw(&mut host).contains("HIDDEN_FENCE_DETAILS"));
+    let retry = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
+    let ticket = answer_ticket(&mut host, retry).unwrap();
+    assert!(answer_action(&mut host, retry, ticket).await.is_none());
+    let editor = draw(&mut host);
+    assert!(editor.contains("explain") && !editor.contains("HIDDEN_FENCE_DETAILS"));
+    assert_eq!(sent(&host), 0);
+    assert_eq!(provider.turn_requests().len(), 1);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn side_answer_source_checks_raw_and_projected_answer_with_original_and_latest_guard() {
+    let raw = "Hidden fragment tui-**test**-key";
+    let provider = MockAnthropic::start_scripted(vec![text_sse(raw), text_sse(raw)]).await;
+    for rotate in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        submit_draft(&mut host, "/btw explain").await;
+        draw(&mut host);
+        approve(&mut host).await;
+        if rotate {
+            f.paths
+                .auth_store()
+                .save_api_key("anthropic", "replacement-token")
+                .unwrap();
+        }
+        reply(&mut host).await;
+        let rendered = draw(&mut host);
+        assert!(rendered.contains("unavailable"));
+        for text in [
+            "Hidden fragment",
+            "tui-test-key",
+            "**test**",
+            "S Source",
+            "C Copy",
+        ] {
+            assert!(!rendered.contains(text));
+        }
+        for ch in ['s', 'c'] {
+            let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+            assert!(answer_ticket(&mut host, key).is_none());
+        }
+        assert_eq!(sent(&host), 0);
+    }
+    assert_eq!(provider.turn_requests().len(), 2);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn side_answer_source_needs_contiguous_pages_after_scroll_toggle_or_resize() {
+    let text = format!("**Heading**\n{}\nLast line", "界 token ".repeat(260));
+    let provider = MockAnthropic::start_scripted(vec![text_sse(&text)]).await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    submit_draft(&mut host, "/btw details").await;
+    draw(&mut host);
+    approve(&mut host).await;
+    reply(&mut host).await;
+    let copy = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+    let toggle = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+    let paint = |host: &mut Host| fork_picker::draw(host, 64, 16);
+    let read_pages = async |host: &mut Host| {
+        host_key_plain(host, KeyCode::Home).await;
+        for _ in 0..32 {
+            if paint(host).contains("C Copy") {
+                return;
+            }
+            host_key_plain(host, KeyCode::PageDown).await;
+        }
+        panic!("full source did not become copyable");
+    };
+    assert!(paint(&mut host).contains("S Source"));
+    let ticket = answer_ticket(&mut host, toggle).unwrap();
+    assert!(answer_action(&mut host, toggle, ticket).await.is_none());
+    assert!(paint(&mut host).contains("read before copying"));
+    assert!(answer_ticket(&mut host, copy).is_none());
+    host_key_plain(&mut host, KeyCode::End).await;
+    let bottom = paint(&mut host);
+    assert!(bottom.contains("Home") && bottom.contains("Last line"));
+    assert!(answer_ticket(&mut host, copy).is_none());
+    read_pages(&mut host).await;
+    let ticket = answer_ticket(&mut host, copy).unwrap();
+    host.handle_terminal_event(Event::Resize(72, 14)).await;
+    assert!(answer_action(&mut host, copy, ticket).await.is_none());
+    assert!(fork_picker::draw(&mut host, 72, 14).contains("read before copying"));
+    assert!(answer_ticket(&mut host, copy).is_none());
+    read_pages(&mut host).await;
+    let ticket = answer_ticket(&mut host, toggle).unwrap();
+    assert!(answer_action(&mut host, toggle, ticket).await.is_none());
+    assert!(paint(&mut host).contains("S Source"));
+    let ticket = answer_ticket(&mut host, copy).unwrap();
+    assert!(answer_action(&mut host, copy, ticket).await.is_none());
+    assert!(!paint(&mut host).contains("C Copy"));
+    read_pages(&mut host).await;
+    let ticket = answer_ticket(&mut host, copy).unwrap();
+    assert_eq!(
+        answer_action(&mut host, copy, ticket).await.as_deref(),
+        Some(text.as_str())
+    );
+    assert_eq!(provider.turn_requests().len(), 1);
+    assert_eq!(sent(&host), 0);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn side_answer_source_revalidates_before_reveal_and_before_copy() {
+    let answer = "A **private** note\n```txt PRIVATE_META\ntext\n```";
+    let provider = MockAnthropic::start_scripted((0..4).map(|_| text_sse(answer)).collect()).await;
+    for case in ["key", "policy", "owner", "copy"] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        submit_draft(&mut host, "/btw review").await;
+        draw(&mut host);
+        approve(&mut host).await;
+        reply(&mut host).await;
+        let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+        assert!(draw(&mut host).contains("S Source"));
+        if case == "copy" {
+            let id = answer_ticket(&mut host, key).unwrap();
+            assert!(answer_action(&mut host, key, id).await.is_none());
+            assert!(draw(&mut host).contains("PRIVATE_META"));
+        }
+        let id = answer_ticket(&mut host, key).unwrap();
+        match case {
+            "key" => f
+                .paths
+                .auth_store()
+                .save_api_key("anthropic", "PRIVATE_META")
+                .unwrap(),
+            "copy" => f
+                .paths
+                .auth_store()
+                .save_api_key("anthropic", "A private note")
+                .unwrap(),
+            "policy" => f.write_global_config("[permissions]\nsubagent=\"deny\"\n"),
+            _ => host.state.session_id = Some(Uuid::new_v4()),
+        }
+        assert!(answer_action(&mut host, key, id).await.is_none());
+        let closed = draw(&mut host);
+        assert!(!closed.contains("PRIVATE_META") && !closed.contains("A private note"));
+        assert_eq!(sent(&host), 0);
+    }
+    assert_eq!(provider.turn_requests().len(), 4);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn side_answer_source_distinguishes_literal_backslashes_and_tabs_before_copy() {
+    let text = "field\tpair\\tend\n λ\t文";
+    let provider = MockAnthropic::start_scripted(vec![text_sse(text)]).await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    submit_draft(&mut host, "/btw tabs").await;
+    draw(&mut host);
+    approve(&mut host).await;
+    reply(&mut host).await;
+    let copy = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+    assert!(draw(&mut host).contains("S Source"));
+    let ticket = answer_ticket(&mut host, copy).unwrap();
+    assert!(answer_action(&mut host, copy, ticket).await.is_none());
+    let source = draw(&mut host);
+    assert!(source.contains("tabs and backslashes escaped"));
+    assert!(source.contains(r"field\tpair\\tend"));
+    assert!(source.contains(r"λ\t文"));
+    let ticket = answer_ticket(&mut host, copy).unwrap();
+    assert_eq!(
+        answer_action(&mut host, copy, ticket).await.as_deref(),
+        Some(text)
+    );
+    assert_eq!(provider.turn_requests().len(), 1);
+    assert_eq!(sent(&host), 0);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn side_answer_source_keeps_significant_plain_indentation_and_empty_rows_on_direct_copy() {
+    let text = "First row\n\n\n    nested row\n      deeper row\nLast row";
+    let provider = MockAnthropic::start_scripted(vec![text_sse(text)]).await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    submit_draft(&mut host, "/btw plain").await;
+    draw(&mut host);
+    approve(&mut host).await;
+    reply(&mut host).await;
+    let view = draw(&mut host);
+    let offset = |word| view.split_once(word).unwrap().0.chars().count();
+    assert_eq!(offset("nested row") - offset("First row"), 3 * 102 + 4);
+    assert_eq!(offset("deeper row") - offset("First row"), 4 * 102 + 6);
+    assert_eq!(offset("Last row") - offset("First row"), 5 * 102);
+    assert!(view.contains("C Copy") && !view.contains("S Source"));
+    let toggle = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+    assert!(answer_ticket(&mut host, toggle).is_none());
+    let copy = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+    let id = answer_ticket(&mut host, copy).unwrap();
+    assert_eq!(
+        answer_action(&mut host, copy, id).await.as_deref(),
+        Some(text)
+    );
+    assert_eq!(provider.turn_requests().len(), 1);
+    assert_eq!(sent(&host), 0);
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn side_answer_copy_is_single_use_and_retry_requires_a_new_paid_review() {
     let provider =
         MockAnthropic::start_scripted(vec![text_sse("A private answer"), text_sse("Second")]).await;

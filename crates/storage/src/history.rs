@@ -793,6 +793,18 @@ pub struct RewindReview {
 }
 
 impl RewindReview {
+    /// True only when applying this review would discard the selected
+    /// message alone, without touching any other row or snapshot (even
+    /// an unlinked snapshot or one with an empty file list). Use with
+    /// [`SqliteRepository::review_prompt_rewind`] to recover a saved prompt.
+    pub fn removes_only_message(&self, id: Uuid) -> bool {
+        self.message == id
+            && self.plan.removed_message_ids == [id]
+            && self.plan.removed_snapshots.is_empty()
+            && self.plan.restore_snapshot.is_none()
+            && self.records.is_empty()
+    }
+
     /// Check policy on *every* recorded spelling before resolving any
     /// snapshot path or displaying a filename. Excludes unlinked records.
     pub fn recorded_paths(&self) -> impl Iterator<Item = &str> {
@@ -1848,6 +1860,58 @@ mod tests {
         drop(connection);
         assert_eq!(repo.load_messages(other.id).expect("other load").len(), 0);
         assert!(repo.get_snapshot(other_snapshot.id).expect("get").is_some());
+    }
+
+    #[test]
+    fn isolated_prompt_excludes_extra_messages_and_even_empty_or_unlinked_snapshots() {
+        for case in ["answer", "linked", "unlinked"] {
+            let repo = SqliteRepository::open_in_memory().unwrap();
+            let session = new_session(&repo, "Interrupt");
+            let rows = seed_two_turns(&repo, session.id);
+            let prompt = message(
+                session.id,
+                Role::User,
+                vec![text("resume")],
+                rows[4].created_at + 1,
+            );
+            repo.append_message(&prompt).unwrap();
+            repo.insert_snapshot(&snapshot(session.id, rows[4].id, &["prior.txt"], 100))
+                .unwrap();
+            let read = || {
+                let owner = repo.get_session(session.id).unwrap().unwrap();
+                let saved = repo.load_messages(session.id).unwrap();
+                let mut window = RewindWindow::default();
+                window.include(&saved);
+                let (review, prefix) = repo
+                    .review_prompt_rewind(&owner, prompt.id, "resume", &window)
+                    .unwrap();
+                assert_eq!(prefix, rows);
+                review
+            };
+            let review = read();
+            assert!(review.removes_only_message(prompt.id));
+            assert!(!review.removes_only_message(rows[4].id));
+            if case == "answer" {
+                repo.append_message(&message(
+                    session.id,
+                    Role::Assistant,
+                    vec![text("ok")],
+                    prompt.created_at + 1,
+                ))
+                .unwrap();
+            } else {
+                let target = if case == "linked" {
+                    prompt.id
+                } else {
+                    Uuid::new_v4()
+                };
+                repo.insert_snapshot(&snapshot(session.id, target, &[], 101))
+                    .unwrap();
+            }
+            let changed = read();
+            assert!(changed.recorded_paths().next().is_none());
+            assert!(!changed.removes_only_message(prompt.id), "{case}");
+        }
     }
 
     #[test]

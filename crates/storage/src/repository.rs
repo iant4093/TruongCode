@@ -46,6 +46,7 @@ mod chat_window;
 mod diagnostics;
 pub(crate) use chat_window::revision::{current as current_revision, review as pin_revision};
 mod export_pick;
+pub use export_pick::{ExportCandidates, ExportReader};
 mod export_shape;
 mod goals;
 mod import;

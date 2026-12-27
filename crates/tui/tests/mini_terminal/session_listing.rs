@@ -2,6 +2,103 @@
 use super::*;
 
 #[test]
+fn narrow_worktree_lists_keep_linked_paths_and_states_without_implicit_logs() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let project = &paths.workspace_root;
+    fs::write(
+        project.join("opencode.toml"),
+        "[worktree]\nstartup='echo unsafe > ran-startup'\n",
+    )
+    .unwrap();
+    fs::write(project.join("greeting.txt"), "PRIVATE_WORKTREE_BODY").unwrap();
+    review_repository(root.path());
+    // Use a combining sequence that Git cannot precompose on macOS.
+    let suffix = "界q\u{301}".repeat(12);
+    let linked = project.with_file_name(format!("review · {suffix}\u{202e}end"));
+    let git = Command::new("git")
+        .current_dir(project)
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--lock",
+            "--detach",
+            "-q",
+        ])
+        .arg(&linked)
+        .arg("HEAD")
+        .output()
+        .unwrap();
+    assert!(
+        git.status.success(),
+        "{}",
+        String::from_utf8_lossy(&git.stderr)
+    );
+    let list = ["worktree", "list"];
+    let json = ["worktree", "list", "--json"];
+    let command = |args: &[&str]| {
+        let mut cmd = export_command(root.path(), project, args);
+        cmd.env_remove("PICKER_TEST_API_KEY")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd
+    };
+    let terminal = |args: &[&str], width| {
+        let mut pty = Pty::listing(command(args), width, false);
+        wait_for_export_exit(&mut pty, 0);
+        let text = String::from_utf8(pty.bytes.clone()).unwrap();
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "unexpected control from {args:?} at {width} columns: {:?}",
+            text.char_indices()
+                .find(|(_, c)| c.is_control() && *c != '\n')
+        );
+        assert!(!text.contains("PRIVATE_WORKTREE_BODY"));
+        text
+    };
+    let wide = terminal(&list, 512);
+    assert_eq!(wide.as_bytes(), command(&list).output().unwrap().stdout);
+    assert_eq!(wide.lines().count(), 3);
+    assert!(!wide.contains('\u{202e}'));
+    assert!(wide.contains(&format!("review · {suffix} end")), "{wide:?}");
+    let encoded = terminal(&json, 14);
+    assert_eq!(encoded.as_bytes(), command(&json).output().unwrap().stdout);
+    let data: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+    let row = &data["worktrees"][1];
+    assert_eq!(row["path"], normalize_path(&linked));
+    assert_eq!(row["locked"], true);
+    assert_eq!(row["detached"], true);
+    for width in [0, 14, 18, 36, 60, 80] {
+        let text = terminal(&list, width);
+        assert!(!text.contains('\u{202e}'));
+        let columns = if width == 0 { 80 } else { usize::from(width) };
+        for row in text.lines() {
+            assert!(
+                ratatui::text::Span::raw(row).width() <= columns,
+                "{width}: {row:?}"
+            );
+            assert!(!row.trim_start().starts_with('\u{301}'));
+        }
+        let (main, other) = text.split_once("\n\n").unwrap();
+        let compact = |value: &str| value.split_whitespace().collect::<String>();
+        let main = compact(main);
+        assert!(main.contains("STATEcurrent,main") && main.contains("BRANCHmain"));
+        assert!(main.contains(&format!("DIRECTORY{}", compact(&normalize_path(project)))));
+        let other = compact(other);
+        assert!(other.contains("STATElocked") && other.contains("BRANCH(detached)"));
+        let path = compact(&normalize_path(&linked).replace('\u{202e}', " "));
+        assert!(other.contains(&format!("DIRECTORY{path}")));
+    }
+    assert!(!root.path().join("state").exists() && !root.path().join("data").exists());
+    assert!(!project.join("ran-startup").exists() && !linked.join("ran-startup").exists());
+}
+
+#[test]
 fn narrow_catalog_lists_preserve_full_routes_prices_and_descriptions_only_wrapping_human_rows() {
     let root = tempfile::tempdir().unwrap();
     let paths = export_workspace(root.path());
@@ -61,12 +158,15 @@ output_cost_per_mtok = 0.0
         cmd
     };
     let terminal = |args: &[&str], width| {
-        let mut pty = Pty::attach_at_width(command(args), false, width);
+        let mut pty = Pty::listing(command(args), width, false);
         wait_for_export_exit(&mut pty, 0);
-        let text = String::from_utf8(pty.bytes.clone())
-            .unwrap()
-            .replace("\r\n", "\n");
-        assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
+        let text = String::from_utf8(pty.bytes.clone()).unwrap();
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "unexpected control from {args:?} at {width} columns: {:?}",
+            text.char_indices()
+                .find(|(_, c)| c.is_control() && *c != '\n')
+        );
         assert!(!text.contains(KEY));
         text
     };
@@ -263,12 +363,13 @@ fn direct_table(root: &Path, project: &Path, args: &[&str], mode: &str) -> Strin
         }
         _ => panic!("unknown terminal mode"),
     }
-    let mut term = Pty::attach_input(cmd, false, geometry(30, 120), mode == "pipe-in");
+    let mut term = Pty::listing(cmd, 120, mode == "pipe-in");
     drop(term.child.stdin.take());
     wait_for_export_exit(&mut term, 0);
     let text = std::str::from_utf8(&term.bytes).unwrap();
     assert!(!text.contains('\x1b'));
-    text.replace("\r\n", "\n")
+    assert!(!text.contains('\r'));
+    text.to_owned()
 }
 
 #[test]
@@ -486,4 +587,53 @@ fn terminal_search_checks_source_fields_before_either_preview_edge_or_scan_limit
     }
     assert_eq!(repo.list_sessions().unwrap(), before);
     assert!(!root.path().join("state").exists());
+}
+
+#[test]
+fn session_id_pipes_never_enter_a_pager_or_display_private_match_previews() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let repo = SqliteRepository::open(database_path(&paths)).unwrap();
+    let id = repo
+        .create_session(
+            &NewSession::new(normalize_path(&paths.workspace_root), KEY)
+                .with_title("PRIVATE_MATCH"),
+        )
+        .unwrap()
+        .id;
+    for prefix in [&["session", "list"][..], &["sessions"]] {
+        for flags in [&[][..], &["--search", "PRIVATE_MATCH"]] {
+            let command = export_command(
+                root.path(),
+                &paths.workspace_root,
+                &[prefix, &["--ids"], flags].concat(),
+            );
+            let mut term = Pty::listing(command, 120, false);
+            wait_for_export_exit(&mut term, 0);
+            assert_eq!(term.bytes, format!("{id}\n").as_bytes());
+        }
+    }
+}
+
+#[test]
+fn listing_pty_preserves_literal_controls_and_boundary_newlines_verbatim() {
+    // A shell may acquire the slave as its controlling terminal, which
+    // revokes the parent's descriptor on exit on macOS. Run each utility
+    // directly so the parent can still check the terminal attributes.
+    for stream in ["1", "2"] {
+        let mut check = Command::new("test");
+        check
+            .env_clear()
+            .env("PATH", "/bin:/usr/bin")
+            .args(["-t", stream]);
+        wait_for_export_exit(&mut Pty::listing(check, 14, false), 0);
+    }
+    let mut cmd = Command::new("printf");
+    let exact = format!("{}\n{}\r\nend\r\t\n", "a".repeat(1023), "b".repeat(1023));
+    cmd.env_clear()
+        .env("PATH", "/bin:/usr/bin")
+        .args(["%s", &exact]);
+    let mut term = Pty::listing(cmd, 14, false);
+    wait_for_export_exit(&mut term, 0);
+    assert_eq!(term.bytes, exact.as_bytes());
 }

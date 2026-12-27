@@ -53,6 +53,7 @@ import {
   type SessionMenuOptions,
 } from '../lib/sessionActions';
 import { sessionTitle } from '../lib/sessions';
+import { guardStopKey } from '../lib/sessionStop';
 import { sessionMeta } from '../lib/view';
 
 export const SESSION_MENU_ID = 'session-actions-menu';
@@ -383,6 +384,7 @@ export function SessionMenu({
                 }`}
                 title={item.hint ?? item.description}
                 data-session-action={item.id}
+                onKeyDown={item.id === 'stop' ? guardStopKey : undefined}
                 disabled={item.disabled === true}
                 aria-disabled={item.disabled === true ? 'true' : undefined}
                 tabIndex={-1}

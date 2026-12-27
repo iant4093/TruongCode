@@ -104,6 +104,7 @@ import {
 } from '../lib/recordings';
 import { composerKey, composerKeyHints, defaultComposerKeys, type DirectSubmit, type QueueIntent } from '../lib/composerKeys';
 import { matchesFixedStopTurn, resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
+import { guardStopKey } from '../lib/sessionStop';
 import { pickerAliases, pickerFieldStep } from '../lib/pickerNavigation';
 import { optionInView, visibleOptionAtEdge } from '../lib/optionVisibility';
 import { AttachmentHistory, type MediaSelection } from '../lib/attachmentHistory';
@@ -3913,6 +3914,7 @@ function ComposerImpl({
                 <button
                   type="button"
                   className="button button-danger-quiet composer-stop"
+                  onKeyDown={guardStopKey}
                   onClick={onCancel}
                   disabled={cancelling}
                   aria-label={cancelling ? 'Stopping…' : 'Stop'}

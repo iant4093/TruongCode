@@ -1139,6 +1139,38 @@ async fn login_with_browser(env: &TestEnv, timeout_secs: u64) -> (ExitStatus, St
     running.finish(Duration::from_secs(20)).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_short_list_distinguishes_oauth_challenge_from_plain_http_failure() {
+    let env = TestEnv::new();
+    let mock = MockServer::start().await;
+    let endpoint = env.write_oauth_config(&mock.base);
+    let config = env.config_home.join("opencode-rs/config.toml");
+    let original = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!(
+        "{original}\n[mcp.servers.plain]\ntransport='streamable_http'\nurl='{endpoint}'\noauth=false\n"
+    )).unwrap();
+    let short = env.run_cli(&["mcp", "list", "--short"]).await;
+    assert!(short.status.success() && short.stderr.is_empty());
+    assert_eq!(
+        short.stdout,
+        "✗ plain      failed\n⚠ protected  needs authentication\n".as_bytes()
+    );
+    let raw = env.run_cli(&["mcp", "list", "--json"]).await;
+    assert!(raw.status.success());
+    let report: Value = serde_json::from_slice(&raw.stdout).unwrap();
+    let rows = &report["servers"];
+    assert_eq!(rows[0]["status"], "failed");
+    assert_eq!(rows[0]["auth"]["state"], "none");
+    assert_eq!(rows[1]["status"], "failed");
+    assert_eq!(rows[1]["auth"]["state"], "needs_auth");
+    assert!(!env.auth_store_path().exists());
+    mock.with(|state| {
+        assert!(state.registration_requests.is_empty());
+        assert!(state.authorize_queries.is_empty());
+        assert!(state.token_forms.is_empty());
+    });
+}
+
 // ---------------------------------------------------------------------------
 // 1. Full `mcp auth --no-browser` flow + `mcp list` + `mcp logout` revocation
 // ---------------------------------------------------------------------------

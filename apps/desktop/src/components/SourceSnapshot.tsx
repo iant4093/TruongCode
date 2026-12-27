@@ -4,7 +4,8 @@ import { requestedSnapshotLine, snapshotLine, snapshotLineCount, type FileSnapsh
 import { matchesFixedFindNext, matchesFixedFindPrevious, type EffectiveKeymap } from '../lib/keymap';
 import { windowVisible } from '../lib/visibility';
 import { getContextMenuRequest } from './ContextMenu';
-import { FileSource } from './FileSource';
+import { FileSource, keepSourceSelection } from './FileSource';
+import { fileWrapLabel } from '../lib/fileWrap';
 import { DockFileTabs, type DockFiles } from './DockFileTabs';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
 import type { OutlineJump } from './FileOutline';
@@ -20,6 +21,8 @@ export interface SnapshotProps {
   files?: DockFiles;
   belowReview?: boolean;
   snapshot: FileSnapshot;
+  wrapLines: boolean;
+  onWrapLinesChange: (enabled: boolean) => void;
   keymap: EffectiveKeymap;
   findRef: RefObject<SnapshotFindHandle | null>;
   active: () => boolean;
@@ -29,9 +32,9 @@ export interface SnapshotProps {
 
 /** Inert text only. The tree and the live viewer (including its stat poll,
  * definition shortcuts and quote actions) are both unmounted while reading. */
-export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showTree, reopen, belowReview }: SnapshotProps) {
+export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showTree, reopen, belowReview,
+  wrapLines: wrap, onWrapLinesChange }: SnapshotProps) {
   const panel = useRef<HTMLElement>(null);
-  const [wrap, setWrap] = useState(true);
   const [line, setLine] = useState<string | null>(null);
   const [jump, setJump] = useState<OutlineJump>();
   const number = useRef<HTMLInputElement>(null);
@@ -130,7 +133,9 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
           setLine(String(visible));
         }}><Hash size={15} aria-hidden="true" /></button>
       <button type="button" className="icon-button" aria-label="Wrap snapshot lines" aria-pressed={wrap}
-        title={wrap ? 'Stop wrapping lines' : 'Wrap lines'} onClick={() => { if (current()) setWrap(!wrap); }}>
+        aria-description={fileWrapLabel(snapshot.file.path)} onMouseDown={keepSourceSelection}
+        title={fileWrapLabel(snapshot.file.path, wrap)}
+        onClick={() => { if (current()) onWrapLinesChange(!wrap); }}>
         <WrapText size={15} aria-hidden="true" />
       </button>
       <button type="button" className="icon-button" aria-label="Open current file" title="Open current file in the viewer"

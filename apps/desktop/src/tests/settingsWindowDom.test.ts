@@ -189,6 +189,23 @@ it('renders the requested page, follows native retargeting and handles roving fo
   expect(host.action).not.toHaveBeenCalled();
 });
 
+it('requests and acknowledges prose and file wraps independently from the detached timeline', async () => {
+  await mount();
+  const code = label('Wrap file lines');
+  const prose = label('Wrap prose lines');
+  expect(one(code).getAttribute('aria-checked')).toBe('false');
+  expect(one(prose).getAttribute('aria-checked')).toBe('true');
+  await click(prose);
+  expect(host.action).toHaveBeenLastCalledWith({ type: 'change', patch: { wrapProseLines: false } });
+  await update(updates(null, { wrapProseLines: false }));
+  await click(code);
+  expect(host.action).toHaveBeenLastCalledWith({ type: 'change', patch: { wrapFileLines: true } });
+  await update(updates(null, { wrapFileLines: true, wrapProseLines: false }));
+  expect(one(code).getAttribute('aria-checked')).toBe('true');
+  expect(one(prose).getAttribute('aria-checked')).toBe('false');
+  expect(one(label('Wrap code blocks')).getAttribute('aria-checked')).toBe('false');
+});
+
 it('acknowledges saved values in order without writing storage or borrowing other preferences', async () => {
   await mount();
   expect(one(label('Collapse long messages')).getAttribute('aria-checked')).toBe('true');

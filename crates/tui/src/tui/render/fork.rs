@@ -2,7 +2,10 @@ use super::{
     centered_rect, modal_block, render_text_block, tail_display, truncate_display, visible_window,
     Clear, Frame, Line, Modifier, Paragraph, Rect, Style, Text, Theme,
 };
-use crate::tui::fork_picker::{Picker, Preview};
+use crate::tui::{
+    find::timeline::Page,
+    fork_picker::{Picker, Preview},
+};
 
 fn layout(area: Rect) -> (Rect, usize) {
     let rect = centered_rect(
@@ -45,11 +48,39 @@ fn preview_lines(preview: &Preview, width: usize, theme: &Theme) -> Vec<Line<'st
     rows
 }
 
+fn undo_rows(
+    menu: &Picker,
+    width: usize,
+    size: usize,
+    theme: &Theme,
+) -> Option<(Vec<Line<'static>>, Page)> {
+    let mut page = menu.undo.clone()?;
+    page.top = menu.offset;
+    super::timeline::prompt_page(&menu.preview.as_ref()?.text, width, size, &page, theme)
+}
+
 pub(super) fn prepare(area: Rect, menu: &mut Picker, unobscured: bool) {
     let (rect, page) = layout(area);
     menu.visible = unobscured && page >= 3;
     menu.armed = None;
     menu.page = page.max(1);
+    if menu.undo.is_some() {
+        let width = usize::from(rect.width.saturating_sub(2));
+        if let Some((_, receipt)) = menu
+            .visible
+            .then(|| undo_rows(menu, width, page, &Theme::default()))
+            .flatten()
+        {
+            menu.height = receipt.total;
+            menu.offset = receipt.top;
+            menu.undo = Some(receipt);
+        } else {
+            menu.visible = false;
+            menu.undo = Some(Page::default());
+            menu.offset = 0;
+        }
+        return;
+    }
     if let Some(preview) = &menu.preview {
         if menu.visible {
             menu.height = preview_lines(
@@ -66,6 +97,7 @@ pub(super) fn prepare(area: Rect, menu: &mut Picker, unobscured: bool) {
 pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) {
     let (rect, page) = layout(area);
     let title = match &menu.preview {
+        Some(p) if menu.undo.is_some() => format!("Move prompt #{} to this draft?", p.number),
         Some(p) if p.before.is_none() => "Fork full session?".to_owned(),
         Some(p) => format!("Fork before prompt #{}?", p.number),
         None => format!(
@@ -95,7 +127,39 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
         .fg(theme.accent_soft)
         .add_modifier(Modifier::BOLD);
     let mut rows = Vec::new();
-    if let Some(preview) = &menu.preview {
+    if menu.undo.is_some() {
+        let Some((body, receipt)) = undo_rows(menu, width, page, theme) else {
+            frame.render_widget(Paragraph::new("Enlarge to review. Esc cancels."), inner);
+            return;
+        };
+        rows.push(Line::styled(
+            "Remove from this chat. Files stay unchanged.",
+            accent,
+        ));
+        rows.push(Line::styled(
+            "Use /redo turn before sending new work.",
+            theme.muted_style(),
+        ));
+        rows.extend(body.into_iter().skip(receipt.top).take(page));
+        rows.resize(page + 3, Line::default());
+        let ready = menu.visible && receipt.complete();
+        let status = if ready {
+            "One saved prompt. Nothing will be sent.".to_owned()
+        } else if receipt.top > receipt.seen {
+            "Skipped rows. Home to review from the start.".to_owned()
+        } else {
+            format!("Read all rows · {} of {}", receipt.seen, receipt.total)
+        };
+        rows.push(Line::styled(status, theme.muted_style()));
+        rows.push(Line::styled(
+            if ready {
+                "Ctrl+D move to draft   Backspace back   Esc"
+            } else {
+                "PgUp/Dn read   Backspace back   Esc cancel"
+            },
+            accent,
+        ));
+    } else if let Some(preview) = &menu.preview {
         let header = if preview.before.is_some() {
             let n = preview.files.len();
             format!(
@@ -120,7 +184,11 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
         };
         rows.push(Line::styled(hint, theme.muted_style()));
         rows.push(Line::styled(
-            "Ctrl+Y fork   Backspace back   Esc cancel",
+            if menu.interruption.is_some() {
+                "Ctrl+Y fork   Ctrl+U review undo   Esc cancel"
+            } else {
+                "Ctrl+Y fork   Backspace back   Esc cancel"
+            },
             accent,
         ));
     } else {

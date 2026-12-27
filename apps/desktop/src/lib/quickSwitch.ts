@@ -1,10 +1,33 @@
 import type { HomeSession } from '../contract';
 import { quickCandidates } from './homeQuick';
+import { normalizeSessionId } from './sessionMentions';
 import type { ReferenceInventory } from './sessionReference';
 import type { SearchTarget } from './search';
 
 export function quickMessageKey(target: SearchTarget): string {
   return `message:${target.sessionId}:${target.createdAt}:${target.messageId}`;
+}
+
+/** The archived list can include local rows outside the recent page.
+ * Mutating one without opening it needs its exact owner in that project's
+ * board or in the current verified overview. Never trust a search row alone. */
+export function quickArchiveOwner(row: HomeSession, inventory: ReferenceInventory): boolean {
+  const { board, source } = inventory;
+  if (!source || typeof row.title !== 'string' || !Number.isSafeInteger(row.updated_at) ||
+      quickScopeRows([row], inventory, true).length !== 1) return false;
+  const running = source.running_session_ids;
+  if (running !== undefined && !Array.isArray(running)) return false;
+  for (const value of running ?? []) {
+    const id = normalizeSessionId(value);
+    if (!id || id === row.id) return false;
+  }
+  const recent = source.sessions.filter(item => normalizeSessionId(item.id) === row.id);
+  const local = board.sessions.filter(item => normalizeSessionId(item.id) === row.id);
+  if (recent.length > 1 || local.length > 1 || recent.some(item => item.id !== row.id) ||
+      local.some(item => item.id !== row.id)) return false;
+  const target = row.workspace_path === board.workspacePath ? local[0] : recent[0];
+  return target?.id === row.id && target.created_at === row.created_at &&
+    target.title === row.title && target.updated_at === row.updated_at;
 }
 
 export const QUICK_SCOPES = ['quick', 'sessions', 'projects', 'commands', 'archived'] as const;

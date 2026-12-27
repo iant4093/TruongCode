@@ -167,6 +167,11 @@ impl Panel {
                     };
                     lines.push(Line::styled(label, style));
                 }
+                if self.sessions.is_empty() {
+                    lines.push(row("Enter / click   n New   Esc Hide", t.secondary));
+                    lines.push(row("Review the shell before starting.", t.muted));
+                    return Some(("Local terminals", lines));
+                }
                 lines.push(row("↑↓ Move   Enter / click   1–4 Focus", t.secondary));
                 let help = if self.can_add() {
                     "n New   x Close   Esc Hide   * Active"

@@ -79,6 +79,7 @@ fn shell_scripts_cover_nested_commands_and_visible_flags_without_setup() {
         }
         for (scope, flags) in [
             ("/mcp/add/", &["--skills"][..]),
+            ("/mcp/list/", &["--json", "--short"][..]),
             (
                 "/review/",
                 &["--source", "--base", "--ignore-whitespace"][..],
@@ -476,6 +477,8 @@ fn static_values_only_include_visible_clap_choices_on_every_shell() {
         for value in [
             "--format=opencode",
             "--format=text",
+            "--format=transcript",
+            "--ids",
             "--format=table",
             "table json opencode",
             "--format=table --format=json --format=opencode",
@@ -484,6 +487,7 @@ fn static_values_only_include_visible_clap_choices_on_every_shell() {
             "--discover=litellm",
             "--method=api-key",
             "--method=env",
+            "--method=profile",
             "--sort=relevance",
             "--completions=powershell",
             "--color=always",
@@ -494,6 +498,7 @@ fn static_values_only_include_visible_clap_choices_on_every_shell() {
         for hidden in [
             "--completions=pwsh",
             "--format=opencode-json",
+            "--format=opencode-text",
             "--sort=recent",
         ] {
             assert!(!script.contains(hidden), "{name} exposed {hidden}");
@@ -527,10 +532,12 @@ probe session list --format json --max-c
 probe run --mode plan --format op
 probe auth login openai --method e
 probe login --method=e
+probe auth login openai --method p
+probe login --method=p
 test ! -e bad
 "#;
     let expected = [
-        "[default json opencode text]",
+        "[default json opencode text transcript]",
         "[--format=opencode]",
         "[table json opencode]",
         "[default json]",
@@ -552,6 +559,8 @@ test ! -e bad
         "[opencode]",
         "[env]",
         "[--method=env]",
+        "[profile]",
+        "[--method=profile]",
     ];
     let bash = invoke(&["--completions", "bash"]);
     let setup = r#"
@@ -587,7 +596,7 @@ probe session list --format = table -- --sort re
         ),
         [
             "[opencode]",
-            "[default json opencode text]",
+            "[default json opencode text transcript]",
             "[auto always]",
             "[relevance]",
             "[]"
@@ -658,7 +667,7 @@ test ! -e bad
         assert_eq!(
             actual,
             [
-                "[default json opencode text ]",
+                "[default json opencode text transcript ]",
                 "[json ]",
                 "[--format=opencode ]",
                 "[--format=default --format=json ]",
@@ -671,7 +680,7 @@ test ! -e bad
                 "[]",
                 "[]",
                 "[]",
-                "[default json opencode text ]"
+                "[default json opencode text transcript ]"
             ],
             "{shell}"
         );

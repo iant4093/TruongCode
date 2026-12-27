@@ -134,6 +134,44 @@ impl Editor {
     }
 }
 
+impl Field<'_> {
+    fn browsable(&self) -> bool {
+        !self.choices.is_empty() && !self.switch() && !self.sensitive
+    }
+
+    fn choice_index(&self, value: &str) -> Option<usize> {
+        self.arg
+            .get_possible_values()
+            .into_iter()
+            .filter(|choice| !choice.is_hide_set())
+            .position(|choice| choice.matches(value, self.arg.is_ignore_case_set()))
+    }
+
+    fn initial_choice(&self) -> usize {
+        let value = self
+            .values
+            .get(self.selected)
+            .map(String::as_str)
+            .or_else(|| self.arg.get_default_values().first()?.to_str());
+        value.and_then(|v| self.choice_index(v)).unwrap_or_default()
+    }
+
+    fn save_choice(&mut self, index: usize) {
+        // Leave an existing alias untouched when the same row is confirmed.
+        if self
+            .values
+            .get(self.selected)
+            .and_then(|v| self.choice_index(v))
+            == Some(index)
+        {
+            return;
+        }
+        if let Some(value) = self.choices.get(index) {
+            self.set(self.selected, value.clone());
+        }
+    }
+}
+
 enum Step {
     Stay,
     Cancel,
@@ -148,6 +186,8 @@ struct Wizard<'a> {
     selected: usize,
     query: String,
     editor: Option<Editor>,
+    // A draft index, independent of the typed editor and the field value.
+    browsing: Option<usize>,
     approved: Option<Box<Cli>>,
     error: Option<String>,
     scroll: usize,
@@ -188,6 +228,7 @@ impl<'a> Wizard<'a> {
             selected: 0,
             query: String::new(),
             editor: None,
+            browsing: None,
             approved: None,
             error: None,
             scroll: 0,
@@ -240,7 +281,10 @@ impl<'a> Wizard<'a> {
     }
 
     fn back(&mut self) -> Step {
-        if self.editor.take().is_some() || self.approved.take().is_some() {
+        if self.browsing.take().is_some()
+            || self.editor.take().is_some()
+            || self.approved.take().is_some()
+        {
             return Step::Stay;
         }
         if !self.query.is_empty() {
@@ -264,7 +308,7 @@ impl<'a> Wizard<'a> {
             .iter()
             .flatten()
             .any(|field| match field.arg.get_long() {
-                Some("json" | "quiet") => !field.values.is_empty(),
+                Some("json" | "quiet" | "ids") => !field.values.is_empty(),
                 Some("format") => field
                     .values
                     .iter()
@@ -485,8 +529,32 @@ impl<'a> Wizard<'a> {
                     code => code,
                 };
             }
+            if let Some(index) = &mut self.browsing {
+                if let Some(field) = fields.get_mut(self.selected).filter(|f| f.browsable()) {
+                    if key.code == KeyCode::Enter {
+                        if !self.choice_clipped && key.modifiers.is_empty() {
+                            field.save_choice(*index);
+                            self.browsing = None;
+                        }
+                    } else {
+                        let before = *index;
+                        select_row(key, index, field.choices.len() - 1, self.page_size);
+                        // Don't accept a row which hasn't been drawn yet.
+                        self.choice_clipped |= *index != before;
+                    }
+                }
+                return Step::Stay;
+            }
             match key.code {
                 KeyCode::F(10) => self.review(),
+                KeyCode::Char(' ')
+                    if !self.choice_clipped
+                        && key.modifiers.is_empty()
+                        && fields.get(self.selected).is_some_and(Field::browsable) =>
+                {
+                    self.browsing = fields.get(self.selected).map(Field::initial_choice);
+                    self.choice_clipped = true;
+                }
                 KeyCode::Char('r' | 'R') if ctrl => self.review(),
                 KeyCode::Enter | KeyCode::Char(' ') if !self.choice_clipped => self.edit(false),
                 KeyCode::Char('+') if !self.choice_clipped => self.edit(true),

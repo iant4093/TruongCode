@@ -704,6 +704,12 @@ impl QuestionReceipt {
     }
 }
 
+#[derive(Default)]
+struct FilePresentation {
+    heading: Option<Box<diff::PatchHeading>>,
+    fold: bool,
+}
+
 /// One collapsible tool-call card.
 #[derive(Clone, PartialEq)]
 pub struct ToolCard {
@@ -929,7 +935,11 @@ impl ToolCard {
         receipt.label.as_deref()
     }
 
-    pub(super) fn patch_labels(&self, state: &AppState, entry: usize) -> Option<(&[String], &str)> {
+    pub(super) fn patch_labels(
+        &self,
+        state: &AppState,
+        entry: usize,
+    ) -> Option<(&[String], &str, Option<&str>)> {
         let heading = self.patch_heading.as_deref()?;
         if state.quiet_mini()
             || state.view.hide_tool_details
@@ -945,7 +955,7 @@ impl ToolCard {
         {
             return None;
         }
-        Some((&heading.paths, &heading.count))
+        Some((&heading.paths, &heading.count, heading.lines.as_deref()))
     }
 
     // A sample remains valid only if every preceding append was accepted
@@ -4452,7 +4462,9 @@ impl AppState {
                 else {
                     return;
                 };
-                let heading = self.checked_patch_heading(index, event, protect);
+                let presentation = self
+                    .checked_file_presentation(index, event, protect)
+                    .unwrap_or_default();
                 let process_status = exit_code.filter(|_| {
                     name == "bash" && !self.transcript[..index].iter().rev().any(|entry| {
                         matches!(entry, TranscriptEntry::Tool(earlier)
@@ -4506,7 +4518,11 @@ impl AppState {
                             diff.as_deref(),
                             duration,
                         );
-                        card.patch_heading = heading;
+                        card.patch_heading = presentation.heading;
+                        if presentation.fold && self.paired_outputs.get(&index) == Some(message_id)
+                        {
+                            card.expanded = false;
+                        }
                         if let Some(code) = process_status
                             .filter(|_| self.paired_outputs.get(&index) == Some(message_id))
                         {
@@ -4986,14 +5002,18 @@ impl AppState {
             })
     }
 
-    // Live file headings are more restrictive than legacy output pairing.
-    fn checked_patch_heading(
+    // Both the patch label and the initial fold need a stronger receipt
+    // than legacy output pairing. Keep the original diff for inspection.
+    fn checked_file_presentation(
         &self,
         index: usize,
         event: &AgentEvent,
         protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
-    ) -> Option<Box<diff::PatchHeading>> {
+    ) -> Option<FilePresentation> {
         let AgentEvent::ToolCallCompleted {
+            session_id,
+            images,
+            exit_code,
             name,
             message_id,
             call_id,
@@ -5006,7 +5026,7 @@ impl AppState {
         else {
             return None;
         };
-        if name != "apply_patch"
+        if !matches!(name.as_str(), "apply_patch" | "write" | "edit")
             || self.quiet_mini()
             || self.view.hide_tool_details
             || message_id.is_nil()
@@ -5018,7 +5038,17 @@ impl AppState {
         let TranscriptEntry::Tool(card) = self.transcript.get(index)? else {
             return None;
         };
-        if card.status != ToolStatus::Running
+        // Skip the duplicate scan and profile lookup for ordinary write
+        // and edit cards outside Low. Only patches have a heading.
+        let fold = self.group_live_edits()
+            && self.first_live_tool.is_some_and(|start| start <= index)
+            && !card.expanded
+            && !session_id.is_nil()
+            && !call_id.trim().is_empty()
+            && exit_code.is_none()
+            && images.is_empty();
+        if (!fold && name != "apply_patch")
+            || card.status != ToolStatus::Running
             || card.started_at.is_none()
             || card.message_id != Some(*message_id)
             || card.name != *name
@@ -5030,7 +5060,19 @@ impl AppState {
         {
             return None;
         }
-        diff::PatchHeading::checked(body, &LabelProtection::new(protect()?)).map(Box::new)
+        if name == "apply_patch" {
+            let heading = diff::PatchHeading::checked(body, &LabelProtection::new(protect()?))?;
+            return Some(FilePresentation {
+                fold: fold && heading.lines.is_some(),
+                heading: Some(Box::new(heading)),
+            });
+        }
+        let path = card.arguments.get("path")?.as_str()?;
+        let guard = LabelProtection::new(protect()?);
+        Some(FilePresentation {
+            heading: None,
+            fold: diff::PatchHeading::reviewable_edit(body, name, path, &guard),
+        })
     }
 
     /// Prefer the exact assistant owner. A legacy event may have been

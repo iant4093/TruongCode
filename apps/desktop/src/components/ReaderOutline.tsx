@@ -2,6 +2,8 @@ import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { List, MoveHorizontal, X } from 'lucide-react';
 import type { WorkspaceFileContent } from '../contract';
 import { useWindowVisible } from '../lib/visibility';
+import { savedReaderWidth, saveReaderWidth } from '../lib/readerWidth';
+import type { MarkdownFindPosition } from '../lib/markdownFindLayout';
 import { useOutlineSelection } from '../hooks/useOutlineSelection';
 import {
   jumpToReaderHeading, readerHeadings, rememberReadingPoint, sameReaderHeading, type ReaderHeading,
@@ -14,6 +16,7 @@ interface Options {
   scope: string;
   blocked: boolean;
   finding: boolean;
+  match: MarkdownFindPosition | null;
 }
 
 interface Contents {
@@ -24,17 +27,22 @@ interface Contents {
 
 /** Reuse the file outline's keyboard and visual conventions without asking
  * a language server to read anything. Only index on an explicit open. */
-export function useReaderOutline({ file, current, watch, scope, blocked, finding }: Options) {
+export function useReaderOutline({ file, current, watch, scope, blocked, finding, match }: Options) {
   const owner = useMemo(() => file ? {} : null, [file, watch, scope]);
   const visible = useWindowVisible();
   const [contents, setContents] = useState<Contents | null>(null);
-  const [wide, setWide] = useState(false);
+  const [choice, setChoice] = useState<boolean>();
+  const wide = useMemo(() => !!owner && (choice ?? savedReaderWidth()), [owner, choice]);
   const [query, setQuery] = useState('');
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const pressed = useRef<object | null>(null);
+  // A toolbar button may survive a replacement or a prompt interruption
+  // between a pointer/Space press and the eventual native click.
+  const widthAction = useMemo(() => owner && !blocked && visible ? {} : null, [owner, blocked, visible]);
+  const widthPress = useRef<{ action: object | null; pointer: boolean } | null>(null);
   const resize = useRef<{ root: HTMLElement; restore?: () => void } | null>(null);
   const available = !!owner && !blocked && !finding && visible;
   const root = available && contents?.owner === owner ? contents.root : null;
@@ -104,7 +112,7 @@ export function useReaderOutline({ file, current, watch, scope, blocked, finding
   }, [root]);
 
   return {
-    wide: !!file && wide,
+    wide,
     escape(event: KeyboardEvent) {
       if (!root || event.key !== 'Escape') return false;
       event.preventDefault();
@@ -130,16 +138,28 @@ export function useReaderOutline({ file, current, watch, scope, blocked, finding
         <button type="button" className="icon-button reader-width" disabled={blocked || !visible}
           aria-label="Full width" title={wide ? 'Use reading width' : 'Full width'} aria-pressed={wide}
           onMouseDown={event => event.preventDefault()}
-          onPointerDown={() => { pressed.current = owner; }} onPointerCancel={() => { pressed.current = null; }}
+          onPointerDown={event => {
+            widthPress.current = event.button === 0 ? { action: widthAction, pointer: true } : null;
+          }}
+          onPointerCancel={() => { widthPress.current = null; }}
           onKeyDown={event => {
-            if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            if (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229) {
+              event.preventDefault();
+              return;
+            }
+            widthPress.current = { action: widthAction, pointer: false };
           }}
           onClick={event => {
-            if (event.detail && pressed.current !== owner) return;
+            const press = widthPress.current;
+            widthPress.current = null;
+            if (!widthAction || (event.detail && !press?.pointer) || (press && press.action !== widthAction)) return;
             const region = current();
-            if (blocked || !visible || !region) return;
-            resize.current = { root: region, restore: rememberReadingPoint(region) };
-            setWide(value => !value);
+            if (!region) return;
+            resize.current = { root: region, restore: rememberReadingPoint(region, match) };
+            const next = !wide;
+            setChoice(next);
+            saveReaderWidth(next);
           }}>
           <MoveHorizontal size={14} aria-hidden="true" />
         </button>

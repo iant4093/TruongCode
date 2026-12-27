@@ -42,8 +42,8 @@ use opencode_integrations::config::{
 use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tui::cli::{
-    AuthArgs, AuthCommand, AuthListArgs, Cli, CliMode, Command as CliCommand, ListArgs, McpArgs,
-    McpAuthArgs, McpCommand, McpLogoutArgs, ModelsArgs, RunArgs, RunFormat, SessionsArgs, UndoArgs,
+    AuthArgs, AuthCommand, AuthListArgs, Cli, CliMode, Command as CliCommand, McpArgs, McpAuthArgs,
+    McpCommand, McpListArgs, McpLogoutArgs, ModelsArgs, RunArgs, RunFormat, SessionsArgs, UndoArgs,
 };
 use opencode_tui::model_prompt::{optimize_system_prompt, META_ADDENDUM, MUSE_EMBER_ADDENDUM};
 use opencode_tui::runtime::{
@@ -718,6 +718,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         sessions.command,
         Some(CliCommand::Sessions(SessionsArgs {
+            ids: false,
             no_pager: false,
             since: None,
             until: None,
@@ -736,6 +737,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         sessions_json.command,
         Some(CliCommand::Sessions(SessionsArgs {
+            ids: false,
             no_pager: false,
             since: None,
             until: None,
@@ -822,9 +824,20 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         mcp_list.command,
         Some(CliCommand::Mcp(McpArgs {
-            command: McpCommand::List(ListArgs { json: true })
+            command: McpCommand::List(McpListArgs {
+                json: true,
+                short: false
+            })
         }))
     );
+    for flags in [["--short", "--json"], ["--json", "--short"]] {
+        let err =
+            Cli::try_parse_from(["opencode-rs", "mcp", "list", flags[0], flags[1]]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+    for scope in ["auth", "commands", "agents", "secrets"] {
+        assert!(Cli::try_parse_from(["opencode-rs", scope, "list", "--short"]).is_err());
+    }
     let mcp_auth = Cli::try_parse_from([
         "opencode-rs",
         "mcp",
@@ -5083,6 +5096,9 @@ fn clap_run_formats_are_explicit_and_exclusive() {
         ("json", RunFormat::Json),
         ("opencode", RunFormat::OpenCode),
         ("opencode-json", RunFormat::OpenCode),
+        ("text", RunFormat::Text),
+        ("transcript", RunFormat::Transcript),
+        ("opencode-text", RunFormat::Transcript),
     ] {
         let cli = Cli::try_parse_from([
             "opencode-rs",

@@ -1,9 +1,10 @@
 //! CLI phase limits use the same checked millisecond values as global settings.
 use super::{inventory, CliError};
-use opencode_integrations::config::{load_config, ConfigPaths, McpTransport};
+use opencode_integrations::config::{load_config, ConfigPaths, McpServerConfig};
 use opencode_integrations::mcp::{
     McpTimeout, McpTimeouts, DEFAULT_REQUEST_TIMEOUT, DEFAULT_STARTUP_TIMEOUT,
 };
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::Args)]
 pub(super) struct TimeoutArgs {
@@ -100,32 +101,8 @@ impl From<McpTimeouts> for Effective {
     }
 }
 
-// The public inventory reports live outcomes only. Capture just the
-// public settings on either side of its await, so a changed override
-// (even a same-size edit with a preserved timestamp) can't be attached
-// to a server that started under different deadlines.
-#[derive(PartialEq, Eq)]
-struct ServerLimits {
-    name: String,
-    enabled: bool,
-    transport: &'static str,
-    timeout: McpTimeouts,
-}
-
-fn snapshot(paths: &ConfigPaths) -> Result<Vec<ServerLimits>, CliError> {
-    Ok(load_config(paths)?
-        .mcp_servers
-        .into_values()
-        .map(|server| ServerLimits {
-            name: server.name,
-            enabled: server.enabled,
-            transport: match server.transport {
-                McpTransport::Stdio => "stdio",
-                McpTransport::StreamableHttp => "streamable_http",
-            },
-            timeout: server.timeout,
-        })
-        .collect())
+fn snapshot(paths: &ConfigPaths) -> Result<BTreeMap<String, McpServerConfig>, CliError> {
+    Ok(load_config(paths)?.mcp_servers)
 }
 
 fn settings_changed() -> CliError {
@@ -133,24 +110,26 @@ fn settings_changed() -> CliError {
 }
 
 pub(super) async fn report(paths: &ConfigPaths) -> Result<Report, CliError> {
-    let before = snapshot(paths)?;
-    let rows = inventory::mcp_list(paths).await?.servers;
-    complete(paths, before, rows)
+    // Connect and project timeouts from the same trusted registrations.
+    // Check the full map after shutdown, including fields we never display.
+    let config = load_config(paths)?;
+    let rows = inventory::mcp_inventory(&config).await.servers;
+    complete(paths, config.mcp_servers, rows)
 }
 
 fn complete(
     paths: &ConfigPaths,
-    before: Vec<ServerLimits>,
+    before: BTreeMap<String, McpServerConfig>,
     rows: Vec<inventory::McpServerRow>,
 ) -> Result<Report, CliError> {
     if before.len() != rows.len() || before != snapshot(paths).map_err(|_| settings_changed())? {
         return Err(settings_changed());
     }
     let mut servers = Vec::with_capacity(rows.len());
-    for (server, config) in rows.into_iter().zip(before) {
+    for (server, config) in rows.into_iter().zip(before.into_values()) {
         if server.name != config.name
             || server.enabled != config.enabled
-            || server.transport != config.transport
+            || server.transport != inventory::transport_label(config.transport)
         {
             return Err(settings_changed());
         }

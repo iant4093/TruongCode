@@ -108,6 +108,37 @@ describe('UI preference defaults', () => {
     expect(loadPreferences(storage)).toMatchObject({ wrapFileLines: true, wrapCodeBlocks: false });
   });
 
+  it('migrates only a saved boolean file wrap choice to prose while keeping fresh prose wrapped', () => {
+    expect(loadPreferences(memoryStorage())).toMatchObject({ wrapFileLines: false, wrapProseLines: true });
+    for (const key of [PREFS_STORAGE_KEY, LEGACY_PREFS_STORAGE_KEY]) {
+      for (const wrapFileLines of [true, false]) {
+        const storage = memoryStorage({ [key]: JSON.stringify({ wrapFileLines }) });
+        const initial = loadPreferences(storage);
+        expect(initial).toMatchObject({ wrapFileLines, wrapProseLines: wrapFileLines });
+        const next = { ...initial, wrapFileLines: !wrapFileLines };
+        expect(savePreferenceEdit(initial, next, storage)).toMatchObject(next);
+        expect(loadPreferences(storage)).toEqual(next);
+      }
+    }
+    for (const bad of [null, 'true', 0, {}, []]) {
+      expect(parsePreferences({ wrapFileLines: bad })).toMatchObject({ wrapFileLines: false, wrapProseLines: true });
+      expect(parsePreferences({ wrapFileLines: false, wrapProseLines: bad }).wrapProseLines).toBe(true);
+    }
+  });
+
+  it('merges a source wrap change with a concurrent prose edit without reviving the old shared value', () => {
+    const storage = memoryStorage();
+    const initial = loadPreferences(storage);
+    expect(savePreferenceEdit(initial, { ...initial, wrapProseLines: false }, storage)).toMatchObject({
+      wrapFileLines: false, wrapProseLines: false,
+    });
+    expect(savePreferenceEdit(initial, { ...initial, wrapFileLines: true }, storage)).toMatchObject({
+      wrapFileLines: true, wrapProseLines: false, wrapCodeBlocks: false,
+    });
+    expect(savePreferenceEdit(initial, initial, storage, { wrapProseLines: true })).toBe('stale');
+    expect(loadPreferences(storage)).toMatchObject({ wrapFileLines: true, wrapProseLines: false });
+  });
+
   it('only enables web sources when explicitly saved and round-trips the choice', () => {
     const storage = memoryStorage();
     for (const bad of [undefined, null, 'true', 1, false, {}]) {
@@ -163,6 +194,7 @@ describe('UI preference defaults', () => {
       timelineWidth: 'comfortable',
       wrapCodeBlocks: false,
       wrapFileLines: false,
+      wrapProseLines: true,
       foldUserMessages: true,
       scrollToBottomOnSubmit: true,
       rememberTranscriptPosition: false,

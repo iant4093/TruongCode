@@ -1,4 +1,5 @@
 import { ArrowUpLeft, GitBranch, Square } from 'lucide-react';
+import { guardStopKey } from '../lib/sessionStop';
 import type { WorkerChoice } from '../lib/workerTranscript';
 
 interface WorkerTranscriptProps {
@@ -31,7 +32,7 @@ export function WorkerTranscript({
       </div>
       <div className="worker-transcript-actions">
         {onStop !== undefined && (
-          <button type="button" className="button" onClick={onStop} disabled={cancelling}>
+          <button type="button" className="button" onKeyDown={guardStopKey} onClick={onStop} disabled={cancelling}>
             <Square size={12} aria-hidden="true" />
             {cancelling ? 'Stopping…' : 'Stop'}
           </button>

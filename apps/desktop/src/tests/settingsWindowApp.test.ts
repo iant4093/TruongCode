@@ -175,6 +175,20 @@ it('syncs only the turn token display choice with detached settings', async () =
   expect(host.sync).toHaveBeenLastCalledWith({ preferences: displayPrefs(loadPreferences()) });
 });
 
+it('acknowledges independent prose and code wrap preferences and rejects malformed detached edits', async () => {
+  await settings();
+  await click(pop);
+  const initial = loadPreferences();
+  const patch = { wrapFileLines: true, wrapProseLines: false };
+  await action({ type: 'change', patch });
+  expect(loadPreferences()).toEqual({ ...initial, ...patch });
+  expect(host.sync).toHaveBeenLastCalledWith({ preferences: { ...displayPrefs(initial), ...patch } });
+  await action({ type: 'change', patch: { wrapProseLines: 'true', wrapFileLines: false } });
+  expect(loadPreferences()).toEqual({ ...initial, ...patch });
+  await action({ type: 'change', patch: { wrapProseLines: true } });
+  expect(loadPreferences()).toEqual({ ...initial, wrapFileLines: true, wrapProseLines: true });
+});
+
 it('rejects a stale detached batch, acknowledges current values, then accepts an explicit retry', async () => {
   await settings();
   await click(pop);

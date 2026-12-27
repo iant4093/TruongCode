@@ -128,6 +128,9 @@ fn settings_roundtrip_as_exact_cli_values_with_no_secret_or_shell_interpolation(
             "--answer",
             "profile=never-show-label",
         ],
+        &["login", "openai", "--profile", "never-show-label"],
+        &["auth", "login", "openai", "--profile", "never-show-nested"],
+        &["auth", "login", "openai", "--method", "profile"],
         &[
             "auth",
             "login",
@@ -827,5 +830,124 @@ fn wizard_compact_repeat_navigation_preserves_masking_and_item_number() {
     assert_eq!(
         confirm(&mut wizard),
         Cli::try_parse_from(std::iter::once(OsString::from(BIN_NAME)).chain(args)).unwrap()
+    );
+}
+
+fn focus_option(wizard: &mut Wizard<'_>, label: &str) {
+    wizard.selected = wizard
+        .fields
+        .as_ref()
+        .unwrap()
+        .iter()
+        .position(|f| f.label == label)
+        .unwrap();
+}
+
+#[test]
+fn wizard_space_browses_choice_hints_without_reinterpreting_json_or_changing_an_alias() {
+    let root = root();
+    let args = words(&["run", "--format", "opencode-json", "review"]);
+    let mut wizard = Wizard::new(&root, &args).unwrap();
+    focus_option(&mut wizard, "--format");
+    assert!(screen::paint(&mut wizard, 60, 14).contains("Space Choose"));
+    key(&mut wizard, KeyCode::Char(' '));
+    // No save on an event received before the choice has been drawn.
+    key(&mut wizard, KeyCode::Enter);
+    assert_eq!(wizard.browsing, Some(2));
+    let labels = screen::paint(&mut wizard, 60, 14);
+    assert!(
+        labels.contains("› opencode ") && labels.contains("OpenCode-compatible"),
+        "{labels}"
+    );
+    type_text(&mut wizard, "k");
+    let json = screen::paint(&mut wizard, 60, 14);
+    assert!(
+        json.contains("› json ") && json.contains("one native AgentEvent"),
+        "{json}"
+    );
+    type_text(&mut wizard, "j");
+    screen::paint(&mut wizard, 60, 14);
+    key(&mut wizard, KeyCode::Enter);
+    let selected = wizard.selected;
+    assert_eq!(
+        wizard.fields.as_ref().unwrap()[selected].values,
+        ["opencode-json"]
+    );
+    key(&mut wizard, KeyCode::Char(' '));
+    key(&mut wizard, KeyCode::End);
+    key(&mut wizard, KeyCode::Down);
+    let default = screen::paint(&mut wizard, 60, 14);
+    assert!(
+        default.contains("› default ") && default.contains("final summary"),
+        "{default}"
+    );
+    key(&mut wizard, KeyCode::Esc);
+    assert!(wizard.browsing.is_none() && wizard.approved.is_none());
+    assert_eq!(
+        wizard.fields.as_ref().unwrap()[selected].values,
+        ["opencode-json"]
+    );
+    screen::paint(&mut wizard, 60, 14);
+    key(&mut wizard, KeyCode::Delete);
+    key(&mut wizard, KeyCode::Enter);
+    type_text(&mut wizard, "json");
+    key(&mut wizard, KeyCode::Enter);
+    assert_eq!(wizard.fields.as_ref().unwrap()[selected].values, ["json"]);
+    assert_eq!(
+        confirm(&mut wizard),
+        Cli::try_parse_from(["tc", "run", "--format=json", "review"]).unwrap()
+    );
+}
+
+#[test]
+fn wizard_choice_window_tracks_both_edges_and_never_saves_hidden_or_unpainted_rows() {
+    let root = root();
+    let mut wizard = Wizard::new(&root, &words(&["debug", "paths", "config"])).unwrap();
+    for (w, h) in [(60, 14), (40, 9)] {
+        let view = screen::paint(&mut wizard, w, h);
+        assert!(view.contains("Space Choose"), "{view}");
+        key(&mut wizard, KeyCode::Char(' '));
+        let top = screen::paint(&mut wizard, w, h);
+        assert!(
+            top.contains("Choose <NAME> · 3 of 10")
+                && top.contains("› config")
+                && top.contains("↓ "),
+            "{top}"
+        );
+        type_text(&mut wizard, "jjj");
+        let middle = screen::paint(&mut wizard, w, h);
+        assert!(
+            middle.contains("› tmp") && middle.contains("↑ ") && middle.contains("↓ "),
+            "{middle}"
+        );
+        wizard.handle(Event::Paste("jjj\r".into()));
+        key(&mut wizard, KeyCode::F(10));
+        ctrl(&mut wizard, 'r');
+        assert_eq!(wizard.browsing, Some(5));
+        assert!(wizard.approved.is_none() && wizard.editor.is_none());
+        type_text(&mut wizard, "jjjj");
+        key(&mut wizard, KeyCode::Enter);
+        assert_eq!(wizard.browsing, Some(9));
+        let bottom = screen::paint(&mut wizard, w, h);
+        assert!(
+            bottom.contains("› db") && bottom.contains("↑ ") && !bottom.contains("↓ home"),
+            "{bottom}"
+        );
+        key(&mut wizard, KeyCode::Down);
+        assert_eq!(wizard.browsing, Some(0));
+        key(&mut wizard, KeyCode::Up);
+        assert_eq!(wizard.browsing, Some(9));
+        type_text(&mut wizard, "j");
+        assert_eq!(wizard.browsing, Some(0));
+        screen::paint(&mut wizard, 39, 8);
+        key(&mut wizard, KeyCode::Enter);
+        assert_eq!(wizard.browsing, Some(0));
+        screen::paint(&mut wizard, w, h);
+        key(&mut wizard, KeyCode::Esc);
+        assert_eq!(wizard.fields.as_ref().unwrap()[0].values, ["config"]);
+    }
+    assert_eq!(
+        confirm(&mut wizard),
+        Cli::try_parse_from(["tc", "debug", "paths", "config"]).unwrap()
     );
 }

@@ -4,12 +4,175 @@ use super::{
     raw_session, read_user_version, RawSession, SessionRecord, SqliteRepository, StorageError,
     BUSY_TIMEOUT, LATEST_SCHEMA_VERSION,
 };
+use crate::stats::snapshot::Snapshot;
 use rusqlite::{Connection, OpenFlags};
 use std::{
     fs,
     path::Path,
     sync::{Arc, Mutex},
 };
+
+// The picker and the final export make separate, short reads. A
+// closed WAL database must not grow journal files because it was read.
+fn verified_reader(path: &Path) -> Result<Option<(Snapshot, Connection)>, StorageError> {
+    let Some((snapshot, db)) = Snapshot::open(path)? else {
+        return Ok(None);
+    };
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    if super::approvals::readonly::entry(Path::new(&wal), false)?
+        .is_some_and(|(_, metadata)| metadata.len() > 0)
+    {
+        super::validate_wal_header(path)?;
+    }
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    db.execute_batch("BEGIN DEFERRED")?;
+    snapshot.verify(&db)?;
+    super::validate_history(&db)?;
+    if read_user_version(&db)? != LATEST_SCHEMA_VERSION {
+        return Err(super::invalid_history());
+    }
+    Ok(Some((snapshot, db)))
+}
+
+/// A bounded list and its origin, with no open connection while the user chooses.
+pub struct ExportCandidates {
+    source: Snapshot,
+    rows: Vec<SessionRecord>,
+}
+
+impl ExportCandidates {
+    /// Missing profiles yield None. Invalid stores are never empty results.
+    pub fn read(path: &Path, workspace: &str) -> Result<Option<Self>, StorageError> {
+        if workspace.trim().is_empty() {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        let Some((snapshot, db)) = verified_reader(path)? else {
+            return Ok(None);
+        };
+        let rows = SqliteRepository::candidate_rows(&db, workspace)?;
+        if rows.is_empty() {
+            // An oversized or malformed row excluded by the metadata limits
+            // must not turn an unreadable selection into a successful no-op.
+            let active = crate::archive::unarchived_filter(&db)?;
+            let skipped: bool = db.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM sessions s
+                    WHERE workspace_path=?1 AND parent_id IS NULL {active})"
+                ),
+                [workspace],
+                |row| row.get(0),
+            )?;
+            if skipped {
+                return Err(super::invalid_history());
+            }
+        }
+        snapshot.verify(&db)?;
+        Ok(Some(Self {
+            source: snapshot,
+            rows,
+        }))
+    }
+
+    /// Exact rows displayed by the calling picker or latest-chat selector.
+    pub fn rows(&self) -> &[SessionRecord] {
+        &self.rows
+    }
+
+    /// Reopen only the same database and an unchanged, active selection.
+    pub fn reviewed(
+        &self,
+        path: &Path,
+        workspace: &str,
+        expected: &SessionRecord,
+    ) -> Result<Option<ExportReader>, StorageError> {
+        if !self.rows.contains(expected) {
+            return Ok(None);
+        }
+        Ok(ExportReader::reviewed(path, workspace, expected)?
+            .filter(|reader| self.source.same_database(&reader.snapshot)))
+    }
+}
+
+/// A migration-free read for one CLI export. A live WAL is read under
+/// SQLite's transaction locks. A quiet immutable read is accepted only
+/// while the database and its containing directory stay unchanged.
+pub struct ExportReader {
+    snapshot: Box<Snapshot>,
+    repository: SqliteRepository,
+}
+
+impl ExportReader {
+    /// A supplied ID may intentionally name a worker, archived chat or
+    /// another workspace. The CLI checks the tighter recording policy.
+    pub fn by_id(
+        path: &Path,
+        id: uuid::Uuid,
+    ) -> Result<Option<(Self, SessionRecord)>, StorageError> {
+        let Some((snapshot, db)) = verified_reader(path)? else {
+            return Ok(None);
+        };
+        let session = super::select_session(&db, id)?;
+        snapshot.verify(&db)?;
+        Ok(session.map(|session| {
+            (
+                Self {
+                    snapshot: Box::new(snapshot),
+                    repository: SqliteRepository {
+                        connection: Arc::new(Mutex::new(db)),
+                    },
+                },
+                session,
+            )
+        }))
+    }
+
+    /// Recheck a picker or implicit selection, including its archive state.
+    fn reviewed(
+        path: &Path,
+        workspace: &str,
+        expected: &SessionRecord,
+    ) -> Result<Option<Self>, StorageError> {
+        if workspace.trim().is_empty()
+            || expected.workspace_path != workspace
+            || expected.parent_id.is_some()
+        {
+            return Ok(None);
+        }
+        let Some((reader, session)) = Self::by_id(path, expected.id)? else {
+            return Ok(None);
+        };
+        if &session != expected
+            || reader
+                .repository
+                .unarchived_session_owners(&[expected.id], false)?
+                .is_empty()
+        {
+            return Ok(None);
+        }
+        reader.verify()?;
+        Ok(Some(reader))
+    }
+
+    fn verify(&self) -> Result<(), StorageError> {
+        let db = self.repository.lock()?;
+        self.snapshot
+            .verify(&db)
+            .map_err(|_| super::invalid_history())
+    }
+
+    /// Finish materializing the export and check that its source survived
+    /// the entire read. Release the reader before sending bytes to a sink.
+    pub fn materialize<T, E: From<StorageError>>(
+        self,
+        load: impl FnOnce(&SqliteRepository) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.verify()?;
+        let payload = load(&self.repository)?;
+        self.verify()?;
+        Ok(payload)
+    }
+}
 
 impl SqliteRepository {
     fn export_snapshot(path: &Path) -> Result<Option<Self>, StorageError> {
@@ -65,45 +228,9 @@ impl SqliteRepository {
         path: &Path,
         workspace: &str,
     ) -> Result<Vec<SessionRecord>, StorageError> {
-        if workspace.trim().is_empty() {
-            return Err(StorageError::InvalidWorkspacePath);
-        }
-        let Some((snapshot, mut db)) = crate::stats::snapshot::Snapshot::open(path)? else {
-            return Ok(Vec::new());
-        };
-        let mut wal = path.as_os_str().to_owned();
-        wal.push("-wal");
-        if super::approvals::readonly::entry(Path::new(&wal), false)?
-            .is_some_and(|(_, metadata)| metadata.len() > 0)
-        {
-            super::validate_wal_header(path)?;
-        }
-        db.busy_timeout(BUSY_TIMEOUT)?;
-        let tx = db.transaction()?;
-        snapshot.verify(&tx)?;
-        super::validate_history(&tx)?;
-        if read_user_version(&tx)? != LATEST_SCHEMA_VERSION {
-            return Err(super::invalid_history());
-        }
-        let rows = Self::candidate_rows(&tx, workspace)?;
-        if rows.is_empty() {
-            // An oversized or malformed row excluded by the metadata limits
-            // must not turn an unreadable selection into a successful no-op.
-            let active = crate::archive::unarchived_filter(&tx)?;
-            let skipped: bool = tx.query_row(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM sessions s
-                    WHERE workspace_path=?1 AND parent_id IS NULL {active})"
-                ),
-                [workspace],
-                |row| row.get(0),
-            )?;
-            if skipped {
-                return Err(super::invalid_history());
-            }
-        }
-        snapshot.verify(&tx)?;
-        Ok(rows)
+        Ok(ExportCandidates::read(path, workspace)?
+            .map(|list| list.rows)
+            .unwrap_or_default())
     }
 
     fn candidate_rows(
@@ -299,6 +426,81 @@ mod tests {
         assert!(SqliteRepository::reviewed_export(&path, "here", &renamed)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn export_selection_rejects_an_identical_database_copy_but_accepts_a_new_wal() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let row = create(&db, "original");
+        drop(db);
+        let choices = ExportCandidates::read(&path, "here").unwrap().unwrap();
+        let writer = SqliteRepository::open(&path).unwrap();
+        create(&writer, "unrelated");
+        assert!(choices.reviewed(&path, "here", &row).unwrap().is_some());
+        drop(writer);
+        let saved = root.path().join("previous.db");
+        fs::rename(&path, &saved).unwrap();
+        fs::copy(&saved, &path).unwrap();
+        assert!(choices.reviewed(&path, "here", &row).unwrap().is_none());
+        let fresh = ExportCandidates::read(&path, "here").unwrap().unwrap();
+        assert!(fresh.reviewed(&path, "here", &row).unwrap().is_some());
+    }
+
+    #[test]
+    fn export_reader_holds_one_committed_view_and_rechecks_archive_and_ownership() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("session#%2f.db");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let row = create(&repo, "before");
+        let reader = ExportReader::reviewed(&path, "here", &row)
+            .unwrap()
+            .unwrap();
+        let after = repo.update_session_title(row.id, "after").unwrap();
+        assert_eq!(
+            reader.materialize(|db| db.get_session(row.id)).unwrap(),
+            Some(row.clone())
+        );
+        assert!(ExportReader::reviewed(&path, "here", &row)
+            .unwrap()
+            .is_none());
+        assert!(ExportReader::reviewed(&path, "elsewhere", &after)
+            .unwrap()
+            .is_none());
+        repo.set_session_archived(row.id, true).unwrap();
+        assert!(ExportReader::reviewed(&path, "here", &after)
+            .unwrap()
+            .is_none());
+        let (explicit, current) = ExportReader::by_id(&path, row.id).unwrap().unwrap();
+        assert_eq!(current, after);
+        assert_eq!(
+            explicit.materialize(|db| db.get_session(row.id)).unwrap(),
+            Some(after)
+        );
+    }
+
+    #[test]
+    fn export_reader_discards_a_quiet_result_if_a_writer_opens_during_loading() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("closed.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let row = create(&db, "title");
+        drop(db);
+        let (reader, _) = ExportReader::by_id(&path, row.id).unwrap().unwrap();
+        let mut live = None;
+        let result = reader.materialize(|repo| {
+            let prior = repo.get_session(row.id)?;
+            let writer = SqliteRepository::open(&path)?;
+            writer.update_session_title(row.id, "updated")?;
+            live = Some(writer);
+            Ok::<_, StorageError>(prior)
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            live.unwrap().get_session(row.id).unwrap().unwrap().title,
+            "updated"
+        );
     }
 
     #[test]

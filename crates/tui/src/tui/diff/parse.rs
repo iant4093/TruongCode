@@ -274,17 +274,48 @@ pub(in crate::tui::state) struct PatchHeading {
     // approved labels until the terminal chooses its presentation.
     pub(in crate::tui::state) paths: Vec<String>,
     pub(in crate::tui::state) count: String,
+    pub(in crate::tui::state) lines: Option<String>,
 }
 
 impl PatchHeading {
+    fn files(
+        text: &str,
+        source: &'static str,
+        guard: &super::super::LabelProtection,
+    ) -> Option<Vec<File>> {
+        if text.is_empty() || text.len() > BYTES || text.lines().take(LINES + 1).count() > LINES {
+            return None;
+        }
+        parse(text, source, &guard.values)
+    }
+
+    // A write or edit is eligible only for its own target. Use the
+    // tool-specific grammar so an edit cannot claim a creation and
+    // neither operation can claim a deletion or multiple files.
+    pub(in crate::tui::state) fn reviewable_edit(
+        text: &str,
+        name: &str,
+        target: &str,
+        guard: &super::super::LabelProtection,
+    ) -> bool {
+        let Some(source @ ("write" | "edit")) = builtin(name) else {
+            return false;
+        };
+        let path = target.strip_prefix("./").unwrap_or(target);
+        super::super::simple_label(target)
+            && !path.split('/').any(|part| part.starts_with('.'))
+            && guard.allows(target, path)
+            && Self::files(text, source, guard).is_some_and(|files| {
+                matches!(files.as_slice(), [file] if file.path == path && file.hidden == 0
+                    && file.added + file.removed > 0)
+            })
+    }
+
     pub(in crate::tui::state) fn checked(
         text: &str,
         guard: &super::super::LabelProtection,
     ) -> Option<Self> {
-        if text.is_empty() || text.len() > BYTES || text.lines().take(LINES + 1).count() > LINES {
-            return None;
-        }
-        let files = parse(text, "apply_patch", &guard.values)?;
+        let files = Self::files(text, "apply_patch", guard)?;
         let mut seen = std::collections::HashSet::new();
         let mut paths = Vec::new();
         for file in &files {
@@ -311,7 +342,28 @@ impl PatchHeading {
             1 => "1 file".to_owned(),
             n => format!("{n} files"),
         };
-        Some(Self { paths, count })
+        // Each changed row consumed by the hunk parser contributes once.
+        // Both totals are bounded by LINES. Header-only changes have no
+        // line receipt, and redacted sections must not yield partial sums.
+        let lines = if files.iter().any(|file| file.hidden != 0) {
+            None
+        } else {
+            let added: usize = files.iter().map(|file| file.added).sum();
+            let removed: usize = files.iter().map(|file| file.removed).sum();
+            match (added, removed) {
+                (0, 0) => None,
+                (1, 0) => Some("+1 line".to_owned()),
+                (0, 1) => Some("-1 line".to_owned()),
+                (n, 0) => Some(format!("+{n} lines")),
+                (0, n) => Some(format!("-{n} lines")),
+                _ => Some(format!("+{added}/-{removed} lines")),
+            }
+        };
+        Some(Self {
+            paths,
+            count,
+            lines,
+        })
     }
 }
 

@@ -101,6 +101,37 @@ it('preserves logical gutters, whitespace, selection and quote provenance throug
   }));
 });
 
+it('keeps a visible logical row and the original horizontal offset across zoomed wrap and unwrap', () => {
+  const file = { ...source, content: Array.from({ length: 90 }, (_, i) => i + ': ' + long).join('\n') };
+  act(() => root.render(createElement(Harness, { file })));
+  const view = get('.file-viewer-code-wrap');
+  const code = get('.file-viewer-code');
+  Object.defineProperty(view, 'currentCSSZoom', { value: 1.2 });
+  view.getBoundingClientRect = () => new DOMRect(10, 80, 600, 300);
+  const rows = Array.from(code.querySelectorAll<HTMLElement>('[data-line]'));
+  rows.forEach((row, i) => {
+    row.getBoundingClientRect = () => {
+      const height = code.classList.contains('is-wrapped') ? 100 : 20;
+      return new DOMRect(10, 80 + (height * i - view.scrollTop) * 1.2, 600, height * 1.2);
+    };
+  });
+  view.scrollTop = 69 * 20 + 3;
+  view.scrollLeft = 82;
+  const previous = rows[69].getBoundingClientRect().top;
+  click(toggle);
+  expect(view.scrollTop).toBeCloseTo(69 * 100 + 3);
+  expect(rows[69].getBoundingClientRect().top).toBeCloseTo(previous);
+  view.scrollLeft = 0;
+  click(toggle);
+  expect(rows[69].getBoundingClientRect().top).toBeCloseTo(previous);
+  expect(view.scrollLeft).toBe(82);
+  click('[aria-label="Select line 74"]');
+  const selected = rows[73].getBoundingClientRect().top;
+  click(toggle);
+  expect(rows[73].getBoundingClientRect().top).toBeCloseTo(selected);
+  expect(get('[data-line="74"]').getAttribute('data-selected')).toBe('true');
+});
+
 it('highlights a match across soft wraps without coloring unrelated columns or double-tinting syntax spans', () => {
   Object.defineProperties(Range.prototype, {
     getBoundingClientRect: { configurable: true, value: () => new DOMRect(60, 20, 300, 36) },

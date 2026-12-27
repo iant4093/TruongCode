@@ -406,6 +406,17 @@ export function sessionMentionDirectory(
     return rows;
   }
 
+  function sibling(id: string, source: string, workspace: string) {
+    if (workspace !== local || source !== active || source !== board.activeSession?.id || source === id) return;
+    const rows = inventory();
+    const from = rows.get(source);
+    const to = rows.get(id);
+    if (!from || !to || repeated?.has(source) || repeated?.has(id) ||
+        (from.workspace_path ?? local) !== local || (to.workspace_path ?? local) !== local ||
+        from.created_at !== board.activeSession.created_at) return;
+    return to.created_at;
+  }
+
   let suggestions: HomeSession[] | undefined;
   return {
     /** The app updates these sources immutably. Visibility is checked
@@ -422,15 +433,18 @@ export function sessionMentionDirectory(
       const row = inventory().get(id);
       return row && { workspace: row.workspace_path ?? local, createdAt: row.created_at };
     },
-    sibling(id: string, source: string, workspace: string) {
-      if (workspace !== local || source !== active || source !== board.activeSession?.id || source === id) return;
-      const rows = inventory();
-      const from = rows.get(source);
-      const to = rows.get(id);
-      if (!from || !to || repeated?.has(source) || repeated?.has(id) ||
-          (from.workspace_path ?? local) !== local || (to.workspace_path ?? local) !== local ||
-          from.created_at !== board.activeSession.created_at) return;
-      return to.created_at;
+    sibling,
+    /** Previews have no owner lookup fallback. A rendered token alone is
+     * insufficient evidence for revealing another chat's metadata. */
+    preview(id: string) {
+      if (!active || !sibling(id, active, local)) return;
+      const row = inventory().get(id);
+      const title = copyableSessionTitle(row?.title);
+      if (!row || !title || mayContainSessionId(title) || /@session:/i.test(title)) return;
+      return {
+        title, hint: sessionLinkTitle(id, { title, workspacePath: local }),
+        updated: Number.isSafeInteger(row.updated_at) && row.updated_at >= row.created_at ? row.updated_at : null,
+      };
     },
     suggestions() {
       if (suggestions) return suggestions;

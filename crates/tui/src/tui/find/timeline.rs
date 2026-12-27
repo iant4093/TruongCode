@@ -206,7 +206,7 @@ impl Source {
     }
 }
 
-#[derive(Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub(in crate::tui) struct Page {
     pub(in crate::tui) top: usize,
     pub(in crate::tui) size: usize,

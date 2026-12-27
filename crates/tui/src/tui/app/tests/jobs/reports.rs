@@ -97,6 +97,107 @@ async fn reported_shell_outcome_replaces_private_payload_on_both_live_and_restor
     server.shutdown();
 }
 
+#[tokio::test]
+async fn mono_background_report_labels_follow_the_current_view_in_find_and_on_screen() {
+    use crate::tui::theme::ColorMode;
+    let server = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&server.base_url);
+    let mut host = test_host(&fixture).await;
+    let workers = format!(
+        r#"{WORKERS}[{{"status":"completed","text":"PRIVATE_worker"}},{{"status":"failed"}}]"#
+    );
+    let shell = notice(host.session_id).render();
+    for text in [workers.as_str(), shell.as_str(), "Literal ↳ and · remain"] {
+        host.state.apply_event(&AgentEvent::SteerInjected {
+            session_id: host.session_id,
+            message_id: Uuid::new_v4(),
+            text: text.to_owned(),
+        });
+    }
+    for (mini, mode, ascii) in [
+        (false, ColorMode::Never, false),
+        (true, ColorMode::Never, true),
+        (true, ColorMode::Always, false),
+    ] {
+        host.state.mini_replay = mini.then_some(20);
+        host.state.colors.choice = Some(mode);
+        let (prefix, sep, other) = if ascii {
+            ("| ", " - ", " · ")
+        } else {
+            ("↳ ", " · ", " - ")
+        };
+        let shell = format!("Shell failed{sep}exit 4294967295");
+        let workers = format!("Workers{sep}1 finished{sep}1 failed");
+        for (quiet, hidden) in [(false, false), (false, true), (mini, false)] {
+            host.state.mini_quiet = quiet;
+            host.state.view.hide_tool_details = hidden;
+            let view = screen(&mut host);
+            assert!(view.contains(&format!("{prefix}{shell}")), "{view}");
+            assert!(view.contains(&format!("{prefix}{workers}")), "{view}");
+            assert!(view.contains("Literal ↳ and · remain"), "{view}");
+            assert!(!view.contains("PRIVATE_"));
+            assert_eq!(
+                view.contains(&format!("{sep}sh_0123aabc")),
+                !quiet && !hidden
+            );
+            for query in [&shell, &workers] {
+                assert_eq!(find::search(&host.state, false, query, 100).len(), 1);
+                assert!(
+                    find::search(&host.state, false, &query.replace(sep, other), 100).is_empty()
+                );
+                assert!(find::search(&host.state, true, query, 100).is_empty());
+            }
+            assert!(find::search(&host.state, false, "PRIVATE_", 100).is_empty());
+            assert_eq!(
+                find::search(&host.state, false, "sh_0123aabc", 100).len(),
+                usize::from(!quiet && !hidden)
+            );
+        }
+    }
+    assert!(server.turn_requests().is_empty());
+    server.shutdown();
+}
+
+#[test]
+fn mono_background_report_keeps_header_fields_and_wrapping_stable_in_narrow_views() {
+    use crate::tui::theme::{ColorMode, Theme};
+    let mut state = AppState::new(".");
+    state.mini_replay = Some(10);
+    let mut shell = notice(Uuid::new_v4());
+    shell.exit_code = None;
+    shell.signal = Some(15);
+    let valid = shell.render();
+    let bad = valid.replace("sh_0123aabc", "sh_PRIVATE");
+    for text in [valid, bad, format!("{WORKERS}[]")] {
+        state.transcript.push(TranscriptEntry::User { text });
+    }
+    for width in 3..=85 {
+        let mut rows = |mode| {
+            state.colors.choice = Some(mode);
+            render::transcript_lines(&state, width, &Theme::default())
+                .0
+                .into_iter()
+                .map(|line| (line.width(), line.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let color = rows(ColorMode::Always);
+        let plain = rows(ColorMode::Never);
+        assert_eq!(color.len(), plain.len());
+        for ((cells, normal), (ascii_cells, ascii)) in color.iter().zip(&plain) {
+            assert_eq!(cells, ascii_cells);
+            assert_eq!(ascii, &normal.replace('↳', "|").replace('·', "-"));
+            assert!(ascii.is_ascii() && !ascii.contains("PRIVATE"));
+        }
+    }
+    assert_eq!(
+        find::search(&state, false, "failed - signal 15", 80).len(),
+        1
+    );
+    assert_eq!(find::search(&state, false, "Shell report", 80).len(), 1);
+    assert_eq!(find::search(&state, false, "Worker report", 80).len(), 1);
+    assert!(find::search(&state, false, "PRIVATE", 80).is_empty());
+}
+
 #[test]
 fn shell_reports_use_the_header_not_private_text_and_omit_malformed_fields() {
     let mut n = notice(Uuid::new_v4());

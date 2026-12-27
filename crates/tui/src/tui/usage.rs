@@ -126,6 +126,7 @@ pub(super) struct Usage {
     extra_prompt: u64,
     ambiguous: bool,
     invalid_cost: bool,
+    unpriced: usize,
     partial: bool,
 }
 
@@ -273,6 +274,7 @@ impl Step {
 
 pub(super) struct Meter {
     pub(super) context: String,
+    pub(super) tokens: u64,
     pub(super) cache: Option<String>,
     pub(super) warning: bool,
 }
@@ -383,6 +385,11 @@ impl AppState {
             (cost.is_finite() && cost >= 0.0 && (self.tokens.cost_usd + cost).is_finite())
                 .then_some(cost);
         self.usage.invalid_cost |= valid_cost.is_none();
+        // Count once per accepted step so repainting a sidebar never
+        // scans the session history. Zero alone cannot establish free use.
+        if valid_cost == Some(0.0) {
+            self.usage.unpriced = self.usage.unpriced.saturating_add(1);
+        }
         self.tokens
             .add_usage(&usage, valid_cost.unwrap_or_default());
         let catalog = self.usage.routes.get(model);
@@ -525,6 +532,7 @@ impl AppState {
             || (route.limit > 0 && step.context >= u64::from(route.limit));
         Some(Meter {
             context,
+            tokens: step.context,
             cache: step.cache_rate(route),
             warning,
         })
@@ -549,6 +557,46 @@ impl AppState {
             return format!("${:.precision$}", 0.0);
         }
         observed_cost(self.tokens.cost_usd, precision, self.usage.partial)
+    }
+
+    pub(super) fn status_cost(&self) -> String {
+        if self.usage.unpriced > 0 && !self.usage.invalid_cost && self.tokens.cost_usd > 0.0 {
+            // Only the observed subtotal has this magnitude. A tiny
+            // subtotal says nothing about the missing receipt amounts.
+            format!("partial {}", money(self.tokens.cost_usd, 4))
+        } else {
+            self.total_cost(4)
+        }
+    }
+
+    pub(super) fn sidebar_usage_scope(&self) -> (&'static str, &'static str) {
+        let incomplete = self.usage.partial || self.usage.ambiguous;
+        match (self.mini_replay.is_some(), incomplete) {
+            (false, false) => ("Session usage", "Total"),
+            (false, true) => ("Session usage · incomplete", "Recorded"),
+            (true, false) => ("Session usage · displayed only", "Displayed"),
+            (true, true) => ("Session usage · partial display", "Displayed"),
+        }
+    }
+
+    pub(super) fn sidebar_cost(&self) -> Option<String> {
+        if self.usage.invalid_cost {
+            return Some("cost unavailable".into());
+        }
+        let cost = self.tokens.cost_usd;
+        if cost == 0.0 {
+            return None;
+        }
+        let mut label = money(cost, 4);
+        if self.usage.partial || self.usage.unpriced != 0 {
+            label.push_str(" partial");
+        }
+        // In particular never clip away the fractional digits or the
+        // qualifier on an unusually large imported subtotal.
+        if label.len() > 19 {
+            label = "See /usage".into();
+        }
+        Some(label)
     }
 
     pub(super) fn usage_details(&self) -> String {
@@ -635,14 +683,7 @@ impl AppState {
             totals.output_tokens,
             self.total_cost(5)
         ));
-        // Count only accepted receipts, once when the user asks for details.
-        // The footer stays constant-time and replays already deduplicate by ID.
-        let unpriced = self
-            .usage
-            .reports
-            .values()
-            .filter(|report| report.cost == Some(0.0))
-            .count();
+        let unpriced = self.usage.unpriced;
         if unpriced != 0 {
             let steps = if unpriced == 1 { "step" } else { "steps" };
             let partial = if totals.cost_usd > 0.0 && !self.usage.invalid_cost {
@@ -709,6 +750,53 @@ pub(super) mod tests {
             cache: true,
         });
         state
+    }
+
+    #[test]
+    fn usage_scope_keeps_incompatible_cache_buckets_and_unknown_routes_unavailable() {
+        let mut state = bound();
+        let route = state.usage.current.as_mut().unwrap();
+        route.kind = ProviderKind::OpenAiCompat;
+        route.cache = false;
+        for (read, write, rate) in [
+            (0, 0, None),
+            (1001, 0, None),
+            (1, 0, Some("<1%")),
+            (0, 8, Some("0%")),
+        ] {
+            state.usage_step(
+                Uuid::new_v4(),
+                "metered",
+                TokenUsage {
+                    input_tokens: 1000,
+                    output_tokens: 100,
+                    cache_read_tokens: read,
+                    cache_write_tokens: write,
+                },
+                0.1,
+            );
+            let meter = state.meter().unwrap();
+            assert_eq!(meter.tokens, 1100);
+            assert_eq!(meter.cache.as_deref(), rate);
+        }
+        state.usage_step(
+            Uuid::new_v4(),
+            "retired",
+            TokenUsage {
+                input_tokens: 1000,
+                cache_read_tokens: 800,
+                ..Default::default()
+            },
+            0.0,
+        );
+        assert!(state.meter().is_none());
+        assert_eq!(
+            state.sidebar_usage_scope(),
+            ("Session usage · incomplete", "Recorded")
+        );
+        assert_eq!(state.sidebar_cost().as_deref(), Some("$0.4000 partial"));
+        assert_eq!(state.total_tokens(), 5400);
+        assert_eq!(state.token_label(), "tok ≥5.4k");
     }
 
     #[test]

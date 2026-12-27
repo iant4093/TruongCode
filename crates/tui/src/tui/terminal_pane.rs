@@ -239,6 +239,18 @@ impl Panel {
         dirty && self.visible()
     }
 
+    /// The list belongs to this runner even with no attached terminals.
+    /// The normal hide path releases the weak binding on dismissal.
+    pub(super) fn first_menu(&mut self, runner: &AgentRunner) -> Result<(), &'static str> {
+        if self.private() || self.bound() || !self.sessions.is_empty() || !self.can_add() {
+            return Err("Wait for terminal cleanup before opening the list.");
+        }
+        self.owner = Some(Arc::downgrade(&runner.config().file_tracker));
+        self.active = 0;
+        self.switch(Mode::Menu);
+        Ok(())
+    }
+
     pub(super) fn propose(
         &mut self,
         runner: &AgentRunner,

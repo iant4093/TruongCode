@@ -1728,6 +1728,112 @@ async fn checked_live_patch_headings_keep_complete_names_or_just_an_accurate_fil
 }
 
 #[tokio::test]
+async fn native_patch_rows_keep_whole_line_counts_after_checked_labels_at_every_width() {
+    use crate::tui::theme::{ColorMode, Theme};
+    let provider = MockAnthropic::start().await;
+    for mono in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mono.then_some(20);
+        host.state.colors.choice = Some(if mono {
+            ColorMode::Never
+        } else {
+            ColorMode::Always
+        });
+        // PATCH includes two header-shaped source lines, two hunks and
+        // a missing newline annotation. Only actual edits contribute.
+        change(&mut host, "apply_patch", PATCH);
+        let separator = if mono { " - " } else { " · " };
+        let suffix = format!("{separator}+2/-3 lines");
+        let wide = visible_patch_headers(&mut host, 162);
+        assert!(
+            wide.contains(&format!("deleted removed.txt{suffix}")),
+            "{wide}"
+        );
+        let mut exact = false;
+        let mut fallback = false;
+        for width in 1..=155 {
+            let (lines, _) = render::transcript_lines(&host.state, width, &Theme::default());
+            let header = lines
+                .iter()
+                .find(|line| line.to_string().contains("apply_patch"));
+            let Some(header) = header else {
+                continue;
+            };
+            let body = header.to_string();
+            assert!(header.width() <= width, "{width}: {body}");
+            if body.contains('+') && body.contains(&format!("{separator}+")) {
+                assert!(body.ends_with(&suffix), "{width}: {body}");
+                assert!(
+                    body.contains("3 files") || body.contains("updated src/café.rs"),
+                    "{width}: {body}"
+                );
+                exact |= header.width() == width && body.contains("deleted removed.txt");
+            }
+            fallback |= body.contains("3 files") && !body.contains("updated");
+        }
+        assert!(exact && fallback);
+        host.state.view.hide_tool_details = true;
+        assert!(!visible_patch_headers(&mut host, 162).contains(&suffix));
+        host.state.view.hide_tool_details = false;
+        host.state.mini_replay = Some(20);
+        host.state.mini_quiet = true;
+        assert!(!visible_patch_headers(&mut host, 162).contains("+2/-3"));
+        host.state.mini_quiet = false;
+        host.state.paired_outputs.clear();
+        assert!(!visible_patch_headers(&mut host, 162).contains("+2/-3"));
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn native_patch_rows_distinguish_deletions_creations_and_incomplete_or_hidden_changes() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let deleted = format!(
+        "--- a/古い.txt\n+++ /dev/null\n@@ -1,12 +0,0 @@\n{}",
+        "-old\n".repeat(12)
+    );
+    change(&mut host, "apply_patch", &deleted);
+    change(
+        &mut host,
+        "apply_patch",
+        "--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1 @@\n+content\n",
+    );
+    change(&mut host, "apply_patch", "--- /dev/null\n+++ b/empty.txt\n");
+    let headers = visible_patch_headers(&mut host, 156);
+    assert!(
+        headers.contains("deleted 古い.txt · -12 lines"),
+        "{headers}"
+    );
+    assert!(headers.contains("added new.rs · +1 line"), "{headers}");
+    assert!(headers.contains("added empty.txt") && !headers.contains("+0"));
+    for diff in [
+        deleted.replace("-1,12", "-1,11"),
+        deleted.replace("-1,12", "-1,13"),
+        deleted.replace("-1,12", "-1,999999999999"),
+        deleted.replace("-old", "-tui-test-key"),
+        format!("{PATCH}{}", deleted.replace("-old", "-tui-test-key")),
+        format!("{deleted}{deleted}"),
+        deleted.replace("古い.txt", ".env"),
+    ] {
+        let mut host = test_host(&fixture).await;
+        change(&mut host, "apply_patch", &diff);
+        let header = visible_patch_headers(&mut host, 156);
+        assert!(
+            header.contains("apply_patch")
+                && !header.contains(" line")
+                && !header.contains("tui-test-key"),
+            "{header}"
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn untrusted_or_incomplete_changes_do_not_authorize_partial_patch_headings() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);
@@ -1779,6 +1885,7 @@ async fn untrusted_or_incomplete_changes_do_not_authorize_partial_patch_headings
         "failed",
         "truncated",
         "hidden",
+        "cancelled",
         "missing guard",
     ] {
         let mut host = test_host(&fixture).await;
@@ -1793,9 +1900,11 @@ async fn untrusted_or_incomplete_changes_do_not_authorize_partial_patch_headings
             is_error,
             truncated,
             message_id,
+            cancelled,
             ..
         } = &mut finish
         {
+            *cancelled = case == "cancelled";
             *is_error = case == "failed";
             *truncated = case == "truncated";
             if case == "wrong owner" {
@@ -1809,6 +1918,7 @@ async fn untrusted_or_incomplete_changes_do_not_authorize_partial_patch_headings
         host.handle_agent_event(finish);
         host.state.view.hide_tool_details = false;
         let header = visible_patch_headers(&mut host, 156);
+        assert!(!header.contains(" line"), "{case}: {header}");
         assert!(
             !header.contains("updated") && !header.contains("deleted") && !header.contains("files"),
             "{case}: {header}"

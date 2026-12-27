@@ -399,3 +399,94 @@ async fn text_run_discloses_partial_spend_when_a_followup_omits_token_counts() {
     assert_eq!(server.request_count(), 2);
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transcript_keeps_parent_progress_in_order_but_the_saved_answer_is_only_the_final_text() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("private-input.txt", "PRIVATE_CONTENT");
+    let script = [
+        split_reasoning(
+            &tool_use_turn("file", "read", &json!({"path":"private-input.txt"})),
+            "before",
+            false,
+        ),
+        split_reasoning(&text_turn("Done."), "after\n", false),
+    ];
+    let responses: Vec<_> = script.iter().cycle().take(6).cloned().collect();
+    let server = MockCassetteServer::start(write_cassette(&env, "transcript", &responses)).await;
+    env.write_models(server.base_url());
+    for thinking in [true, false] {
+        let mut args = vec!["run", "--ephemeral", "--format=transcript", "inspect"];
+        if thinking {
+            args.extend(["--thinking", "-o", "final.txt"]);
+        }
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 0, "readable transcript");
+        let report = stdout_of(&out);
+        let expected = if thinking {
+            "Thinking: 分割 before\ntool read started\ntool read ok\nThinking: 分割 after\nDone.\n"
+        } else {
+            "tool read started\ntool read ok\nDone.\n"
+        };
+        assert_eq!(report, expected);
+        let totals = stderr_of(&out);
+        assert!(totals.contains("| completed | 2 steps"));
+        for hidden in [
+            "PRIVATE_CONTENT",
+            "PRIVATE_SIGNATURE",
+            "private-input.txt",
+            "Thinking:",
+            "tool read",
+            "Done.",
+        ] {
+            assert!(!totals.contains(hidden), "{totals}");
+        }
+    }
+    assert_eq!(env.read_workspace_file("final.txt"), "Done.");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = temporary_command(
+        &env,
+        &[
+            "run",
+            "--ephemeral",
+            "--format=opencode-text",
+            "--thinking",
+            "inspect",
+            "-o",
+            "closed.txt",
+        ],
+    )
+    .stdout(writer)
+    .stderr(Stdio::piped())
+    .output()
+    .await
+    .unwrap();
+    assert_exit(&out, 0, "closed transcript");
+    assert_eq!(env.read_workspace_file("closed.txt"), "Done.");
+    assert_eq!(server.request_count(), 6);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn transcript_refuses_a_structured_stream_before_startup() {
+    let env = TestEnv::new();
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "--format=transcript",
+                "--output-schema",
+                "PRIVATE.json",
+                "x",
+            ],
+            None,
+            None,
+        )
+        .await;
+    assert_exit(&out, 1, "mixed stdout formats");
+    assert!(out.stdout.is_empty());
+    assert!(stderr_of(&out).contains("structured") && !stderr_of(&out).contains("PRIVATE"));
+    assert!(!env.db_path().exists());
+}

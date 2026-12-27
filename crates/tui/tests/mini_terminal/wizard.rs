@@ -135,6 +135,37 @@ fn wizard_corrects_the_session_count_and_runs_only_the_confirmed_json_selection(
 }
 
 #[test]
+fn wizard_masks_login_profile_labels_during_entry_and_review() {
+    for prefix in [&["login"][..], &["auth", "login"][..]] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let args = [prefix, &["openai", "--profile", "InitialLabel", "--wizard"]].concat();
+        let command = export_command(root.path(), &paths.workspace_root, &args);
+        let mut term = Pty::attach(command, true);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(
+            &mut term,
+            &["Command wizard", "--profile", "••••••", "F10 Review"],
+        );
+        term.send(b"\x1b[B\r");
+        screen.wait(&mut term, &["Edit --profile", "Masked value"]);
+        term.send(b"\x15SecondLabel\r");
+        screen.wait(
+            &mut term,
+            &["Command wizard", "› --profile", "••••••", "F10 Review"],
+        );
+        term.send(b"\x1b[21~");
+        screen.wait(&mut term, &["Run this command", "--profile", "••••••"]);
+        term.send(b"n");
+        assert!(finish_export(&mut term, 0).is_empty());
+        assert_eq!(Pty::primary(&term.bytes).trim(), "Wizard cancelled.");
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(!text.contains("InitialLabel") && !text.contains("SecondLabel"));
+        assert!(!paths.auth_file.exists() && !database_path(&paths).exists());
+    }
+}
+
+#[test]
 fn wizard_decline_discards_masked_repeatable_registration_fields_without_dispatching() {
     let root = tempfile::tempdir().unwrap();
     let paths = export_workspace(root.path());
@@ -404,6 +435,68 @@ fn wizard_short_debug_choice_needs_a_visible_review_after_resize_and_a_separate_
         serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
         serde_json::json!({"home":root.path()})
     );
+    assert!(Pty::primary(&term.bytes).trim().is_empty());
+    assert!(!database_path(&paths).exists());
+}
+
+#[test]
+fn wizard_fixed_choices_follow_jk_and_arrows_at_sixty_columns_then_dispatch_only_after_review() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let command = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["debug", "paths", "config", "--wizard"],
+    );
+    let mut term = Pty::attach_with_size(command, true, geometry(14, 60));
+    let mut screen = WorkbenchScreen {
+        parser: vt100::Parser::new(14.try_into().unwrap(), 60.try_into().unwrap(), 0),
+        parsed: 0,
+    };
+    screen.wait(&mut term, &["› <NAME>", "config", "Space Choose"]);
+    term.send(b" ");
+    screen.wait(
+        &mut term,
+        &["Choose <NAME>", "› config", "Path to print", "j/k Move"],
+    );
+    term.send(b"\x1b[B");
+    screen.wait(&mut term, &["› cache", "↑ ", "↓ "]);
+    term.send(b"jjjjjj");
+    screen.check(
+        &mut term,
+        &["› db", "10 of 10", "Enter Save"],
+        &["› cache", "config"],
+    );
+    term.send(b"j");
+    screen.wait(&mut term, &["› home", "1 of 10"]);
+    term.send(b"\x1b[A");
+    screen.wait(&mut term, &["› db", "10 of 10"]);
+    term.send(b"\x1b[B\r");
+    screen.wait(&mut term, &["› <NAME>", "\"home\"", "F10 Review"]);
+    term.send(b"\x1b[21~");
+    screen.wait(&mut term, &["Run this command", "\"home\"", "Y Run"]);
+    assert!(term.child.try_wait().unwrap().is_none());
+    term.send(b"y");
+    assert_eq!(
+        finish_export(&mut term, 0),
+        format!("{}\n", root.path().display()).as_bytes()
+    );
+    assert!(!database_path(&paths).exists());
+}
+
+#[test]
+fn wizard_keeps_session_id_pipes_empty_on_cancellation() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let command = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["session", "list", "--ids", "--wizard"],
+    );
+    let mut term = Pty::attach(command, true);
+    WorkbenchScreen::new().wait(&mut term, &["Command wizard", "F10 Review"]);
+    term.send(b"\x03");
+    assert!(finish_export(&mut term, 0).is_empty());
     assert!(Pty::primary(&term.bytes).trim().is_empty());
     assert!(!database_path(&paths).exists());
 }

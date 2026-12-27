@@ -10,7 +10,7 @@ use super::{aside_guard::PRIVATE, Background, Host, Overlay};
 use crate::{
     runtime::aside,
     tui::{
-        aside::{Menu, Phase, Review, Route, Running, STALE},
+        aside::{escaped_source, AnswerView, Menu, Phase, Review, Route, Running, STALE},
         export,
         state::TranscriptEntry,
     },
@@ -24,6 +24,24 @@ type Result<T> = std::result::Result<T, &'static str>;
 pub(super) struct Reply {
     id: Uuid,
     result: Result<Zeroizing<String>>,
+}
+
+// Removing markup can join fragments of a protected value. Check the
+// same projection as transcript copy, without retaining another answer.
+fn checked_answer(
+    answer: &str,
+    current: &aside::Guard,
+    sent: Option<&aside::Guard>,
+) -> Option<AnswerView> {
+    let safe = |value: &str| current.safe(value) && sent.is_none_or(|guard| guard.safe(value));
+    if !safe(answer) || escaped_source(answer).is_some_and(|source| !safe(&source)) {
+        return None;
+    }
+    let shown = crate::tui::markdown::search_text(answer, false);
+    if shown == answer {
+        return Some(AnswerView::Plain);
+    }
+    safe(&Zeroizing::new(shown.into_owned())).then_some(AnswerView::Markdown)
 }
 
 impl Host {
@@ -237,11 +255,13 @@ impl Host {
         let Overlay::Aside(menu) = &mut self.state.overlay else {
             return;
         };
-        let Phase::Answer(review, answer) = &menu.phase else {
+        let Phase::Answer(review, answer, view) = &mut menu.phase else {
             return;
         };
         if !fresh.is_ok_and(|(current, guard)| {
-            current == **review && review.workspace.is_current() && guard.safe(answer)
+            current == **review
+                && review.workspace.is_current()
+                && checked_answer(answer, &guard, None).is_some()
         }) {
             menu.question.clear();
             menu.cursor = 0;
@@ -256,6 +276,18 @@ impl Host {
             menu.cursor = menu.question.len();
             menu.set_phase(Phase::Edit);
             menu.error = Some("Edit the question. Enter for a fresh review.");
+        } else if *view == AnswerView::Markdown
+            || matches!(key.code, crossterm::event::KeyCode::Char('s' | 'S'))
+        {
+            // C on a formatted answer opens its source. A separate C is
+            // accepted only after that exact source was fully painted.
+            *view = if *view == AnswerView::Source {
+                AnswerView::Markdown
+            } else {
+                AnswerView::Source
+            };
+            menu.error = None;
+            menu.invalidate();
         } else {
             menu.error = Some(match send(answer).await {
                 Ok(status) => status,
@@ -280,10 +312,10 @@ impl Host {
         }
         let phase = match self.aside_review() {
             Ok((current, guard)) if current == **review => match reply.result {
-                Ok(answer) if guard.safe(&answer) && running.guard.safe(&answer) => {
-                    Phase::Answer(Arc::clone(review), answer)
-                }
-                Ok(_) => Phase::Failed(PRIVATE),
+                Ok(answer) => match checked_answer(&answer, &guard, Some(&running.guard)) {
+                    Some(view) => Phase::Answer(Arc::clone(review), answer, view),
+                    None => Phase::Failed(PRIVATE),
+                },
                 Err(reason) => Phase::Failed(reason),
             },
             _ => Phase::Failed(STALE),

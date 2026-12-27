@@ -3,7 +3,6 @@
 
 use super::{display, runtime, CliError, CliMode, RunArgs};
 use crate::worktrees;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -81,12 +80,9 @@ pub(super) async fn command(
                 ]
             })
             .collect();
+        let width = super::stats::layout::columns();
         super::print_listing(|out| {
-            write!(
-                out,
-                "{}",
-                super::render_table(&["STATE", "BRANCH", "DIRECTORY"], &rows)
-            )
+            super::inventory::write_table(out, width, &["STATE", "BRANCH", "DIRECTORY"], &rows)
         })
     }
 }

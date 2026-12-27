@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { effectiveKeymap } from '../lib/keymap';
+import { quickArchiveOwner } from '../lib/quickSwitch';
 import { CommandPalette } from '../components/CommandPalette';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { NOW, MESSAGE_ID, session, snapshot, userMessage } from './fixtures';
@@ -533,6 +534,220 @@ describe('Quick switcher tabs', () => {
 });
 
 describe('Quick switcher archive recovery in the desktop app', () => {
+  const target = rows[3]!;
+  const archive = (ids = [target.id], hidden: string[] = []) => localStorage.setItem(
+    SESSION_STATE_STORAGE_KEY, JSON.stringify({ archived: ids, hidden, pinned: [local.id], muted: [muted.id] }),
+  );
+  const stored = () => JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY)!);
+  const button = () => host.querySelector<HTMLButtonElement>('.palette-unarchive')!;
+  const calls = (name: string) => invoke.mock.calls.filter(([command]) => command === name);
+  const replay = 'replay_session_archives';
+
+  it('requires a unique known archived owner, including local chats beyond the recent page', () => {
+    const board = { ...inventory.board, activeSession: null };
+    const scope = { ...inventory, board, archived: [target.id, local.id] };
+    expect(quickArchiveOwner(local, { ...scope, source: { ...source, sessions: [] } })).toBe(true);
+    expect(quickArchiveOwner(target, scope)).toBe(false);
+    const overview = { ...source, sessions: [target] };
+    expect(quickArchiveOwner(target, { ...scope, source: overview })).toBe(true);
+    const alias = { ...target, id: ' ' + target.id + ' ' };
+    for (const candidate of [
+      { ...overview, sessions: [target, alias] },
+      { ...overview, sessions: [target, target] },
+      { ...overview, sessions: [{ ...target, title: 'Updated' }] },
+      { ...overview, sessions: [{ ...target, updated_at: target.updated_at + 1 }] },
+      { ...overview, sessions: [{ ...target, workspace_path: here }] },
+      { ...overview, sessions: [{ ...target, created_at: target.created_at + 1 }] },
+      { ...overview, running_session_ids: [target.id] },
+      { ...overview, running_session_ids: [alias.id] },
+      { ...overview, running_session_ids: ['unknown'] },
+    ]) expect(quickArchiveOwner(target, { ...scope, source: candidate })).toBe(false);
+    for (const patch of [{ hidden: [target.id] }, { pending: [target.id] }, { loading: true }, { archived: [] },
+      { error: true }, { board: { ...board, sessions: [alias] } }]) {
+      expect(quickArchiveOwner(target, { ...scope, source: overview, ...patch })).toBe(false);
+    }
+  });
+
+  it.each(['reordered', 'replaced', 'new inventory', 'renamed', 'busy', 'hidden', 'stale button', 'stale row'])(
+    'does not unarchive a changed or obscured selection or open its replacement (%s)', async reason => {
+      const ids = [visible.id, target.id];
+      archive(ids);
+      const onUnarchive = vi.fn(async () => true);
+      const onPickArchived = vi.fn();
+      const overview = { ...source, sessions: [local, visible, target] };
+      const props = { archived: [visible, target], inventory: { ...inventory, archived: ids, source: overview },
+        onPickArchived, onUnarchive };
+      await render(props);
+      await chooseScope('archived');
+      expect(titles()).toEqual([visible.title, target.title]);
+      await key('ArrowDown');
+      await key('ArrowDown');
+      expect(active()!.textContent).toContain(target.title);
+      expect(button().disabled).toBe(false);
+      expect(input().getAttribute('aria-keyshortcuts')).toContain('Shift+Enter');
+      if (reason.startsWith('stale')) {
+        const footer = reason === 'stale button';
+        const event = (type: string) => new MouseEvent(type, { bubbles: true, detail: 1, shiftKey: !footer });
+        await act(async () => { (footer ? button() : active()!).dispatchEvent(event('pointerdown')); });
+        await key('ArrowUp');
+        expect(active()!.textContent).toContain(visible.title);
+        await act(async () => { (footer ? button() : active()!).dispatchEvent(event('click')); });
+      } else {
+        if (reason === 'hidden') {
+          active()!.getBoundingClientRect = () => new DOMRect(0, 100, 100, 40);
+        } else {
+          if (reason === 'new inventory') await render({ ...props, inventory: { ...props.inventory, source: { ...overview } } });
+          if (reason === 'busy') await render({ ...props, archiveBlocked: 'Wait' });
+          if (reason === 'reordered') await render({ ...props, archived: [target] });
+          if (reason === 'replaced') await render({ ...props, archived: [visible, { ...target }] });
+          if (reason === 'renamed') await render({ ...props, archived: [visible, { ...target, title: 'Other' }] });
+          expect(button().disabled).toBe(true);
+        }
+        await key('Enter', { shiftKey: true });
+        await click('.palette-unarchive');
+      }
+      expect(onUnarchive).not.toHaveBeenCalled();
+      expect(onPickArchived).not.toHaveBeenCalled();
+      expect(stored().archived).toEqual(ids);
+      expect(close).not.toHaveBeenCalled();
+    });
+
+  async function mountArchived(reply: () => Promise<unknown>, stillArchived = () => true) {
+    archive();
+    invoke.mockImplementation(async (name: string) => {
+      switch (name) {
+        case 'bootstrap': return snapshot({ workspace_path: here, session: local, sessions: [local],
+          messages: [userMessage(MESSAGE_ID, 'Original', NOW, local.id)] });
+        case 'get_home_overview': return { ...source, sessions: [local, target] };
+        case 'list_projects': return groups;
+        case 'get_session_archives': return { [target.id]: stillArchived() };
+        case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+        case 'pending_questions': case 'pending_secret_requests': case 'list_empty_sessions': return [];
+        case replay: return reply();
+        default: throw new Error('Unexpected IPC ' + name);
+      }
+    });
+    await act(async () => root.render(createElement(App)));
+    const composer = host.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, 'Draft 雪');
+      composer.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await key('o', { ctrlKey: true }, window);
+    await chooseScope('archived');
+    await type('Archiv');
+    expect(titles()).toEqual([target.title]);
+    expect(button().disabled).toBe(true);
+    await key('Enter', { shiftKey: true });
+    expect(calls(replay)).toEqual([]);
+    await key('ArrowDown');
+    expect(button().disabled).toBe(false);
+    return composer;
+  }
+
+  it.each(['keyboard', 'button', 'shift click', 'denied', 'rejected', 'partial', 'hidden', 'concurrent', 'storage'])(
+    'keeps the query and current draft while restoring only a checked archived row in place (%s)', async outcome => {
+      const composer = await mountArchived(async () => {
+        if (outcome === 'denied') return false;
+        if (outcome === 'rejected') throw new Error('private host failure');
+        if (outcome === 'partial') return { ok: true };
+        return true;
+      });
+      const invalid = outcome === 'hidden' || outcome === 'concurrent';
+      if (outcome === 'hidden') archive([target.id], [target.id]);
+      if (outcome === 'concurrent') archive([target.id, visible.id]);
+      const original = Storage.prototype.setItem;
+      const save = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+        if (key === SESSION_STATE_STORAGE_KEY && outcome === 'storage') throw new Error('private host failure');
+        return original.call(this, key, value);
+      });
+      try {
+        for (const init of [{ repeat: true }, { isComposing: true }, { ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+          await key('Enter', { shiftKey: true, ...init });
+        }
+        expect(calls(replay)).toEqual([]);
+        if (outcome === 'button') {
+          act(() => button().focus());
+          await click('.palette-unarchive');
+        } else if (outcome === 'shift click') {
+          for (const name of ['pointerdown', 'click']) await act(async () => {
+            active()!.dispatchEvent(new MouseEvent(name, { bubbles: true, cancelable: true, shiftKey: true, detail: 1 }));
+          });
+        } else await key('Enter', { shiftKey: true });
+      } finally { save.mockRestore(); }
+      expect(calls(replay)).toEqual(invalid ? [] : [[replay, {
+        expectedWorkspace: here, owners: [[target.id, other, target.created_at]], archived: false,
+      }]]);
+      const success = ['keyboard', 'button', 'shift click', 'storage'].includes(outcome);
+      expect(titles()).toEqual(success ? [] : [target.title]);
+      if (outcome === 'storage') expect(host.textContent).toContain('Reopen the app to refresh the saved list.');
+      if (!success) expect(host.textContent).toContain('Could not verify the change');
+      expect(host.textContent).not.toContain('private host failure');
+      expect(stored()).toMatchObject({
+        archived: success && outcome !== 'storage' ? [] : outcome === 'concurrent' ? [target.id, visible.id] : [target.id],
+        hidden: outcome === 'hidden' ? [target.id] : [], muted: [muted.id], pinned: [local.id],
+      });
+      expect(document.activeElement).toBe(input());
+      expect(input().value).toBe('Archiv');
+      expect(selectedScope()).toBe('Archived');
+      await key('Escape');
+      expect(composer.isConnected).toBe(true);
+      expect(composer.value).toBe('Draft 雪');
+      expect(calls('open_session_anywhere')).toEqual([]);
+      expect(calls('set_session_archived')).toEqual([]);
+      expect(calls('search_workspace_files')).toEqual([]);
+    });
+
+  it.each(['dismiss', 'new query', 'other archives'])(
+    'keeps newer UI intact if the host finishes after %s', async reason => {
+      let resolve!: (success: boolean) => void;
+      let saved = true;
+      const composer = await mountArchived(() => new Promise<boolean>(done => { resolve = done; }), () => saved);
+      await key('Enter', { shiftKey: true });
+      expect(calls(replay)).toHaveLength(1);
+      if (reason === 'dismiss') await key('Escape');
+      if (reason === 'new query') await type('Updated text');
+      if (reason === 'other archives') archive([target.id, visible.id]);
+      saved = false;
+      await act(async () => resolve(true));
+      expect(stored().archived).toEqual(reason === 'other archives' ? [visible.id] : []);
+      if (reason === 'dismiss') expect(input()).toBeNull();
+      else {
+        expect(input().value).toBe(reason === 'new query' ? 'Updated text' : 'Archiv');
+        expect(document.activeElement).toBe(input());
+        expect(selectedScope()).toBe('Archived');
+        expect(active()).toBeNull();
+      }
+      expect(composer.value).toBe('Draft 雪');
+      expect(calls('open_session_anywhere')).toEqual([]);
+      expect(calls(replay)).toHaveLength(1);
+      expect(calls('set_session_archived')).toEqual([]);
+    });
+
+  it('serializes duplicate unarchive keys and clicks, tolerates a refusal and requires explicit retry', async () => {
+    let resolve!: (success: boolean) => void;
+    const reply = vi.fn().mockImplementationOnce(() => new Promise<boolean>(done => { resolve = done; }))
+      .mockResolvedValueOnce(true);
+    await mountArchived(reply);
+    await key('Enter', { shiftKey: true });
+    expect(button().disabled).toBe(true);
+    await key('Enter', { shiftKey: true });
+    await key('Enter');
+    await click('.palette-session-row');
+    expect(calls(replay)).toHaveLength(1);
+    expect(calls('open_session_anywhere')).toHaveLength(0);
+    await act(async () => resolve(false));
+    expect(stored().archived).toEqual([target.id]);
+    expect(button().disabled).toBe(false);
+    await key('Enter', { shiftKey: true });
+    expect(calls(replay)).toHaveLength(2);
+    expect(stored().archived).toEqual([]);
+    expect(active()).toBeNull();
+    await key('Enter', { shiftKey: true });
+    expect(calls(replay)).toHaveLength(2);
+    expect(calls('open_session_anywhere')).toEqual([]);
+  });
+
   it.each(['restore', 'reject', 'moved', 'hidden', 'concurrent', 'storage'])(
     'checks the owner and persisted visibility and restores only after a successful open (%s)',
     async (outcome) => {

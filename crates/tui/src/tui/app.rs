@@ -2126,6 +2126,7 @@ impl Host {
                             // input submit a draft before the new view is shown.
                             let previous_session = self.session_id;
                             let choosing = self.choosing_from_picker(&event);
+                            let terminal_visible = self.state.terminals.visible();
                             let resume = mini.as_ref()
                                 .filter(|surface| surface.confirming_exit(&self.state, &event))
                                 .and_then(|_| self.splash_review());
@@ -2152,7 +2153,17 @@ impl Host {
                                     break;
                                 }
                             }
+                            // A fresh terminal panel already owns input until
+                            // its first paint and again when dismissed. Marking
+                            // the draft as restored here would immediately
+                            // revoke the panel before the review can be seen.
+                            let terminal_handoff = choosing
+                                && self.session_id == previous_session
+                                && !terminal_visible
+                                && self.state.terminals.visible()
+                                && self.state.terminals.waiting();
                             if (choosing || self.session_id != previous_session)
+                                && !terminal_handoff
                                 && !self.state.overlay.is_modal()
                                 && self.state.prompt_available()
                                 && (!self.state.composer.is_empty() || self.state.has_files())
@@ -2803,6 +2814,12 @@ impl Host {
         use super::sidebar::{Action, Control};
         if !self.status_review_owner(self.session_id)
             || self
+                .state
+                .sidebar
+                .panel
+                .as_ref()
+                .is_some_and(|panel| panel.catalog_changed(&self.runtime))
+            || self
                 .turn_runner
                 .as_ref()
                 .is_some_and(|r| !self.same_tab_route(r))
@@ -2827,7 +2844,29 @@ impl Host {
             }
             Action::Overview => self.state.open_overview(),
             Action::Servers => self.open_status_view(self.session_id),
-            Action::TaskLabels { show: false, .. } => {}
+            Action::Setup(setup, picker) => {
+                use super::sidebar::{Picker, Setup};
+                if Setup::capture(&self.state) == Some(setup)
+                    && self.active_job.is_none()
+                    && self.turn_runner.is_none()
+                    && self.primary_route_current()
+                {
+                    match picker {
+                        Picker::Model => self.state.open_models(),
+                        Picker::Agent => self.state.open_agents(),
+                    }
+                }
+            }
+            Action::TaskLabels { show: false, .. } | Action::ServerLabels { show: false, .. } => {}
+            Action::ServerLabels { screen, show: true } => {
+                if self.reviewed_mcp_config() {
+                    if let Ok(guard) =
+                        excerpt_host::reference_protection(&self.runtime, &self.secret_store)
+                    {
+                        self.state.show_server_labels(screen, &self.runtime, &guard);
+                    }
+                }
+            }
             Action::Tasks | Action::TaskLabels { show: true, .. } => {
                 if action == Action::Tasks {
                     self.state.open_todos(false);
@@ -3118,6 +3157,14 @@ impl Host {
             if let Overlay::TurnRedo(menu) = &mut self.state.overlay {
                 menu.reset();
             }
+            if let Overlay::Fork(menu) = &mut self.state.overlay {
+                menu.visible = false;
+                menu.armed = None;
+                if let Some(page) = &mut menu.undo {
+                    *page = Default::default();
+                    menu.offset = 0;
+                }
+            }
             if let Overlay::PendingSteers(menu) = &mut self.state.overlay {
                 menu.invalidate();
             }
@@ -3324,6 +3371,17 @@ impl Host {
                     return true;
                 }
                 if self.state.delete_confirmation_key(key) && !self.take_delete_frame() {
+                    return true;
+                }
+                if matches!(&self.state.overlay, Overlay::Fork(menu) if menu.undo.is_some())
+                    && self.state.prompt_available()
+                    && key.modifiers == crossterm::event::KeyModifiers::CONTROL
+                    && matches!(key.code, crossterm::event::KeyCode::Char('d' | 'D'))
+                {
+                    if !selected && !clipboard && key.kind == crossterm::event::KeyEventKind::Press
+                    {
+                        Box::pin(self.confirm_interruption_undo()).await;
+                    }
                     return true;
                 }
                 if matches!(self.state.overlay, Overlay::TurnRedo(_))

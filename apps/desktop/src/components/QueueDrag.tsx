@@ -1,7 +1,8 @@
-import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { GripVertical } from 'lucide-react';
 import type { QueuedPrompt, QueueDirection } from '../lib/followups';
 import { liftQueueRow, queueOffset, type QueueLift, type QueueRow } from '../lib/queueDrag';
+import { visibleQueueAction } from '../lib/queueFocus';
 
 type Reorder = (item: QueuedPrompt, position: number) => void;
 type SteerReview = { canReview(item: QueuedPrompt): boolean; review(item: QueuedPrompt): void };
@@ -48,6 +49,8 @@ export function useQueueDrag(
   const hint = useId();
   const list = useRef<HTMLOListElement>(null);
   const active = useRef<Gesture | null>(null);
+  const pointerDrag = useCallback((button: HTMLButtonElement) =>
+    active.current?.button === button && !!active.current.pointer, []);
   const [lift, setLift] = useState<QueueLift | null>(null);
   const [review, setReview] = useState(false);
   const canReview = (index: number) => !!items[index] && !!steer?.canReview(items[index]);
@@ -111,7 +114,7 @@ export function useQueueDrag(
 
   function start(button: HTMLButtonElement, from: number, event?: PointerEvent<HTMLButtonElement>) {
     const node = list.current;
-    if (!node || disabled || !onReorder || active.current || (items.length < 2 && !canReview(from)) ||
+    if (!node || disabled || !onReorder || active.current || !visibleQueueAction(button) || (items.length < 2 && !canReview(from)) ||
         node.children.length !== items.length || !node.children[from]?.contains(button)) return;
     button.focus({ preventScroll: true });
     if (document.activeElement !== button) return;
@@ -181,6 +184,7 @@ export function useQueueDrag(
     }
     if (key === 'Escape' || !ready(gesture)) return finish();
     if (gesture.pointer || !gesture.move) return;
+    if (!visibleQueueAction(gesture.button)) return finish();
     if (pick || key === 'Tab') {
       if (!event.repeat) finish(true);
       return;
@@ -200,6 +204,7 @@ export function useQueueDrag(
 
   return {
     list,
+    pointerDrag,
     steerDrop: lift && canReview(lift.from) ? (review ? 'selected' : 'available') : undefined,
     help: onReorder && (items.length > 1 || canReview(0)) && <>
       <span className="sr-only" id={hint}>

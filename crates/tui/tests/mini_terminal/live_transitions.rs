@@ -363,6 +363,111 @@ const PATCH: &str = "*** Begin Patch
 *** End Patch";
 
 #[tokio::test]
+async fn low_grouped_edit_follows_real_approved_patch_and_keeps_inspection_explicit() {
+    // Unlike SOURCE, this fixture has no protected "token" marker.
+    let source = "fn next(items: &[Item], index: usize) -> Option<&Item> {
+    if index + 1 < items.len() {
+        return items.get(index);
+    }
+    None
+}
+";
+    let patch = "*** Begin Patch
+*** Update File: src/parser.rs
+@@
+ fn next(items: &[Item], index: usize) -> Option<&Item> {
+-    if index + 1 < items.len() {
++    if index < items.len() {
+         return items.get(index);
+*** End Patch";
+    for mode in ["mini", "tui"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chat = Chat::start(dir.path(), mode, "low").await;
+        let project = chat.paths.workspace_root.clone();
+        fs::create_dir(project.join("src")).unwrap();
+        let file = project.join("src/parser.rs");
+        fs::write(&file, source).unwrap();
+        let calls = [
+            ("bash", json!({"command":"printf x >> shell-runs"})),
+            ("read", json!({"path":"src/parser.rs","offset":1,"limit":4})),
+            ("apply_patch", json!({"patchText":patch})),
+        ];
+        let answer = "Fixed the bound.";
+        let before = "if index + 1 < items.len()";
+        let after = "if index < items.len()";
+        let summary = "▸ Activity · 1 command · 1 edit · 1 read";
+        chat.tools(&calls, false).await;
+        chat.check(
+            &[
+                "permission required",
+                "allow once",
+                "Update src/parser.rs",
+                before,
+                after,
+            ],
+            &[answer, summary],
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), source);
+        chat.term.send(b"y");
+        chat.reply(answer, &["call_0", "call_1", "call_2"]).await;
+        let done = chat.screen.parser.screen().contents();
+        assert_eq!(done.matches(summary).count(), 1, "{done}");
+        for hidden in [before, after, "updated src/parser.rs", "bash · exit 0"] {
+            assert!(!done.contains(hidden), "{done}");
+        }
+        chat.term.send(b"\x06");
+        chat.check(&["Find"], &[]);
+        chat.term.send(b"Fixed the bound");
+        chat.check(&["1/1", answer], &[before, after]);
+        chat.term.send(b"\x1b");
+        chat.check(&[summary, answer], &["1/1", before, after]);
+
+        chat.term.send(b"\x18k");
+        chat.check(
+            &[
+                "▾ Activity",
+                "bash · exit 0",
+                "read src/parser.rs",
+                "updated src/parser.rs",
+                "+1/-1 lines",
+            ],
+            &[before, after],
+        );
+        chat.term.send(b"\x18k");
+        chat.check(
+            &[summary, answer],
+            &["updated src/parser.rs", before, after],
+        );
+        chat.term.send(b"t");
+        chat.check(
+            &[
+                "-    if index + 1 < items.len()",
+                "+    if index < items.len()",
+                answer,
+            ],
+            &[summary, "permission required"],
+        );
+        let saved = chat.finish(answer);
+        assert_eq!(fs::read(project.join("shell-runs")).unwrap(), b"x");
+        assert_eq!(
+            fs::read_to_string(file).unwrap(),
+            source.replace("index + 1", "index")
+        );
+        assert_eq!(saved[6].parts.len(), calls.len());
+        for (i, (tool, input)) in calls.iter().enumerate() {
+            let id = format!("call_{i}");
+            assert_eq!(
+                saved[5].parts[i],
+                MessagePart::tool_call(&id, *tool, input.clone())
+            );
+            assert!(matches!(&saved[6].parts[i],
+                MessagePart::ToolResult { call_id, name, is_error: false, cancelled: false, exit_code, .. }
+                    if call_id == &id && name == tool && *exit_code == (i == 0).then_some(0)));
+        }
+    }
+}
+
+#[tokio::test]
 async fn one_live_turn_keeps_failed_shell_ranged_read_and_approved_patch_on_separate_rows() {
     for mode in ["mini", "tui"] {
         let dir = tempfile::tempdir().unwrap();
@@ -555,6 +660,15 @@ async fn native_patch_rows_keep_real_changes_separate_from_errors_shell_and_sear
         assert!(patches[0].contains("updated src/lexer.rs") && !patches[0].contains("lookalike"));
         assert!(patches[1].contains("added docs/lexer.md"));
         assert!(patches[2].contains(" · failed") && !patches[2].contains("src/keep.rs"));
+        assert!(
+            patches[0].contains("deleted src/old.rs · +1/-2 lines"),
+            "{done}"
+        );
+        assert!(
+            patches[1].contains("added docs/lexer.md · +1 line"),
+            "{done}"
+        );
+        assert!(!patches[2].contains(" line"), "{done}");
         assert_eq!(
             fs::read_to_string(project.join("src/lexer.rs")).unwrap(),
             "fn peek() {}\n++ b/lookalike.rs\n"

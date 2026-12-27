@@ -573,6 +573,95 @@ fn narrow_account_lists_preserve_unicode_aliases_statuses_and_json_without_promp
 }
 
 #[test]
+fn narrow_secret_lists_and_receipts_keep_names_scopes_timestamps_and_literal_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let project = paths
+        .workspace_root
+        .join(format!("local · {}", "界e\u{301}".repeat(14)));
+    fs::create_dir(&project).unwrap();
+    let command = |args: &[&str]| {
+        let mut cmd = export_command(root.path(), &project, args);
+        cmd.env_remove("PICKER_TEST_API_KEY");
+        cmd
+    };
+    let compact = |text: &str| text.split_whitespace().collect::<String>();
+    let sample = "synthetic-write-only-value";
+    let terminal = |args: &[&str], width| {
+        let piped = args.contains(&"set");
+        let mut term = Pty::attach_input(command(args), false, geometry(30, width), piped);
+        if piped {
+            term.child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(sample.as_bytes())
+                .unwrap();
+        }
+        wait_for_export_exit(&mut term, 0);
+        let text = String::from_utf8(term.bytes.clone())
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert!(!compact(&text).contains(sample));
+        assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
+        if !args.contains(&"--json") {
+            let columns = if width == 0 { 80 } else { usize::from(width) };
+            for row in text.lines() {
+                assert!(
+                    ratatui::text::Span::raw(row).width() <= columns,
+                    "{width}: {row:?}"
+                );
+                assert!(!row.trim_start().starts_with('\u{301}'));
+            }
+        }
+        text
+    };
+    let list = ["secrets", "list"];
+    assert!(compact(&terminal(&list, 14)).contains("Noenvsecretsareconfigured"));
+    assert!(!paths.secrets_file().exists());
+    let name = format!("T2335_{}", "A".repeat(58));
+    for (width, args, scope) in [
+        (
+            512,
+            &["secrets", "set", "GLOBAL_TEST", "--global"][..],
+            "global",
+        ),
+        (18, &["secrets", "set", name.as_str()][..], "project"),
+    ] {
+        let text = compact(&terminal(args, width));
+        assert!(text.contains(&format!("Saved{scope}secret`{}`", args[2])));
+        assert!(text.contains("UTC") && text.contains("secrets.json"));
+        assert!(text.contains("local·界e\u{301}") && text.contains("write-only"));
+    }
+    let before = fs::read(paths.secrets_file()).unwrap();
+    let plain = command(&list).output().unwrap();
+    assert!(plain.status.success() && plain.stderr.is_empty());
+    let plain = String::from_utf8(plain.stdout).unwrap();
+    assert!(!plain.contains(sample));
+    assert_eq!(plain.lines().count(), 5);
+    assert!(plain.contains("GLOBAL  GLOBAL_TEST") && plain.contains(&format!("PROJECT {name}")));
+    assert_eq!(plain.matches(" UTC").count(), 2);
+    assert_eq!(terminal(&list, 512), plain);
+    for width in [0, 14, 18, 36, 60, 80] {
+        assert_eq!(compact(&terminal(&list, width)), compact(&plain));
+    }
+    let json = ["secrets", "list", "--json"];
+    let pipe = command(&json).output().unwrap();
+    assert!(pipe.status.success() && pipe.stderr.is_empty());
+    let text = terminal(&json, 14);
+    assert_eq!(text.as_bytes(), pipe.stdout);
+    assert_eq!(text.lines().count(), 1);
+    let data: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(data["global"][0]["name"], "GLOBAL_TEST");
+    assert_eq!(data["project"][0]["name"], name);
+    assert!(fs::read(paths.secrets_file()).unwrap() == before);
+    let remove = ["secrets", "remove", &name];
+    assert!(compact(&terminal(&remove, 18)).contains(&format!("Removedprojectsecret`{name}`from")));
+    assert!(compact(&terminal(&remove, 14)).contains("nothingtoremove"));
+    assert!(!paths.auth_file.exists() && !database_path(&paths).exists());
+}
+
+#[test]
 fn empty_account_lists_fit_a_small_terminal_and_create_no_accounts() {
     let root = tempfile::tempdir().unwrap();
     let paths = export_workspace(root.path());
@@ -718,6 +807,202 @@ fn profile_search_never_shows_or_selects_a_name_containing_another_saved_key() {
     wait_for_export_exit(&mut pty, 1);
     assert_eq!(store.load().unwrap(), before);
     private_output(&pty);
+}
+
+#[test]
+fn guided_profile_login_requires_a_deliberate_action_and_hidden_new_name() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let mut pty = launch(root.path(), &paths, &["auth", "login", "--method=profile"]);
+    pty.wait("Provider number or ID");
+    pty.send(b"ope\r");
+    let mut screen = WorkbenchScreen::new();
+    screen.check(
+        &mut pty,
+        &[
+            "Choose a profile action",
+            "1. create (new profile)",
+            "Action number or name",
+            "Esc cancels",
+        ],
+        &["replace", "API key for provider"],
+    );
+    pty.send(b"replace");
+    screen.check(&mut pty, &["No actions found"], &["API key for provider"]);
+    pty.send(b"\x15create\r");
+    pty.wait("New profile name");
+    pty.send(b"\r");
+    pty.wait("Profile name required");
+    pty.wait("New profile name");
+    pty.send(b"LocalEast\r");
+    pty.wait("API key for provider");
+    assert!(!paths.auth_file.exists());
+    pty.send(b"synthetic-east\r");
+    wait_for_export_exit(&mut pty, 0);
+    let saved = paths.auth_store().load().unwrap();
+    assert_eq!(saved.providers.len(), 1);
+    assert_eq!(saved.providers["openai"].active_profile(), "LocalEast");
+    assert!(saved.providers["openai"].api_key == "synthetic-east");
+    let text = String::from_utf8_lossy(&pty.bytes);
+    assert!(text.contains("Saved API key for the reviewed profile."));
+    assert!(!text.contains("LocalEast"));
+    private_output(&pty);
+}
+
+#[test]
+fn guided_profile_login_offers_only_unambiguous_public_replacement_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let source = r#"
+[providers.openai]
+api_key = "synthetic-active"
+active_profile = "West"
+[providers.openai.inactive_profiles]
+west = "synthetic-twin"
+Empty = "   "
+Padded = "synthetic-padded"
+" padded" = "synthetic-neighbor"
+Lake = "synthetic-excluded"
+[providers.other]
+api_key = "Lake"
+"#;
+    fs::create_dir_all(paths.auth_file.parent().unwrap()).unwrap();
+    fs::write(&paths.auth_file, source).unwrap();
+    let args = ["login", "openai", "--method", "profile"];
+    let mut pty = launch(root.path(), &paths, &args);
+    let mut screen = WorkbenchScreen::new();
+    screen.check(
+        &mut pty,
+        &["1. create", "Action number or name"],
+        &["replace"],
+    );
+    pty.send(b"\r");
+    wait_for_export_exit(&mut pty, 1);
+    assert!(String::from_utf8_lossy(&pty.bytes).contains("Cancelled."));
+    assert!(fs::read_to_string(&paths.auth_file).unwrap() == source);
+    private_output(&pty);
+
+    let eligible = source.replace("Empty =", "Public = 'synthetic-before'\nEmpty =");
+    fs::write(&paths.auth_file, &eligible).unwrap();
+    let mut pty = launch(root.path(), &paths, &args);
+    pty.wait("2. replace (saved profile)");
+    pty.wait("Action number or name");
+    pty.send(b"\x1b[B\r");
+    let mut screen = WorkbenchScreen::new();
+    screen.check(
+        &mut pty,
+        &["1. Public", "Choose a profile number", "1 / 1"],
+        &["(selected)", "Lake", "West", "west", "Padded", "Empty"],
+    );
+    pty.send(b"1\r");
+    pty.wait("API key for provider");
+    assert!(fs::read_to_string(&paths.auth_file).unwrap() == eligible);
+    pty.send(b"synthetic-new\r");
+    wait_for_export_exit(&mut pty, 0);
+    let saved = paths.auth_store().load().unwrap();
+    assert_eq!(saved.providers["openai"].active_profile(), "Public");
+    assert!(saved.providers["openai"].api_key == "synthetic-new");
+    assert!(saved.providers["other"].api_key == "Lake");
+    assert!(!String::from_utf8_lossy(&pty.bytes).contains("Lake"));
+    private_output(&pty);
+}
+
+#[test]
+fn guided_profile_login_rejects_oversized_choices_without_showing_actions_or_names() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let mut source =
+        "[providers.openai]\napi_key = 'synthetic-active'\n[providers.openai.inactive_profiles]\n"
+            .to_owned();
+    for index in 0..4096 {
+        source.push_str(&format!("Case{index}='synthetic-saved'\n"));
+    }
+    fs::create_dir_all(paths.auth_file.parent().unwrap()).unwrap();
+    fs::write(&paths.auth_file, &source).unwrap();
+    let mut pty = launch(
+        root.path(),
+        &paths,
+        &["login", "openai", "--method=profile"],
+    );
+    wait_for_export_exit(&mut pty, 1);
+    let text = String::from_utf8_lossy(&pty.bytes);
+    assert!(text.contains("Too many saved profiles"));
+    for hidden in [
+        "Case0",
+        "Action number",
+        "Choose a profile number",
+        "API key for provider",
+    ] {
+        assert!(!text.contains(hidden));
+    }
+    assert!(fs::read_to_string(&paths.auth_file).unwrap() == source);
+    private_output(&pty);
+}
+
+#[test]
+fn guided_profile_login_stops_on_stale_menus_and_cancelled_or_unavailable_input() {
+    let args = ["login", "openai", "--method=profile"];
+    for stage in [
+        "route", "provider", "hidden", "name", "choice", "key", "output",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let store = paths.auth_store();
+        store.save_profile("openai", "West", KEY).unwrap();
+        let mut pty = if stage == "output" {
+            let cmd = export_command(root.path(), &paths.workspace_root, &args);
+            Pty::attach(cmd, true)
+        } else {
+            launch(root.path(), &paths, &args)
+        };
+        if stage != "output" {
+            pty.wait("Action number or name");
+        }
+        match stage {
+            "route" => fs::write(
+                root.path().join("catalog.toml"),
+                CATALOG.replace(":9/v1", ":8/v1"),
+            )
+            .unwrap(),
+            "provider" => store
+                .save_profile("openai", "New", "synthetic-current")
+                .unwrap(),
+            "hidden" => store.save_api_key("other", "West").unwrap(),
+            _ => {}
+        }
+        let before = fs::read(&paths.auth_file).unwrap();
+        if stage == "name" {
+            pty.send(b"1\r");
+            pty.wait("New profile name");
+            pty.send(b"LocalEast\x1b");
+        } else if stage != "output" {
+            pty.send(b"2\r");
+            if matches!(stage, "choice" | "key") {
+                pty.wait("Choose a profile number");
+                if stage == "key" {
+                    pty.send(b"1\r");
+                    pty.wait("API key for provider");
+                    pty.send(b"synthetic-draft");
+                }
+                pty.send(b"\x1b");
+            }
+        }
+        wait_for_export_exit(&mut pty, 1);
+        let text = String::from_utf8_lossy(&pty.bytes);
+        if matches!(stage, "route" | "provider" | "hidden") {
+            assert!(
+                text.contains("changed") && !text.contains("West"),
+                "{stage}"
+            );
+        }
+        if stage == "output" {
+            assert!(text.contains("in a terminal") && !text.contains("Action number"));
+        }
+        assert!(!text.contains("LocalEast"));
+        assert_eq!(text.contains("API key for provider"), stage == "key");
+        assert!(fs::read(&paths.auth_file).unwrap() == before);
+        private_output(&pty);
+    }
 }
 
 #[test]
@@ -873,6 +1158,58 @@ fn login_answers_recheck_before_secret_entry_and_after_the_key_for_an_absent_pro
         assert_eq!(text.contains("API key for provider"), late);
         assert!(!text.contains("PrivateLabel"));
         private_output(&pty);
+    }
+}
+
+#[test]
+fn login_profile_label_stays_private_when_another_provider_changes_during_review() {
+    for step in ["label", "answer", "explicit", "separate"] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let store = paths.auth_store();
+        store.save_profile("openai", "home", KEY).unwrap();
+        let args = if step == "explicit" {
+            &["login", "openai", "--profile", "TeamLake"][..]
+        } else {
+            &["auth", "login", "openai", "--answer", "action=create"]
+        };
+        let mut pty = launch(root.path(), &paths, args);
+        if step != "explicit" {
+            pty.wait("New profile name");
+            if step != "label" {
+                pty.send(b"TeamLake\r");
+            }
+        }
+        if step != "label" {
+            pty.wait("API key for provider");
+        }
+        let distinct = step == "separate";
+        store
+            .save_profile("other", "first", if distinct { "Forest" } else { "Lake" })
+            .unwrap();
+        store
+            .save_profile("other", "second", "synthetic-other")
+            .unwrap();
+        let before = fs::read(&paths.auth_file).unwrap();
+        if step == "label" {
+            pty.send(b"TeamLake\r");
+        } else {
+            pty.send(b"synthetic-submitted\r");
+        }
+        wait_for_export_exit(&mut pty, if distinct { 0 } else { 1 });
+        let text = String::from_utf8_lossy(&pty.bytes);
+        assert_eq!(text.contains("API key for provider"), step != "label");
+        assert_eq!(text.contains("public profile name"), !distinct);
+        assert!(!text.contains("Lake") && !text.contains("Forest"));
+        assert!(!text.contains("auth.toml"));
+        private_output(&pty);
+        if distinct {
+            let saved = store.load().unwrap();
+            assert_eq!(saved.providers["openai"].active_profile(), "TeamLake");
+            assert_eq!(saved.providers["other"].active_profile(), "second");
+        } else {
+            assert!(fs::read(&paths.auth_file).unwrap() == before);
+        }
     }
 }
 

@@ -1367,6 +1367,19 @@ impl AppState {
         self.jump_to_entry(index);
     }
 
+    // A compact edit is an initial display choice, never a reason to
+    // collapse something the user has already selected or opened.
+    pub(super) fn group_live_edits(&self) -> bool {
+        self.view.verbosity == Verbosity::Low
+            && !self.mode.is_read_only()
+            && self.busy
+            && !self.cancelling
+            && self.selected_tool.is_none()
+            && self.pending_permission.is_none()
+            && self.pending_secret.is_none()
+            && self.pending_question.is_none()
+    }
+
     /// Only the last live tool can share the preceding thought's line.
     /// Keep the ordinary tool header so the reader can select it or
     /// expand it even as the running clock advances.

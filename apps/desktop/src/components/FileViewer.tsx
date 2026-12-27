@@ -207,7 +207,7 @@ import {
 } from './ContextMenu';
 
 import { CommandPalette } from './CommandPalette';
-import { FileSource, type FileContextActions, type FileSelectionCommand } from './FileSource';
+import { FileSource, keepSourceSelection, type FileContextActions, type FileSelectionCommand } from './FileSource';
 import { indexOffice } from '../lib/officeFind';
 import { OfficeReader } from './OfficeReader';
 import { useFileOutline, type OutlineJump } from './FileOutline';
@@ -221,6 +221,7 @@ import { useFileViewerKeys, type ExpandedVideo } from '../lib/fileViewerKeys';
 import { FileTabsBar, type FileTabControls } from './FileTabsBar';
 import type { FilePosition } from '../lib/fileTabs';
 import { snapshotFile, snapshotLine, type FileSnapshot } from '../lib/fileSnapshot';
+import { fileWrapLabel } from '../lib/fileWrap';
 import { useRoomBelowReview } from '../lib/workspaceDockOverlay';
 
 type MediaState =
@@ -1126,6 +1127,7 @@ export function FileViewer({
     watch: watchEvent?.seq,
     scope: JSON.stringify([expectedWorkspace, tabs?.tabs.workspace, tabs?.tabs.root, outlineSession]),
     finding: find.open,
+    match: find.open ? find.markdown : null,
     blocked: viewerInert || !previewReady || (!!tabs && !sourceReady) || headingTarget ||
       !!request || !!definition.panel || !!outline.panel,
   });
@@ -2020,9 +2022,12 @@ export function FileViewer({
             {reviewRoom && keepButton(onKeepBelowReview, true)}
             {keepButton(onKeepSource)}
             {mode === 'source' && find.available && onWrapLinesChange && (
-              <button type="button" className="icon-button file-wrap-toggle" aria-label="Wrap file lines"
-                aria-pressed={wrapLines} title={wrapLines ? 'Stop wrapping file lines' : 'Wrap file lines'}
-                onClick={() => onWrapLinesChange(!wrapLines)}>
+              <button type="button" className="icon-button file-wrap-toggle" aria-label={fileWrapLabel(path)}
+                aria-pressed={wrapLines} title={fileWrapLabel(path, wrapLines)}
+                onMouseDown={keepSourceSelection}
+                onClick={() => {
+                  if (!suspended && (currentFile?.() ?? true)) onWrapLinesChange(!wrapLines);
+                }}>
                 <WrapText size={14} aria-hidden="true" />
               </button>
             )}

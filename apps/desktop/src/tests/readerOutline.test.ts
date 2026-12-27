@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { jumpToReaderHeading, readerHeadings, rememberReadingPoint } from '../lib/readerOutline';
+import { indexMarkdown } from '../lib/markdownFind';
+import { searchFile } from '../lib/fileSearch';
 
 let viewport: HTMLDivElement;
 let root: HTMLDivElement;
@@ -72,6 +74,37 @@ it('bounds text and count on huge inputs, keeping valid Unicode', () => {
   expect(index.rows).toHaveLength(1024);
   expect(index.truncated).toBe(true);
   expect(index.rows[0].label).toBe('x'.repeat(319) + '…');
+});
+
+it('keeps a visible Find match on screen in a reflowed paragraph without redisplaying a retired or scrolled-away hit', () => {
+  root.innerHTML = '<div class="md-body"><p>one needle</p><p>another needle</p></div>';
+  const index = indexMarkdown(root.querySelector<HTMLElement>('.md-body')!);
+  const hits = searchFile(index.lines, 'needle');
+  const match = { index, hits, current: 1 };
+  const range = index.range(hits.at(1)!)!;
+  const read = vi.spyOn(index, 'range').mockReturnValue(range);
+  let top = 220;
+  Object.defineProperty(range, 'getBoundingClientRect', { value: () => new DOMRect(48, top, 36, 14) });
+  Object.defineProperties(viewport, {
+    scrollHeight: { value: 3000 }, clientHeight: { value: 400 }, currentCSSZoom: { value: 1.25 },
+  });
+  vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 80, 500, 500));
+  const restore = rememberReadingPoint(root, match)!;
+  expect(read).toHaveBeenCalledExactlyOnceWith(hits.at(1));
+  top += 750;
+  restore();
+  expect(viewport.scrollTop).toBeCloseTo(600);
+  // The current hit is out of view. Clicking Full width should now anchor
+  // at the user's own reading position instead of dragging the page back.
+  const manual = rememberReadingPoint(root, match)!;
+  top = 200;
+  manual();
+  expect(viewport.scrollTop).toBeCloseTo(600);
+  const replaced = rememberReadingPoint(root, match)!;
+  top = 380;
+  index.root.replaceChildren();
+  replaced();
+  expect(viewport.scrollTop).toBeCloseTo(600);
 });
 
 it('keeps a paragraph at the same offset during reflow without moving a retired or covered document', () => {

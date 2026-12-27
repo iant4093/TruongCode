@@ -142,7 +142,7 @@ impl Diagnosis {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Route {
     agent: Option<String>,
     model: String,
@@ -208,8 +208,8 @@ impl View {
     }
 }
 
-/// Briefly borrow the cached global metadata. Only the status picker
-/// retains names. The sidebar stores counts, even when a launch failed.
+/// Briefly borrow the cached global metadata. The sidebar keeps a count
+/// and anonymous health summary until a user explicitly requests labels.
 pub(super) struct Connection<'a> {
     pub name: &'a str,
     pub entry: &'a McpServerConfig,

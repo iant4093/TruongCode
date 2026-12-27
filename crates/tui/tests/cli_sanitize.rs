@@ -184,8 +184,8 @@ fn both_cli_export_spellings_keep_file_and_console_sanitized() {
     let id = session.id.to_string();
     let (expected, _) = export_sanitized_session_json(&repo, &session).unwrap();
     let raw = export_session_json(&repo, &session).unwrap();
-    let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
             .args(args)
             .current_dir(&workspace)
             .env("XDG_CONFIG_HOME", folder.join("config"))
@@ -196,7 +196,10 @@ fn both_cli_export_spellings_keep_file_and_console_sanitized() {
             .env("APPDATA", folder.join("config"))
             .env("LOCALAPPDATA", folder.join("data"))
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    let run = |args: &[&str]| {
+        let output = invoke(args);
         assert!(
             output.status.success() && output.stderr.is_empty(),
             "{output:?}"
@@ -235,6 +238,16 @@ fn both_cli_export_spellings_keep_file_and_console_sanitized() {
         std::fs::read_to_string(workspace.join(file)).unwrap(),
         expected
     );
+    let duplicate = invoke(&["session", "export", &id, "--sanitize", "-o", file]);
+    assert_eq!(duplicate.status.code(), Some(1));
+    assert!(duplicate.stdout.is_empty());
+    let error = String::from_utf8(duplicate.stderr).unwrap();
+    assert!(error.contains("already exists") && !error.contains("private-"));
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(file)).unwrap(),
+        expected
+    );
+    std::fs::remove_file(workspace.join(file)).unwrap();
     let human = run(&["session", "export", &id, "--sanitize", "-o", file]);
     assert_eq!(human.trim(), "Exported sanitized summary (6 messages).");
     assert_eq!(

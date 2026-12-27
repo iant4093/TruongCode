@@ -169,10 +169,11 @@ pub(super) fn load<'a>(
             // MCP URLs, headers, arguments and environment assignments may
             // contain credentials. Auth and secret values have their own
             // existing masked prompts after dispatch.
-            sensitive: matches!(
-                key,
-                "header" | "env" | "url" | "command" | "token" | "password" | "answer"
-            ),
+            sensitive: (node.get_name() == "login" && key == "profile")
+                || matches!(
+                    key,
+                    "header" | "env" | "url" | "command" | "token" | "password" | "answer"
+                ),
         });
     }
     fields.sort_by_key(|field| (!field.arg.is_positional(), field.arg.get_index()));

@@ -79,6 +79,14 @@ fn local_path(path: &Path) -> Result<PathBuf, StorageError> {
 }
 
 impl Snapshot {
+    /// Two independent reads can span journal creation or a checkpoint.
+    /// Only the owner of the main database must match across those reads.
+    pub(crate) fn same_database(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.directory == other.directory
+            && self.database == other.database
+    }
+
     fn inspect(path: &Path) -> Result<Option<Self>, StorageError> {
         let parent = path.parent().ok_or_else(unavailable)?;
         let Some(directory) = parent_id(parent).map_err(|_| unavailable())? else {

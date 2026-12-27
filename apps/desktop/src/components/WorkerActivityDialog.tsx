@@ -4,6 +4,7 @@ import {
   dismissSessionWorkers, listSessionWorkers, stopSessionWorker, type ActiveWorker, type WorkerActivity,
 } from '../contract';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
+import { guardStopKey } from '../lib/sessionStop';
 import { checkedWorkerActivity, type WorkerOwner } from '../lib/workerActivity';
 import { getContextMenuRequest } from './ContextMenu';
 
@@ -152,7 +153,7 @@ export function WorkerActivityDialog({ owner, syncing, current, onClose }: Props
           <p>The parent chat and other workers will keep running.</p>
           <div>
             <button type="button" className="button" ref={keep} onClick={cancel}>Keep running</button>
-            <button type="button" className="button button-danger"
+            <button type="button" className="button button-danger" onKeyDown={guardStopKey}
               onClick={(event) => { if (event.detail < 2) void stop(); }}>Stop worker</button>
           </div>
         </section>
@@ -170,6 +171,7 @@ export function WorkerActivityDialog({ owner, syncing, current, onClose }: Props
                   {row.ticket && !requested?.includes(row.id) && (
                     <button type="button" className="button button-quiet button-danger-quiet"
                       data-worker-stop={row.id} aria-label={'Stop worker ' + row.id} disabled={pending === 'stop'} aria-disabled={!!pending}
+                      onKeyDown={guardStopKey}
                       onClick={(event) => {
                         if (event.detail < 2 && !pending && advance(panel, { review, confirming: row, requested })) {
                           trigger.current = row.id;

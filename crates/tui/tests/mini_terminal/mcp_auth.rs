@@ -344,6 +344,136 @@ async fn picked_sign_in_saves_only_the_reviewed_entry_and_preserves_later_change
 }
 
 #[test]
+fn compact_mcp_picker_rechecks_the_visible_registration_after_resize_and_confirmation() {
+    let base = "http://127.0.0.1:9";
+    for action in ["escape", "decline", "rotate"] {
+        let root = tempfile::tempdir().unwrap();
+        let config = format!(
+            "{}\n[mcp.servers.zzzu-synthetic-current]\ntransport='streamable_http'\nurl='{base}/other'\n",
+            registrations(base)
+        );
+        let (paths, store) = setup(root.path(), &config);
+        let account = saved(&format!("{base}/mcp"), "synthetic-current");
+        store.write_server("zulu", &account).unwrap();
+        let before = fs::read(store.path()).unwrap();
+        let command = export_command(
+            root.path(),
+            &paths.workspace_root,
+            &["mcp", "auth", "--no-browser"],
+        );
+        let mut term = Pty::attach_with_size(command, false, geometry(14, 18));
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(14.try_into().unwrap(), 18.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        screen.wait(
+            &mut term,
+            &[
+                "MCP server",
+                "1 / 2",
+                ">   1. alpha",
+                "(not signed in)",
+                "Esc cancels",
+            ],
+        );
+        if action == "escape" {
+            term.send(b"\x1b");
+        } else {
+            term.send(b"\x1b[A");
+            let ready = [">   2. zulu", "(saved sign-in)", "Enter selects"];
+            screen.wait(&mut term, &ready);
+            // Neither Enter queued before a resize can confirm the server.
+            for width in [17, 18] {
+                term.set_geometry(14, width);
+                screen
+                    .parser
+                    .set_size(14.try_into().unwrap(), width.try_into().unwrap());
+                term.send(b"\r");
+                if width == 17 {
+                    screen.check(&mut term, &["Enlarge"], &["Enter selects"]);
+                } else {
+                    screen.wait(&mut term, &ready);
+                }
+            }
+            term.send(b"\r");
+            term.wait("MCP server `zulu` has a saved sign-in. Re-authenticate? [y/N]");
+            if action == "rotate" {
+                fs::write(&paths.global_config, config.replace("/mcp", "/changed")).unwrap();
+                term.send(b"yes\r");
+            } else {
+                term.send(b"n\r");
+            }
+        }
+        wait_for_export_exit(&mut term, i32::from(action == "rotate"));
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(text.contains(if action == "rotate" {
+            "registration changed"
+        } else {
+            "Cancelled."
+        }));
+        assert_eq!(
+            text.matches("Re-authenticate?").count(),
+            usize::from(action != "escape")
+        );
+        for hidden in [
+            "synthetic-",
+            "http://",
+            "project-only",
+            "Starting OAuth",
+            "Waiting for sign-in",
+        ] {
+            assert!(!text.contains(hidden));
+        }
+        assert!(fs::read(store.path()).unwrap() == before);
+    }
+}
+
+#[test]
+fn compact_mcp_picker_does_not_accept_a_truncated_saved_status() {
+    let root = tempfile::tempdir().unwrap();
+    let base = "http://127.0.0.1:9";
+    let name = "a".repeat(76) + "-tail";
+    let config = registrations(base).replace("servers.alpha]", &format!("servers.{name}]"));
+    let (paths, store) = setup(root.path(), &config);
+    let mut expired = saved(&format!("{base}/other"), "synthetic-expired");
+    expired.tokens.expires_at = Some(1);
+    store.write_server(&name, &expired).unwrap();
+    let before = fs::read(store.path()).unwrap();
+    let command = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["mcp", "auth", "--no-browser"],
+    );
+    let mut term = Pty::attach_with_size(command, false, geometry(14, 18));
+    let mut screen = WorkbenchScreen {
+        parser: vt100::Parser::new(14.try_into().unwrap(), 18.try_into().unwrap(), 0),
+        parsed: 0,
+    };
+    screen.check(
+        &mut term,
+        &[
+            "MCP server",
+            "-tail",
+            "(saved sign-in,",
+            "Enlarge for name",
+            "Esc cancels",
+        ],
+        &["tion)", "Enter selects"],
+    );
+    term.send(b"aa\r\x15\x1b[A");
+    screen.wait(
+        &mut term,
+        &[">   2. zulu", "(not signed in)", "Enter selects"],
+    );
+    term.send(b"\x1b");
+    wait_for_export_exit(&mut term, 0);
+    let text = String::from_utf8_lossy(&term.bytes);
+    assert!(text.contains("Cancelled."));
+    assert!(!text.contains("Re-authenticate?") && !text.contains("synthetic-"));
+    assert!(fs::read(store.path()).unwrap() == before);
+}
+
+#[test]
 fn mcp_search_and_arrows_only_select_a_visible_trusted_registration() {
     let base = "http://127.0.0.1:9";
     for action in ["search", "arrow", "empty", "escape", "rotate"] {
