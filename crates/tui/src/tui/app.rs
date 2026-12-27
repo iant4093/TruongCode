@@ -2032,6 +2032,11 @@ impl Host {
                                     || ((self.state.tab_pointer.captures_tab_scroll() || self.state.tabs.picker.is_some())
                                         && matches!(mouse.kind, ScrollUp | ScrollDown | ScrollLeft | ScrollRight))) {
                                     let size=terminal.size()?;
+                                    if self.state.sidebar.panel.as_ref().is_some_and(|panel|panel.screen!=size) {
+                                        self.state.retire_task_labels();
+                                        dirty=true;
+                                        continue;
+                                    }
                                     if self.state.failure.as_ref().is_some_and(|banner| banner.moved_screen(size)) {
                                         self.state.failure = None;
                                         dirty = true;
@@ -2784,7 +2789,7 @@ impl Host {
                 .as_ref()
                 .is_some_and(|r| !self.same_tab_route(r))
         {
-            self.state.sidebar.panel = None;
+            self.state.retire_task_labels();
             return;
         }
         let Control::Activate(action) = control else {
@@ -2792,19 +2797,27 @@ impl Host {
         };
         self.state.suppress_repeat = true;
         self.state.reset_interrupt();
-        self.state.sidebar.panel = None;
+        self.state.retire_task_labels();
         if matches!(self.state.overlay, Overlay::Overview(_)) {
             self.state.close_overlay();
         }
         match action {
             Action::FoldTasks | Action::FoldServers => self.state.fold_sidebar(action),
             Action::Servers => self.open_status_view(self.session_id),
-            Action::Tasks => {
-                self.state.open_todos(false);
+            Action::TaskLabels { show: false, .. } => {}
+            Action::Tasks | Action::TaskLabels { show: true, .. } => {
+                if action == Action::Tasks {
+                    self.state.open_todos(false);
+                }
                 if !self.state.todos.is_empty() {
                     let guard =
                         excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok();
                     self.state.recheck_todos(guard.as_ref());
+                    if let Action::TaskLabels { screen, .. } = action {
+                        if guard.is_some() {
+                            self.state.show_task_labels(screen);
+                        }
+                    }
                 }
             }
         }

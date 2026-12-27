@@ -45,6 +45,113 @@ it('finds visible titles that differ from short search labels and falls back whe
   expect(settingsTarget(panel, 'Unavailable')).toBe(panel.querySelector('h3'));
 });
 
+function searchHarness(showLanguageServers = false) {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const selected = vi.fn();
+  const render = (enabled: boolean) => act(() => {
+    root.render(createElement(SettingsSearch, {
+      activeTab: 'about', onSelectTab: selected, showLanguageServers: enabled,
+    }));
+  });
+  render(showLanguageServers);
+  const field = host.querySelector('input')!;
+  const key = (key: string, init: KeyboardEventInit = {}) => act(() => {
+    field.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }));
+  });
+  const type = (text: string) => act(() => { field.focus(); setFieldValue(field, text, text.length); });
+  const active = () => field.getAttribute('aria-activedescendant');
+  const rows = () => Array.from(host.querySelectorAll<HTMLElement>('[role="option"]'));
+  const current = () => host.querySelector('[aria-selected="true"]')?.textContent;
+  const close = () => {
+    act(() => root.unmount());
+    host.remove();
+  };
+  return { field, key, type, active, rows, current, close, render, selected };
+}
+
+it('does not activate a replacement setting after a host capability disappears or comes back', () => {
+  const search = searchHarness(true);
+  try {
+    search.type('server');
+    search.key('ArrowDown');
+    expect(search.current()).toBe('Language server navigation');
+    const original = search.active();
+    search.render(false);
+    expect(search.rows()[1].textContent).toBe('MCP servers');
+    expect(search.rows()[1].id).not.toBe(original);
+    expect(search.active()).toBeNull();
+    search.key('Enter');
+    search.render(true);
+    expect(search.active()).toBeNull();
+    search.key('Enter');
+    expect(search.selected).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(search.field);
+    expect(search.field.value).toBe('server');
+    search.key('ArrowDown');
+    expect(search.current()).toBe('Server');
+    search.key('Enter');
+    expect(search.selected).toHaveBeenCalledExactlyOnceWith('server');
+  } finally { search.close(); }
+});
+
+it('keeps the exact available option and its accessible ID when another settings group moves', () => {
+  const search = searchHarness();
+  try {
+    search.type('server');
+    search.key('ArrowDown');
+    const id = search.active();
+    expect(search.current()).toBe('MCP servers');
+    search.render(true);
+    expect(search.rows()[1].textContent).toBe('Language server navigation');
+    expect(search.current()).toBe('MCP servers');
+    expect(search.active()).toBe(id);
+    for (const flags of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) search.key('Enter', flags);
+    expect(search.selected).not.toHaveBeenCalled();
+    search.key('Enter');
+    expect(search.selected).toHaveBeenCalledExactlyOnceWith('mcp');
+  } finally { search.close(); }
+});
+
+it('drops a hidden selection before Enter, on scroll and on resize, and recovers at the visible edge', () => {
+  const search = searchHarness();
+  let start = 0;
+  const bounds = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (this.getAttribute('role') === 'listbox') return new DOMRect(0, 30, 200, 90);
+    const index = search.rows().indexOf(this);
+    return new DOMRect(0, 30 + (index - start) * 30, 195, 30);
+  });
+  try {
+    search.type('a');
+    const rows = search.rows();
+    const pane = rows[0].closest('[role="listbox"]')!;
+    expect(search.active()).toBe(rows[0].id);
+    start = 4;
+    search.key('Enter'); // Wheel geometry can change before the scroll event.
+    expect(search.active()).toBeNull();
+    expect(search.field.value).toBe('a');
+    search.key('ArrowDown');
+    expect(search.active()).toBe(rows[4].id);
+    start = 9;
+    act(() => { pane.dispatchEvent(new Event('scroll')); });
+    expect(search.active()).toBeNull();
+    search.key('ArrowUp');
+    expect(search.active()).toBe(rows[11].id);
+    start = 13;
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(search.active()).toBeNull();
+    search.key('Enter');
+    expect(search.selected).not.toHaveBeenCalled();
+    act(() => rows[14].click());
+    expect(search.selected).toHaveBeenCalledExactlyOnceWith(searchSettings('a').flat()[14].tab);
+    expect(search.field.value).toBe('');
+  } finally {
+    bounds.mockRestore();
+    search.close();
+  }
+});
+
 it('navigates results, reveals a control on another tab and dismisses without invoking a setting', async () => {
   const host = document.createElement('div');
   document.body.append(host);

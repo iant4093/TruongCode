@@ -3,18 +3,22 @@ use super::{
     centered_rect, modal_block, render_text_block, tail_display, truncate_display, visible_window,
     Clear, Frame, Line, Paragraph, Rect, Span, Style, Theme,
 };
-use crate::tui::display::{settings::Menu, Setting, TranscriptDisplay};
+use crate::tui::display::{
+    settings::{Labels, Menu},
+    Setting, TranscriptDisplay,
+};
 
 pub(super) fn row(
     option: Setting,
     active: bool,
     view: TranscriptDisplay,
+    labels: &Labels,
     width: usize,
     theme: &Theme,
 ) -> Line<'static> {
-    let label = option.label();
     let value = view.value(option);
-    let left = truncate_display(label, width.saturating_sub(value.len() + 4));
+    let room = width.saturating_sub(value.len() + 4);
+    let left = truncate_display(option.fitting_label(labels.get(option), room), room);
     let gap = width.saturating_sub(Span::raw(&left).width() + value.len() + 3);
     let marker = if active { "› " } else { "  " };
     let style = if active {
@@ -47,7 +51,8 @@ fn content(area: Rect, menu: &Menu, view: TranscriptDisplay, theme: &Theme) -> V
         if before != view {
             return vec![Line::raw("Setting changed · Esc Back")];
         }
-        let mut lines = render_text_block(setting.label(), width, accent, &[]);
+        let label = setting.fitting_label(menu.labels.get(setting), width);
+        let mut lines = render_text_block(label, width, accent, &[]);
         let current = before.value(setting);
         let default = TranscriptDisplay::default().value(setting);
         lines.push(Line::raw(format!("Current · {current}")));
@@ -104,7 +109,14 @@ fn content(area: Rect, menu: &Menu, view: TranscriptDisplay, theme: &Theme) -> V
     let start = visible_window(menu.selected, menu.matches.len(), rows);
     for (i, &index) in menu.matches.iter().enumerate().skip(start).take(rows) {
         if let Some(&option) = Setting::ALL.get(index) {
-            lines.push(row(option, i == menu.selected, view, width, theme));
+            lines.push(row(
+                option,
+                i == menu.selected,
+                view,
+                &menu.labels,
+                width,
+                theme,
+            ));
         }
     }
     lines.push(Line::default());

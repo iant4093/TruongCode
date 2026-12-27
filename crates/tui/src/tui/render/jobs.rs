@@ -21,6 +21,24 @@ pub(super) fn geometry(area: Rect) -> Option<Rect> {
     ))
 }
 
+// Keep pause and follow shortcuts intact at the minimum panel width.
+fn output_summary(tail: &Tail, width: usize) -> &'static str {
+    match (tail.earlier, tail.pending_line) {
+        (true, true) => {
+            const FULL: &str = "Older output omitted · Incomplete line withheld";
+            if Span::raw(FULL).width() <= width {
+                FULL
+            } else {
+                "Truncated · Line pending"
+            }
+        }
+        (true, false) => "Older output omitted",
+        (false, true) => "Incomplete line withheld",
+        (false, false) if tail.clipped => "Filtered or partial output",
+        (false, false) => "Recent output",
+    }
+}
+
 impl OutputLayout {
     fn new(tail: &Tail, width: usize) -> Self {
         // Shell output is literal. Preserve indentation and continuation
@@ -172,11 +190,6 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
             format!("{} · {} · {heading_text}", row.key.id, row.label()),
             heading,
         ));
-        let summary = if tail.clipped {
-            "Filtered or partial output"
-        } else {
-            "Recent output"
-        };
         let controls = if following {
             "↑ pauses"
         } else if row.can_stop() && menu.focused {
@@ -184,6 +197,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
         } else {
             "Home · End"
         };
+        let summary = output_summary(tail, width.saturating_sub(Span::raw(controls).width() + 3));
         lines.push(Line::styled(
             format!("{summary} · {controls}"),
             theme.muted_style(),

@@ -1722,3 +1722,29 @@ async fn private_reply_hover_retires_on_replacement_and_rejects_hidden_or_non_ow
     }
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn prompt_parts_drag_recovers_source_spacing_and_wraps_without_chip_presentation() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let prompt = "始🙂\t@rust,   spacing on a full row\n   @extra.tools! e\u{301}界";
+    host.state.composer.set_text("still here");
+    for mini in [false, true] {
+        host.state.mini_replay = mini.then_some(20);
+        host.state.transcript = vec![user(prompt)];
+        let frame = paint(&mut host, 26);
+        let from = at(&frame, "始");
+        let tag = at(&frame, "@rust");
+        assert!(frame[tag].modifier.contains(Modifier::BOLD));
+        let (x, y) = at(&frame, "界");
+        assert!(y > from.1 + 1);
+        drag(&mut host, 26, (x + 1, y), from).await;
+        assert!(event(&mut host, mouse(Up(Left), from)).await.is_none());
+        paint(&mut host, 26);
+        assert_eq!(copy(&mut host).await.as_deref(), Some(prompt));
+        assert_eq!(host.state.composer.text(), "still here");
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

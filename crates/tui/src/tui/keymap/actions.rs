@@ -7,9 +7,27 @@ use crate::tui::{
     state::{AppState, Effect, NoticeKind, TabAction},
     terminal_commands::{Control, Request as TerminalRequest},
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyEvent, KeyEventKind};
 
 impl AppState {
+    pub(in crate::tui) fn completion_skill_hint(&self) -> Option<String> {
+        if !self.skills_from_completion() {
+            return None;
+        }
+        let prefix = self.leader_label();
+        let leader = prefix.rsplit(" / ").next().unwrap_or(&prefix);
+        let leader = leader.strip_prefix("Ctrl+X/").unwrap_or(leader);
+        self.keymap
+            .active(Action::Skills)
+            .into_iter()
+            .find(|key| {
+                !key.completion_navigation()
+                    && (!key.leader || leader != "Unbound")
+                    && (self.keymap.bound(*key).is_some() || !self.keymap.replaced(*key))
+            })
+            .map(|key| key.label(leader))
+    }
+
     /// Called only in the ordinary composer or for a confirmed leader chord.
     /// An unbound key retains the original route. A disabled command consumes
     /// its former key so it cannot fall through into a destructive action.
@@ -22,27 +40,27 @@ impl AppState {
         if self.keymap.0.is_empty() || self.overlay.is_modal() {
             return None;
         }
+        let stroke = Stroke::pressed(key, leader);
+        let picked = self.keymap.bound(stroke);
         if !self.prompt_available() {
             // A disabled enqueue cannot become an unrelated default command
             // (for example F5 opening Skills) while a turn is cancelling.
-            return self.keymap.queue_binding(key, leader).then(Vec::new);
+            return (picked == Some(Action::QueuePrompt)
+                || self.overlay.is_completion()
+                    && (picked == Some(Action::Skills)
+                        || self.keymap.get(Action::Skills).is_some_and(|binding| {
+                            binding.previous.iter().any(|old| old.matches(stroke))
+                        })))
+            .then(Vec::new);
         }
-        let stroke = Stroke::pressed(key, leader);
-        let picked = self.keymap.bound(stroke);
         if self.overlay.is_completion() && !leader {
             // The visible popup, not the tab strip, owns Tab and navigation.
-            if matches!(
-                key.code,
-                KeyCode::Tab
-                    | KeyCode::BackTab
-                    | KeyCode::Up
-                    | KeyCode::Down
-                    | KeyCode::PageDown
-                    | KeyCode::PageUp
-            ) {
+            if stroke.completion_navigation() {
                 return None;
             }
-            if picked.is_some_and(|a| !a.editor()) {
+            if picked.is_some_and(|a| {
+                !(a.editor() || a == Action::Skills && self.skills_from_completion())
+            }) {
                 return Some(Vec::new());
             }
         }

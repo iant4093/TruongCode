@@ -243,6 +243,16 @@ impl Stroke {
         }
     }
 
+    // Direct popup navigation owns these keys, including modified forms.
+    // BackTab is normalized to Shift+Tab by pressed().
+    pub(super) fn completion_navigation(self) -> bool {
+        !self.leader
+            && matches!(
+                self.code,
+                KeyCode::Tab | KeyCode::Up | KeyCode::Down | KeyCode::PageDown | KeyCode::PageUp
+            )
+    }
+
     pub(super) fn reserved(self) -> bool {
         self.code == KeyCode::Char('l') && self.mods == Mods::CONTROL
             || self.leader && matches!(self.code, KeyCode::Char('?' | '@' | '/'))

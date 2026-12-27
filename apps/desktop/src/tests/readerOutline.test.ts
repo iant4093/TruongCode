@@ -58,6 +58,14 @@ it('lands on the exact duplicate using zoomed local coordinates and rejects repl
   expect(jumpToReaderHeading(root, row)).toBe(false);
 });
 
+it('rejects a jump while an earlier heading has moved and the observer has not yet run', () => {
+  root.innerHTML = '<h1>First</h1><h2>Stable text</h2>';
+  const [, row] = readerHeadings(root).rows;
+  root.querySelector('h1')!.remove();
+  expect(jumpToReaderHeading(root, row)).toBe(false);
+  expect(document.activeElement).not.toBe(row.element);
+});
+
 it('bounds text and count on huge inputs, keeping valid Unicode', () => {
   root.innerHTML = '<h1>' + 'x'.repeat(319) + '🌿'.repeat(200) + '</h1>' + '<h2>B</h2>'.repeat(1100);
   const index = readerHeadings(root);

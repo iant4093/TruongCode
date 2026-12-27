@@ -94,6 +94,59 @@ fn screen_at(host: &mut Host, width: u16, height: u16) -> String {
 }
 
 #[tokio::test]
+async fn hidden_diff_shortcut_uses_the_prompt_binding_and_leaves_the_draft_and_review_alone() {
+    let provider = MockAnthropic::start().await;
+    let fallback = "Use Ctrl+P and search for Tool details.";
+    for (keys, guide) in [
+        ("{}", "Press F7 before reviewing changes."),
+        (
+            r#"{"session.tool.details":"f4"}"#,
+            "Press F4 before reviewing changes.",
+        ),
+        (
+            r#"{"leader":"f11","session.tool.details":"<leader>z"}"#,
+            "Press F11 Z before reviewing changes.",
+        ),
+        (r#"{"session.tool.details":"none"}"#, fallback),
+        (r#"{"session.list":"f7"}"#, fallback),
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.keymap = serde_json::from_str(keys).unwrap();
+        host.state.view.hide_tool_details = true;
+        change(&mut host, "apply_patch", PATCH);
+        type_into(&mut host.state, "/diff session");
+        let draft = host.state.composer.clone();
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        assert!(
+            matches!(
+                host.state.transcript.last(),
+                Some(TranscriptEntry::Notice { text, .. })
+                    if text == &format!("Tool details are hidden. {guide}")
+            ),
+            "{keys}"
+        );
+        let shown = screen(&mut host);
+        assert!(shown.contains(guide), "{shown}");
+        for hidden in [
+            "src/café.rs",
+            "private arguments",
+            "private result",
+            "Live file changes",
+        ] {
+            assert!(!shown.contains(hidden), "{shown}");
+        }
+        assert!(host.state.overlay.is_none());
+        assert!(host.state.displayed_diff().is_none() && host.state.view.hide_tool_details);
+        assert_eq!(host.state.composer.text(), draft.text());
+        assert_eq!(host.state.composer.cursor(), draft.cursor());
+        assert!(!fixture.paths.data_dir.join("tui-view.json").exists());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn session_diff_visits_real_hunks_tracks_local_reviews_and_preserves_focus_on_resize() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

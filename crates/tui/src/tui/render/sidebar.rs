@@ -44,7 +44,7 @@ pub(super) fn draw(
         .borders(Borders::LEFT)
         .border_style(style.fg(theme.border))
         .padding(Padding::horizontal(2));
-    let mut controls = Panel::new(state, block.inner(panel));
+    let mut controls = Panel::new(state, block.inner(panel), frame.area().as_size());
     frame.render_widget(
         Paragraph::new(rows(state, theme, style, controls.as_deref_mut()))
             .style(style)
@@ -84,6 +84,31 @@ fn connections(status: &crate::tui::sidebar::McpOverview, folded: bool) -> Strin
         label.push_str(" connected");
     }
     label
+}
+
+// The four cells of the status marker leave 33 cells for a label.
+// Use the same grapheme boundaries as the transcript. Never reflow into
+// the separate MCP controls. Larger lists remain available under View tasks.
+fn task_line(task: &opencode_core::todo::TodoItem, theme: &Theme, style: Style) -> Line<'static> {
+    use super::TodoStatus;
+    let (marker, color) = match task.status {
+        TodoStatus::InProgress => ("[>]", theme.warning),
+        TodoStatus::Completed => ("[x]", theme.success),
+        TodoStatus::Pending => ("[ ]", theme.text),
+        TodoStatus::Cancelled => ("[-]", theme.muted),
+    };
+    let label = &task.content;
+    let text = if ratatui::text::Span::raw(label.as_str()).width() <= 33 {
+        format!("{marker} {label}")
+    } else {
+        let ranges = super::markdown::wrap_ranges(label, 32, WrapMode::Hard);
+        let lead = ranges
+            .first()
+            .and_then(|first| label.get(first.clone()))
+            .unwrap_or_default();
+        format!("{marker} {lead}…")
+    };
+    Line::styled(text, style.fg(color))
 }
 
 fn rows(
@@ -149,6 +174,12 @@ fn rows(
             "▾ "
         }
     };
+    // The expanded dock needs at most fourteen rows including server
+    // status. Reserve those and a toggle before admitting any labels.
+    let task_room = panel.as_ref().and_then(|panel| {
+        let count = usize::from(panel.area.height.saturating_sub(15)).min(7);
+        (count > 0 && !state.view.hide_tool_details).then_some((panel.screen, count))
+    });
     let mut push = |line: Line<'static>, action: Option<Action>| {
         if let (Some(panel), Some(action)) = (panel.as_deref_mut(), action) {
             panel.add(rows.len(), line.width(), action);
@@ -212,6 +243,25 @@ fn rows(
                 ),
                 Some(Action::Tasks),
             );
+            if let Some((screen, limit)) = task_room {
+                let show = !state.labels_visible(screen);
+                let caption = if show {
+                    "Show task labels".to_owned()
+                } else if todos.len() > limit {
+                    format!("Hide task labels · +{} more", todos.len() - limit)
+                } else {
+                    "Hide task labels".to_owned()
+                };
+                push(
+                    Line::styled(caption, style.fg(theme.secondary)),
+                    Some(Action::TaskLabels { screen, show }),
+                );
+                if !show {
+                    for item in todos.iter().take(limit) {
+                        push(task_line(item, theme, style), None);
+                    }
+                }
+            }
         }
     }
     push(Line::default(), None);

@@ -652,6 +652,136 @@ describe('QuestionDock — T69 submit-key preference', () => {
   });
 });
 
+describe('Listed choices in the current local question', () => {
+  const group = () => pending([pending().questions[1]]);
+  const action = (container: HTMLElement) => container.querySelector<HTMLButtonElement>('.question-toggle-choices');
+  const selected = (container: HTMLElement) => Array.from(container.querySelectorAll<HTMLInputElement>(
+    '.question-panes > :not([hidden]) .question-option:not(.question-other) input:checked',
+  ), input => input.value);
+
+  function layout() {
+    const view = { height: 220 };
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.matches('.question-panes')) return new DOMRect(0, 0, 320, view.height);
+      const y = this.matches('label') ? 70 + Number(this.querySelector('input')?.value) * 45 : 20;
+      return new DOMRect(10, y, 285, 33);
+    });
+    return view;
+  }
+
+  it('edits by mouse and keyboard, preserves the custom text and still requires review and submission', () => {
+    layout();
+    const { container, onSubmit, onSkip } = renderDock();
+    expect(action(container)).toBeNull();
+    click(optionInput(container, 'Svelte'));
+    click(button(container, 'Next'));
+    const last = optionInput(container, 'Search');
+    const custom = customInput(container, 'Which features');
+    const toggle = action(container)!;
+    expect(toggle.getAttribute('aria-keyshortcuts')).toBe('A');
+    expect(toggle.textContent).toContain('Select all');
+    typeInto(custom, '  保存 🎨  ');
+    click(last);
+    expect(pressKey(last, 'a').defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(last);
+    expect(selected(container)).toEqual(['0', '1', '2']);
+    expect(container.querySelector('.question-hint [role="status"]')?.textContent).toBe('3 of 3 listed choices selected');
+    expect(toggle.textContent).toContain('Clear choices');
+    click(toggle);
+    expect(selected(container)).toEqual([]);
+    expect(optionInput(container, 'Svelte').checked).toBe(true);
+    expect(custom.value).toBe('  保存 🎨  ');
+    expect(container.querySelector('.question-hint [role="status"]')?.textContent).toBe('0 of 3 listed choices selected');
+    expect(Array.from(container.querySelectorAll<HTMLInputElement>('.question-other input'), input => input.checked))
+      .toEqual([false, true]);
+    click(toggle);
+    click(button(container, 'Review'));
+    expect(action(container)).toBeNull();
+    click(toggle);
+    expect(Array.from(container.querySelectorAll('.question-review-value'), item => item.textContent))
+      .toEqual(['Svelte', 'Auth', 'Billing', 'Search', '保存 🎨']);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+    click(button(container, 'Submit'));
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(onSubmit).toHaveBeenCalledWith([
+      { selected: [1], custom: null }, { selected: [0, 1, 2], custom: '保存 🎨' },
+    ]);
+  });
+
+  it('ignores arrival typing, modifiers, repeated or composing keys, other controls and stale focus', () => {
+    layout();
+    const { container, onSubmit } = renderDock({ pending: group() });
+    const first = optionInput(container, 'Auth');
+    pressKey(first, 'a');
+    expect(selected(container)).toEqual([]);
+    click(first);
+    for (const modifier of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }, { shiftKey: true }]) {
+      pressKey(first, 'a', modifier);
+    }
+    for (const flags of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+      act(() => { first.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, ...flags })); });
+    }
+    for (const control of [customInput(container, 'Which features'), optionInput(container, 'Other…')]) {
+      act(() => control.focus());
+      expect(pressKey(control, 'a').defaultPrevented).toBe(false);
+      pressKey(first, 'a');
+    }
+    expect(selected(container)).toEqual(['0']);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it('checks current geometry at activation, including before scroll events, and retires old controls', () => {
+    const view = layout();
+    const onDraft = vi.fn();
+    const { container, rerender, onSubmit } = renderDock({ pending: group(), onDraft });
+    const first = optionInput(container, 'Auth');
+    const toggle = action(container)!;
+    const scroll = () => act(() => { container.querySelector('.question-panes')!.dispatchEvent(new Event('scroll')); });
+    click(first);
+    expect(toggle.disabled).toBe(false);
+    view.height = 190;
+    click(toggle);
+    pressKey(first, 'a');
+    expect(selected(container)).toEqual(['0']);
+    scroll();
+    expect(toggle.disabled).toBe(true);
+    expect(toggle.hasAttribute('aria-keyshortcuts')).toBe(false);
+    view.height = 220;
+    scroll();
+    expect(toggle.disabled).toBe(false);
+    for (const disabled of [{ busy: true }, { obscured: true }, { background: true }]) {
+      rerender({ busy: false, obscured: false, background: false, ...disabled });
+      expect(action(container)).toBeNull();
+      pressKey(first, 'a');
+      click(toggle);
+    }
+    rerender({ pending: { ...group(), id: 'replacement' }, background: false });
+    click(toggle);
+    expect(selected(container)).toEqual([]);
+    expect(onDraft).toHaveBeenCalledOnce();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it('omits bulk editing for MCP forms, including an optional field with a reserved omission choice', () => {
+    layout();
+    const form: PendingQuestion = {
+      ...pending([
+        { ...group().questions[0], custom: false, options: [{ label: 'Leave out' }, { label: 'Share' }] },
+        { question: 'Confirm', multiple: false, custom: false, options: [{ label: 'Decline' }, { label: 'Send to docs' }] },
+      ]),
+      mcp: { server: 'docs', tool: 'read', transport: 'stdio' },
+    };
+    const { container, onSubmit } = renderDock({ pending: form });
+    expect(action(container)).toBeNull();
+    const leave = optionInput(container, 'Leave out');
+    click(leave);
+    pressKey(leave, 'a');
+    expect(selected(container)).toEqual(['0']);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+});
+
 describe('Question navigation and review', () => {
   const tabs = (container: HTMLElement) => Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
   const visible = (container: HTMLElement) => container.querySelectorAll('[role="tabpanel"]:not([hidden])');

@@ -46,10 +46,16 @@ export function readerHeadings(root: HTMLElement) {
   return { rows, truncated: false };
 }
 
+export function sameReaderHeading(previous: ReaderHeading | undefined, current: ReaderHeading) {
+  return previous?.element === current.element && previous.number === current.number &&
+    previous.level === current.level && previous.label === current.label;
+}
+
 export function jumpToReaderHeading(root: HTMLElement, row: ReaderHeading): boolean {
-  const { element } = row;
-  return root.contains(element) && !element.closest(SKIP) && labelOf(element) === row.label &&
-    focusReaderHeading(root, element);
+  // A key or click can land before a queued MutationObserver refresh, even
+  // when the element still exists and only an earlier heading has moved.
+  return root.contains(row.element) && sameReaderHeading(readerHeadings(root).rows[row.number - 1], row) &&
+    focusReaderHeading(root, row.element);
 }
 
 function caretAt(doc: Document, x: number, y: number) {

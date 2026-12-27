@@ -37,7 +37,11 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
     let finished = entry.status().is_finished();
     let snapshot = entry.review_output();
     let mut bytes = snapshot.bytes;
-    let mut clipped = snapshot.truncated;
+    let mut earlier = snapshot.truncated;
+    // Describe the raw line boundary, not the redactor's lookahead.
+    // Filtering may withhold additional bytes and entire lines.
+    let pending_line = !finished && bytes.last().is_some_and(|&b| b != b'\n');
+    let mut clipped = earlier;
     let filters = [entry.redactor(), Some(protected.output_redactor())];
     // A prefix may have been evicted from the raw ring. Exclude the first
     // row past the longest possible overlap, even with a short requested view.
@@ -88,6 +92,7 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
     let mut lines = Vec::new();
     for line in text.lines().rev() {
         if lines.len() >= MAX_ROWS {
+            earlier = true;
             clipped = true;
             break;
         }
@@ -132,11 +137,13 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
             usize::MAX
         };
         let Some(units) = remaining.checked_sub(newline) else {
+            earlier = true;
             clipped = true;
             break;
         };
         let start = suffix_start(&displayed, units, bytes);
         if start > 0 {
+            earlier = true;
             clipped = true;
             if !private && start < displayed.len() {
                 lines.push(displayed[start..].to_owned());
@@ -161,6 +168,8 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
     lines.reverse();
     Tail {
         captured,
+        earlier,
+        pending_line,
         lines: lines.into(),
         clipped,
     }

@@ -396,6 +396,86 @@ fn numbered_history_and_unread_shortcuts_validate_real_session_and_slot() {
 }
 
 #[test]
+fn remapped_mention_skills_requires_a_live_typed_token_and_a_plain_press() {
+    let fixture = || {
+        let mut s = state(r#"{"prompt.skills":"f7"}"#);
+        s.composer.set_text("read @demo");
+        s.refresh_completion_overlay();
+        assert!(matches!(s.overlay, Overlay::Files { .. }));
+        s
+    };
+    let mut s = fixture();
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        let key = KeyEvent::new_with_kind(KeyCode::F(7), NONE, kind);
+        assert!(s.handle_key(key, Instant::now()).is_empty());
+    }
+    assert_eq!(
+        press(&mut s, KeyCode::F(7), NONE),
+        vec![Effect::OpenSkills(String::new())]
+    );
+
+    for guard in [
+        "busy",
+        "worker",
+        "blur",
+        "cancel",
+        "stale",
+        "paste",
+        "selection",
+        "directory",
+        "protected",
+        "command",
+        "modal",
+        "context",
+        "path",
+        "missing",
+        "shortcuts",
+        "barrier",
+    ] {
+        let mut s = fixture();
+        match guard {
+            "busy" => s.busy = true,
+            "worker" => s.worker_parent = Some(Uuid::new_v4()),
+            "blur" => s.directory_blurred = true,
+            "cancel" => s.cancelling = true,
+            "stale" => s.composer.set_text("read @other"),
+            "paste" => {
+                s.composer.clear();
+                s.composer.insert_paste("read @demo");
+                s.refresh_completion_overlay();
+            }
+            "selection" => s.composer.select_all(),
+            "directory" => s.file_menu.directory = true,
+            "protected" => s.composer.note_file(5, "@demo", false),
+            "command" => {
+                s.composer.set_text("/sk");
+                s.refresh_completion_overlay();
+            }
+            "context" | "path" => {
+                s.composer.set_text(if guard == "context" {
+                    "/context @demo"
+                } else {
+                    "read @docs/page"
+                });
+                s.refresh_completion_overlay();
+            }
+            "modal" => s.overlay = Overlay::Help,
+            "missing" => s.session_id = None,
+            "shortcuts" => s.commands.clear(),
+            "barrier" => s.picker_barrier = true,
+            _ => unreachable!(),
+        }
+        let before = s.composer.text();
+        assert!(press(&mut s, KeyCode::F(7), NONE).is_empty(), "{guard}");
+        assert_eq!(s.composer.text(), before, "{guard}");
+        assert!(
+            !s.view.hide_tool_details && !matches!(s.overlay, Overlay::Skills { .. }),
+            "{guard}"
+        );
+    }
+}
+
+#[test]
 fn configurable_picker_and_model_keys_recheck_commands_pending_turns_and_workers() {
     let mut s = state(
         r#"{"prompt.skills":"f7","model.cycle_recent_reverse":"f4","opencode.status":"<leader>j","variant.list":"f3"}"#,

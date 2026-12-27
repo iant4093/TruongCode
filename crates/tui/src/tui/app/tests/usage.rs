@@ -494,7 +494,9 @@ fn measure(host: &mut Host, case: &str) {
         &AgentEvent::TextDelta {
             session_id: session,
             message_id: if case == "mixed" { Uuid::new_v4() } else { id },
-            delta: if case == "long" {
+            delta: if case == "prompt parts" {
+                "The parser drops the **last** token in `next()`.".into()
+            } else if case == "long" {
                 "LONG".repeat(500)
             } else {
                 "ok".to_owned()
@@ -571,7 +573,11 @@ fn measure(host: &mut Host, case: &str) {
         } else {
             id
         }),
-        final_text: Some("ok".into()),
+        final_text: Some(if case == "prompt parts" {
+            "The parser drops the **last** token in `next()`.".into()
+        } else {
+            "ok".into()
+        }),
     };
     if case == "synthetic" {
         state.finish_turn_from_outcome(&outcome);
@@ -807,6 +813,94 @@ async fn turn_tokens_show_only_the_verified_final_rate_after_step_completion() {
         host.state.usage.clear_rate();
         let after = fork_picker::draw(&mut host, 130, 28);
         assert!(after.contains("Tokens 70") && !after.contains("tok/s"));
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_parts_keep_the_original_mentions_and_real_media_beside_a_complete_turn() {
+    use crate::tui::theme::Theme;
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let theme = Theme::default();
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(10);
+        host.state.view.output_rate = true;
+        host.state.view.turn_tokens = crate::tui::display::TurnTokens::Enabled(true);
+        host.state.view.hide_thinking = true;
+        let ask = "Why does the parser fail? @rust, review";
+        let prompt = Message::new(
+            host.session_id,
+            Role::User,
+            vec![
+                MessagePart::text(ask),
+                MessagePart::image("image/png", "AAAA", Some("src/diagram.png".into())),
+                MessagePart::document("application/pdf", "BBBB", Some("notes.pdf".into())),
+                MessagePart::recording("audio/wav", "CCCC", Some("trace.wav".into())),
+            ],
+            1,
+        );
+        host.state.load_messages(&[prompt]);
+        measure(&mut host, "prompt parts");
+        let (lines, _) = render::transcript_lines(&host.state, 130, &theme);
+        let full = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for visible in [
+            ask,
+            "The parser drops the last token in next().",
+            "Tokens 70",
+            "last step ~16.0 tok/s",
+        ] {
+            assert!(full.contains(visible), "{visible}\n{full}");
+        }
+        for hidden in [
+            "src/",
+            "AAAA",
+            "BBBB",
+            "CCCC",
+            "private thought",
+            "**last**",
+        ] {
+            assert!(!full.contains(hidden), "{full}");
+        }
+        for label in [
+            "@rust",
+            "[image: diagram.png]",
+            "[PDF: notes.pdf]",
+            "[audio: trace.wav]",
+        ] {
+            assert!(
+                lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .any(|span| span.content == label
+                        && span.style.bg == Some(theme.surface_alt)
+                        && span
+                            .style
+                            .add_modifier
+                            .contains(ratatui::style::Modifier::BOLD)),
+                "missing {label}\n{full}"
+            );
+        }
+        assert!(lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .any(|span| span.content == "last"
+                && span
+                    .style
+                    .add_modifier
+                    .contains(ratatui::style::Modifier::BOLD)));
+        host.state.view.hide_thinking = false;
+        let revealed = fork_picker::draw(&mut host, 130, 42);
+        assert!(
+            revealed.contains("private thought") && revealed.contains("Tokens 70"),
+            "{revealed}"
+        );
     }
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();

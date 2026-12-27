@@ -23,7 +23,7 @@
 // focused option or adds a newline in the custom answer. Buttons keep their
 // native Enter activation (Submit submits, Skip skips). In a multi-question
 // form the submit shortcut advances to the next question or review first.
-import { useLayoutEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useLayoutEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ChevronDown, ChevronLeft, ChevronUp, CircleHelp, Loader2 } from 'lucide-react';
 import type { QuestionPage } from '../lib/questionDrafts';
 import { unconfirmed } from '../lib/mcpForm';
@@ -44,6 +44,7 @@ import {
   questionTitle,
   selectOption,
   setCustomText,
+  toggleListedChoices,
   toggleOther,
   validateQuestionDraft,
   type QuestionEnterTarget,
@@ -148,6 +149,8 @@ function QuestionEditor({
   const decline = !!mcp && decision === 0;
   const share = !!mcp && review && decision === 1 && draftsComplete(pending, drafts) &&
     !Object.values(fieldErrors).includes(blockedEdit);
+  const draft = drafts[index];
+  const listed = useMemo(() => draft && toggleListedChoices(pending, index, draft), [pending, index, draft]);
 
   useLayoutEffect(() => {
     // A request can arrive while the user is still typing in the composer.
@@ -311,6 +314,16 @@ function QuestionEditor({
     if (event.key === 'Tab') readyAt.current = 0;
     const shortcut = !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
     const tab = target.getAttribute('role') === 'tab';
+    if (shortcut && event.key === 'a' && target instanceof HTMLInputElement &&
+        target.type === 'checkbox' && target.value !== 'other' && document.activeElement === target) {
+      const button = target.closest('fieldset')?.querySelector<HTMLButtonElement>('.question-toggle-choices');
+      if (button) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat && !busy && performance.now() >= readyAt.current) button.click();
+        return;
+      }
+    }
     if (shortcut && (tab || kind === 'option')) {
       const controls = tab ? [] : Array.from(
         target.closest('fieldset')?.querySelectorAll<HTMLInputElement>('input') ?? [],
@@ -440,6 +453,8 @@ function QuestionEditor({
               {(!mcp || index === page.index) && <QuestionField
                 mcp={!!mcp}
                 prompt={prompt}
+                listed={index === page.index && !busy && !progress && !obscured && !minimized && !background &&
+                  fieldErrors[index] !== blockedEdit ? listed : undefined}
                 index={index}
                 total={total}
                 baseId={baseId}
@@ -532,8 +547,74 @@ function QuestionEditor({
   );
 }
 
+/** Only change choices the user can see together. The question pane and
+ * the enclosing composer can scroll independently in a short window. */
+function listedChoicesVisible(button: HTMLButtonElement, count: number) {
+  const pane = button.closest('.question-panes');
+  const field = button.closest('fieldset');
+  if (!button.isConnected || document.hidden || !pane || !field ||
+      button.closest('[inert], [hidden], [aria-hidden="true"]')) return false;
+  const view = pane.getBoundingClientRect();
+  const outer = pane.closest('.composer-dock')?.getBoundingClientRect();
+  const top = Math.max(0, view.top, outer?.top ?? 0) - 1;
+  const bottom = Math.min(window.innerHeight, view.bottom, outer?.bottom ?? Infinity) + 1;
+  const left = Math.max(0, view.left, outer?.left ?? 0) - 1;
+  const right = Math.min(window.innerWidth, view.right, outer?.right ?? Infinity) + 1;
+  const rows = field.querySelectorAll('.question-option:not(.question-other)');
+  const prompt = field.querySelector('.question-text');
+  return rows.length === count && !!prompt && [button, prompt, ...rows].every(item => {
+    if (item.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+    const box = item.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && box.top >= top && box.bottom <= bottom &&
+      box.left >= left && box.right <= right;
+  });
+}
+
+function ListedChoicesButton({ count, clear, toggle }: {
+  count: number;
+  clear: boolean;
+  toggle: () => void;
+}) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [visible, setVisible] = useState(false);
+  useLayoutEffect(() => {
+    const button = ref.current;
+    if (!button) return;
+    const check = () => setVisible(listedChoicesVisible(button, count));
+    const resize = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(check) : undefined;
+    const containers = ['fieldset', '.question-panes', '.composer-dock'].map(selector => button.closest(selector));
+    for (const item of containers) {
+      if (!item) continue;
+      resize?.observe(item);
+      item.addEventListener('scroll', check);
+    }
+    window.addEventListener('resize', check);
+    document.addEventListener('visibilitychange', check);
+    check();
+    return () => {
+      resize?.disconnect();
+      for (const item of containers) item?.removeEventListener('scroll', check);
+      window.removeEventListener('resize', check);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [count]);
+  return (
+    <button ref={ref} type="button" className="question-toggle-choices"
+      disabled={!visible} aria-keyshortcuts={visible ? 'A' : undefined}
+      title={visible ? 'Press A on a listed option. Other stays unchanged.' : 'Show the question and all listed choices to use this action.'}
+      onClick={event => {
+        if (event.detail > 1 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+            !listedChoicesVisible(event.currentTarget, count)) return;
+        toggle();
+      }}>
+      {clear ? 'Clear choices' : 'Select all'}<kbd aria-hidden="true">A</kbd>
+    </button>
+  );
+}
+
 function QuestionField({
   mcp,
+  listed,
   prompt,
   index,
   total,
@@ -545,6 +626,7 @@ function QuestionField({
   onInvalidEdit,
 }: {
   mcp: boolean;
+  listed?: QuestionDraft;
   prompt: QuestionPrompt;
   index: number;
   total: number;
@@ -583,7 +665,12 @@ function QuestionField({
         )}
         <span className="question-text">{prompt.question}</span>
       </legend>
-      {prompt.multiple && <p className="question-hint">Select all that apply</p>}
+      {prompt.multiple && <p className="question-hint">
+        {listed ? <span role="status">{draft.selected.length} of {prompt.options.length} listed choices selected</span>
+          : 'Select all that apply'}
+        {listed && <ListedChoicesButton count={prompt.options.length} clear={!listed.selected.length}
+          toggle={() => onChange(listed)} />}
+      </p>}
 
       <div className="question-options">
         {prompt.options.map((option, optionIndex) => {

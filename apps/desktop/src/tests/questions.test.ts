@@ -20,6 +20,7 @@ import {
   reconcileQuestions,
   selectOption,
   setCustomText,
+  toggleListedChoices,
   toggleOther,
   upsertPendingQuestion,
   validateQuestionDraft,
@@ -70,6 +71,35 @@ const draft = (overrides: Partial<QuestionDraft> = {}): QuestionDraft => ({
   other: false,
   custom: '',
   ...overrides,
+});
+
+describe('bulk choices in a local question', () => {
+  it('selects in listed order, then clears just those answers without modifying Other', () => {
+    const pending = multiQuestion();
+    const partial = draft({ selected: [2, 0], other: true, custom: ' 追加 🐧 ' });
+    const all = toggleListedChoices(pending, 1, partial)!;
+    expect(all).toEqual({ ...partial, selected: [0, 1, 2] });
+    expect(partial.selected).toEqual([2, 0]);
+    expect(toggleListedChoices(pending, 1, all)).toEqual({ ...partial, selected: [] });
+    expect(buildQuestionAnswers(pending, [draft({ selected: [1] }), all])).toEqual({
+      ok: true, answers: [{ selected: [1], custom: null }, { selected: [0, 1, 2], custom: '追加 🐧' }],
+    });
+  });
+
+  it('rejects single-select, malformed, unlisted and server-owned choices', () => {
+    const pending = multiQuestion();
+    for (const index of [0, 2, -1]) expect(toggleListedChoices(pending, index, draft())).toBeUndefined();
+    for (const selected of [[0, 0], [-1], [3], [0.5]]) {
+      expect(toggleListedChoices(pending, 1, draft({ selected }))).toBeUndefined();
+    }
+    for (const labels of [[], ['one'], ['one', ' '], ['A', ' A'], ['first', 'bad\u200b']]) {
+      const prompt = single({ multiple: true, options: labels.map(label => ({ label })) });
+      expect(toggleListedChoices({ ...pending, questions: [prompt] }, 0, draft())).toBeUndefined();
+    }
+    expect(toggleListedChoices({ ...pending, mcp: undefined }, 1, draft())).toBeUndefined();
+    expect(toggleListedChoices({ ...pending, mcp: { server: 'docs', tool: 'fields', transport: 'stdio' } }, 1,
+      draft())).toBeUndefined();
+  });
 });
 
 describe('question payload guards', () => {

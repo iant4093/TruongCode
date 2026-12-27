@@ -833,6 +833,55 @@ it('rejects a snapshot request when the file changed during its read, then permi
   expect(bridge.read).toHaveBeenCalledTimes(2);
 });
 
+it('does not jump to a recycled or scrolled-out symbol and re-enters at the visible edge without reloading', async () => {
+  const normal = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation((name, args) => name === 'workspace_file_symbols'
+    ? Promise.resolve({
+      symbols: ['one', 'two', 'three'].map((name, i) => ({
+        name, line: i + 1, column: 1, end_line: i + 1, depth: 0, kind: 'method',
+      })),
+      truncated: false,
+    }) : normal(name, args));
+  bridge.read.mockImplementation(async (name: string) => ({ ...source(name), outline_ticket: snapshotTicket }));
+  await mount('[Source](src/lines.rs)');
+  await activate(link);
+  await activate('.file-outline-toggle');
+  const lookups = () => bridge.invoke.mock.calls.filter(([name]) => name === 'workspace_file_symbols');
+  expect(lookups()).toHaveLength(0);
+  await activate('.file-outline button.button');
+  const input = container.querySelector<HTMLInputElement>('.file-outline input')!;
+  const change = (value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const key = (key: string) => act(() => { input.dispatchEvent(new KeyboardEvent('keydown', {
+    bubbles: true, cancelable: true, key,
+  })); });
+  const option = '.file-outline [role="option"]';
+  await activate(option, 'pointerdown', { detail: 1 });
+  change('three');
+  expect(container.querySelectorAll(option)).toHaveLength(1);
+  expect(container.querySelector(option)?.textContent).toContain('three');
+  await activate(option, 'click', { detail: 1 });
+  expect(document.activeElement).toBe(input);
+  change('');
+  const outline = container.querySelector<HTMLElement>('.file-outline')!;
+  const list = outline.querySelector<HTMLElement>('[role="listbox"]')!;
+  const rows = Array.from(outline.querySelectorAll<HTMLElement>('[role="option"]'));
+  for (const el of [outline, list]) el.getBoundingClientRect = () => new DOMRect(0, 30, 180, 60);
+  rows.forEach((el, i) => { el.getBoundingClientRect = () => new DOMRect(0, i * 30, 180, 30); });
+  expect(input.getAttribute('aria-activedescendant')).toBe(rows[0].id);
+  key('Enter');
+  expect(input.hasAttribute('aria-activedescendant')).toBe(false);
+  expect(document.activeElement).toBe(input);
+  key('ArrowUp');
+  expect(input.getAttribute('aria-activedescendant')).toBe(rows[2].id);
+  key('Enter');
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Select line 3');
+  expect(lookups()).toHaveLength(1);
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+});
+
 it.each(['allow', 'deny', 'unrelated'])(
   'keeps an idle viewer lookup alive only for its own read approval (%s)', async mode => {
     const ticket = '33333333-3333-4333-8333-333333333333';

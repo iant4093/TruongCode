@@ -271,3 +271,139 @@ fn wizard_replaces_a_partial_title_with_line_shortcuts_before_deliberate_review(
         }
     }
 }
+
+fn short_wizard(root: &Path, workspace: &Path, args: &[&str]) -> (Pty, WorkbenchScreen) {
+    let cmd = export_command(root, workspace, args);
+    let term = Pty::attach_with_size(cmd, true, geometry(9, 40));
+    let screen = WorkbenchScreen {
+        parser: vt100::Parser::new(9.try_into().unwrap(), 40.try_into().unwrap(), 0),
+        parsed: 0,
+    };
+    (term, screen)
+}
+
+#[test]
+fn wizard_short_option_list_follows_jk_wraps_and_cancels_without_a_run() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let (mut term, mut screen) = short_wizard(
+        root.path(),
+        &paths.workspace_root,
+        &["run", "--wizard", "local-draft"],
+    );
+    screen.wait(
+        &mut term,
+        &[
+            "Options · 1 of",
+            "› <PROMPT>",
+            "local-draft",
+            "j/k Move",
+            "Ctrl+C Cancel",
+        ],
+    );
+    term.send(b"kk");
+    screen.check(
+        &mut term,
+        &["Review command", "F10 Review"],
+        &["› Review command", "local-draft"],
+    );
+    term.send(b"j");
+    screen.wait(&mut term, &["› Review command", "Enter Review", "42 × 12"]);
+    term.send(b"j");
+    screen.wait(&mut term, &["Options · 1 of", "› <PROMPT>", "local-draft"]);
+    term.send(b"jjjjjj");
+    screen.check(&mut term, &["Options · 7 of", "↑ ", "↓ "], &["local-draft"]);
+    term.send(&b"\x1b[A".repeat(8));
+    screen.check(
+        &mut term,
+        &["Review command", "F10 Review"],
+        &["› Review command"],
+    );
+    term.send(b"\x03");
+    assert!(finish_export(&mut term, 0).is_empty());
+    assert_eq!(Pty::primary(&term.bytes).trim(), "Wizard cancelled.");
+    assert!(!database_path(&paths).exists());
+    assert!(!paths.global_config.exists() && !paths.project_config.exists());
+    assert!(!root.path().join("state").exists());
+}
+
+#[test]
+fn wizard_short_debug_choice_needs_a_visible_review_after_resize_and_a_separate_yes() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let (mut term, mut screen) = short_wizard(
+        root.path(),
+        &paths.workspace_root,
+        &["debug", "paths", "home", "--wizard"],
+    );
+    screen.wait(
+        &mut term,
+        &["debug paths", "› <NAME> \"home\"", "--json Off"],
+    );
+    term.send(b"j");
+    screen.check(&mut term, &["› --json Off", "Enter Toggle"], &["Y Run"]);
+    term.send(b"\r");
+    screen.wait(&mut term, &["› --json On", "F10 Review"]);
+    term.send(b"\x1b[21~");
+    // Wait for the whole previous list to disappear. A partial redraw can
+    // still contain the old controls below the first two lines of the notice.
+    screen.check(
+        &mut term,
+        &["42 × 12", "Esc goes back"],
+        &[
+            "Y Run",
+            "Options ·",
+            "F10 Review",
+            "› --json",
+            "Enter Review",
+        ],
+    );
+    term.send(b"y\x1b");
+    screen.check(
+        &mut term,
+        &[
+            "Options · 2 of",
+            "› --json On",
+            "Enter Toggle",
+            "F10 Review",
+        ],
+        &["42 × 12", "Esc goes back"],
+    );
+    term.send(b"kk");
+    screen.wait(&mut term, &["› Review command", "Enter Review"]);
+    term.send(b"\r");
+    screen.check(
+        &mut term,
+        &["42 × 12", "Esc goes back"],
+        &["Y Run", "Options ·", "Enter Review", "› Review"],
+    );
+
+    term.resize(16, 72);
+    screen
+        .parser
+        .set_size(16.try_into().unwrap(), 72.try_into().unwrap());
+    screen.wait(
+        &mut term,
+        &["Run this command", "<NAME>  \"home\"", "--json", "Y Run"],
+    );
+    term.send(b"jk\x1b");
+    screen.check(
+        &mut term,
+        &["› Review command", "Enter Review"],
+        &["Run this command", "Y Run"],
+    );
+    term.send(b"\r");
+    screen.wait(
+        &mut term,
+        &["Run this command", "<NAME>  \"home\"", "--json", "Y Run"],
+    );
+    assert!(term.child.try_wait().unwrap().is_none());
+    term.send(b"y");
+    let out = finish_export(&mut term, 0);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+        serde_json::json!({"home":root.path()})
+    );
+    assert!(Pty::primary(&term.bytes).trim().is_empty());
+    assert!(!database_path(&paths).exists());
+}

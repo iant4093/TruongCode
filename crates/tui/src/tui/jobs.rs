@@ -63,6 +63,11 @@ pub(in crate::tui) struct Tail {
     pub(in crate::tui) captured: bool,
     pub(in crate::tui) lines: Arc<[String]>,
     pub(in crate::tui) clipped: bool,
+    /// Earlier records were evicted or did not fit the display budget.
+    pub(in crate::tui) earlier: bool,
+    /// An active shell has yet to finish its last line. No bytes of it
+    /// are retained on this page, even when it ends inside a UTF-8 scalar.
+    pub(in crate::tui) pending_line: bool,
 }
 
 /// A page can only be created by rendering an authorized output snapshot.

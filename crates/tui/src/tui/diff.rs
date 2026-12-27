@@ -566,9 +566,16 @@ impl AppState {
             return Vec::new();
         }
         if self.view.hide_tool_details {
+            // Still in the composer. F7 is fixed only inside the diff viewer.
+            let key = crate::tui::render::transcript_shortcut(self, Shortcut::Tools.id(), "F7", "");
+            let guide = if key.is_empty() || self.overlay.is_completion() {
+                "Use Ctrl+P and search for Tool details.".to_owned()
+            } else {
+                format!("Press {key} before reviewing changes.")
+            };
             self.push_notice(
                 NoticeKind::Info,
-                "Tool details are hidden. Press F7 before reviewing changes.",
+                format!("Tool details are hidden. {guide}"),
             );
             return Vec::new();
         }

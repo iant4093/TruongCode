@@ -131,6 +131,24 @@ impl std::fmt::Debug for SkillMenu {
 }
 
 impl SkillMenu {
+    /// The shortcut changes pickers, never selects a file. A pending search
+    /// need not have results. If rows were published, they must still belong
+    /// to this exact draft and chat. A server-qualified ID can contain ':'
+    /// and therefore intentionally has no filesystem target.
+    pub(super) fn can_complete(state: &AppState) -> bool {
+        state.session_id.is_some()
+            && !state.directory_blurred
+            && state.selected_attachment().is_none()
+            && state.composer.chars().len() <= super::excerpt::DRAFT_LIMIT
+            && SkillCompletion::current(state)
+                .is_some_and(|token| state.composer.path_pointer_origin(token.start))
+            && state
+                .file_menu
+                .row_owner
+                .as_deref()
+                .is_none_or(|owner| state.file_target().as_ref() == Some(owner))
+    }
+
     pub(super) fn new(state: &AppState) -> Self {
         let keys = RandomState::new();
         Self {

@@ -2401,3 +2401,185 @@ fn source_preview_checks_leave_piped_search_snippets_and_ranking_unchanged() {
     }
     assert!(!lab.root.path().join("state").exists());
 }
+
+fn import_profile() -> Lab {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let mut export = current_opencode_export();
+    export["messages"] = json!([
+        {"id":"msg_a", "type":"user", "text":"private question", "time":{"created":1}},
+        {"id":"msg_b", "type":"assistant", "content":[{"type":"text", "text":"private reply"}], "time":{"created":2}}
+    ]);
+    std::fs::write(
+        lab.paths.workspace_root.join("chat.json"),
+        export.to_string(),
+    )
+    .unwrap();
+    lab
+}
+
+fn reject_import_profile(lab: &Lab) {
+    for args in [
+        &["import", "chat.json", "--json"][..],
+        &["session", "import", "chat.json", "--skip-existing"],
+    ] {
+        let result = lab.offline(args);
+        assert_eq!(result.status.code(), Some(1), "{args:?}");
+        assert!(result.stdout.is_empty());
+        let diagnostic = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            diagnostic.contains("Cannot open local session history"),
+            "{diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("private")
+                && !diagnostic.contains(&*lab.root.path().to_string_lossy())
+        );
+        assert!(!lab.root.path().join("state").exists());
+    }
+}
+
+#[test]
+fn guarded_import_refuses_an_unrelated_database_before_migrations_or_logging() {
+    let lab = import_profile();
+    std::fs::create_dir_all(&lab.paths.data_dir).unwrap();
+    let path = database_path(&lab.paths);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE private_data(value TEXT); INSERT INTO private_data VALUES ('private');",
+    )
+    .unwrap();
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+    reject_import_profile(&lab);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&lab.paths.data_dir).unwrap().count(), 1);
+}
+
+#[test]
+fn guarded_import_invalid_input_and_configuration_create_no_implicit_state() {
+    let lab = import_profile();
+    std::fs::write(lab.paths.workspace_root.join("invalid.json"), "not json").unwrap();
+    for args in [
+        &["import", "missing.json"][..],
+        &["session", "import", "invalid.json", "--json"],
+    ] {
+        let result = lab.offline(args);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(!result.stderr.is_empty() && result.stdout.is_empty());
+        assert!(!lab.root.path().join("data").exists());
+        assert!(!lab.root.path().join("state").exists());
+    }
+    std::fs::write(&lab.paths.project_config, "broken [").unwrap();
+    assert_eq!(lab.offline(&["import", "chat.json"]).status.code(), Some(1));
+    assert!(!lab.root.path().join("data").exists());
+    assert!(!lab.root.path().join("state").exists());
+    let result = lab.offline(&["--log-level", "debug", "session", "import", "missing.json"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        std::fs::read_to_string(lab.root.path().join("state/opencode-rs/debug.log"))
+            .unwrap()
+            .contains("Local CLI diagnostics enabled")
+    );
+    assert!(!lab.root.path().join("data").exists());
+}
+
+#[test]
+fn guarded_import_keeps_local_wal_rows_and_skips_only_the_same_conversation() {
+    let lab = import_profile();
+    let path = database_path(&lab.paths);
+    let first = lab.offline(&["session", "import", "chat.json", "--json"]);
+    assert!(
+        first.status.success() && first.stderr.is_empty(),
+        "{first:?}"
+    );
+    let id = serde_json::from_slice::<Value>(&first.stdout).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let repo = SqliteRepository::open_existing(&path).unwrap().unwrap();
+    assert_eq!(repo.load_messages(id).unwrap().len(), 2);
+    let other = seed(&repo, &normalize_path(&lab.paths.workspace_root), None);
+    assert!(
+        std::fs::metadata(lab.paths.data_dir.join("opencode.db-wal"))
+            .unwrap()
+            .len()
+            > 32
+    );
+    let before = repo.list_sessions().unwrap();
+    let skipped = lab.offline(&["import", "chat.json", "--skip-existing", "--json"]);
+    assert!(
+        skipped.status.success() && skipped.stderr.is_empty(),
+        "{skipped:?}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&skipped.stdout).unwrap(),
+        json!({"skipped":true})
+    );
+    assert_eq!(repo.list_sessions().unwrap(), before);
+    let next = lab.offline(&["import", "chat.json", "--json"]);
+    assert!(next.status.success() && next.stderr.is_empty(), "{next:?}");
+    assert_ne!(
+        serde_json::from_slice::<Value>(&next.stdout).unwrap()["session_id"],
+        json!(id)
+    );
+    assert_eq!(repo.list_sessions().unwrap().len(), 3);
+    assert_eq!(repo.load_messages(other).unwrap().len(), 1);
+    drop(repo);
+    let reopened = SqliteRepository::open_existing(&path).unwrap().unwrap();
+    assert_eq!(reopened.list_sessions().unwrap().len(), 3);
+    drop(reopened);
+    assert_eq!(std::fs::read_dir(&lab.paths.data_dir).unwrap().count(), 1);
+    assert!(!lab.root.path().join("state").exists());
+}
+
+#[test]
+fn guarded_import_preserves_detached_sidecars_and_hardlinked_native_history() {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let lab = import_profile();
+        std::fs::create_dir_all(&lab.paths.data_dir).unwrap();
+        let orphan = lab.paths.data_dir.join(format!("opencode.db{suffix}"));
+        std::fs::write(&orphan, b"private orphan").unwrap();
+        reject_import_profile(&lab);
+        assert_eq!(std::fs::read(&orphan).unwrap(), b"private orphan");
+        assert!(!database_path(&lab.paths).exists());
+        assert_eq!(std::fs::read_dir(&lab.paths.data_dir).unwrap().count(), 1);
+    }
+
+    let lab = import_profile();
+    let original = lab.root.path().join("private.db");
+    let repo = SqliteRepository::open(&original).unwrap();
+    seed(&repo, &normalize_path(&lab.paths.workspace_root), None);
+    drop(repo);
+    let before = std::fs::read(&original).unwrap();
+    std::fs::create_dir_all(&lab.paths.data_dir).unwrap();
+    std::fs::hard_link(&original, database_path(&lab.paths)).unwrap();
+    reject_import_profile(&lab);
+    assert_eq!(std::fs::read(&original).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn guarded_import_refuses_a_redirected_parent_or_native_history_file() {
+    use std::os::unix::fs::symlink;
+    for parent in [false, true] {
+        let lab = import_profile();
+        let destination = lab.root.path().join("private");
+        let other = destination.join("opencode.db");
+        let repo = SqliteRepository::open(&other).unwrap();
+        seed(&repo, &normalize_path(&lab.paths.workspace_root), None);
+        drop(repo);
+        let before = std::fs::read(&other).unwrap();
+        if parent {
+            std::fs::create_dir_all(lab.paths.data_dir.parent().unwrap()).unwrap();
+            symlink(&destination, &lab.paths.data_dir).unwrap();
+        } else {
+            std::fs::create_dir_all(&lab.paths.data_dir).unwrap();
+            symlink(&other, database_path(&lab.paths)).unwrap();
+        }
+        reject_import_profile(&lab);
+        assert_eq!(std::fs::read(&other).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1);
+    }
+}

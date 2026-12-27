@@ -58,7 +58,10 @@ impl SessionArgs {
     pub(super) fn explicit_log_only(&self) -> bool {
         matches!(
             self.operation,
-            Operation::List(_) | Operation::Export(_) | Operation::Rename { .. }
+            Operation::List(_)
+                | Operation::Export(_)
+                | Operation::Import(_)
+                | Operation::Rename { .. }
         )
     }
 

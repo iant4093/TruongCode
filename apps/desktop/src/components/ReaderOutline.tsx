@@ -2,8 +2,9 @@ import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { List, MoveHorizontal, X } from 'lucide-react';
 import type { WorkspaceFileContent } from '../contract';
 import { useWindowVisible } from '../lib/visibility';
+import { useOutlineSelection } from '../hooks/useOutlineSelection';
 import {
-  jumpToReaderHeading, readerHeadings, rememberReadingPoint, type ReaderHeading,
+  jumpToReaderHeading, readerHeadings, rememberReadingPoint, sameReaderHeading, type ReaderHeading,
 } from '../lib/readerOutline';
 
 interface Options {
@@ -29,7 +30,6 @@ export function useReaderOutline({ file, current, watch, scope, blocked, finding
   const [contents, setContents] = useState<Contents | null>(null);
   const [wide, setWide] = useState(false);
   const [query, setQuery] = useState('');
-  const [cursor, setCursor] = useState(0);
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -44,17 +44,17 @@ export function useReaderOutline({ file, current, watch, scope, blocked, finding
     return needle ? contents.index.rows.filter(row =>
       '#' + row.number === needle || row.label.toLowerCase().includes(needle)) : contents.index.rows;
   }, [contents, query, root]);
-  const selected = Math.min(cursor, Math.max(0, rows.length - 1));
+  const selection = useOutlineSelection(!!root, panel, rows, query, choose, true);
+  const selected = selection.selected;
 
   function close(restore = false) {
     pressed.current = null;
     setContents(null);
     setQuery('');
-    setCursor(0);
     if (restore && root && current() === root) trigger.current?.focus({ preventScroll: true });
   }
   function choose(row: ReaderHeading) {
-    if (!root || current() !== root) return;
+    if (!root || current() !== root || !rows.includes(row)) return;
     close(!jumpToReaderHeading(root, row));
   }
 
@@ -83,11 +83,12 @@ export function useReaderOutline({ file, current, watch, scope, blocked, finding
         setContents(value => {
           if (value?.root !== root) return value;
           const before = value.index;
-          if (index.truncated === before.truncated && index.rows.length === before.rows.length &&
-              index.rows.every((row, i) => row.element === before.rows[i].element && row.label === before.rows[i].label)) {
-            return value;
-          }
-          return { ...value, index };
+          // A late render in a different section need not erase the user's
+          // cursor. Reuse only an unchanged heading at the same position.
+          const rows = index.rows.map((row, i) => sameReaderHeading(before.rows[i], row) ? before.rows[i] : row);
+          if (index.truncated === before.truncated && rows.length === before.rows.length &&
+              rows.every((row, i) => row === before.rows[i])) return value;
+          return { ...value, index: { ...index, rows } };
         });
       });
     });
@@ -101,9 +102,6 @@ export function useReaderOutline({ file, current, watch, scope, blocked, finding
       document.removeEventListener('focusin', outside, true);
     };
   }, [root]);
-  useLayoutEffect(() => {
-    if (root) panel.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' });
-  }, [root, query, selected]);
 
   return {
     wide: !!file && wide,
@@ -154,22 +152,8 @@ export function useReaderOutline({ file, current, watch, scope, blocked, finding
             placeholder="Filter headings or #number" autoComplete="off" spellCheck={false} maxLength={192}
             role="combobox" aria-expanded="true" aria-controls={id + '-list'} aria-autocomplete="list"
             aria-activedescendant={rows[selected] ? id + '-' + selected : undefined} value={query}
-            onChange={event => { setQuery(event.target.value); setCursor(0); }}
-            onKeyDown={event => {
-              if (event.nativeEvent.isComposing || event.keyCode === 229 || event.defaultPrevented ||
-                  event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !rows.length) return;
-              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-                setCursor((selected + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length);
-              } else if (!query && (event.key === 'Home' || event.key === 'End')) {
-                setCursor(event.key === 'Home' ? 0 : rows.length - 1);
-              } else if (event.key === 'PageDown' || event.key === 'PageUp') {
-                setCursor(Math.max(0, Math.min(rows.length - 1, selected + (event.key === 'PageDown' ? 8 : -8))));
-              } else if (event.key === 'Enter') {
-                if (!event.repeat) choose(rows[selected]);
-              } else return;
-              event.preventDefault();
-              event.stopPropagation();
-            }} />
+            onChange={event => { setQuery(event.target.value); selection.reset(); }}
+            {...selection.field} />
           <button type="button" className="icon-button" aria-label="Close document headings"
             title="Close document headings" onClick={() => close(true)}><X size={14} aria-hidden="true" /></button>
         </div>
@@ -178,12 +162,9 @@ export function useReaderOutline({ file, current, watch, scope, blocked, finding
             contents.index.rows.length ? 'No matching headings.' : 'No headings found.'}
           {contents.index.truncated && ' Some headings were omitted.'}
         </div>
-        <div id={id + '-list'} role="listbox" aria-label="Headings">
+        <div id={id + '-list'} role="listbox" aria-label="Headings" ref={selection.list}>
           {rows.map((row, index) => (
-            <div key={index} id={id + '-' + index} role="option" aria-selected={selected === index}
-              onPointerDown={() => { pressed.current = row; }} onPointerCancel={() => { pressed.current = null; }}
-              onMouseDown={event => event.preventDefault()}
-              onClick={event => { if (!event.detail || pressed.current === row) choose(row); }}>
+            <div key={index} id={id + '-' + index} role="option" {...selection.option(index)}>
               <small>H{row.level}</small>
               <bdi dir="auto" style={{ paddingInlineStart: 7 * (row.level - 1) }}>{row.label}</bdi>
               <span>#{row.number}</span>

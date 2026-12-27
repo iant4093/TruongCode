@@ -19,14 +19,14 @@ export function optionInView(row: Element | null | undefined, selected = false, 
 /** Re-enter a manually scrolled list at the near edge of the visible rows.
  * Use the logical index across groups and virtual windows, never the DOM
  * position. This only moves the cursor. Activation checks the choice again. */
-export function visibleOptionAtEdge(list: HTMLElement | null, step: 1 | -1, footerTop?: number): number {
+export function visibleOptionAtEdge(list: HTMLElement | null, step: 1 | -1, footerTop?: number, pane?: Element | null): number {
   if (!list) return -1;
   const rows = list.querySelectorAll<HTMLElement>('[role="option"][data-choice-index]');
   for (let i = step === 1 ? 0 : rows.length - 1; i >= 0 && i < rows.length; i += step) {
     const row = rows[i];
     const index = Number(row.dataset.choiceIndex);
     if (Number.isSafeInteger(index) && index >= 0 && row.closest('[role="listbox"]') === list &&
-        optionInView(row, false, undefined, footerTop)) {
+        optionInView(row, false, pane, footerTop)) {
       return index;
     }
   }

@@ -1105,3 +1105,89 @@ async fn jobs_long_output_scroll_reuses_the_same_layout_and_copies_only_checked_
     finish(&entry);
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn jobs_shell_pages_hold_split_emoji_and_incomplete_lines_without_advancing_the_clock() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    let first = format!(
+        "{}{}\ntail ",
+        format!("{}\n", "x".repeat(1023)).repeat(63),
+        "x".repeat(1017)
+    );
+    assert_eq!(first.len(), 65_535);
+    entry.append_output(first.as_bytes());
+    let emoji = "😀 end".as_bytes();
+    let euro = "€".as_bytes();
+    entry.append_output(&emoji[..1]);
+    preview_output(&mut host).await;
+    let initial = screen(&mut host);
+    assert!(
+        initial.contains("Incomplete line withheld")
+            && !initial.contains("tail ")
+            && !initial.contains('\u{fffd}'),
+        "{initial}"
+    );
+    key(&mut host, KeyCode::End).await;
+    let size = ratatui::layout::Size::new(104, 26);
+    assert!(screen(&mut host).contains("Following output"));
+    let due = host.job_follow_deadline().unwrap();
+    entry.append_output(&emoji[1..]);
+    entry.append_output(&euro[..2]);
+    assert!(!host.poll_job_follow(due - Duration::from_millis(1), size));
+    assert!(host.poll_job_follow(due, size));
+    let held = screen(&mut host);
+    assert!(
+        held.contains("Incomplete line withheld")
+            && !held.contains("😀")
+            && !held.contains('\u{fffd}'),
+        "{held}"
+    );
+    assert!(!host.poll_job_follow(due, size));
+    let next = host.job_follow_deadline().unwrap();
+    assert!(next >= due + Duration::from_secs(1));
+    entry.append_output(&euro[2..]);
+    entry.append_output(b"\n");
+    assert!(host.poll_job_follow(next, size));
+    let shown = screen(&mut host);
+    // draw() concatenates all cells, including the placeholder after 😀.
+    assert!(
+        shown.contains("tail 😀  end€")
+            && shown.contains("Older output omitted")
+            && !shown.contains("Incomplete line withheld")
+            && !shown.contains("o Copy page")
+            && !shown.contains('\u{fffd}'),
+        "{shown}"
+    );
+    let tail = panel(&host).output.as_ref().unwrap();
+    assert_eq!(tail.lines.join("\n").encode_utf16().count(), 65_536);
+    assert_eq!(tail.lines.last().map(String::as_str), Some("tail 😀 end€"));
+    assert!(tail.earlier && tail.clipped && !tail.pending_line);
+    assert!(!host.poll_job_follow(next, size));
+    entry.append_output(b"Bearer private");
+    let deadline = host.job_follow_deadline().unwrap();
+    assert!(host.poll_job_follow(deadline, size));
+    let blocked = screen(&mut host);
+    assert!(
+        blocked.contains("Older output omitted")
+            && blocked.contains("Incomplete line withheld")
+            && !blocked.contains("Bearer")
+            && !blocked.contains("private"),
+        "{blocked}"
+    );
+    key(&mut host, KeyCode::Home).await;
+    let narrow = fork_picker::draw(&mut host, 52, 22);
+    assert!(
+        narrow.contains("Truncated · Line pending")
+            && narrow.contains("Home · End follow")
+            && !narrow.contains("Bearer"),
+        "{narrow}"
+    );
+    assert!(host.job_follow_deadline().is_none());
+    assert!(endpoint.turn_requests().is_empty());
+    finish(&entry);
+    endpoint.shutdown();
+}

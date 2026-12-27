@@ -139,3 +139,95 @@ fn terminal_sidebar_respects_the_leader_binding_and_folds_only_the_clicked_secti
     let primary = Pty::primary(&term.bytes);
     assert!(!primary.contains("MCP servers") && !primary.contains("KEPT_TEXT"));
 }
+
+#[test]
+fn terminal_sidebar_task_preview_is_private_scoped_and_retires_at_the_first_key() {
+    use opencode_core::MessagePart;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (mut command, session) =
+        Pty::session_fixture(dir, "http://127.0.0.1:1", &["tui"], None, None, None, None);
+    let paths = ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+    fs::write(
+        paths.data_dir.join("tui-keys.json"),
+        r#"{"keybinds":{"session.fork":"none","session.sidebar.toggle":"<leader>b"}}"#,
+    )
+    .unwrap();
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let at = db.get_session(session).unwrap().unwrap().created_at + 200;
+    let plan = serde_json::json!({"todos":[
+        {"id":"PRIVATE_TASK_ONE","content":"Write the changelog","status":"completed"},
+        {"id":"PRIVATE_TASK_TWO","content":"Tag the release","status":"in_progress"},
+        {"id":"PRIVATE_TASK_THREE","content":"Announce it","status":"pending"},
+    ]});
+    for (when, who, part) in [
+        (
+            at,
+            Role::Assistant,
+            MessagePart::tool_call("plan", "todowrite", plan),
+        ),
+        (
+            at + 1,
+            Role::Tool,
+            MessagePart::tool_result("plan", "todowrite", "PRIVATE_OUTPUT", false, false),
+        ),
+        (
+            at + 2,
+            Role::Assistant,
+            MessagePart::text("RELEASE_PLAN_READY"),
+        ),
+    ] {
+        db.append_message(&Message::new(session, who, vec![part], when))
+            .unwrap();
+    }
+    let saved = db.load_messages(session).unwrap();
+    command.args(["-s", &session.to_string()]);
+    let mut term = Pty::attach_with_size(command, false, geometry(35, 140));
+    let mut screen = WorkbenchScreen {
+        parser: vt100::Parser::new(35.try_into().unwrap(), 140.try_into().unwrap(), 0),
+        parsed: 0,
+    };
+    screen.wait(&mut term, &["RELEASE_PLAN_READY"]);
+    term.send(b"KEPT_DRAFT\x18b");
+    screen.check(
+        &mut term,
+        &["Show task labels", "Tasks · 1 of 3 complete", "KEPT_DRAFT"],
+        &["Write the changelog", "Tag the release", "Announce it"],
+    );
+    let (x, y) = screen
+        .parser
+        .screen()
+        .rows(0, 140)
+        .enumerate()
+        .find_map(|(y, row)| {
+            row.split_once("Show task labels")
+                .map(|(lead, _)| (ratatui::text::Span::raw(lead).width() + 1, y + 1))
+        })
+        .unwrap();
+    term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+    screen.wait(
+        &mut term,
+        &[
+            "Hide task labels",
+            "[x] Write the changelog",
+            "[>] Tag the release",
+            "[ ] Announce it",
+            "View server status",
+            "KEPT_DRAFT",
+        ],
+    );
+    term.send(b"!");
+    screen.check(
+        &mut term,
+        &["Show task labels", "KEPT_DRAFT!"],
+        &["Write the changelog", "Tag the release", "Announce it"],
+    );
+    term.shutdown();
+    let public = Pty::primary(&term.bytes);
+    for private in ["KEPT_DRAFT", "changelog", "Announce it", "Tag the release"] {
+        assert!(!public.contains(private));
+    }
+    let raw = String::from_utf8_lossy(&term.bytes);
+    assert!(!raw.contains("PRIVATE_TASK") && !raw.contains("PRIVATE_OUTPUT"));
+    assert_eq!(db.load_messages(session).unwrap(), saved);
+}

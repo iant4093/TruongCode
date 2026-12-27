@@ -154,6 +154,7 @@ struct Wizard<'a> {
     last_scroll: usize,
     page_size: usize,
     too_small: bool,
+    choice_clipped: bool,
 }
 
 impl<'a> Wizard<'a> {
@@ -193,6 +194,7 @@ impl<'a> Wizard<'a> {
             last_scroll: 0,
             page_size: 5,
             too_small: false,
+            choice_clipped: false,
         })
     }
 
@@ -422,9 +424,12 @@ impl<'a> Wizard<'a> {
     }
 
     fn handle(&mut self, event: Event) -> Step {
-        self.error = None;
         if let Event::Paste(text) = event {
+            if self.too_small {
+                return Step::Stay;
+            }
             if let Some(edit) = &mut self.editor {
+                self.error = None;
                 if !edit.insert(&text.replace("\r\n", "\n")) {
                     self.input_error();
                 }
@@ -443,6 +448,7 @@ impl<'a> Wizard<'a> {
         }
         if key.code == KeyCode::Esc {
             return if key.kind == KeyEventKind::Press {
+                self.error = None;
                 self.back()
             } else {
                 Step::Stay
@@ -454,6 +460,8 @@ impl<'a> Wizard<'a> {
         if key.kind == KeyEventKind::Repeat && matches!(key.code, KeyCode::Enter | KeyCode::F(10)) {
             return Step::Stay;
         }
+        // Resizes and release events must not dismiss validation feedback.
+        self.error = None;
         if self.approved.is_some() {
             match key.code {
                 KeyCode::Char('y' | 'Y') if printable(key) && key.kind == KeyEventKind::Press => {
@@ -469,12 +477,20 @@ impl<'a> Wizard<'a> {
         } else if self.editor.is_some() {
             self.edit_key(key);
         } else if let Some(fields) = &mut self.fields {
+            let mut key = key;
+            if key.modifiers.is_empty() {
+                key.code = match key.code {
+                    KeyCode::Char('j') => KeyCode::Down,
+                    KeyCode::Char('k') => KeyCode::Up,
+                    code => code,
+                };
+            }
             match key.code {
                 KeyCode::F(10) => self.review(),
                 KeyCode::Char('r' | 'R') if ctrl => self.review(),
-                KeyCode::Enter | KeyCode::Char(' ') => self.edit(false),
-                KeyCode::Char('+') => self.edit(true),
-                KeyCode::Delete | KeyCode::Backspace => {
+                KeyCode::Enter | KeyCode::Char(' ') if !self.choice_clipped => self.edit(false),
+                KeyCode::Char('+') if !self.choice_clipped => self.edit(true),
+                KeyCode::Delete | KeyCode::Backspace if !self.choice_clipped => {
                     if let Some(field) = fields.get_mut(self.selected) {
                         field.remove();
                     }

@@ -1073,6 +1073,7 @@ pub async fn run(cli: Cli) -> i32 {
                 | Command::Stats(_)
                 | Command::Sessions(_)
                 | Command::Export(_)
+                | Command::Import(_)
                 | Command::Debug(debug::DebugCommand::Config {
                     permissions: true,
                     ..
@@ -3428,7 +3429,9 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
         transfer::parse_input(&json, args.from_opencode, args.include_media)?;
     let paths = runtime::config_paths(&workspace_root)?;
     let loaded = ConfigLoader::new(paths).load()?;
-    let repository = SqliteRepository::open(runtime::database_path(&loaded.paths))?;
+    let path = session::history_directory(&loaded.paths)?.join(runtime::DB_FILENAME);
+    let repository =
+        SqliteRepository::open_history(path).map_err(|_| session::history_unavailable())?;
     let outcome = input.commit(&repository, &workspace_key, &loaded, args.skip_existing)?;
     let (result, incomplete) = match outcome {
         transfer::ImportOutcome::Skipped => {

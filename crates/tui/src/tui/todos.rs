@@ -180,6 +180,7 @@ impl AppState {
     }
 
     pub(super) fn reset_todos(&mut self) {
+        self.retire_task_labels();
         self.todos.clear();
         self.todo_scope = None;
     }
@@ -260,6 +261,7 @@ impl AppState {
         protected: Option<&ProtectedValues>,
     ) {
         let guard = protected.map(Guard::new);
+        self.retire_task_labels();
         self.todo_scope = Some(Scope {
             session,
             workspace: self.workspace_root.clone(),

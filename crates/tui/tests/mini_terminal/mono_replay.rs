@@ -202,6 +202,75 @@ fn effective_fold_summary_follows_remapped_and_unbound_leaders_in_mono_mini() {
 }
 
 #[test]
+fn remapped_visibility_hidden_reasoning_uses_only_the_active_shortcut_or_safe_search() {
+    use opencode_core::MessagePart;
+    for mode in ["tui", "mini"] {
+        for (profile, hint) in [
+            (r#"{"session.toggle.thinking":"f4"}"#, "F4"),
+            (r#"{"session.thinking.toggle":"none"}"#, "Ctrl+P thinking"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (mut cmd, id) = Pty::session_fixture(
+                root,
+                "http://127.0.0.1:1",
+                &[mode, "--mono"],
+                None,
+                None,
+                None,
+                None,
+            );
+            let paths = ConfigPaths::from_roots(
+                root.join("config"),
+                root.join("data"),
+                root.join("project"),
+            );
+            fs::write(paths.data_dir.join("tui-keys.json"), profile).unwrap();
+            let prefs = paths.data_dir.join("tui-view.json");
+            let saved = r#"{"hide_thinking":true}"#;
+            fs::write(&prefs, saved).unwrap();
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            db.append_message(&Message::new(
+                id,
+                Role::Assistant,
+                vec![
+                    MessagePart::reasoning("HIDDEN_TURN_TEXT", None),
+                    MessagePart::text("VISIBLE_REPLY"),
+                ],
+                opencode_core::now_millis() + 5,
+            ))
+            .unwrap();
+            let before = db.load_messages(id).unwrap();
+            cmd.args(["-s", &id.to_string()]);
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            let label = if mode == "mini" {
+                "- thinking hidden - "
+            } else {
+                "┄ thinking hidden · "
+            };
+            let header = format!("{label}{hint}");
+            let absent = [
+                "HIDDEN_TURN_TEXT",
+                "thinking hidden - F6",
+                "thinking hidden · F6",
+            ];
+            screen.check(&mut term, &["VISIBLE_REPLY", &header], &absent);
+            term.send(b"\x1b[17~DRAFT_STAYS_LOCAL");
+            screen.check(&mut term, &["DRAFT_STAYS_LOCAL", &header], &absent);
+            term.shutdown();
+            assert_eq!(db.load_messages(id).unwrap(), before);
+            assert_eq!(fs::read_to_string(prefs).unwrap(), saved);
+            assert!(!String::from_utf8_lossy(&term.bytes).contains("HIDDEN_TURN_TEXT"));
+            let primary = Pty::primary(&term.bytes);
+            for hidden in ["thinking hidden", "VISIBLE_REPLY", "DRAFT_STAYS_LOCAL"] {
+                assert!(!primary.contains(hidden));
+            }
+        }
+    }
+}
+
+#[test]
 fn mono_transcript_reasoning_and_summary_controls_never_replace_literal_data() {
     use opencode_core::MessagePart;
     let dir = tempfile::tempdir().unwrap();

@@ -27783,9 +27783,62 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
 }
 
 .question-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  flex-wrap: wrap;
   margin: 0;
   color: var(--text-muted);
   font-size: 11px;
+}
+
+.question-toggle-choices {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 114px;
+  gap: 5px;
+  padding: 2px 5px;
+  color: var(--text-secondary);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-size: 12px;
+}
+
+.question-toggle-choices:enabled:hover {
+  color: var(--text-primary);
+  background: var(--surface-input);
+}
+
+.question-toggle-choices:focus-visible {
+  outline-offset: 0;
+}
+
+.question-toggle-choices:disabled {
+  color: var(--text-muted);
+}
+
+.question-toggle-choices:disabled kbd {
+  visibility: hidden;
+}
+
+/* Leave two short options and their question visible at increased UI zoom.
+   Longer lists keep the same scroll pane and individual shortcuts. */
+@media (max-height: 680px) {
+  .question-dock:has(.question-toggle-choices) .question-dock-sub {
+    display: none;
+  }
+  .question-dock:has(.question-toggle-choices) .question-dock-head {
+    margin-bottom: 2px;
+  }
+  .question-dock:has(.question-toggle-choices) :is(.question-dock-form, .question-item, .question-options) {
+    gap: 4px;
+  }
+  .question-dock:has(.question-toggle-choices) .question-option {
+    padding-block: 5px;
+  }
 }
 
 .question-options {
@@ -27825,6 +27878,7 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
   accent-color: #dedede;
 }
 
+.question-toggle-choices kbd,
 .question-option kbd {
   margin-left: auto;
   flex: none;
@@ -27837,6 +27891,10 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   line-height: 1.3;
+}
+
+.question-toggle-choices kbd {
+  margin-left: 0;
 }
 
 .question-dock .question-options .question-option:has(input:checked),

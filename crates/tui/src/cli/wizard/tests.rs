@@ -626,3 +626,206 @@ fn wizard_line_shortcuts_are_local_to_the_editor_and_escape_discards_edits() {
         assert!(editor.approved.is_none());
     }
 }
+
+#[test]
+fn wizard_short_lists_wrap_plain_jk_only_in_options_and_keep_the_focus_visible() {
+    let root = root();
+    let mut menu = Wizard::new(&root, &[]).unwrap();
+    let top = screen::paint(&mut menu, 40, 9);
+    assert_eq!(menu.page_size, 5);
+    assert!(
+        top.contains("› Interactive terminal") && top.contains("Ctrl+C Cancel"),
+        "{top}"
+    );
+    type_text(&mut menu, "jk");
+    assert_eq!(menu.query, "jk");
+    assert!(menu.fields.is_none());
+    type_text(&mut menu, &"j".repeat(80));
+    let empty = screen::paint(&mut menu, 40, 9);
+    assert!(
+        empty.contains("Filter · …") && empty.contains("Backspace edits"),
+        "{empty}"
+    );
+
+    let mut wizard = Wizard::new(&root, &words(&["run", "draft"])).unwrap();
+    let last = wizard.fields.as_ref().unwrap().len();
+    assert!(last > 10);
+    let top = screen::paint(&mut wizard, 40, 9);
+    assert_eq!(wizard.page_size, 5);
+    for item in [
+        "› <PROMPT>",
+        "\"draft\"",
+        "j/k Move",
+        "F10 Review",
+        "Ctrl+C Cancel",
+    ] {
+        assert!(top.contains(item), "missing {item} in {top}");
+    }
+    for modifier in [
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+        KeyModifiers::SHIFT,
+    ] {
+        for ch in ['j', 'k'] {
+            let key = KeyEvent::new(KeyCode::Char(ch), modifier);
+            assert!(matches!(wizard.handle(Event::Key(key)), Step::Stay));
+        }
+    }
+    wizard.handle(Event::Paste("jk".into()));
+    type_text(&mut wizard, "JK");
+    assert_eq!(wizard.selected, 0);
+    type_text(&mut wizard, "jjjjjj");
+    let middle = screen::paint(&mut wizard, 40, 9);
+    assert_eq!(wizard.selected, 6);
+    let focused = &wizard.fields.as_ref().unwrap()[6].label;
+    assert!(middle.contains(&format!("› {focused}")), "{middle}");
+    assert!(
+        middle.contains("Options · 7 of") && middle.contains("\n↑ ") && middle.contains("\n↓ "),
+        "{middle}"
+    );
+    for _ in 0..8 {
+        key(&mut wizard, KeyCode::Up);
+    }
+    assert_eq!(wizard.selected, last - 1);
+    type_text(&mut wizard, "j");
+    assert!(screen::paint(&mut wizard, 40, 9).contains("› Review command"));
+    type_text(&mut wizard, "jkkjj");
+    assert_eq!(wizard.selected, 0);
+    assert!(wizard.approved.is_none() && wizard.editor.is_none());
+    assert_eq!(wizard.fields.as_ref().unwrap()[0].values, ["draft"]);
+    assert!(wizard.fields.as_ref().unwrap()[1..]
+        .iter()
+        .all(|f| f.values.is_empty()));
+}
+
+#[test]
+fn wizard_short_frame_blocks_clipped_actions_and_preserves_invalid_count_feedback() {
+    let root = root();
+    let invalid = "9".repeat(65);
+    let mut wizard = Wizard::new(&root, &words(&["session", "list", "-n", &invalid])).unwrap();
+    key(&mut wizard, KeyCode::F(10));
+    wizard.handle(Event::Resize(40, 9));
+    let warning = screen::paint(&mut wizard, 40, 9);
+    let visible = warning.split_whitespace().collect::<Vec<_>>().join(" ");
+    for text in [
+        "› --max-count …",
+        form::COUNT_ERROR,
+        "Esc Back",
+        "Ctrl+C Cancel",
+    ] {
+        assert!(visible.contains(text), "missing {text} in {warning}");
+    }
+    assert!(wizard.approved.is_none());
+    for code in [
+        KeyCode::Enter,
+        KeyCode::Delete,
+        KeyCode::Backspace,
+        KeyCode::Char(' '),
+        KeyCode::Char('+'),
+    ] {
+        assert!(matches!(key(&mut wizard, code), Step::Stay));
+        assert!(wizard.editor.is_none());
+        assert_eq!(
+            wizard.fields.as_ref().unwrap()[wizard.selected].values,
+            [invalid.as_str()]
+        );
+    }
+    let long = screen::paint(&mut wizard, 40, 9);
+    assert!(
+        long.contains("Value too long") && !long.contains("9999") && !long.contains("Del Clear"),
+        "{long}"
+    );
+    assert!(screen::paint(&mut wizard, 90, 18).contains("Enter Edit"));
+    key(&mut wizard, KeyCode::Enter);
+    assert_eq!(wizard.editor.as_ref().unwrap().value, invalid);
+    ctrl(&mut wizard, 'u');
+    type_text(&mut wizard, "1");
+    key(&mut wizard, KeyCode::Enter);
+    assert_eq!(
+        confirm(&mut wizard),
+        Cli::try_parse_from(["tc", "session", "list", "-n", "1"]).unwrap()
+    );
+}
+
+#[test]
+fn wizard_short_screen_never_edits_or_confirms_while_the_corresponding_view_is_hidden() {
+    let root = root();
+    let mut wizard = Wizard::new(&root, &words(&["run", "typed"])).unwrap();
+    for (width, height) in [(39, 9), (40, 8)] {
+        assert!(screen::paint(&mut wizard, width, height).contains("40 × 9"));
+        type_text(&mut wizard, "j");
+        key(&mut wizard, KeyCode::Enter);
+        assert!(wizard.editor.is_none() && wizard.selected == 0);
+    }
+    screen::paint(&mut wizard, 42, 12);
+    key(&mut wizard, KeyCode::Enter);
+    type_text(&mut wizard, "jk");
+    assert!(screen::paint(&mut wizard, 40, 9).contains("42 × 12"));
+    wizard.handle(Event::Paste("invisible".into()));
+    type_text(&mut wizard, "more");
+    key(&mut wizard, KeyCode::Enter);
+    assert_eq!(wizard.editor.as_ref().unwrap().value, "typedjk");
+    key(&mut wizard, KeyCode::Esc);
+    screen::paint(&mut wizard, 40, 9);
+    key(&mut wizard, KeyCode::F(10));
+    assert!(screen::paint(&mut wizard, 40, 9).contains("42 × 12"));
+    type_text(&mut wizard, "y");
+    assert!(screen::paint(&mut wizard, 42, 12).contains("Y Run"));
+    assert!(screen::paint(&mut wizard, 40, 9).contains("42 × 12"));
+    type_text(&mut wizard, "y");
+
+    let wide = "界".repeat(300);
+    let mut long = Wizard::new(&root, &words(&["run", &wide])).unwrap();
+    assert!(screen::paint(&mut long, 40, 9).contains("Value too long"));
+    key(&mut long, KeyCode::F(10));
+    let review = screen::paint(&mut long, 42, 12);
+    assert!(review.contains("PgDn") && !review.contains("Value too long"));
+    type_text(&mut long, "jjjjkky");
+    assert_eq!(long.scroll, 0);
+    assert!(long.error.as_deref().unwrap().contains("remaining lines"));
+    key(&mut long, KeyCode::Down);
+    type_text(&mut long, "k");
+    assert_eq!(long.scroll, 1);
+}
+
+#[test]
+fn wizard_compact_repeat_navigation_preserves_masking_and_item_number() {
+    let root = root();
+    let args = words(&[
+        "mcp",
+        "add",
+        "safe",
+        "--global",
+        "--env",
+        "A=private-one",
+        "--env",
+        "B=private-two",
+        "--",
+        "private-command",
+    ]);
+    let mut wizard = Wizard::new(&root, &args).unwrap();
+    wizard.selected = wizard
+        .fields
+        .as_ref()
+        .unwrap()
+        .iter()
+        .position(|f| f.label == "--env")
+        .unwrap();
+    for (key_code, counter) in [(KeyCode::Right, "2/2"), (KeyCode::Left, "1/2")] {
+        key(&mut wizard, key_code);
+        let view = screen::paint(&mut wizard, 40, 9);
+        assert!(
+            view.contains(&format!("› --env •••••• {counter}")),
+            "{view}"
+        );
+        assert!(!view.contains("private"));
+        assert!(
+            view.contains("←→ Item") && view.contains("Ctrl+C Cancel"),
+            "{view}"
+        );
+    }
+    assert_eq!(
+        confirm(&mut wizard),
+        Cli::try_parse_from(std::iter::once(OsString::from(BIN_NAME)).chain(args)).unwrap()
+    );
+}

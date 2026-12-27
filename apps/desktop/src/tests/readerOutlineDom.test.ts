@@ -119,6 +119,78 @@ it.each([md, html])('uses actual heading order in $name, handling duplicate and 
   expect(action).not.toHaveBeenCalled();
 });
 
+it('retires hidden headings on scroll and blur, and supports explicit keyboard recovery in the same list', () => {
+  render();
+  activate(trigger());
+  const list = get('.reader-outline [role=listbox]');
+  const panel = get('.reader-outline');
+  for (const element of [list, panel]) element.getBoundingClientRect = () => new DOMRect(0, 100, 300, 40);
+  rows().forEach((row, i) => { row.getBoundingClientRect = () => new DOMRect(0, 60 + i * 20, 300, 20); });
+  act(() => { list.dispatchEvent(new Event('scroll')); });
+  expect(filter().hasAttribute('aria-activedescendant')).toBe(false);
+  key('Enter');
+  expect(document.activeElement).toBe(filter());
+  key('ArrowDown');
+  expect(filter().getAttribute('aria-activedescendant')).toBe(rows()[2].id);
+  act(() => { filter().blur(); filter().focus(); });
+  expect(filter().hasAttribute('aria-activedescendant')).toBe(false);
+  key('Enter');
+  expect(document.activeElement).toBe(filter());
+  key('PageUp');
+  expect(filter().getAttribute('aria-activedescendant')).toBe(rows()[3].id);
+  key('Enter');
+  expect(document.activeElement).toBe(region().querySelector('h3'));
+  expect(ipc).not.toHaveBeenCalled();
+});
+
+it('pins selection only to an unchanged rendered heading at its reviewed position', async () => {
+  render();
+  activate(trigger());
+  key('ArrowDown');
+  key('ArrowDown');
+  const selected = rows()[2].id;
+  const replace = async (heading: string, text: string) => {
+    await act(async () => {
+      region().querySelector(heading)!.textContent = text;
+      await Promise.resolve();
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    });
+  };
+  await replace('h3', 'Updated tail');
+  expect(filter().getAttribute('aria-activedescendant')).toBe(selected);
+  await replace('h1', '');
+  expect(rows()).toHaveLength(3);
+  expect(rows()[2].textContent).toContain('Updated tail');
+  expect(filter().hasAttribute('aria-activedescendant')).toBe(false);
+  key('Enter');
+  expect(document.activeElement).toBe(filter());
+  key('End');
+  key('Enter');
+  expect(document.activeElement).toBe(region().querySelector('h3'));
+  expect(ipc).not.toHaveBeenCalled();
+});
+
+it('rejects a pointer release after a row moved, even while it remains visible', () => {
+  render();
+  activate(trigger());
+  const target = rows()[1];
+  for (const element of [get('.reader-outline'), get('.reader-outline [role=listbox]')]) {
+    element.getBoundingClientRect = () => new DOMRect(0, 0, 240, 200);
+  }
+  const dispatch = (type: string) => act(() => {
+    target.dispatchEvent(new MouseEvent(type, { detail: 1, bubbles: true, clientX: 60, clientY: 46 }));
+  });
+  target.getBoundingClientRect = () => new DOMRect(0, 30, 240, 30);
+  dispatch('pointerdown');
+  target.getBoundingClientRect = () => new DOMRect(0, 40, 240, 30);
+  dispatch('click');
+  expect(document.activeElement).toBe(filter());
+  dispatch('pointerdown');
+  dispatch('click');
+  expect(document.activeElement).toBe(region().querySelector('h2'));
+  expect(ipc).not.toHaveBeenCalled();
+});
+
 it('hides reader actions when the preview is empty or incomplete', () => {
   for (const file of [{ ...md, content: '', size: 0 }, { ...md, truncated: true }]) {
     render(file);

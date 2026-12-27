@@ -195,6 +195,37 @@ impl MediaHistory {
         self.items.contains_key(&entry)
     }
 
+    /// Presentation only. Never treat a typed bracketed label or a reused
+    /// transcript position as a media part. No payload decoding or I/O.
+    pub(super) fn is_caption(&self, entry: usize, text: &str) -> bool {
+        let Some(sent) = self.items.get(&entry) else {
+            return false;
+        };
+        let item = &sent.item;
+        let kind = match item.mime {
+            "application/pdf" => "PDF",
+            mime if mime.starts_with("image/") => "image",
+            mime => match opencode_core::recording::recording_kind(mime) {
+                Some(k) => k,
+                None => return false,
+            },
+        };
+        let Some(label) = text
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.strip_prefix(kind))
+        else {
+            return false;
+        };
+        if label.is_empty() {
+            return matches!(
+                (kind, item.name.as_str()),
+                ("image", "image") | ("PDF", "document.pdf")
+            );
+        }
+        label.strip_prefix(": ") == Some(item.name.as_str())
+    }
+
     pub(super) fn sent_image(&self, entry: usize) -> Option<(&'static str, &Arc<str>)> {
         let sent = self.items.get(&entry)?;
         Some((sent.item.mime, sent.data.as_ref()?))

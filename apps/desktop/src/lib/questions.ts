@@ -334,6 +334,25 @@ export function selectOption(
   return { ...draft, selected: Array.from(next).sort((a, b) => a - b) };
 }
 
+/** A local draft edit only. "Other" has its own checkbox and typed answer.
+ * MCP forms can have mutually exclusive choices even on a multi-select. */
+export function toggleListedChoices(
+  pending: PendingQuestion,
+  index: number,
+  draft: QuestionDraft,
+): QuestionDraft | undefined {
+  const prompt = pending.questions[index];
+  if (!prompt?.multiple || 'mcp' in pending || prompt.options.length < 2 ||
+      !isPendingQuestionPayload(pending) || !prompt.question.trim() ||
+      inRangeSelection(prompt, draft.selected).length !== draft.selected.length) return;
+  const labels = prompt.options.map(option => option.label.trim());
+  if (labels.includes('') || new Set(labels).size !== labels.length) return;
+  return {
+    ...draft,
+    selected: draft.selected.length === labels.length ? [] : labels.map((_, i) => i),
+  };
+}
+
 /** Toggle the "Other…" choice. Turning it off clears its text. */
 export function toggleOther(
   draft: QuestionDraft,

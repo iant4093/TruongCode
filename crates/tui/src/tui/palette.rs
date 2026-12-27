@@ -93,6 +93,15 @@ pub(super) struct Row {
 }
 
 impl Row {
+    pub(super) fn fitting_title(&self, width: usize) -> &str {
+        if let Action::Setting(index) = self.action {
+            if let Some(setting) = Setting::ALL.get(index) {
+                return setting.fitting_label(&self.title, width);
+            }
+        }
+        &self.title
+    }
+
     pub(super) fn transcript_command(&self) -> Option<TranscriptCommand> {
         match self.action {
             Action::Transcript(command) => Some(command),
@@ -205,68 +214,70 @@ impl Row {
         )
     }
 
-    fn debug_binding(&self) -> Option<&'static str> {
-        match self.action {
-            Action::Native(Builtin::Debug) | Action::Debug("") => Some("opencode.debug"),
-            Action::Debug("panel") => Some("app.debug"),
-            Action::Debug("console") => Some("app.console"),
-            _ => None,
-        }
+    // Use one source for search and displayed shortcuts. Settings rows
+    // share the settings opener as a hint, not a searchable row ID.
+    fn binding_id(&self) -> Option<&'static str> {
+        let binding = match self.action {
+            Action::Native(Builtin::Workers) => Edit::WorkerList,
+            Action::Native(Builtin::Status) => Edit::Status,
+            Action::Native(Builtin::Stats) => Edit::Stats,
+            Action::Native(Builtin::Media) => Edit::Media,
+            Action::Native(Builtin::Export) => Edit::Export,
+            Action::Native(Builtin::Move) => Edit::Move,
+            Action::Native(Builtin::Open) => Edit::Open,
+            Action::Native(Builtin::Worktrees) => Edit::Worktrees,
+            Action::Native(Builtin::Timeline) => Edit::Timeline,
+            Action::Native(Builtin::Find) => Edit::Find,
+            Action::Native(Builtin::Diff) => Edit::Diff,
+            Action::Native(Builtin::Aside) => Edit::Aside,
+            Action::Native(Builtin::Queue) => Edit::Queue,
+            Action::Native(Builtin::Model) => Edit::Models,
+            Action::Native(Builtin::Agent) => Edit::Agents,
+            Action::Native(Builtin::Variants) => Edit::Variants,
+            Action::CycleVariant => Edit::Variant,
+            Action::Native(Builtin::Skills) => Edit::Skills,
+            Action::Native(Builtin::Mcps) => Edit::Mcp,
+            Action::Native(Builtin::Connect) => Edit::Connect,
+            Action::Native(Builtin::Diagnostics) => Edit::Diagnostics,
+            Action::Native(Builtin::Jobs) => Edit::Jobs,
+            Action::Native(Builtin::Terminal) => Edit::Terminal,
+            Action::Terminal(control) => return Some(control.id()),
+            Action::Native(Builtin::Todos) => Edit::Todos,
+            Action::Overview => Edit::Overview,
+            Action::Native(Builtin::Highlights) => Edit::Highlights,
+            Action::Native(Builtin::Lineage) => Edit::Lineage,
+            Action::Native(Builtin::Sessions) => Edit::Sessions,
+            Action::Native(Builtin::Clear) => Edit::New,
+            Action::Native(Builtin::Tabs) => Edit::Tabs,
+            Action::Native(Builtin::View) => Edit::Settings,
+            Action::Native(Builtin::Reload) => Edit::Reload,
+            Action::Native(Builtin::Parent) => Edit::Parent,
+            Action::Native(Builtin::Child) => Edit::Child,
+            Action::Native(Builtin::Fork) => Edit::Fork,
+            Action::History(false) => Edit::HistoryBack,
+            Action::History(true) => Edit::HistoryForward,
+            Action::Stash => Edit::StashList,
+            Action::ClearPrompt => Edit::ClearPrompt,
+            Action::StashPrompt => Edit::StashPrompt,
+            Action::RestorePrompt => Edit::RestorePrompt,
+            Action::Unread => Edit::UnreadNext,
+            Action::Reopen => Edit::ReopenTab,
+            Action::Native(Builtin::Debug) | Action::Debug("") => Edit::Debug,
+            Action::Debug("panel") => Edit::DebugPanel,
+            Action::Debug("console") => Edit::Console,
+            other => other.navigation_binding()?,
+        };
+        Some(binding.id())
     }
 
     pub(super) fn shortcut_hint(&self, state: &AppState) -> std::borrow::Cow<'static, str> {
         if self.transcript_command().is_some() {
             return state.fold_key(self.key);
         }
-        let id = match self.action {
-            Action::Native(Builtin::Workers) => "session.child.first",
-            Action::Native(Builtin::Status) => "opencode.status",
-            Action::Native(Builtin::Stats) => "stats.show",
-            Action::Native(Builtin::Media) => "session.media.view",
-            Action::Native(Builtin::Export) => "session.export",
-            Action::Native(Builtin::Move) => "session.move",
-            Action::Native(Builtin::Open) => "open.menu",
-            Action::Native(Builtin::Worktrees) => "worktree.list",
-            Action::Native(Builtin::Timeline) => "session.timeline",
-            Action::Native(Builtin::Find) => "session.find",
-            Action::Native(Builtin::Diff) => "diff.open",
-            Action::Native(Builtin::Aside) => "session.aside",
-            Action::Native(Builtin::Queue) => "session.queued_prompts",
-            Action::Native(Builtin::Model) => "model.list",
-            Action::Native(Builtin::Agent) => "agent.list",
-            Action::Native(Builtin::Variants) => "variant.list",
-            Action::CycleVariant => "variant.cycle",
-            Action::Native(Builtin::Skills) => "prompt.skills",
-            Action::Native(Builtin::Mcps) => "mcp.list",
-            Action::Native(Builtin::Connect) => "provider.connect",
-            Action::Native(Builtin::Diagnostics) => "diagnostics.list",
-            Action::Native(Builtin::Jobs) => "jobs.list",
-            Action::Native(Builtin::Terminal) => "terminal.toggle",
-            Action::Terminal(control) => control.id(),
-            Action::Native(Builtin::Todos) => "todos.list",
-            Action::Overview => "session.overview",
-            Action::Native(Builtin::Highlights) => "highlights.list",
-            Action::Native(Builtin::Lineage) => "session.lineage",
-            Action::Native(Builtin::Sessions) => "session.list",
-            Action::Native(Builtin::Clear) => "session.new",
-            Action::Native(Builtin::Tabs) => "session.tab.list",
-            Action::Native(Builtin::View) | Action::Setting(_) => "settings.open",
-            Action::Native(Builtin::Reload) => "location.reload",
-            Action::Native(Builtin::Parent) => "session.parent",
-            Action::Native(Builtin::Child) => "session.child.open",
-            Action::Native(Builtin::Fork) => "session.fork",
-            Action::History(false) => "session.tab.history.back",
-            Action::History(true) => "session.tab.history.forward",
-            Action::Stash => "prompt.stash.list",
-            Action::ClearPrompt => "prompt.clear",
-            Action::StashPrompt => "prompt.stash",
-            Action::RestorePrompt => "prompt.stash.pop",
-            Action::Unread => "session.tab.next_unread",
-            Action::Reopen => "session.tab.reopen",
-            Action::Native(Builtin::Debug) | Action::Debug(_) => {
-                self.debug_binding().unwrap_or_default()
-            }
-            other => other.navigation_binding().map_or("", Edit::id),
+        let id = if matches!(self.action, Action::Setting(_)) {
+            Edit::Settings.id()
+        } else {
+            self.binding_id().unwrap_or_default()
         };
         if matches!(self.action, Action::Previous | Action::Next) {
             let forward = self.action == Action::Next;
@@ -317,17 +328,12 @@ impl Row {
                 _ => Some(0),
             };
         }
-        // The binding name routes to the native view even if a custom
-        // command owns /debug. Searching never runs a command.
-        if self.debug_binding() == Some(query) {
+        // Only complete native IDs receive this priority. A project alias
+        // must not redirect an explicit system action. Filtering is inert.
+        if self.binding_id() == Some(query) {
             return Some(10_100);
         }
         if !self.command.is_empty() && self.command.eq_ignore_ascii_case(canonical) {
-            return Some(10_000);
-        }
-        if matches!(self.action, Action::Native(Terminal) if query == "terminal.toggle")
-            || matches!(self.action, Action::Terminal(control) if query == control.id())
-        {
             return Some(10_000);
         }
         let query = if matches!(self.action, Action::Setting(_)) {
@@ -337,7 +343,10 @@ impl Row {
         };
         if let Action::Setting(index) = self.action {
             let query = query.strip_prefix("settings ").unwrap_or(query);
-            if let Some(score) = Setting::ALL.get(index).and_then(|entry| entry.score(query)) {
+            if let Some(score) = Setting::ALL
+                .get(index)
+                .and_then(|entry| entry.navigation_score(query, &self.title))
+            {
                 return Some(score);
             }
         }
@@ -374,6 +383,11 @@ impl Row {
             Action::UndoTurn => &["session.undo"],
             Action::RedoTurn(_) => &["session.redo"],
             Action::Native(Workers) => &["view subagents"],
+            Action::Native(Find) => &["find in session", "search messages"],
+            Action::Native(Timeline) => &["session timeline"],
+            Action::Native(View) => &["opencode.settings"],
+            Action::Native(Reload) => &["config.reload"],
+            Action::Native(Help) => &["help.show"],
             Action::ClearPrompt => &["prompt.clear", "input_clear", "clear input"],
             Action::CycleVariant => &["variant cycle", "cycle variant", "variant.cycle"],
             _ => &[],
@@ -1146,10 +1160,11 @@ impl AppState {
             add(Row::new(action, title, "Session", key));
         }
         if !query.is_empty() {
+            let labels = super::display::settings::Labels::new(self);
             for (index, setting) in Setting::ALL.iter().enumerate() {
                 add(Row::new(
                     Action::Setting(index),
-                    setting.label(),
+                    labels.get(*setting),
                     "Settings",
                     "F3",
                 ));
@@ -1328,11 +1343,19 @@ impl AppState {
         Vec::new()
     }
 
+    pub(super) fn skills_from_completion(&self) -> bool {
+        super::navigation::SkillMenu::can_complete(self)
+            && Row::native(Builtin::Skills).blocked(self).is_none()
+    }
+
     /// Only the named, non-preparatory pickers exposed by the keymap can
     /// reach this path. Share the palette's current command, worker and busy
     /// checks. No text is staged into the draft or interpreted as a command.
     pub(super) fn shortcut_picker(&mut self, command: Builtin) -> Vec<Effect> {
-        if self.session_id.is_none() || !self.overlay.is_none() {
+        if self.session_id.is_none()
+            || !(self.overlay.is_none()
+                || command == Builtin::Skills && self.skills_from_completion())
+        {
             return Vec::new();
         }
         let row = Row::native(command);

@@ -119,13 +119,21 @@ fn row(area: Rect, y: u16, height: u16) -> Rect {
 
 fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
     let viewport = frame.area();
-    wizard.too_small = viewport.width < 42 || viewport.height < 12;
+    let listing = wizard.approved.is_none() && wizard.editor.is_none();
+    let compact = listing && (viewport.width < 42 || viewport.height < 12);
+    wizard.choice_clipped = false;
+    wizard.too_small = if listing {
+        viewport.width < 40 || viewport.height < 9
+    } else {
+        viewport.width < 42 || viewport.height < 12
+    };
     if wizard.too_small {
-        frame.render_widget(
-            Paragraph::new("Enlarge to 42 × 12 to review. Ctrl+C cancels.")
-                .wrap(Wrap { trim: true }),
-            viewport,
-        );
+        let notice = if listing {
+            "Enlarge to 40 × 9 to choose. Ctrl+C cancels."
+        } else {
+            "Enlarge to 42 × 12 to review.\nEsc goes back. Ctrl+C cancels."
+        };
+        frame.render_widget(Paragraph::new(notice).wrap(Wrap { trim: true }), viewport);
         return;
     }
     let theme = Theme::default();
@@ -133,21 +141,37 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
     let accent = base.fg(theme.accent).add_modifier(Modifier::BOLD);
     let muted = theme.muted_style();
     let w = viewport.width.min(100);
-    // Nine rows belong to borders, heading, details and keyboard hints.
-    // Keep a ten-row list and use the full review height for long commands.
-    let h = viewport
-        .height
-        .min(if wizard.approved.is_some() { 30 } else { 19 });
+    // Short lists need only a heading, a description and two rows of
+    // controls. Give validation errors their full three rows after resize.
+    let detail_rows = if compact && wizard.error.is_none() {
+        1
+    } else {
+        3
+    };
+    let max_height = if compact {
+        10 + 3 + detail_rows
+    } else if wizard.approved.is_some() {
+        30
+    } else {
+        19
+    };
+    let h = viewport.height.min(max_height);
     let frame_area = Rect::new((viewport.width - w) / 2, (viewport.height - h) / 2, w, h);
-    let border = Block::default()
-        .borders(Borders::ALL)
-        .title(Span::styled(" TruongCode · Command wizard ", accent))
-        .style(base)
-        .border_style(theme.focus_border());
-    let area = border.inner(frame_area);
-    frame.render_widget(border, frame_area);
-    frame.render_widget(Paragraph::new(wizard.name()).style(accent), row(area, 0, 1));
-    let body = row(area, 2, area.height - 7);
+    let (area, heading) = if compact {
+        (frame_area, 0)
+    } else {
+        let border = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(" TruongCode · Command wizard ", accent))
+            .style(base)
+            .border_style(theme.focus_border());
+        let area = border.inner(frame_area);
+        frame.render_widget(border, frame_area);
+        frame.render_widget(Paragraph::new(wizard.name()).style(accent), row(area, 0, 1));
+        (area, 1)
+    };
+    let details_y = area.height - detail_rows - 2;
+    let body = row(area, heading + 1, details_y - heading - 1);
     wizard.page_size = body.height as usize;
     let mut details = String::new();
     let hint;
@@ -282,8 +306,19 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
                 } else {
                     String::new()
                 };
-                list.push(format!("{:<19} {value}{count}", field.label));
+                let label = if compact {
+                    format!("{} {value}{count}", field.label)
+                } else {
+                    format!("{:<19} {value}{count}", field.label)
+                };
+                let clipped = compact && Span::raw(&label).width() + 2 > usize::from(body.width);
+                list.push(if clipped {
+                    format!("{} …{count}", field.label)
+                } else {
+                    label
+                });
                 if selected == index {
+                    wizard.choice_clipped = clipped;
                     details = field
                         .arg
                         .get_help()
@@ -292,18 +327,34 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
                 }
             }
             list.push("Review command  →".into());
-            let repeated = fields.get(selected).is_some_and(|field| field.repeatable());
-            if selected == fields.len() {
-                details = "Review every selection before running the command.".into();
+            let focused = fields.get(selected);
+            if wizard.choice_clipped {
+                details = "Value too long. Enlarge to edit.".into();
+            } else if focused.is_none() {
+                details = if compact {
+                    "Review requires 42 × 12.".into()
+                } else {
+                    "Review every selection before running the command.".into()
+                };
             }
-            hint = if repeated {
-                "Enter Edit  + Add  ←→ Item  Del Clear  F10 Review  Esc Back"
+            hint = if wizard.choice_clipped {
+                "↑↓ j/k Move   F10 Review\nEsc Back   Ctrl+C Cancel"
+            } else if focused.is_none() {
+                "↑↓ j/k Move   Enter Review\nEsc Back   Ctrl+C Cancel"
+            } else if focused.is_some_and(|field| field.repeatable()) {
+                "↑↓ j/k Move  Enter Edit  ←→ Item  + Add\nDel  F10 Review  Esc Back  Ctrl+C Cancel"
+            } else if focused.is_some_and(|field| field.switch()) {
+                "↑↓ j/k Move  Enter Toggle  Del Clear\nF10 Review   Esc Back   Ctrl+C Cancel"
             } else {
-                "Enter Edit   Del Clear   F10 Review   Esc Back   Ctrl+C Cancel"
+                "↑↓ j/k Move  Enter Edit  Del Clear\nF10 Review   Esc Back   Ctrl+C Cancel"
             };
         } else {
             section = if wizard.query.is_empty() {
                 "Choose a command".into()
+            } else if compact && wizard.query.len() + 9 > usize::from(area.width) {
+                // The filter only accepts printable ASCII.
+                let keep = usize::from(area.width) - 10;
+                format!("Filter · …{}", &wizard.query[wizard.query.len() - keep..])
             } else {
                 format!("Filter · {}", wizard.query)
             };
@@ -321,7 +372,11 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
                     .get_about()
                     .map(|help| help.to_string())
                     .unwrap_or_default();
-                list.push(format!("{name:<20} {about}"));
+                list.push(if compact {
+                    name.to_owned()
+                } else {
+                    format!("{name:<20} {about}")
+                });
                 if i == selected {
                     details = about;
                 }
@@ -332,7 +387,7 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
                     row(body, 0, 1),
                 );
             }
-            hint = "Type to filter   ↑↓ Move   Enter Choose   Esc Back   Ctrl+C Cancel";
+            hint = "Type to filter   ↑↓ Move   Enter Choose\nEsc Back   Ctrl+C Cancel";
         }
         let start = selected
             .saturating_sub(wizard.page_size / 2)
@@ -346,14 +401,38 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
             } else {
                 base
             };
-            let prefix = if focused { "› " } else { "  " };
+            let prefix = if focused {
+                "› "
+            } else if compact && i == 0 && start > 0 {
+                "↑ "
+            } else if compact && i + 1 == wizard.page_size && start + wizard.page_size < list.len()
+            {
+                "↓ "
+            } else {
+                "  "
+            };
             frame.render_widget(
                 Paragraph::new(format!("{prefix}{line}")).style(style),
                 row(body, i as u16, 1),
             );
         }
     }
-    frame.render_widget(Paragraph::new(section).style(muted), row(area, 1, 1));
+    let mut title = section;
+    if compact && wizard.query.is_empty() {
+        let path = wizard
+            .path
+            .iter()
+            .skip(1)
+            .map(|cmd| cmd.get_name())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !path.is_empty() && Span::raw(&title).width() + path.len() + 3 <= usize::from(area.width)
+        {
+            title.push_str(" · ");
+            title.push_str(&path);
+        }
+    }
+    frame.render_widget(Paragraph::new(title).style(muted), row(area, heading, 1));
     let style = if wizard.error.is_some() {
         base.fg(theme.error)
     } else {
@@ -364,7 +443,7 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
         Paragraph::new(message)
             .style(style)
             .wrap(Wrap { trim: true }),
-        row(area, area.height - 5, 3),
+        row(area, details_y, detail_rows),
     );
     frame.render_widget(
         Paragraph::new(hint).style(accent).wrap(Wrap { trim: true }),

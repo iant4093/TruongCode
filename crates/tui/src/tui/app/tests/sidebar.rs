@@ -633,3 +633,178 @@ async fn sidebar_health_matches_status_and_excludes_a_connected_but_ambiguous_pe
     host.runtime.mcp.shutdown().await;
     provider.shutdown();
 }
+
+fn sidebar_tasks(host: &mut Host, first: &str) {
+    let todos = (0..10)
+        .map(|i| {
+            let content = match i {
+                0 => first.to_owned(),
+                1 => "team-marker".to_owned(),
+                2 => "private\u{1b}]52;bad\u{7}".into(),
+                3 => "界".repeat(20),
+                _ => format!("safe item {i}"),
+            };
+            TodoItem {
+                content,
+                status: [
+                    TodoStatus::InProgress,
+                    TodoStatus::Completed,
+                    TodoStatus::Cancelled,
+                    TodoStatus::Pending,
+                ][i % 4],
+                id: format!("raw-task-id-{i}"),
+            }
+        })
+        .collect();
+    host.handle_agent_event(AgentEvent::TodoListUpdated {
+        session_id: host.session_id,
+        todos,
+    });
+}
+
+#[tokio::test]
+async fn sidebar_task_labels_need_a_current_click_and_never_replace_the_server_controls() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.change_view(Setting::Sidebar, false);
+    host.state.composer.set_text("keep draft");
+    sidebar_tasks(&mut host, "Write the changelog");
+    let first = draw(&mut host);
+    assert!(
+        first.contains("Show task labels")
+            && !first.contains("Write the changelog")
+            && !first.contains("team-marker"),
+        "{first}"
+    );
+    // A setting saved after the list arrived must be honored on disclosure.
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "MY_TASK",
+            "team-marker",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    click(&mut host, "Show task labels").await;
+    let full = draw(&mut host);
+    for included in [
+        "Hide task labels",
+        "[>] Write the changelog",
+        "[x] [label hidden]",
+        "[-] [label hidden]",
+        "[ ] 界",
+        "+3 more",
+        "safe item 6",
+        "MCP servers",
+        "View server status",
+        "keep draft",
+    ] {
+        assert!(full.contains(included), "{included}\n{full}");
+    }
+    for denied in [
+        "safe item 7",
+        "team-marker",
+        "raw-task-id",
+        "52;bad",
+        "tui-test-key",
+    ] {
+        assert!(!full.contains(denied), "{full}");
+    }
+    assert!(!format!("{:?}", host.state.sidebar).contains("changelog"));
+    click(&mut host, "Hide task labels").await;
+    assert!(!draw(&mut host).contains("Write the changelog"));
+    click(&mut host, "Show task labels").await;
+    click(&mut host, "Tasks ·").await;
+    let folded = draw(&mut host);
+    assert!(
+        !folded.contains("changelog")
+            && !folded.contains("Show task labels")
+            && folded.contains("▸ Tasks")
+    );
+    click(&mut host, "Tasks ·").await;
+    assert!(!draw(&mut host).contains("Write the changelog"));
+    host.state.view.hide_tool_details = true;
+    assert!(!draw(&mut host).contains("Show task labels"));
+    assert_eq!(host.state.composer.text(), "keep draft");
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn sidebar_task_labels_do_not_follow_replacements_interruptions_or_other_owners() {
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Up};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.state.change_view(Setting::Sidebar, false);
+    sidebar_tasks(&mut host, "First list");
+    let spot = locate(&mut host, "Show task labels");
+    mouse(&mut host, spot, Down(Left)).await;
+    sidebar_tasks(&mut host, "Next list");
+    draw(&mut host);
+    mouse(&mut host, spot, Up(Left)).await;
+    assert!(!draw(&mut host).contains("Next list"));
+    for event in [
+        "replace",
+        "resize",
+        "blur",
+        "overlay",
+        "short",
+        "no mouse",
+        "workspace",
+        "decision",
+    ] {
+        click(&mut host, "Show task labels").await;
+        assert!(draw(&mut host).contains("Next list"), "{event}");
+        match event {
+            "replace" => sidebar_tasks(&mut host, "Next list"),
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(142, 29)).await;
+            }
+            "blur" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+                host.handle_terminal_event(Event::FocusGained).await;
+            }
+            "overlay" => {
+                host.state.open_palette();
+                assert!(!draw(&mut host).contains("Next list"));
+                host.state.close_overlay();
+            }
+            "short" => {
+                assert!(!fork_picker::draw(&mut host, 142, 12).contains("Next list"));
+            }
+            "no mouse" => {
+                host.state.view.mouse_capture = false;
+                assert!(!draw(&mut host).contains("Next list"));
+                host.state.view.mouse_capture = true;
+            }
+            "workspace" => {
+                let root = host.state.workspace_root.clone();
+                host.state.workspace_root = root.join("other");
+                assert!(!draw(&mut host).contains("Next list"));
+                host.state.workspace_root = root;
+            }
+            _ => {
+                host.state.view.hide_tool_details = true;
+                assert!(!draw(&mut host).contains("Next list"));
+                host.state.view.hide_tool_details = false;
+            }
+        }
+        let after = draw(&mut host);
+        assert!(
+            !after.contains("Next list") && after.contains("Show task labels"),
+            "{event} {after}"
+        );
+    }
+    let point = locate(&mut host, "Show task labels");
+    mouse(&mut host, point, Down(Left)).await;
+    host.runtime
+        .repository
+        .set_session_archived(host.session_id, true)
+        .unwrap();
+    draw(&mut host);
+    mouse(&mut host, point, Up(Left)).await;
+    assert!(!draw(&mut host).contains("Next list"));
+    assert!(host.state.overlay.is_none());
+}

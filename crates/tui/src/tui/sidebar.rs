@@ -6,7 +6,7 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use opencode_core::todo::{TodoItem, TodoStatus};
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{Position, Rect, Size};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -73,6 +73,7 @@ pub(super) enum Action {
     Servers,
     FoldTasks,
     FoldServers,
+    TaskLabels { screen: Size, show: bool },
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,22 +91,24 @@ pub(super) struct Press(Action, Position);
 pub(super) struct Panel {
     session: Uuid,
     workspace: PathBuf,
-    area: Rect,
+    pub(super) screen: Size,
+    pub(super) area: Rect,
     folds: Folds,
     targets: Vec<(Rect, Action)>,
     pressed: Option<Press>,
 }
 
 impl Panel {
-    pub(super) fn new(state: &AppState, area: Rect) -> Option<Box<Self>> {
+    pub(super) fn new(state: &AppState, area: Rect, screen: Size) -> Option<Box<Self>> {
         let session = state.session_id?;
         state.sidebar_enabled().then(|| {
             Box::new(Self {
                 session,
                 workspace: state.workspace_root.clone(),
+                screen,
                 area,
                 folds: state.sidebar_folds(),
-                targets: Vec::with_capacity(4),
+                targets: Vec::with_capacity(5),
                 pressed: None,
             })
         })
@@ -132,9 +135,48 @@ impl Panel {
 pub(super) struct Sidebar {
     folds: Option<(Uuid, Folds)>,
     pub(super) panel: Option<Box<Panel>>,
+    // A transient view, never labels. A new task list retires both the
+    // open preview and a press that has not yet reached mouse-up.
+    labels: Option<(Uuid, Size)>,
 }
 
 impl AppState {
+    pub(super) fn retire_task_labels(&mut self) {
+        self.sidebar.labels = None;
+        self.sidebar.panel = None;
+    }
+
+    pub(super) fn labels_visible(&self, screen: Size) -> bool {
+        self.sidebar
+            .labels
+            .is_some_and(|(session, size)| Some(session) == self.session_id && size == screen)
+    }
+
+    pub(super) fn show_task_labels(&mut self, screen: Size) {
+        if let Some(session) = self.session_id.filter(|_| {
+            self.sidebar_enabled()
+                && !self.view.hide_tool_details
+                && !self.current_todos().is_empty()
+        }) {
+            self.sidebar.labels = Some((session, screen));
+        }
+    }
+
+    // A covered or absent sidebar must never reveal a previous preview
+    // once the draft, focus, size or layout returns.
+    pub(super) fn finish_sidebar_frame(&mut self) {
+        if self.sidebar.labels.is_some()
+            && !self.sidebar.panel.as_ref().is_some_and(|panel| {
+                panel
+                    .targets
+                    .iter()
+                    .any(|(_, action)| matches!(action, Action::TaskLabels { show: false, .. }))
+            })
+        {
+            self.sidebar.labels = None;
+        }
+    }
+
     pub(super) fn sidebar_folds(&self) -> Folds {
         self.sidebar
             .folds
@@ -174,7 +216,7 @@ impl AppState {
     // Take the previous press before any other surface can consume input.
     pub(super) fn sidebar_press(&mut self, event: &Event) -> Option<Press> {
         if !matches!(event, Event::Mouse(_)) {
-            self.sidebar.panel = None;
+            self.retire_task_labels();
         }
         if matches!(
             event,

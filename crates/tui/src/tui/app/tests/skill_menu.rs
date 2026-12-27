@@ -521,6 +521,103 @@ async fn file_skill_collisions_preserve_the_exact_prompt_and_typed_mentions() {
 }
 
 #[tokio::test]
+async fn remapped_mention_skills_replaces_only_the_live_typed_word() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_workspace_file(".opencode/skills/Review.v2/SKILL.md", MANUAL);
+    fixture.write_workspace_file(".opencode/skills/other/SKILL.md", MANUAL);
+    fixture.write_workspace_file("Review.md", "PRIVATE_FILE");
+    for (profile, hint, leader, key) in [
+        (
+            r#"{"prompt.skills":"f7"}"#,
+            "F7 skills",
+            false,
+            KeyCode::F(7),
+        ),
+        (
+            r#"{"prompt.skills":"pageup,<leader>h"}"#,
+            "Ctrl+X H skills",
+            true,
+            KeyCode::Char('h'),
+        ),
+    ] {
+        let mut host = test_host(&fixture).await;
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        file_search::type_query(&mut host, "世界 @Rev,").await;
+        file_search::finish(&mut host).await;
+        let screen = fork_picker::draw(&mut host, 115, 24);
+        assert!(
+            screen.contains(hint) && !screen.contains("F5 skills"),
+            "{screen}"
+        );
+        assert!(!screen.contains("PRIVATE_FILE") && !screen.contains("PRIVATE_BODY"));
+        let small = fork_picker::draw(&mut host, 31, 20);
+        assert!(!small.contains("skills") && !small.contains("Ctrl+X H"));
+        fork_picker::draw(&mut host, 115, 24);
+        press(&mut host, KeyCode::F(5)).await;
+        assert!(matches!(&host.state.overlay, Overlay::Files { query, .. } if query == "Rev,"));
+        if leader {
+            press(&mut host, KeyCode::PageUp).await;
+            assert!(matches!(host.state.overlay, Overlay::Files { .. }));
+            host_key(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+        }
+        press(&mut host, key).await;
+        let view = fork_picker::draw(&mut host, 115, 24);
+        assert!(
+            matches!(&host.state.overlay, Overlay::Skills { query, matches, .. } if query == "Rev" && matches.len() == 1),
+            "{view}"
+        );
+        assert!(view.contains("@Review.v2") && !view.contains("PRIVATE_BODY"));
+        press(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "世界 @Review.v2, ");
+        host.state.composer.undo_edit(false);
+        assert_eq!(host.state.composer.text(), "世界 @Rev,");
+        unsubmitted(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn remapped_mention_skills_omits_unusable_bindings_and_rejects_a_stale_row_owner() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    fixture.write_workspace_file(".opencode/skills/demo/SKILL.md", MANUAL);
+    fixture.write_workspace_file("demo.rs", "PRIVATE_FILE");
+    for profile in [
+        r#"{"keybinds":{"prompt.skills":false}}"#,
+        r#"{"session.list":"f5"}"#,
+        r#"{"prompt.skills":"pageup,ctrl+tab"}"#,
+        r#"{"leader":"none","prompt.skills":"<leader>h"}"#,
+    ] {
+        let mut host = test_host(&fixture).await;
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        file_search::type_query(&mut host, "Read @de").await;
+        file_search::finish(&mut host).await;
+        let screen = fork_picker::draw(&mut host, 115, 24);
+        assert!(
+            screen.contains("demo.rs") && !screen.contains(" skills"),
+            "{profile} {screen}"
+        );
+        press(&mut host, KeyCode::F(5)).await;
+        assert!(matches!(host.state.overlay, Overlay::Files { .. }));
+        assert_eq!(host.state.composer.text(), "Read @de");
+        unsubmitted(&host);
+    }
+
+    let mut host = test_host(&fixture).await;
+    host.state.keymap = serde_json::from_str(r#"{"prompt.skills":"f7"}"#).unwrap();
+    file_search::type_query(&mut host, "Read @de").await;
+    file_search::finish(&mut host).await;
+    assert!(fork_picker::draw(&mut host, 115, 24).contains("F7 skills"));
+    assert!(host.state.file_menu.row_owner.is_some());
+    host.state.session_id = Some(Uuid::new_v4());
+    assert!(!fork_picker::draw(&mut host, 115, 24).contains("F7 skills"));
+    assert!(press_key(&mut host.state, KeyCode::F(7)).is_empty());
+    assert_eq!(host.state.composer.text(), "Read @de");
+    unsubmitted(&host);
+}
+
+#[tokio::test]
 async fn file_completion_switches_to_a_live_skill_filter_and_fills_only_the_at_token() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

@@ -78,6 +78,7 @@ mod models;
 mod move_session;
 mod palette;
 mod permission_feedback;
+mod prompt_parts;
 mod proposal;
 mod reference;
 mod review_chat;
@@ -149,6 +150,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     state.retire_changed_queue();
     draw_active_screen(frame, state);
+    state.finish_sidebar_frame();
     // A covering modal or a different screen also consumes this frame.
     state.collapsed_activity = None;
 }
@@ -565,7 +567,10 @@ fn draw_chat(
         }
     }
     let shortcuts_available = state.prompt_available() && !state.selection.active();
-    if let Overlay::Settings(menu) = &mut state.overlay {
+    let labels = matches!(state.overlay, Overlay::Settings(_))
+        .then(|| super::display::settings::Labels::new(state));
+    if let (Overlay::Settings(menu), Some(labels)) = (&mut state.overlay, labels) {
+        menu.refresh(labels);
         if menu.shortcuts.is_some() && !shortcuts_available {
             menu.interrupt_keys();
         }
@@ -2037,7 +2042,7 @@ impl OutputClip {
     }
 }
 
-fn transcript_shortcut(
+pub(super) fn transcript_shortcut(
     state: &AppState,
     action: &str,
     default: &'static str,
@@ -2814,16 +2819,15 @@ fn transcript_layout(
                         caption
                     },
                 );
+                let parts = prompt_parts::Parts::new(state, entry_index, text);
                 let text = grouped.as_deref().unwrap_or(text);
                 if compact {
-                    out.extend(render_text_block(
+                    out.extend(parts.render(
                         text,
                         width,
+                        theme,
                         theme.base(),
-                        &[Span::styled(
-                            chrome.choose("› ", "> "),
-                            Style::new().fg(theme.user),
-                        )],
+                        Span::styled(chrome.choose("› ", "> "), Style::new().fg(theme.user)),
                     ));
                     continue;
                 }
@@ -2846,12 +2850,12 @@ fn transcript_layout(
                         Style::new().fg(theme.user).add_modifier(Modifier::BOLD),
                     ),
                 ]));
-                let bar = vec![Span::styled("▌ ", Style::new().fg(theme.user))];
-                out.extend(render_text_block(
+                out.extend(parts.render(
                     text,
                     width,
+                    theme,
                     Style::new().fg(theme.text),
-                    &bar,
+                    Span::styled("▌ ", Style::new().fg(theme.user)),
                 ));
                 images.reserve(state, entry_index, width, &mut out);
             }
@@ -2869,8 +2873,17 @@ fn transcript_layout(
                 out.extend(assistant_body(state, entry_index, text, width, theme));
             }
             TranscriptEntry::Reasoning { .. } if state.view.hide_thinking => {
+                let name = chrome.choose("┄ thinking hidden", "- thinking hidden");
+                let separator = chrome.choose(" · ", " - ");
+                let key =
+                    transcript_shortcut(state, "session.thinking.toggle", "F6", "Ctrl+P thinking");
+                let label = format!("{name}{separator}{key}");
                 out.push(Line::styled(
-                    chrome.choose("┄ thinking hidden · F6", "- thinking hidden - F6"),
+                    if Span::raw(&label).width() <= width {
+                        label
+                    } else {
+                        name.to_owned()
+                    },
                     theme.muted_style(),
                 ));
             }
@@ -5458,18 +5471,27 @@ fn render_file_popup(
             usual
         }
     } else {
-        let hint = if !workers.is_empty() && !matches.is_empty() && rect.width >= 54 {
-            " · ↑ workers · F5 skills"
-        } else if rect.width >= 48 {
-            " · F5 skills"
+        let mut hint = if !workers.is_empty() && !matches.is_empty() && rect.width >= 54 {
+            " · ↑ workers".to_owned()
         } else {
-            ""
+            String::new()
         };
+        if rect.width >= 48 {
+            if let Some(key) = state.completion_skill_hint() {
+                let full = format!("{hint} · {key} skills");
+                // Frame corners, marker, spaces, and at least the files
+                // label or a shortened query must fit along with the key.
+                if Span::raw(&full).width() + status.chars().count() + 10 <= usize::from(rect.width)
+                {
+                    hint = full;
+                }
+            }
+        }
         if query.is_empty() {
             format!(" files{status}{hint} ")
         } else {
             let budget = usize::from(rect.width)
-                .saturating_sub(status.chars().count() + hint.chars().count() + 5);
+                .saturating_sub(status.chars().count() + Span::raw(&hint).width() + 6);
             let query = tail_display(&markdown::sanitize(query), budget);
             format!(" @{query}{status}{hint} ")
         }
@@ -6984,12 +7006,14 @@ fn render_view(frame: &mut Frame, area: Rect, state: &AppState, selected: usize,
     let with_hint = height >= 6;
     let rows = if with_hint { height - 3 } else { height };
     let start = visible_window(selected, Setting::ALL.len(), rows);
+    let labels = super::display::settings::Labels::new(state);
     let mut lines = Vec::new();
     for (index, option) in Setting::ALL.into_iter().enumerate().skip(start).take(rows) {
         lines.push(settings::row(
             option,
             index == selected,
             state.view,
+            &labels,
             width,
             theme,
         ));

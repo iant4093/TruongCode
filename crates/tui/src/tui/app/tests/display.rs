@@ -543,6 +543,159 @@ async fn settings_action_id_identifies_only_exact_or_unique_canonical_settings()
 }
 
 #[tokio::test]
+async fn remapped_visibility_labels_and_exact_search_ids_only_navigate() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.keymap = serde_json::from_str(
+        r#"{"session.toggle.thinking":"f4","session.tool.details":"<leader>z"}"#,
+    )
+    .unwrap();
+    host.state.view.hide_thinking = true;
+    host.state.view.hide_tool_details = true;
+    let view = host.state.view;
+    host.state.composer.set_text("preserve draft λ");
+    host.state.composer.move_left();
+    let before = host.state.composer.clone();
+    for (id, label, setting) in [
+        (
+            "session.thinking.toggle",
+            "Thinking · F4",
+            Setting::Thinking,
+        ),
+        (
+            "session.toggle.thinking",
+            "Thinking · F4",
+            Setting::Thinking,
+        ),
+        (
+            "session.tool.details",
+            "Tool details · Ctrl+X Z",
+            Setting::Tools,
+        ),
+    ] {
+        press(&mut host, KeyCode::F(3)).await;
+        let screen = settings_screen(&mut host);
+        assert!(screen.contains(label), "{screen}");
+        assert!(!screen.contains("Thinking · F6") && !screen.contains("Tool details · F7"));
+        press(&mut host, KeyCode::Char('/')).await;
+        host_type(&mut host, id).await;
+        let screen = settings_screen(&mut host);
+        assert!(
+            screen.contains("1 match") && screen.contains(label),
+            "{screen}"
+        );
+        settings_ctrl(&mut host, 'r').await;
+        assert!(settings_screen(&mut host).contains(label));
+        let narrow = fork_picker::draw(&mut host, 24, 12);
+        assert!(narrow.contains("Enlarge window"), "{narrow}");
+        press(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.view, view);
+        assert!(settings_screen(&mut host).contains("Reset one setting"));
+        press(&mut host, KeyCode::Esc).await;
+        assert!(settings_screen(&mut host).contains(label));
+        press(&mut host, KeyCode::Enter).await;
+        assert!(
+            matches!(host.state.overlay, Overlay::Transcript { selected } if Setting::ALL[selected] == setting)
+        );
+        press(&mut host, KeyCode::Esc).await;
+        settings_ctrl(&mut host, 'p').await;
+        host_type(&mut host, id).await;
+        if setting == Setting::Tools {
+            let narrow = fork_picker::draw(&mut host, 26, 20);
+            assert!(
+                narrow.contains("Tool details") && !narrow.contains("Tool details ·"),
+                "{narrow}"
+            );
+        }
+        let screen = settings_screen(&mut host);
+        assert!(screen.contains(label), "{screen}");
+        press(&mut host, KeyCode::Enter).await;
+        assert!(
+            matches!(host.state.overlay, Overlay::Transcript { selected } if Setting::ALL[selected] == setting)
+        );
+        press(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.view, view);
+    }
+    press(&mut host, KeyCode::F(3)).await;
+    press(&mut host, KeyCode::Char('/')).await;
+    host_type(&mut host, "f4").await;
+    assert!(settings_screen(&mut host).contains("Thinking · F4"));
+    host.state.keymap =
+        serde_json::from_str(r#"{"session.thinking.toggle":"none","session.tool.details":"none"}"#)
+            .unwrap();
+    assert!(settings_screen(&mut host).contains("No matching settings"));
+    settings_ctrl(&mut host, 'u').await;
+    host_type(&mut host, "thinking").await;
+    let screen = settings_screen(&mut host);
+    assert!(
+        screen.contains("Thinking") && !screen.contains("Thinking ·"),
+        "{screen}"
+    );
+    press(&mut host, KeyCode::Esc).await;
+    press(&mut host, KeyCode::Esc).await;
+    for query in [
+        "session.tool.detai",
+        "session.thinking.tog",
+        "session.toggle.thinking.extra",
+        "f6",
+        "f7",
+    ] {
+        press(&mut host, KeyCode::F(3)).await;
+        press(&mut host, KeyCode::Char('/')).await;
+        host_type(&mut host, query).await;
+        assert!(
+            settings_screen(&mut host).contains("No matching settings"),
+            "{query}"
+        );
+        press(&mut host, KeyCode::Esc).await;
+        press(&mut host, KeyCode::Esc).await;
+    }
+    assert_eq!(host.state.composer.text(), before.text());
+    assert_eq!(host.state.composer.cursor(), before.cursor());
+    assert!(!fixture.paths.data_dir.join("tui-view.json").exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[test]
+fn remapped_visibility_never_offers_partial_or_displaced_keys() {
+    let mut state = AppState::new(".");
+    state.view.hide_thinking = true;
+    state.transcript.push(TranscriptEntry::Reasoning {
+        message_id: Uuid::new_v4(),
+        text: "SECRET_REASONING".into(),
+    });
+    for (keys, expected) in [
+        ("{}", "F6"),
+        (
+            r#"{"leader":"f11","session.toggle.thinking":"<leader>j"}"#,
+            "F11 J",
+        ),
+        (r#"{"session.thinking.toggle":"none"}"#, "Ctrl+P thinking"),
+        (r#"{"session.list":"f6"}"#, "Ctrl+P thinking"),
+    ] {
+        state.keymap = serde_json::from_str(keys).unwrap();
+        let label = "┄ thinking hidden";
+        let full = format!("{label} · {expected}");
+        for width in 0..=full.chars().count() + 1 {
+            let rows =
+                render::transcript_lines(&state, width, &crate::tui::theme::Theme::default()).0;
+            let shown = rows[0].to_string();
+            assert_eq!(
+                shown,
+                if width >= full.chars().count() {
+                    full.as_str()
+                } else {
+                    label
+                },
+                "{keys} width {width}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn settings_filter_matches_palette_keywords_without_saving_or_touching_a_draft() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

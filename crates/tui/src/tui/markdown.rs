@@ -340,11 +340,29 @@ pub fn render_text_block(
     style: Style,
     prefix: &[Span<'static>],
 ) -> Vec<Line<'static>> {
+    styled_text_block(text, width, prefix, |raw| {
+        Line::from(Span::styled(raw.to_owned(), style))
+    })
+}
+
+/// Style sanitized text before the ordinary grapheme-aware layout pass.
+/// Prefix cells, wrapping, trimming and hard breaks stay identical.
+pub(super) fn styled_text_block(
+    text: &str,
+    width: usize,
+    prefix: &[Span<'static>],
+    mut style_line: impl FnMut(&str) -> Line<'static>,
+) -> Vec<Line<'static>> {
     let clean = sanitize(text);
     let mut out = Vec::new();
     for raw in clean.split('\n') {
-        let line = Line::from(Span::styled(raw.to_owned(), style));
-        out.extend(wrap_prefixed(line, width, WrapMode::Word, prefix, prefix));
+        out.extend(wrap_prefixed(
+            style_line(raw),
+            width,
+            WrapMode::Word,
+            prefix,
+            prefix,
+        ));
     }
     out
 }

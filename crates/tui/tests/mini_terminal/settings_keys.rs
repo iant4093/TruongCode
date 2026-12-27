@@ -587,6 +587,170 @@ fn motion_action_id_and_shortcut_navigate_the_private_transcript_in_both_layouts
 }
 
 #[test]
+fn hidden_diff_shortcut_guides_only_to_the_current_prompt_setting_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        for (profile, expected) in [
+            (r#"{"session.tool.details":"f4"}"#, "Press F4"),
+            (
+                r#"{"session.tool.details":"none"}"#,
+                "Use Ctrl+P and search for Tool details.",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let (mut cmd, id) = Pty::session_fixture(
+                dir,
+                "http://127.0.0.1:1",
+                &[mode],
+                Some("1"),
+                None,
+                None,
+                None,
+            );
+            let paths =
+                ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+            let keys = paths.data_dir.join("tui-keys.json");
+            let prefs = paths.data_dir.join("tui-view.json");
+            let saved = r#"{"hide_tool_details":true}"#;
+            fs::write(&keys, profile).unwrap();
+            fs::write(&prefs, saved).unwrap();
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            let before = db.load_messages(id).unwrap();
+            cmd.args(["-s", &id.to_string()]);
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.wait(&mut term, &["RECENT_REPLY"]);
+            term.send(b"/diff session\r");
+            screen.check(
+                &mut term,
+                &["Tool details are hidden.", expected, "/diff session"],
+                &["Press F7", "Live file changes"],
+            );
+            term.send(b"\x10Tool details");
+            screen.check(
+                &mut term,
+                &["Commands", "Tool details▌"],
+                &["Tool details · F7"],
+            );
+            term.send(b"\r");
+            screen.check(
+                &mut term,
+                &["Transcript display", "› Tool details", "Hidden"],
+                &["Commands", "Tool details · F7"],
+            );
+            term.send(b"\x1b");
+            screen.check(
+                &mut term,
+                &["/diff session", expected],
+                &["Transcript display"],
+            );
+            term.shutdown();
+            assert_eq!(db.load_messages(id).unwrap(), before);
+            assert_eq!(fs::read_to_string(&keys).unwrap(), profile);
+            assert_eq!(fs::read_to_string(&prefs).unwrap(), saved);
+            let primary = Pty::primary(&term.bytes);
+            assert!(
+                !primary.contains("/diff session") && !primary.contains("Tool details are hidden.")
+            );
+        }
+    }
+}
+
+#[test]
+fn remapped_visibility_search_shows_the_same_chord_in_commands_settings_and_reset() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, id) = Pty::session_fixture(
+            dir,
+            "http://127.0.0.1:1",
+            &[mode],
+            Some("1"),
+            None,
+            None,
+            None,
+        );
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let profile = r#"{"session.toggle.thinking":"f4","session.tool.details":"<leader>z"}"#;
+        fs::write(&keys, profile).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"VISIBILITY_DRAFT\x10session.toggle.thinking");
+        screen.check(
+            &mut term,
+            &["Commands", "session.toggle.thinking▌", "Thinking · F4"],
+            &["Thinking · F6"],
+        );
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &[
+                "Transcript display",
+                "› Thinking · F4",
+                "Tool details · Ctrl+X Z",
+            ],
+            &["Commands", "Thinking · F6", "Tool details · F7"],
+        );
+        term.send(b"/session.tool.details");
+        screen.check(
+            &mut term,
+            &[
+                "Search settings · 1 match",
+                "session.tool.details▏",
+                "› Tool details · Ctrl+X Z",
+            ],
+            &["Tool details · F7"],
+        );
+        term.send(b"\x12");
+        screen.check(
+            &mut term,
+            &[
+                "Reset one setting",
+                "Tool details · Ctrl+X Z",
+                "Already at default",
+            ],
+            &["Tool details · F7"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["Search settings", "› Tool details · Ctrl+X Z"],
+            &["Reset one setting"],
+        );
+        term.send(b"\x15session.thinking.toggle");
+        screen.wait(
+            &mut term,
+            &[
+                "Search settings · 1 match",
+                "session.thinking.toggle▏",
+                "› Thinking · F4",
+            ],
+        );
+        term.send(b"\x1bOR");
+        screen.check(&mut term, &["VISIBILITY_DRAFT"], &["Search settings"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        assert!(!paths.data_dir.join("tui-view.json").exists());
+        let primary = Pty::primary(&term.bytes);
+        for hidden in [
+            "VISIBILITY_DRAFT",
+            "session.toggle.",
+            "session.thinking.",
+            "session.tool.",
+        ] {
+            assert!(!primary.contains(hidden));
+        }
+    }
+}
+
+#[test]
 fn settings_action_id_search_opens_the_selected_setting_only_in_both_layouts() {
     for mode in ["tui", "mini"] {
         let root = tempfile::tempdir().unwrap();

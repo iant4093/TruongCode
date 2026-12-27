@@ -1,7 +1,19 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Search } from 'lucide-react';
 import type { SettingsTabId } from '../lib/settings';
 import { searchSettings, settingsTarget, type SettingHit } from '../lib/settingsSearch';
+import { optionInView, visibleOptionAtEdge } from '../lib/optionVisibility';
+
+// A host refresh can insert or remove a setting without changing the query.
+// Keep both focus and the accessible ID attached to its static catalog entry.
+function optionId(hit: SettingHit) {
+  return 'settings-result-' + hit.tab + '-' + encodeURIComponent(hit.label);
+}
+
+function visibleSelection(list: HTMLElement, hit: SettingHit | undefined) {
+  const row = list.querySelector('[role="option"][aria-selected="true"]');
+  return hit && row?.id === optionId(hit) && optionInView(row, true);
+}
 
 export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageServers }: {
   showLanguageServers?: boolean;
@@ -11,28 +23,47 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
 }) {
   const [query, setQuery] = useState('');
   const [focused, setFocused] = useState(false);
-  const [index, setIndex] = useState(0);
+  const [choice, setChoice] = useState<SettingHit | null>(null);
   const [target, setTarget] = useState<SettingHit | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const groups = searchSettings(query, showLanguageServers);
   const hits = groups.flat();
   const open = focused && query.trim().length > 0;
+  const index = choice ? hits.indexOf(choice) : -1;
   const selected = hits[index];
-  const optionId = (hit: SettingHit) => 'settings-result-' + hits.indexOf(hit);
+
+  function changeQuery(value: string) {
+    setQuery(value);
+    setChoice(searchSettings(value, showLanguageServers)[0]?.[0] ?? null);
+  }
 
   // Only the static result label follows a palette jump, never arbitrary
   // search text. Use the same highlight and focus path as the local picker.
   useEffect(() => {
     if (!reveal) return;
-    setQuery(reveal.label);
+    changeQuery(reveal.label);
     setFocused(false);
-    setIndex(0);
     setTarget(reveal);
   }, [reveal]);
 
-  useEffect(() => {
-    if (open) list.current?.querySelector('[aria-selected=true]')?.scrollIntoView?.({ block: 'nearest' });
-  }, [index, open]);
+  useLayoutEffect(() => {
+    if (choice && !selected) setChoice(null);
+    const pane = list.current;
+    if (!open || !selected || !pane) return;
+    pane.querySelector('[aria-selected=true]')?.scrollIntoView?.({ block: 'nearest' });
+    const check = () => {
+      if (!visibleSelection(pane, selected)) setChoice(old => old === selected ? null : old);
+    };
+    const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(check);
+    resize?.observe(pane);
+    pane.addEventListener('scroll', check);
+    window.addEventListener('resize', check);
+    return () => {
+      resize?.disconnect();
+      pane.removeEventListener('scroll', check);
+      window.removeEventListener('resize', check);
+    };
+  }, [query, choice, selected, index, open]);
 
   useEffect(() => {
     if (!target) return;
@@ -66,8 +97,7 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
   }, [target, activeTab]);
 
   function choose(hit: SettingHit) {
-    setQuery('');
-    setIndex(0);
+    changeQuery('');
     setTarget(hit);
     onSelectTab(hit.tab);
   }
@@ -90,20 +120,29 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
         value={query}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
-        onChange={(event) => { setQuery(event.target.value); setIndex(0); setTarget(null); }}
+        onChange={(event) => { changeQuery(event.target.value); setTarget(null); }}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing) return;
+          if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
           if (event.key === 'Escape') {
             event.preventDefault();
             event.stopPropagation();
-            if (query) { setQuery(''); setIndex(0); }
+            if (query) changeQuery('');
             else event.currentTarget.blur();
-          } else if (open && selected && event.key === 'Enter') {
+          } else if (open && event.key === 'Enter') {
             event.preventDefault();
-            choose(selected);
+            const pane = list.current;
+            if (!pane || event.repeat || document.activeElement !== event.currentTarget ||
+                event.currentTarget.value !== query) return;
+            if (selected && visibleSelection(pane, selected)) choose(selected);
+            else setChoice(null);
           } else if (open && hits.length && ['ArrowDown', 'ArrowUp'].includes(event.key)) {
             event.preventDefault();
-            setIndex((index + (event.key === 'ArrowDown' ? 1 : -1) + hits.length) % hits.length);
+            const pane = list.current;
+            if (!pane) return;
+            const step = event.key === 'ArrowDown' ? 1 : -1;
+            const next = visibleSelection(pane, selected)
+              ? (index + step + hits.length) % hits.length : visibleOptionAtEdge(pane, step);
+            setChoice(hits[next < 0 ? (step === 1 ? 0 : hits.length - 1) : next]);
           }
         }}
       />
@@ -118,6 +157,7 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
                   key={hit.label}
                   role="option"
                   id={optionId(hit)}
+                  data-choice-index={hits.indexOf(hit)}
                   aria-selected={hit === selected}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => choose(hit)}

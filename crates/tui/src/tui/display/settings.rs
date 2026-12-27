@@ -5,12 +5,61 @@ use std::fmt;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::{AppState, Overlay, Setting, TranscriptDisplay};
-use crate::tui::{keymap::editor::Editor, palette::unsafe_character, state::NoticeKind};
+use crate::tui::{
+    keymap::{editor::Editor, Action},
+    palette::unsafe_character,
+    render::transcript_shortcut,
+    state::NoticeKind,
+};
 use ratatui::layout::Size;
 
 const LIMIT: usize = 96;
 
+// Only two settings carry a prompt shortcut as part of their own title.
+// Use the same effective labels for ranking, painting and reset geometry.
+#[derive(Clone, PartialEq)]
+pub(in crate::tui) struct Labels {
+    thinking: String,
+    tools: String,
+}
+
+impl Labels {
+    pub(in crate::tui) fn new(state: &AppState) -> Self {
+        let title = |name: &str, action: Action, default| {
+            let key = transcript_shortcut(state, action.id(), default, "");
+            if key.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name} · {key}")
+            }
+        };
+        Self {
+            thinking: title("Thinking", Action::Thinking, "F6"),
+            tools: title("Tool details", Action::Tools, "F7"),
+        }
+    }
+
+    pub(in crate::tui) fn get(&self, setting: Setting) -> &str {
+        match setting {
+            Setting::Thinking => &self.thinking,
+            Setting::Tools => &self.tools,
+            _ => setting.label(),
+        }
+    }
+}
+
 impl Setting {
+    pub(in crate::tui) fn fitting_label(self, label: &str, width: usize) -> &str {
+        if matches!(self, Self::Thinking | Self::Tools)
+            && ratatui::text::Span::raw(label).width() > width
+        {
+            if let Some((name, _)) = label.split_once(" · ") {
+                return name;
+            }
+        }
+        label
+    }
+
     fn keywords(self) -> &'static str {
         match self {
             Self::Verbosity => "messages detail density compact",
@@ -84,9 +133,25 @@ impl Setting {
         }
     }
 
-    // Both the settings picker and command palette use this ranking.
+    // The legacy ID is an exact navigation alias, never a prefix.
+    pub(in crate::tui) fn navigation_score(self, query: &str, label: &str) -> Option<i64> {
+        let query = if query == "session.toggle.thinking" {
+            Action::Thinking.id()
+        } else {
+            query
+        };
+        if label == self.label() {
+            self.score(query)
+        } else {
+            self.score_label(query, label)
+        }
+    }
+
     pub(in crate::tui) fn score(self, query: &str) -> Option<i64> {
-        use crate::tui::keymap::Action;
+        self.score_label(query, self.label())
+    }
+
+    fn score_label(self, query: &str, label: &str) -> Option<i64> {
         if query.is_empty() {
             return Some(0);
         }
@@ -97,13 +162,15 @@ impl Setting {
                 Self::Verbosity => Some(Action::Verbosity),
                 Self::Scrollbar => Some(Action::Scrollbar),
                 Self::Exploration => Some(Action::Exploration),
+                Self::Thinking if query == Action::Thinking.id() => Some(Action::Thinking),
+                Self::Tools if query == Action::Tools.id() => Some(Action::Tools),
                 _ => None,
             };
             if action.is_some_and(|a| a.matches_search_id(query)) {
                 return Some(9_000);
             }
         }
-        let label = self.label().to_lowercase();
+        let label = label.to_lowercase();
         if label == query {
             return Some(9_000);
         }
@@ -187,6 +254,7 @@ impl TranscriptDisplay {
 pub struct Menu {
     anchor: usize,
     search: bool,
+    pub(in crate::tui) labels: Labels,
     pub(in crate::tui) query: String,
     pub(in crate::tui) matches: Vec<usize>,
     pub(in crate::tui) selected: usize,
@@ -210,10 +278,11 @@ fn valid(text: &str) -> bool {
 }
 
 impl Menu {
-    fn new(anchor: usize, search: bool) -> Self {
+    fn new(anchor: usize, search: bool, state: &AppState) -> Self {
         Self {
             anchor,
             search,
+            labels: Labels::new(state),
             query: String::new(),
             matches: (0..Setting::ALL.len()).collect(),
             selected: anchor,
@@ -275,11 +344,36 @@ impl Menu {
         }
         self.invalid = false;
         self.visible = false;
+        self.rank();
+    }
+
+    pub(in crate::tui) fn refresh(&mut self, labels: Labels) {
+        if self.labels != labels {
+            self.labels = labels;
+            if self.review.is_none() && self.shortcuts.is_none() && !self.invalid {
+                let choice = self.choice();
+                self.rank();
+                if let Some(index) = self
+                    .matches
+                    .iter()
+                    .position(|&i| Some(Setting::ALL[i]) == choice)
+                {
+                    self.selected = index;
+                }
+            }
+        }
+    }
+
+    fn rank(&mut self) {
         let query = self.query.trim().to_lowercase();
         let mut ranked: Vec<_> = Setting::ALL
             .iter()
             .enumerate()
-            .filter_map(|(i, setting)| setting.score(&query).map(|score| (i, score)))
+            .filter_map(|(i, setting)| {
+                setting
+                    .navigation_score(&query, self.labels.get(*setting))
+                    .map(|score| (i, score))
+            })
             .collect();
         ranked.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
         self.matches = ranked.into_iter().map(|(i, _)| i).collect();
@@ -301,7 +395,7 @@ impl AppState {
             );
             return;
         }
-        let mut menu = Menu::new(0, true);
+        let mut menu = Menu::new(0, true, self);
         if query.trim().eq_ignore_ascii_case("keys") {
             menu.shortcuts = Some(Box::new(Editor::new(
                 &self.keymap,
@@ -341,7 +435,7 @@ impl AppState {
             if !press || !(find || reset || shortcuts) {
                 return false;
             }
-            let mut menu = Menu::new(selected, find);
+            let mut menu = Menu::new(selected, find, self);
             if let Some(c) = initial {
                 menu.edit(Some(c.encode_utf8(&mut [0; 4])));
             }

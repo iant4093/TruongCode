@@ -11,6 +11,9 @@ mod auth_backup;
 #[path = "mini_terminal/auth_picker.rs"]
 mod auth_picker;
 
+#[path = "mini_terminal/command_ids.rs"]
+mod command_ids;
+
 #[path = "mini_terminal/debug_channel.rs"]
 mod debug_channel;
 
@@ -3945,6 +3948,99 @@ fn worker_details_keep_exact_ancestry_and_history_private_in_both_layouts() {
             assert!(!public.contains(private), "released {private}");
         }
         assert_eq!(db.list_sessions().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn remapped_mention_skills_selects_only_the_eligible_local_or_mcp_row_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        for remote in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let paths = ConfigPaths::from_roots(
+                root.join("config"),
+                root.join("data"),
+                root.join("project"),
+            );
+            let cmd =
+                Pty::fixture_command(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+            let trace = root.join("methods");
+            let (keys, token, key, hint, row, expected) = if remote {
+                fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+                fs::write(&paths.global_config, mention_skills::config(&trace, "docs")).unwrap();
+                (
+                    r#"{"prompt.skills":"<leader>h"}"#,
+                    "@docs:re,",
+                    b"\x18h".as_slice(),
+                    "Ctrl+X H skills",
+                    "@docs:review  MCP docs",
+                    "@docs:review,",
+                )
+            } else {
+                let folder = paths.project_skills_dir.join("review");
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join("SKILL.md"), "---\ndescription: Check changes\ndisable-model-invocation: true\n---\nHIDDEN_LOCAL_BODY").unwrap();
+                (
+                    r#"{"prompt.skills":"pagedown,f7"}"#,
+                    "@re,",
+                    b"\x1b[18~".as_slice(),
+                    "F7 skills",
+                    "@review",
+                    "@review,",
+                )
+            };
+            fs::write(paths.data_dir.join("tui-keys.json"), keys).unwrap();
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            let id = db.list_sessions().unwrap()[0].id;
+            let before = db.load_messages(id).unwrap();
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.wait(&mut term, &["RECENT_REPLY"]);
+            let draft = format!("Keep λ {token}");
+            term.send(draft.as_bytes());
+            screen.check(
+                &mut term,
+                &[&draft, hint],
+                &["F5 skills", "PageDown skills"],
+            );
+            term.send(b"\x1b[15~");
+            term.send(key);
+            screen.check(
+                &mut term,
+                &["Skills · 1 result", row],
+                &["@docs:guide", "F5 skills"],
+            );
+            term.send(b"\r");
+            screen.check(
+                &mut term,
+                &[&format!("Keep λ {expected}")],
+                &["Skills ·", "MCP docs"],
+            );
+            term.send(b"X");
+            screen.wait(&mut term, &[&format!("Keep λ {expected} X")]);
+            term.shutdown();
+            if remote {
+                mention_skills::assert_list_only(&trace, 1);
+            }
+            assert_eq!(db.load_messages(id).unwrap(), before);
+            assert_eq!(
+                fs::read_to_string(paths.data_dir.join("tui-keys.json")).unwrap(),
+                keys
+            );
+            let all = String::from_utf8_lossy(&term.bytes);
+            for hidden in [
+                "HIDDEN_LOCAL_BODY",
+                "HIDDEN_SERVER_INSTRUCTIONS",
+                "hidden-parent",
+                "skill://",
+            ] {
+                assert!(!all.contains(hidden));
+            }
+            let primary = Pty::primary(&term.bytes);
+            for hidden in ["Keep λ", expected, "MCP docs"] {
+                assert!(!primary.contains(hidden));
+            }
+        }
     }
 }
 

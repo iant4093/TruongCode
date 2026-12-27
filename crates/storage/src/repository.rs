@@ -49,6 +49,7 @@ mod export_shape;
 mod goals;
 mod import;
 pub use import::CheckedImport;
+mod import_open;
 mod move_session;
 mod recording_export;
 mod request_draft;

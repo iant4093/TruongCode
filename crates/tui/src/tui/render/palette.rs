@@ -144,7 +144,7 @@ pub(super) fn draw(
         let prefix_width = Span::raw(&prefix).width();
         let tail = truncate_display(&tail, width.saturating_sub(prefix_width + 8));
         let space = width.saturating_sub(prefix_width + Span::raw(&tail).width() + 1);
-        let title = truncate_display(&row.title, space);
+        let title = truncate_display(row.fitting_title(space), space);
         if selected
             && !disabled
             && !menu.invalid

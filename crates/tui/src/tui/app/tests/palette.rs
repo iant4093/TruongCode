@@ -1628,3 +1628,112 @@ fn palette_debug_binding_names_work_with_or_without_the_builtin_slash_command() 
         }
     }
 }
+
+#[test]
+fn commands_exact_native_ids_use_the_same_rows_as_local_pickers_and_leave_drafts_alone() {
+    for (id, title) in [
+        ("SESSION.FIND", "Find messages"),
+        ("Find in session", "Find messages"),
+        ("search messages", "Find messages"),
+        ("session.timeline", "Jump to a prompt"),
+        ("Session timeline", "Jump to a prompt"),
+        ("session.overview", "Open session overview"),
+        ("settings.open", "Display and input settings"),
+        ("opencode.settings", "Display and input settings"),
+        ("help.show", "Keyboard shortcuts, help and docs"),
+        ("session.list", "Switch session"),
+        ("session.new", "New chat"),
+        ("model.list", "Choose a model"),
+        ("agent.list", "Choose an agent"),
+        ("provider.connect", "Connect a provider"),
+        ("location.reload", "Reload workspace"),
+        ("config.reload", "Reload workspace"),
+        ("session.tab.list", "Browse open tabs"),
+        ("session.media.view", "Browse attachments"),
+        ("session.export", "Export visible transcript"),
+        ("session.queued_prompts", "Review queued prompts"),
+        ("terminal.toggle", "Toggle interactive terminal"),
+        ("terminal.select", "Select terminal"),
+        ("todos.list", "Review session tasks"),
+        ("prompt.skills", "Insert a skill"),
+        ("mcp.list", "Manage MCP servers"),
+        ("diff.open", "Review live file changes and saved edits"),
+        ("jobs.list", "Inspect background shell jobs"),
+        ("diagnostics.list", "Inspect diagnostics"),
+        ("worktree.list", "Browse Git worktrees"),
+    ] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.composer.set_text("intact 文字");
+        state.composer.move_left();
+        let cursor = state.composer.cursor();
+        state.open_palette();
+        state.handle_paste(id);
+        assert!(state.prompt_available() && state.composer.history().is_empty());
+        let Overlay::Palette(menu) = &state.overlay else {
+            panic!("lost {id}")
+        };
+        let current = menu
+            .rows
+            .get(menu.selected)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!(current.title, title, "{id}");
+        if id == "settings.open" {
+            assert!(menu.rows.iter().all(|row| row.title == title));
+        }
+        state.close_palette();
+        assert_eq!(state.composer.text(), "intact 文字");
+        assert_eq!(state.composer.cursor(), cursor);
+    }
+}
+
+#[test]
+fn commands_search_ids_recheck_owner_keep_effective_hints_and_never_guess_an_id() {
+    for (id, timeline) in [("session.find", false), ("session.timeline", true)] {
+        for stale in [false, true] {
+            let mut state = AppState::new(".");
+            state.session_id = Some(Uuid::new_v4());
+            state.transcript = vec![TranscriptEntry::User {
+                text: "old request".into(),
+            }];
+            state.composer.set_text("new draft");
+            state.keymap = serde_json::from_value(serde_json::json!({(id):"f11"})).unwrap();
+            state.open_palette();
+            state.handle_paste(id);
+            let Overlay::Palette(menu) = &state.overlay else {
+                panic!("lost menu")
+            };
+            assert_eq!(menu.rows.first().unwrap().shortcut_hint(&state), "F11");
+            if stale {
+                state.session_id = Some(Uuid::new_v4());
+            }
+            assert!(state.accept_palette().is_empty());
+            if stale {
+                assert!(state.overlay.is_none());
+            } else {
+                assert!(
+                    matches!(&state.overlay,Overlay::Navigation{prompts_only,query,..} if *prompts_only==timeline && query.is_empty())
+                );
+            }
+            assert_eq!(state.composer.text(), "new draft");
+        }
+    }
+    for incomplete in [
+        "session.fi",
+        "session.timeline.suffix",
+        "session.fnd",
+        "project.session.find",
+    ] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.open_palette();
+        state.handle_paste(incomplete);
+        let Overlay::Palette(menu) = &state.overlay else {
+            panic!("lost menu")
+        };
+        assert!(!menu
+            .rows
+            .iter()
+            .any(|item| matches!(item.title.as_str(), "Find messages" | "Jump to a prompt")));
+    }
+}

@@ -8,6 +8,7 @@ import { completeFileText, filePaths, matchesFileLabel } from '../lib/filePathCo
 import type { FilePreviewKind } from '../lib/filePreview';
 import { fileOutline, outlineError, outlineReadApproval, validOutlineTicket } from '../lib/fileOutline';
 import { searchConsumerId } from '../lib/searchConsumer';
+import { useOutlineSelection } from '../hooks/useOutlineSelection';
 import { getContextMenuRequest } from './ContextMenu';
 
 export type OutlineJump = {
@@ -56,7 +57,6 @@ export function useFileOutline({
   const pending = useRef<FileSearchRequest | null>(null);
   const [panel, setPanel] = useState<Panel | null>(null);
   const [query, setQuery] = useState('');
-  const [index, setIndex] = useState(0);
   const same = !!owner && !!panel && panel.owner === owner && intactLookup(owner);
   const open = same && panel.visible;
   // A read prompt suspends the viewer and makes current() false. Retain
@@ -75,14 +75,12 @@ export function useFileOutline({
       cancel();
       setPanel(null);
       setQuery('');
-      setIndex(0);
     }
   });
   function close(restore: boolean) {
     cancel();
     setPanel(same && panel.result ? { ...panel, visible: false } : null);
     setQuery('');
-    setIndex(0);
     if (restore && !suspended && current()) trigger.current?.focus({ preventScroll: true });
   }
 
@@ -153,9 +151,8 @@ export function useFileOutline({
     close(false);
     onJump({ file: owner.file, line: row.line, column: row.column, current: panel.current });
   }
-  useLayoutEffect(() => {
-    if (active) region.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' });
-  }, [active, rows, index]);
+  const selection = useOutlineSelection(active, region, rows, query, choose);
+  const index = selection.selected;
 
   return {
     owner,
@@ -180,19 +177,8 @@ export function useFileOutline({
               autoComplete="off" spellCheck={false} placeholder="Filter file symbols" maxLength={192}
               role="combobox" aria-expanded="true" aria-controls={id + '-list'} aria-autocomplete="list"
               aria-activedescendant={rows[index] ? id + '-' + index : undefined} value={query}
-              onChange={event => { setQuery(event.target.value); setIndex(0); }}
-              onKeyDown={event => {
-                if (event.nativeEvent.isComposing || event.keyCode === 229 || event.defaultPrevented ||
-                    event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !rows.length) return;
-                if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-                  const step = event.key === 'ArrowDown' ? 1 : -1;
-                  setIndex(i => (i + step + rows.length) % rows.length);
-                } else if (event.key === 'Enter') {
-                  if (!event.repeat && rows[index]) choose(rows[index]);
-                } else return;
-                event.preventDefault();
-                event.stopPropagation();
-              }} />
+              onChange={event => { setQuery(event.target.value); selection.reset(); }}
+              {...selection.field} />
           ) : <strong>File symbols</strong>}
           <button type="button" ref={dismiss} className="icon-button"
             aria-label={panel.loading ? 'Cancel symbol lookup' : 'Close file symbols'}
@@ -205,10 +191,9 @@ export function useFileOutline({
               : panel.result.symbols.length ? 'No matching symbols.' : 'No symbols returned.'}
               {panel.result.truncated && (rows.length ? '. Some symbols were omitted.' : ' Some symbols were omitted.')}</div>
             {panel.result.symbols.length > 0 && (
-              <div role="listbox" aria-label="Symbols in this file" id={id + '-list'}>
+              <div role="listbox" aria-label="Symbols in this file" id={id + '-list'} ref={selection.list}>
                 {rows.map((row, i) => (
-                  <div role="option" key={i} id={id + '-' + i} aria-selected={index === i}
-                    onMouseDown={e => e.preventDefault()} onClick={() => choose(row)}
+                  <div role="option" key={i} id={id + '-' + i} {...selection.option(i)}
                     style={{ paddingInlineStart: 6 + Math.min(row.depth, 5) * 10 }}>
                     <bdi className="mono">{row.name}</bdi>
                     <span>{row.kind.replaceAll('_', ' ')} · {row.line}:{row.column}</span>
