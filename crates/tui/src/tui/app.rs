@@ -2524,6 +2524,21 @@ impl Host {
         self.toggle_activity(group);
     }
 
+    fn expand_stopped_shell(&mut self, source: super::tool_output::Source) {
+        if !self.state.overlay.is_none()
+            || self.state.output_target.take().as_deref() != Some(&source)
+            || !self.owns_tool_output()
+        {
+            return;
+        }
+        if let Err(reason) = source.open_stopped_shell(&mut self.state, || {
+            Guard::new(&self.runtime, &self.secret_store)
+                .map_err(|_| "Could not check protected values. Output withheld.")
+        }) {
+            self.state.push_notice(NoticeKind::Warning, reason);
+        }
+    }
+
     fn inspect_tool_output(&mut self, source: super::tool_output::Source) {
         use super::tool_output::{Menu, STALE};
         let review = (|| {
@@ -2688,6 +2703,16 @@ impl Host {
     }
 
     async fn handle_chat_event(&mut self, event: Event, windows: bool) -> bool {
+        if self.state.browsing_waiting()
+            && matches!(event, Event::Key(_) | Event::Paste(_) | Event::FocusGained)
+            && self.fresh_pending_steers().is_none()
+        {
+            // Do not replay this event in the editor after dismissing a
+            // view whose owner or policy changed.
+            self.state.close_overlay();
+            self.state.suppress_repeat = true;
+            return true;
+        }
         let sidebar_press = self.state.sidebar_press(&event);
         let reflowed = self.review_screen.acknowledged(&event, &self.state);
         let same_tool = matches!(reflowed, Some(ReviewPage::Tool(..)));
@@ -3362,6 +3387,9 @@ impl Host {
                         }
                         Effect::ReviewInterruption(session) if direct_key => {
                             self.review_interruption(session);
+                        }
+                        Effect::ExpandStoppedShell(source) if direct_key => {
+                            self.expand_stopped_shell(*source);
                         }
                         Effect::ToggleVisibleSummary | Effect::ToggleVisibleGroup
                             if palette
@@ -4176,6 +4204,7 @@ impl Host {
             Effect::CopyDebug(ticket) => self.copy_debug(ticket, super::clipboard::send).await,
             // Only handle_terminal_event carries proof of a physical key.
             Effect::AsideAnswer(_)
+            | Effect::ExpandStoppedShell(_)
             | Effect::ToggleVisibleSummary
             | Effect::ToggleVisibleGroup
             | Effect::CopyDirectory(_)
@@ -4204,7 +4233,12 @@ impl Host {
             Effect::QueueSteer(ticket) => self.queued_steer(ticket),
             Effect::AppendQueued(ticket) => self.append_queued(ticket),
             Effect::Queue(request) => {
-                if self.prompt_owner(request.session).is_some() {
+                let verified = if self.state.followups.delivery_pending(request.session) {
+                    request.session == self.session_id && self.fresh_pending_steers().is_some()
+                } else {
+                    self.prompt_owner(request.session).is_some()
+                };
+                if verified {
                     self.state.apply_queue_request(request, self.active_job);
                 } else if self.state.session_id == Some(request.session) {
                     self.state.push_notice(
@@ -7130,6 +7164,7 @@ impl Host {
                 ) {
                     self.state.push_notice(NoticeKind::Warning, warning);
                 }
+                self.state.retire_changed_queue();
                 if matches!(&self.state.overlay,Overlay::Queue(menu) if menu.review.is_some()) {
                     self.state.reject_queue_steer(super::queue::STALE);
                 }

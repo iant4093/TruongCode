@@ -164,6 +164,17 @@ it('keeps temporary appearance out of storage and the detached window, including
   expect(loadPreferences()).toEqual(latest);
 });
 
+it('syncs only the turn token display choice with detached settings', async () => {
+  await settings();
+  await click(pop);
+  const before = loadPreferences();
+  await action({ type: 'change', patch: { turnTokens: 'summary' } });
+  expect(loadPreferences()).toEqual({ ...before, turnTokens: 'summary' });
+  await action({ type: 'change', patch: { turnTokens: 'detailed', tokenCounts: [500] } });
+  expect(loadPreferences().turnTokens).toBe('summary');
+  expect(host.sync).toHaveBeenLastCalledWith({ preferences: displayPrefs(loadPreferences()) });
+});
+
 it('rejects a stale detached batch, acknowledges current values, then accepts an explicit retry', async () => {
   await settings();
   await click(pop);

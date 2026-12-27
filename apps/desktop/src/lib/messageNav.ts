@@ -1,9 +1,7 @@
 import { findSnippet } from './find';
-import type { TurnView } from './ledger';
+import { isPrompt, type PromptTurn } from './messageNavTargets';
 import { historyContext } from './localContextHistory';
 import { quotedPromptProse } from './promptQuotes';
-
-type PromptTurn = Pick<TurnView, 'id' | 'request' | 'steerPending'>;
 
 export interface PromptRow {
   turnId: string;
@@ -20,15 +18,15 @@ export interface PromptMatch {
   readonly snippet: ReturnType<typeof findSnippet>;
 }
 
-export { adjacentPrompt, scrollToPrompt, type PromptCursor } from './messageNavTargets';
+export { adjacentPrompt, commandPrompts, isPrompt, scrollToPrompt, type PromptCommands, type PromptCursor } from './messageNavTargets';
 
 /** Follow visible user turns, including steers and image-only messages.
  * Background results and assistant-only history are not navigation targets. */
 export function promptRows(turns: readonly PromptTurn[]): PromptRow[] {
   const rows: PromptRow[] = [];
   for (const turn of turns) {
+    if (!isPrompt(turn)) continue;
     const prompt = turn.request;
-    if (!prompt || prompt.report || turn.steerPending) continue;
     const attachments = prompt.attachments ?? prompt.images ?? [];
     const history = historyContext(prompt);
     const visible = history?.prompt ?? prompt.text;

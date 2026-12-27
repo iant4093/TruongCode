@@ -156,6 +156,106 @@ fn screen() -> WorkbenchScreen {
 }
 
 #[test]
+fn stopped_shell_replay_shows_only_the_reviewed_tail_and_the_original_full_receipt() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, session) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let start = db.get_session(session).unwrap().unwrap().created_at + 12;
+        let call = |id| {
+            MessagePart::tool_call(
+                id,
+                "bash",
+                json!({"command":"printf DO_NOT_REPLAY > never.txt"}),
+            )
+        };
+        let output = (1..=15)
+            .map(|i| format!("saved output {i:02} 界"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        db.append_message(&Message::new(
+            session,
+            Role::Assistant,
+            vec![call("failure"), call("stopped")],
+            start,
+        ))
+        .unwrap();
+        db.append_message(&Message::new(
+            session,
+            Role::Tool,
+            vec![
+                MessagePart::cancelled_tool_result("stopped", "bash", output),
+                MessagePart::tool_result(
+                    "failure",
+                    "bash",
+                    "Command interrupted by the user (only text)",
+                    true,
+                    false,
+                ),
+            ],
+            start + 1350,
+        ))
+        .unwrap();
+        let before = db.load_messages(session).unwrap();
+        cmd.args(["-s", &session.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut page = WorkbenchScreen::new();
+        page.check(
+            &mut term,
+            &[
+                "bash · failed",
+                "Command interrupted by the user (only text)",
+                "bash · cancelled",
+            ],
+            &["saved output", "DO_NOT_REPLAY"],
+        );
+        term.send(b"KEPT_DRAFT\x0f");
+        page.check(
+            &mut term,
+            &[
+                "bash · cancelled",
+                "saved output 06 界",
+                "saved output 15 界",
+                "5 earlier output lines",
+                "Ctrl+X O inspect",
+                "KEPT_DRAFT",
+            ],
+            &["saved output 05", "DO_NOT_REPLAY"],
+        );
+        term.send(b"\x18o");
+        page.wait(&mut term, &["Tool output cancelled", "saved output 01"]);
+        term.send(b"\x1b");
+        page.check(
+            &mut term,
+            &["saved output 15", "KEPT_DRAFT"],
+            &["Tool output cancelled", "saved output 01"],
+        );
+        term.send(b"\x0f");
+        page.check(
+            &mut term,
+            &["bash · cancelled", "KEPT_DRAFT"],
+            &["saved output", "DO_NOT_REPLAY"],
+        );
+        term.shutdown();
+        assert!(!dir.join("project/never.txt").exists());
+        assert_eq!(db.load_messages(session).unwrap(), before);
+        let primary = Pty::primary(&term.bytes);
+        for private in [
+            "saved output",
+            "DO_NOT_REPLAY",
+            "KEPT_DRAFT",
+            "Command interrupted",
+        ] {
+            assert!(!primary.contains(private));
+        }
+    }
+}
+
+#[test]
 fn open_group_palette_works_without_mouse_or_leader_and_keeps_private_results_folded() {
     for (args, closed, opened) in [
         (&["tui"][..], "▸ Explored", "▾ Explored"),

@@ -41,6 +41,7 @@ import { resolveTool, type ToolOwner } from './toolSelection';
 import { recentReceipts, validExternalPrompt, type ExternalPrompt, type PromptReceipts } from './sessionHandoff';
 import { afterCompaction, emptyContext, measureStep, reportedStep, restoreContext, type ContextHistory } from './contextUsage';
 import { checkedEstimate, matchedEstimate, type PendingEstimate } from './contextEstimate';
+import { recordTokens, stepSource } from './turnTokens';
 import {
   addUsage,
   buildTurnsFromMessages,
@@ -895,7 +896,8 @@ export function stateFromSnapshot(
     previous.workspacePath === snapshot.workspace_path &&
     snapshot.messages.every((message) => message.session_id === previous.activeSessionId);
   const previousTools = sameSession ? collectToolExtras(previous.turns, snapshot.messages) : undefined;
-  let turns = buildTurnsFromMessages(snapshot.messages, previousTools, snapshot.foreground_shells, snapshot.session?.id ?? null);
+  let turns = buildTurnsFromMessages(snapshot.messages, previousTools, snapshot.foreground_shells,
+    snapshot.session?.id ?? null, snapshot.models);
   const settledChanges = restoreToolChanges(snapshot, turns);
   // T70: `busy` is the displayed session's own busy state; `running_session_ids`
   // lists every running session. Only the displayed session's transcript
@@ -1090,7 +1092,8 @@ export function stateFromSessionDetail(
       livePermissionRoots.has(rootSessionIdFor(knownForPermissions, request.session_id)),
   );
   let turns = settleSavedTools(
-    buildTurnsFromMessages(detail.messages, undefined, detail.foreground_shells, session.id), detail.messages, viewingRunning,
+    buildTurnsFromMessages(detail.messages, undefined, detail.foreground_shells, session.id, state.models),
+    detail.messages, viewingRunning,
   );
   const settledChanges = restoreToolChanges({
     workspace_path: state.workspacePath, session, sessions: state.sessions, messages: detail.messages,
@@ -1744,10 +1747,17 @@ export function applyAgentEvent(
           recent: { message: event.message_id, step: event.step },
         },
       }, now);
+      const receipt = ensured.state.contextHistory.entries.at(-1);
+      const cache = receipt?.kind === 'step' ? receipt.cache : 'unspecified';
       return updateTurn(ensured.state, ensured.turnId, (turn) => ({
         ...turn,
         steps: Math.max(turn.steps, event.step),
         usage: addUsage(turn.usage, event.usage, event.cost_usd),
+        ...(turn.request && !turn.request.report && !turn.steerPending && event.message_id &&
+          event.session_id === scoped.activeSessionId && {
+            tokens: recordTokens(turn.tokens, event.usage,
+              cache === 'unspecified' ? undefined : cache === 'included', stepSource(turn, event.message_id)),
+          }),
       }));
     }
     case 'turn_finished':

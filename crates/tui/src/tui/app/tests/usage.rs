@@ -780,3 +780,34 @@ async fn usage_reports_only_visible_unique_unpriced_steps_and_never_rounds_tiny_
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn turn_tokens_show_only_the_verified_final_rate_after_step_completion() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    for mini in [true, false] {
+        let mut host = test_host(&fixture).await;
+        if mini {
+            host.state.mini_replay = Some(4);
+        }
+        host.state.view.output_rate = true;
+        host.state.view.turn_tokens = crate::tui::display::TurnTokens::Enabled(true);
+        host.state.view.hide_thinking = true;
+        host.state.transcript.push(TranscriptEntry::User {
+            text: "Why does the parser fail?".into(),
+        });
+        measure(&mut host, "normal");
+        let text = fork_picker::draw(&mut host, 130, 28);
+        assert!(
+            text.contains("Tokens 70")
+                && text.contains("last step ~16.0 tok/s")
+                && !text.contains("private thought"),
+            "{text}"
+        );
+        host.state.usage.clear_rate();
+        let after = fork_picker::draw(&mut host, 130, 28);
+        assert!(after.contains("Tokens 70") && !after.contains("tok/s"));
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

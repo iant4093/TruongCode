@@ -15,7 +15,8 @@ use uuid::Uuid;
 use super::state::{AppState, Effect, NoticeKind, Overlay};
 
 pub(super) const STEER_LABEL: usize = 2;
-pub(super) type Labels = [Option<ratatui::layout::Rect>; STEER_LABEL + 1];
+pub(super) const WAITING_LABEL: usize = STEER_LABEL + 1;
+pub(super) type Labels = [Option<ratatui::layout::Rect>; WAITING_LABEL + 1];
 
 const QUERY_CHARS: usize = 256;
 const OCCUPIED: &str = "Empty the draft and detach files before restoring a follow-up.";
@@ -55,6 +56,7 @@ impl fmt::Debug for QueueRequest {
 #[derive(Clone, PartialEq)]
 pub struct QueueMenu {
     session: Uuid,
+    reserved: Option<(usize, Uuid)>,
     revision: Uuid,
     selection_id: Uuid,
     pub(super) query: String,
@@ -83,6 +85,14 @@ impl fmt::Debug for QueueMenu {
 }
 
 impl QueueMenu {
+    pub(super) fn read_only(&self) -> bool {
+        self.reserved.is_some()
+    }
+
+    pub(super) fn ordinal(&self, index: usize) -> usize {
+        index + 1 - usize::from(self.reserved.is_some_and(|(held, _)| held < index))
+    }
+
     pub(super) fn selection(&self) -> Option<usize> {
         self.matches.get(self.selected).copied()
     }
@@ -103,6 +113,9 @@ impl QueueMenu {
             .iter()
             .enumerate()
             .filter_map(|(index, draft)| {
+                if self.reserved.is_some_and(|(held, _)| held == index) {
+                    return None;
+                }
                 let text = draft.to_lowercase();
                 query
                     .split_whitespace()
@@ -160,6 +173,35 @@ impl AppState {
                 .is_some_and(|s| !self.followups.delivery_pending(s))
     }
 
+    pub(super) fn waiting_count(&self) -> usize {
+        self.queued()
+            .map_or(0, |items| items.len())
+            .saturating_sub(usize::from(
+                self.session_id
+                    .is_some_and(|s| self.followups.delivery_pending(s)),
+            ))
+    }
+
+    fn may_browse(&self, action: QueueAction) -> bool {
+        matches!(action, QueueAction::Inspect { slash: false })
+            && self.pending_steer_id().is_some()
+            && self.waiting_count() > 0
+    }
+
+    pub(super) fn browsing_waiting(&self) -> bool {
+        matches!(&self.overlay,Overlay::Queue(menu) if menu.read_only())
+    }
+
+    pub(super) fn retire_changed_queue(&mut self) {
+        if matches!(&self.overlay,Overlay::Queue(menu) if menu.read_only()
+            && (!self.busy || self.turn_finished_seen || self.session_id!=Some(menu.session)
+            || menu.revision!=self.followups.revision()
+            || self.followups.reserved_row(menu.session)!=menu.reserved))
+        {
+            self.close_queue();
+        }
+    }
+
     pub(super) fn inspect_clicked_prompt(&mut self, index: usize) -> Vec<Effect> {
         let mut effects = self.queue_request(QueueAction::Inspect { slash: false });
         if let [Effect::Queue(request)] = effects.as_mut_slice() {
@@ -173,7 +215,7 @@ impl AppState {
         let Some(session) = self.session_id else {
             return Vec::new();
         };
-        if self.followups.delivery_pending(session) {
+        if self.followups.delivery_pending(session) && !self.may_browse(action) {
             self.push_notice(
                 NoticeKind::Info,
                 "Waiting for steer delivery. The queue is paused.",
@@ -227,7 +269,7 @@ impl AppState {
             draft,
         } = request;
         if self.session_id != Some(session)
-            || self.followups.delivery_pending(session)
+            || (self.followups.delivery_pending(session) && !self.may_browse(action))
             || self.followups.revision() != revision
             || draft
                 .as_ref()
@@ -239,7 +281,8 @@ impl AppState {
             let Overlay::Queue(menu) = &self.overlay else {
                 return;
             };
-            if menu.review.is_some()
+            if menu.read_only()
+                || menu.review.is_some()
                 || menu.ticket.is_some()
                 || menu.click_wait
                 || menu.session != session
@@ -266,10 +309,16 @@ impl AppState {
                 }
             }
             QueueAction::Inspect { slash } => {
+                let reserved = self.followups.reserved_row(session);
                 if clicked.is_some_and(|index| {
                     slash
-                        || !self.queue_label_ready()
-                        || self.queued().is_none_or(|items| index >= items.len())
+                        || if reserved.is_some() {
+                            index != WAITING_LABEL || !self.dock_available()
+                        } else {
+                            index >= STEER_LABEL
+                                || !self.queue_label_ready()
+                                || self.queued().is_none_or(|items| index >= items.len())
+                        }
                 }) {
                     return;
                 }
@@ -311,15 +360,18 @@ impl AppState {
                     );
                     return;
                 }
-                self.followups.pause();
+                if reserved.is_none() {
+                    self.followups.pause();
+                }
                 let mut menu = QueueMenu {
                     session,
+                    reserved,
                     revision: self.followups.revision(),
                     selection_id: Uuid::new_v4(),
                     query,
                     filter_rejected: false,
                     matches: Vec::new(),
-                    selected: clicked.unwrap_or_default(),
+                    selected: clicked.filter(|_| reserved.is_none()).unwrap_or_default(),
                     click_wait: clicked.is_some(),
                     deleting: false,
                     confirmation_visible: false,
@@ -429,6 +481,7 @@ impl AppState {
     }
 
     pub(super) fn handle_queue_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        self.retire_changed_queue();
         let Overlay::Queue(menu) = &mut self.overlay else {
             return Vec::new();
         };
@@ -447,6 +500,32 @@ impl AppState {
                 self.edit_queue_query(None);
             }
             return Vec::new();
+        }
+        // During delivery only search, paging and dismissal work. In
+        // particular, no remapped key may restore, append or delete a row.
+        if menu.read_only() {
+            if ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))
+                || plain && key.code == KeyCode::Esc
+            {
+                self.close_queue();
+                return Vec::new();
+            }
+            if !press
+                || self.keymap.queued_action(key).is_some()
+                || !(plain
+                    && matches!(
+                        key.code,
+                        KeyCode::Up
+                            | KeyCode::Down
+                            | KeyCode::PageUp
+                            | KeyCode::PageDown
+                            | KeyCode::Backspace
+                    )
+                    || (plain || key.modifiers == KeyModifiers::SHIFT)
+                        && matches!(key.code, KeyCode::Char(_)))
+            {
+                return Vec::new();
+            }
         }
         if menu.review.is_some()
             || menu.ticket.is_some()
@@ -740,6 +819,9 @@ impl AppState {
             return None;
         };
         let session = self.session_id?;
+        if menu.read_only() {
+            return None;
+        }
         let job = self.followups.steer_job(session)?;
         let index = menu.selection()?;
         self.queued()?.get(index)?;

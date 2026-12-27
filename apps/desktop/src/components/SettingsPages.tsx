@@ -1298,6 +1298,20 @@ export function TimelinePanel({ preferences, onChangePreferences }: DisplayPanel
             );
           })}
         </details>
+        <Row title="Turn tokens" className="settings-timeline-detail"
+          description="Show token counts beneath finished replies. Detailed adds a breakdown by model step.">
+          <select className="settings-select" aria-label="Turn tokens" value={preferences.turnTokens}
+            onChange={(event) => {
+              const turnTokens = event.currentTarget.value;
+              if (turnTokens === 'off' || turnTokens === 'summary' || turnTokens === 'detailed') {
+                onChangePreferences({ turnTokens });
+              }
+            }}>
+            <option value="off">Off</option>
+            <option value="summary">Summary</option>
+            <option value="detailed">Detailed</option>
+          </select>
+        </Row>
         <Row title="Timeline width" className="settings-timeline-width"
           description="Set the maximum width of messages and the composer.">
           <SegmentedControl

@@ -20,6 +20,9 @@ use super::state::{format_tokens, AppState};
 
 pub(super) mod history;
 mod rate;
+#[cfg(test)]
+mod turn_tests;
+pub(super) mod turns;
 
 // Ids must come from an actual model route. History imported from another
 // machine can contain arbitrary strings in StepMeta, even terminal controls.

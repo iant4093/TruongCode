@@ -40,6 +40,8 @@ import {
   KeyRound,
   ArrowDown,
   ArrowUp,
+  ArrowDownToLine,
+  ArrowUpToLine,
   CornerDownLeft,
   Cpu,
   FileDiff,
@@ -121,8 +123,9 @@ import { parseSessionMention } from '../lib/sessionMentions';
 import type { ClosedHit } from '../lib/closedTabs';
 import type { WorkerChoice } from '../lib/workerTranscript';
 
-function isDisclosure(id: PaletteCommandId) {
-  return id === 'toggle-compaction' || id === 'collapse-group';
+function transcriptCommand(id: PaletteCommandId) {
+  return id === 'toggle-compaction' || id === 'collapse-group' || id === 'jump-message' ||
+    id === 'previous-message' || id === 'next-message' || id === 'first-user-message' || id === 'last-user-message';
 }
 
 const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
@@ -195,6 +198,8 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'jump-message': MessageSquare,
   'previous-message': ArrowUp,
   'next-message': ArrowDown,
+  'first-user-message': ArrowUpToLine,
+  'last-user-message': ArrowDownToLine,
   'open-project': FolderOpen,
   settings: SettingsIcon,
   'settings-window': AppWindow,
@@ -599,9 +604,9 @@ export function CommandPalette({
     if (restoreChat || (checkingClosed && entries[0]?.kind === 'recent')) return -1;
     // Commands appended to All need a deliberate pick. Never let Enter run
     // one while the user is waiting for file results or after a late miss.
-    // A revoked disclosure must never arm an adjacent command, even if the
+    // A revoked transcript action must never arm an adjacent command, even if the
     // search text changes during revocation.
-    if (entries[0]?.kind === 'command' && isDisclosure(entries[0].command.id) &&
+    if (entries[0]?.kind === 'command' && transcriptCommand(entries[0].command.id) &&
         !isPaletteEntrySelectable(entries[0])) return -1;
     const first = firstSelectableIndex(entries);
     if (entries[first]?.kind === 'message' && filesLoading) return -1;
@@ -637,7 +642,7 @@ export function CommandPalette({
   useLayoutEffect(() => {
     if (typeof activeKey === 'string' && activeKey.startsWith('draft:') && !draftProject) setActiveKey(null);
     if (!activeKey && activeEntry && (project || (activeEntry.kind === 'filter' && requestedRoot === undefined) ||
-        (activeEntry.kind === 'command' && isDisclosure(activeEntry.command.id)) ||
+        (activeEntry.kind === 'command' && transcriptCommand(activeEntry.command.id)) ||
         (directFile && activeEntry.kind === 'file') ||
         activeEntry.kind === 'message' ||
         (activeEntry.kind === 'session' && (activeEntry.reference || activeEntry.verified)))) {

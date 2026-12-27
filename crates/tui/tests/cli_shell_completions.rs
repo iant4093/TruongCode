@@ -352,6 +352,7 @@ Probe 'opencode-rs session --log-level de' 'de'
 Probe 'opencode-rs --log-level=de' '--log-level=de'
 Probe 'opencode-rs run --format op' 'op'
 Probe 'opencode-rs session list --format=t' '--format=t'
+Probe 'opencode-rs session list --format=o' '--format=o'
 Probe 'opencode-rs auth list --format ' ''
 Probe 'opencode-rs --wizard session create --mode p' 'p'
 Probe 'opencode-rs debug paths d' 'd'
@@ -403,6 +404,7 @@ Probe 'opencode-rs session list -- --format t' 't'
             "[--log-level=debug]",
             "[opencode]",
             "[--format=table]",
+            "[--format=opencode]",
             "[default json]",
             "[plan]",
             "[data db]",
@@ -474,6 +476,8 @@ fn static_values_only_include_visible_clap_choices_on_every_shell() {
             "--format=opencode",
             "--format=text",
             "--format=table",
+            "table json opencode",
+            "--format=table --format=json --format=opencode",
             "--mode=plan",
             "--protocol=2026-07-28",
             "--discover=litellm",
@@ -527,7 +531,7 @@ test ! -e bad
     let expected = [
         "[default json opencode text]",
         "[--format=opencode]",
-        "[table json]",
+        "[table json opencode]",
         "[default json]",
         "[plan]",
         "[--mode=build]",
@@ -541,7 +545,7 @@ test ! -e bad
         "[]",
         "[]",
         "[]",
-        "[]",
+        "[--format=opencode]",
         "[--color=never]",
         "[--max-count]",
         "[opencode]",
@@ -631,6 +635,7 @@ probe() {
 }
 probe run --format
 probe session list --format j
+probe session list --format=op
 probe auth list --format=
 probe debug paths
 probe debug paths d
@@ -654,6 +659,7 @@ test ! -e bad
             [
                 "[default json opencode text ]",
                 "[json ]",
+                "[--format=opencode ]",
                 "[--format=default --format=json ]",
                 "[home data config cache state tmp bin log repos db ]",
                 "[data db ]",
@@ -687,6 +693,7 @@ fn fish_complete_uses_the_selected_scope_when_fish_is_installed() {
     let script = invoke(&["--completions", "fish"]);
     let probes = r#"
 complete -C 'opencode-rs session list --format t'
+complete -C 'opencode-rs session list --format op'
 complete -C 'opencode-rs run --format op'
 complete -C 'opencode-rs session create --mode pl'
 complete -C 'opencode-rs mcp add docs --protocol=leg'
@@ -695,7 +702,14 @@ complete -C 'opencode-rs run -- --format op'
 "#;
     assert_eq!(
         shell_lines(shell, &["--no-config", "-c"], &script, probes),
-        ["table", "opencode", "plan", "--protocol=legacy", "db"]
+        [
+            "table",
+            "opencode",
+            "opencode",
+            "plan",
+            "--protocol=legacy",
+            "db"
+        ]
     );
 }
 

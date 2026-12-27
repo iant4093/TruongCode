@@ -18,7 +18,7 @@ impl Setting {
         match self {
             Mouse | CopySelection | NewChatLocation | RememberTabs | Title | TerminalStatus
             | DesktopAlerts | FileContext | MiniReplay | MiniReplies | Bell | ImagePreviews
-            | SessionImages | CompactTabPreview | DiffSource | DiffChat => false,
+            | SessionImages | CompactTabPreview | DiffSource | DiffChat | TurnTokens => false,
             Verbosity | Scrollbar | Exploration | Summaries | Thinking | Tools | Markdown
             | Diffs | OnSend | Animations | Hints | Tabs | OutputRate | FoldPrompts | Speed
             | Acceleration | Leader | ExtraLeader | LeaderDigits | AltArrows | TabLayout

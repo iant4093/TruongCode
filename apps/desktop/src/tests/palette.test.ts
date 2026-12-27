@@ -87,6 +87,33 @@ const BASE: PaletteCommandInput = {
 };
 const commandInput = (overrides: Partial<PaletteCommandInput> = {}) => ({ ...BASE, ...overrides });
 
+it('matches canonical user navigation aliases without exposing unavailable prompts', () => {
+  const commands = (options: Partial<PaletteCommandInput> = {}) => paletteCommands(commandInput(options));
+  for (const [name, id] of [
+    ['session.message.user.previous', 'previous-message'],
+    ['session.message.user.next', 'next-message'],
+    ['session.messages_last_user', 'last-user-message'],
+    ['Jump to first prompt', 'first-user-message'],
+    ['Last prompt', 'last-user-message'],
+  ] as const) {
+    expect(filterPaletteCommands(commands(), name).map(command => command.id)).toEqual([id]);
+    expect(filterPaletteCommands(commands({ canNavigateMessages: false }), name)[0]).toMatchObject({
+      id, disabled: true, disabledReason: 'No visible user messages',
+    });
+  }
+  // The existing title suggestion also matches this shorter query. The
+  // local jump remains first and disabled Enter must not transfer to it.
+  expect(filterPaletteCommands(commands(), 'First prompt').map(command => command.id))
+    .toEqual(['first-user-message', 'generate-title']);
+  const promptNavigation = { previous: false, next: true, latest: true };
+  expect(commands({ promptNavigation }).find(row => row.id === 'previous-message')?.disabled).toBe(true);
+  expect(commands({ promptNavigation }).find(row => row.id === 'next-message'))
+    .toMatchObject({ disabled: false, description: 'Return to the latest message' });
+  const moved = commands({ promptNavigation: { ...promptNavigation, moved: true } });
+  expect(moved.find(row => row.id === 'next-message')?.disabled).toBe(true);
+  expect(moved.find(row => row.id === 'last-user-message')?.disabled).toBe(false);
+});
+
 it('offers the canonical collapse command only for a pinned tool group', () => {
   const result = (pinnedTools?: PaletteCommandInput['pinnedTools']) =>
     filterPaletteCommands(paletteCommands(commandInput({ pinnedTools })), 'session.group.collapse');
@@ -193,6 +220,8 @@ describe('paletteCommands', () => {
       'jump-message',
       'previous-message',
       'next-message',
+      'first-user-message',
+      'last-user-message',
       'open-project',
       'settings',
       'rename-session',
@@ -254,7 +283,7 @@ describe('paletteCommands', () => {
       'manage-secrets',
       'toggle-auto-accept',
     ]);
-    expect(commands).toHaveLength(73);
+    expect(commands).toHaveLength(75);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -332,6 +361,8 @@ describe('paletteCommands', () => {
       'jump-message',
       'previous-message',
       'next-message',
+      'first-user-message',
+      'last-user-message',
       'rename-session',
       'generate-title',
       'export-session',
@@ -715,13 +746,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(73);
+    expect(all.commands).toHaveLength(75);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(75);
+    expect(all.entries).toHaveLength(77);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[73]?.kind).toBe('session');
+    expect(all.entries[75]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[73] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[75] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([

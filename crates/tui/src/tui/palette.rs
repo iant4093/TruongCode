@@ -51,24 +51,35 @@ enum Action {
     Motion(TranscriptMotion),
     Previous,
     Next,
+    PreviousMessage,
+    NextMessage,
+    LastPrompt,
     Unread,
     Reopen,
     History(bool),
     Closed,
 }
 
-impl TranscriptMotion {
-    fn palette_binding(self) -> Edit {
-        match self {
-            Self::First => Edit::First,
-            Self::Latest => Edit::Latest,
-            Self::PageUp => Edit::PageUp,
-            Self::PageDown => Edit::PageDown,
-            Self::HalfPageUp => Edit::HalfPageUp,
-            Self::HalfPageDown => Edit::HalfPageDown,
-            Self::LineUp => Edit::LineUp,
-            Self::LineDown => Edit::LineDown,
-        }
+impl Action {
+    fn navigation_binding(self) -> Option<Edit> {
+        Some(match self {
+            Self::Previous => Edit::PreviousPrompt,
+            Self::Next => Edit::NextPrompt,
+            Self::PreviousMessage => Edit::PreviousMessage,
+            Self::NextMessage => Edit::NextMessage,
+            Self::LastPrompt => Edit::LastPrompt,
+            Self::Motion(motion) => match motion {
+                TranscriptMotion::First => Edit::First,
+                TranscriptMotion::Latest => Edit::Latest,
+                TranscriptMotion::PageUp => Edit::PageUp,
+                TranscriptMotion::PageDown => Edit::PageDown,
+                TranscriptMotion::HalfPageUp => Edit::HalfPageUp,
+                TranscriptMotion::HalfPageDown => Edit::HalfPageDown,
+                TranscriptMotion::LineUp => Edit::LineUp,
+                TranscriptMotion::LineDown => Edit::LineDown,
+            },
+            _ => return None,
+        })
     }
 }
 
@@ -246,9 +257,25 @@ impl Row {
             Action::Reopen => "session.tab.reopen",
             Action::Debug("panel") => "app.debug",
             Action::Debug("console") => "app.console",
-            Action::Motion(motion) => motion.palette_binding().id(),
-            _ => "",
+            other => other.navigation_binding().map_or("", Edit::id),
         };
+        if matches!(self.action, Action::Previous | Action::Next) {
+            let forward = self.action == Action::Next;
+            let arrow = if forward { KeyCode::Down } else { KeyCode::Up };
+            let mut view = state.view;
+            // As with tab navigation, show the fixed bracket fallback if a
+            // custom mapping has claimed the prompt's Alt+arrow shortcut.
+            view.alt_arrow_tabs |= !state
+                .keymap
+                .unassigned(KeyEvent::new(arrow, KeyModifiers::ALT));
+            let fallback = view.prompt_hint(forward);
+            let hint = state.key_hint(id, fallback);
+            return if hint.is_empty() {
+                std::borrow::Cow::Borrowed(fallback)
+            } else {
+                hint
+            };
+        }
         let hint = state.key_hint(id, self.key);
         // These four remaps add a shortcut. Their fixed Ctrl+Alt chords
         // stay available if the extra shortcut is disabled or unreachable.
@@ -315,13 +342,19 @@ impl Row {
             }
         }
         if query.starts_with("session.")
-            && matches!(self.action, Action::Motion(motion) if motion.palette_binding().matches_search_id(query))
+            && self
+                .action
+                .navigation_binding()
+                .is_some_and(|action| action.matches_search_id(query))
         {
             return Some(9_000);
         }
         // Palette search terms are not slash commands.
         let aliases: &[&str] = match self.action {
             Action::Motion(TranscriptMotion::Latest) => &["last message"],
+            Action::Previous => &["previous user message"],
+            Action::Next => &["next user message"],
+            Action::LastPrompt => &["last prompt", "jump to last prompt"],
             Action::Transcript(TranscriptCommand::Summary) => &["session.compaction.toggle"],
             Action::Transcript(TranscriptCommand::CollapseGroup) => &["session.group.collapse"],
             Action::Native(Workers) => &["view subagents"],
@@ -422,12 +455,10 @@ impl Row {
         );
         if state.busy
             && !(tab_switch && state.tab_switch_ready())
+            && self.action.navigation_binding().is_none()
             && !matches!(
                 self.action,
-                Action::Motion(_)
-                    | Action::Next
-                    | Action::Previous
-                    | Action::Setting(_)
+                Action::Setting(_)
                     | Action::Debug(_)
                     | Action::Overview
                     | Action::Native(
@@ -452,12 +483,10 @@ impl Row {
             return Some("Wait for the active turn to finish.");
         }
         if state.worker_parent.is_some()
+            && self.action.navigation_binding().is_none()
             && !matches!(
                 self.action,
-                Action::Motion(_)
-                    | Action::Next
-                    | Action::Previous
-                    | Action::Setting(_)
+                Action::Setting(_)
                     | Action::Debug(_)
                     | Action::Unread
                     | Action::Reopen
@@ -1079,6 +1108,9 @@ impl AppState {
                 self.view.prompt_hint(false),
             ),
             (Action::Next, "Next prompt", self.view.prompt_hint(true)),
+            (Action::LastPrompt, "Jump to last user message", "Alt+End"),
+            (Action::PreviousMessage, "Previous message", "Alt+PgUp"),
+            (Action::NextMessage, "Next message", "Alt+PgDn"),
             (Action::Unread, "Next unread tab", "Alt+Shift+↓"),
             (Action::Reopen, "Reopen closed tab", "Ctrl+X U"),
             (
@@ -1497,6 +1529,10 @@ impl AppState {
             }
             Action::Motion(motion) => motion.apply(self),
             Action::Previous | Action::Next => self.adjacent_prompt(row.action == Action::Next),
+            Action::PreviousMessage | Action::NextMessage => {
+                self.adjacent_message(row.action == Action::NextMessage, false)
+            }
+            Action::LastPrompt => self.last_prompt(),
             Action::Unread => {
                 return self.tab_request(
                     TabAction::Cycle {

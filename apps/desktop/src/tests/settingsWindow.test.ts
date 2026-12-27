@@ -10,12 +10,12 @@ const preferences = displayPrefs({
   openTabs: [{ id: 'tab', sessionId: 'private' }], activeTabId: 'tab',
 });
 
-it('exports exactly the twenty-five presentation fields and accepts each valid full update and patch', () => {
+it('exports exactly the twenty-six presentation fields and accepts each valid full update and patch', () => {
   expect(Object.keys(preferences).sort()).toEqual([
     'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'reduceMotion', 'screenReader',
     'timelineShell', 'timelineEdits', 'timelineReasoning', 'timelineWorkers', 'timelineTools',
     'timelineNotices', 'timelineCommentary',
-    'timelineWidth', 'wrapCodeBlocks', 'wrapFileLines', 'foldUserMessages', 'scrollToBottomOnSubmit',
+    'timelineWidth', 'turnTokens', 'wrapCodeBlocks', 'wrapFileLines', 'foldUserMessages', 'scrollToBottomOnSubmit',
     'rememberTranscriptPosition', 'findPreviews', 'interfaceLayout', 'sidebarVisible', 'rememberChatPanels',
   ].sort());
   for (const [key, value] of Object.entries(preferences)) {
@@ -26,6 +26,10 @@ it('exports exactly the twenty-five presentation fields and accepts each valid f
   for (const tab of [null, 'layout', 'appearance', 'timeline']) expect(validDisplayUpdate({ tab, preferences })).toBe(true);
   for (const { id } of SETTINGS_TABS) expect(validSettingsWindowAction({ type: 'open', tab: id })).toBe(true);
   expect(validDisplayPatch({ rememberTranscriptPosition: true })).toBe(true);
+  for (const turnTokens of ['off', 'summary', 'detailed']) expect(validDisplayPatch({ turnTokens })).toBe(true);
+  const missing: Partial<typeof preferences> = { ...preferences };
+  delete missing.turnTokens;
+  expect(validDisplayUpdate({ preferences: missing, tab: 'timeline' })).toBe(false);
   expect(validDisplayPatch({ interfaceLayout: 'inbox', themePreset: 'warm', zoom: 120 })).toBe(true);
   expect(validDisplayPatch({ uiFont: 'serif', codeFont: 'sfmono', textRendering: 'system', timelineWidth: 'wide' })).toBe(true);
 });
@@ -33,6 +37,7 @@ it('exports exactly the twenty-five presentation fields and accepts each valid f
 it('rejects the whole input for unknown, inherited, corrupt, privileged, partial and mixed values', () => {
   for (const patch of [
     { rememberTranscriptPosition: 1 }, { rememberTranscriptPosition: { message: 'private' } },
+    { turnTokens: null }, { turnTokens: 'detailed ' }, { turnTokens: true }, { turnTokens: { tokens: 123 } },
     null, [], {}, { zoom: true }, { zoom: 0 }, { zoom: '110' }, { wrapCodeBlocks: 1 },
     { colorScheme: 'neutral' }, { screenReader: true }, { screenReader: 'enabled' }, { timelineWidth: null }, { themePreset: 'invalid' },
     { autoAcceptPermissions: true }, { zoom: 110, closeToTray: true }, { activeTabId: 'other' },

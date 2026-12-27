@@ -19,6 +19,7 @@
 // field, and a failing storage backend never breaks the app.
 
 import { COMPACT, timelineDetail, type TimelineDetail } from './timelineDetail';
+import type { TurnTokenMode } from './turnTokens';
 import type { ModelDto } from '../contract';
 import { normalizePresets, type ModelPreset } from './modelPresets';
 import { normalizeTextRendering, resolveTextRendering, type TextRendering } from './textRendering';
@@ -137,6 +138,7 @@ export interface UiPreferences extends TimelineDetail {
   findPreviews: boolean;
   /** Show a local summary of successful web tools after a turn finishes. */
   showSources: boolean;
+  turnTokens: TurnTokenMode;
   /** Dark (default), Light, or System (follows prefers-color-scheme live). */
   colorScheme: ColorSchemePref;
   /** Curated dark-scheme palette (T40): default / midnight / graphite / warm. Light uses Daylight. */
@@ -237,6 +239,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   rememberTranscriptPosition: false,
   findPreviews: false,
   showSources: false,
+  turnTokens: 'off',
   colorScheme: 'dark',
   themePreset: DEFAULT_THEME_PRESET,
   zoom: 100,
@@ -489,6 +492,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     rememberTranscriptPosition: raw.rememberTranscriptPosition === true,
     findPreviews: boolOr(raw.findPreviews, DEFAULT_PREFERENCES.findPreviews),
     showSources: raw.showSources === true,
+    turnTokens: raw.turnTokens === 'summary' || raw.turnTokens === 'detailed' ? raw.turnTokens : 'off',
     colorScheme: schemeOk ? (raw.colorScheme as ColorSchemePref) : DEFAULT_PREFERENCES.colorScheme,
     // T40: unknown/corrupt presets & packs fall back to Default; volume clamps to 0–100.
     themePreset: normalizeThemePreset(raw.themePreset),

@@ -414,7 +414,9 @@ import type { QuickOpenScope, TabScope } from './lib/quickOpen';
 import { FindBar } from './components/FindBar';
 import { McpPicker, type McpPickerAction } from './components/McpPicker';
 import { MessageNav } from './components/MessageNav';
-import { adjacentPrompt, promptRows, samePrompts, scrollToPrompt, type PromptCursor, type PromptRow } from './lib/messageNav';
+import {
+  adjacentPrompt, commandPrompts, promptRows, samePrompts, scrollToPrompt, type PromptCommands, type PromptCursor, type PromptRow,
+} from './lib/messageNav';
 import { leavePromptFocus, loadedLabel, loadedPromptLabel, moveFindFocus, moveTranscriptFocus, prepareLatestJump, promptFocus, transcriptShortcuts } from './lib/transcript';
 import { HomeView, type HomeProject } from './components/HomeView';
 import type { PickerSearch } from './lib/modelSetup';
@@ -1385,6 +1387,7 @@ interface AppState {
   // A revoked target remains a disabled row until this palette closes.
   paletteCompaction?: CompactionDisclosure | null;
   paletteTools?: ToolDisclosure | null;
+  palettePrompts?: PromptCommands | null;
   paletteShells?: ShellMove | null;
   /** Captured when the menu opens. Never redirect an old action to another chat. */
   chatWindowOrigin: ChatWindowTarget | null;
@@ -2931,6 +2934,15 @@ export function App() {
     if (promptOwnerChanged) {
       promptCursor.current = null;
       if (next.messageNavAnnouncement) next = { ...next, messageNavAnnouncement: null };
+    }
+    // Only changing the user prompts retires navigation. Assistant deltas
+    // may replace a turn object without changing the loaded requests.
+    if (!next.paletteOpen && next.palettePrompts !== undefined) {
+      next = { ...next, palettePrompts: undefined };
+    } else if (next.palettePrompts && (promptOwnerChanged || usageBlocked(next) ||
+        dockCoversWorkbench(next.workspaceDock) || previous.transcriptFrame !== next.transcriptFrame ||
+        !samePrompts(previous.board.turns, next.board.turns))) {
+      next = { ...next, palettePrompts: null };
     }
     if (pendingPromptFocus.current && (next.messageNavAnnouncement !== pendingPromptFocus.current.target ||
         !messageNavAvailable(next) || next.messageNavSession)) pendingPromptFocus.current = null;
@@ -13607,6 +13619,9 @@ export function App() {
       paletteCompaction: transcriptAvailable
         ? visibleCompaction(scrollerRef.current, cur.board.turns) : undefined,
       paletteTools: transcriptAvailable ? pinnedTools(scrollerRef.current, cur.board) : undefined,
+      palettePrompts: transcriptAvailable
+        ? commandPrompts(scrollerRef.current, cur.board.activeSessionId, promptCursor.current, cur.board.turns)
+        : undefined,
       paletteShells: shellTarget(cur),
       paletteReference: isTauri() && attachReferenceRef.current && primaryComposerAvailable(cur)
         ? { anchor: paletteReturnFocusRef.current, phase: 'menu' } : undefined,
@@ -16633,6 +16648,49 @@ export function App() {
         openForkPicker(anchor);
         return;
       }
+      case 'jump-message':
+      case 'previous-message':
+      case 'next-message':
+      case 'first-user-message':
+      case 'last-user-message': {
+        const offered = cur.palettePrompts;
+        if (!cur.paletteOpen || !offered || offered !== state.palettePrompts || cur.paletteMode !== state.paletteMode ||
+            usageBlocked(cur) || streamDocumentHidden() || getContextMenuRequest() ||
+            document.querySelector('[aria-modal="true"]:not(.palette-panel),dialog[open]')) return;
+        const position = id === 'previous-message' ? 'previous' : id === 'next-message' ? 'next'
+          : id === 'first-user-message' ? 'first' : 'last';
+        const relative = position === 'previous' || position === 'next';
+        const target = offered[position];
+        if (target === undefined || (relative && offered.moved)) return;
+        const current = (s: AppState) => {
+          if (s.preferences.activeTabId !== cur.preferences.activeTabId || s.composerOwner !== cur.composerOwner ||
+              !sameComposerOrigin(cur.board, s.board) || !samePrompts(cur.board.turns, s.board.turns)) return false;
+          const rows = commandPrompts(scrollerRef.current, s.board.activeSessionId, promptCursor.current, s.board.turns);
+          return rows && rows.scroller === offered.scroller && rows.sessionId === offered.sessionId &&
+            rows[position] === target && (!relative || rows.scrollTop === offered.scrollTop);
+        };
+        if (!current(cur)) {
+          update(s => s.palettePrompts === offered ? { ...s, palettePrompts: null } : s);
+          return;
+        }
+        const anchor = paletteReturnFocusRef.current;
+        flushSync(() => closePalette(false));
+        const after = ref.current;
+        if (!current(after) || !messageNavAvailable(after) || streamDocumentHidden() ||
+            getContextMenuRequest() || document.querySelector('[aria-modal="true"],dialog[open]')) return;
+        if (id === 'jump-message') {
+          openMessageNav(anchor);
+          return;
+        }
+        // The existing next-prompt shortcut takes one final step to the bottom.
+        navigatePrompt(offered.sessionId, target ?? 1, anchor);
+        deferShellFocus(anchor, () => {
+          if (ref.current.preferences.activeTabId !== cur.preferences.activeTabId) return;
+          const focus = anchor?.isConnected && !anchor.closest('[inert],[hidden]') ? anchor : offered.scroller;
+          focus.focus({ preventScroll: true });
+        });
+        return;
+      }
       case 'collapse-group': {
         const target = cur.paletteTools;
         if (!cur.paletteOpen || !target || target !== state.paletteTools || !cur.paletteTurns ||
@@ -16745,16 +16803,6 @@ export function App() {
         return;
       case 'manage-providers':
         openSettingsView('providers');
-        return;
-      case 'jump-message':
-        openMessageNav(paletteAnchor);
-        return;
-      case 'previous-message':
-      case 'next-message':
-        if (cur.board.activeSessionId) {
-          navigatePrompt(cur.board.activeSessionId, id === 'previous-message' ? -1 : 1, paletteAnchor);
-          restoreShellFocus(paletteAnchor);
-        }
         return;
       case 'find-in-session': {
         findReturnFocusRef.current = paletteAnchor;
@@ -18939,7 +18987,11 @@ export function App() {
   const handleScroll = useCallback(() => {
     const el = scrollerRef.current;
     if (!el) return;
-    const { paletteCompaction, paletteTools } = ref.current;
+    const { paletteCompaction, paletteTools, palettePrompts } = ref.current;
+    if (palettePrompts && !palettePrompts.moved && palettePrompts.scrollTop !== el.scrollTop) {
+      update(s => s.palettePrompts === palettePrompts
+        ? { ...s, palettePrompts: { ...palettePrompts, moved: true } } : s);
+    }
     if ((paletteCompaction && paletteCompaction.scrollTop !== el.scrollTop) ||
         (paletteTools && paletteTools.scrollTop !== el.scrollTop)) {
       update(retirePaletteDisclosures);
@@ -22631,7 +22683,14 @@ export function App() {
     shellMode: state.shellMode,
     promptModeBlocked: state.shellMode ? undefined : shellModeBlocked(state),
     hints: shortcuts,
-    canNavigateMessages: state.view === 'workbench' && !state.findOpen && turns.some((turn) => turn.request && !turn.steerPending),
+    canNavigateMessages: !!state.palettePrompts,
+    promptNavigation: {
+      blocked: state.palettePrompts === null ? 'Reopen commands for the current chat' : undefined,
+      previous: state.palettePrompts?.previous !== undefined,
+      next: state.palettePrompts?.next !== undefined,
+      latest: state.palettePrompts?.next === null,
+      moved: state.palettePrompts?.moved,
+    },
     hasSession: board.activeSessionId !== null,
     busy: board.busy,
     inspectorOpen: inspectorVisible(state.workspaceDock),
@@ -23392,9 +23451,15 @@ export function App() {
       actionsRef.current.handleWindowFocus();
     };
     const disarmPanelClose = () => { panelClosedAt.current = null; };
+    const retireTranscriptCommands = () => {
+      const { paletteCompaction, paletteTools, palettePrompts } = ref.current;
+      if (paletteCompaction || paletteTools || palettePrompts) {
+        update(s => retirePaletteDisclosures({ ...s, palettePrompts: s.palettePrompts ? null : s.palettePrompts }));
+      }
+    };
     const onBlur = () => {
       retireWorktreeDraft();
-      if (ref.current.paletteCompaction || ref.current.paletteTools) update(retirePaletteDisclosures);
+      retireTranscriptCommands();
       focusReturnTicket.current += 1;
       disarmPanelClose();
       windowFocusedRef.current = false;
@@ -23407,7 +23472,7 @@ export function App() {
     };
     const onVisibility = () => {
       const hidden = streamDocumentHidden();
-      if (hidden && (ref.current.paletteCompaction || ref.current.paletteTools)) update(retirePaletteDisclosures);
+      if (hidden) retireTranscriptCommands();
       if (hidden) retireWorktreeDraft();
       if (hidden) windowFocusedRef.current = false;
       deltaCoalescerRef.current?.setHidden(hidden);
@@ -24967,6 +25032,7 @@ export function App() {
                           disclosures={disclosureControls}
                           detail={transcriptDetail}
                           showSources={state.preferences.showSources}
+                          turnTokens={state.preferences.turnTokens}
                           revealPrompts={state.findOpen}
                           onPromptResize={handleScroll}
                           onQuote={handleAddQuote}

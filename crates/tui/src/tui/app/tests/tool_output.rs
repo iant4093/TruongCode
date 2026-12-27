@@ -59,6 +59,193 @@ async fn open(host: &mut Host) {
     host_key_plain(host, KeyCode::Char('o')).await;
 }
 
+async fn stopped_shell(host: &mut Host, output: &str) {
+    let at = opencode_core::now_millis();
+    for (role, part, ms) in [
+        (
+            Role::Assistant,
+            MessagePart::tool_call("stopped", "bash", json!({"command":"DO_NOT_REPLAY"})),
+            at,
+        ),
+        (
+            Role::Tool,
+            MessagePart::cancelled_tool_result("stopped", "bash", output),
+            at + 1550,
+        ),
+    ] {
+        host.runtime
+            .repository
+            .append_message(&Message::new(host.session_id, role, vec![part], ms))
+            .unwrap();
+    }
+    host.load_session(host.session_id).await;
+}
+
+#[tokio::test]
+async fn stopped_shell_keys_review_the_exact_saved_output_tail_without_replacing_the_inspector() {
+    use crate::tui::theme::Theme;
+    let provider = MockAnthropic::start().await;
+    let output = (1..=15)
+        .map(|i| format!("retained step {i:02} 界"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for code in [KeyCode::Char('o'), KeyCode::Char('t'), KeyCode::Enter] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        stopped_shell(&mut host, &output).await;
+        if code == KeyCode::Enter {
+            host.state.selected_tool = Some(0);
+        }
+        let initial = draw(&mut host);
+        assert!(initial.contains("bash · cancelled") && !initial.contains("retained step"));
+        let saved = host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap();
+        let modifiers = if code == KeyCode::Char('o') {
+            KeyModifiers::CONTROL
+        } else {
+            KeyModifiers::NONE
+        };
+        // The effect alone cannot authorize revealing the receipt.
+        host_key(&mut host, code, modifiers).await;
+        assert!(!host.state.tool_card(0).unwrap().expanded);
+        draw(&mut host);
+        host.handle_terminal_event(Event::Key(KeyEvent::new(code, modifiers)))
+            .await;
+        assert!(host.state.tool_card(0).unwrap().expanded);
+        let page = draw(&mut host);
+        for expected in [
+            "bash · cancelled",
+            "retained step 06 界",
+            "retained step 15 界",
+            "5 earlier output lines",
+            "Ctrl+X O inspect",
+        ] {
+            assert!(page.contains(expected), "{expected}: {page}");
+        }
+        for omitted in ["retained step 05", " · failed", "DO_NOT_REPLAY"] {
+            assert!(!page.contains(omitted), "{omitted}: {page}");
+        }
+        let theme = Theme::default();
+        let (lines, _) = render::transcript_lines(&host.state, 95, &theme);
+        let style = |text: &str| {
+            lines
+                .iter()
+                .flat_map(|l| &l.spans)
+                .find(|span| span.content.contains(text))
+                .unwrap()
+                .style
+                .fg
+        };
+        assert_eq!(style(" · cancelled"), Some(theme.warning));
+        assert_eq!(style("retained step 06"), Some(theme.text));
+        assert_eq!(host.state.tool_card(0).unwrap().output, output);
+        open(&mut host).await;
+        let full = draw(&mut host);
+        assert!(
+            full.contains("Tool output cancelled") && full.contains("retained step 01"),
+            "{full}"
+        );
+        assert_eq!(
+            host.runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap(),
+            saved
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn stopped_shell_disclosure_stays_closed_when_private_or_no_longer_reviewable() {
+    let provider = MockAnthropic::start().await;
+    for (case, body) in [
+        ("sensitive", "API_KEY=PRIVATE_STOPPED"),
+        ("configured", "tui-test-key"),
+        ("joined", "tui-test\n-key"),
+        ("control", "PRIVATE_STOPPED\u{202e}x"),
+        ("denied", "PRIVATE_STOPPED"),
+        ("epoch", "PRIVATE_STOPPED"),
+        ("owner", "PRIVATE_STOPPED"),
+        ("hidden", "PRIVATE_STOPPED"),
+        ("quiet", "PRIVATE_STOPPED"),
+        ("worker", "PRIVATE_STOPPED"),
+        ("resize", "PRIVATE_STOPPED"),
+        ("focus", "PRIVATE_STOPPED"),
+        ("stale", "PRIVATE_STOPPED"),
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        if case == "denied" {
+            fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n");
+        }
+        let mut host = test_host(&fixture).await;
+        stopped_shell(&mut host, body).await;
+        host.state.selected_tool = Some(0);
+        draw(&mut host);
+        match case {
+            "epoch" => host.state.transcript_epoch += 1,
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "hidden" => host.state.view.hide_tool_details = true,
+            "quiet" => {
+                host.state.mini_replay = Some(10);
+                host.state.mini_quiet = true;
+            }
+            "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(112, 24)).await;
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "stale" => {
+                let TranscriptEntry::Tool(card) = &mut host.state.transcript[0] else {
+                    panic!()
+                };
+                card.output = "PRIVATE_STOPPED_NEW".into();
+            }
+            _ => {}
+        }
+        for (code, mods) in [
+            (KeyCode::Char('o'), KeyModifiers::CONTROL),
+            (KeyCode::Char('t'), KeyModifiers::NONE),
+            (KeyCode::Enter, KeyModifiers::NONE),
+        ] {
+            if matches!(
+                case,
+                "sensitive" | "configured" | "joined" | "control" | "denied"
+            ) {
+                draw(&mut host);
+                assert!(host.state.can_inspect_output(), "{case} {code:?}");
+            }
+            host.handle_terminal_event(Event::Key(KeyEvent::new(code, mods)))
+                .await;
+            if case == "hidden" && code == KeyCode::Char('t') {
+                // With details disabled this key types normally. Remove the
+                // literal before exercising Enter on the selected tool.
+                assert_eq!(host.state.composer.text(), "t");
+                key(&mut host, KeyCode::Backspace).await;
+            }
+            assert!(host.active_job.is_none(), "{case} {code:?}");
+            assert!(
+                !host.state.tool_card(0).unwrap().expanded,
+                "{case} {code:?}"
+            );
+        }
+        let page = draw(&mut host);
+        assert!(
+            !page.contains("PRIVATE_STOPPED") && !page.contains("tui-test-key"),
+            "{case}: {page}"
+        );
+        assert!(host.state.composer.is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn typed_tool_cancellation_keeps_reviewed_scope_and_result_without_replaying_private_lines() {
     let provider = MockAnthropic::start().await;
@@ -637,6 +824,14 @@ fn capped_plain_rows_match_full_rendering_including_styles_and_hidden_counts() {
                     assert_eq!(
                         preview,
                         full[..shown],
+                        "width {width}, limit {limit}, {text:?}"
+                    );
+                    let (tail, earlier) =
+                        crate::tui::markdown::preview_text_tail(text, width, style, prefix, limit);
+                    assert_eq!(earlier, hidden, "width {width}, limit {limit}, {text:?}");
+                    assert_eq!(
+                        tail,
+                        full[earlier..],
                         "width {width}, limit {limit}, {text:?}"
                     );
                 }
@@ -1937,6 +2132,42 @@ mod pointer {
             assert!(!expanded(&host, 0), "{scenario}");
             assert!(host.state.overlay.is_none(), "{scenario}");
             assert!(host.state.composer.is_empty());
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stopped_shell_pointer_checks_the_same_receipt_and_clipped_inspector_link() {
+        let endpoint = MockAnthropic::start().await;
+        for safe in [true, false] {
+            let fixture = TuiFixture::new(&endpoint.base_url);
+            let mut host = test_host(&fixture).await;
+            let output = if safe {
+                (1..=15)
+                    .map(|i| format!("observed {i:02}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                "Authorization: HIDDEN_STOPPED".to_string()
+            };
+            stopped_shell(&mut host, &output).await;
+            let size = (112, 30);
+            let caret = paint(&mut host, size, "▸ ⊘ bash")[0];
+            click(&mut host, caret).await;
+            assert_eq!(expanded(&host, 0), safe);
+            if safe {
+                let hint = paint(&mut host, size, "Ctrl+X O inspect")[0];
+                assert!(paint(&mut host, size, "observed 01").is_empty());
+                click(&mut host, hint).await;
+                let page = draw(&mut host);
+                assert!(
+                    page.contains("Tool output cancelled") && page.contains("observed 01"),
+                    "{page}"
+                );
+            } else {
+                assert!(!draw(&mut host).contains("HIDDEN_STOPPED"));
+            }
         }
         assert!(endpoint.turn_requests().is_empty());
         endpoint.shutdown();

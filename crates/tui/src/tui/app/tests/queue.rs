@@ -2332,6 +2332,90 @@ mod pointer {
     }
 
     #[tokio::test]
+    async fn browsing_waiting_prompts_during_steering_preserves_the_exact_pending_slot() {
+        let (_fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
+        let original = ["first waiting", "selected private", "last waiting"];
+        for text in original {
+            queue_text(&mut host, text).await;
+        }
+        workspace_shortcut(&mut host, 'q').await;
+        host_key_plain(&mut host, KeyCode::Down).await;
+        review_steer(&mut host).await;
+        ctrl_key(&mut host, 'y').await;
+        let id = host.session_id;
+        let revision = host.state.followups.revision();
+        let slot = host.state.followups.reserved_row(id).unwrap();
+        assert_eq!(slot.0, 1);
+        let screen = display(&mut host, 116, 27);
+        assert!(
+            screen.contains("2 paused") && !screen.contains("selected private"),
+            "{screen}"
+        );
+        let p = point(&mut host, 3, "2 paused");
+        left(&mut host, Down(Left), p).await;
+        left(&mut host, Up(Left), p).await;
+        assert!(host.state.browsing_waiting() && host.state.awaiting_queue_frame());
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        let screen = display(&mut host, 116, 27);
+        for text in [
+            "2 paused",
+            "› 1  first waiting",
+            "2  last waiting",
+            "Read only while steering",
+        ] {
+            assert!(screen.contains(text), "{text} in {screen}");
+        }
+        for text in [
+            "selected private",
+            "remove",
+            "Restore",
+            "Review steer",
+            "Append",
+            "Shift+",
+        ] {
+            assert!(!screen.contains(text), "{text} in {screen}");
+        }
+        host_key_plain(&mut host, KeyCode::Down).await;
+        assert!(display(&mut host, 116, 27).contains("› 2  last waiting"));
+        for (key, modifiers) in [
+            (KeyCode::Enter, KeyModifiers::NONE),
+            (KeyCode::Delete, KeyModifiers::NONE),
+            (KeyCode::Delete, KeyModifiers::NONE),
+            (KeyCode::Up, KeyModifiers::SHIFT),
+            (KeyCode::Char('s'), KeyModifiers::CONTROL),
+            (KeyCode::Char('u'), KeyModifiers::CONTROL),
+            (KeyCode::Char('d'), KeyModifiers::CONTROL),
+        ] {
+            host.handle_terminal_event(Event::Key(KeyEvent::new(key, modifiers)))
+                .await;
+            assert!(display(&mut host, 116, 27).contains("› 2  last waiting"));
+            assert_eq!(waiting(&host), original);
+            assert_eq!(host.state.followups.reserved_row(id), Some(slot));
+            assert_eq!(host.state.followups.revision(), revision);
+            assert!(host.state.composer.is_empty());
+        }
+        host.handle_terminal_event(Event::Paste("first".into()))
+            .await;
+        let filtered = display(&mut host, 116, 27);
+        assert!(filtered.contains("first waiting") && !filtered.contains("last waiting"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(host.state.overlay.is_none());
+        workspace_shortcut(&mut host, 'q').await;
+        assert!(display(&mut host, 116, 27).contains("Read only while steering"));
+        release.send(()).unwrap();
+        next_turn(&mut host).await;
+        host.drain_events();
+        assert!(host.state.overlay.is_none());
+        assert_eq!(waiting(&host), ["first waiting", "last waiting"]);
+        assert!(!host.state.followups.running(id));
+        let requests = endpoint.turn_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].matches("selected private").count(), 1);
+        assert!(!requests[1].contains("first waiting") && !requests[1].contains("last waiting"));
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
     async fn pending_label_never_retargets_after_motion_resize_draft_or_delivery() {
         let (_fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
         pending_steers::direct(&mut host, "secret one").await;

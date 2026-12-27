@@ -56,7 +56,61 @@ impl SqliteRepository {
             return Ok(Vec::new());
         };
         let db = repo.lock()?;
-        let active = crate::archive::unarchived_filter(&db)?;
+        Self::candidate_rows(&db, workspace)
+    }
+
+    /// Read the same bounded picker rows when an empty result means success.
+    /// A database that cannot be verified is not an empty chat history.
+    pub fn verified_export_candidates(
+        path: &Path,
+        workspace: &str,
+    ) -> Result<Vec<SessionRecord>, StorageError> {
+        if workspace.trim().is_empty() {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        let Some((snapshot, mut db)) = crate::stats::snapshot::Snapshot::open(path)? else {
+            return Ok(Vec::new());
+        };
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        if super::approvals::readonly::entry(Path::new(&wal), false)?
+            .is_some_and(|(_, metadata)| metadata.len() > 0)
+        {
+            super::validate_wal_header(path)?;
+        }
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        let tx = db.transaction()?;
+        snapshot.verify(&tx)?;
+        super::validate_history(&tx)?;
+        if read_user_version(&tx)? != LATEST_SCHEMA_VERSION {
+            return Err(super::invalid_history());
+        }
+        let rows = Self::candidate_rows(&tx, workspace)?;
+        if rows.is_empty() {
+            // An oversized or malformed row excluded by the metadata limits
+            // must not turn an unreadable selection into a successful no-op.
+            let active = crate::archive::unarchived_filter(&tx)?;
+            let skipped: bool = tx.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM sessions s
+                    WHERE workspace_path=?1 AND parent_id IS NULL {active})"
+                ),
+                [workspace],
+                |row| row.get(0),
+            )?;
+            if skipped {
+                return Err(super::invalid_history());
+            }
+        }
+        snapshot.verify(&tx)?;
+        Ok(rows)
+    }
+
+    fn candidate_rows(
+        db: &Connection,
+        workspace: &str,
+    ) -> Result<Vec<SessionRecord>, StorageError> {
+        let active = crate::archive::unarchived_filter(db)?;
         let mut query = db.prepare(&format!(
             "SELECT id,parent_id,title,workspace_path,mode,model_id,created_at,updated_at
              FROM sessions s WHERE workspace_path=?1 AND parent_id IS NULL {active}
@@ -106,6 +160,79 @@ mod tests {
     fn create(repo: &SqliteRepository, name: &str) -> SessionRecord {
         repo.create_session(&NewSession::new("here", "model").with_title(name))
             .unwrap()
+    }
+
+    #[test]
+    fn verified_candidates_read_committed_wal_and_closed_files_without_creating_sidecars() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.db");
+        let read = || SqliteRepository::verified_export_candidates(&path, "here");
+        assert!(read().unwrap().is_empty());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        let repo = SqliteRepository::open(&path).unwrap();
+        repo.lock()
+            .unwrap()
+            .execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        assert!(read().unwrap().is_empty());
+        let row = create(&repo, "Current");
+        repo.lock()
+            .unwrap()
+            .execute_batch("BEGIN IMMEDIATE; DELETE FROM sessions")
+            .unwrap();
+        assert_eq!(read().unwrap().as_slice(), std::slice::from_ref(&row));
+        repo.lock().unwrap().execute_batch("ROLLBACK").unwrap();
+        drop(repo);
+
+        let before = fs::read(&path).unwrap();
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(read().unwrap(), [row]);
+        assert!(
+            SqliteRepository::verified_export_candidates(&path, "elsewhere")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn verified_candidates_do_not_count_unsupported_or_unreadable_history_as_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.db");
+        let read = || SqliteRepository::verified_export_candidates(&path, "here");
+        let wal = root.path().join("history.db-wal");
+        fs::write(&wal, b"PRIVATE").unwrap();
+        assert!(read().is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(&wal).unwrap(), b"PRIVATE");
+        fs::remove_file(&wal).unwrap();
+        let repo = SqliteRepository::open(&path).unwrap();
+        let oversized = create(&repo, &"z".repeat(4097));
+        assert!(SqliteRepository::export_candidates(&path, "here")
+            .unwrap()
+            .is_empty());
+        assert!(read().is_err());
+        repo.set_session_archived(oversized.id, true).unwrap();
+        assert!(read().unwrap().is_empty());
+        let visible = create(&repo, "current");
+        assert_eq!(read().unwrap(), [visible]);
+        repo.lock()
+            .unwrap()
+            .pragma_update(None, "user_version", LATEST_SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(repo);
+        let before = fs::read(&path).unwrap();
+        assert!(read().is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+
+        let other = root.path().join("other.db");
+        let db = Connection::open(&other).unwrap();
+        db.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)
+            .unwrap();
+        drop(db);
+        assert!(SqliteRepository::verified_export_candidates(&other, "here").is_err());
     }
 
     #[test]

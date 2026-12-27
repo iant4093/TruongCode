@@ -58,6 +58,8 @@ export type PaletteCommandId =
   | 'jump-message'
   | 'previous-message'
   | 'next-message'
+  | 'first-user-message'
+  | 'last-user-message'
   | 'open-project'
   | 'settings'
   | 'settings-window'
@@ -165,6 +167,7 @@ export interface PaletteCommandInput {
   /** True when the workspace has an active session to act on. */
   hasSession: boolean;
   canNavigateMessages?: boolean;
+  promptNavigation?: { blocked?: string; previous: boolean; next: boolean; latest: boolean; moved?: boolean };
   canGoBack?: boolean;
   modelPresets?: readonly ModelPresetChoice[];
   canGoForward?: boolean;
@@ -237,6 +240,11 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   const { hints, hasSession, busy, inspectorOpen, canPrevious, canNext, canUnseen, canCycleVariant } =
     input;
   const noSession = hasSession ? undefined : 'No active session';
+  const messages = noSession ?? input.promptNavigation?.blocked ??
+    (input.canNavigateMessages === false ? 'No visible user messages' : undefined);
+  const relative = messages ?? (input.promptNavigation?.moved ? 'Reopen commands after scrolling' : undefined);
+  const previousPrompt = relative ?? (input.promptNavigation?.previous === false ? 'No earlier user message' : undefined);
+  const nextPrompt = relative ?? (input.promptNavigation?.next === false ? 'Already at the latest message' : undefined);
   const primaryOnly = noSession ?? (input.worker ? 'Open a primary chat' : undefined);
   const busyReason = busy ? 'Unavailable while a turn is running' : undefined;
   const undoTurnBlocked = primaryOnly ?? busyReason ?? input.turnHistory?.undoBlocked;
@@ -331,26 +339,42 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       description: 'Choose a user prompt',
       keywords: ['message', 'prompt'],
       shortcut: hints.jumpMessage,
-      disabled: !hasSession || input.canNavigateMessages === false,
-      disabledReason: noSession ?? (input.canNavigateMessages === false ? 'No visible user messages' : undefined),
+      disabled: !!messages,
+      disabledReason: messages,
     },
     {
       id: 'previous-message',
       label: 'Previous message',
       description: 'Go to the previous user prompt',
-      keywords: ['message', 'prompt'],
+      keywords: ['message', 'prompt', 'previous prompt', 'previous user message'],
       shortcut: hints.previousMessage,
-      disabled: !hasSession || input.canNavigateMessages === false,
-      disabledReason: noSession ?? (input.canNavigateMessages === false ? 'No visible user messages' : undefined),
+      disabled: !!previousPrompt,
+      disabledReason: previousPrompt,
     },
     {
       id: 'next-message',
       label: 'Next message',
-      description: 'Go to the next user prompt',
-      keywords: ['message', 'prompt'],
+      description: input.promptNavigation?.latest ? 'Return to the latest message' : 'Go to the next user prompt',
+      keywords: ['message', 'prompt', 'next prompt', 'next user message'],
       shortcut: hints.nextMessage,
-      disabled: !hasSession || input.canNavigateMessages === false,
-      disabledReason: noSession ?? (input.canNavigateMessages === false ? 'No visible user messages' : undefined),
+      disabled: !!nextPrompt,
+      disabledReason: nextPrompt,
+    },
+    {
+      id: 'first-user-message',
+      label: 'Jump to first user message',
+      description: 'Go to the first prompt loaded in this chat',
+      keywords: ['first user prompt', 'jump to first prompt'],
+      disabled: !!messages,
+      disabledReason: messages,
+    },
+    {
+      id: 'last-user-message',
+      label: 'Jump to last user message',
+      description: 'Go to the last prompt loaded in this chat',
+      keywords: ['last user prompt', 'jump to last prompt'],
+      disabled: !!messages,
+      disabledReason: messages,
     },
     {
       id: 'open-project',
@@ -834,6 +858,11 @@ export function filterPaletteCommands(
 ): PaletteCommand[] {
   const needle = query.trim().toLowerCase();
   if (needle.length === 0) return [...commands];
+  // Exact action names should not crowd everyday searches for “session”.
+  const prompt = needle === 'session.messages_last_user' ? 'last-user-message'
+    : needle === 'session.message.user.previous' ? 'previous-message'
+    : needle === 'session.message.user.next' ? 'next-message' : undefined;
+  if (prompt) return commands.filter(command => command.id === prompt);
   return commands.filter((command) => commandHaystack(command).includes(needle));
 }
 

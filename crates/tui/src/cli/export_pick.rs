@@ -26,6 +26,20 @@ const UNAVAILABLE: &str = "Cannot open the local session list. Nothing exported.
 const STALE: &str = "The selected chat or workspace changed. Run export --pick again.";
 const LIMIT: usize = 96;
 
+/// A script needs an actual export. Only the implicit console picker may
+/// finish successfully without producing a payload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Required,
+    BareConsole,
+}
+
+pub(super) enum Choice {
+    Empty,
+    Cancelled,
+    Selected(SqliteRepository, SessionRecord),
+}
+
 fn checked_title<'a>(title: &'a str, check: &TaskTextCheck) -> &'a str {
     if !safe(title, check) {
         return HIDDEN;
@@ -58,28 +72,41 @@ struct Candidates {
 }
 
 impl Candidates {
-    fn read(paths: &ConfigPaths, workspace: &str, empty: &str) -> Result<Self, CliError> {
+    fn read(paths: &ConfigPaths, workspace: &str, mode: Mode) -> Result<Option<Self>, CliError> {
         let unavailable = || CliError::Message(UNAVAILABLE.into());
         let data = super::session::history_directory(paths)?;
-        if !data.try_exists().map_err(|_| unavailable())? {
-            return Err(CliError::Message(empty.into()));
-        }
-        let directory =
-            crate::worktrees::WorkspaceDirectory::open(&data).map_err(|_| unavailable())?;
+        // try_exists follows links. The console must still check the
+        // ancestors of an apparently absent database for dangling links.
+        let directory = if data.try_exists().map_err(|_| unavailable())? {
+            Some(crate::worktrees::WorkspaceDirectory::open(&data).map_err(|_| unavailable())?)
+        } else if mode == Mode::Required {
+            return Ok(None);
+        } else {
+            None
+        };
         let path = data.join(runtime::DB_FILENAME);
-        let rows =
-            SqliteRepository::export_candidates(&path, workspace).map_err(|_| unavailable())?;
+        let rows = match mode {
+            Mode::Required => SqliteRepository::export_candidates(&path, workspace),
+            Mode::BareConsole => SqliteRepository::verified_export_candidates(&path, workspace),
+        }
+        .map_err(|_| unavailable())?;
+        let Some(directory) = directory else {
+            if !rows.is_empty() || data.try_exists().map_err(|_| unavailable())? {
+                return Err(unavailable());
+            }
+            return Ok(None);
+        };
         if !directory.is_current() {
             return Err(unavailable());
         }
         if rows.is_empty() {
-            return Err(CliError::Message(empty.into()));
+            return Ok(None);
         }
-        Ok(Self {
+        Ok(Some(Self {
             directory,
             path,
             rows,
-        })
+        }))
     }
 
     fn reviewed(&self, workspace: &str, selected: &SessionRecord) -> Option<SqliteRepository> {
@@ -97,7 +124,8 @@ pub(super) fn latest(
     workspace: &str,
 ) -> Result<(SqliteRepository, SessionRecord), CliError> {
     const EMPTY: &str = "no sessions in this workspace available for export. Pass a session ID or start an active chat.";
-    let choices = Candidates::read(paths, workspace, EMPTY)?;
+    let choices = Candidates::read(paths, workspace, Mode::Required)?
+        .ok_or_else(|| CliError::Message(EMPTY.into()))?;
     let changed = || CliError::Message("The chat or workspace changed. Run export again.".into());
     let selected = choices.rows.first().ok_or_else(changed)?;
     if runtime::current_workspace_root()? != paths.workspace_root {
@@ -115,7 +143,8 @@ pub(super) fn choose(
     paths: &ConfigPaths,
     workspace: &str,
     args: &ExportArgs,
-) -> Result<Option<(SqliteRepository, SessionRecord)>, CliError> {
+    mode: Mode,
+) -> Result<Choice, CliError> {
     if args.session.is_some() || args.session_flag.is_some() {
         return Err(CliError::Message("Use --pick without a session ID.".into()));
     }
@@ -126,11 +155,9 @@ pub(super) fn choose(
         ));
     }
 
-    let choices = Candidates::read(
-        paths,
-        workspace,
-        "No active chats available to export in this workspace.",
-    )?;
+    let Some(choices) = Candidates::read(paths, workspace, mode)? else {
+        return Ok(Choice::Empty);
+    };
     let check = runtime::reference_text_check(paths)
         .ok_or_else(|| CliError::Message(UNAVAILABLE.into()))?;
     let mut picker = Picker::new(&choices.rows, check, args.sanitize, args.output.is_some());
@@ -140,7 +167,7 @@ pub(super) fn choose(
             CliError::Message("The export picker could not continue. Nothing exported.".into())
         })?
     else {
-        return Ok(None);
+        return Ok(Choice::Cancelled);
     };
 
     let changed = || CliError::Message(STALE.into());
@@ -161,7 +188,7 @@ pub(super) fn choose(
         ));
     }
     let reviewed = choices.reviewed(workspace, selected).ok_or_else(changed)?;
-    Ok(Some((reviewed, selected.clone())))
+    Ok(Choice::Selected(reviewed, selected.clone()))
 }
 
 struct Picker<'a> {
@@ -446,14 +473,18 @@ mod tests {
         let db = SqliteRepository::open(&path).unwrap();
         let selected = db.create_session(&NewSession::new("here", "test")).unwrap();
         drop(db);
-        let choices = Candidates::read(&paths, "here", "empty").unwrap();
+        let choices = Candidates::read(&paths, "here", Mode::Required)
+            .unwrap()
+            .unwrap();
         assert_eq!(choices.rows.as_slice(), std::slice::from_ref(&selected));
         let old = root.path().join("old");
         std::fs::rename(&paths.data_dir, &old).unwrap();
         std::fs::create_dir(&paths.data_dir).unwrap();
         std::fs::copy(old.join(runtime::DB_FILENAME), &path).unwrap();
         assert!(choices.reviewed("here", &selected).is_none());
-        let current = Candidates::read(&paths, "here", "empty").unwrap();
+        let current = Candidates::read(&paths, "here", Mode::Required)
+            .unwrap()
+            .unwrap();
         assert!(current.reviewed("here", &selected).is_some());
     }
 

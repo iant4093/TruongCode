@@ -5,6 +5,7 @@ use opencode_core::normalize_path;
 use opencode_storage::fork_origin::{read_session_lineage, ForkBoundary};
 use opencode_storage::repository::{SessionRecord, SqliteRepository};
 use serde_json::json;
+use std::io::IsTerminal;
 use uuid::Uuid;
 
 use crate::worktrees::WorkspaceDirectory;
@@ -20,6 +21,9 @@ use super::{
 enum ListFormat {
     Table,
     Json,
+    /// OpenCode JSON summaries with local UUIDs and no project ID. Unavailable with --search.
+    #[value(name = "opencode")]
+    OpenCode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
@@ -46,6 +50,11 @@ pub struct SessionArgs {
 }
 
 impl SessionArgs {
+    pub(super) fn incompatible_search_format(&self) -> bool {
+        matches!(&self.operation, Operation::List(args)
+            if args.format == Some(ListFormat::OpenCode) && args.options.search.is_some())
+    }
+
     pub(super) fn explicit_log_only(&self) -> bool {
         matches!(
             self.operation,
@@ -154,7 +163,33 @@ pub(super) fn existing_repository(
         .map_err(|_| history_unavailable())
 }
 
-pub(super) async fn command(args: SessionArgs) -> Result<i32, CliError> {
+// Local history has no OpenCode project ID. An empty title is the storage
+// sentinel for an unnamed session. Keep the other fields verbatim.
+pub(super) fn opencode_summaries(rows: &[SessionRecord]) -> Result<String, serde_json::Error> {
+    #[derive(serde::Serialize)]
+    struct Summary<'a> {
+        id: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<&'a str>,
+        updated: i64,
+        created: i64,
+        directory: &'a str,
+    }
+
+    let summaries: Vec<_> = rows
+        .iter()
+        .map(|row| Summary {
+            id: row.id,
+            title: (!row.title.is_empty()).then_some(row.title.as_str()),
+            updated: row.updated_at,
+            created: row.created_at,
+            directory: &row.workspace_path,
+        })
+        .collect();
+    serde_json::to_string_pretty(&summaries)
+}
+
+pub(super) async fn command(args: SessionArgs, explicit_log: bool) -> Result<i32, CliError> {
     let (id, yes, json) = match args.operation {
         Operation::New(args) => return create::command(args),
         Operation::Rename { id, title, json } => return rename_command(id, &title, json),
@@ -165,7 +200,9 @@ pub(super) async fn command(args: SessionArgs) -> Result<i32, CliError> {
                 .max_count
                 .or(options.limit)
                 .or_else(|| options.search.is_none().then_some(100));
-            let inventory = if args.max_count.is_some() {
+            let inventory = if args.format == Some(ListFormat::OpenCode) {
+                SessionInventory::OpenCode
+            } else if args.max_count.is_some() {
                 SessionInventory::CountedWorkspace
             } else {
                 SessionInventory::Workspace
@@ -174,6 +211,7 @@ pub(super) async fn command(args: SessionArgs) -> Result<i32, CliError> {
         }
         Operation::Lineage { id, json } => return lineage_command(id, json),
         Operation::Export(mut export) => {
+            let mut mode = super::export_pick::Mode::Required;
             if !args.wizard_reviewed
                 && !export.json
                 && !export.include_recordings
@@ -181,9 +219,17 @@ pub(super) async fn command(args: SessionArgs) -> Result<i32, CliError> {
                 && export.session_flag.is_none()
                 && super::export_pick::interactive()
             {
+                if !explicit_log
+                    && !export.pick
+                    && !export.sanitize
+                    && export.output.is_none()
+                    && std::io::stdout().is_terminal()
+                {
+                    mode = super::export_pick::Mode::BareConsole;
+                }
                 export.pick = true;
             }
-            return export_command(export).await;
+            return export_command(export, mode).await;
         }
         Operation::Import(args) => return import_command(args).await,
         Operation::Archive(args) => return archive_command(args, true),

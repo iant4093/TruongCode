@@ -95,6 +95,7 @@ pub(super) mod tab_strip;
 mod timeline;
 mod todos;
 mod tool_output;
+mod turn_tokens;
 mod update;
 mod usage;
 mod workers;
@@ -104,6 +105,7 @@ mod workspace_pointer;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_TOOL_OUTPUT_LINES: usize = 40;
+const STOPPED_SHELL_LINES: usize = 10;
 const MAX_COMPACTION_LINES: usize = 16;
 
 /// Render one complete frame of the TUI.
@@ -145,6 +147,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    state.retire_changed_queue();
     draw_active_screen(frame, state);
     // A covering modal or a different screen also consumes this frame.
     state.collapsed_activity = None;
@@ -1582,7 +1585,11 @@ fn render_status(
     // Only the visible label is clickable, never its separating spaces.
     let used = right.iter().map(Span::width).sum::<usize>();
     let room = usize::from(area.width).saturating_sub(used + 2);
-    let away = interactive && viewport.is_some_and(|v| v.offset > 0) && state.offers_latest();
+    // A jump to a message near the tail can align it with the top by
+    // adding rows below it, even when no transcript lines remain offscreen.
+    let away = interactive
+        && viewport.is_some_and(|v| v.offset > 0 || v.padding > 0)
+        && state.offers_latest();
     let mouse = away && state.view.mouse_capture;
     let choices = [
         (
@@ -2536,6 +2543,7 @@ fn transcript_layout(
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut card_ranges: Vec<(usize, usize)> = Vec::new();
     let total_entries = state.transcript.len();
+    let turns = super::usage::turns::by_reply(state);
     let quiet = state.quiet_mini();
     let hidden = quiet.then(|| super::mini::quiet::hidden(state, 0, total_entries));
     let mut index = 0;
@@ -2913,6 +2921,9 @@ fn transcript_layout(
                     out.push(muted);
                 }
             }
+        }
+        if let Some(turn) = turns.get(&entry_index) {
+            turn_tokens::append(&mut out, turn, state, width, theme);
         }
     }
     (out, card_ranges)
@@ -3302,21 +3313,38 @@ fn render_tool_card(
     }
     let mut inspect = None;
     if !card.output.is_empty() {
-        let output_style = if card.status == ToolStatus::Cancelled {
+        // Only the typed header says the shell stopped. Retained command
+        // output, including any notice-like text, is ordinary inert data.
+        let stopped = card.stopped_shell();
+        let output_style = if stopped {
+            Style::new().fg(theme.text)
+        } else if card.status == ToolStatus::Cancelled {
             Style::new().fg(theme.warning)
         } else if card.is_error {
             Style::new().fg(theme.error)
         } else {
             Style::new().fg(theme.text)
         };
-        let (mut lines, hidden) = markdown::preview_text_block(
-            &card.output,
-            width,
-            output_style,
-            &[Span::raw("    ")],
-            MAX_TOOL_OUTPUT_LINES,
-        );
+        let prefix = [Span::raw("    ")];
+        let (mut lines, hidden) = if stopped {
+            markdown::preview_text_tail(
+                &card.output,
+                width,
+                output_style,
+                &prefix,
+                STOPPED_SHELL_LINES,
+            )
+        } else {
+            markdown::preview_text_block(
+                &card.output,
+                width,
+                output_style,
+                &prefix,
+                MAX_TOOL_OUTPUT_LINES,
+            )
+        };
         if hidden > 0 {
+            let direction = if stopped { "earlier" } else { "more" };
             lines.push(Line::from(Span::styled(
                 if state.tab_idle()
                     && !state.quiet_mini()
@@ -3330,7 +3358,9 @@ fn render_tool_card(
                     let prefix = if width < 65 {
                         format!("  {more} ")
                     } else {
-                        format!("    {more} {hidden} more output lines (view capped){separator}")
+                        format!(
+                            "    {more} {hidden} {direction} output lines (view capped){separator}"
+                        )
                     };
                     inspect = Some(OutputHint {
                         line: out.len() + lines.len(),
@@ -3338,12 +3368,12 @@ fn render_tool_card(
                         width: Span::raw(shortcut.as_str()).width(),
                     });
                     if width < 65 {
-                        format!("{prefix}{shortcut}{separator}{hidden} more output lines")
+                        format!("{prefix}{shortcut}{separator}{hidden} {direction} output lines")
                     } else {
                         format!("{prefix}{shortcut}")
                     }
                 } else {
-                    format!("    {more} {hidden} more output lines (view capped)")
+                    format!("    {more} {hidden} {direction} output lines (view capped)")
                 },
                 Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
             )));
@@ -3418,7 +3448,10 @@ fn composer_height(state: &AppState, width: u16) -> u16 {
             .len()
             .div_ceil(file_columns(inner))
     };
-    let queued_rows = state.queued().map_or(0, |queue| queue.len().min(2))
+    let delivery = state
+        .session_id
+        .is_some_and(|s| state.followups.delivery_pending(s));
+    let queued_rows = state.waiting_count().min(if delivery { 1 } else { 2 })
         + usize::from(state.steer_label().is_some());
     u16::try_from(visible + 2 + file_rows + queued_rows).unwrap_or(u16::MAX)
 }
@@ -3611,7 +3644,42 @@ fn render_composer(
             inner.height -= 1;
         }
     }
-    if let (Some(queue), Some(session)) = (state.queued(), state.session_id) {
+    if state
+        .session_id
+        .is_some_and(|s| state.followups.delivery_pending(s))
+    {
+        // Keep the reserved prompt private until it is delivered or
+        // withdrawn. A separate count leads only to read-only browsing.
+        let waiting = state.waiting_count();
+        let count = format!("{waiting} paused");
+        if waiting > 0 && inner.height > 1 && count.len() <= usize::from(inner.width) {
+            let mut style = Style::new().fg(theme.accent_soft);
+            if let Some(hits) = labels.as_deref_mut() {
+                hits[super::queue::WAITING_LABEL] =
+                    Some(Rect::new(inner.x, inner.y, count.len() as u16, 1));
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            let hint = if state.steer_label().is_some() {
+                let key = state.key_hint("session.queued_prompts", "Ctrl+X Q");
+                if key.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {key} review")
+                }
+            } else {
+                " · waiting for delivery".to_owned()
+            };
+            frame.render_widget(
+                Line::from(vec![
+                    Span::styled(count, style),
+                    Span::styled(hint, theme.muted_style()),
+                ]),
+                Rect::new(inner.x, inner.y, inner.width, 1),
+            );
+            inner.height -= 1;
+            inner.y += 1;
+        }
+    } else if let (Some(queue), Some(session)) = (state.queued(), state.session_id) {
         let status = if state.followups.running(session) {
             "queued"
         } else {
@@ -4443,6 +4511,10 @@ fn footer_with_hint(
             };
             if menu.filter_rejected {
                 add_key_hint(&mut spans, "Backspace", "previous filter", theme);
+                add_key_hint(&mut spans, "Esc", "close", theme);
+            } else if menu.read_only() {
+                add_key_hint(&mut spans, "↑↓", "choose", theme);
+                add_key_hint(&mut spans, "PgUp/Dn", "read", theme);
                 add_key_hint(&mut spans, "Esc", "close", theme);
             } else if menu.deleting {
                 add_key_hint(&mut spans, &remove, "confirm removal", theme);
@@ -7371,7 +7443,7 @@ fn render_queue(
     let Some(queue) = state.queued() else { return };
     let (rect, rows, preview) = queue_geometry(area, menu.matches.len());
     let block = modal_block(
-        format!("Queued prompts · {} paused", queue.len()),
+        format!("Queued prompts · {} paused", state.waiting_count()),
         theme.accent,
         theme,
     );
@@ -7415,7 +7487,7 @@ fn render_queue(
             .take(width + 1)
             .map(|ch| if ch.is_control() { ' ' } else { ch })
             .collect();
-        let row = format!("{marker} {}  {short}", index + 1);
+        let row = format!("{marker} {}  {short}", menu.ordinal(index));
         lines.push(Line::styled(truncate_display(&row, width), style));
     }
     let undo = state.key_hint("queued_prompt.undo", "Ctrl+U");
@@ -7424,6 +7496,8 @@ fn render_queue(
         ("Use a single line of up to 256 characters.", theme.warning)
     } else if menu.click_wait && (rect.width < 38 || rect.height < 7 || preview == 0) {
         ("Enlarge to review · Esc back", theme.warning)
+    } else if menu.read_only() {
+        ("Read only while steering · Esc back", theme.secondary)
     } else if menu.deleting && (rect.width < 38 || rect.height < 7) {
         ("Enlarge to confirm removal", theme.warning)
     } else if menu.deleting {
@@ -7477,12 +7551,12 @@ fn render_queue(
             let title = if count > preview {
                 format!(
                     "Prompt {} · {}–{} of {count} lines · PgUp / PgDn",
-                    index + 1,
+                    menu.ordinal(index),
                     top + 1,
                     top + preview
                 )
             } else {
-                format!("Prompt {}", index + 1)
+                format!("Prompt {}", menu.ordinal(index))
             };
             lines.push(Line::styled(title, theme.muted_style()));
             lines.extend(detail.into_iter().skip(top).take(preview));

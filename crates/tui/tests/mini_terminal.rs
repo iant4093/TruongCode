@@ -128,6 +128,8 @@ mod table_gap;
 mod tool_replay;
 #[path = "mini_terminal/ttfd.rs"]
 mod ttfd;
+#[path = "mini_terminal/turn_tokens.rs"]
+mod turn_tokens;
 #[path = "mini_terminal/typing.rs"]
 mod typing;
 #[path = "mini_terminal/usage.rs"]
@@ -11037,6 +11039,177 @@ fn terminal_recording_export_picker_only_publishes_confirmed_bytes_to_a_new_file
             }
         }
     }
+}
+
+#[test]
+fn terminal_session_export_bare_empty_reports_only_to_the_console_and_preserves_scripts() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let command = |args: &[&str]| export_command(root.path(), &paths.workspace_root, args);
+    let mut term = Pty::attach_with_size(command(&["session", "export"]), false, geometry(20, 90));
+    wait_for_export_exit(&mut term, 0);
+    let notice = "No sessions found\nDone\n";
+    assert_eq!(
+        String::from_utf8_lossy(&term.bytes).replace("\r\n", "\n"),
+        notice
+    );
+
+    // Split the terminals to check stdout independently while preserving
+    // is_terminal() on every stream. The first command proves capture works.
+    let mut out = Pty::attach(command(&["--version"]), false);
+    wait_for_export_exit(&mut out, 0);
+    assert!(!out.bytes.is_empty());
+    out.bytes.clear();
+    term.bytes.clear();
+    term.child = command(&["session", "export"])
+        .stdin(term.slave.try_clone().unwrap())
+        .stderr(term.slave.try_clone().unwrap())
+        .stdout(out.slave.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    wait_for_export_exit(&mut term, 0);
+    while out.pump() {}
+    assert!(out.bytes.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&term.bytes).replace("\r\n", "\n"),
+        notice
+    );
+
+    for args in [
+        &["export"][..],
+        &["export", "--pick"],
+        &["session", "export", "--pick"],
+        &["session", "export", "--sanitize"],
+        &["session", "export", "--json"],
+        &["session", "export", "--log-level=none"],
+        &["session", "export", "-o", "nothing.json"],
+        &["session", "export", "00000000-0000-0000-0000-000000000001"],
+    ] {
+        let mut explicit = Pty::attach(command(args), false);
+        wait_for_export_exit(&mut explicit, 1);
+        let text = String::from_utf8_lossy(&explicit.bytes);
+        assert!(
+            text.contains("error:") && !text.contains("Done") && !text.contains(ENTER),
+            "{args:?}: {text}"
+        );
+    }
+    let mut piped = Pty::attach_input(
+        command(&["session", "export"]),
+        false,
+        geometry(20, 90),
+        true,
+    );
+    wait_for_export_exit(&mut piped, 1);
+    assert!(!String::from_utf8_lossy(&piped.bytes).contains("Done"));
+    assert!(!paths.workspace_root.join("nothing.json").exists());
+    for name in ["config", "data", "state"] {
+        assert!(!root.path().join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn terminal_session_export_bare_empty_verifies_scope_history_and_sidecars() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let path = database_path(&paths);
+    let bare = || {
+        Pty::attach(
+            export_command(root.path(), &paths.workspace_root, &["session", "export"]),
+            false,
+        )
+    };
+    let db = SqliteRepository::open(&path).unwrap();
+    let workspace = normalize_path(&paths.workspace_root);
+    let archived = db
+        .create_session(&NewSession::new(&workspace, "test").with_title("PRIVATE_ARCHIVED"))
+        .unwrap();
+    db.set_session_archived(archived.id, true).unwrap();
+    db.create_session(&NewSession::new(&workspace, "test").with_parent_id(archived.id))
+        .unwrap();
+    db.create_session(&NewSession::new("elsewhere", "test").with_title("PRIVATE_FOREIGN"))
+        .unwrap();
+    drop(db);
+    let before = fs::read(&path).unwrap();
+    let mut empty = bare();
+    wait_for_export_exit(&mut empty, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&empty.bytes).replace("\r\n", "\n"),
+        "No sessions found\nDone\n"
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::read_dir(&paths.data_dir).unwrap().count(), 1);
+
+    let check_unavailable = || {
+        let mut term = bare();
+        wait_for_export_exit(&mut term, 1);
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(
+            text.contains("Cannot open the local session list"),
+            "{text}"
+        );
+        for hidden in ["PRIVATE_", "No sessions found", "Done", ENTER, KEY] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+    };
+    let db = SqliteRepository::open(&path).unwrap();
+    db.create_session(&NewSession::new(&workspace, "test").with_title("PRIVATE_".repeat(550)))
+        .unwrap();
+    drop(db);
+    check_unavailable();
+    fs::write(&path, b"PRIVATE_UNREADABLE").unwrap();
+    check_unavailable();
+    assert_eq!(fs::read(&path).unwrap(), b"PRIVATE_UNREADABLE");
+    let link_target = root.path().join("other");
+    fs::rename(&path, &link_target).unwrap();
+    std::os::unix::fs::symlink(&link_target, &path).unwrap();
+    check_unavailable();
+    assert_eq!(fs::read(&link_target).unwrap(), b"PRIVATE_UNREADABLE");
+    fs::remove_file(&path).unwrap();
+    let sidecar = path.with_extension("db-wal");
+    fs::write(&sidecar, b"PRIVATE_MISSING_DB").unwrap();
+    check_unavailable();
+    assert_eq!(fs::read(&sidecar).unwrap(), b"PRIVATE_MISSING_DB");
+    fs::rename(&paths.data_dir, root.path().join("detached-profile")).unwrap();
+    let missing_root = root.path().join("not-present");
+    std::os::unix::fs::symlink(&missing_root, &paths.data_dir).unwrap();
+    check_unavailable();
+    assert!(!missing_root.exists());
+    assert!(!path.exists() && !root.path().join("state").exists());
+}
+
+#[test]
+fn terminal_session_export_bare_console_still_selects_live_history() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let session = db
+        .create_session(
+            &NewSession::new(normalize_path(&paths.workspace_root), "test")
+                .with_title("A valid chat"),
+        )
+        .unwrap();
+    db.append_message(&Message::text(
+        session.id,
+        Role::User,
+        "CHOSEN_MESSAGE",
+        session.created_at,
+    ))
+    .unwrap();
+    let mut term = Pty::attach(
+        export_command(root.path(), &paths.workspace_root, &["session", "export"]),
+        false,
+    );
+    term.wait("Enter Export");
+    term.wait("\x1b[?25h");
+    term.send(b"\r");
+    wait_for_export_exit(&mut term, 0);
+    let shown = Pty::primary(&term.bytes);
+    assert!(
+        shown.contains("CHOSEN_MESSAGE") && shown.contains(&session.id.to_string()),
+        "{shown}"
+    );
+    assert!(!shown.contains("No sessions found"));
+    assert!(!root.path().join("state").exists());
 }
 
 #[test]

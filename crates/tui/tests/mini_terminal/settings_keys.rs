@@ -314,6 +314,130 @@ fn stash_bindings_follow_custom_and_disabled_keys_in_both_layouts() {
 }
 
 #[test]
+fn message_action_id_jumps_to_the_last_question_and_adjacent_answers_in_both_layouts() {
+    fn jump(term: &mut Pty, screen: &mut WorkbenchScreen, keyword: &str, title: &str) {
+        term.send(format!("\x10{keyword}").as_bytes());
+        screen.wait(term, &["Commands", &format!("{keyword}▌"), title]);
+        term.send(b"\r");
+    }
+    fn row(screen: &WorkbenchScreen, target: &str) -> usize {
+        screen
+            .parser
+            .screen()
+            .contents()
+            .lines()
+            .position(|line| line.contains(target))
+            .unwrap()
+    }
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let args: &[&str] = if mode == "mini" {
+            &["mini", "--replay-limit", "20"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(dir, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db.list_sessions().unwrap().pop().unwrap();
+        for i in 3..=8 {
+            let time = session.created_at + i * 2;
+            db.append_message(&Message::text(
+                session.id,
+                Role::User,
+                format!("Question {i}"),
+                time,
+            ))
+            .unwrap();
+            db.append_message(&Message::text(
+                session.id,
+                Role::Assistant,
+                format!("Answer {i} one.\n\nAnswer {i} two.\n\nAnswer {i} three."),
+                time + 1,
+            ))
+            .unwrap();
+        }
+        let before = db.load_messages(session.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["Answer 8 three."]);
+        term.send(b"MESSAGE_DRAFT\x07");
+        screen.check(
+            &mut term,
+            &["private_question", "MESSAGE_DRAFT", "Jump to latest"],
+            &["Answer 8 three."],
+        );
+        let first = row(&screen, "private_question");
+        jump(
+            &mut term,
+            &mut screen,
+            "session.messages_last_user",
+            "Jump to last user message",
+        );
+        screen.check(
+            &mut term,
+            &[
+                "Question 8",
+                "Answer 8 three.",
+                "Jump to latest",
+                "MESSAGE_DRAFT",
+            ],
+            &["Commands", "Answer 7 three."],
+        );
+        assert_eq!(row(&screen, "Question 8"), first);
+        jump(
+            &mut term,
+            &mut screen,
+            "Previous message",
+            "Previous message",
+        );
+        screen.check(
+            &mut term,
+            &["Answer 7 one.", "Question 8"],
+            &["Commands", "Question 7"],
+        );
+        jump(
+            &mut term,
+            &mut screen,
+            "session.message.next",
+            "Next message",
+        );
+        screen.check(&mut term, &["Question 8"], &["Commands", "Answer 7 three."]);
+        jump(
+            &mut term,
+            &mut screen,
+            "Previous user message",
+            "Previous prompt",
+        );
+        screen.check(
+            &mut term,
+            &["Question 7", "Question 8"],
+            &["Commands", "Answer 6 three."],
+        );
+        jump(
+            &mut term,
+            &mut screen,
+            "session.message.user.next",
+            "Next prompt",
+        );
+        screen.check(
+            &mut term,
+            &["Question 8", "MESSAGE_DRAFT"],
+            &["Commands", "Answer 7 three."],
+        );
+        assert_eq!(row(&screen, "Question 8"), first);
+        term.shutdown();
+        assert_eq!(db.load_messages(session.id).unwrap(), before);
+        let primary = Pty::primary(&term.bytes);
+        for private in ["MESSAGE_DRAFT", "Question 8", "Answer 7", "session.message"] {
+            assert!(!primary.contains(private));
+        }
+    }
+}
+
+#[test]
 fn motion_action_id_and_shortcut_navigate_the_private_transcript_in_both_layouts() {
     for mode in ["tui", "mini"] {
         let root = tempfile::tempdir().unwrap();

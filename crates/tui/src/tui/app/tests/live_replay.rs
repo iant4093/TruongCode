@@ -237,6 +237,41 @@ async fn replayed_compaction_cannot_duplicate_a_cutoff_or_stop_a_new_stream() {
 }
 
 #[test]
+fn stopped_shell_receipt_cannot_be_opened_by_a_diff_or_an_unreviewed_local_toggle() {
+    let session = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    let mut state = AppState::new(".");
+    state.session_id = Some(session);
+    state.apply_event(&AgentEvent::ToolCallStarted {
+        session_id: session,
+        message_id: owner,
+        call_id: "one".into(),
+        name: "bash".into(),
+        arguments: serde_json::json!({"command":"DO_NOT_REPLAY"}),
+    });
+    state.apply_event(&AgentEvent::ToolCallCompleted {
+        session_id: session,
+        message_id: owner,
+        call_id: "one".into(),
+        name: "bash".into(),
+        output: "PRIVATE_STOPPED".into(),
+        is_error: true,
+        cancelled: true,
+        exit_code: Some(0),
+        truncated: false,
+        diff: Some("+PRIVATE_DIFF".into()),
+        images: vec![],
+    });
+    let card = state.tool_card(0).unwrap();
+    assert_eq!(card.status, ToolStatus::Cancelled);
+    assert!(!card.expanded && card.is_error && card.exit_code.is_none());
+    assert!(!state.toggle_latest_tool());
+    let screen = rendered_screen(&state);
+    assert!(screen.contains("bash · cancelled"), "{screen}");
+    assert!(!screen.contains("PRIVATE_"));
+}
+
+#[test]
 fn typed_tool_cancellation_never_follows_output_text_or_the_turn_stop_reason() {
     let session = Uuid::new_v4();
     let mut state = AppState::new(".");

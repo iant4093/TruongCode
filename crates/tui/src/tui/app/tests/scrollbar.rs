@@ -469,6 +469,48 @@ mod latest {
     }
 
     #[tokio::test]
+    async fn latest_after_last_prompt_jump_rechecks_even_a_padding_only_anchor() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        for mini in [false, true] {
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini.then_some(8);
+            rows(&mut host, 42);
+            host.state.composer.set_text("draft unchanged");
+            host.state.last_prompt();
+            let x = point(&mut host);
+            assert_eq!(host.state.scroll_back, 0);
+            let extra = host.state.viewport_padding;
+            assert!(extra > 1 && !host.state.follow_latest);
+            assert!(pointer(&mut host, DOWN, x, 0).await);
+            host.state.viewport_padding -= 1;
+            assert!(!pointer(&mut host, UP, x, 0).await);
+            assert!(!host.state.follow_latest);
+            let x = point(&mut host);
+            assert_eq!(host.state.viewport_padding, extra);
+            assert!(pointer(&mut host, DOWN, x, 0).await);
+            paint(&mut host, 112, 24);
+            pointer(&mut host, UP, x, 0).await;
+            assert!(!host.state.follow_latest);
+            let x = point(&mut host);
+            assert!(pointer(&mut host, DOWN, x, 0).await);
+            pointer(&mut host, DRAG, x + 1, 0).await;
+            pointer(&mut host, UP, x, 0).await;
+            assert!(!host.state.follow_latest);
+            let x = point(&mut host);
+            assert!(pointer(&mut host, DOWN, x, 0).await);
+            assert!(pointer(&mut host, UP, x, 0).await);
+            assert!(host.state.follow_latest && host.state.navigation_cursor.is_none());
+            assert_eq!(host.state.viewport_padding, 0);
+            assert!(!row(&paint(&mut host, 112, 26), 0).contains("latest"));
+            assert!(host.state.latest_pointer.is_none());
+            assert_eq!(host.state.composer.text(), "draft unchanged");
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
     async fn latest_click_matches_ctrl_end_and_tracks_new_output_without_moving_the_draft() {
         let endpoint = MockAnthropic::start().await;
         let fixture = TuiFixture::new(&endpoint.base_url);

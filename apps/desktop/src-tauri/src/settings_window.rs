@@ -15,7 +15,7 @@ const CLOSED: &str = "The settings window is closed.";
 const FAILED: &str = "Could not reach the settings window. Reopen it from the workbench.";
 const INVALID: &str = "Invalid settings window request.";
 const DENIED: &str = "This command is unavailable from this window.";
-const PREFERENCE_COUNT: usize = 25;
+const PREFERENCE_COUNT: usize = 26;
 
 fn valid_value(key: &str, value: &Value) -> bool {
     let one_of = |values: &[&str]| value.as_str().is_some_and(|s| values.contains(&s));
@@ -29,6 +29,7 @@ fn valid_value(key: &str, value: &Value) -> bool {
         "reduceMotion" => one_of(&["system", "on", "off"]),
         "screenReader" => one_of(&["auto", "on", "off"]),
         "timelineWidth" => one_of(&["focused", "comfortable", "wide"]),
+        "turnTokens" => one_of(&["off", "summary", "detailed"]),
         "timelineShell" | "timelineEdits" => one_of(&["expanded", "separate", "grouped", "hidden"]),
         "timelineReasoning" => one_of(&["expanded", "grouped", "hidden"]),
         "timelineWorkers" | "timelineNotices" | "timelineTools" | "timelineCommentary" => {

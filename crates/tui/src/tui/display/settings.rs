@@ -47,6 +47,7 @@ impl Setting {
             Self::NewChatLocation => {
                 "new chat location session current launch workspace directory cwd inherit ctrl+n"
             }
+            Self::TurnTokens => "turn tokens turn_tokens debug.turn_tokens token breakdown steps usage input output cached hit",
             Self::OutputRate => {
                 "output rate speed performance tokens per second tok/s tps throughput"
             }
@@ -152,6 +153,7 @@ impl TranscriptDisplay {
             Setting::RememberTabs => self.remember_tabs = initial.remember_tabs,
             Setting::NewChatLocation => self.new_chat_launch = initial.new_chat_launch,
             Setting::FoldPrompts => self.fold_prompts = initial.fold_prompts,
+            Setting::TurnTokens => self.turn_tokens = initial.turn_tokens,
             Setting::OutputRate => self.output_rate = initial.output_rate,
             Setting::CopySelection => self.copy_on_select = initial.copy_on_select,
             Setting::Mouse => self.mouse_capture = initial.mouse_capture,

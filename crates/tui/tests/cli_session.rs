@@ -668,6 +668,134 @@ fn session_list_retains_sessions_search_and_limit_behavior() {
 }
 
 #[test]
+fn opencode_list_is_empty_without_history_and_rejects_search_before_writes() {
+    let lab = Lab::new();
+    let command = ["session", "list", "--format", "opencode"];
+    let empty = lab.offline(&command);
+    assert!(
+        empty.status.success() && empty.stderr.is_empty(),
+        "{empty:?}"
+    );
+    assert_eq!(empty.stdout, b"[]\n");
+    for extra in [
+        &["--search", "private query"][..],
+        &[
+            "--search",
+            "private query",
+            "--match-offset",
+            "1",
+            "--log-level",
+            "debug",
+        ],
+    ] {
+        let output = lab.offline(&[&command[..], extra].concat());
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let detail = String::from_utf8(output.stderr).unwrap();
+        assert!(detail.contains("--format opencode") && detail.contains("--search"));
+        assert!(detail.contains("--format json") && !detail.contains("private query"));
+    }
+    let conflict = lab.offline(&[&command[..], &["--json"]].concat());
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(conflict.stdout.is_empty());
+    for name in ["cfg", "state", "data"] {
+        assert!(!lab.root.path().join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn opencode_list_preserves_local_ids_times_and_only_available_summary_fields() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let unnamed = repo.create_session(&NewSession::new(&key, "test")).unwrap();
+    let id = seed(&repo, &key, None);
+    let title = "Tabs\tand\nnewlines 漢字";
+    let recent = repo.update_session_title(id, title).unwrap();
+    assert!(recent.updated_at > unnamed.updated_at && recent.updated_at > recent.created_at);
+    seed(&repo, &key, Some(id));
+    let archived = seed(&repo, &key, None);
+    repo.set_session_archived(archived, true).unwrap();
+    let archived = repo.get_session(archived).unwrap().unwrap();
+    seed(&repo, "private-elsewhere", None);
+    let list = |extra: &[&str]| {
+        let output =
+            lab.offline(&[&["session", "list", "--format", "opencode"][..], extra].concat());
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+        assert!(output.stdout.ends_with(b"\n") && !output.stdout.contains(&b'\t'));
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let first = json!({
+        "id": id, "title": title, "updated": recent.updated_at,
+        "created": recent.created_at, "directory": key,
+    });
+    let second = json!({
+        "id": unnamed.id, "updated": unnamed.updated_at,
+        "created": unnamed.created_at, "directory": key,
+    });
+    assert_eq!(list(&[]), json!([first, second]));
+    assert_eq!(list(&["-n", "1"]), json!([first]));
+    assert_eq!(list(&["--limit", "0"]), json!([]));
+    assert_eq!(list(&["--since", "2999-01-01"]), json!([]));
+    assert_eq!(
+        list(&["--archived", "--max-count", "1"]),
+        json!([{
+            "id": archived.id, "title": archived.title, "updated": archived.updated_at,
+            "created": archived.created_at, "directory": key,
+        }])
+    );
+
+    // Existing native summaries and search hits keep their original fields.
+    for extra in [&[][..], &["--search", "prompt"]] {
+        let native = lab.offline(&[&["session", "list", "--json"][..], extra].concat());
+        let formatted =
+            lab.offline(&[&["session", "list", "--format", "json"][..], extra].concat());
+        assert!(native.status.success() && formatted.status.success());
+        assert_eq!(formatted.stdout, native.stdout);
+        let rows: Vec<Value> = serde_json::from_slice(&formatted.stdout).unwrap();
+        assert_eq!(rows[0]["id"], json!(id));
+        assert_eq!(rows[0]["workspace_path"], key);
+        assert_eq!(rows[0]["created_at"], recent.created_at);
+        assert_eq!(rows[0].get("snippets").is_some(), !extra.is_empty());
+    }
+}
+
+#[test]
+fn opencode_list_defaults_to_newest_hundred_and_accepts_a_closed_pipe() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    for _ in 0..101 {
+        repo.create_session(&NewSession::new(&key, "test")).unwrap();
+    }
+    let command = ["session", "list", "--format=opencode"];
+    let output = lab.offline(&command);
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    assert!(output.stdout.starts_with(b"[\n  {\n    \"id\": "));
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 100);
+    let expected = repo.list_sessions_for_workspace(&key, None).unwrap();
+    assert_eq!(expected.len(), 101);
+    for (actual, session) in rows.iter().zip(expected) {
+        assert_eq!(actual["id"], json!(session.id));
+    }
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let closed = lab.command(&command).stdout(write).output().unwrap();
+    assert!(
+        closed.status.success() && closed.stderr.is_empty(),
+        "{closed:?}"
+    );
+    assert!(!lab.root.path().join("state").exists());
+}
+
+#[test]
 fn redirected_session_table_labels_empty_titles_and_keeps_each_chat_on_one_line() {
     let lab = Lab::new();
     let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
@@ -1434,6 +1562,7 @@ fn absent_history_keeps_both_listing_renderers_and_search_hints_without_files() 
 fn assert_listing_unavailable(lab: &Lab) {
     for command in [
         &["sessions", "--json"][..],
+        &["session", "list", "--format", "opencode"],
         &["session", "list", "--search", "old"],
     ] {
         let output = lab.offline(command);

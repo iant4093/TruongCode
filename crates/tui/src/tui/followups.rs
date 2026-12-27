@@ -146,9 +146,16 @@ impl Followups {
     }
 
     pub(super) fn delivery_pending(&self, session: Uuid) -> bool {
+        self.reserved_row(session).is_some()
+    }
+
+    // Delivery reserves the original slot until the runner acknowledges
+    // the receipt. Never count that instruction as waiting a second time.
+    pub(super) fn reserved_row(&self, session: Uuid) -> Option<(usize, Uuid)> {
         self.delivery
             .as_ref()
-            .is_some_and(|pending| pending.owner.id == session)
+            .filter(|pending| pending.owner.id == session)
+            .map(|pending| (pending.row, pending.receipt))
     }
 
     pub(super) fn steer_job(&self, session: Uuid) -> Option<u64> {

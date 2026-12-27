@@ -1031,12 +1031,7 @@ impl AppState {
                     return vec![Effect::Undo];
                 }
                 KeyCode::Char('o') | KeyCode::Char('O') => {
-                    if let Some(selected) = self.selected_tool {
-                        self.toggle_tool_card(selected);
-                    } else {
-                        self.toggle_latest_tool();
-                    }
-                    return Vec::new();
+                    return self.toggle_tool_from_key(self.selected_tool, key);
                 }
                 _ => return Vec::new(),
             }
@@ -1240,8 +1235,8 @@ impl AppState {
                 return effects;
             }
             if self.composer.is_empty() && !self.has_files() {
-                if let Some(selected) = self.selected_tool {
-                    self.toggle_tool_card(selected);
+                if self.selected_tool.is_some() {
+                    return self.toggle_tool_from_key(self.selected_tool, key);
                 }
                 return Vec::new();
             }
@@ -1313,8 +1308,7 @@ impl AppState {
                                 && !self.busy
                                 && self.tool_count() > 0 =>
                         {
-                            self.toggle_latest_tool();
-                            return Vec::new();
+                            return self.toggle_tool_from_key(None, key);
                         }
                         '?' => {
                             self.open_help();

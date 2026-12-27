@@ -19,7 +19,7 @@ use crate::repository::StorageError;
 
 mod local;
 mod outcomes;
-mod snapshot;
+pub(crate) mod snapshot;
 pub use local::SystemCalendar;
 pub use outcomes::{ToolCounts, ToolOutcomes};
 

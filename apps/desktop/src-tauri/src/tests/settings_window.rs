@@ -9,7 +9,7 @@ fn display() -> Value {
         "wrapCodeBlocks":false,"wrapFileLines":true,"foldUserMessages":false,
         "timelineShell":"expanded","timelineEdits":"separate","timelineReasoning":"grouped",
         "timelineWorkers":"grouped","timelineNotices":"hidden","timelineTools":"separate",
-        "timelineCommentary":"grouped",
+        "timelineCommentary":"grouped","turnTokens":"off",
         "scrollToBottomOnSubmit":true,"rememberTranscriptPosition":false,
         "findPreviews":true,"interfaceLayout":"side",
         "sidebarVisible":true,"rememberChatPanels":true
@@ -105,6 +105,11 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
     let remember = json!({"type":"change","patch":{"rememberTranscriptPosition":true}});
     submit(remember.clone()).unwrap();
     assert_eq!(receive(), ("main".to_owned(), 11, remember));
+    for level in ["summary", "detailed", "off"] {
+        let tokens = json!({"type":"change","patch":{"turnTokens":level}});
+        submit(tokens.clone()).unwrap();
+        assert_eq!(receive(), ("main".to_owned(), 11, tokens));
+    }
     let inline = json!({"type":"open","tab":"providers"});
     submit(inline.clone()).unwrap();
     assert_eq!(receive(), ("main".to_owned(), 11, inline.clone()));
@@ -132,6 +137,9 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
         json!({"type":"change","patch":{"timelineNotices":"expanded"}}),
         json!({"type":"change","patch":{"timelineTools":"expanded"}}),
         json!({"type":"change","patch":{"timelineCommentary":"expanded"}}),
+        json!({"type":"change","patch":{"turnTokens":true}}),
+        json!({"type":"change","patch":{"turnTokens":"detailed "}}),
+        json!({"type":"change","patch":{"turnTokens":{"tokens":123}}}),
         json!({"type":"change","patch":{}}),
         json!({"type":"change","patch":{"colorScheme":"light"},"payload":"sneak"}),
         json!({"type":"open","tab":"../../../bad"}),
@@ -143,6 +151,13 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
     let mut extra = display();
     extra["latestDraft"] = json!("private");
     assert!(sync(extra).is_err());
+    let mut missing = display();
+    assert_eq!(missing.as_object().unwrap().len(), 26);
+    missing.as_object_mut().unwrap().remove("turnTokens");
+    assert!(sync(missing).is_err());
+    let mut invalid = display();
+    invalid["turnTokens"] = json!(null);
+    assert!(sync(invalid).is_err());
     assert!(sync(json!({"timelineWidth":"wide"})).is_err());
     assert!(rx.try_recv().is_err());
     crate::settings_window::disconnect(app.handle());

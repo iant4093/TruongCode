@@ -12,6 +12,7 @@ import type {
   LspDiagnostic,
   MessageDto,
   MessagePart,
+  ModelDto,
   PermissionRequest,
   TodoItem,
   TokenUsage,
@@ -25,6 +26,7 @@ import { MAX_RECORDING_BYTES, recordingBytes, recordingMime, recordingName, type
 import { displaySummary } from './todos';
 import { prettyJson } from './format';
 import { bashExitCode, toolOutcome } from './toolOutcome';
+import { cachePolicies, recordTokens, stepSource, type TurnTokenReport } from './turnTokens';
 
 export type NoticeKind = 'info' | 'success' | 'warning' | 'error';
 
@@ -225,6 +227,7 @@ export interface TurnView {
   tools: ToolStepView[];
   notices: NoticeView[];
   usage: TokenTotalsView;
+  tokens?: TurnTokenReport;
   steps: number;
   status: TurnStatus;
   startedAt: number | null;
@@ -669,6 +672,7 @@ export function buildTurnsFromMessages(
   previousTools?: ReadonlyMap<string, PreviousTool>,
   foregroundShells?: readonly [string, string][],
   usageOwner?: string | null,
+  models?: readonly ModelDto[],
 ): TurnView[] {
   const results = new Map<string, ToolResultInfo>();
   const owners = new Map<string, { id: string; session: string; name: string; args?: unknown }>();
@@ -787,6 +791,8 @@ export function buildTurnsFromMessages(
   // needs only the much smaller set of measured message IDs.
   seenMessages.clear();
   const measured = new Set<string>();
+  const policies = models && usageOwner ? cachePolicies(models) : undefined;
+  let promptOwned = false;
   for (const message of messages) {
     if (message.role === 'system') {
       continue;
@@ -803,6 +809,7 @@ export function buildTurnsFromMessages(
       const first = texts.find(part => /[^\s\u0085]/.test(part.text));
       const report = backgroundReport(first?.text ?? '');
       if (report) {
+        promptOwned = false;
         // Retain the actual message id for event reconciliation. Never treat
         // an envelope as a prompt or extract actions from its other parts.
         startTurn(`turn-${message.id}`, {
@@ -823,6 +830,7 @@ export function buildTurnsFromMessages(
           (part.type === 'document' && part.media_type === 'application/pdf'),
       ));
       if (texts.length > 0 || files.images || files.attachments) {
+        promptOwned = !!message.id && message.session_id === usageOwner;
         const request: TurnRequest = {
           id: message.id,
           text: texts.map((part) => part.text).join('\n\n'),
@@ -846,6 +854,8 @@ export function buildTurnsFromMessages(
     }
     if (message.role === 'assistant') {
       const turn = current ?? startTurn(`turn-${message.id}`, null, message.created_at);
+      const displayUsage = policies && promptOwned && !!message.id && message.session_id === usageOwner;
+      let receipt: Extract<MessagePart, { type: 'step_meta' }> | undefined;
       let compacted: boolean | undefined;
       for (const part of message.parts) {
         switch (part.type) {
@@ -897,6 +907,7 @@ export function buildTurnsFromMessages(
             if (compacted) break;
             measured.add(message.id);
             addStepMetaDraft(turn, part);
+            receipt = part;
             break;
           // Images are user attachments only; a stray assistant image part is
           // ignored rather than rendered as assistant prose.
@@ -904,6 +915,12 @@ export function buildTurnsFromMessages(
           case 'document':
             break;
         }
+      }
+      if (displayUsage && receipt) {
+        turn.tokens = recordTokens(turn.tokens, receipt, policies.get(receipt.model_id), stepSource(turn, message.id));
+      } else if (displayUsage && !measured.has(message.id) &&
+          !message.parts.some(part => part.type === 'compaction')) {
+        turn.tokens = recordTokens(turn.tokens);
       }
       continue;
     }

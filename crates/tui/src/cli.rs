@@ -1035,6 +1035,10 @@ pub async fn run(cli: Cli) -> i32 {
     // The root launch option never grants access to a subcommand.
     let auto = cli.auto && cli.command.is_none();
     let command = cli.command.unwrap_or(Command::Tui(cli.interactive));
+    if matches!(&command, Command::Session(args) if args.incompatible_search_format()) {
+        eprintln!("error: --format opencode cannot be used with --search. Use --format json for search results.");
+        return EXIT_ERROR;
+    }
     let login = match &command {
         Command::Login(args)
         | Command::Auth(AuthArgs {
@@ -1120,12 +1124,12 @@ async fn dispatch(
         }
         Command::References { json } => references::list(json),
         Command::Sessions(args) => sessions_command(args, SessionInventory::Global).await,
-        Command::Session(args) => session::command(args).await,
+        Command::Session(args) => session::command(args, log_level.is_some()).await,
         Command::Artifact(args) => artifact::command(args),
         Command::Stats(args) => stats::command(args),
         Command::Undo(args) => undo_command(args).await,
         Command::Redo(args) => redo_command(args).await,
-        Command::Export(args) => export_command(args).await,
+        Command::Export(args) => export_command(args, export_pick::Mode::Required).await,
         Command::Import(args) => import_command(args).await,
         Command::Review(args) => review_command(args).await,
         Command::Mcp(args) => mcp_command(args).await,
@@ -2605,6 +2609,8 @@ enum SessionInventory {
     Workspace,
     /// Only an explicit session list -n or --max-count, never --limit.
     CountedWorkspace,
+    /// Workspace-scoped OpenCode summaries, always sent directly to stdout.
+    OpenCode,
 }
 
 async fn sessions_command(
@@ -2733,6 +2739,10 @@ async fn sessions_command(
             .collect(),
         None => sessions,
     };
+    if matches!(inventory, SessionInventory::OpenCode) {
+        let json = session::opencode_summaries(&sessions)?;
+        return print_listing(|out| writeln!(out, "{json}"));
+    }
     if args.json {
         return print_json_listing(&sessions);
     }
@@ -3250,7 +3260,7 @@ fn explicit_or_latest_export(
     Ok((repository, session))
 }
 
-async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
+async fn export_command(args: ExportArgs, mode: export_pick::Mode) -> Result<i32, CliError> {
     // Resolve the exact file before entering an interactive picker. The
     // private recording path never returns payload bytes to stdout.
     let recording_target = if args.include_recordings {
@@ -3273,13 +3283,24 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
     let workspace_key = opencode_core::normalize_path(&workspace_root);
     let paths = runtime::config_paths(&workspace_root)?;
     let (repository, session) = if args.pick {
-        let Some(chosen) = export_pick::choose(&paths, &workspace_key, &args)? else {
-            if !args.json {
-                let _ = writeln!(io::stderr().lock(), "Cancelled.");
+        match export_pick::choose(&paths, &workspace_key, &args, mode)? {
+            export_pick::Choice::Selected(repository, session) => (repository, session),
+            export_pick::Choice::Empty if mode == export_pick::Mode::BareConsole => {
+                writeln!(io::stderr().lock(), "No sessions found\nDone")?;
+                return Ok(EXIT_SUCCESS);
             }
-            return Ok(130);
-        };
-        chosen
+            export_pick::Choice::Empty => {
+                return Err(CliError::Message(
+                    "No active chats available to export in this workspace.".into(),
+                ))
+            }
+            export_pick::Choice::Cancelled => {
+                if !args.json {
+                    let _ = writeln!(io::stderr().lock(), "Cancelled.");
+                }
+                return Ok(130);
+            }
+        }
     } else {
         explicit_or_latest_export(&args, &paths, &workspace_key)?
     };

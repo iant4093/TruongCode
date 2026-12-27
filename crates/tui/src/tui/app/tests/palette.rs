@@ -571,6 +571,153 @@ fn palette_caret_stays_painted_through_narrow_unicode_resizes() {
 }
 
 #[test]
+fn palette_message_action_id_navigates_only_visible_message_boundaries_in_this_chat() {
+    for (busy, worker) in [(false, false), (true, false), (false, true)] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.worker_parent = worker.then(Uuid::new_v4);
+        state.composer.set_text("private draft");
+        state.composer.move_left();
+        let cursor = state.composer.cursor();
+        let first = Uuid::new_v4();
+        state.transcript = vec![
+            TranscriptEntry::User {
+                text: "opening".into(),
+            },
+            TranscriptEntry::Reasoning {
+                message_id: first,
+                text: "thought".into(),
+            },
+            TranscriptEntry::Assistant {
+                message_id: first,
+                text: "first answer".into(),
+            },
+            TranscriptEntry::Assistant {
+                message_id: first,
+                text: "continuation".into(),
+            },
+            TranscriptEntry::User {
+                text: "recent".into(),
+            },
+            TranscriptEntry::User {
+                text: "[PDF: report.pdf]".into(),
+            },
+            TranscriptEntry::Assistant {
+                message_id: Uuid::new_v4(),
+                text: "final".into(),
+            },
+        ];
+        if busy {
+            let hidden = Uuid::new_v4();
+            state.mini_replay = Some(10);
+            state.mini_quiet = true;
+            state.busy = true;
+            state.stream_assistant = Some(hidden);
+            state.transcript.push(TranscriptEntry::Assistant {
+                message_id: hidden,
+                text: "HIDDEN_STREAM".into(),
+            });
+        }
+        for (keyword, expected) in [
+            ("session.message.previous", 6),
+            ("Previous message", 4),
+            ("session.message.next", 6),
+            ("session.message.user.previous", 4),
+            ("Previous user message", 0),
+            ("session.message.user.next", 4),
+            ("session.message.pre", 2),
+            ("Next message", 4),
+            ("Previous prompt", 0),
+            ("Next user message", 4),
+            ("session.message.user.pre", 0),
+            ("session.messages_last_user", 4),
+            ("Jump to last user message", 4),
+            ("last prompt", 4),
+        ] {
+            let before = state.navigation_cursor;
+            state.open_palette();
+            state.handle_paste(keyword);
+            let row = query(&state)
+                .rows
+                .first()
+                .unwrap_or_else(|| panic!("missing {keyword}"));
+            assert!(row.command.is_empty(), "{keyword}");
+            assert!(row.blocked(&state).is_none(), "{keyword}");
+            assert_eq!(state.navigation_cursor, before);
+            assert!(state.accept_overlay_selection().is_empty());
+            assert_eq!(state.navigation_cursor, Some(expected), "{keyword}");
+            assert_eq!(state.pending_jump, Some(expected), "{keyword}");
+            assert_eq!(state.composer.text(), "private draft");
+            assert_eq!(state.composer.cursor(), cursor);
+        }
+        state.open_palette();
+        state.handle_paste("session.message.previous");
+        state.session_id = Some(Uuid::new_v4());
+        assert!(state.accept_overlay_selection().is_empty());
+        assert_eq!(state.navigation_cursor, Some(4));
+    }
+}
+
+#[test]
+fn palette_message_action_id_reports_only_the_shortcuts_still_owned_by_navigation() {
+    for (id, title, default) in [
+        ("session.message.previous", "Previous message", "Alt+PgUp"),
+        ("session.message.next", "Next message", "Alt+PgDn"),
+        (
+            "session.messages_last_user",
+            "Jump to last user message",
+            "Alt+End",
+        ),
+        ("session.message.user.next", "Next prompt", "Alt+↓"),
+        ("session.message.user.previous", "Previous prompt", "Alt+↑"),
+    ] {
+        for binding in [None, Some("f5"), Some("none")] {
+            let mut state = AppState::new(".");
+            state.session_id = Some(Uuid::new_v4());
+            if let Some(binding) = binding {
+                state.keymap = serde_json::from_value(serde_json::json!({(id):binding})).unwrap();
+            }
+            state.open_palette();
+            state.handle_paste(id);
+            let row = query(&state)
+                .rows
+                .first()
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(row.title, title);
+            let expected = match binding {
+                Some("f5") => "F5",
+                Some("none") if !id.starts_with("session.message.user.") => "",
+                _ => default,
+            };
+            assert_eq!(row.shortcut_hint(&state), expected, "{id}");
+        }
+    }
+    for tabs in [true, false] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.view.alt_arrow_tabs = tabs;
+        if !tabs {
+            state.keymap = serde_json::from_str(
+                r#"{"session.message.previous":"alt+up","session.message.next":"alt+down"}"#,
+            )
+            .unwrap();
+        }
+        state.open_palette();
+        for (title, key) in [
+            ("Previous prompt", "Super+Alt+["),
+            ("Next prompt", "Super+Alt+]"),
+        ] {
+            let row = query(&state)
+                .rows
+                .iter()
+                .find(|row| row.title == title)
+                .unwrap();
+            assert_eq!(row.shortcut_hint(&state), key);
+        }
+    }
+}
+
+#[test]
 fn palette_motion_action_id_reuses_native_navigation_and_rejects_ambiguous_or_stale_rows() {
     fn setup(busy: bool, worker: bool) -> AppState {
         let mut state = AppState::new(".");

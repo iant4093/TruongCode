@@ -1,3 +1,12 @@
+import type { TurnView } from './ledger';
+
+export type PromptTurn = Pick<TurnView, 'id' | 'request' | 'steerPending'>;
+
+/** Match the picker without building excerpts or reading any attachment. */
+export function isPrompt(turn: PromptTurn): turn is PromptTurn & { request: NonNullable<PromptTurn['request']> } {
+  return !!turn.request && !turn.request.report && !turn.steerPending;
+}
+
 export interface PromptCursor {
   sessionId: string;
   turnId: string;
@@ -27,14 +36,9 @@ function transcriptScale(scroller: HTMLElement, bounds: DOMRect) {
 /** The end of the transcript is one step after the last user message.
  * Remember the selected turn when several prompts fit within one viewport.
  * A manual scroll or session switch invalidates that position. */
-export function adjacentPrompt(
-  scroller: HTMLElement,
-  sessionId: string,
-  cursor: PromptCursor | null,
-  direction: -1 | 1,
-): string | null | undefined {
-  const nodes = visibleTargets(scroller);
-  if (nodes.length === 0) return undefined;
+function promptPosition(
+  scroller: HTMLElement, sessionId: string, cursor: PromptCursor | null, nodes: readonly HTMLElement[],
+) {
   let base = -1;
   if (cursor?.sessionId === sessionId && Math.abs(cursor.scrollTop - scroller.scrollTop) < 1) {
     base = nodes.findIndex((node) => node.dataset.turnId === cursor.turnId);
@@ -53,9 +57,60 @@ export function adjacentPrompt(
       }
     }
   }
-  const target = base + direction;
+  return base;
+}
+
+function relativePrompt(nodes: readonly HTMLElement[], target: number) {
   if (target === nodes.length) return null;
   return nodes[target]?.dataset.turnId;
+}
+
+export function adjacentPrompt(
+  scroller: HTMLElement, sessionId: string, cursor: PromptCursor | null, direction: -1 | 1,
+): string | null | undefined {
+  const nodes = visibleTargets(scroller);
+  if (!nodes.length) return undefined;
+  return relativePrompt(nodes, promptPosition(scroller, sessionId, cursor, nodes) + direction);
+}
+
+export interface PromptCommands {
+  sessionId: string;
+  scroller: HTMLElement;
+  scrollTop: number;
+  moved?: boolean;
+  first: string;
+  last: string;
+  previous?: string;
+  next?: string | null;
+}
+
+/** Capture only IDs for the currently mounted prompt list. A null next
+ * destination is the existing jump from the last prompt to the latest reply. */
+export function commandPrompts(
+  scroller: HTMLElement | null, sessionId: string | null, cursor: PromptCursor | null,
+  turns: readonly PromptTurn[],
+): PromptCommands | undefined {
+  if (!scroller?.isConnected || !sessionId || scroller.ownerDocument.hidden ||
+      scroller.closest('[hidden],[data-dock-covered],[aria-hidden="true"],[inert]:not(.app-window-frame)')) return;
+  const nodes = visibleTargets(scroller);
+  if (!nodes.length) return;
+  const ids = new Set<string>();
+  const requests = new Set<string>();
+  let i = 0;
+  for (const turn of turns) {
+    if (!isPrompt(turn)) continue;
+    const node = nodes[i++];
+    if (!turn.id || ids.has(turn.id) || (turn.request.id !== null && requests.has(turn.request.id)) ||
+        node?.dataset.turnId !== turn.id || node.closest('[hidden],[aria-hidden="true"],[inert]:not(.app-window-frame)')) return;
+    ids.add(turn.id);
+    if (turn.request.id !== null) requests.add(turn.request.id);
+  }
+  if (i !== nodes.length) return;
+  const base = promptPosition(scroller, sessionId, cursor, nodes);
+  return {
+    sessionId, scroller, scrollTop: scroller.scrollTop, first: nodes[0]!.dataset.turnId!, last: nodes[i - 1]!.dataset.turnId!,
+    previous: relativePrompt(nodes, base - 1) ?? undefined, next: relativePrompt(nodes, base + 1),
+  };
 }
 
 /** Scroll only the transcript, never the outer window or an adjacent panel. */

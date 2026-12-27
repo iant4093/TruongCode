@@ -141,6 +141,33 @@ impl Source {
         state: &mut AppState,
         check: impl FnOnce() -> Result<Guard, &'static str>,
     ) -> Result<(), &'static str> {
+        self.toggle_checked(state, check)?;
+        // The arrow is still the user's reading position. The keyboard's
+        // automatic scroll to the end of a selected result would hide it.
+        state.selected_tool = None;
+        state.follow_latest = false;
+        Ok(())
+    }
+
+    pub(super) fn open_stopped_shell(
+        &self,
+        state: &mut AppState,
+        check: impl FnOnce() -> Result<Guard, &'static str>,
+    ) -> Result<(), &'static str> {
+        if self
+            .card(state)
+            .is_none_or(|card| !card.stopped_shell() || card.expanded)
+        {
+            return Err(STALE);
+        }
+        self.toggle_checked(state, check)
+    }
+
+    fn toggle_checked(
+        &self,
+        state: &mut AppState,
+        check: impl FnOnce() -> Result<Guard, &'static str>,
+    ) -> Result<(), &'static str> {
         let card = self.unique_card(state)?;
         if !card.expanded {
             let guard = check()?;
@@ -152,13 +179,9 @@ impl Source {
                 }
             }
         }
-        if !state.toggle_tool_card(self.ordinal) {
+        if !state.toggle_reviewed_tool_card(self.ordinal) {
             return Err(STALE);
         }
-        // The arrow is still the user's reading position. The keyboard's
-        // automatic scroll to the end of a selected result would hide it.
-        state.selected_tool = None;
-        state.follow_latest = false;
         state.output_target = None;
         Ok(())
     }
@@ -1159,6 +1182,34 @@ impl Menu {
 }
 
 impl AppState {
+    pub(super) fn toggle_tool_from_key(
+        &mut self,
+        selected: Option<usize>,
+        key: KeyEvent,
+    ) -> Vec<Effect> {
+        let Some(ordinal) = selected.or_else(|| self.tool_count().checked_sub(1)) else {
+            return Vec::new();
+        };
+        if self.view.hide_tool_details
+            || self.toggle_tool_card(ordinal)
+            || key.kind != KeyEventKind::Press
+            || !self.overlay.is_none()
+        {
+            return Vec::new();
+        }
+        self.suppress_repeat = true;
+        if let Some(source) = self.output_target.as_ref().filter(|source| {
+            source.ordinal == ordinal
+                && source
+                    .card(self)
+                    .is_some_and(|card| card.stopped_shell() && !card.expanded)
+        }) {
+            return vec![Effect::ExpandStoppedShell(source.clone())];
+        }
+        self.push_notice(NoticeKind::Info, STALE);
+        Vec::new()
+    }
+
     pub(super) fn can_inspect_output(&self) -> bool {
         self.output_target
             .as_ref()

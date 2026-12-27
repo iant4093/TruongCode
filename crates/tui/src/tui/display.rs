@@ -116,6 +116,16 @@ pub(super) enum MiniFooter {
     Detailed,
 }
 
+/// A private transcript preference. A boolean enables summaries, with
+/// "verbose" opting into the measured steps behind each total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TurnTokens {
+    Verbose,
+    #[serde(untagged)]
+    Enabled(bool),
+}
+
 /// One atomic preference. An older boolean opt-in never enables
 /// focus tracking or terminal outcomes, including on concurrent saves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -142,6 +152,7 @@ pub(super) struct TranscriptDisplay {
     pub session_images: bool,
     pub copy_on_select: bool,
     pub output_rate: bool,
+    pub turn_tokens: TurnTokens,
     pub new_chat_launch: bool,
     // Per-project permission. It is never inherited from shared display
     // preferences, environment variables or the project configuration.
@@ -201,6 +212,7 @@ impl Default for TranscriptDisplay {
             session_images: false,
             copy_on_select: false,
             output_rate: false,
+            turn_tokens: TurnTokens::Enabled(false),
             new_chat_launch: false,
             remember_tabs: false,
             fold_prompts: false,
@@ -264,6 +276,7 @@ pub(super) enum Setting {
     Mouse,
     CopySelection,
     OutputRate,
+    TurnTokens,
     NewChatLocation,
     RememberTabs,
     FoldPrompts,
@@ -301,7 +314,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 50] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -349,6 +362,7 @@ impl Setting {
         Self::CompactTabPreview,
         Self::DiffSource,
         Self::DiffChat,
+        Self::TurnTokens,
         // Keep the original Mini controls anchored to End and End, Up.
         Self::TurnSummary,
         Self::Colors,
@@ -378,6 +392,7 @@ impl Setting {
             Self::Mouse => "Mouse capture",
             Self::CopySelection => "Copy selection",
             Self::OutputRate => "Output rate",
+            Self::TurnTokens => "Turn tokens",
             Self::NewChatLocation => "New chat location",
             Self::FoldPrompts => "Fold prompts",
             Self::Speed => "Scroll speed",
@@ -449,6 +464,7 @@ impl Setting {
             Self::Mouse => "Drag within a message and press Ctrl+Y to copy. Turn capture off for terminal selection. PgUp and PgDn still scroll.",
             Self::NewChatLocation => "Ctrl+N, /new and /clear start in the current project or the launch directory. Finish active work before changing projects.",
             Self::FoldPrompts => "Hide sent prompts over 1 KiB or 8 lines. Hidden text stays out of Find, visible exports and side questions.",
+            Self::TurnTokens => "Show recorded tokens under replies in the private transcript. Include per-step totals and cache hits in the detailed view.",
             Self::OutputRate => "Estimate tokens per second for the final streamed step in /usage and the Detailed Mini footer. No reading on replay.",
             Self::CopySelection => "Manual requires Ctrl+Y after selection. On release writes to the clipboard when you finish dragging inside one prompt or reply.",
             Self::Speed => "Lines per wheel tick, from 0.25 to 10. Fractions accumulate until a full line is reached.",
@@ -590,6 +606,7 @@ impl TranscriptDisplay {
                 "session_images",
                 "copy_on_select",
                 "output_rate",
+                "turn_tokens",
                 "new_chat_launch",
                 "fold_prompts",
                 "mini_quiet",
@@ -779,6 +796,11 @@ impl TranscriptDisplay {
                 }
             }
             Setting::OutputRate => toggle(self.output_rate),
+            Setting::TurnTokens => match self.turn_tokens {
+                TurnTokens::Enabled(false) => "Off",
+                TurnTokens::Enabled(true) => "Summary",
+                TurnTokens::Verbose => "Detailed",
+            },
             Setting::FoldPrompts => toggle(self.fold_prompts),
             Setting::CopySelection => {
                 if self.copy_on_select {
@@ -931,6 +953,15 @@ impl TranscriptDisplay {
             Setting::NewChatLocation => self.new_chat_launch = !self.new_chat_launch,
             Setting::RememberTabs => self.remember_tabs = !self.remember_tabs,
             Setting::OutputRate => self.output_rate = !self.output_rate,
+            Setting::TurnTokens => cycle(
+                &mut self.turn_tokens,
+                [
+                    TurnTokens::Enabled(false),
+                    TurnTokens::Enabled(true),
+                    TurnTokens::Verbose,
+                ],
+                reverse,
+            ),
             Setting::FoldPrompts => self.fold_prompts = !self.fold_prompts,
             Setting::CopySelection => self.copy_on_select = !self.copy_on_select,
             Setting::Speed => {
@@ -1050,6 +1081,7 @@ pub(super) struct Latest {
     entry: Option<usize>,
     line: usize,
     offset: usize,
+    padding: usize,
     selected: Option<usize>,
     cursor: Option<usize>,
     count: usize,
@@ -1081,6 +1113,7 @@ impl Latest {
             && state.viewport_entry == self.entry
             && state.viewport_line == self.line
             && state.scroll_back == self.offset
+            && state.viewport_padding == self.padding
             && state.selected_tool == self.selected
             && state.navigation_cursor == self.cursor
             && state.transcript.len() == self.count
@@ -1156,6 +1189,7 @@ impl AppState {
             entry: self.viewport_entry,
             line: self.viewport_line,
             offset: self.scroll_back,
+            padding: self.viewport_padding,
             selected: self.selected_tool,
             cursor: self.navigation_cursor,
             count: self.transcript.len(),
@@ -1263,6 +1297,7 @@ impl AppState {
                 | Setting::Exploration
                 | Setting::Summaries
                 | Setting::TurnSummary
+                | Setting::TurnTokens
                 | Setting::FoldPrompts
                 | Setting::Thinking
                 | Setting::Tools

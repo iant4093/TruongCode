@@ -362,6 +362,59 @@ pub(super) fn preview_text_block(
     let available = width.saturating_sub(prefix_width(prefix)).max(1);
     let mut rows = Vec::new();
     let mut hidden = 0;
+    visit_preview_rows(text, available, |row| {
+        if rows.len() < limit {
+            rows.push(preview_line(row.to_owned(), prefix, style));
+        } else {
+            hidden += 1;
+        }
+    });
+    (rows, hidden)
+}
+
+/// Keep the end of a reviewed shell receipt, with the same visual-row
+/// budget as a leading preview. Reuse the oldest row's string at capacity.
+pub(super) fn preview_text_tail(
+    text: &str,
+    width: usize,
+    style: Style,
+    prefix: &[Span<'static>],
+    limit: usize,
+) -> (Vec<Line<'static>>, usize) {
+    let available = width.saturating_sub(prefix_width(prefix)).max(1);
+    let mut rows = std::collections::VecDeque::<String>::new();
+    let mut hidden = 0;
+    visit_preview_rows(text, available, |row| {
+        let mut text = if rows.len() < limit {
+            String::new()
+        } else {
+            hidden += 1;
+            let Some(mut old) = rows.pop_front() else {
+                return;
+            };
+            old.clear();
+            old
+        };
+        text.push_str(row);
+        rows.push_back(text);
+    });
+    (
+        rows.into_iter()
+            .map(|row| preview_line(row, prefix, style))
+            .collect(),
+        hidden,
+    )
+}
+
+fn preview_line(text: String, prefix: &[Span<'static>], style: Style) -> Line<'static> {
+    let mut spans = prefix.to_vec();
+    if !text.is_empty() {
+        spans.push(Span::styled(text, style));
+    }
+    Line::from(spans)
+}
+
+fn visit_preview_rows(text: &str, available: usize, mut visit: impl FnMut(&str)) {
     for raw in text.split('\n') {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
         let clean;
@@ -389,22 +442,13 @@ pub(super) fn preview_text_block(
             } else {
                 preview_row(rest, available)
             };
-            if rows.len() < limit {
-                let mut spans = prefix.to_vec();
-                if !row.is_empty() {
-                    spans.push(Span::styled(row.to_owned(), style));
-                }
-                rows.push(Line::from(spans));
-            } else {
-                hidden += 1;
-            }
+            visit(row);
             if next.is_empty() {
                 break;
             }
             rest = next;
         }
     }
-    (rows, hidden)
 }
 
 // As in wrap_units, prefer the last whitespace inside a full row, trim

@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { describe, expect, it, vi } from 'vitest';
 import { effectiveKeymap, type EffectiveKeymap } from '../lib/keymap';
 import { MessageNav } from '../components/MessageNav';
-import { adjacentPrompt, filterPrompts, promptRows, scrollToPrompt } from '../lib/messageNav';
+import { adjacentPrompt, commandPrompts, filterPrompts, promptRows, scrollToPrompt } from '../lib/messageNav';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -17,6 +17,39 @@ const rows = promptRows([
 ]);
 
 describe('message navigation', () => {
+  it('binds commands to visible user turns only, including local attachments and injected steers', () => {
+    const scroller = document.body.appendChild(document.createElement('div'));
+    const first = { id: 'first', request: { id: 'a', createdAt: 1, text: '', attachments: [
+      { kind: 'pdf' as const, name: 'notes.pdf' },
+    ] } };
+    const last = { id: 'last', request: { id: 'b', createdAt: 2, text: 'next', steered: true } };
+    const report = { id: 'report', request: { id: 'c', createdAt: 3, text: '', report: { label: 'Background report' } } };
+    const pending = { id: 'later', request: { ...last.request, id: null }, steerPending: true };
+    const turns = [{ id: 'intro', request: null }, report, first, last, pending];
+    try {
+      scroller.innerHTML = '<div class="transcript-content"><div class="turns">' +
+        '<article data-prompt-turn data-turn-id="first"></article>' +
+        '<article data-prompt-turn data-turn-id="last"></article></div></div>';
+      const current = (cursor = 'first') =>
+        commandPrompts(scroller, 'chat', { sessionId: 'chat', turnId: cursor, scrollTop: 0 }, turns);
+      expect(current()).toMatchObject({ first: 'first', last: 'last', previous: undefined, next: 'last' });
+      expect(current('last')).toMatchObject({ previous: 'first', next: null });
+      expect(commandPrompts(scroller, 'chat', null, [report, pending])).toBeUndefined();
+      expect(commandPrompts(scroller, 'chat', null, [last, first])).toBeUndefined();
+      expect(commandPrompts(scroller, 'chat', null, [first, { ...last, request: first.request }])).toBeUndefined();
+      pending.steerPending = false;
+      expect(current()).toBeUndefined();
+      pending.steerPending = true;
+      scroller.dataset.dockCovered = 'true';
+      expect(current()).toBeUndefined();
+      delete scroller.dataset.dockCovered;
+      scroller.querySelector('article')!.hidden = true;
+      expect(current()).toBeUndefined();
+    } finally {
+      scroller.remove();
+    }
+  });
+
   it('lists user prompts only and filters by text or chronological number', () => {
     expect(rows.map((row) => row.label)).toEqual(['Fix the imports', 'Please test', 'Specs.pdf']);
     expect(filterPrompts(rows, '').map((row) => row.number)).toEqual([3, 2, 1]);

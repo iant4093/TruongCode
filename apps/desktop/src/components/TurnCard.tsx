@@ -3,7 +3,7 @@
 // Markdown compaction disclosure, abnormal stop notices and a quiet Copy icon.
 //
 // Clean/OpenCode-like chrome: no avatar, assistant name, timestamp, streaming
-// label, per-turn usage footer or "Turn complete" banner. Assistant prose starts
+// label, default usage footer or "Turn complete" banner. Assistant prose starts
 // flush with the content column; only the user bubble is visually framed.
 //
 // Performance: the component is memoized and only the in-progress streaming
@@ -89,6 +89,8 @@ import type { FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
 import { ToolTimeline } from './ToolTimeline';
 import { TurnSources } from './TurnSources';
+import { TurnTokens } from './TurnTokens';
+import { visibleTokens, type TurnTokenMode } from '../lib/turnTokens';
 import { TurnChanges } from './TurnChanges';
 import type { InspectRecorded } from '../lib/inspectorDiff';
 
@@ -435,6 +437,7 @@ function TurnCardImpl({
   disclosures,
   detail = COMPACT,
   showSources = false,
+  turnTokens = 'off',
   revealPrompts = false,
   onPromptResize,
   onQuote,
@@ -466,6 +469,7 @@ function TurnCardImpl({
   disclosures?: DisclosureControls;
   detail?: TimelineDetail;
   showSources?: boolean;
+  turnTokens?: TurnTokenMode;
   revealPrompts?: boolean;
   onPromptResize?: () => void;
   /** T46: add a selected passage or whole message to the composer's quote cards. */
@@ -492,6 +496,9 @@ function TurnCardImpl({
   const userQuoteMessageId = turnUserQuoteMessageId(turn);
   const assistantQuoteMessageId = turnAssistantQuoteMessageId(turn);
   const streaming = turn.status === 'streaming';
+  const tokens = useMemo(() => turnTokens !== 'off' && !streaming && turn.request &&
+    !turn.request.report && !turn.steerPending ? visibleTokens(turn, activity.items) : undefined,
+    [turnTokens, streaming, turn, activity.items]);
   // T55: an accepted steer that has not been injected at a step boundary yet.
   // It shows a quiet "applies at the next step" note instead of the normal
   // waiting-for-token / empty-response placeholders.
@@ -1009,6 +1016,10 @@ function TurnCardImpl({
 
         {showSources && navigation && turn.status === 'completed' && turn.request && turn.tools.length > 0 && (
           <TurnSources turn={turn} navigation={navigation} />
+        )}
+
+        {tokens && (
+          <TurnTokens key={turnTokens} report={tokens} detailed={turnTokens === 'detailed'} onResize={onPromptResize} />
         )}
 
         {canCopy && (

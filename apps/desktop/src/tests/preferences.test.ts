@@ -168,6 +168,7 @@ describe('UI preference defaults', () => {
       rememberTranscriptPosition: false,
       findPreviews: false,
       showSources: false,
+      turnTokens: 'off',
       colorScheme: 'dark',
       themePreset: 'default',
       zoom: 100,

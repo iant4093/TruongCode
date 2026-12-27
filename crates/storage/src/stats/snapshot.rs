@@ -38,7 +38,7 @@ enum Mode {
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     path: PathBuf,
     directory: Id,
     database: Id,
@@ -131,7 +131,7 @@ impl Snapshot {
         }))
     }
 
-    pub(super) fn open(path: &Path) -> Result<Option<(Self, Connection)>, StorageError> {
+    pub(crate) fn open(path: &Path) -> Result<Option<(Self, Connection)>, StorageError> {
         let Some(snapshot) = Self::inspect(&local_path(path)?)? else {
             return Ok(None);
         };
@@ -149,7 +149,7 @@ impl Snapshot {
         Ok(Some((snapshot, db)))
     }
 
-    pub(super) fn verify(&self, db: &Connection) -> Result<(), StorageError> {
+    pub(crate) fn verify(&self, db: &Connection) -> Result<(), StorageError> {
         if Self::inspect(&self.path)?.as_ref() != Some(self) {
             return Err(unavailable());
         }

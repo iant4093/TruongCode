@@ -215,6 +215,8 @@ impl Submission {
 pub enum Effect {
     /// Review one completed tool result identified in a painted viewport.
     InspectToolOutput(Box<super::tool_output::Source>),
+    /// Open a stopped shell receipt on a direct, reviewed key press.
+    ExpandStoppedShell(Box<super::tool_output::Source>),
     /// Consume the visible summary command on the originating physical key.
     ToggleVisibleSummary,
     /// Open or collapse the painted group through an explicit palette choice.
@@ -946,11 +948,16 @@ impl ToolCard {
         self.diff = diff.map(str::to_owned);
         // The header already reports cancellation. Retain the receipt for
         // explicit inspection without echoing the same status on another line.
-        self.expanded = status == ToolStatus::Error || diff.is_some() || !images.is_empty();
+        self.expanded = !self.stopped_shell()
+            && (status == ToolStatus::Error || diff.is_some() || !images.is_empty());
         self.progress.clear();
         self.live_progress = None;
         self.duration_ms = duration_ms;
         self.started_at = None;
+    }
+
+    pub(super) fn stopped_shell(&self) -> bool {
+        self.status == ToolStatus::Cancelled && self.name == "bash"
     }
 
     /// A successful invocation can still have a failed child. Keep its
@@ -4324,6 +4331,7 @@ impl AppState {
             } => {
                 self.followups
                     .acknowledge_steer(*session_id, *message_id, text);
+                self.retire_changed_queue();
                 self.restored_rows.insert(*message_id);
                 self.prompt_times.remove(message_id);
                 if self.session_id.is_some() {
@@ -4745,6 +4753,17 @@ impl AppState {
 
     /// Toggle the expanded state of a tool card and select it.
     pub fn toggle_tool_card(&mut self, ordinal: usize) -> bool {
+        if self
+            .tool_card(ordinal)
+            .is_some_and(|card| card.stopped_shell() && !card.expanded)
+        {
+            // This public state-only path cannot verify private shell output.
+            return false;
+        }
+        self.toggle_reviewed_tool_card(ordinal)
+    }
+
+    pub(super) fn toggle_reviewed_tool_card(&mut self, ordinal: usize) -> bool {
         if self.view.hide_tool_details {
             return false;
         }

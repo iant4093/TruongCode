@@ -12,7 +12,7 @@ import { TRANSCRIPT_PLACES_KEY } from '../lib/transcriptPlaceStore';
 import { paletteSettings } from '../lib/settingsSearch';
 import {
   SESSION_ID, SESSION_ID_2, CHILD_SESSION_ID, MESSAGE_ID, MESSAGE_ID_2, NOW,
-  assistantMessage, reasoningPart, session, snapshot, textPart, toolCallPart, toolMessage, toolResultPart, userMessage,
+  assistantMessage, model, reasoningPart, session, snapshot, stepMetaPart, textPart, toolCallPart, toolMessage, toolResultPart, userMessage,
 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
@@ -835,6 +835,65 @@ it('keeps expanded plain text selectable across containment boundaries and finds
   expect(get('.prompt-chunk')).toBeTruthy();
 });
 
+it('offers measured turn tokens on demand without replacing the draft or including them in quoted prose', async () => {
+  displayed = snapshot({ models: [model({ cache_in_input: false })], messages: [
+    userMessage('q', 'Display a usage report'), assistantMessage('a', [textPart('Only this is prose'), stepMetaPart()]),
+    assistantMessage('b', [textPart('Done'), stepMetaPart({ input_tokens: 0, cache_read_tokens: 500, cache_write_tokens: 0 })]),
+  ] });
+  await act(async () => root.render(createElement(App)));
+  expect(get('.turn-tokens')).toBeNull();
+  await type('.composer-input', 'Local draft');
+  const choose = async (mode: string) => {
+    await key('o', { code: 'KeyO', ctrlKey: true });
+    await type('.palette-search-input', 'turn tokens');
+    await click('.palette-setting-row[aria-label="Turn tokens"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const field = get('select[aria-label="Turn tokens"]') as HTMLSelectElement;
+    expect(field.value).toBe(loadPreferences().turnTokens);
+    expect(Array.from(field.options, option => option.text)).toEqual(['Off', 'Summary', 'Detailed']);
+    await act(async () => {
+      field.value = mode;
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(loadPreferences().turnTokens).toBe(mode);
+    await click('.settings-back-link');
+    expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Local draft');
+  };
+  expect(paletteSettings('cache hit')[0]?.label).toBe('Turn tokens');
+  await choose('summary');
+  const selector = '.turn-tokens-toggle';
+  expect(get(selector).getAttribute('aria-expanded')).toBe('false');
+  expect(get('.turn-tokens-detail')).toBeNull();
+  for (const text of ['2 recorded steps', '615 input', '40 output', '510 cached', '82.9% hit', '655 total']) {
+    expect(get(selector).textContent).toContain(text);
+  }
+  await click(selector);
+  const rows = () => Array.from(container.querySelectorAll('.turn-tokens tr'),
+    row => Array.from(row.children, cell => cell.textContent));
+  expect(rows()).toEqual([
+    ['Step', 'Input', 'Output', 'Cached', 'Hit', 'Total'],
+    ['1', '115', '20', '10', '8.7%', '135'],
+    ['2', '500', '20', '500', '100.0%', '520'],
+  ]);
+  const range = document.createRange();
+  range.selectNodeContents(get('.turn-tokens tbody'));
+  const selection = document.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  expect(resolveQuoteSelection()).toBeNull();
+  selection.removeAllRanges();
+  const region = get('.turn-tokens [role="region"]');
+  region.focus();
+  await key('Escape', {}, region);
+  expect(document.activeElement).toBe(get(selector));
+  expect(rows()).toHaveLength(0);
+  await choose('detailed');
+  expect(rows()).toHaveLength(3);
+  await choose('off');
+  expect(get('.turn-tokens')).toBeNull();
+  expect(bridge.invoke.mock.calls.some(([id]) => id === 'send_prompt')).toBe(false);
+});
+
 it('changes a whole activity preset in one edit and persists a custom preference without replacing the draft', async () => {
   await mount();
   await type('.composer-input', 'Keep this local text');
@@ -859,6 +918,78 @@ it('changes a whole activity preset in one edit and persists a custom preference
   expect(select('Shell commands').value).toBe('grouped');
   await click('.settings-back-link');
   expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Keep this local text');
+});
+
+it.each(['reports', 'jump', 'blur', 'scroll'])('offers exact loaded prompt destinations in Commands (%s)', async mode => {
+  const report = '<background-result shell_id="sh_0123aabc" status="exited" exit_code="0">\nprivate output\n</background-result>';
+  const file = (id: string, created: number, name: string) => ({
+    ...userMessage(id, '', created),
+    parts: [{ type: 'document' as const, media_type: 'application/pdf', data: 'JVBERi0x', name }],
+  });
+  displayed = snapshot({
+    messages: [
+      userMessage('report1', report, NOW),
+      ...(mode === 'reports' ? [] : [
+        file(MESSAGE_ID, NOW + 1, 'First private.pdf'),
+        assistantMessage('reply', [textPart('Checked')], NOW + 2),
+        file(MESSAGE_ID_2, NOW + 3, '最後.pdf'),
+      ]),
+      userMessage('report2', report, NOW + 4),
+    ],
+  });
+  await act(async () => root.render(createElement(App)));
+  await type('.composer-input', 'Draft stays here');
+  const open = async (query: string) => {
+    await key('k', { ctrlKey: true, shiftKey: true, code: 'KeyK' });
+    await type('.palette-search-input', query);
+    expect(get('.palette-panel').textContent).not.toMatch(/private output|最後|First private/);
+  };
+  const input = () => get('.palette-search-input');
+  const enter = () => key('Enter', { code: 'Enter' }, input());
+  const item = (label: string) => get('.palette-command-row[aria-label="' + label + '"]');
+  const scroll = get('.workbench-scroll');
+  if (mode === 'reports') {
+    expect(get('[data-prompt-turn]')).toBeNull();
+    await open('message');
+    for (const label of ['Jump to message…', 'Previous message', 'Next message',
+      'Jump to first user message', 'Jump to last user message']) {
+      expect(item(label).getAttribute('aria-disabled')).toBe('true');
+    }
+    await type('.palette-search-input', 'First prompt');
+    await enter();
+    // Never redirect a disabled local jump to Generate title.
+    expect(input()).not.toBeNull();
+  } else if (mode === 'jump') {
+    await open('session.messages_last_user');
+    await enter();
+    expect(get('[data-prompt-turn][aria-current]')?.dataset.turnId).toBe('turn-' + MESSAGE_ID_2);
+    expect(get('[data-prompt-focus]')).not.toBeNull();
+    expect(container.textContent).toContain('Prompt 2 of 2 loaded');
+    await open('First prompt');
+    await act(async () => item('Jump to first user message').click());
+    expect(get('[data-prompt-turn][aria-current]')?.dataset.turnId).toBe('turn-' + MESSAGE_ID);
+    expect(container.textContent).toContain('Prompt 1 of 2 loaded');
+  } else {
+    await open('session.message.user.previous');
+    const command = item('Previous message');
+    expect(command.getAttribute('aria-selected')).toBe('true');
+    await act(async () => {
+      if (mode === 'blur') window.dispatchEvent(new Event('blur'));
+      else {
+        const saved = scroll.scrollTop;
+        for (const top of [saved + 40, saved]) {
+          scroll.scrollTop = top;
+          scroll.dispatchEvent(new Event('scroll'));
+        }
+      }
+    });
+    await enter();
+    expect(command.getAttribute('aria-disabled')).toBe('true');
+    expect(get('[data-prompt-turn][aria-current]')).toBeNull();
+    expect(input()).not.toBeNull();
+  }
+  expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Draft stays here');
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('send_prompt');
 });
 
 it.each(['accept', 'scroll', 'session', 'blur', 'permission'])('rechecks the exact pinned activity on Commands (%s)', async mode => {
