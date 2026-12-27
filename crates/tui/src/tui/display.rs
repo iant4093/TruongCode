@@ -148,6 +148,8 @@ pub(super) struct TranscriptDisplay {
     verbosity: Verbosity,
     pub scrollbar: bool,
     pub sidebar: bool,
+    pub sidebar_tasks_folded: bool,
+    pub sidebar_servers_folded: bool,
     pub image_previews: bool,
     pub session_images: bool,
     pub copy_on_select: bool,
@@ -208,6 +210,8 @@ impl Default for TranscriptDisplay {
             verbosity: Verbosity::default(),
             scrollbar: false,
             sidebar: false,
+            sidebar_tasks_folded: false,
+            sidebar_servers_folded: false,
             image_previews: false,
             session_images: false,
             copy_on_select: false,
@@ -489,7 +493,7 @@ impl Setting {
             Self::TurnSummary => "Mini shows time, steps, tokens and final context when reported. Auto hides at low verbosity. Existing scrollback is unchanged.",
             Self::SessionImages => "Preview sent images and expanded tool images in an idle color chat. Off in Mini. Ctrl+X I opens attachments.",
             Self::ImagePreviews => "Show staged images in a full-screen prompt when space and color allow. Ctrl+X I opens the full preview.",
-            Self::Sidebar => "Usage, task progress and MCP connections on wide primary chats (over 120 columns). Hidden in Mini.",
+            Self::Sidebar => "Usage, task progress and MCP connections on wide primary chats (over 120 columns). Click a section heading to save its fold. Hidden in Mini.",
             Self::Colors => "Auto follows NO_COLOR. Launch flags --mono and --color override this setting.",
             Self::Leader => "Wait 250 to 10000 milliseconds for a shortcut after Ctrl+X or the optional F11.",
             Self::ExtraLeader => "Also start Ctrl+X shortcuts with F11 if your terminal passes it through. F11 then ? shows the guide.",
@@ -602,6 +606,8 @@ impl TranscriptDisplay {
             }
             for key in [
                 "cursor_blink",
+                "sidebar_tasks_folded",
+                "sidebar_servers_folded",
                 "image_previews",
                 "session_images",
                 "copy_on_select",
@@ -759,7 +765,15 @@ impl TranscriptDisplay {
             Setting::Colors => self.colors.label(),
             Setting::ImagePreviews => toggle(self.image_previews),
             Setting::SessionImages => toggle(self.session_images),
-            Setting::Sidebar => toggle(self.sidebar),
+            Setting::Sidebar => {
+                let visibility = toggle(self.sidebar);
+                match (self.sidebar_tasks_folded, self.sidebar_servers_folded) {
+                    (true, true) => return format!("{visibility}, both folded"),
+                    (true, false) => return format!("{visibility}, tasks folded"),
+                    (false, true) => return format!("{visibility}, MCP folded"),
+                    (false, false) => visibility,
+                }
+            }
             Setting::CursorShape => match self.cursor_shape {
                 CursorShape::Default => "Default",
                 CursorShape::Block => "Block",

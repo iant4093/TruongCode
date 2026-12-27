@@ -24,14 +24,15 @@ use std::io::{self, IsTerminal, Write};
 
 use serde::Serialize;
 
-use super::auth_picker::{choose, unique, Choice, Labels};
+use super::auth_picker::{choose, choose_account, unique, AccountField, Choice, Labels};
+use super::stats::layout::{cells, columns, line, wrap};
 use opencode_core::model::ModelCatalog;
 use opencode_integrations::config::{
-    catalog_for, provider_auth_env_aliases, AuthFile, AuthProvider, ConfigPaths,
+    catalog_for, provider_auth_env_aliases, AuthFile, AuthProvider, AuthStore, ConfigPaths,
 };
 
 use crate::cli::{CliError, ListArgs};
-use crate::runtime::{self, EXIT_SUCCESS};
+use crate::runtime;
 
 /// One provider row of `auth list` (`--json` and the human table).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -102,35 +103,98 @@ fn unavailable() -> CliError {
     )
 }
 
+/// Effective catalog bindings only. Membership drives the status hint, while
+/// even shadowed values are protected from display. No keychain reads.
+#[derive(Default)]
+pub(super) struct Environment<'a>(std::collections::BTreeMap<&'a str, zeroize::Zeroizing<String>>);
+
+impl<'a> Environment<'a> {
+    pub(super) fn capture(catalog: &'a ModelCatalog) -> Result<Self, CliError> {
+        let mut environment = std::collections::BTreeMap::new();
+        for variable in catalog.providers.iter().flat_map(variables) {
+            if variable.contains(['=', '\0']) {
+                return Err(unavailable());
+            }
+            if let Ok(value) = std::env::var(variable) {
+                let value = zeroize::Zeroizing::new(value);
+                if !value.trim().is_empty() {
+                    environment.insert(variable, value);
+                }
+            }
+        }
+        Ok(Self(environment))
+    }
+
+    fn source<'b>(&self, spec: &'b opencode_core::ProviderSpec) -> Option<&'b str> {
+        variables(spec).find(|key| self.0.contains_key(key))
+    }
+
+    pub(super) fn active(&self, catalog: &ModelCatalog, id: &str) -> bool {
+        catalog
+            .provider(id)
+            .and_then(|spec| self.source(spec))
+            .is_some()
+    }
+
+    fn private(&self, auth: &AuthFile, text: &str) -> bool {
+        auth.contains_saved_key(text) || self.0.values().any(|value| text.contains(value.trim()))
+    }
+
+    fn public(&self, auth: &AuthFile, name: &str) -> bool {
+        name.len() <= 256 && super::auth_picker::public_name(name) && !self.private(auth, name)
+    }
+
+    fn public_profile(&self, auth: &AuthFile, store: &AuthStore, id: &str, name: &str) -> bool {
+        self.public(auth, name) && store.validate_profile(id, name).is_ok()
+    }
+
+    // Canonical bindings and aliases routinely contain API_KEY. Validate
+    // them as variable names while still rejecting actual key material.
+    fn public_variable(&self, auth: &AuthFile, name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 256
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !self.private(auth, name)
+    }
+
+    fn source_label<'b>(
+        &self,
+        auth: &AuthFile,
+        catalog: &'b ModelCatalog,
+        id: &str,
+    ) -> Option<&'b str> {
+        let name = self.source(catalog.provider(id)?)?;
+        Some(if self.public_variable(auth, name) {
+            name
+        } else {
+            "(private)"
+        })
+    }
+
+    pub(super) fn label<'b>(&self, auth: &AuthFile, text: &'b str) -> Cow<'b, str> {
+        if self.public(auth, text) {
+            super::display::label(text)
+        } else {
+            Cow::Borrowed("(private)")
+        }
+    }
+
+    pub(super) fn path_label(&self, auth: &AuthFile, store: &AuthStore) -> String {
+        let path = store.path().to_string_lossy();
+        if self.private(auth, &path) {
+            "(private)".to_owned()
+        } else {
+            super::display::label(&path).into_owned()
+        }
+    }
+}
+
 pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
     let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
     let catalog = catalog_for(&paths).map_err(|_| unavailable())?;
     let store = paths.auth_store();
     let auth = store.load().map_err(|_| unavailable())?;
-    // Capture only configured variables and their effective aliases. Keep
-    // even shadowed values out of labels and diagnostics. No keychain reads.
-    let mut environment = std::collections::BTreeMap::new();
-    for variable in catalog.providers.iter().flat_map(variables) {
-        if variable.contains(['=', '\0']) {
-            return Err(unavailable());
-        }
-        if let Ok(value) = std::env::var(variable) {
-            let value = zeroize::Zeroizing::new(value);
-            if !value.trim().is_empty() {
-                environment.insert(variable, value);
-            }
-        }
-    }
-    let public = |name: &str| {
-        !name.is_empty()
-            && name.len() <= 256
-            && name.trim() == name
-            && !name.chars().any(crate::reference::lines::unsafe_character)
-            && !auth.contains_saved_key(name)
-            && !environment
-                .values()
-                .any(|value| name.contains(value.trim()))
-    };
+    let environment = Environment::capture(&catalog)?;
     let ids = catalog
         .providers
         .iter()
@@ -144,18 +208,14 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
         }
         let spec = catalog.provider(id);
         let available = spec.is_some();
-        let variable =
-            spec.and_then(|provider| variables(provider).find(|key| environment.contains_key(key)));
+        let variable = spec.and_then(|provider| environment.source(provider));
         let mut connections = Vec::new();
         if let Some(account) = auth.providers.get(id) {
             for name in profile_choices(account)? {
                 if !account.has_profile_key(name) {
                     continue;
                 }
-                if !public(name)
-                    || crate::tui::sensitive_line(name)
-                    || store.validate_profile(id, name).is_err()
-                {
+                if !environment.public_profile(&auth, &store, id, name) {
                     return Err(unavailable());
                 }
                 let selected = name == account.active_profile();
@@ -169,11 +229,7 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
             }
         }
         if let Some(name) = variable {
-            if !public(name)
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            {
+            if !environment.public_variable(&auth, name) {
                 return Err(unavailable());
             }
             connections.push(Connection::Env { name, active: true });
@@ -181,7 +237,7 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
         if connections.is_empty() {
             continue;
         }
-        if !public(id) || crate::tui::sensitive_line(id) {
+        if !environment.public(&auth, id) {
             return Err(unavailable());
         }
         providers.push(ConnectedProvider {
@@ -194,8 +250,9 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
     if args.json {
         return super::print_json_listing(&providers);
     }
+    let width = columns().unwrap_or(usize::MAX);
     if providers.is_empty() {
-        return super::print_listing(|out| writeln!(out, "No authenticated providers."));
+        return super::print_listing(|out| line(out, width, "No authenticated providers."));
     }
     let mut rows = Vec::new();
     for provider in providers {
@@ -226,8 +283,38 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
             ]);
         }
     }
-    let table = super::render_table(&["PROVIDER", "ACCOUNT", "SOURCE", "STATUS"], &rows);
-    super::print_listing(|out| write!(out, "{table}"))
+    let headers = ["PROVIDER", "ACCOUNT", "SOURCE", "STATUS"];
+    super::print_listing(|out| accounts(out, width, &headers, &rows))
+}
+
+fn accounts(
+    out: &mut impl Write,
+    width: usize,
+    headers: &[&str],
+    rows: &[Vec<String>],
+) -> io::Result<()> {
+    let table = super::render_table(headers, rows);
+    if width == usize::MAX || table.lines().all(|row| cells(row) <= width) {
+        return write!(out, "{table}");
+    }
+    let indent = if width >= 20 { "  " } else { "" };
+    for (i, row) in rows.iter().enumerate() {
+        if i != 0 {
+            writeln!(out)?;
+        }
+        // The first two columns contain opaque names. Keep literal middle
+        // dots in them and only break between metrics in the status fields.
+        let mut fields = headers
+            .iter()
+            .zip(row)
+            .map(|(heading, value)| format!("{heading} {}", super::display::label(value)));
+        for (field, padding) in fields.by_ref().take(2).zip(["", indent]) {
+            wrap(out, width, padding, &field)?;
+        }
+        let status = fields.collect::<Vec<_>>().join(" · ");
+        line(out, width, &format!("{indent}{status}"))?;
+    }
+    Ok(())
 }
 
 fn env_present(name: &str) -> bool {
@@ -238,30 +325,38 @@ fn env_present(name: &str) -> bool {
 pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
     let paths = runtime::config_paths(&workspace_root)?;
-    let catalog = catalog_for(&paths)?;
-    let auth = paths.auth_store().load()?;
-    let profiles = |provider: &str| -> Vec<String> {
-        auth.providers
-            .get(provider)
-            .map(|entry| {
-                entry
-                    .profile_names()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default()
+    let catalog = catalog_for(&paths).map_err(|_| unavailable())?;
+    let store = paths.auth_store();
+    let auth = store.load().map_err(|_| unavailable())?;
+    let environment = Environment::capture(&catalog)?;
+    let profiles = |id: &str| -> Result<Vec<String>, CliError> {
+        if !environment.public(&auth, id) {
+            return Err(unavailable());
+        }
+        let Some(entry) = auth.providers.get(id) else {
+            return Ok(Vec::new());
+        };
+        let names = profile_choices(entry).map_err(|_| unavailable())?;
+        if !names
+            .iter()
+            .all(|name| environment.public_profile(&auth, &store, id, name))
+        {
+            return Err(unavailable());
+        }
+        Ok(names.into_iter().map(str::to_owned).collect())
     };
     let mut providers: Vec<AuthProviderRow> = Vec::new();
     let mut listed: BTreeSet<String> = BTreeSet::new();
     for spec in &catalog.providers {
+        if !variables(spec).all(|name| environment.public_variable(&auth, name)) {
+            return Err(unavailable());
+        }
         listed.insert(spec.id.clone());
         let aliases: Vec<String> = provider_auth_env_aliases(spec)
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
-        let env_set =
-            env_present(&spec.api_key_env) || aliases.iter().any(|name| env_present(name));
+        let env_set = environment.source(spec).is_some();
         let stored = auth
             .providers
             .get(&spec.id)
@@ -275,7 +370,7 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
         };
         providers.push(AuthProviderRow {
             provider: spec.id.clone(),
-            profiles: profiles(&spec.id),
+            profiles: profiles(&spec.id)?,
             env_var: Some(spec.api_key_env.clone()),
             env_aliases: aliases,
             stored,
@@ -293,7 +388,7 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
         let stored = !entry.api_key.trim().is_empty();
         providers.push(AuthProviderRow {
             provider: provider.clone(),
-            profiles: profiles(provider),
+            profiles: profiles(provider)?,
             env_var: None,
             env_aliases: Vec::new(),
             stored,
@@ -302,20 +397,30 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
             source: stored.then(|| "auth.toml".to_owned()),
         });
     }
+    let auth_path = paths.auth_file.display().to_string();
+    if environment.private(&auth, &auth_path) {
+        return Err(unavailable());
+    }
     let payload = AuthListPayload {
-        auth_path: paths.auth_file.display().to_string(),
+        auth_path,
         providers,
     };
     if args.json {
         return super::print_json_listing(&payload);
     }
-    super::print_listing(|out| write!(out, "{}", format_auth_table(&payload)))
+    let width = columns().unwrap_or(usize::MAX);
+    super::print_listing(|out| write_auth_table(out, width, &payload))
 }
 
-fn format_auth_table(payload: &AuthListPayload) -> String {
+fn write_auth_table(
+    out: &mut impl Write,
+    width: usize,
+    payload: &AuthListPayload,
+) -> io::Result<()> {
     let auth_path = super::display::label(&payload.auth_path);
     if payload.providers.is_empty() {
-        return format!("No providers found in the model catalog.\nAuth file: {auth_path}\n");
+        line(out, width, "No providers found in the model catalog.")?;
+        return wrap(out, width, "", &format!("Auth file: {auth_path}"));
     }
     let headers = [
         "PROVIDER", "ENV VAR", "STORED", "ENV SET", "USABLE", "SOURCE",
@@ -338,7 +443,7 @@ fn format_auth_table(payload: &AuthListPayload) -> String {
             ]
         })
         .collect();
-    let mut output = super::render_table(&headers, &rows);
+    accounts(out, width, &headers, &rows)?;
     for row in &payload.providers {
         if row.profiles.is_empty() {
             continue;
@@ -348,17 +453,29 @@ fn format_auth_table(payload: &AuthListPayload) -> String {
             .iter()
             .map(|name| super::display::label(name))
             .collect::<Vec<_>>();
-        output.push_str(&format!(
-            "\n{} saved profiles (selected first)  {}\n",
-            super::display::label(&row.provider),
-            labels.join(", ")
-        ));
+        writeln!(out)?;
+        wrap(
+            out,
+            width,
+            "",
+            &format!(
+                "{} saved profiles (selected first)  {}",
+                super::display::label(&row.provider),
+                labels.join(", ")
+            ),
+        )?;
     }
-    output.push_str(&format!("\nAuth file: {auth_path}\n"));
-    output.push_str(
-        "Key values are never printed. Store one with `opencode-rs auth set <provider>`; remove a stored key with `opencode-rs auth remove <provider>` (environment variables are untouched).\n",
-    );
-    output
+    writeln!(out)?;
+    wrap(out, width, "", &format!("Auth file: {auth_path}"))?;
+    const GUIDE: &str = "Key values are never printed. Store one with `opencode-rs auth set <provider>`; remove a stored key with `opencode-rs auth remove <provider>` (environment variables are untouched).";
+    if cells(GUIDE) <= width {
+        return writeln!(out, "{GUIDE}");
+    }
+    line(out, width, "Key values are never printed.")?;
+    line(out, width, "Store or remove a saved key with")?;
+    line(out, width, "  opencode-rs auth set <provider>")?;
+    line(out, width, "  opencode-rs auth remove <provider>")?;
+    line(out, width, "Environment variables are untouched.")
 }
 
 fn interactive() -> bool {
@@ -381,14 +498,6 @@ fn profile_choices(entry: &AuthProvider) -> Result<Vec<&str>, CliError> {
     Ok(names)
 }
 
-pub(super) fn label<'a>(auth: &AuthFile, text: &'a str) -> Cow<'a, str> {
-    if auth.contains_saved_key(text) || crate::tui::sensitive_line(text) {
-        Cow::Borrowed("(private)")
-    } else {
-        super::display::label(text)
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Target {
     Login,
@@ -401,6 +510,7 @@ pub(super) fn provider_id(
     auth: &AuthFile,
     catalog: Option<&ModelCatalog>,
     target: Target,
+    preview: Option<&Environment<'_>>,
 ) -> Result<String, CliError> {
     let configured = || {
         catalog
@@ -421,14 +531,28 @@ pub(super) fn provider_id(
         }
         let choices: Vec<_> = names
             .iter()
-            .map(|name| Choice {
-                name,
-                hint: if target == Target::Login && auth.providers.contains_key(*name) {
-                    " (saved)"
-                } else {
-                    ""
-                },
-                private: auth.contains_saved_key(name),
+            .map(|name| {
+                let saved = target == Target::Login
+                    && auth.providers.get(*name).is_some_and(|account| {
+                        account
+                            .profile_names()
+                            .iter()
+                            .any(|profile| account.has_profile_key(profile))
+                    });
+                let active = target == Target::Login
+                    && preview
+                        .zip(catalog)
+                        .is_some_and(|(environment, catalog)| environment.active(catalog, name));
+                Choice {
+                    name,
+                    hint: match (saved, active) {
+                        (true, true) => " (saved + env)",
+                        (false, true) => " (env active)",
+                        (true, false) => " (saved)",
+                        (false, false) => "",
+                    },
+                    private: preview.is_none_or(|environment| !environment.public(auth, name)),
+                }
             })
             .collect();
         let labels = Labels {
@@ -441,8 +565,13 @@ pub(super) fn provider_id(
             empty: "No providers found",
             invalid_number: "Choose a provider from the list.",
         };
-        let selected =
-            choose(labels, &choices)?.ok_or_else(|| CliError::Message("Cancelled.".into()))?;
+        let field = if target == Target::Login {
+            AccountField::Provider
+        } else {
+            AccountField::SavedProvider
+        };
+        let selected = choose_account(field, labels, &choices)?
+            .ok_or_else(|| CliError::Message("Cancelled.".into()))?;
         names[selected]
     };
     if name.is_empty() {
@@ -481,7 +610,7 @@ pub(super) fn reviewed_catalog(
     // folded match is on screen. An explicit exact ID always wins.
     if requested.is_some_and(|id| id.trim() != selected) {
         let current = paths.auth_store().load()?;
-        if provider_id(requested, &current, Some(catalog), target)? != selected {
+        if provider_id(requested, &current, Some(catalog), target, None)? != selected {
             return Err(CliError::Message(
                 "The saved provider profile changed. Review it again.".into(),
             ));
@@ -490,14 +619,22 @@ pub(super) fn reviewed_catalog(
     Ok(())
 }
 
-fn pick_profile<'a>(names: &[&'a str], auth: &AuthFile) -> Result<&'a str, CliError> {
+fn pick_profile<'a>(
+    names: &[&'a str],
+    auth: &AuthFile,
+    store: &AuthStore,
+    provider: &str,
+    environment: &Environment<'_>,
+) -> Result<&'a str, CliError> {
+    let entry = auth.providers.get(provider).ok_or_else(unavailable)?;
     let choices: Vec<_> = names
         .iter()
         .enumerate()
         .map(|(i, name)| Choice {
             name,
             hint: if i == 0 { " (selected)" } else { "" },
-            private: auth.contains_saved_key(name),
+            private: !entry.has_profile_key(name)
+                || !environment.public_profile(auth, store, provider, name),
         })
         .collect();
     let labels = Labels {
@@ -506,8 +643,8 @@ fn pick_profile<'a>(names: &[&'a str], auth: &AuthFile) -> Result<&'a str, CliEr
         empty: "No profiles found",
         invalid_number: "No profile selected.",
     };
-    let selected =
-        choose(labels, &choices)?.ok_or_else(|| CliError::Message("Cancelled.".into()))?;
+    let selected = choose_account(AccountField::Profile, labels, &choices)?
+        .ok_or_else(|| CliError::Message("Cancelled.".into()))?;
     Ok(names[selected])
 }
 
@@ -541,8 +678,15 @@ pub(super) fn switch_command(
     let store = paths.auth_store();
     // Keep both pickers and the final write tied to one account snapshot.
     let auth = store.load()?;
+    let environment = Environment::capture(&catalog)?;
     let requested = provider.as_deref();
-    let provider = provider_id(requested, &auth, Some(&catalog), Target::Saved)?;
+    let provider = provider_id(
+        requested,
+        &auth,
+        Some(&catalog),
+        Target::Saved,
+        Some(&environment),
+    )?;
     let provider = provider.as_str();
     let entry = auth
         .providers
@@ -552,19 +696,25 @@ pub(super) fn switch_command(
     let names = profile_choices(entry)?;
     let profile = match name.as_deref() {
         Some(profile) => named_profile(&names, profile)?,
-        None => pick_profile(&names, &auth)?,
+        None => pick_profile(&names, &auth, &store, provider, &environment)?,
     };
     reviewed_catalog(&paths, &catalog, requested, provider, Target::Saved)?;
     store.switch_profile_if_current(provider, profile, &revision)?;
-    println!(
+    let mut receipt = format!(
         "Selected {} for {}.",
-        label(&auth, profile),
-        label(&auth, provider)
+        environment.label(&auth, profile),
+        environment.label(&auth, provider)
     );
-    if let Some(name) = first_present_env(&catalog, provider) {
-        println!("Environment variable {name} still takes precedence.");
+    if let Some(name) = environment.source_label(&auth, &catalog, provider) {
+        receipt.push_str(&format!(
+            "\nEnvironment variable {name} still takes precedence."
+        ));
     }
-    Ok(EXIT_SUCCESS)
+    super::write_mutation_receipt(
+        io::stdout().lock(),
+        receipt,
+        "The profile is selected but printing failed. Check auth list before retrying.",
+    )
 }
 
 pub(super) fn logout_command(
@@ -603,18 +753,29 @@ fn remove(provider: Option<String>, removal: Removal<'_>) -> Result<i32, CliErro
     let paths = runtime::config_paths(&workspace_root)?;
     // A named logout works even when a local catalog needs repair.
     let catalog = match removal {
-        Removal::Profile(Some(_)) => catalog_for(&paths).ok(),
+        Removal::Profile(Some(_)) if !pick_provider => catalog_for(&paths).ok(),
         _ => Some(catalog_for(&paths)?),
     };
     let store = paths.auth_store();
     let auth = store.load()?;
+    let environment = catalog
+        .as_ref()
+        .map(Environment::capture)
+        .transpose()?
+        .unwrap_or_default();
     let target = if matches!(removal, Removal::All) {
         Target::RemoveAll
     } else {
         Target::Saved
     };
     let requested = provider.as_deref();
-    let provider = provider_id(requested, &auth, catalog.as_ref(), target)?;
+    let provider = provider_id(
+        requested,
+        &auth,
+        catalog.as_ref(),
+        target,
+        Some(&environment),
+    )?;
     let provider = provider.as_str();
     let Some(entry) = auth.providers.get(provider) else {
         let Some(catalog) = catalog.as_ref() else {
@@ -632,17 +793,23 @@ fn remove(provider: Option<String>, removal: Removal<'_>) -> Result<i32, CliErro
             let available = if available.is_empty() {
                 "none".to_owned()
             } else {
-                available.join(", ")
+                available
+                    .into_iter()
+                    .map(|name| environment.label(&auth, name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             };
+            let provider = environment.label(&auth, provider);
             return Err(CliError::Message(format!(
                 "unknown provider `{provider}`: not present in the model catalog and no stored key was found (available: {available})"
             )));
         }
         let mut message = format!(
-            "no stored API key for provider `{provider}` in {}; nothing to remove",
-            store.path().display()
+            "no stored API key for provider `{}` in {}; nothing to remove",
+            environment.label(&auth, provider),
+            environment.path_label(&auth, &store)
         );
-        if let Some(env_name) = first_present_env(catalog, provider) {
+        if let Some(env_name) = environment.source_label(&auth, catalog, provider) {
             message.push_str(&format!(
                 " (the environment variable {env_name} is set and is not managed by auth.toml)"
             ));
@@ -650,13 +817,15 @@ fn remove(provider: Option<String>, removal: Removal<'_>) -> Result<i32, CliErro
         return Err(CliError::Message(message));
     };
     let revision = entry.revision();
-    match removal {
+    let (mut receipt, failed) = match removal {
         Removal::Profile(name) => {
             let names = profile_choices(entry)?;
             let profile = match name {
                 Some(name) => named_profile(&names, name)?,
                 None if names.len() == 1 => entry.active_profile(),
-                None if interactive() => pick_profile(&names, &auth)?,
+                None if interactive() => {
+                    pick_profile(&names, &auth, &store, provider, &environment)?
+                }
                 None => {
                     return Err(CliError::Message(
                         "Multiple saved profiles. Supply a profile name or use --profile.".into(),
@@ -669,44 +838,46 @@ fn remove(provider: Option<String>, removal: Removal<'_>) -> Result<i32, CliErro
                 ));
             }
             if (pick_provider || name.is_none()) && interactive() {
-                confirm_logout(&label(&auth, provider), &label(&auth, profile))?;
+                if !environment.public(&auth, provider)
+                    || !environment.public_profile(&auth, &store, provider, profile)
+                    || !entry.has_profile_key(profile)
+                {
+                    return Err(unavailable());
+                }
+                confirm_logout(provider, profile)?;
             }
             if let Some(catalog) = &catalog {
                 reviewed_catalog(&paths, catalog, requested, provider, target)?;
             }
             store.remove_profile_if_current(provider, profile, &revision)?;
-            println!(
-                "Removed saved profile {} for {}.",
-                label(&auth, profile),
-                label(&auth, provider)
-            );
+            (
+                format!(
+                    "Removed saved profile {} for {}.",
+                    environment.label(&auth, profile),
+                    environment.label(&auth, provider)
+                ),
+                "The saved profile was removed but printing failed. Check auth list before retrying.",
+            )
         }
         Removal::All => {
             store.remove_api_key_if_current(provider, &revision)?;
-            println!(
-                "Removed stored API key for provider `{}` from {}.",
-                super::display::label(provider),
-                super::display::label(&store.path().to_string_lossy())
-            );
+            (
+                format!(
+                    "Removed stored API key for provider `{}` from {}.",
+                    environment.label(&auth, provider),
+                    environment.path_label(&auth, &store)
+                ),
+                "The saved provider keys were removed but printing failed. Check auth list before retrying.",
+            )
         }
-    }
+    };
     if let Some(env_name) = catalog
         .as_ref()
-        .and_then(|catalog| first_present_env(catalog, provider))
+        .and_then(|catalog| environment.source_label(&auth, catalog, provider))
     {
-        println!("Environment variable {env_name} is still set and was not changed.");
+        receipt.push_str(&format!(
+            "\nEnvironment variable {env_name} is still set and was not changed."
+        ));
     }
-    Ok(EXIT_SUCCESS)
-}
-
-/// First set non-empty environment variable for `provider` (canonical or alias).
-fn first_present_env(catalog: &opencode_core::ModelCatalog, provider: &str) -> Option<String> {
-    let spec = catalog.provider(provider)?;
-    if env_present(&spec.api_key_env) {
-        return Some(spec.api_key_env.clone());
-    }
-    provider_auth_env_aliases(spec)
-        .iter()
-        .find(|name| env_present(name))
-        .map(|name| (*name).to_owned())
+    super::write_mutation_receipt(io::stdout().lock(), receipt, failed)
 }

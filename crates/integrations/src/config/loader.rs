@@ -40,6 +40,8 @@ pub struct LoadedConfig {
     /// definitions with the same name and `agents/` wins over the `agent/`
     /// alias within a layer.
     pub custom_agents: BTreeMap<String, CustomAgentDefinition>,
+    /// Whether the agent scan encountered a plan.md file, even if inactive.
+    pub plan_file_present: bool,
     /// Non-fatal notices from custom-agent loading (skipped invalid/hidden/
     /// disabled definitions and ignored OpenCode fields).
     pub custom_agent_notices: Vec<String>,
@@ -168,6 +170,7 @@ impl ConfigLoader {
             commands,
             skills,
             custom_agents: custom_agents.agents,
+            plan_file_present: custom_agents.plan_file_present,
             custom_agent_notices: custom_agents.notices,
             system_prompt,
         })

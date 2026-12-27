@@ -3,7 +3,7 @@
 use super::{AppState, Frame, Rect, Theme};
 use crate::tui::{
     markdown::{wrap_line, WrapMode},
-    sidebar::{Action, Overview, Panel, TaskCounts},
+    sidebar::{Action, Folds, Overview, Panel, TaskCounts},
 };
 use ratatui::{
     style::{Modifier, Style},
@@ -14,17 +14,19 @@ use ratatui::{
 const WIDTH: u16 = 42;
 const MIN_HEIGHT: u16 = 14;
 
+pub(super) fn can_dock(area: Rect, state: &AppState) -> bool {
+    area.width > 120
+        && area.height >= MIN_HEIGHT
+        && state.session_id.is_some()
+        && state.worker_parent.is_none()
+        && state.mini_replay.is_none()
+}
+
 pub(super) fn content_width(area: Rect, state: &AppState) -> u16 {
-    if !state.view.sidebar
-        || area.width <= 120
-        || area.height < MIN_HEIGHT
-        || state.session_id.is_none()
-        || state.worker_parent.is_some()
-        || state.mini_replay.is_some()
-    {
-        area.width
-    } else {
+    if state.view.sidebar && can_dock(area, state) {
         area.width - WIDTH
+    } else {
+        area.width
     }
 }
 
@@ -46,9 +48,15 @@ pub(super) fn draw(
         .padding(Padding::horizontal(2));
     let mut controls = Panel::new(state, block.inner(panel), frame.area().as_size());
     frame.render_widget(
-        Paragraph::new(rows(state, theme, style, controls.as_deref_mut()))
-            .style(style)
-            .block(block),
+        Paragraph::new(rows(
+            state,
+            theme,
+            style,
+            state.sidebar_folds(),
+            controls.as_deref_mut(),
+        ))
+        .style(style)
+        .block(block),
         panel,
     );
     (Rect { width, ..area }, controls)
@@ -115,6 +123,7 @@ fn rows(
     state: &AppState,
     theme: &Theme,
     style: Style,
+    folds: Folds,
     mut panel: Option<&mut Panel>,
 ) -> Vec<Line<'static>> {
     let heading = style.fg(theme.accent).add_modifier(Modifier::BOLD);
@@ -157,21 +166,16 @@ fn rows(
         rows.push(Line::styled("Tracked cost     —", muted));
     }
     rows.push(Line::default());
-    // The transient drawer stays fully expanded and scrollable at any
-    // width. Only the live, mouse-enabled dock has clickable headings.
+    // Losing focus or opening the palette retires buttons without
+    // expanding a section. The transient drawer always uses open folds.
     let interactive = panel.is_some();
-    let folds = if interactive {
-        state.sidebar_folds()
-    } else {
-        Default::default()
-    };
     let arrow = |folded| {
-        if !interactive {
-            ""
-        } else if folded {
+        if folded {
             "▸ "
-        } else {
+        } else if interactive {
             "▾ "
+        } else {
+            ""
         }
     };
     // The expanded dock needs at most fourteen rows including server
@@ -344,7 +348,7 @@ pub(super) fn drawer(
         });
     let body = block.inner(panel);
     let page = usize::from(body.height);
-    let lines: Vec<_> = rows(state, theme, style, None)
+    let lines: Vec<_> = rows(state, theme, style, Folds::default(), None)
         .into_iter()
         .flat_map(|line| wrap_line(line, usize::from(body.width), WrapMode::Word, &[]))
         .collect();

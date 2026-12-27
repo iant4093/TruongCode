@@ -16,7 +16,7 @@ use opencode_storage::repository::ReadOnlyApprovals;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{runtime, CliError, EXIT_SUCCESS};
+use super::{runtime, CliError};
 use crate::local_context::file::{stamp, verify, Stamp};
 
 /// Add either a local executable and arguments after -- or a remote endpoint.
@@ -431,16 +431,23 @@ pub(super) fn command(args: McpAddArgs) -> Result<i32, CliError> {
     let paths = global_paths()?;
     let enabled = config.enabled;
     register(paths, config, args.replace)?;
-    println!(
-        "{} a {}global MCP server.",
-        if args.replace {
-            "Replaced"
-        } else {
-            "Registered"
-        },
-        if enabled { "" } else { "disabled " }
-    );
-    Ok(EXIT_SUCCESS)
+    let (action, failed) = if args.replace {
+        (
+            "Replaced",
+            "The global MCP server was replaced but printing failed. Review your global configuration before retrying.",
+        )
+    } else {
+        (
+            "Registered",
+            "The global MCP server was registered but printing failed. Review your global configuration before retrying.",
+        )
+    };
+    let state = if enabled { "" } else { "disabled " };
+    super::write_mutation_receipt(
+        std::io::stdout().lock(),
+        format_args!("{action} a {state}global MCP server."),
+        failed,
+    )
 }
 
 #[cfg(test)]

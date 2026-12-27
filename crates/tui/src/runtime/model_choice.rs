@@ -72,6 +72,37 @@ fn index<T>(rows: &[T], id: fn(&T) -> &str) -> HashMap<&str, (&T, bool)> {
     entries
 }
 
+/// Sort whole selectors like the CLI's locale-aware model list for printable
+/// ASCII. A case difference only breaks ties after the *entire* route.
+/// Other UTF-8 bytes retain their order, independent of the host locale.
+pub(crate) fn sort_selectors(names: &mut [String]) {
+    // Punctuation including space sorts before digits, then letters. Build
+    // this table once so common provider prefixes require no allocations.
+    const WEIGHTS: [u8; 256] = {
+        let punctuation = br#" _-,;:!?.'"()[]{}@*/\&#%`^+<=>|~$"#;
+        let mut weights = [0; 256];
+        let mut byte = 0;
+        while byte < weights.len() {
+            weights[byte] = (byte as u8).to_ascii_lowercase();
+            byte += 1;
+        }
+        let mut position = 0;
+        while position < punctuation.len() {
+            weights[punctuation[position] as usize] = position as u8;
+            position += 1;
+        }
+        weights
+    };
+    let rank = |byte: u8| WEIGHTS[byte as usize];
+    names.sort_unstable_by(|a, b| {
+        a.bytes()
+            .map(rank)
+            .cmp(b.bytes().map(rank))
+            // Only ASCII case can still differ. Lowercase comes first.
+            .then_with(|| b.cmp(a))
+    });
+}
+
 /// Generate one reusable selector per active row, or None if the selection
 /// would be ambiguous. Filtering the display must never change the lookup.
 pub(crate) fn reusable_ids<'a>(
@@ -227,6 +258,23 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_order_delays_case_ties_and_preserves_exact_spelling() {
+        let mut names = [
+            "α", "Z", "ä", "9", "~", "alpha", "Ab", "ab", "aB", "ab", "a-b", "A-b", "a/b", "a.b",
+            "a_b", "10", "Alpha", "A-b!", "Ab/a", "ab/z", "a-B",
+        ]
+        .map(String::from);
+        sort_selectors(&mut names);
+        assert_eq!(
+            names,
+            [
+                "~", "10", "9", "a_b", "a-b", "a-B", "A-b", "A-b!", "a.b", "a/b", "ab", "ab", "aB",
+                "Ab", "Ab/a", "ab/z", "alpha", "Alpha", "Z", "ä", "α"
+            ]
+        );
+    }
 
     #[test]
     fn every_active_bundled_model_selector_resolves_to_its_catalog_provider_without_a_variant() {

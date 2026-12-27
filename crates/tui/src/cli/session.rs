@@ -13,7 +13,7 @@ use crate::worktrees::WorkspaceDirectory;
 mod create;
 
 use super::{
-    export_command, import_command, runtime, sessions_command, write_session_receipt, CliError,
+    export_command, import_command, runtime, sessions_command, write_mutation_receipt, CliError,
     ExportArgs, ImportArgs, SessionInventory, SessionsArgs, EXIT_SUCCESS,
 };
 
@@ -261,7 +261,7 @@ pub(super) async fn command(args: SessionArgs, explicit_log: bool) -> Result<i32
     } else {
         format!("Deleted local conversation {id} ({deleted} sessions including children).")
     };
-    write_session_receipt(
+    write_mutation_receipt(
         std::io::stdout().lock(),
         receipt,
         "The conversation was deleted but printing failed. Check session list --full before retrying.",
@@ -359,7 +359,7 @@ fn archive_command(args: ArchiveArgs, archived: bool) -> Result<i32, CliError> {
     } else {
         "The chat was unarchived but printing failed. Check session list --full before retrying."
     };
-    write_session_receipt(std::io::stdout().lock(), receipt, failed)
+    write_mutation_receipt(std::io::stdout().lock(), receipt, failed)
 }
 
 fn unavailable(id: Uuid) -> CliError {

@@ -20,6 +20,7 @@
 //! None of these commands needs a provider API key or starts an agent turn.
 
 use std::collections::BTreeMap;
+use std::io::{self, IsTerminal, Write};
 
 use serde::Serialize;
 
@@ -31,7 +32,83 @@ use opencode_integrations::mcp::{
     McpAuthState, McpAuthStatus, McpManager, McpServerConfig, McpServerOutcome, McpTransport,
 };
 
+use super::stats::layout::{cells, columns, wrap};
+use super::{display, render_table};
 use crate::tui::completions::builtin_commands;
+
+/// A terminal can display labelled records when a table is too wide. Reuse
+/// the projected cells, including model rates, in their original order.
+pub(super) fn write_table(
+    out: &mut impl Write,
+    width: Option<usize>,
+    headers: &[&str],
+    rows: &[Vec<String>],
+) -> io::Result<()> {
+    let Some(width) = width else {
+        return write!(out, "{}", render_table(headers, rows));
+    };
+    // Avoid padding an entire page out to a single long ID or tool policy.
+    if rows
+        .iter()
+        .flatten()
+        .all(|value| value.chars().count() <= width && cells(&display::label(value)) <= width)
+    {
+        let table = render_table(headers, rows);
+        if table.lines().all(|row| cells(row) <= width) {
+            return write!(out, "{table}");
+        }
+    }
+    let indent = if width >= 20 { "  " } else { "" };
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            writeln!(out)?;
+        }
+        let mut padding = "";
+        let mut pending = String::new();
+        for (heading, value) in headers.iter().zip(row) {
+            // Only the model default marker can be empty.
+            if value.is_empty() {
+                continue;
+            }
+            let field = format!("{heading} {}", display::label(value));
+            if !pending.is_empty() {
+                if padding.len() + cells(&pending) + cells(" · ") + cells(&field) > width {
+                    wrap(out, width, padding, &pending)?;
+                    pending.clear();
+                    padding = indent;
+                } else {
+                    pending.push_str(" · ");
+                }
+            }
+            pending.push_str(&field);
+        }
+        wrap(out, width, padding, &pending)?;
+    }
+    Ok(())
+}
+
+pub(super) fn print_notices(notices: &[String]) {
+    if notices.is_empty() {
+        return;
+    }
+    let width = columns().filter(|_| io::stderr().is_terminal());
+    let mut err = io::stderr().lock();
+    for notice in notices {
+        let result = if let Some(width) = width {
+            wrap(
+                &mut err,
+                width,
+                "",
+                &format!("warning: {}", display::label(notice)),
+            )
+        } else {
+            writeln!(err, "warning: {notice}")
+        };
+        if result.is_err() {
+            break;
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // `agents list`

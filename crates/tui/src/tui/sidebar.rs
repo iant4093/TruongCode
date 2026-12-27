@@ -69,6 +69,7 @@ impl TaskCounts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
+    Overview,
     Tasks,
     Servers,
     FoldTasks,
@@ -131,10 +132,104 @@ impl Panel {
     }
 }
 
+/// Keep only the visible readings and their source, never titles, tasks or
+/// prompt text. Rounded labels alone cannot distinguish two usage updates.
+#[derive(PartialEq)]
+struct Reading {
+    owner: super::tabs::Identity,
+    workspace: PathBuf,
+    transcript: u64,
+    view: super::display::TranscriptDisplay,
+    mini: Option<usize>,
+    quiet: bool,
+    turn: Option<u64>,
+    model: String,
+    effective: String,
+    agent: Option<String>,
+    mode: opencode_core::mode::AgentMode,
+    totals: super::state::TokenTotals,
+    total_tokens: u64,
+    tokens: String,
+    cost: String,
+    context: Option<(String, Option<String>, bool)>,
+}
+
+impl Reading {
+    fn current(state: &AppState) -> Option<Self> {
+        if !state.offers_usage() {
+            return None;
+        }
+        Some(Self {
+            owner: state.tabs.find(state.session_id?)?.identity(),
+            workspace: state.workspace_root.clone(),
+            transcript: state.transcript_epoch,
+            view: state.view,
+            mini: state.mini_replay,
+            quiet: state.quiet_mini(),
+            turn: state.shell_turn,
+            model: state.model_id.clone(),
+            effective: state.displayed_model().to_owned(),
+            agent: state.active_agent.clone(),
+            mode: state.mode,
+            totals: state.tokens,
+            total_tokens: state.total_tokens(),
+            tokens: state.token_label(),
+            cost: state.total_cost(4),
+            context: state.meter().map(|m| (m.context, m.cache, m.warning)),
+        })
+    }
+}
+
+#[derive(PartialEq)]
+pub(super) struct UsageMeter {
+    source: Reading,
+    pub(super) screen: Size,
+    hits: Vec<Rect>,
+    pressed: Option<Press>,
+}
+
+impl std::fmt::Debug for UsageMeter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UsageMeter").finish_non_exhaustive()
+    }
+}
+
+impl UsageMeter {
+    pub(super) fn new(state: &AppState, screen: Size, hits: Vec<Rect>) -> Option<Box<Self>> {
+        if hits.is_empty() {
+            return None;
+        }
+        Some(Box::new(Self {
+            source: Reading::current(state)?,
+            screen,
+            hits,
+            pressed: None,
+        }))
+    }
+
+    pub(super) fn redraw(&mut self, old: &mut Self) {
+        let pressed = old.pressed.take();
+        if *self == *old {
+            self.pressed = pressed;
+        }
+    }
+}
+
+/// A shortcut acts on the space available in the last private chat frame.
+/// Do not infer it from a transcript already narrowed by a dock or tabs.
+#[derive(Debug, PartialEq)]
+pub(super) struct Dock {
+    owner: super::tabs::Identity,
+    workspace: PathBuf,
+    mini: bool,
+    available: bool,
+}
+
 #[derive(Default, Debug)]
 pub(super) struct Sidebar {
-    folds: Option<(Uuid, Folds)>,
+    pub(super) dock: Option<Box<Dock>>,
     pub(super) panel: Option<Box<Panel>>,
+    pub(super) meter: Option<Box<UsageMeter>>,
     // A transient view, never labels. A new task list retires both the
     // open preview and a press that has not yet reached mouse-up.
     labels: Option<(Uuid, Size)>,
@@ -144,6 +239,7 @@ impl AppState {
     pub(super) fn retire_task_labels(&mut self) {
         self.sidebar.labels = None;
         self.sidebar.panel = None;
+        self.sidebar.meter = None;
     }
 
     pub(super) fn labels_visible(&self, screen: Size) -> bool {
@@ -178,11 +274,62 @@ impl AppState {
     }
 
     pub(super) fn sidebar_folds(&self) -> Folds {
-        self.sidebar
-            .folds
-            .filter(|(id, _)| Some(*id) == self.session_id)
-            .map(|(_, s)| s)
-            .unwrap_or_default()
+        Folds {
+            tasks: self.view.sidebar_tasks_folded,
+            servers: self.view.sidebar_servers_folded,
+        }
+    }
+
+    fn sidebar_owner(&self) -> Option<super::tabs::Identity> {
+        if self.worker_parent.is_some()
+            || self.directory_blurred
+            || !self.overlay.is_none()
+            || !self.prompt_available()
+            || self.permission_note.is_some()
+            || self.terminals.visible()
+            || self.selection.active()
+        {
+            return None;
+        }
+        Some(self.tabs.find(self.session_id?)?.identity())
+    }
+
+    pub(super) fn bind_sidebar_dock(&mut self, available: bool) {
+        self.sidebar.dock = self.sidebar_owner().map(|owner| {
+            Box::new(Dock {
+                owner,
+                workspace: self.workspace_root.clone(),
+                mini: self.mini_replay.is_some(),
+                available,
+            })
+        });
+    }
+
+    pub(super) fn toggle_session_sidebar(&mut self) {
+        let Some(dock) = self.sidebar.dock.as_ref() else {
+            return;
+        };
+        if Some(dock.owner) != self.sidebar_owner()
+            || dock.workspace != self.workspace_root
+            || dock.mini != self.mini_replay.is_some()
+        {
+            return;
+        }
+        if dock.available {
+            self.change_view(super::display::Setting::Sidebar, false);
+        } else {
+            self.open_overview();
+        }
+    }
+
+    pub(super) fn offers_usage(&self) -> bool {
+        self.view.mouse_capture
+            && self.worker_parent.is_none()
+            && !self.terminals.visible()
+            && !self.directory_blurred
+            && self.permission_note.is_none()
+            && self.pending_jump.is_none()
+            && self.offers_latest()
     }
 
     fn sidebar_enabled(&self) -> bool {
@@ -200,16 +347,14 @@ impl AppState {
     }
 
     pub(super) fn fold_sidebar(&mut self, action: Action) {
-        let Some(session) = self.session_id else {
+        if self.session_id.is_none() || !self.sidebar_enabled() {
             return;
-        };
-        let mut folds = self.sidebar_folds();
+        }
         match action {
-            Action::FoldTasks => folds.tasks = !folds.tasks,
-            Action::FoldServers => folds.servers = !folds.servers,
+            Action::FoldTasks => self.view.sidebar_tasks_folded ^= true,
+            Action::FoldServers => self.view.sidebar_servers_folded ^= true,
             _ => return,
         }
-        self.sidebar.folds = Some((session, folds));
         self.sidebar.panel = None;
     }
 
@@ -222,11 +367,14 @@ impl AppState {
             event,
             Event::Resize(..) | Event::FocusLost | Event::FocusGained | Event::Paste(_)
         ) {
+            self.sidebar.dock = None;
             if let Overlay::Overview(menu) = &mut self.overlay {
                 menu.page = 0;
             }
         }
-        self.sidebar.panel.as_mut()?.pressed.take()
+        let meter = self.sidebar.meter.as_mut().and_then(|m| m.pressed.take());
+        let panel = self.sidebar.panel.as_mut().and_then(|p| p.pressed.take());
+        meter.or(panel)
     }
 
     pub(super) fn sidebar_input(&mut self, event: &Event, prior: Option<Press>) -> Option<Control> {
@@ -250,30 +398,53 @@ impl AppState {
         let Event::Mouse(mouse) = event else {
             return None;
         };
-        if !mouse.modifiers.is_empty() || !self.sidebar_enabled() {
-            return None;
-        }
-        let folds = self.sidebar_folds();
-        let panel = self.sidebar.panel.as_mut()?;
-        if Some(panel.session) != self.session_id
-            || panel.workspace != self.workspace_root
-            || panel.folds != folds
+        if !mouse.modifiers.is_empty()
+            || !matches!(
+                mouse.kind,
+                MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+            )
         {
             return None;
         }
         let position = Position::new(mouse.column, mouse.row);
-        let (_, action) = panel
-            .targets
-            .iter()
-            .find(|(rect, _)| rect.contains(position))?;
-        let press = Press(*action, position);
+        let (action, pressed) = if self
+            .sidebar
+            .meter
+            .as_ref()
+            .is_some_and(|m| m.hits.iter().any(|rect| rect.contains(position)))
+        {
+            let reading = Reading::current(self)?;
+            let meter = self.sidebar.meter.as_mut()?;
+            if meter.source != reading {
+                return None;
+            }
+            (Action::Overview, &mut meter.pressed)
+        } else {
+            if !self.sidebar_enabled() {
+                return None;
+            }
+            let folds = self.sidebar_folds();
+            let panel = self.sidebar.panel.as_mut()?;
+            if Some(panel.session) != self.session_id
+                || panel.workspace != self.workspace_root
+                || panel.folds != folds
+            {
+                return None;
+            }
+            let (_, action) = panel
+                .targets
+                .iter()
+                .find(|(rect, _)| rect.contains(position))?;
+            (*action, &mut panel.pressed)
+        };
+        let press = Press(action, position);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                panel.pressed = Some(press);
+                *pressed = Some(press);
                 Some(Control::Pressed)
             }
             MouseEventKind::Up(MouseButton::Left) if prior == Some(press) => {
-                Some(Control::Activate(*action))
+                Some(Control::Activate(action))
             }
             _ => None,
         }

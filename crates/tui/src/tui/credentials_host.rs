@@ -99,13 +99,9 @@ impl Host {
     }
 
     pub(super) fn connect_model(&mut self, ticket: Uuid) {
-        let Some((session, selected)) = self.state.model_connection(ticket) else {
+        let Some(session) = self.state.leave_picker_for_credentials(ticket) else {
             return;
         };
-        if self.state.selected_model() != Some(selected) {
-            return;
-        }
-        self.state.close_overlay();
         match self.model_provider_target(session, ticket) {
             Ok(target) => {
                 let mut form = Form::new(session, self.runtime.workspace_root.clone(), target);

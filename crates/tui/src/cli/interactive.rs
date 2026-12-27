@@ -61,7 +61,8 @@ pub struct InteractiveArgs {
     /// Catalog ID or provider/model, optionally with a #reasoning variant.
     #[arg(short = 'm', long, value_name = "ID")]
     pub model: Option<String>,
-    /// Start with a custom primary agent, or build for the default agent.
+    /// Select build, read-only plan (including a custom plan.md) or a custom primary.
+    /// Use --mode plan to keep the current primary in read-only mode.
     #[arg(long, value_name = "NAME")]
     pub agent: Option<String>,
     /// Override the selected session's mode.
@@ -211,12 +212,13 @@ pub(super) async fn launch_mini(
 }
 
 async fn launch_with_layout(
-    args: InteractiveArgs,
+    mut args: InteractiveArgs,
     mini: Option<MiniLayout>,
     auto: bool,
     piped_bytes: usize,
     log_level: Option<LogLevel>,
 ) -> Result<i32, CliError> {
+    args.mode = CliMode::requested(args.mode, args.agent.as_deref())?;
     let deferred_log = args.defer_logging(log_level);
     let root = match args.directory {
         Some(dir) => dir,
@@ -288,6 +290,8 @@ async fn launch_with_layout(
     // Resolve the explicit variant, continued chat or mode default once.
     // The same immutable snapshot owns both key setup and the live runtime.
     let loaded = ConfigLoader::new(paths).load()?;
+    let requested_agent =
+        super::resolve_plan_alias(args.agent.as_deref(), loaded.plan_file_present);
     let mut notices = Vec::new();
     let (id, variant) = if let Some(model) = &args.model {
         let (id, variant) = model::resolve(&loaded.catalog, model)?;
@@ -315,7 +319,7 @@ async fn launch_with_layout(
         }
         (id, None)
     };
-    if let Some(requested) = args.agent.as_deref() {
+    if let Some(requested) = requested_agent {
         if let Some(id) = id.as_deref() {
             loaded.resolve_model(id)?;
         }
@@ -371,7 +375,7 @@ async fn launch_with_layout(
         &runtime,
         existing,
         mode,
-        args.agent.as_deref(),
+        requested_agent,
         args.fork,
         None,
         |notice| notices.push(notice),

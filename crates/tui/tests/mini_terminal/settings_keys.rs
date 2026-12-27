@@ -1,5 +1,99 @@
 use super::*;
 
+#[test]
+fn sidebar_folds_follow_the_user_across_relaunch_and_the_legacy_sidebar_chord() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let template =
+        Pty::fixture_command(dir, "http://127.0.0.1:1", &["tui"], None, None, None, None);
+    let paths = ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+    fs::write(
+        paths.data_dir.join("tui-keys.json"),
+        r#"{"keybinds":{"session.fork":"none","session.sidebar.toggle":"<leader>b"}}"#,
+    )
+    .unwrap();
+    let prefs = paths.data_dir.join("tui-view.json");
+    let launch = || {
+        let mut cmd = Command::new(template.get_program());
+        cmd.current_dir(template.get_current_dir().unwrap())
+            .env_clear()
+            .envs(template.get_envs().map(|(k, v)| (k, v.unwrap())))
+            .args(template.get_args());
+        let mut term = Pty::attach_with_size(cmd, false, geometry(35, 140));
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(35.try_into().unwrap(), 140.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        screen.wait(&mut term, &["RECENT_REPLY", "ready"]);
+        (term, screen)
+    };
+    let click = |term: &mut Pty, screen: &WorkbenchScreen, label: &str| {
+        let (x, y) = screen
+            .parser
+            .screen()
+            .rows(0, 140)
+            .enumerate()
+            .find_map(|(row, text)| {
+                text.split_once(label)
+                    .map(|(left, _)| (ratatui::text::Span::raw(left).width() + 1, row + 1))
+            })
+            .unwrap();
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+    };
+    let (mut first, mut screen) = launch();
+    first.send(b"UNSENT_FOLD_DRAFT\x18b");
+    screen.wait(
+        &mut first,
+        &["View tasks", "View server status", "UNSENT_FOLD_DRAFT"],
+    );
+    click(&mut first, &screen, "Tasks");
+    screen.check(
+        &mut first,
+        &["▸ Tasks", "View server status"],
+        &["No live task list", "View tasks"],
+    );
+    click(&mut first, &screen, "MCP servers");
+    screen.check(
+        &mut first,
+        &["▸ Tasks", "▸ MCP servers", "UNSENT_FOLD_DRAFT"],
+        &["View server status"],
+    );
+    first.shutdown();
+    let saved = fs::read_to_string(&prefs).unwrap();
+    assert!(!saved.contains("UNSENT_FOLD_DRAFT") && !saved.contains("private_title"));
+    let config: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(config["sidebar_tasks_folded"], true);
+    assert_eq!(config["sidebar_servers_folded"], true);
+    let (mut next, mut screen) = launch();
+    screen.check(
+        &mut next,
+        &["▸ Tasks", "▸ MCP servers"],
+        &["View tasks", "View server status", "UNSENT_FOLD_DRAFT"],
+    );
+    next.send(b"\x18b");
+    screen.check(&mut next, &["RECENT_REPLY"], &["Session usage"]);
+    next.send(b"\x18b");
+    screen.check(
+        &mut next,
+        &["▸ Tasks", "▸ MCP servers"],
+        &["View tasks", "View server status"],
+    );
+    click(&mut next, &screen, "Tasks");
+    screen.check(
+        &mut next,
+        &["View tasks", "▸ MCP servers"],
+        &["View server status"],
+    );
+    next.shutdown();
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(&prefs).unwrap()).unwrap();
+    assert!(config.get("sidebar_tasks_folded").is_none());
+    assert_eq!(config["sidebar_servers_folded"], true);
+    for term in [&first, &next] {
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("UNSENT_FOLD_DRAFT") && !primary.contains("MCP servers"));
+    }
+}
+
 struct QueueFixture {
     _root: tempfile::TempDir,
     server: MockCassetteServer,
@@ -123,6 +217,75 @@ async fn queue_picker_respects_modal_shortcuts_and_disable_in_both_layouts() {
             assert_eq!(fs::read_to_string(keys).unwrap(), profile);
             server.shutdown().await;
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_first_shortcut_requires_ctrl_k_before_restoring_or_pausing_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let QueueFixture {
+            _root,
+            server,
+            release,
+            keys,
+            mut term,
+            mut screen,
+        } = held_queue_with_profile(mode, "{}").await;
+        term.send(b"PRIVATE_FIRST\x11PRIVATE_SECOND\x11");
+        screen.wait(&mut term, &["2 queued", "PRIVATE_FIRST", "PRIVATE_SECOND"]);
+        // Type and erase a marker after each event. Every attempt starts
+        // with an empty draft that would otherwise accept restoration.
+        for (event, marker) in [
+            (b"\x1b[107;6u".as_slice(), "CHECK_SHIFT"),
+            (b"\x1b[107;13u", "CHECK_SUPER"),
+            (b"\x1b[107;5:2u", "CHECK_HELD"),
+            (b"\x1b[107;5:3u", "CHECK_RELEASE"),
+        ] {
+            term.send(event);
+            term.send(marker.as_bytes());
+            screen.wait(&mut term, &[marker]);
+            let frame = screen.parser.screen().contents();
+            assert!(
+                frame.contains("2 queued") && !frame.contains("1 paused"),
+                "{mode} {marker}"
+            );
+            term.send(&vec![0x7f; marker.len()]);
+            screen.check(
+                &mut term,
+                &["2 queued", "PRIVATE_FIRST", "PRIVATE_SECOND"],
+                &[marker],
+            );
+        }
+
+        term.send(b"\x0b\x11");
+        screen.check(
+            &mut term,
+            &["1 paused", "PRIVATE_FIRST", "PRIVATE_SECOND"],
+            &["2 queued"],
+        );
+        term.send(b"_recovered");
+        screen.wait(&mut term, &["PRIVATE_FIRST_recovered", "1 paused"]);
+        release.send(()).unwrap();
+        screen.wait(
+            &mut term,
+            &[
+                if mode == "mini" {
+                    "1 step"
+                } else {
+                    "Turn complete"
+                },
+                "PRIVATE_FIRST_recovered",
+                "1 paused",
+                "PRIVATE_SECOND",
+            ],
+        );
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].body.contains("PRIVATE_"));
+        assert!(!Pty::primary(&term.bytes).contains("PRIVATE_"));
+        assert_eq!(fs::read_to_string(keys).unwrap(), "{}");
+        server.shutdown().await;
     }
 }
 
@@ -722,6 +885,97 @@ fn hidden_diff_shortcut_guides_only_to_the_current_prompt_setting_in_both_layout
             assert!(
                 !primary.contains("/diff session") && !primary.contains("Tool details are hidden.")
             );
+        }
+    }
+}
+
+#[test]
+fn visibility_shortcuts_never_reveal_hidden_text_through_old_or_modified_keys() {
+    use opencode_core::MessagePart;
+    for mode in ["tui", "mini"] {
+        for remapped in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let (mut cmd, id) =
+                Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+            cmd.env("TERM", "xterm-kitty")
+                .env("TERM_PROGRAM", "kitty")
+                .args(["-s", &id.to_string()]);
+            let paths =
+                ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+            let keys = if remapped {
+                r#"{"session.toggle.thinking":"f4","session.tool.details":"f5"}"#
+            } else {
+                r#"{"session.toggle.thinking":"none","session.tool.details":"none"}"#
+            };
+            fs::write(paths.data_dir.join("tui-keys.json"), keys).unwrap();
+            let prefs = paths.data_dir.join("tui-view.json");
+            let initial = r#"{"hide_thinking":true,"hide_tool_details":true}"#;
+            fs::write(&prefs, initial).unwrap();
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            db.append_message(&Message::new(
+                id,
+                Role::Assistant,
+                vec![
+                    MessagePart::reasoning("PRIVATE_THOUGHT", None),
+                    MessagePart::text("VISIBLE_ANSWER"),
+                ],
+                opencode_core::now_millis() + 5,
+            ))
+            .unwrap();
+            let before = db.load_messages(id).unwrap();
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.check(&mut term, &["VISIBLE_ANSWER"], &["PRIVATE_THOUGHT"]);
+            term.send(b"KEEP_DRAFT\x1bOR");
+            screen.check(
+                &mut term,
+                &["Transcript display", "Thinking", "Tool details"],
+                &["Thinking · F6", "Tool details · F7"],
+            );
+            if remapped {
+                screen.wait(&mut term, &["Thinking · F4", "Tool details · F5"]);
+            }
+            term.send(b"\x1b[17~\x1b[18~\x1b[27u_OLD");
+            screen.check(&mut term, &["KEEP_DRAFT_OLD"], &["Transcript display"]);
+            assert_eq!(fs::read_to_string(&prefs).unwrap(), initial);
+            term.send(b"\x1b[17;9~\x1b[18;9~_MOD");
+            screen.wait(&mut term, &["KEEP_DRAFT_OLD_MOD"]);
+            assert_eq!(fs::read_to_string(&prefs).unwrap(), initial);
+            assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_THOUGHT"));
+
+            if remapped {
+                term.send(b"\x1bOR");
+                screen.wait(&mut term, &["Transcript display", "Thinking · F4"]);
+                term.send(b"\x1bOS\x1b[27u_A");
+                screen.check(
+                    &mut term,
+                    &["KEEP_DRAFT_OLD_MOD_A", "PRIVATE_THOUGHT"],
+                    &["Transcript display"],
+                );
+                let read = || {
+                    serde_json::from_slice::<serde_json::Value>(&fs::read(&prefs).unwrap()).unwrap()
+                };
+                assert_eq!(read()["hide_thinking"], false);
+                assert_eq!(read()["hide_tool_details"], true);
+
+                term.send(b"\x1bOR");
+                screen.wait(&mut term, &["Transcript display", "Tool details · F5"]);
+                term.send(b"\x1bOS\x1b[15~\x1bOR_B");
+                screen.check(
+                    &mut term,
+                    &["KEEP_DRAFT_OLD_MOD_A_B", "VISIBLE_ANSWER"],
+                    &["Transcript display", "PRIVATE_THOUGHT"],
+                );
+                assert_eq!(read()["hide_thinking"], true);
+                assert_eq!(read()["hide_tool_details"], false);
+            }
+            term.shutdown();
+            assert_eq!(db.load_messages(id).unwrap(), before);
+            let primary = Pty::primary(&term.bytes);
+            for text in ["KEEP_DRAFT", "PRIVATE_THOUGHT", "VISIBLE_ANSWER"] {
+                assert!(!primary.contains(text));
+            }
         }
     }
 }

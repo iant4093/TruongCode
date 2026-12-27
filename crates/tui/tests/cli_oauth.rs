@@ -1517,6 +1517,107 @@ async fn mcp_auth_re_authentication_replaces_the_stored_tokens_and_keeps_0600() 
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_mcp_receipts_distinguish_local_and_remote_effects_without_repeating_them() {
+    let cases = [
+        (Some(200), "The token was revoked and local tokens were deleted but printing failed."),
+        (Some(500), "Local tokens were deleted but revocation and printing failed. Review the remote account."),
+        (None, "Local tokens were deleted without revocation but printing failed. Review the remote account."),
+    ];
+    for (response, message) in cases {
+        let env = TestEnv::new();
+        let mock = MockServer::start().await;
+        env.write_oauth_config(&mock.base);
+        let store = opencode_integrations::mcp::OAuthTokenStore::new(env.auth_store_path());
+        let mut running = RunningAuth::spawn(
+            &env,
+            &[
+                "mcp",
+                "auth",
+                SERVER_NAME,
+                "--no-browser",
+                "--timeout",
+                "20",
+            ],
+        )
+        .await;
+        let timeout = Duration::from_secs(20);
+        let url = running.read_auth_url(timeout).await;
+        // The callback is still pending, so this always closes the pipe
+        // before the CLI has a chance to write its success receipt.
+        drop(running.stdout.take().unwrap());
+        let (_, status, _) = tokio::task::spawn_blocking(move || simulate_browser(&url))
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        let (exit, stdout, stderr) = running.finish(timeout).await;
+        assert_eq!(exit.code(), Some(1));
+        assert!(stdout.is_empty() && !stderr.contains("panicked"));
+        assert_eq!(
+            stderr.lines().last(),
+            Some("error: MCP sign-in succeeded and tokens were saved but printing failed.")
+        );
+        let mut stored = store.read_server(SERVER_NAME).unwrap().unwrap();
+        let access = &stored.tokens.access_token;
+        let refresh = stored.tokens.refresh_token.as_deref().unwrap();
+        assert_no_tokens(
+            &stderr,
+            &[access, refresh, "auth-code-cli-secret-2"],
+            "sign-in",
+        );
+        mock.with(|state| {
+            assert_eq!(state.token_forms.len(), 1);
+            assert!(state.access_tokens.contains(access));
+            if let Some(code) = response {
+                state.revoke_status = code;
+            }
+        });
+        if response.is_none() {
+            stored.discovery = None;
+            store.write_server(SERVER_NAME, &stored).unwrap();
+        }
+        let mut other = stored.clone();
+        other.tokens.access_token = "synthetic-unrelated".into();
+        other.tokens.refresh_token = None;
+        store.write_server("other", &other).unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let child = env
+            .command(&["mcp", "logout", SERVER_NAME])
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let logout = tokio::time::timeout(timeout, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(logout.status.code(), Some(1));
+        assert!(logout.stdout.is_empty());
+        let error = String::from_utf8(logout.stderr).unwrap();
+        assert_eq!(error.lines().last().unwrap(), format!("error: {message}"));
+        assert!(!error.contains("panicked"));
+        assert_no_tokens(
+            &error,
+            &[access, refresh, "synthetic-unrelated"],
+            "sign-out",
+        );
+        assert!(store.read_server(SERVER_NAME).unwrap().is_none());
+        assert!(store.read_server("other").unwrap().as_ref() == Some(&other));
+        mock.with(|state| {
+            assert_eq!(state.token_forms.len(), 1);
+            assert_eq!(state.revoke_forms.len(), usize::from(response.is_some()));
+            assert_eq!(
+                state.refresh_tokens.contains_key(refresh),
+                response != Some(200)
+            );
+            if let Some(form) = state.revoke_forms.first() {
+                assert!(form["token"] == refresh);
+            }
+        });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_logout_preserves_replacement_during_revocation() {
     for response in [200, 500] {
         let env = TestEnv::new();

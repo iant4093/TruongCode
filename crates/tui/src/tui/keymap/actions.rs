@@ -173,7 +173,7 @@ impl AppState {
             First => TranscriptMotion::First.apply(self),
             Latest => TranscriptMotion::Latest.apply(self),
             Overview => self.open_overview(),
-            Sidebar => self.change_view(Setting::Sidebar, false),
+            Sidebar => self.toggle_session_sidebar(),
             Scrollbar => self.change_view(Setting::Scrollbar, false),
             Exploration => self.change_view(Setting::Exploration, false),
             Verbosity => self.change_view(Setting::Verbosity, false),

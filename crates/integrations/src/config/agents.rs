@@ -256,6 +256,10 @@ pub struct CustomAgentDefinition {
 pub struct LoadedCustomAgents {
     /// Effective custom agents in deterministic name order.
     pub agents: BTreeMap<String, CustomAgentDefinition>,
+    /// A plan.md entry was discovered in a supported agent directory.
+    /// Even a disabled, invalid or skipped file reserves the spelling so
+    /// an explicit request cannot silently start a different primary.
+    pub plan_file_present: bool,
     /// Human-readable notices (skipped definitions, ignored fields). Never
     /// contains file contents or secrets.
     pub notices: Vec<String>,
@@ -982,7 +986,9 @@ pub fn load_custom_agent_manager(
     paths: &ConfigPaths,
 ) -> Result<LoadedCustomAgentManager, ConfigError> {
     let mut candidates: Vec<AgentRowCandidate> = Vec::new();
-    let LoadedCustomAgents { agents, notices } = load_agent_layers(paths, Some(&mut candidates))?;
+    let LoadedCustomAgents {
+        agents, notices, ..
+    } = load_agent_layers(paths, Some(&mut candidates))?;
 
     let global_present: BTreeSet<String> = candidates
         .iter()
@@ -1089,6 +1095,9 @@ fn collect_agent_rows(
             ));
             continue;
         };
+        if file_name == "plan.md" {
+            selection.loaded.plan_file_present = true;
+        }
         if file_name.starts_with('.') {
             continue;
         }

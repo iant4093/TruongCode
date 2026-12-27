@@ -1,6 +1,6 @@
 import type { QueueTarget, SendPromptResult } from '../contract';
 import {
-  queueStorageKey, removeQueuedPrompt, replaceSavedQueues, saveQueueAppend,
+  markPromptRecall, queueStorageKey, removeQueuedPrompt, replaceSavedQueues, saveQueueAppend,
   type FollowUpStorage, type QueuedPrompt, type QueueStore,
 } from './followups';
 
@@ -45,11 +45,13 @@ export function queueDelivery(store: QueueStore, item: QueuedPrompt, target: Des
   const attempt = deliveryAttemptId();
   if (!attempt) return;
   const destination = { ...target };
-  const { target: _owner, ...content } = item;
+  const { target: _owner, recall: _stamp, ...content } = item;
   const pending: QueuedPrompt = { ...content, delivery: { attempt, destination }, sending: true };
+  markPromptRecall(pending, item);
   const next = rows.slice();
   next[index] = pending;
-  const details = (row: QueuedPrompt) => JSON.stringify([row.target, row.overrides, row.delivery]);
+  const details = (row: QueuedPrompt) =>
+    JSON.stringify([row.target, row.overrides, row.delivery, row.recall, row.heldOnRestore]);
   const original = details(item);
   const sent = details(pending);
   const { id, text, createdAt } = item;

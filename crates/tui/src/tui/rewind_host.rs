@@ -600,7 +600,7 @@ impl SavedRows {
             self.last = Some(message.id);
             self.reply_time = matches!(message.parts.as_slice(), [
                 MessagePart::Text{text}, MessagePart::StepMeta{..}
-            ] if crate::tui::tabs::reply_mention(text).is_some())
+            ] if crate::tui::tabs::reply_reference(text).is_some())
             .then_some(message.created_at);
         }
         self.window.include(std::slice::from_ref(message));

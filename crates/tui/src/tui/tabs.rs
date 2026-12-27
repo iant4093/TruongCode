@@ -123,6 +123,48 @@ pub(super) fn mention_at(text: &str) -> Option<Uuid> {
 /// link, code span, filename or similarly shaped identifier. Only one
 /// literal in a short, unambiguous line of prose is eligible.
 pub(super) fn reply_mention(text: &str) -> Option<Uuid> {
+    let (before, _) = text.split_once(PREFIX)?;
+    let token = &text[before.len()..];
+    let id = mention_at(token)?;
+    reply_prose(text, before, token.get(MENTION_LEN..)?, id)
+}
+
+/// A bare UUID can stand for many things. Only recognize it as a
+/// possible chat when the *entire* inline code span is one such ID.
+/// The caller still needs a matching, open, idle destination.
+pub(super) struct ReplyReference {
+    pub target: Uuid,
+    // UTF-8 byte range after removing only the two Markdown delimiters.
+    pub inline: Option<std::ops::Range<usize>>,
+}
+
+pub(super) fn reply_reference(text: &str) -> Option<ReplyReference> {
+    if text.len() > 4096 {
+        return None;
+    }
+    let Some((before, rest)) = text.split_once('`') else {
+        return Some(ReplyReference {
+            target: reply_mention(text)?,
+            inline: None,
+        });
+    };
+    let (code, tail) = rest.split_once('`')?;
+    let id = code.strip_prefix(PREFIX).unwrap_or(code);
+    if id.len() != 36
+        || [before, tail].iter().any(|part| {
+            part.split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+                .any(|token| token.len() == 36 && Uuid::parse_str(token).is_ok())
+        })
+    {
+        return None;
+    }
+    Some(ReplyReference {
+        target: reply_prose(text, before, tail, Uuid::parse_str(id).ok()?)?,
+        inline: Some(before.len()..before.len() + code.len()),
+    })
+}
+
+fn reply_prose(text: &str, before: &str, tail: &str, id: Uuid) -> Option<Uuid> {
     if text.len() > 4096
         || text.trim() != text
         || text.starts_with("- ")
@@ -140,10 +182,6 @@ pub(super) fn reply_mention(text: &str) -> Option<Uuid> {
     {
         return None;
     }
-    let (before, _) = text.split_once(PREFIX)?;
-    let token = &text[before.len()..];
-    let id = mention_at(token)?;
-    let tail = token.get(MENTION_LEN..)?;
     let after = tail.strip_prefix(['.', ',', ';', '?', '!']).unwrap_or(tail);
     if id.is_nil()
         || (!before.is_empty() && !before.ends_with(' '))

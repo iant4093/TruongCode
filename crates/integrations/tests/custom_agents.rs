@@ -804,3 +804,29 @@ fn modern_flag_precedes_legacy_without_enabling_hidden_grants_or_erasing_legacy_
     assert_eq!(agent.body, "New project body.");
     assert!(agent.permissions.is_empty());
 }
+
+#[test]
+fn plan_file_presence_follows_the_same_snapshot_even_for_ignored_definitions() {
+    let fixture = Fixture::new();
+    let empty = fixture.load();
+    for directory in [
+        &fixture.paths.global_agent_alias_dir,
+        &fixture.paths.global_agents_dir,
+        &fixture.paths.project_agent_alias_dir,
+        &fixture.paths.project_agents_dir,
+    ] {
+        let file = directory.join("plan.md");
+        for body in ["---\nmode: invalid\n---\nx", "---\ndisabled: true\n---\n"] {
+            fixture.write(&file, body);
+            let loaded = fixture.load();
+            assert!(loaded.plan_file_present);
+            assert!(!loaded.custom_agents.contains_key("plan"));
+        }
+        fixture.write(&file, "---\nmode: primary\n---\nPlan carefully");
+        let current = fixture.load();
+        fs::remove_file(&file).unwrap();
+        assert!(current.plan_file_present && current.custom_agents.contains_key("plan"));
+        assert!(!fixture.load().plan_file_present);
+    }
+    assert!(!empty.plan_file_present);
+}

@@ -26,6 +26,7 @@ export function steerText(input: string): string | null {
 
 export interface DirectSteer {
   key: number;
+  authored?: boolean;
   target: ActiveSteer;
   delivery: SteerDelivery;
   restore?: RejectedDraft;
@@ -103,7 +104,7 @@ export class DirectSteers {
 
   release(target: ActiveSteer) { this.reserved.delete(target); }
 
-  start(target: ActiveSteer, prompt: string, draft: RejectedDraft | undefined): DirectSteer | null {
+  start(target: ActiveSteer, prompt: string, draft: RejectedDraft | undefined, authored = false): DirectSteer | null {
     if (!this.reserved.delete(target)) return null;
     // The runner normalizes the outside whitespace at admission. An expanded
     // command can only be copied as text, never submitted for expansion again.
@@ -113,7 +114,7 @@ export class DirectSteers {
       keepRejectedDraft(draft) && !draft.pendingAttachments.length &&
       !/^[\s\p{Cc}\p{Cf}]*[!/]/u.test(draft.draft) && !isPrivateCommand(draft.draft) &&
       !isPrivatePrefix(draft.draft) ? draft : undefined;
-    const entry = { key: ++this.index, target, delivery, restore };
+    const entry = { key: ++this.index, target, delivery, restore, authored: authored && !!restore };
     this.pending.add(entry);
     return entry;
   }

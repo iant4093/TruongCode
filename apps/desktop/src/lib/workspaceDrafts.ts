@@ -3,7 +3,8 @@ import type { ReasoningVariantId } from '../contract';
 import { isAccessMode, loadAccessModes, saveAccessModes, type AccessMode } from './accessMode';
 import { loadDrafts, MAX_DRAFT_LENGTH, MAX_DRAFT_ENTRIES, saveDrafts } from './drafts';
 import {
-  loadQueueStore, MAX_QUEUE_ITEMS, parseQueueStore, plainSteerText, saveQueueStore, type QueuedPrompt,
+  compareQueueRecall, loadQueueStore, markPromptRecall, MAX_QUEUE_ITEMS, parseQueueStore,
+  plainSteerText, retireQueueRecall, saveQueueStore, type QueuedPrompt,
 } from './followups';
 import { deliveryAttemptId } from './queueDelivery';
 import { clearNewThreadDraftMeta } from './newThreadDraft';
@@ -128,7 +129,7 @@ type QueueLink = {
 };
 
 function routing(row: QueuedPrompt) {
-  return JSON.stringify([row.target, row.overrides, row.delivery]);
+  return JSON.stringify([row.target, row.overrides, row.delivery, row.recall]);
 }
 
 /** Snapshot by reference for the long strings. Only short metadata is encoded. */
@@ -217,8 +218,9 @@ export function loadWorkspaceDrafts(storage = local()): DraftBook {
   }
 }
 
-function workspaceDraftWire(book: DraftBook): string {
+function workspaceDraftWire(book: DraftBook, compare = false): string {
   const entries = book.entries.slice(-MAX_DRAFT_ENTRIES).map(entry).filter(Boolean);
+  if (compare) entries.forEach(row => compareQueueRecall(row?.queue));
   const unassigned = content(book.unassigned, true);
   return JSON.stringify({ version: 1, entries, unassigned });
 }
@@ -235,7 +237,7 @@ export interface DraftDelivery {
 }
 
 export function draftDelivery(
-  book: DraftBook, workspace: string, source: string | QueuedPrompt,
+  book: DraftBook, workspace: string, source: string | QueuedPrompt, authored = false,
 ): DraftDelivery | undefined {
   const draft = draftAt(book, workspace);
   if (!draft) return;
@@ -246,14 +248,18 @@ export function draftDelivery(
   if (typeof source === 'string') {
     if (draft.text !== source || !plainSteerText(source.trim()) || isPrivateCommand(source) ||
         source.length > MAX_DRAFT_LENGTH || queue.length >= MAX_QUEUE_ITEMS) return;
-    return { workspace, index: 0, pending: { id: attempt, text: source, createdAt: Date.now(), delivery } };
+    const pending = { id: attempt, text: source, createdAt: Date.now(), delivery };
+    if (authored) markPromptRecall(pending);
+    return { workspace, index: 0, pending };
   }
   const index = queue.findIndex(row => row.id === source.id);
   const item = queue[index];
   if (!item || item.text !== source.text || item.createdAt !== source.createdAt ||
       routing(item) !== routing(source) || source.sending) return;
   const { id, text, createdAt, overrides } = item;
-  return { workspace, index, original: source, pending: { id, text, createdAt, ...(overrides && { overrides }), delivery } };
+  const pending = { id, text, createdAt, ...(overrides && { overrides }), delivery };
+  markPromptRecall(pending, source);
+  return { workspace, index, original: source, pending };
 }
 
 export function withDraftDelivery(queue: QueuedPrompt[] = [], { pending, index }: DraftDelivery) {
@@ -285,10 +291,11 @@ export function replaceWorkspaceDrafts(
     return false;
   }
   try {
-    if (storage.getItem(WORKSPACE_DRAFTS_KEY) !== workspaceDraftWire(previous)) return false;
+    if (storage.getItem(WORKSPACE_DRAFTS_KEY) !== workspaceDraftWire(previous, true)) return false;
     const value = workspaceDraftWire(candidate);
     if (value.length > MAX_BOOK_LENGTH) return false;
     storage.setItem(WORKSPACE_DRAFTS_KEY, value);
+    candidate.entries.forEach(row => retireQueueRecall(row.queue));
     return storage.getItem(WORKSPACE_DRAFTS_KEY) === value;
   } catch {
     return false;
@@ -301,7 +308,7 @@ export function replaceSavedDraftQueue(
 ): boolean {
   if (!storage || current.entries.some(row => row.workspace !== workspace && !next.entries.includes(row))) return false;
   try {
-    return storage.getItem(WORKSPACE_DRAFTS_KEY) === workspaceDraftWire(current) &&
+    return storage.getItem(WORKSPACE_DRAFTS_KEY) === workspaceDraftWire(current, true) &&
       saveWorkspaceDrafts(next, storage) && storage.getItem(WORKSPACE_DRAFTS_KEY) === workspaceDraftWire(next);
   } catch {
     return false;
@@ -314,6 +321,7 @@ export function saveWorkspaceDrafts(book: DraftBook, storage = local()): boolean
     const value = workspaceDraftWire(book);
     if (value.length > MAX_BOOK_LENGTH) return false;
     storage.setItem(WORKSPACE_DRAFTS_KEY, value);
+    book.entries.forEach(row => retireQueueRecall(row.queue));
     return true;
   } catch {
     return false;

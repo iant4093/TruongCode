@@ -1,5 +1,148 @@
-//! An explicit count requests ordinary terminal output without entering the pager.
+//! Read-only listings, including direct output without entering a pager.
 use super::*;
+
+#[test]
+fn narrow_catalog_lists_preserve_full_routes_prices_and_descriptions_only_wrapping_human_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let catalog = root.path().join("models.toml");
+    let model = format!("reviewer-{}-ultra", "界e\u{301}".repeat(10));
+    fs::create_dir_all(&paths.global_config_dir).unwrap();
+    fs::write(&paths.global_config, format!("default_model = '{model}'\n")).unwrap();
+    fs::write(
+        &catalog,
+        format!(
+            r#"
+[[providers]]
+id = "test"
+kind = "anthropic"
+base_url = "http://127.0.0.1:9"
+api_key_env = "PICKER_TEST_API_KEY"
+
+[[models]]
+id = "{model}"
+provider = "test"
+context_window = 200000
+max_output = 32768
+supports_tools = true
+supports_thinking = true
+supports_caching = true
+input_cost_per_mtok = 0.0001234567
+output_cost_per_mtok = 4.5078125
+
+[[models]]
+id = "chat-only"
+provider = "test"
+context_window = 4096
+max_output = 2048
+supports_tools = false
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0.0
+output_cost_per_mtok = 0.0
+"#
+        ),
+    )
+    .unwrap();
+    let agents = paths.workspace_root.join(".opencode/agents");
+    let commands = paths.workspace_root.join(".opencode/commands");
+    fs::create_dir_all(&agents).unwrap();
+    fs::create_dir_all(&commands).unwrap();
+    fs::write(agents.join("reviewer.md"), format!(
+        "---\ndescription: Project reviewer · 東京\nmode: primary\nmodel: {model}\ntools: read, glob, grep\n---\nPRIVATE_AGENT\n"
+    )).unwrap();
+    fs::write(commands.join("release-notes.md"), format!(
+        "---\ndescription: Draft release notes · 東京\nargument-hint: <{model}>\n---\nPRIVATE_TEMPLATE $ARGUMENTS\n"
+    )).unwrap();
+
+    let command = |args: &[&str]| {
+        let mut cmd = export_command(root.path(), &paths.workspace_root, args);
+        cmd.env("OPENCODE_RS_MODELS", &catalog);
+        cmd
+    };
+    let terminal = |args: &[&str], width| {
+        let mut pty = Pty::attach_at_width(command(args), false, width);
+        wait_for_export_exit(&mut pty, 0);
+        let text = String::from_utf8(pty.bytes.clone())
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
+        assert!(!text.contains(KEY));
+        text
+    };
+    let narrow = |args: &[&str], width| {
+        let text = terminal(args, width);
+        assert!(!text.contains("PRIVATE_") && !text.contains('\u{202e}'));
+        let cols = if width == 0 { 80 } else { usize::from(width) };
+        for row in text.lines() {
+            assert!(
+                ratatui::text::Span::raw(row).width() <= cols,
+                "{width}: {row:?}"
+            );
+            assert!(!row.trim_start().starts_with('\u{301}'));
+        }
+        text.split_whitespace().collect::<String>()
+    };
+    for args in [&["models"][..], &["agents", "list"], &["commands", "list"]] {
+        let plain = command(args).output().unwrap();
+        assert!(plain.status.success() && plain.stderr.is_empty());
+        assert_eq!(terminal(args, 512).as_bytes(), plain.stdout);
+        let json = [args, &["--json"]].concat();
+        let encoded = terminal(&json, 14);
+        assert_eq!(encoded.as_bytes(), command(&json).output().unwrap().stdout);
+        serde_json::from_str::<serde_json::Value>(&encoded).unwrap();
+        for width in [0, 14, 36, 60, 90] {
+            let text = narrow(args, width);
+            assert!(text.contains(&model), "{args:?}: {text}");
+            let fields: &[&str] = match args[0] {
+                "models" => &[
+                    "DEFAULT*",
+                    "CONTEXT200000",
+                    "OUTPUT32768",
+                    "TOOLSno",
+                    "INPUT$/MTOK0.0001234567",
+                    "OUTPUT$/MTOK4.5078125",
+                    "OUTPUT$/MTOKunknown",
+                    "chat-only",
+                    "Defaultforbuildmode:",
+                ],
+                "agents" => &[
+                    "reviewer",
+                    "primary",
+                    "project",
+                    "Only:read,glob,grep",
+                    "Projectreviewer·東京",
+                    "automatic",
+                ],
+                _ => &[
+                    "release-notes",
+                    "project",
+                    "Draftreleasenotes·東京",
+                    "prompttemplates.",
+                ],
+            };
+            for field in fields {
+                assert!(text.contains(field), "{width} {field}: {text}");
+            }
+        }
+    }
+    let args = ["models", "--ids"];
+    let ids = terminal(&args, 14);
+    assert_eq!(ids.as_bytes(), command(&args).output().unwrap().stdout);
+    assert_eq!(ids, format!("test/chat-only\ntest/{model}\n"));
+
+    fs::write(agents.join("Bad Name.md"), "PRIVATE_AGENT\n").unwrap();
+    assert!(narrow(&["agents", "list"], 14).contains("warning:"));
+    fs::write(
+        &paths.global_config,
+        "default_model = \"bad\\u202edefault\"\n",
+    )
+    .unwrap();
+    assert!(narrow(&["models"], 14).contains("Defaultforbuildmode:baddefault"));
+    fs::write(&catalog, "models = []\nproviders = []\n").unwrap();
+    assert_eq!(narrow(&["models"], 14), "Nomodelsfoundinthemodelcatalog.");
+    assert!(!database_path(&paths).exists() && !paths.auth_file.exists());
+}
 
 #[test]
 fn explicit_session_count_prints_only_the_newest_visible_rows_without_a_pager() {

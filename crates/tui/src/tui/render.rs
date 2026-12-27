@@ -95,6 +95,7 @@ pub(super) mod tab_picker;
 pub(super) mod tab_strip;
 mod timeline;
 mod todos;
+mod tool_header;
 mod tool_output;
 mod turn_tokens;
 mod update;
@@ -169,6 +170,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
 
 /// Returns whether to draw a terminal pane on top of this frame.
 fn draw_active_screen(frame: &mut Frame, state: &mut AppState) -> bool {
+    state.sidebar.dock = None;
     // Keep only the invoking viewport while a palette is open. Its own
     // selected label must be fully painted again on every frame.
     if matches!(state.overlay, Overlay::Palette(_))
@@ -191,6 +193,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) -> bool {
     let prior_spinner = state.tabs.spinner.due.take();
     let prior_goal = state.goal_hint.take();
     let mut prior_sidebar = state.sidebar.panel.take();
+    let mut prior_meter = state.sidebar.meter.take();
     state.tab_pointer.tooltip = None;
     if let Some(banner) = &mut state.failure {
         banner.painted = None;
@@ -484,6 +487,9 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) -> bool {
         if let (Some(panel), Some(previous)) = (&mut state.sidebar.panel, prior_sidebar.as_mut()) {
             panel.redraw(previous);
         }
+        if let (Some(meter), Some(previous)) = (&mut state.sidebar.meter, prior_meter.as_mut()) {
+            meter.redraw(previous);
+        }
         if let Some(tools) = &mut state.tool_pointer {
             tools.keep_press(prior_tools);
         }
@@ -567,8 +573,11 @@ fn draw_chat(
     if area.width >= 48 && area.height >= 10 {
         state.tabs.memory_frame = state.tab_setting_frame(area.as_size());
     }
-    state.model_menu.visible =
-        matches!(state.overlay, Overlay::Model { .. }) && state.tab_idle() && models::fits(area);
+    let visible_model =
+        matches!(state.overlay, Overlay::Model { .. }) && models::ready(area, state);
+    state
+        .model_menu
+        .paint_effort(frame.area().as_size(), visible_model);
     if matches!(state.overlay, Overlay::Credentials(_)) {
         let owner = state.credential_owner();
         if let Overlay::Credentials(form) = &mut state.overlay {
@@ -817,6 +826,9 @@ fn draw_chat(
         state.suppress_repeat = true;
     }
     let (viewport, modals) = draw_frame(frame, state, true);
+    if let Some(can_dock) = modals.can_dock {
+        state.bind_sidebar_dock(can_dock);
+    }
     state.sidebar.panel = modals.sidebar;
     if let Overlay::Overview(menu) = &mut state.overlay {
         menu.layout(modals.overview);
@@ -979,6 +991,9 @@ fn draw_chat(
         }
         state.pending_jump = None;
         state.scroll_back = viewport.offset;
+        if state.tab_pointer.tooltip.is_none() {
+            state.sidebar.meter = modals.status.meter;
+        }
         if let Some(hit) = modals.status.directory {
             state.bind_directory(frame.area().as_size(), hit, prior_directory);
         }
@@ -1038,6 +1053,7 @@ struct Viewport {
 #[derive(Default)]
 struct ModalLayout {
     visible_command: Option<super::tool_output::TranscriptCommand>,
+    can_dock: Option<bool>,
     sidebar: Option<Box<super::sidebar::Panel>>,
     overview: (usize, usize),
     failure: Option<failure::Target>,
@@ -1094,6 +1110,7 @@ fn draw_frame(
             None,
             ModalLayout {
                 visible_command: None,
+                can_dock: None,
                 overview: (0, 0),
                 sidebar: None,
                 failure: None,
@@ -1181,6 +1198,7 @@ fn draw_frame(
         footer_height,
     );
 
+    let can_dock = sidebar::can_dock(transcript_area, state);
     let (mut transcript_area, sidebar) = sidebar::draw(frame, transcript_area, state, &theme);
     let mut animated_tabs = false;
     let tabs = if tab_width > 0 {
@@ -1275,6 +1293,7 @@ fn draw_frame(
         render_completion_popups(frame, area, composer_area, state, &theme);
     let mut modals = render_modal_overlays(frame, area, state, &theme, width, dock);
     modals.pip = pip;
+    modals.can_dock = Some(can_dock);
     modals.sidebar = sidebar;
     modals.steer_visible = state.restored_review().is_some()
         && !super::find::active(state)
@@ -1354,6 +1373,7 @@ fn workspace_label(name: &str) -> String {
 #[derive(Default)]
 struct StatusTargets {
     local_debug: bool,
+    meter: Option<Box<super::sidebar::UsageMeter>>,
     latest: Option<Rect>,
     activity: super::display::ActivityLinks,
     directory: Option<Rect>,
@@ -1661,9 +1681,10 @@ fn render_status(
     // Keep the activity, approval and quit indicators intact. Grow the
     // cache detail only if there is space for both readings and a title.
     if let Some(meter) = state.meter() {
-        let available =
-            usize::from(left_width).saturating_sub(left[..meter_at].iter().map(Span::width).sum());
-        let mut label = format!("   ctx {}", meter.context);
+        let available = usize::from(left_width)
+            .saturating_sub(left[..meter_at].iter().map(Span::width).sum())
+            .saturating_sub(3);
+        let mut label = format!("ctx {}", meter.context);
         if label.len() <= available {
             if let Some(cache) = meter.cache {
                 let extra = format!("{dot}{cache} cached");
@@ -1680,9 +1701,10 @@ fn render_status(
             } else {
                 theme.accent
             };
-            workspace_at += 1;
+            workspace_at += 2;
+            left.insert(meter_at, Span::styled("   ", surface));
             left.insert(
-                meter_at,
+                meter_at + 1,
                 Span::styled(label, Style::new().fg(color).bg(theme.surface)),
             );
         }
@@ -1700,6 +1722,25 @@ fn render_status(
             }
             .into();
         }
+    }
+    // Only complete, visibly underlined readings open the private drawer.
+    // Skip the gaps around them and any partially clipped final value.
+    let mut meter = None;
+    if interactive && hovered.is_none() && state.offers_usage() {
+        let mut start = left[..meter_at].iter().map(Span::width).sum::<usize>();
+        let mut hits = Vec::new();
+        for label in &mut left[meter_at..workspace_at - 1] {
+            let width = label.width();
+            if start + width > usize::from(left_width) {
+                break;
+            }
+            if !label.content.trim().is_empty() {
+                label.style = label.style.add_modifier(Modifier::UNDERLINED);
+                hits.push(Rect::new(area.x + start as u16, area.y, width as u16, 1));
+            }
+            start += width;
+        }
+        meter = super::sidebar::UsageMeter::new(state, frame.area().as_size(), hits);
     }
     // Borrow only the left status cells. The prompt, transcript, approval
     // state, activity and jump target never reflow or move under the mouse.
@@ -1757,6 +1798,7 @@ fn render_status(
     }
     StatusTargets {
         local_debug,
+        meter,
         latest: hit,
         activity,
         directory,
@@ -3278,9 +3320,17 @@ fn render_tool_card(
     } else {
         status_text
     };
+    let status_text = tool_header::fit(
+        status_text,
+        card,
+        worker,
+        heading,
+        width.saturating_sub(prefix),
+        separator,
+    );
     let fixed = prefix + Span::raw(status_text.as_str()).width();
     spans.push(Span::styled(
-        clip_tool_label(heading, width.saturating_sub(fixed).max(4), ascii),
+        clip_tool_label(heading, width.saturating_sub(fixed), ascii),
         Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
     ));
     if !state.view.hide_tool_details && !worker && !card.argument_label.is_empty() {
@@ -3320,11 +3370,15 @@ fn render_tool_card(
             transcript_shortcut(state, "session.tool.details", "F7", "Ctrl+P tool details");
         let mut label = format!("{separator}details hidden");
         let full = format!("{label}{separator}{binding}");
-        if spans.iter().map(Span::width).sum::<usize>() + Span::raw(full.as_str()).width() <= width
-        {
+        let remaining = width.saturating_sub(spans.iter().map(Span::width).sum::<usize>());
+        if Span::raw(full.as_str()).width() <= remaining {
             label = full;
+        } else if Span::raw(label.as_str()).width() > remaining {
+            label = format!("{separator}hidden");
         }
-        spans.push(Span::styled(label, theme.muted_style()));
+        if Span::raw(label.as_str()).width() <= remaining {
+            spans.push(Span::styled(label, theme.muted_style()));
+        }
     }
     if matches!(card.name.as_str(), "todowrite" | "question") {
         let used = spans.iter().map(Span::width).sum::<usize>() + Span::raw(separator).width();
@@ -3358,6 +3412,22 @@ fn render_tool_card(
                 theme.muted_style(),
             ));
         }
+    }
+    // A split pane can briefly be narrower than the six-cell gutter.
+    // Keep the disclosure marker at its usual column during a resize.
+    if width < prefix {
+        spans[0].content = spans[0]
+            .content
+            .chars()
+            .take(width)
+            .collect::<String>()
+            .into();
+        spans[1].content = spans[1]
+            .content
+            .chars()
+            .take(width.saturating_sub(4))
+            .collect::<String>()
+            .into();
     }
     let mut header = Line::from(spans);
     if selected {
@@ -4077,9 +4147,8 @@ fn footer_with_hint(
         }
         return Line::from(spans);
     }
-    // If both a question form and a secret prompt are somehow pending, the
-    // question form owns the keys first (see `handle_key`), so its hints win.
-    if state.pending_secret.is_some() && state.pending_question.is_none() {
+    // Hints follow the same input owner as keyboard and pointer handling.
+    if state.pending_secret.is_some() && state.focused_question().is_none() {
         add_key_hint(&mut spans, "Type", "secret (masked)", theme);
         add_key_hint(&mut spans, "Tab / ← →", "scope", theme);
         add_key_hint(&mut spans, "Enter", "save", theme);
@@ -4329,8 +4398,19 @@ fn footer_with_hint(
             }
             add_key_hint(&mut spans, "Esc", "keep draft", theme);
         }
+        Overlay::Model { .. } if state.model_menu.effort.is_some() => {
+            add_key_hint(&mut spans, "↑ ↓", "effort", theme);
+            add_key_hint(&mut spans, "Enter", "apply", theme);
+            add_key_hint(&mut spans, "Esc", "back", theme);
+        }
         Overlay::Model { .. } => {
             add_key_hint(&mut spans, "↑ ↓", "choose", theme);
+            if state
+                .selected_model()
+                .is_some_and(|row| !row.reasoning_efforts().is_empty())
+            {
+                add_key_hint(&mut spans, "→", "effort", theme);
+            }
             add_key_hint(&mut spans, "Ctrl+F", "favorite", theme);
             add_key_hint(&mut spans, "Ctrl+A", "connect", theme);
             add_key_hint(&mut spans, "Enter", "switch", theme);
@@ -5977,18 +6057,17 @@ fn render_modal_overlays(
         .pending_permission
         .as_ref()
         .and_then(|modal| render_permission_modal(frame, area, modal, state, theme));
-    // T111: masked write-only secret prompt. Drawn above the permission modal;
-    // if a question form is somehow pending too, the question form draws last
-    // (and owns the keys first, matching `handle_key`'s priority).
-    let secret_visible = state.pending_secret.as_ref().is_some_and(|modal| {
-        let pending_count = 1 + state.secret_backlog.len();
-        render_secret_modal(frame, area, modal, pending_count, theme)
-    });
-    // T101: drawn last so the ask-user form owns the screen when both it and a
-    // permission prompt are somehow pending (the question keys win too).
+    // Never leave the name, masked length or save hint of an inactive
+    // editor showing behind a shorter form with different keyboard controls.
+    let secret_visible = state.focused_question().is_none()
+        && state
+            .pending_secret
+            .as_ref()
+            .is_some_and(|modal| render_secret_modal(frame, area, modal, state, theme));
     let mut question_pointer = QuestionPointer::default();
     let question = render_question_modal(frame, area, state, theme, &mut question_pointer);
     ModalLayout {
+        can_dock: None,
         visible_command,
         failure: None,
         sidebar: None,
@@ -6019,6 +6098,32 @@ fn render_modal_overlays(
         permission: permission
             .filter(|_| state.pending_secret.is_none() && state.pending_question.is_none()),
         help,
+    }
+}
+
+/// Count the other broker requests, without disclosing their destinations
+/// or adding a partial hint that would obscure the foreground controls.
+fn waiting_hint(state: &AppState, title: &mut String, inner: usize) {
+    let waiting = state.permission_backlog.len()
+        + state.question_backlog.len()
+        + state.secret_backlog.len()
+        + usize::from(
+            state
+                .pending_permission
+                .as_ref()
+                .is_some_and(|p| p.answered.is_none())
+                && (state.pending_question.is_some() || state.pending_secret.is_some()),
+        )
+        + usize::from(
+            state.pending_question.is_some()
+                && state.pending_secret.as_ref().is_some_and(|s| !s.submitting),
+        );
+    if waiting != 0 {
+        let separator = compact_prompts::Chrome::mini(state).choose(" · ", " - ");
+        let hint = format!("{separator}{waiting} waiting");
+        if 2 + Span::raw(title.as_str()).width() + Span::raw(hint.as_str()).width() <= inner {
+            title.push_str(&hint);
+        }
     }
 }
 
@@ -8829,7 +8934,7 @@ fn render_permission_modal(
         centered_rect(area, width, desired.min(bounds.height).max(5))
     };
     frame.render_widget(Clear, rect);
-    let title = if delegated {
+    let mut title = if delegated {
         format!(
             "subagent permission · {}",
             &modal.request.session_id.to_string()[..8]
@@ -8846,6 +8951,7 @@ fn render_permission_modal(
             allow_always && !requires_one_time_consent(modal.request.action, &modal.request.target),
         )
     };
+    waiting_hint(state, &mut title, usize::from(rect.width.saturating_sub(2)));
     let mut block = chrome.block(title, theme.warning, theme);
     let inner = block.inner(rect);
     let rows = usize::from(inner.height).saturating_sub(buttons);
@@ -9262,9 +9368,10 @@ fn render_secret_modal(
     frame: &mut Frame,
     area: Rect,
     modal: &SecretModal,
-    pending_count: usize,
+    state: &AppState,
     theme: &Theme,
 ) -> bool {
+    let pending_count = 1 + state.secret_backlog.len();
     if area.width < 12 || area.height < 5 {
         frame.render_widget(Clear, area);
         frame.render_widget(
@@ -9298,7 +9405,8 @@ fn render_secret_modal(
     let more_above = offset > 0;
     let more_below = offset + visible_height < content.len();
     let mut title = "secret · Request secret".to_owned();
-    if pending_count > 1 {
+    if pending_count > 1 && state.pending_permission.is_none() && state.question_backlog.is_empty()
+    {
         title.push_str(&format!(" · {pending_count} pending"));
     }
     match (more_above, more_below) {
@@ -9306,6 +9414,12 @@ fn render_secret_modal(
         (true, false) => title.push_str(" · ▲"),
         (false, true) => title.push_str(" · ▼"),
         (false, false) => {}
+    }
+    if pending_count == 1
+        || state.pending_permission.is_some()
+        || !state.question_backlog.is_empty()
+    {
+        waiting_hint(state, &mut title, inner_width);
     }
     // Scrolling keeps the editor usable on a small screen, but cannot
     // authorize a write with a hidden name, reason or destination scope.
@@ -9627,7 +9741,7 @@ fn render_question_modal(
     theme: &Theme,
     pointer: &mut QuestionPointer,
 ) -> Option<QuestionPage> {
-    let modal = state.pending_question.as_ref()?;
+    let modal = state.focused_question()?;
     if area.width < 12 || area.height < 5 {
         return None;
     }
@@ -9749,6 +9863,7 @@ fn render_question_modal(
         (false, false) => {}
     }
 
+    waiting_hint(state, &mut title, inner_width);
     let fits = inner_width >= 22
         && visible_height >= 3
         && required != 0

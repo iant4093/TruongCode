@@ -879,6 +879,68 @@ async fn filter_and_page_review_never_send_or_move_staged_files() {
 }
 
 #[tokio::test]
+async fn queue_first_shortcut_preserves_active_work_and_respects_prior_key_owners() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    for mini in [None, Some(10)] {
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini;
+        prepare_queue_job(&mut host);
+        queue_text(&mut host, "first").await;
+        queue_text(&mut host, "second").await;
+        let revision = host.state.followups.revision();
+        let ctrl = KeyModifiers::CONTROL;
+        for (mods, kind) in [
+            (ctrl, KeyEventKind::Repeat),
+            (ctrl, KeyEventKind::Release),
+            (ctrl | KeyModifiers::SHIFT, KeyEventKind::Press),
+            (ctrl | KeyModifiers::SUPER, KeyEventKind::Press),
+            (ctrl | KeyModifiers::HYPER, KeyEventKind::Press),
+            (ctrl | KeyModifiers::META, KeyEventKind::Press),
+        ] {
+            let key = KeyEvent::new_with_kind(KeyCode::Char('k'), mods, kind);
+            host.handle_terminal_event(Event::Key(key)).await;
+            assert!(host.state.composer.is_empty(), "{key:?}");
+            assert_eq!(waiting(&host), ["first", "second"]);
+            assert_eq!(host.state.followups.revision(), revision);
+            assert!(host.state.followups.running(host.session_id));
+        }
+
+        host.state.keymap = serde_json::from_str(r#"{"settings.open":"ctrl+k"}"#).unwrap();
+        ctrl_key(&mut host, 'k').await;
+        assert!(matches!(host.state.overlay, Overlay::Transcript { .. }));
+        physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+        assert!(host.state.overlay.is_none());
+        host.state.keymap = Default::default();
+        host.state.worker_parent = Some(Uuid::new_v4());
+        ctrl_key(&mut host, 'k').await;
+        host.state.worker_parent = None;
+        host.state.picker_barrier = true;
+        ctrl_key(&mut host, 'k').await;
+        host.state.picker_barrier = false;
+        host.state.clipboard_barrier = true;
+        ctrl_key(&mut host, 'k').await;
+        assert!(host.state.composer.is_empty());
+        assert_eq!(waiting(&host), ["first", "second"]);
+        assert_eq!(host.state.followups.revision(), revision);
+        assert!(host.state.followups.running(host.session_id));
+
+        assert!(display(&mut host, 112, 24).contains("2 queued"));
+        ctrl_key(&mut host, 'k').await;
+        assert_eq!(host.state.composer.text(), "first");
+        assert_eq!(waiting(&host), ["second"]);
+        assert!(!host.state.followups.running(host.session_id));
+        assert!(host.state.picker_barrier);
+        ctrl_key(&mut host, 'q').await;
+        assert_eq!(host.state.composer.text(), "first");
+        assert_eq!(waiting(&host), ["second"]);
+        assert!(host.state.composer.history().is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn custom_queue_chord_keeps_owners_draft_checks_and_plain_text_restrictions() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);

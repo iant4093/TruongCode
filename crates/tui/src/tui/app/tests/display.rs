@@ -543,6 +543,61 @@ async fn settings_action_id_identifies_only_exact_or_unique_canonical_settings()
 }
 
 #[tokio::test]
+async fn visibility_shortcuts_apply_only_the_configured_setting_and_persist_that_change() {
+    use crate::tui::display::TranscriptDisplay;
+    let f = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&f).await;
+    let mut expected = host.state.view;
+    host.state.composer.set_text("draft λ");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    for (profile, first, second) in [
+        ("{}", 6, 7),
+        (
+            r#"{"session.thinking.toggle":"f7","session.tool.details":"f6"}"#,
+            7,
+            6,
+        ),
+        (
+            r#"{"session.toggle.thinking":"f4","session.tool.details":"f5"}"#,
+            4,
+            5,
+        ),
+    ] {
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        press(&mut host, KeyCode::F(3)).await;
+        let screen = settings_screen(&mut host);
+        assert!(screen.contains(&format!("Thinking · F{first}")));
+        assert!(screen.contains(&format!("Tool details · F{second}")));
+        press(&mut host, KeyCode::F(first)).await;
+        expected.hide_thinking = !expected.hide_thinking;
+        assert_eq!(host.state.view, expected);
+        assert_eq!(TranscriptDisplay::load(&f.paths.data_dir), expected);
+        press(&mut host, KeyCode::F(second)).await;
+        expected.hide_tool_details = !expected.hide_tool_details;
+        assert_eq!(host.state.view, expected);
+        assert_eq!(TranscriptDisplay::load(&f.paths.data_dir), expected);
+
+        press(&mut host, KeyCode::Char('/')).await;
+        host_type(&mut host, "session.thinking.toggle").await;
+        assert!(settings_screen(&mut host).contains("1 match"));
+        press(&mut host, KeyCode::F(first)).await;
+        assert!(settings_screen(&mut host).contains("1 match"));
+        settings_ctrl(&mut host, 'r').await;
+        assert!(settings_screen(&mut host).contains("Reset one setting"));
+        press(&mut host, KeyCode::F(second)).await;
+        assert!(settings_screen(&mut host).contains("Reset one setting"));
+        press(&mut host, KeyCode::Esc).await;
+        press(&mut host, KeyCode::F(3)).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.view, expected);
+        assert_eq!(TranscriptDisplay::load(&f.paths.data_dir), expected);
+        assert_eq!(host.state.composer.text(), "draft λ");
+        assert_eq!(host.state.composer.cursor(), cursor);
+    }
+}
+
+#[tokio::test]
 async fn remapped_visibility_labels_and_exact_search_ids_only_navigate() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

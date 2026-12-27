@@ -288,11 +288,14 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
     let auth = auth?;
     verify_registration(&paths, server)?;
     store.write_server_if_current(name, previous.as_ref(), &auth)?;
-    println!(
-        "Signed in to MCP server `{label}`. OAuth tokens saved to {} (mode 0600).",
-        display::label(&store.path().to_string_lossy())
-    );
-    Ok(EXIT_SUCCESS)
+    super::write_mutation_receipt(
+        io::stdout().lock(),
+        format_args!(
+            "Signed in to MCP server `{label}`. OAuth tokens saved to {} (mode 0600).",
+            display::label(&store.path().to_string_lossy())
+        ),
+        "MCP sign-in succeeded and tokens were saved but printing failed.",
+    )
 }
 
 /// `opencode-rs mcp logout <server>`: best-effort RFC 7009 revocation followed
@@ -330,26 +333,35 @@ pub async fn logout_command(args: McpLogoutArgs) -> Result<i32, CliError> {
     // replacing the reviewed sign-in while we waited does not.
     store.remove_server_if_current(name, &stored)?;
     let name = label;
-    if outcome.attempted && outcome.revoked {
-        println!("Signed out of MCP server `{name}`: token revoked and local tokens deleted.");
+    let (receipt, failed) = if outcome.attempted && outcome.revoked {
+        (
+            format!("Signed out of MCP server `{name}`: token revoked and local tokens deleted."),
+            "The token was revoked and local tokens were deleted but printing failed.",
+        )
     } else if outcome.attempted {
         let detail = outcome
             .message
             .as_deref()
             .unwrap_or("the revocation request was not accepted");
-        println!(
-            "Signed out of MCP server `{name}` locally: local tokens deleted, but token revocation failed ({}).",
-            display::label(detail)
-        );
+        (
+            format!(
+                "Signed out of MCP server `{name}` locally: local tokens deleted, but token revocation failed ({}).",
+                display::label(detail)
+            ),
+            "Local tokens were deleted but revocation and printing failed. Review the remote account.",
+        )
     } else {
         let detail = outcome
             .message
             .as_deref()
             .unwrap_or("the authorization server advertised no revocation endpoint");
-        println!(
-            "Signed out of MCP server `{name}` locally: local tokens deleted ({}).",
-            display::label(detail)
-        );
-    }
-    Ok(EXIT_SUCCESS)
+        (
+            format!(
+                "Signed out of MCP server `{name}` locally: local tokens deleted ({}).",
+                display::label(detail)
+            ),
+            "Local tokens were deleted without revocation but printing failed. Review the remote account.",
+        )
+    };
+    super::write_mutation_receipt(io::stdout().lock(), receipt, failed)
 }

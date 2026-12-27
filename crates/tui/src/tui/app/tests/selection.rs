@@ -907,6 +907,215 @@ async fn reply_session_link_opens_only_a_review_and_requires_a_fresh_enter() {
     provider.shutdown();
 }
 
+#[tokio::test]
+async fn inline_session_replies_hover_copy_and_review_an_exact_visible_id() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        for prefix in ["", "@session:"] {
+            let (_fixture, mut host, target, answer) =
+                linked_reply_fixture(&provider, mini, |id| {
+                    format!("東京 `{prefix}{id}`, please.")
+                })
+                .await;
+            let source = host.session_id;
+            let marker = format!("{prefix}{target}");
+            host.restore_open_tabs();
+            assert!(host.reply_title_allowed(target));
+            let frame = paint(&mut host, 102);
+            let start = at(&frame, &marker);
+            assert!(locate(&frame, "@Mention target").is_none());
+            assert_eq!(
+                host.state.completed_reply,
+                Some((answer.id, answer.created_at))
+            );
+            assert!(event(&mut host, mouse(MouseEventKind::Moved, start))
+                .await
+                .is_none());
+            let hovered = paint(&mut host, 102);
+            at(&hovered, "@Mention target");
+            assert_eq!(at(&hovered, &marker), start);
+            assert!(locate(&hovered, "UNOPENED_BODY").is_none());
+            host.state.view.copy_on_select = true;
+            paint(&mut host, 102);
+            let end = (start.0 + marker.len() as u16 - 1, start.1);
+            drag(&mut host, 102, start, end).await;
+            assert_eq!(
+                event(&mut host, mouse(Up(Left), end)).await.as_deref(),
+                Some(marker.as_str())
+            );
+            assert!(host.state.tab_link.is_none() && host.state.overlay.is_none());
+            let wrapped = paint(&mut host, 35);
+            let start = at(&wrapped, &marker[..5]);
+            // A bare UUID leaves only three characters on the final row
+            // in Full at this width. Click the exact last painted cell.
+            let comma = at(&wrapped, ", please.");
+            let end = (comma.0 - 1, comma.1);
+            assert_eq!(wrapped[end].symbol(), &marker[marker.len() - 1..]);
+            assert!(start.1 < end.1);
+            assert!(event(&mut host, mouse(Down(Left), end)).await.is_none());
+            paint(&mut host, 35);
+            assert!(event(&mut host, mouse(Up(Left), end)).await.is_none());
+            assert!(focused_session(&host, target));
+            assert_eq!(host.session_id, source);
+            assert_eq!(host.state.composer.text(), "unsent reply draft");
+        }
+    }
+    provider.shutdown();
+}
+
+#[test]
+fn inline_session_ids_must_occupy_one_entire_unambiguous_span() {
+    use crate::tui::tabs::reply_reference;
+    let id = Uuid::new_v4();
+    for code in [id.to_string(), format!("@session:{id}")] {
+        for before in ["", "Review ", "東京 "] {
+            let text = format!("{before}`{code}`.");
+            let reference = reply_reference(&text).unwrap();
+            assert_eq!(reference.target, id);
+            let shown = text.replace('`', "");
+            assert_eq!(&shown[reference.inline.unwrap()], code);
+        }
+        for text in [
+            format!("Run `opencode --session {code}`."),
+            format!("`{code} --option`"),
+            format!("` {code} `"),
+            format!("``{code}``"),
+            format!("\n`{code}`"),
+            format!("```sh\n{code}\n```"),
+            format!("`{code}` `{code}`"),
+            format!("`{code}` @session:{id}"),
+            format!("Review {id} or `{code}`"),
+            format!("`{code}`, {id}."),
+            format!("file/`{code}`"),
+            format!("`{code}`.png"),
+            format!("See [`{code}`](https://example.invalid)"),
+            format!("- `{code}`"),
+            format!("1. `{code}`"),
+            format!("x`{code}`"),
+            format!("`{code}`\u{202e}"),
+            format!("`{code}`a"),
+            format!("`{code}"),
+            format!("{} `{code}`", "a".repeat(4096)),
+            format!("`{}{}`", &code[..code.len() - 1], "z"),
+        ] {
+            assert!(reply_reference(&text).is_none(), "{text}");
+        }
+    }
+    assert!(reply_reference(&format!("`{}`", Uuid::nil())).is_none());
+    assert!(reply_reference(&id.to_string()).is_none());
+}
+
+#[tokio::test]
+async fn inline_session_links_recheck_visibility_and_source_before_review() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "raw", "renamed", "closed", "archive", "prose", "edited", "command", "unknown", "partial",
+    ] {
+        let other = Uuid::new_v4();
+        let (_fixture, mut host, target, mut answer) =
+            linked_reply_fixture(&provider, true, |id| match case {
+                "command" => format!("Run `opencode --session {id}`"),
+                "unknown" => format!("Review `{other}`"),
+                "partial" => format!("`{id}` {}end", "after ".repeat(175)),
+                _ => format!("Review `{id}`, please."),
+            })
+            .await;
+        let source = host.session_id;
+        let id = (if case == "unknown" { other } else { target }).to_string();
+        host.restore_open_tabs();
+        assert!(host.reply_title_allowed(target));
+        let width = if case == "partial" { 30 } else { 100 };
+        host.state.view.markdown_source = case == "raw";
+        if case == "partial" {
+            let end = (0..80)
+                .find_map(|_| {
+                    host.state.scroll_up(1);
+                    let frame = paint(&mut host, width);
+                    assert!(locate(&frame, &id[..6]).is_none());
+                    locate(&frame, &id[id.len() - 6..])
+                })
+                .expect("find the end of the clipped inline ID");
+            assert!(event(&mut host, mouse(MouseEventKind::Moved, end))
+                .await
+                .is_none());
+            assert!(host.state.selection.hover.is_none());
+            assert!(event(&mut host, mouse(Down(Left), end)).await.is_none());
+            paint(&mut host, width);
+            assert!(event(&mut host, mouse(Up(Left), end)).await.is_none());
+            assert!(host.state.tab_link.is_none() && host.state.overlay.is_none());
+            continue;
+        }
+        let point = at(&paint(&mut host, width), &id[..6]);
+        let repo = host.runtime.repository.clone();
+        if matches!(case, "renamed" | "closed" | "archive" | "edited") {
+            event(&mut host, mouse(MouseEventKind::Moved, point)).await;
+            at(&paint(&mut host, width), "@Mention target");
+        }
+        match case {
+            "renamed" => {
+                repo.update_session_title(target, "unreviewed").unwrap();
+            }
+            "closed" => host.state.tabs.open.retain(|tab| tab.id != target),
+            "archive" => repo.set_session_archived(target, true).unwrap(),
+            "prose" => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "EXTRA_API_KEY",
+                        &format!("Review {target}"),
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            "edited" => {
+                answer.parts[0] = MessagePart::text(format!("Review {target}, please."));
+                repo.save_message(&answer).unwrap();
+            }
+            _ => (),
+        }
+        host.recheck_hovered_reply();
+        event(&mut host, mouse(MouseEventKind::Moved, point)).await;
+        assert!(host.state.selection.hover.is_none(), "{case}");
+        let frame = paint(&mut host, width);
+        assert!(
+            locate(&frame, "@Mention target").is_none() && locate(&frame, "unreviewed").is_none(),
+            "{case}"
+        );
+        assert!(event(&mut host, mouse(Down(Left), point)).await.is_none());
+        paint(&mut host, width);
+        assert!(event(&mut host, mouse(Up(Left), point)).await.is_none());
+        assert!(
+            host.state.tab_link.is_none() && host.state.overlay.is_none(),
+            "{case}"
+        );
+        assert_eq!(host.session_id, source);
+        assert_eq!(host.state.composer.text(), "unsent reply draft");
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn inline_session_never_links_the_current_reply_to_itself() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.restore_open_tabs();
+    let id = host.session_id;
+    provider.queue(text_sse(&format!("Review `{id}`.")));
+    submit_draft(&mut host, "Which session?").await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    assert!(host.state.completed_reply.is_some());
+    let point = at(&paint(&mut host, 100), &id.to_string());
+    event(&mut host, mouse(MouseEventKind::Moved, point)).await;
+    assert!(host.state.selection.hover.is_none());
+    event(&mut host, mouse(Down(Left), point)).await;
+    paint(&mut host, 100);
+    event(&mut host, mouse(Up(Left), point)).await;
+    assert!(host.state.tab_link.is_none() && host.state.overlay.is_none());
+    assert_eq!(host.session_id, id);
+    provider.shutdown();
+}
+
 #[test]
 fn reply_reference_requires_one_complete_unformatted_literal() {
     use crate::tui::tabs::reply_mention;

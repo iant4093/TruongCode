@@ -75,6 +75,97 @@ fn release_text(release: &opencode_core::model::ModelRelease, width: usize) -> S
     format!("{label} · {}", release.released)
 }
 
+use crate::tui::models::ModelEffort;
+
+fn effort_area(area: Rect, menu: &ModelEffort) -> Option<Rect> {
+    let label_width = Span::raw(&menu.model.id)
+        .width()
+        .max(Span::raw(&menu.model.provider).width());
+    let width = label_width.max(36).checked_add(4)?.try_into().ok()?;
+    let height = (menu.choices.len() + 6).try_into().ok()?;
+    if width > area.width
+        || height > area.height
+        || menu
+            .model
+            .id
+            .chars()
+            .chain(menu.model.provider.chars())
+            .any(|ch| !crate::tui::find::safe_character(ch))
+    {
+        return None;
+    }
+    Some(centered_rect(area, width, height))
+}
+
+pub(super) fn ready(area: Rect, state: &AppState) -> bool {
+    fits(area)
+        && state.tab_idle()
+        && !state.selection.active()
+        && !state.directory_blurred
+        && state
+            .model_menu
+            .effort
+            .as_deref()
+            .is_none_or(|menu| menu.current(state) && effort_area(area, menu).is_some())
+}
+
+fn draw_effort(frame: &mut Frame, area: Rect, state: &AppState, menu: &ModelEffort, theme: &Theme) {
+    let Some(rect) = effort_area(area, menu).filter(|_| menu.current(state)) else {
+        let warning = if menu.current(state) {
+            "Enlarge for effort · Esc Back"
+        } else {
+            "Model changed · Esc Back"
+        };
+        let rect = centered_rect(area, 40, 3);
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(warning)
+                .style(Style::new().fg(theme.warning))
+                .block(modal_block(
+                    "Reasoning effort".to_owned(),
+                    theme.warning,
+                    theme,
+                )),
+            rect,
+        );
+        return;
+    };
+    let mut lines = vec![
+        Line::styled(
+            format!(" {}", menu.model.id),
+            Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(format!(" {}", menu.model.provider), theme.muted_style()),
+        Line::default(),
+    ];
+    for (index, choice) in menu.choices.iter().enumerate() {
+        let selected = index == menu.selected;
+        let active =
+            state.displayed_model() == menu.model.id && state.model_menu.current_effort == *choice;
+        let label = choice.map_or("Default", opencode_core::ReasoningEffort::label);
+        let style = if selected {
+            theme.base().bg(theme.selection_bg)
+        } else {
+            theme.base()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(if selected { " ▸ " } else { "   " }, style.fg(theme.accent)),
+            Span::styled(label, style),
+            Span::styled(
+                if active { "   current" } else { "" },
+                style.fg(theme.success),
+            ),
+        ]));
+    }
+    lines.push(Line::styled(
+        " Enter Apply model and effort · ← Back",
+        theme.muted_style(),
+    ));
+    let block = modal_block("Reasoning effort".to_owned(), theme.accent, theme);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
 pub(super) fn render_picker(
     frame: &mut Frame,
     area: Rect,
@@ -83,6 +174,10 @@ pub(super) fn render_picker(
     theme: &Theme,
 ) {
     if !fits(area) {
+        return;
+    }
+    if let Some(menu) = state.model_menu.effort.as_deref() {
+        draw_effort(frame, area, state, menu, theme);
         return;
     }
     let models = state.model_picker_rows();
@@ -220,8 +315,14 @@ pub(super) fn render_picker(
             theme.secondary,
         )
     };
+    let action =
+        if hint.is_none() && focused.is_some_and(|model| !model.reasoning_efforts().is_empty()) {
+            format!("→ Effort · {action}")
+        } else {
+            action.to_owned()
+        };
     lines.push(Line::styled(
-        truncate_display(action, width),
+        truncate_display(&action, width),
         Style::new().fg(color),
     ));
     if let Some(model) = focused {

@@ -81,6 +81,126 @@ fn terminal_overview_can_open_read_only_servers_or_tasks_without_using_the_compo
 }
 
 #[test]
+fn usage_meter_click_opens_a_private_overview_without_pinning_or_moving_the_caret() {
+    use opencode_core::MessagePart;
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (mut command, session) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let at = db.get_session(session).unwrap().unwrap().created_at + 100;
+        db.append_message(&Message::new(
+            session,
+            Role::Assistant,
+            vec![
+                MessagePart::text("METER_REPLY"),
+                MessagePart::step_meta("fixture", 12, 4, 0, 0, 0.05),
+            ],
+            at,
+        ))
+        .unwrap();
+        let before = db.load_messages(session).unwrap();
+        command.args(["-s", &session.to_string()]);
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["METER_REPLY", "ctx <1%", "ready"]);
+        let settings = paths.data_dir.join("tui-view.json");
+        let saved = fs::read(&settings).ok();
+        term.send(b"PRIVATE_METER_DRAFT\x1b[D");
+        screen.wait(&mut term, &["PRIVATE_METER_DRAFT", "ctx <1%"]);
+        let bar = screen.parser.screen().rows(0, 120).next().unwrap();
+        let (prefix, _) = bar.split_once("ctx <1%").unwrap();
+        let x = ratatui::text::Span::raw(prefix).width() + 1;
+        term.send(format!("\x1b[<0;{x};1M\x1b[<0;{x};1m").as_bytes());
+        screen.wait(
+            &mut term,
+            &["Session overview", "Last context", "<1%", "MCP servers"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["PRIVATE_METER_DRAFT", "ctx <1%"],
+            &["Session overview", "Session usage"],
+        );
+        term.send(b"X");
+        screen.wait(&mut term, &["PRIVATE_METER_DRAFXT"]);
+        term.shutdown();
+        assert_eq!(fs::read(&settings).ok(), saved);
+        assert_eq!(db.load_messages(session).unwrap(), before);
+        let primary = Pty::primary(&term.bytes);
+        for hidden in [
+            "Session overview",
+            "Last context",
+            "PRIVATE_METER_DRAF",
+            "MCP servers",
+            "METER_REPLY",
+        ] {
+            assert!(!primary.contains(hidden), "{mode} exposed {hidden}");
+        }
+    }
+}
+
+#[test]
+fn remapped_sidebar_opens_a_drawer_when_it_cannot_dock_without_mutating_preferences() {
+    for (mode, cols) in [("tui", 100), ("mini", 140)] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let cmd = Pty::fixture_command(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        fs::write(
+            paths.data_dir.join("tui-keys.json"),
+            r#"{"keybinds":{"session.fork":"none","session.sidebar.toggle":"<leader>b"}}"#,
+        )
+        .unwrap();
+        let prefs = paths.data_dir.join("tui-view.json");
+        fs::write(&prefs, br#"{"sidebar":true,"sidebar_tasks_folded":true}"#).unwrap();
+        let mut term = Pty::attach_with_size(cmd, false, geometry(32, cols));
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(32.try_into().unwrap(), cols.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        screen.check(
+            &mut term,
+            &["ready"],
+            &["Session usage", "Session overview"],
+        );
+        let before = fs::read(&prefs).unwrap();
+        term.send(b"PRIVATE_SIDE_DRAFT\x1b[D");
+        screen.wait(&mut term, &["PRIVATE_SIDE_DRAFT"]);
+        term.send(b"\x18b");
+        screen.wait(
+            &mut term,
+            &["Session overview", "Session usage", "Tasks", "MCP servers"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["PRIVATE_SIDE_DRAFT"],
+            &["Session overview", "Session usage"],
+        );
+        term.send(b"X");
+        screen.wait(&mut term, &["PRIVATE_SIDE_DRAFXT"]);
+        term.shutdown();
+        assert_eq!(fs::read(&prefs).unwrap(), before);
+        for label in [
+            "Session overview",
+            "Session usage",
+            "MCP servers",
+            "PRIVATE_SIDE_DRAF",
+        ] {
+            assert!(
+                !Pty::primary(&term.bytes).contains(label),
+                "{mode} exposed {label}"
+            );
+        }
+    }
+}
+
+#[test]
 fn terminal_sidebar_respects_the_leader_binding_and_folds_only_the_clicked_section() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();

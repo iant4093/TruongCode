@@ -1,4 +1,5 @@
 use super::*;
+mod header;
 #[path = "tool_receipts.rs"]
 mod tool_receipts;
 

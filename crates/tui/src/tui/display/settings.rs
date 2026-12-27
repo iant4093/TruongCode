@@ -200,7 +200,11 @@ impl TranscriptDisplay {
             Setting::Scrollbar => self.scrollbar = initial.scrollbar,
             Setting::SessionImages => self.session_images = initial.session_images,
             Setting::ImagePreviews => self.image_previews = initial.image_previews,
-            Setting::Sidebar => self.sidebar = initial.sidebar,
+            Setting::Sidebar => {
+                self.sidebar = initial.sidebar;
+                self.sidebar_tasks_folded = initial.sidebar_tasks_folded;
+                self.sidebar_servers_folded = initial.sidebar_servers_folded;
+            }
             Setting::Exploration => self.separate_exploration = initial.separate_exploration,
             Setting::Summaries => self.summaries = initial.summaries,
             Setting::Thinking => self.hide_thinking = initial.hide_thinking,

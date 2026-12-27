@@ -2707,3 +2707,46 @@ fn guarded_import_refuses_a_redirected_parent_or_native_history_file() {
         assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1);
     }
 }
+
+#[test]
+fn session_new_plan_agent_saves_the_read_only_mode_and_respects_inactive_files() {
+    use opencode_core::AgentMode;
+    let lab = Lab::new();
+    std::fs::write(
+        &lab.paths.project_config,
+        "default_model = 'claude-sonnet-5-5'\n[agents.plan]\nmodel = 'gpt-6.2-sol'\n",
+    )
+    .unwrap();
+    let path = database_path(&lab.paths);
+    let command = ["session", "new", "--agent", "plan", "--json"];
+    assert!(!lab
+        .offline(&["session", "new", "--agent", "plan", "--mode", "build"])
+        .status
+        .success());
+    let file = lab.paths.project_agent_alias_dir.join("plan.md");
+    std::fs::create_dir_all(&lab.paths.project_agent_alias_dir).unwrap();
+    std::fs::write(&file, "---\ndisabled: true\n---\n").unwrap();
+    assert!(!lab.offline(&command).status.success());
+    assert!(!path.exists());
+    std::fs::remove_file(&file).unwrap();
+    let plain = new_id(lab.offline(&command), true);
+    let repo = SqliteRepository::open(&path).unwrap();
+    let row = repo.get_session(plain).unwrap().unwrap();
+    assert_eq!(row.mode, AgentMode::Plan);
+    assert_eq!(row.model_id, "gpt-6.2-sol");
+    assert!(repo.get_session_agent(plain).unwrap().is_none());
+    std::fs::write(
+        &file,
+        "---\nmode: primary\nmodel: claude-sonnet-5-5\n---\nprivate custom prompt",
+    )
+    .unwrap();
+    let custom = new_id(lab.offline(&command), true);
+    let row = repo.get_session(custom).unwrap().unwrap();
+    assert_eq!(row.mode, AgentMode::Plan);
+    assert_eq!(row.model_id, "claude-sonnet-5-5");
+    assert_eq!(
+        repo.get_session_agent(custom).unwrap().as_deref(),
+        Some("plan")
+    );
+    assert!(!lab.paths.auth_file.exists());
+}

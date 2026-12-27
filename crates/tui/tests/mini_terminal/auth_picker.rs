@@ -63,6 +63,171 @@ fn login_picker_resizes_rejects_empty_results_and_restores_on_escape_or_interrup
     }
 }
 
+fn compact_picker(
+    root: &Path,
+    paths: &ConfigPaths,
+    catalog: &str,
+    args: &[&str],
+) -> (Pty, WorkbenchScreen) {
+    let file = root.join("catalog.toml");
+    fs::write(&file, catalog).unwrap();
+    let mut cmd = export_command(root, &paths.workspace_root, args);
+    cmd.env("OPENCODE_RS_MODELS", file).env("NO_COLOR", "1");
+    let pty = Pty::attach_with_size(cmd, false, geometry(14, 18));
+    let screen = WorkbenchScreen {
+        parser: vt100::Parser::new(14.try_into().unwrap(), 18.try_into().unwrap(), 0),
+        parsed: 0,
+    };
+    (pty, screen)
+}
+
+#[test]
+fn compact_login_wraps_moves_and_cancels_after_rejected_paste() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let store = paths.auth_store();
+    store.save_api_key("openai", KEY).unwrap();
+    let before = store.load().unwrap();
+    let (mut pty, mut screen) = compact_picker(root.path(), &paths, CATALOG, &["auth", "login"]);
+    screen.wait(
+        &mut pty,
+        &[
+            "Provider",
+            ">   1. anthropic",
+            "Type to filter",
+            "↑↓ then Enter",
+            "Esc cancels",
+        ],
+    );
+    pty.send(b"\x1b[A");
+    screen.wait(
+        &mut pty,
+        &[">   2. openai", "(saved)", "Enter selects", "Esc cancels"],
+    );
+    pty.send(b"\x1b[A");
+    screen.wait(&mut pty, &[">   1. anthropic", "1 / 2"]);
+    pty.send(b"\x1b[200~synthetic-paste\x1b[201~\r");
+    screen.check(
+        &mut pty,
+        &["Filter rejected", "Ctrl+U resets", "Esc cancels"],
+        &["Enter selects"],
+    );
+    pty.send(b"\x15zz\r");
+    screen.check(
+        &mut pty,
+        &["No matches", "Ctrl+U clears"],
+        &["Enter selects", "openai"],
+    );
+    pty.send(b"\x1b");
+    wait_for_export_exit(&mut pty, 1);
+    assert_eq!(store.load().unwrap(), before);
+    assert!(!String::from_utf8_lossy(&pty.bytes).contains("API key for provider"));
+    private_output(&pty);
+}
+
+#[test]
+fn compact_switch_needs_a_complete_visible_profile_and_keeps_hidden_rows_out() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let store = paths.auth_store();
+    let work = "workspace-west-accounts";
+    store
+        .save_profile("openai", "synthetic-hidden", KEY)
+        .unwrap();
+    store
+        .save_profile("openai", work, "synthetic-work")
+        .unwrap();
+    store
+        .save_profile("openai", "current", "synthetic-current")
+        .unwrap();
+    store
+        .save_profile("other", "other", "synthetic-hidden")
+        .unwrap();
+    let before = store.load().unwrap();
+    let (mut pty, mut screen) = compact_picker(root.path(), &paths, CATALOG, &["auth", "switch"]);
+    screen.wait(&mut pty, &["Saved provider", "1. openai", "Esc cancels"]);
+    pty.send(b"ope\r");
+    screen.wait(
+        &mut pty,
+        &["Profile", "1 / 2", "current", "(selected)", "Esc cancels"],
+    );
+    pty.send(b"synthetic-hidden\r");
+    screen.check(
+        &mut pty,
+        &["No matches", "Ctrl+U clears"],
+        &["Enter selects"],
+    );
+    pty.send(b"\x15\x1b[A");
+    screen.wait(
+        &mut pty,
+        &["2 / 2", "workspace", "-west-accounts", "Enter selects"],
+    );
+    assert_eq!(store.load().unwrap(), before);
+    pty.send(b"\r");
+    wait_for_export_exit(&mut pty, 0);
+    let saved = store.load().unwrap();
+    assert_eq!(saved.providers["openai"].active_profile(), work);
+    assert_eq!(saved.providers["other"], before.providers["other"]);
+    private_output(&pty);
+}
+
+#[test]
+fn compact_login_refuses_a_clipped_name_and_discards_confirmation_during_resize() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let long = "a".repeat(121) + "-tail";
+    let catalog = CATALOG.replace(r#"id = "anthropic""#, &format!(r#"id = "{long}""#));
+    let (mut pty, mut screen) = compact_picker(root.path(), &paths, &catalog, &["login"]);
+    screen.check(
+        &mut pty,
+        &["Provider", "Enlarge for name", "Esc cancels"],
+        &["-tail", "Enter selects"],
+    );
+    pty.send(b"aa\r\x15\x1b[B");
+    screen.wait(&mut pty, &[">   2. openai", "Enter selects"]);
+    pty.send(b"\x1b[A");
+    screen.check(&mut pty, &["1 / 2", "Enlarge for name"], &["Enter selects"]);
+    // Change the geometry without a resize event. The next Enter was
+    // queued against the old, incomplete screen and must be discarded.
+    pty.set_geometry(14, 34);
+    screen
+        .parser
+        .set_size(14.try_into().unwrap(), 34.try_into().unwrap());
+    pty.send(b"\r");
+    screen.wait(
+        &mut pty,
+        &["Choose a provider", "-tail", "Provider number or ID"],
+    );
+    pty.send(b"\x1b");
+    wait_for_export_exit(&mut pty, 1);
+    assert!(!paths.auth_file.exists());
+    assert!(!String::from_utf8_lossy(&pty.bytes).contains("API key for provider"));
+    private_output(&pty);
+}
+
+#[test]
+fn compact_login_does_not_enable_account_actions_on_a_narrow_screen() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let (mut pty, mut screen) = compact_picker(
+        root.path(),
+        &paths,
+        CATALOG,
+        &["login", "openai", "--answer", "profile=Personal"],
+    );
+    screen.check(
+        &mut pty,
+        &["Enlarge", "Esc cancels"],
+        &["create", "replace"],
+    );
+    pty.send(b"1\r\x1b");
+    wait_for_export_exit(&mut pty, 1);
+    assert!(!paths.auth_file.exists());
+    let output = String::from_utf8_lossy(&pty.bytes);
+    assert!(!output.contains("API key for provider") && !output.contains("Personal"));
+    private_output(&pty);
+}
+
 #[test]
 fn login_picker_search_accepts_only_the_selected_provider_and_retries_blank_secret_privately() {
     let root = tempfile::tempdir().unwrap();
@@ -91,6 +256,86 @@ fn login_picker_search_accepts_only_the_selected_provider_and_retries_blank_secr
     );
     assert!(saved.providers["openai"].api_key == "synthetic-login");
     private_output(&pty);
+}
+
+const META_BINDING: &str = r#"
+[[providers]]
+id = "meta"
+kind = "openai_compat"
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "META_API_KEY"
+"#;
+
+#[test]
+fn login_marks_saved_and_effective_env_bindings_without_changing_picker_order() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let store = paths.auth_store();
+    store.save_api_key("anthropic", KEY).unwrap();
+    store.save_api_key("openai", "synthetic-stored").unwrap();
+    let before = store.load().unwrap();
+    let catalog = root.path().join("catalog.toml");
+    fs::write(&catalog, format!("{CATALOG}{META_BINDING}")).unwrap();
+    let mut cmd = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["auth", "login", "--profile", "work"],
+    );
+    cmd.env("OPENCODE_RS_MODELS", catalog)
+        .env("TEST_CATALOG_KEY", "synthetic-effective")
+        .env("TEST_OTHER_KEY", "  ")
+        .env("META_API_KEY", "  ")
+        .env("META_MODEL_API_KEY", "synthetic-alias");
+    let mut pty = Pty::attach(cmd, false);
+    pty.wait("1. anthropic (saved)");
+    pty.wait("2. meta (env active)");
+    pty.wait("3. openai (saved + env)");
+    pty.wait("Provider number or ID");
+    pty.send(b"met\r");
+    pty.wait("An environment key takes precedence.");
+    pty.wait("The saved key will be a fallback.");
+    pty.wait("API key for provider `meta`");
+    assert_eq!(store.load().unwrap(), before);
+    pty.send(b"synthetic-new-key\r");
+    wait_for_export_exit(&mut pty, 0);
+    let saved = store.load().unwrap();
+    assert_eq!(saved.providers["meta"].active_profile(), "work");
+    assert_eq!(saved.providers["meta"].api_key, "synthetic-new-key");
+    assert_eq!(saved.providers["openai"], before.providers["openai"]);
+    assert_eq!(saved.providers["anthropic"], before.providers["anthropic"]);
+    let text = String::from_utf8_lossy(&pty.bytes);
+    for private in ["META_API_KEY", "META_MODEL_API_KEY", "TEST_OTHER_KEY"] {
+        assert!(!text.contains(private));
+    }
+    private_output(&pty);
+}
+
+#[test]
+fn explicit_key_prompt_warns_only_for_its_own_effective_binding_and_cancels_privately() {
+    for (binding, value, warn) in [
+        ("META_API_KEY", "  ", false),
+        ("META_API_KEY", "synthetic-active", true),
+        ("PRIVATE_PROXY_KEY", "  ", false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let catalog = root.path().join("catalog.toml");
+        fs::write(&catalog, META_BINDING.replace("META_API_KEY", binding)).unwrap();
+        let mut cmd = export_command(root.path(), &paths.workspace_root, &["auth", "set", "meta"]);
+        cmd.env("OPENCODE_RS_MODELS", catalog).env(binding, value);
+        if binding == "PRIVATE_PROXY_KEY" {
+            cmd.env("META_MODEL_API_KEY", "synthetic-shadowed");
+        }
+        let mut pty = Pty::attach(cmd, false);
+        pty.wait("API key for provider `meta`");
+        let text = String::from_utf8_lossy(&pty.bytes);
+        assert_eq!(text.contains("environment key takes precedence"), warn);
+        assert!(!text.contains(binding) && !text.contains("META_MODEL_API_KEY"));
+        pty.send(b"\x1b");
+        wait_for_export_exit(&mut pty, 1);
+        assert!(!paths.auth_file.exists());
+        private_output(&pty);
+    }
 }
 
 #[test]
@@ -226,6 +471,224 @@ fn account_selection_rechecks_folded_identity_and_config_before_commit() {
         assert!(text.contains("changed. Review it again.") || text.contains("Ambiguous saved"));
         private_output(&pty);
     }
+}
+
+#[test]
+fn narrow_account_lists_preserve_unicode_aliases_statuses_and_json_without_prompting() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let provider = format!("{} · workspace-east", "界e\u{301}".repeat(10));
+    let profile = "East-Coast-Workspace-Reviewers";
+    let file = root.path().join("catalog.toml");
+    let long_binding = "LONG_ACCOUNT_VARIABLE_FROM_LOCAL_SETTINGS";
+    fs::write(&file, format!("{META_BINDING}\n[[providers]]\nid='{provider}'\nkind='openai_compat'\nbase_url='http://127.0.0.1:9/v1'\napi_key_env='{long_binding}'\n")).unwrap();
+    let store = paths.auth_store();
+    store.save_profile("meta", "Earlier", KEY).unwrap();
+    store
+        .save_profile("meta", profile, "synthetic-override")
+        .unwrap();
+    store
+        .save_profile(&provider, "Personal", "synthetic-saved")
+        .unwrap();
+    store
+        .save_profile("legacy", "Previous", "synthetic-legacy")
+        .unwrap();
+    let before = fs::read(&paths.auth_file).unwrap();
+    let command = |args: &[&str]| {
+        let mut cmd = export_command(root.path(), &paths.workspace_root, args);
+        cmd.env("OPENCODE_RS_MODELS", &file)
+            .env("META_MODEL_API_KEY", "synthetic-alias");
+        cmd
+    };
+    let terminal = |args: &[&str], width| {
+        let mut pty = Pty::attach_at_width(command(args), false, width);
+        wait_for_export_exit(&mut pty, 0);
+        let text = String::from_utf8(pty.bytes.clone())
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
+        assert!(!text.contains("synthetic-") && !text.contains(KEY));
+        text
+    };
+    let compact = |value: &str| value.split_whitespace().collect::<String>();
+    for args in [&["auth", "list"][..], &["auth", "list", "--connected"]] {
+        let plain = command(args).output().unwrap();
+        assert!(plain.status.success() && plain.stderr.is_empty());
+        assert_eq!(terminal(args, 300).as_bytes(), plain.stdout);
+        for width in [0, 14, 18, 36, 60, 80] {
+            let text = terminal(args, width);
+            for row in text.lines() {
+                assert!(
+                    ratatui::text::Span::raw(row).width()
+                        <= if width == 0 { 80 } else { usize::from(width) },
+                    "{width}: {row:?}"
+                );
+                assert!(!row.trim_start().starts_with('\u{301}'));
+            }
+            let joined = compact(&text);
+            for name in [
+                &compact(&provider),
+                profile,
+                "Earlier",
+                "Personal",
+                "Previous",
+                "META_MODEL_API_KEY",
+            ] {
+                assert!(joined.contains(name), "{width} {name}: {text}");
+            }
+            assert!(joined.find(profile) < joined.find("Earlier"));
+            if args.contains(&"--connected") {
+                for value in [
+                    "selected,overridden",
+                    "selected,unavailable",
+                    "inactive",
+                    "environment",
+                    "active",
+                ] {
+                    assert!(joined.contains(value), "{width} {value}: {text}");
+                }
+            } else {
+                for value in [
+                    long_binding,
+                    "META_API_KEY",
+                    "Authfile:",
+                    "auth.toml",
+                    "opencode-rsauthset<provider>",
+                    "opencode-rsauthremove<provider>",
+                    "Environmentvariablesareuntouched.",
+                ] {
+                    assert!(joined.contains(value), "{width} {value}: {text}");
+                }
+            }
+        }
+        let args = [args, &["--json"]].concat();
+        let json = command(&args).output().unwrap();
+        assert!(json.status.success() && json.stderr.is_empty());
+        let tty = terminal(&args, 14);
+        assert_eq!(tty.as_bytes(), json.stdout);
+        assert_eq!(tty.lines().count(), 1);
+        assert!(serde_json::from_str::<serde_json::Value>(&tty).is_ok());
+    }
+    assert!(fs::read(&paths.auth_file).unwrap() == before);
+}
+
+#[test]
+fn empty_account_lists_fit_a_small_terminal_and_create_no_accounts() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let catalog = root.path().join("catalog.toml");
+    fs::write(&catalog, "providers = []\nmodels = []\n").unwrap();
+    for (args, expected) in [
+        (
+            &["auth", "list"][..],
+            "No providers found in the model catalog.",
+        ),
+        (
+            &["auth", "list", "--connected"],
+            "No authenticated providers.",
+        ),
+    ] {
+        let mut cmd = export_command(root.path(), &paths.workspace_root, args);
+        cmd.env("OPENCODE_RS_MODELS", &catalog);
+        let mut pty = Pty::attach_at_width(cmd, false, 18);
+        wait_for_export_exit(&mut pty, 0);
+        let text = String::from_utf8_lossy(&pty.bytes);
+        assert!(text
+            .lines()
+            .all(|row| ratatui::text::Span::raw(row).width() <= 18));
+        assert!(text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .starts_with(expected));
+        assert!(!paths.auth_file.exists());
+    }
+}
+
+#[test]
+fn account_pickers_hide_shadowed_environment_values_and_malformed_profiles_before_search() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let catalog = root.path().join("catalog.toml");
+    let extra = CATALOG
+        .replace("id = \"openai\"", "id = \"synthetic-effective\"")
+        .replace("id = \"anthropic\"", "id = \"synthetic-shadowed\"");
+    fs::write(&catalog, format!("{CATALOG}{META_BINDING}{extra}")).unwrap();
+    let before = r#"
+[providers.openai]
+api_key = "synthetic-active"
+active_profile = "Visible"
+[providers.openai.inactive_profiles]
+synthetic-effective = "synthetic-one"
+synthetic-shadowed = "synthetic-two"
+"bad profile" = "synthetic-three"
+Empty = "  "
+[providers.synthetic-effective]
+api_key = "synthetic-four"
+[providers.synthetic-shadowed]
+api_key = "synthetic-five"
+"#;
+    fs::create_dir_all(paths.auth_file.parent().unwrap()).unwrap();
+    fs::write(&paths.auth_file, before).unwrap();
+    for args in [
+        &["auth", "login", "--answer", "action=replace"][..],
+        &["auth", "switch"],
+        &["auth", "logout"],
+    ] {
+        let mut cmd = export_command(root.path(), &paths.workspace_root, args);
+        cmd.env("OPENCODE_RS_MODELS", &catalog)
+            .env("META_API_KEY", "synthetic-effective")
+            .env("META_MODEL_API_KEY", " synthetic-shadowed ");
+        let mut pty = Pty::attach(cmd, false);
+        pty.wait("Provider number or ID");
+        pty.send(b"synthetic-\r");
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut pty, &["No providers found", "Try another search"]);
+        pty.send(b"\x15openai\r");
+        screen.wait(&mut pty, &["Visible (selected)", "Choose a profile number"]);
+        pty.send(b"synthetic-\r");
+        screen.wait(&mut pty, &["No profiles found", "Try another search"]);
+        pty.send(b"\x1b");
+        wait_for_export_exit(&mut pty, 1);
+        let text = String::from_utf8_lossy(&pty.bytes);
+        for hidden in [
+            "bad profile",
+            "Empty",
+            "API key for provider",
+            "Remove saved profile",
+        ] {
+            assert!(!text.contains(hidden));
+        }
+        private_output(&pty);
+        assert!(fs::read_to_string(&paths.auth_file).unwrap() == before);
+    }
+}
+
+#[test]
+fn logout_never_asks_for_confirmation_with_an_unreviewable_single_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let store = paths.auth_store();
+    store
+        .save_profile("openai", "synthetic-private", KEY)
+        .unwrap();
+    let before = store.load().unwrap();
+    let catalog = root.path().join("catalog.toml");
+    fs::write(&catalog, CATALOG).unwrap();
+    let mut cmd = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["auth", "logout", "openai"],
+    );
+    cmd.env("OPENCODE_RS_MODELS", catalog)
+        .env("TEST_OTHER_KEY", "synthetic-private");
+    let mut pty = Pty::attach(cmd, false);
+    wait_for_export_exit(&mut pty, 1);
+    let text = String::from_utf8_lossy(&pty.bytes);
+    assert!(text.contains("Cannot display connections"));
+    assert!(!text.contains("Remove saved profile"));
+    assert_eq!(store.load().unwrap(), before);
+    private_output(&pty);
 }
 
 #[test]

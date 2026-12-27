@@ -136,6 +136,7 @@ impl AppState {
             if secret.submitting {
                 return;
             }
+            self.editing_secret = Some(secret.request_id);
             if text.len() > MAX_ENV_SECRET_VALUE_BYTES.saturating_sub(secret.value.len())
                 || text.chars().any(char::is_control)
             {

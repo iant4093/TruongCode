@@ -231,6 +231,7 @@ import { modelDisplayLabel, workspaceBasename, type ShortcutAria } from '../lib/
 import { placeComposerMenu } from '../lib/composerPopover';
 import type { DirectoryEdit } from '../lib/directoryIntent';
 import type { ComposerViewport } from '../lib/composerScroll';
+import type { DraftEditing } from '../lib/composerUndo';
 import { Dropdown } from './Dropdown';
 import { PLUS_MENU_ID, PlusMenu, type PlusMenuAction } from './PlusMenu';
 import { PROJECT_MENU_ID } from './ProjectMenu';
@@ -359,6 +360,7 @@ function ComposerImpl({
   quickMentionField,
   fileMentionOwner,
   editorOwner,
+  draftEditing,
   viewport,
   composeTarget,
   ownsDictation,
@@ -482,6 +484,7 @@ function ComposerImpl({
   fileMentionOwner?: string | null;
   /** The browser's native undo stack belongs to this draft alone. */
   editorOwner?: number;
+  draftEditing?: DraftEditing;
   viewport?: ComposerViewport;
   composeTarget?: Ref<ComposeTarget>;
   /** Issued only to a primary prompt. Changes on every owner or input revision. */
@@ -729,7 +732,7 @@ function ComposerImpl({
   const choices = useMemo(() => attachmentChoices(attachments), [attachments]);
   const hasMarks = attachments.some((file) => file.mentions?.length);
   const [composing, setComposing] = useState(false);
-  const directoryBefore = useRef<DirectoryEdit | null>(null);
+  const directoryBefore = useRef<(DirectoryEdit & { direction?: MediaSelection['direction'] }) | null>(null);
   const beforeInput = useRef<{
     value: string; start: number; end: number; direction?: MediaSelection['direction'];
   } | null>(null);
@@ -772,6 +775,7 @@ function ComposerImpl({
           prior?.inputType.startsWith('history')
           ? prior.inputType : type || ''),
         selection: { start: field.selectionStart, end: field.selectionEnd },
+        direction: field.selectionDirection,
       };
       if (insertion) return;
       if (type === 'historyUndo') attachmentHistory.observeUndo(field.value);
@@ -2577,6 +2581,22 @@ function ComposerImpl({
           return;
         }
       }
+      if (draftEditing && !reader.current && !attachments.length && currentPrompt?.() &&
+          editablePrompt(field) && !field.closest('[hidden],[aria-hidden="true"]') && document.hasFocus()) {
+        const position = draftEditing.restore(redo);
+        if (position) {
+          event.preventDefault();
+          event.stopPropagation();
+          beforeInput.current = directoryBefore.current = null;
+          fileSearch.clear();
+          mcpSkills.clear();
+          attachmentHistory.clear();
+          setDismissed(true);
+          restoreSelection.current = { text: position.text, files: attachments, selection: position };
+          onChange(position.text);
+          return;
+        }
+      }
     }
     if (binding && (agentOpen || accessOpen || plusOpen || modelPickerOpen || projectMenuOpen ||
         worktreeMenuOpen || event.currentTarget.closest('[inert]') ||
@@ -3387,7 +3407,7 @@ function ComposerImpl({
           autoCorrect={local ? 'off' : undefined}
           value={value}
           data-composing={composing || undefined}
-          onCompositionStart={() => { mentionMove.current = null; setComposing(true); }}
+          onCompositionStart={() => { draftEditing?.forget(); mentionMove.current = null; setComposing(true); }}
           onCompositionEnd={() => {
             // A cancelled composition may restore the same text at a
             // different caret, without a final change or select event.
@@ -3405,6 +3425,7 @@ function ComposerImpl({
             const pending = directoryBefore.current;
             directoryBefore.current = null;
             const inputType = pending?.inputType || (event.nativeEvent as InputEvent).inputType;
+            if (inputType?.startsWith('insertFrom')) draftEditing?.forget();
             if (inputType?.startsWith('insertFrom') || inputType?.startsWith('history')) fileSearch.clear();
             if (before?.value === value && before.start !== before.end) {
               beforeInput.current = null;
@@ -3444,6 +3465,22 @@ function ComposerImpl({
             if (undo || redo) {
               if (replayMedia(redo, textarea.value)) return;
               attachmentHistory.clear();
+            }
+            if (draftEditing) {
+              // Chromium can omit beforeinput on native history commands.
+              // WebKit may emit several intermediate ones. In either case
+              // only existing observed history boundaries may be crossed.
+              const prior = pending?.before === value ? pending.selection : undefined;
+              if ((prior || undo || redo) && !composing && !attachments.length &&
+                  !(event.nativeEvent as InputEvent).isComposing && currentPrompt?.() &&
+                  textarea === document.activeElement && editablePrompt(textarea)) {
+                draftEditing.observe(
+                  { text: value, start: prior?.start ?? 0, end: prior?.end ?? 0, direction: pending?.direction ?? 'none' },
+                  { text: textarea.value, start: textarea.selectionStart, end: textarea.selectionEnd,
+                    direction: textarea.selectionDirection },
+                  inputType, event.timeStamp,
+                );
+              } else draftEditing.forget();
             }
             editPrompt(textarea.value, before?.value === value ? before : undefined, textarea.selectionStart, edit);
           }}

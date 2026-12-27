@@ -44,6 +44,7 @@ impl Host {
             | Effect::SaveCredentials(_)
             | Effect::ToggleMcp(_)
             | Effect::SwitchModel(_)
+            | Effect::ApplyModelEffort(_)
             | Effect::CycleModel { .. }
             | Effect::CycleFavorite { .. }
             | Effect::SetAgent(_)

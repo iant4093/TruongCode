@@ -15,10 +15,12 @@ import {
   Play,
   SendHorizontal,
   Trash2,
+  Undo2,
   X,
 } from 'lucide-react';
 import {
   MAX_QUEUE_PROMPT_LENGTH,
+  canReturnToDraft,
   canSteerQueued,
   queuePreview,
   type QueuedPrompt,
@@ -39,7 +41,17 @@ function keepComposerSelection(event: MouseEvent<HTMLButtonElement>) {
   if (event.button === 0 && document.activeElement?.matches('.composer-input')) event.preventDefault();
 }
 
-function reviewKeys(event: KeyboardEvent<HTMLLIElement>) {
+function visibleDraftAction(button: HTMLButtonElement) {
+  const list = button.closest('.followup-queue-list');
+  if (!button.isConnected || !list || document.hidden || button.disabled ||
+      button.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
+  const area = list.getBoundingClientRect();
+  const box = button.getBoundingClientRect();
+  return box.top >= Math.max(0, area.top) - 1 && box.bottom <= Math.min(innerHeight, area.bottom) + 1 &&
+    box.left >= Math.max(0, area.left) - 1 && box.right <= Math.min(innerWidth, area.right) + 1;
+}
+
+function reviewKeys(event: KeyboardEvent<HTMLElement>) {
   const modified = event.nativeEvent.isComposing || event.keyCode === 229 ||
     event.ctrlKey || event.metaKey || event.altKey;
   if ((event.key === 'Enter' || event.key === ' ') && (modified || event.repeat || event.shiftKey)) {
@@ -48,10 +60,11 @@ function reviewKeys(event: KeyboardEvent<HTMLLIElement>) {
   }
   // WebKit may otherwise skip both buttons. Tab can still leave either end.
   if (event.key !== 'Tab' || modified || event.defaultPrevented) return;
-  const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('pre[tabindex="0"],button:enabled'));
+  const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('pre[tabindex="0"],button:enabled'))
+    .filter(el => !el.closest('[hidden]'));
   const index = controls.findIndex(el => document.activeElement === el);
   const next = controls[index + (event.shiftKey ? -1 : 1)];
-  if (index >= 0 && next) {
+  if ((index >= 0 || event.target === event.currentTarget) && next) {
     event.preventDefault();
     event.stopPropagation();
     next.focus();
@@ -78,6 +91,7 @@ export interface QueuedFollowUpsProps {
     confirm: () => void;
   };
   onRemove: (id: string, keyboard?: boolean) => void;
+  onDraft?: (item: QueuedPrompt) => void;
   /** Validate + save an edited prompt; returns an error message or null. */
   editor?: QueueEditor;
   onEdit: (id: string, text: string, edit?: QueueEdit) => string | null;
@@ -129,6 +143,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   paused,
   steer,
   onRemove,
+  onDraft,
   editor,
   onEdit,
   onMove,
@@ -145,6 +160,9 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   const preview = useRef<HTMLPreElement>(null);
   const restoreSteer = useRef<QueuedPrompt | null>(null);
   const restoreEdit = useRef<string | null>(null);
+  const draftPress = useRef<{
+    item: QueuedPrompt; action: QueuedFollowUpsProps['onDraft']; button: HTMLButtonElement;
+  } | null>(null);
   const [compact, setCompact] = useState(() =>
     typeof window !== 'undefined' && !!window.matchMedia?.(COMPACT_QUEUE).matches);
   const [expanded, setExpanded] = useState(false);
@@ -356,6 +374,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   const editing = editingId !== null || reviewing || !!recovery;
   const visible = !compact || expanded || editing;
   const moveDisabled = locked || !!reorderLocked || !!review || editing || cancelling || !visible;
+  const draftActions = !!onDraft && !editing && !locked && !reorderLocked && !cancelling && items.some(canReturnToDraft);
+  useLayoutEffect(() => () => { draftPress.current = null; }, [items, onDraft, moveDisabled]);
   const steerMove = useMemo(() => {
     const target = steer?.target;
     if (!target || !busy || cancelling || moveDisabled) return;
@@ -384,11 +404,16 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
     <section
       ref={rootRef}
       className={`followup-queue${compact ? ' is-compact' : ''}`}
+      tabIndex={draftActions ? 0 : undefined}
+      aria-description={draftActions ? 'Press Tab to browse prompt actions.' : undefined}
       onBlur={(event) => {
         if (compact && !editing && event.relatedTarget instanceof Node &&
             !event.currentTarget.contains(event.relatedTarget)) setExpanded(false);
       }}
       onKeyDown={(event) => {
+        // WebKit can skip all of this region's buttons during native Tab
+        // traversal. Keep one entry point and a natural exit at each end.
+        if (event.key === 'Tab' && draftActions) return reviewKeys(event);
         if (event.key !== 'Escape' || !visible || (!compact && !editing)) return;
         event.preventDefault();
         event.stopPropagation();
@@ -638,6 +663,41 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                 >
                   <ChevronDown size={13} aria-hidden="true" />
                 </button>
+                {onDraft && canReturnToDraft(item) && (
+                  <button
+                    type="button"
+                    className="followup-queue-icon followup-queue-draft"
+                    aria-label={`Move queued prompt ${position} to draft`}
+                    title="Move to draft and pause the remaining queue"
+                    disabled={moveDisabled}
+                    onPointerDown={event => {
+                      draftPress.current = event.button === 0 ?
+                        { item, action: onDraft, button: event.currentTarget } : null;
+                    }}
+                    onPointerCancel={() => { draftPress.current = null; }}
+                    onMouseDown={keepComposerSelection}
+                    onKeyDown={event => {
+                      if (event.key !== 'Enter' && event.key !== ' ') return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      if (!event.repeat && !event.ctrlKey && !event.altKey && !event.metaKey &&
+                          !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229 &&
+                          event.currentTarget === document.activeElement && visibleDraftAction(event.currentTarget)) onDraft(item);
+                    }}
+                    onClick={event => {
+                      const down = draftPress.current;
+                      draftPress.current = null;
+                      if (event.detail > 1 || event.button !== 0 || event.ctrlKey || event.altKey ||
+                          event.metaKey || event.shiftKey || !visibleDraftAction(event.currentTarget) ||
+                          (event.detail && (down?.item !== item || down.action !== onDraft ||
+                            down.button !== event.currentTarget))) return;
+                      onDraft(item);
+                    }}
+                  >
+                    <Undo2 size={13} aria-hidden="true" />
+                    <span>Move to draft</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="followup-queue-icon followup-queue-edit"

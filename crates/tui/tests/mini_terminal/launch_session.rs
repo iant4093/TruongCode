@@ -285,3 +285,25 @@ fn terminal_unreadable_assistant_content_is_private_during_open_and_fork() {
         }
     }
 }
+
+#[test]
+fn terminal_plan_agent_reopens_in_read_only_mode_without_creating_another_chat() {
+    for layout in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cmd, db, old) = saved(dir.path(), layout);
+        let before = db.load_messages(old).unwrap();
+        cmd.args(["--continue", "--agent", "plan"]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY", "fixture"]);
+        term.shutdown();
+        assert_eq!(
+            db.get_session(old).unwrap().unwrap().mode,
+            opencode_core::AgentMode::Plan
+        );
+        assert!(db.get_session_agent(old).unwrap().is_none());
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        assert_eq!(db.load_messages(old).unwrap(), before);
+        assert!(!Pty::primary(&term.bytes).contains("RECENT_REPLY"));
+    }
+}

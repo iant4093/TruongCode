@@ -4,6 +4,8 @@
 
 #[path = "mini_terminal/assistant_palette.rs"]
 mod assistant_palette;
+#[path = "mini_terminal/model_effort.rs"]
+mod model_effort;
 
 #[path = "mini_terminal/auth_backup.rs"]
 mod auth_backup;

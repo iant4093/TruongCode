@@ -3803,6 +3803,11 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   border-radius: 6px;
 }
 
+.followup-queue:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 1px;
+}
+
 .followup-queue-row:hover {
   background: rgba(255, 255, 255, 0.035);
 }
@@ -3935,7 +3940,8 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
   opacity: 0.3;
 }
 
-.followup-queue-steer {
+.followup-queue-steer,
+.followup-queue-draft {
   width: auto;
   min-width: 22px;
   gap: 4px;
@@ -4097,6 +4103,10 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
 
 .followup-queue .followup-queue-list.has-steer-review {
   max-height: clamp(100px, 38vh, 190px);
+}
+
+@container workbench-shell (max-width: 620px) {
+  .followup-queue-draft span { display: none; }
 }
 
 @container workbench-shell (max-width: 480px) {

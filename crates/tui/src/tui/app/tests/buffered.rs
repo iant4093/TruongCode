@@ -2,6 +2,7 @@
 //! A declined or hidden review never prevents a cancellation.
 use super::*;
 
+mod overlap;
 mod tool_resize;
 
 fn paint(host: &mut Host) -> String {

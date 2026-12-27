@@ -7,7 +7,7 @@ import type { AgentEvent, ComposerCommand, WorkspaceSnapshot } from '../contract
 import { setFieldValue } from '../lib/fieldEdit';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS, queueForSession } from '../lib/followups';
-import { DRAFTS_STORAGE_KEY, draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
+import { DRAFTS_STORAGE_KEY, draftStorageKey, loadDrafts, loadPromptHistory, saveDrafts } from '../lib/drafts';
 import { MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
@@ -231,10 +231,121 @@ const showReview = async (index = 0) => {
 const inject = (text: string, id = MESSAGE_ID_2, chat = SESSION_ID) => emit({
   type: 'steer_injected', session_id: chat, message_id: id, text,
 });
+it.each(['direct', 'queue', 'command', 'sensitive'])(
+  'recalls only confirmed plain text after a %s steer', async kind => {
+    commands = [{ name: 'inspect', template: 'expanded $ARGUMENTS', hint: null, description: 'Inspect', builtin: false }];
+    await mount();
+    const question = kind === 'command' ? '/inspect example' : kind === 'sensitive' ? 'token=example' : 'Please test this';
+    const prompt = kind === 'command' ? 'expanded example' : question;
+    if (kind === 'queue') {
+      await take(question);
+      await showReview();
+      await act(async () => confirm().click());
+    } else {
+      await edit(question);
+      await submit();
+    }
+    expect(sends()).toEqual([['steer_active_turn', { request: { ...owner, turn_id: run, prompt } }]]);
+    expect(loadPromptHistory()).toEqual([]);
+    await inject('Changed text');
+    expect(loadPromptHistory()).toEqual([]);
+    await inject(prompt);
+    expect(loadPromptHistory()).toEqual(kind === 'direct' || kind === 'queue' ? [question] : []);
+  });
+
 const finishRun = async () => {
   displayed = idle();
   await emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 2 });
 };
+
+const returnToDraft = (index = 0) =>
+  get('[data-queue-index="' + index + '"] .followup-queue-draft') as HTMLButtonElement;
+const activateReturn = (button: HTMLButtonElement, init: KeyboardEventInit = {}) => act(async () => {
+  button.focus();
+  button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init }));
+});
+
+it('withdraws only the requested follow-up into an ordinary draft and keeps the queue parked after restart', async () => {
+  await mount();
+  await take('Remaining A');
+  await take('Append\n  test 🔍');
+  await take('Remaining B');
+  await edit('Earlier notes  ');
+  const target = returnToDraft(1);
+  expect(target.getAttribute('aria-label')).toBe('Move queued prompt 2 to draft');
+  await activateReturn(target);
+  const joined = 'Earlier notes  \nAppend\n  test 🔍';
+  expect(field().value).toBe(joined);
+  expect([field().selectionStart, field().selectionEnd]).toEqual([joined.length, joined.length]);
+  expect(document.activeElement).toBe(field());
+  expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe(joined);
+  expect(queued().map(row => row.text)).toEqual(['Remaining A', 'Remaining B']);
+  expect(queued().every(row => row.heldOnRestore)).toBe(true);
+  expect(get('.followup-queue-count').textContent).toContain('Paused');
+  await submit({ repeat: true });
+  await finishRun();
+  expect(sends()).toEqual([]);
+  expect(loadPromptHistory()).toEqual([]);
+  act(() => root.unmount());
+  root = createRoot(host);
+  await mount(idle());
+  expect(field().value).toBe(joined);
+  expect(returnToDraft()).toBeNull();
+  expect(get('.followup-queue-count').textContent).toContain('Paused');
+  expect(sends()).toEqual([]);
+});
+
+it('uses explicit keyboard actions without accepting key repeat, modifiers, composition or an obsolete click', async () => {
+  await mount();
+  await take('Waiting');
+  const target = returnToDraft();
+  for (const options of [
+    { isComposing: true }, { repeat: true }, { altKey: true }, { ctrlKey: true }, { shiftKey: true }, { metaKey: true },
+  ]) await activateReturn(target, options);
+  field().dataset.composing = 'true';
+  await act(async () => target.click());
+  delete field().dataset.composing;
+  expect(queued()).toHaveLength(1);
+  await act(async () => target.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })));
+  await edit('New text');
+  await act(async () => target.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })));
+  expect(field().value).toBe('New text');
+  expect(queued()).toHaveLength(1);
+  await activateReturn(returnToDraft(), { key: ' ' });
+  expect(field().value).toBe('New text\nWaiting');
+  expect(sends()).toEqual([]);
+});
+
+it('never moves unverified, generated or masked text, or a queue under active steering review', async () => {
+  commands = [{ name: 'inspect', template: 'Inspect $ARGUMENTS', hint: null, description: 'Inspect', builtin: false }];
+  await mount();
+  await take('/inspect only');
+  await take('TOKEN=example');
+  await take('Regular');
+  expect(returnToDraft(0)).toBeNull();
+  expect(returnToDraft(1)).toBeNull();
+  expect(returnToDraft(2)).not.toBeNull();
+  await edit('!do not replace');
+  expect(returnToDraft(2)).toBeNull();
+  await edit('');
+  await showReview(2);
+  expect(returnToDraft(2)).toBeNull();
+  expect(queued()).toHaveLength(3);
+  expect(sends()).toEqual([]);
+});
+
+it.each([DRAFTS_STORAGE_KEY, FOLLOWUPS_STORAGE_KEY])('does not overwrite a newer %s', async storageKey => {
+  await mount();
+  await take('Remain queued');
+  await edit('Prior notes');
+  const snapshot = localStorage.getItem(storageKey)! + ' ';
+  localStorage.setItem(storageKey, snapshot);
+  await activateReturn(returnToDraft());
+  expect(field().value).toBe('Prior notes');
+  expect(localStorage.getItem(storageKey)).toBe(snapshot);
+  expect(queued().map(row => row.text)).toEqual(['Remain queued']);
+  expect(sends()).toEqual([]);
+});
 
 it('reviews the exact non-head prompt and keeps every item until matching injection, without touching the draft', async () => {
   await mount();

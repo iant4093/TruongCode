@@ -269,8 +269,29 @@ impl Projection {
         if expected.is_some_and(|text| text != raw) {
             return None;
         }
-        let target = crate::tui::tabs::reply_mention(raw)?;
-        if row.link(hit, raw) || self.clicked_mention(hit, raw) != Some(target) {
+        let reference = crate::tui::tabs::reply_reference(raw)?;
+        let target = reference.target;
+        if row.link(hit, raw) {
+            return None;
+        }
+        if let Some(token) = reference.inline {
+            if state.view.markdown_source || target == self.session {
+                return None;
+            }
+            // Only the delimiters of this one span may be concealed.
+            // Compare the real rendered rows and keep raw selection intact.
+            let width = usize::from(self.area.right().saturating_sub(row.x));
+            let body = crate::tui::render::message_body(state, raw, width, &Default::default());
+            let shown = Zeroizing::new(raw.replace('`', ""));
+            let click = text::aligned_range(
+                &shown,
+                &body,
+                (row.line, hit.from),
+                (row.line, hit.to),
+                false,
+            )?;
+            self.complete_token(hit, click, token, &body)?;
+        } else if self.clicked_mention(hit, raw) != Some(target) {
             return None;
         }
         Some(Action::ReplyLink {
@@ -314,17 +335,31 @@ impl Projection {
             return None;
         }
 
-        // Wrapping never removes non-whitespace bytes. Once aligned, the
-        // 45 ASCII cells must fit on contiguous painted rows of this message.
+        self.complete_token(hit, click, start..start + MENTION_LEN, &body)?;
+        Some(id)
+    }
+
+    // Wrapping never removes non-whitespace bytes. Once aligned, every
+    // ASCII byte of the token must fit on contiguous painted rows.
+    fn complete_token(
+        &self,
+        hit: Hit,
+        click: std::ops::Range<usize>,
+        token: std::ops::Range<usize>,
+        body: &[Line<'_>],
+    ) -> Option<()> {
+        let row = self.rows.get(hit.row)?;
+        let before = click.start.checked_sub(token.start)?;
+        let after = token.end.checked_sub(click.end)?;
         let mut first = hit.row;
         let mut left = hit.from;
-        while left < click.start.checked_sub(start)? {
+        while left < before {
             first = first.checked_sub(1)?;
             left += self.rows.get(first)?.text.len();
         }
         let mut last = hit.row;
         let mut right = row.text.len().checked_sub(hit.to)?;
-        while right < start + MENTION_LEN - click.end {
+        while right < after {
             last += 1;
             right += self.rows.get(last)?.text.len();
         }
@@ -342,7 +377,7 @@ impl Projection {
                 return None;
             }
         }
-        Some(id)
+        Some(())
     }
 
     fn hit(&self, x: u16, y: u16) -> Option<Hit> {

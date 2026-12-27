@@ -434,6 +434,374 @@ async fn click(host: &mut Host, text: &str) {
     mouse(host, point, MouseEventKind::Up(MouseButton::Left)).await;
 }
 
+fn add_meter_step(host: &mut Host) {
+    let model = host.state.model_id.clone();
+    host.state.usage_step(
+        Uuid::new_v4(),
+        &model,
+        TokenUsage {
+            input_tokens: 200,
+            output_tokens: 50,
+            cache_read_tokens: 200,
+            cache_write_tokens: 0,
+        },
+        0.25,
+    );
+}
+
+#[tokio::test]
+async fn usage_meter_opens_only_a_transient_overview_from_painted_values() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(8);
+        add_meter_step(&mut host);
+        host.state.composer.set_text("unchanged draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        let prior = host.state.view;
+        for target in ["ctx <1%", "tok 450", "$0.2500"] {
+            if mini && !target.starts_with("ctx") {
+                assert!(!draw(&mut host).contains(target));
+                continue;
+            }
+            let point = locate(&mut host, target);
+            assert_eq!(point.1, 0);
+            click(&mut host, target).await;
+            assert!(
+                matches!(host.state.overlay, Overlay::Overview(_)),
+                "{target}"
+            );
+            let frame = draw(&mut host);
+            assert!(
+                frame.contains("Last context")
+                    && frame.contains("Tracked cost")
+                    && frame.contains("50%")
+            );
+            press(&mut host, KeyCode::Esc).await;
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.state.view, prior);
+            assert_eq!(host.state.composer.text(), "unchanged draft");
+            assert_eq!(host.state.composer.cursor(), cursor);
+        }
+    }
+}
+
+#[tokio::test]
+async fn usage_meter_skips_blank_cells_partial_prices_and_unpainted_lookalikes() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    add_meter_step(&mut host);
+    host.state.session_title = "ctx <1%".into();
+    let frame = draw(&mut host);
+    let header: String = frame.chars().take(142).collect();
+    let start = header.split_once("ctx <1%").unwrap().0.chars().count();
+    let lookalike = header.rsplit_once("ctx <1%").unwrap().0.chars().count();
+    assert!(lookalike > start);
+    let gap = header.split_once("$0.2500").unwrap().0.chars().count() - 1;
+    for col in [start - 1, gap, lookalike] {
+        let point = (col as u16, 0);
+        mouse(&mut host, point, MouseEventKind::Down(MouseButton::Left)).await;
+        mouse(&mut host, point, MouseEventKind::Up(MouseButton::Left)).await;
+        assert!(host.state.overlay.is_none(), "{col}: {header}");
+    }
+
+    let mut clipped = false;
+    for width in 40..100 {
+        let frame = fork_picker::draw(&mut host, width, 29);
+        let header: String = frame.chars().take(usize::from(width)).collect();
+        if let Some((prefix, _)) = header.split_once("$0.25") {
+            if !header.contains("$0.2500") {
+                clipped = true;
+                let point = (prefix.chars().count() as u16, 0);
+                mouse(&mut host, point, MouseEventKind::Down(MouseButton::Left)).await;
+                mouse(&mut host, point, MouseEventKind::Up(MouseButton::Left)).await;
+                assert!(host.state.overlay.is_none(), "{header}");
+                break;
+            }
+        }
+    }
+    assert!(clipped);
+    click(&mut host, "50% cached").await;
+    assert!(matches!(host.state.overlay, Overlay::Overview(_)));
+}
+
+#[tokio::test]
+async fn usage_meter_requires_a_matching_cell_owner_route_and_unchanged_reading() {
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Drag, Up};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    for scenario in [
+        "miss",
+        "drag",
+        "modified",
+        "resize",
+        "repaint",
+        "focus",
+        "other chat",
+        "archive",
+        "route",
+        "usage",
+        "hidden",
+        "worker",
+        "palette",
+    ] {
+        let mut host = test_host(&fixture).await;
+        add_meter_step(&mut host);
+        host.state.composer.set_text("keep this");
+        let point = locate(&mut host, "ctx <1%");
+        let mut up = MouseEvent {
+            kind: Up(Left),
+            column: point.0,
+            row: point.1,
+            modifiers: KeyModifiers::NONE,
+        };
+        mouse(&mut host, point, Down(Left)).await;
+        match scenario {
+            "miss" => up.column += 1,
+            "drag" => mouse(&mut host, point, Drag(Left)).await,
+            "modified" => up.modifiers = KeyModifiers::ALT,
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(140, 32)).await;
+                draw(&mut host);
+            }
+            "repaint" => {
+                fork_picker::draw(&mut host, 140, 29);
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "other chat" => host.state.session_id = Some(Uuid::new_v4()),
+            "archive" => host
+                .runtime
+                .repository
+                .set_session_archived(host.session_id, true)
+                .unwrap(),
+            "route" => host.state.model_id = "other name".to_owned(),
+            "usage" => add_meter_step(&mut host),
+            "hidden" => host.state.view.mouse_capture = false,
+            "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "palette" => host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await,
+            _ => unreachable!(),
+        }
+        host.handle_terminal_event(Event::Mouse(up)).await;
+        assert!(
+            !matches!(host.state.overlay, Overlay::Overview(_)),
+            "{scenario}"
+        );
+        assert_eq!(host.state.composer.text(), "keep this");
+    }
+}
+
+// Send both strokes through the host so wide layout changes actually go
+// through its settings writer, as they do in a terminal.
+async fn sidebar_chord(host: &mut Host) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('x'),
+        KeyModifiers::CONTROL,
+    )))
+    .await;
+    press(host, KeyCode::Char('b')).await;
+}
+
+fn remap_sidebar(fixture: &TuiFixture) {
+    let dir = &fixture.paths.data_dir;
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("tui-keys.json"),
+        r#"{"keybinds":{"session.fork":"none","session.sidebar.toggle":"<leader>b"}}"#,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn remapped_sidebar_preserves_the_wide_preference_on_short_narrow_and_mini_frames() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    remap_sidebar(&fixture);
+    let mut host = test_host(&fixture).await;
+    let saved = fixture.paths.data_dir.join("tui-view.json");
+    host.state.composer.set_text("unchanged");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    for enabled in [false, true] {
+        assert_eq!(host.state.view.sidebar, enabled);
+        for (width, height, mini) in [(120, 28, false), (121, 13, false), (150, 32, true)] {
+            host.state.mini_replay = mini.then_some(4);
+            let before = std::fs::read(&saved).ok();
+            let view = host.state.view;
+            assert!(!fork_picker::draw(&mut host, width, height).contains("Session usage"));
+            sidebar_chord(&mut host).await;
+            assert!(
+                matches!(host.state.overlay, Overlay::Overview(_)),
+                "{width} x {height}"
+            );
+            assert!(fork_picker::draw(&mut host, width, height).contains("Session overview"));
+            press(&mut host, KeyCode::Esc).await;
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.state.view, view);
+            assert_eq!(std::fs::read(&saved).ok(), before);
+            assert_eq!(host.state.composer.text(), "unchanged");
+            assert_eq!(host.state.composer.cursor(), cursor);
+        }
+        host.state.mini_replay = None;
+        let frame = fork_picker::draw(&mut host, 121, 28);
+        assert_eq!(frame.contains("Session usage"), enabled);
+        sidebar_chord(&mut host).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.view.sidebar, !enabled);
+        assert_eq!(
+            host.state.view,
+            TranscriptDisplay::load(&fixture.paths.data_dir)
+        );
+    }
+}
+
+#[tokio::test]
+async fn remapped_sidebar_rejects_stale_draws_workers_and_interrupted_shortcuts() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    remap_sidebar(&fixture);
+    for reason in ["owner", "focus", "resize", "worker", "prompt", "modal"] {
+        let mut host = test_host(&fixture).await;
+        host.state.composer.set_text("d");
+        fork_picker::draw(&mut host, 142, 29);
+        let before = host.state.view;
+        match reason {
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(80, 24)).await;
+            }
+            "prompt" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: host.session_id,
+                action: PermissionAction::Read,
+                target: "requested.txt".into(),
+                description: None,
+            }),
+            "modal" => host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await,
+            _ => unreachable!(),
+        }
+        sidebar_chord(&mut host).await;
+        assert!(
+            !matches!(host.state.overlay, Overlay::Overview(_)),
+            "{reason}"
+        );
+        assert_eq!(host.state.view, before, "{reason}");
+        if reason == "prompt" {
+            assert!(host.state.pending_permission.is_some());
+        }
+        assert_eq!(host.state.composer.text(), "d", "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn sidebar_folds_survive_palette_focus_and_new_chats_but_never_hide_overview_details() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let before = host.state.view;
+    host.state.change_view(Setting::Sidebar, false);
+    host.persist_view(before, false, false);
+    let file = fixture.paths.data_dir.join("tui-view.json");
+    let initial = std::fs::read_to_string(&file).unwrap();
+    assert!(!initial.contains("_folded"));
+    host.state.composer.set_text("FOLD_DRAFT_SECRET");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    assert!(draw(&mut host).contains("View server status"));
+    click(&mut host, "Tasks").await;
+    click(&mut host, "MCP servers").await;
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("sidebar_servers_folded") && saved.contains("sidebar_tasks_folded"));
+    assert!(!saved.contains("FOLD_DRAFT_SECRET") && !saved.contains(&host.session_id.to_string()));
+    let folded = |host: &mut Host| {
+        let frame = fork_picker::draw(host, 190, 32);
+        assert!(
+            frame.contains("▸ Tasks") && frame.contains("▸ MCP servers"),
+            "{frame}"
+        );
+        assert!(!frame.contains("No live task list") && !frame.contains("No configured servers"));
+    };
+    folded(&mut host);
+    host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+    assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+    folded(&mut host);
+    assert!(host.state.sidebar.panel.is_none());
+    press(&mut host, KeyCode::Esc).await;
+    host.handle_terminal_event(Event::FocusLost).await;
+    folded(&mut host);
+    assert!(host.state.sidebar.panel.is_none());
+    host.handle_terminal_event(Event::FocusGained).await;
+    overview(&mut host).await;
+    let drawer = fork_picker::draw(&mut host, 72, 26);
+    assert!(drawer.contains("No live task list") && drawer.contains("No configured servers"));
+    press(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.text(), "FOLD_DRAFT_SECRET");
+    assert_eq!(host.state.composer.cursor(), cursor);
+    let previous = host.session_id;
+    host.new_session();
+    assert_ne!(previous, host.session_id);
+    folded(&mut host);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    submit_draft(&mut host, "/settings sidebar").await;
+    assert!(draw(&mut host).contains("On, both folded"));
+    host_key(&mut host, KeyCode::Char('r'), KeyModifiers::CONTROL).await;
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    let prompt = draw(&mut host);
+    assert!(
+        prompt.contains("Current · On, both folded") && prompt.contains("Enter Reset this setting"),
+        "{prompt}"
+    );
+    press(&mut host, KeyCode::Enter).await;
+    assert!(!host.state.view.sidebar);
+    assert_eq!(host.state.sidebar_folds(), Default::default());
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("_folded"));
+}
+
+#[tokio::test]
+async fn sidebar_folds_merge_independent_edits_and_preserve_malformed_or_busy_settings() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let dir = &fixture.paths.data_dir;
+    let file = dir.join("tui-view.json");
+    let mut initial = host.state.view;
+    initial.sidebar = true;
+    initial.save(dir, None).unwrap();
+    host.state.view = initial;
+    let mut other = initial;
+    other.hide_tool_details = true;
+    other.sidebar_servers_folded = true;
+    other.save(dir, Some(initial)).unwrap();
+    click(&mut host, "Tasks").await;
+    let saved = TranscriptDisplay::load(dir);
+    assert!(saved.hide_tool_details && saved.sidebar_servers_folded && saved.sidebar_tasks_folded);
+    assert_eq!(saved.value(Setting::Sidebar), "On, both folded");
+
+    host.state.view = saved;
+    let point = locate(&mut host, "▸ MCP servers");
+    mouse(&mut host, point, MouseEventKind::Down(MouseButton::Left)).await;
+    host.state.view.sidebar_tasks_folded = false;
+    mouse(&mut host, point, MouseEventKind::Up(MouseButton::Left)).await;
+    assert!(host.state.view.sidebar_servers_folded);
+    assert_eq!(TranscriptDisplay::load(dir), saved);
+    let lock =
+        crate::tui::preference_store::StoreLock::acquire(&dir.join(".tui-view.lock")).unwrap();
+    click(&mut host, "MCP servers").await;
+    assert!(!host.state.view.sidebar_servers_folded);
+    assert_eq!(TranscriptDisplay::load(dir), saved);
+    assert!(draw(&mut host).contains("Could not save display preferences"));
+    drop(lock);
+    let bad = r#"{"sidebar":true,"sidebar_tasks_folded":"not a boolean"}"#;
+    std::fs::write(&file, bad).unwrap();
+    assert_eq!(TranscriptDisplay::load(dir), TranscriptDisplay::default());
+    click(&mut host, "Tasks").await;
+    assert!(host.state.view.sidebar_tasks_folded);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
+}
+
 #[tokio::test]
 async fn painted_sidebar_headings_fold_independently_and_only_details_reveal_reviewed_rows() {
     let provider = MockAnthropic::start().await;

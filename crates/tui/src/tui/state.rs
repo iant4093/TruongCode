@@ -482,6 +482,8 @@ pub enum Effect {
     Compact,
     /// Rebuild the runtime/runner with another catalog model.
     SwitchModel(String),
+    /// Choose the exact model and effort reviewed together in this picker.
+    ApplyModelEffort(Uuid),
     /// Move through recent models without changing their order.
     CycleModel { reverse: bool },
     /// Choose the next available favorite without altering favorite order.
@@ -2120,7 +2122,7 @@ impl QuestionModal {
 /// Enter; it is rendered exclusively as one `•` per character and is dropped
 /// with the modal on close (never written to the transcript, notifications or
 /// any event).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SecretModal {
     /// Broker id used for [`Effect::AnswerSecretRequest`] /
     /// [`Effect::SkipSecretRequest`].
@@ -2146,6 +2148,18 @@ pub struct SecretModal {
     pub submitting: bool,
     /// Inline validation or host error (cleared by the next edit/scope change).
     pub error: Option<String>,
+}
+
+impl std::fmt::Debug for SecretModal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretModal").finish_non_exhaustive()
+    }
+}
+
+impl Drop for SecretModal {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.value);
+    }
 }
 
 impl SecretModal {
@@ -2914,6 +2928,9 @@ pub struct AppState {
     pub question_backlog: VecDeque<PendingQuestion>,
     /// T111: active masked secret prompt, if the model is waiting for a value.
     pub pending_secret: Option<SecretModal>,
+    /// A newly announced question must not redirect the next keystrokes
+    /// out of a masked editor, even after deleting the last character.
+    pub(super) editing_secret: Option<Uuid>,
     /// T111: pending secret requests queued behind the active prompt (shown
     /// one at a time, oldest first).
     pub secret_backlog: VecDeque<PendingSecretRequest>,
@@ -3237,6 +3254,7 @@ impl AppState {
             question_tabs: None,
             question_backlog: VecDeque::new(),
             pending_secret: None,
+            editing_secret: None,
             secret_backlog: VecDeque::new(),
             todos: Vec::new(),
             todo_scope: None,
@@ -3665,6 +3683,7 @@ impl AppState {
         self.pending_question = None;
         self.question_backlog.clear();
         self.pending_secret = None;
+        self.editing_secret = None;
         self.secret_backlog.clear();
         self.reset_todos();
         self.reset_diagnostics();
@@ -4594,6 +4613,7 @@ impl AppState {
                 self.question_backlog.clear();
                 // T111: same for a masked secret prompt / queue.
                 self.pending_secret = None;
+                self.editing_secret = None;
                 self.secret_backlog.clear();
                 self.last_stop = Some(*reason);
                 self.completed_reply = None;
@@ -4845,6 +4865,7 @@ impl AppState {
         self.pending_question = None;
         self.question_backlog.clear();
         self.pending_secret = None;
+        self.editing_secret = None;
         self.secret_backlog.clear();
         self.stream_assistant = None;
         self.stream_reasoning = None;
@@ -6560,19 +6581,49 @@ impl AppState {
         }
     }
 
-    /// T101: open an announced ask-user form (or queue it behind the active
-    /// one). Called by the host when the broker emits `QuestionEvent::Asked`.
+    /// Install an explicit form, preserving an existing form's place in
+    /// line. A pending form need not have focus while a masked edit is live.
     pub fn present_question(&mut self, pending: PendingQuestion) {
+        self.queue_question(pending);
+        self.open_next_question();
+    }
+
+    /// Broker announcements wait for the user to finish a masked edit
+    /// before opening a form or constructing any of its draft fields.
+    pub(super) fn receive_question(&mut self, pending: PendingQuestion) {
+        self.queue_question(pending);
+        self.promote_question_backlog();
+    }
+
+    fn queue_question(&mut self, pending: PendingQuestion) {
         self.invalidate_permission_frame();
         self.interrupt_review();
-        if self.pending_question.is_none() {
-            self.pending_question = Some(QuestionModal::open(pending));
-        } else {
-            self.question_backlog.push_back(pending);
-        }
+        self.question_backlog.push_back(pending);
+    }
+
+    pub(super) fn focused_question(&self) -> Option<&QuestionModal> {
+        self.pending_question
+            .as_ref()
+            .filter(|_| !self.editing_masked_field())
+    }
+
+    fn editing_masked_field(&self) -> bool {
+        self.pending_secret.as_ref().is_some_and(|secret| {
+            self.editing_secret == Some(secret.request_id)
+                || !secret.value.is_empty()
+                || secret.scope_changed()
+                || secret.submitting
+                || secret.error.is_some()
+        })
     }
 
     fn promote_question_backlog(&mut self) {
+        if !self.editing_masked_field() {
+            self.open_next_question();
+        }
+    }
+
+    fn open_next_question(&mut self) {
         if self.pending_question.is_none() {
             if let Some(next) = self.question_backlog.pop_front() {
                 self.pending_question = Some(QuestionModal::open(next));
@@ -6724,7 +6775,9 @@ impl AppState {
             .is_some_and(|modal| modal.request_id == resolved.id);
         if matches_active {
             self.pending_secret = None;
+            self.editing_secret = None;
             self.promote_secret_backlog();
+            self.promote_question_backlog();
         } else if let Some(position) = self
             .secret_backlog
             .iter()
@@ -6738,7 +6791,11 @@ impl AppState {
     /// switch, TUI quit). The typed value is dropped with the modal.
     pub fn clear_secret_requests(&mut self) {
         self.pending_secret = None;
+        self.editing_secret = None;
         self.secret_backlog.clear();
+        if !self.cancelling {
+            self.promote_question_backlog();
+        }
     }
 
     /// T111: the host rejected a save (invalid value or store error). Keep the
@@ -6764,7 +6821,9 @@ impl AppState {
             .is_some_and(|modal| modal.request_id == secret_request_id);
         if matches_active {
             self.pending_secret = None;
+            self.editing_secret = None;
             self.promote_secret_backlog();
+            self.promote_question_backlog();
             self.push_notice(
                 NoticeKind::Warning,
                 "The secret request is no longer pending; the agent may have been cancelled.",
@@ -6780,6 +6839,25 @@ impl AppState {
 
     /// Close any popup/overlay and reset the idle double-tap state.
     pub fn close_overlay(&mut self) {
+        if matches!(self.overlay, Overlay::Model { .. }) {
+            self.model_menu.invalidate();
+        }
+        self.clear_overlay_state();
+    }
+
+    /// Ctrl+A opens a child form of the current picker. Its connection
+    /// ticket binds both the reviewed destination and the return path.
+    /// Every other way out of the picker revokes that ticket.
+    pub(super) fn leave_picker_for_credentials(&mut self, ticket: Uuid) -> Option<Uuid> {
+        let (session, model) = self.model_connection(ticket)?;
+        if self.model_menu.effort.is_some() || self.selected_model() != Some(model) {
+            return None;
+        }
+        self.clear_overlay_state();
+        Some(session)
+    }
+
+    fn clear_overlay_state(&mut self) {
         self.stash.filter.reset();
         if self.navigation_page.take().is_some() {
             self.picker_barrier = true;
@@ -6813,6 +6891,10 @@ impl AppState {
     /// wrapping around the ends.
     pub fn move_overlay_selection(&mut self, delta: isize) {
         if let Overlay::Model { selected } = self.overlay {
+            if self.model_menu.effort.is_some() {
+                self.model_menu.interrupt_effort();
+                return;
+            }
             self.overlay = Overlay::Model {
                 selected: wrap_index(selected, self.model_picker_rows().len(), delta),
             };
@@ -7103,6 +7185,9 @@ impl AppState {
                 self.select_workspace_file(&query, selected, token_start, &file.path, false)
             }
             Overlay::Model { selected } => {
+                if self.model_menu.effort.is_some() {
+                    return Vec::new();
+                }
                 let Some(model) = self
                     .model_picker_rows()
                     .get(selected)

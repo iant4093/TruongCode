@@ -394,6 +394,17 @@ impl Host {
         true
     }
 
+    /// The model and its effort have already committed together. A
+    /// project preference always keeps the override in the current tab.
+    pub(super) fn activate_picked_effort(&mut self, effort: Option<ReasoningEffort>) {
+        if self.runtime.loaded.config.project_effort {
+            self.temporary_variant(effort);
+        } else {
+            self.restore_variant();
+            self.use_saved_variant();
+        }
+    }
+
     pub(super) fn set_variant(&mut self, effort: Option<ReasoningEffort>, clear_draft: bool) {
         if self.state.overlay.is_modal() || !self.model_owner(self.session_id) {
             self.state.push_notice(

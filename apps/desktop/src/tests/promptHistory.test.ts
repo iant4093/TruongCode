@@ -1,8 +1,35 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_HISTORY_PROMPT_LENGTH, MAX_PROMPT_HISTORY } from '../lib/drafts';
-import { promptHits, searchablePrompts } from '../lib/promptHistory';
+import { MAX_DRAFT_LENGTH, MAX_HISTORY_PROMPT_LENGTH, MAX_PROMPT_HISTORY } from '../lib/drafts';
+import { ordinaryPrompt, promptHits, recallablePrompt, searchablePrompts } from '../lib/promptHistory';
 
 describe('prompt search', () => {
+  it('applies the ordinary draft guard and the stricter global history size separately', () => {
+    const max = 'x'.repeat(MAX_DRAFT_LENGTH);
+    const short = max.slice(0, MAX_HISTORY_PROMPT_LENGTH);
+    expect(ordinaryPrompt(max)).toBe(max);
+    expect(ordinaryPrompt(max + 'x')).toBeUndefined();
+    expect(ordinaryPrompt(short + '\nTOKEN=example')).toBeUndefined();
+    expect(recallablePrompt(short)).toBe(short);
+    expect(recallablePrompt(short + 'x')).toBeUndefined();
+    expect(recallablePrompt(max)).toBeUndefined();
+  });
+  it('vetoes recognizable legacy context without extracting a question from a string', () => {
+    for (const hidden of [
+      'Quoted context:\n> private\n\nMy question', 'intro\nQuoted context:\n> private',
+      '/demo:lookup argument', '!command', '/inspect argument', 'Read @data.txt [local context 1 of 2, file]',
+      'Look @a.png [attachment 2 of 2, image]', 'attachment references\nphoto', 'Read @pasted-text-1.txt',
+      'Local folder "foo" is pasted below', '<background-result>out', 'do not print\u202e',
+      'API key = value', 'bearer example', 'sk-placeholder', 'ghp_example', 'Cookie: value', 'hello\0world',
+      'Review https://user:example@invalid.local/path', 'postgres://demo:example@invalid.local',
+    ]) {
+      expect(ordinaryPrompt(hidden)).toBeUndefined();
+      expect(recallablePrompt(hidden)).toBeUndefined();
+      expect(searchablePrompts(['my text', hidden, 'other text'])).toEqual(['my text', 'other text']);
+    }
+    expect(searchablePrompts(['@unresolved', '  普通の質問 🔍   ', 'How does token usage work?']))
+      .toEqual(['@unresolved', '普通の質問 🔍', 'How does token usage work?']);
+  });
+
   it('only searches validated plain text in newest-first order', () => {
     const rows = searchablePrompts([
       '', ' /secret TOKEN=value', '/connect secret', ' /help', '/worktree create branch',

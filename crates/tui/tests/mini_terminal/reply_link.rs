@@ -2,14 +2,32 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completed_reply_requires_a_fresh_choice_of_an_open_chat_in_full_and_private_mini() {
+    check_reply_choice(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_session_links_need_the_same_private_review_in_both_layouts() {
+    check_reply_choice(true).await;
+}
+
+async fn check_reply_choice(inline: bool) {
     for mode in ["mini", "tui"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let placeholder = "http://127.0.0.1:1";
         let (mut cmd, target) =
             Pty::session_fixture(root, placeholder, &[mode], None, None, None, None);
-        let marker = format!("@session:{target}");
-        let reply = format!("Review {marker}, please.");
+        let marker = if inline && mode == "mini" {
+            target.to_string()
+        } else {
+            format!("@session:{target}")
+        };
+        let shown = format!("Review {marker}, please.");
+        let reply = if inline {
+            format!("Review `{marker}`, please.")
+        } else {
+            shown.clone()
+        };
         let path = root.join("reply.jsonl");
         let turn = approval_cassette("read", serde_json::Value::Null)
             .lines()
@@ -57,7 +75,10 @@ async fn completed_reply_requires_a_fresh_choice_of_an_open_chat_in_full_and_pri
         } else {
             "Turn complete"
         };
-        screen.wait(&mut term, &[&reply, "ready", complete]);
+        screen.wait(&mut term, &[&shown, "ready", complete]);
+        if inline {
+            assert!(!screen.parser.screen().contents().contains(&reply));
+        }
         term.send(b"\x1b[200~private unsent edit\x1b[201~");
         screen.wait(&mut term, &["private unsent edit", &marker]);
         let (x, y) = tool_control(&mut term, 37, 118, &marker);
@@ -90,6 +111,7 @@ async fn completed_reply_requires_a_fresh_choice_of_an_open_chat_in_full_and_pri
             "ANSWER_SOURCE",
             "private unsent edit",
             &marker,
+            &reply,
             "Enter opens mentioned chat",
             "@private_title",
             "Click to review",

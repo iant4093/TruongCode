@@ -415,10 +415,14 @@ pub struct RunArgs {
     /// Agent mode: `build` (default for new sessions) or `plan` (read-only).
     ///
     /// For a continued session, omitting `--mode` keeps the session's recorded
-    /// mode; an explicit `--mode` switches and persists it for this turn.
+    /// mode unless --agent plan is provided. An explicit --mode switches
+    /// and persists the mode.
     #[arg(long, value_enum)]
     pub mode: Option<CliMode>,
-    /// Custom primary agent name from `.opencode/agents/*.md` (`build` = default).
+    /// Select build (default primary), plan (read-only), or a custom primary.
+    ///
+    /// A custom plan.md, if present, must be a selectable primary and also
+    /// runs read-only. Use --mode plan to keep the current primary instead.
     ///
     /// For a continued session, omitting `--agent` reuses the agent persisted
     /// in the session sidecar (falling back to `build` when it is gone). An
@@ -953,6 +957,21 @@ pub enum CliMode {
 }
 
 impl CliMode {
+    // Resolve the mode before checking worktrees, choosing a model or
+    // preparing tools. Even a project-supplied plan.md cannot turn a
+    // request to plan into a writable launch.
+    fn requested(mode: Option<Self>, agent: Option<&str>) -> Result<Option<Self>, CliError> {
+        if agent.map(str::trim) != Some("plan") {
+            return Ok(mode);
+        }
+        if mode == Some(Self::Build) {
+            return Err(CliError::Message(
+                "--agent plan is read-only and cannot be used with --mode build.".into(),
+            ));
+        }
+        Ok(Some(Self::Plan))
+    }
+
     /// Map to the core [`AgentMode`].
     pub const fn as_agent_mode(self) -> AgentMode {
         match self {
@@ -1077,9 +1096,14 @@ pub async fn run(cli: Cli) -> i32 {
                 | Command::Import(_)
                 | Command::Undo(_)
                 | Command::Redo(_)
-                | Command::Debug(debug::DebugCommand::Config {
-                    permissions: true,
-                    ..
+                | Command::Debug(_)
+                | Command::References { .. }
+                | Command::Models(ModelsArgs { discover: None, .. })
+                | Command::Agents(AgentsArgs {
+                    command: AgentsCommand::List(_)
+                })
+                | Command::Commands(CommandsArgs {
+                    command: CommandsCommand::List(_)
                 })
                 | Command::Review(_)
                 | Command::Artifact(_)
@@ -1228,6 +1252,7 @@ async fn run_command(
             "--ephemeral requires a new chat without --continue, --session, --fork, --archived, --title or --worktree.".into(),
         ));
     }
+    args.mode = CliMode::requested(args.mode, args.agent.as_deref())?;
     if args.archived && !args.fork && (args.continue_session || args.session.is_some()) {
         return Err(CliError::Message(
             "--archived only applies to new sessions and forks. Use session archive <UUID> for an existing session.".into(),
@@ -1356,6 +1381,8 @@ async fn run_command(
         .with_permission_mode(permission_mode);
     *stage = RunStage::Model;
     let loaded = ConfigLoader::new(paths).load()?;
+    args.agent =
+        resolve_plan_alias(args.agent.as_deref(), loaded.plan_file_present).map(str::to_owned);
     let mut model_note = None;
     let mut variant = None;
     if let Some(requested) = &args.model {
@@ -1562,6 +1589,16 @@ fn resolve_requested_agent(runtime: &Runtime, requested: &str) -> Result<Option<
     )
 }
 
+/// The default primary in Plan mode has no saved custom agent. Keep
+/// the selection explicit so it replaces a previous primary on resume.
+/// Leave custom entries to normal validation, including inactive ones.
+fn resolve_plan_alias(agent: Option<&str>, plan_file_present: bool) -> Option<&str> {
+    match agent.map(str::trim) {
+        Some("plan") if !plan_file_present => Some("build"),
+        name => name,
+    }
+}
+
 fn primary_agent<'a>(
     definitions: impl Iterator<Item = &'a CustomAgentDefinition>,
     requested: &str,
@@ -1593,6 +1630,11 @@ fn primary_agent<'a>(
         return Err(CliError::Message(format!(
             "agent `{requested}` is a subagent and cannot be selected as the main agent (available primary agents: {available})"
         )));
+    }
+    if requested == "plan" {
+        return Err(CliError::Message(
+            "unknown agent `plan`: plan.md is unavailable. Check that definition or use --mode plan with --agent build.".into(),
+        ));
     }
     Err(CliError::Message(format!(
         "unknown agent `{requested}`: not a loaded custom primary agent (available primary agents: {available})"
@@ -2636,10 +2678,10 @@ fn print_json_listing(value: &impl Serialize) -> Result<i32, CliError> {
     print_listing(|out| writeln!(out, "{json}"))
 }
 
-// Session changes are committed before announcing their outcome. A closed
+// Changes are committed before announcing their outcome. A closed
 // pipe must never imply that retrying the action is safe. Keep the actual
 // receipt and the underlying writer error out of the diagnostic.
-fn write_session_receipt(
+fn write_mutation_receipt(
     mut out: impl Write,
     receipt: impl std::fmt::Display,
     failed: &'static str,
@@ -3080,9 +3122,9 @@ fn print_history_outcome(
     };
     if json {
         let json = serde_json::to_string(&receipt).map_err(|_| CliError::Message(failed.into()))?;
-        return write_session_receipt(io::stdout().lock(), json, failed);
+        return write_mutation_receipt(io::stdout().lock(), json, failed);
     }
-    write_session_receipt(io::stdout().lock(), receipt, failed)
+    write_mutation_receipt(io::stdout().lock(), receipt, failed)
 }
 
 // ---------------------------------------------------------------------------
@@ -3127,7 +3169,7 @@ async fn models_command(args: ModelsArgs) -> Result<i32, CliError> {
                 "Skipped {omitted} model {noun} without a unique, printable --model choice."
             );
         }
-        names.sort_unstable();
+        runtime::model_choice::sort_selectors(&mut names);
         return print_listing(|out| {
             for name in names {
                 writeln!(out, "{name}")?;
@@ -3157,8 +3199,8 @@ async fn models_command(args: ModelsArgs) -> Result<i32, CliError> {
         };
         return print_json_listing(&payload);
     }
-    let table = format_models_table(&catalog, default_model);
-    print_listing(|out| out.write_all(table.as_bytes()))
+    let width = stats::layout::columns();
+    print_listing(|out| write_models_table(out, width, &catalog, default_model))
 }
 
 /// `models --json` payload: the resolved default model id, every catalog model
@@ -3185,9 +3227,18 @@ struct ModelJson<'a> {
     pricing_unknown: bool,
 }
 
-fn format_models_table(catalog: &ModelCatalog, default_model: Option<&str>) -> String {
+fn write_models_table(
+    out: &mut impl Write,
+    width: Option<usize>,
+    catalog: &ModelCatalog,
+    default_model: Option<&str>,
+) -> io::Result<()> {
     if catalog.models.is_empty() {
-        return String::from("No models found in the model catalog.\n");
+        return stats::layout::line(
+            out,
+            width.unwrap_or(usize::MAX),
+            "No models found in the model catalog.",
+        );
     }
     // Keep the established layout for catalogs without tool overrides.
     let show_tools = catalog
@@ -3237,12 +3288,19 @@ fn format_models_table(catalog: &ModelCatalog, default_model: Option<&str>) -> S
             row
         })
         .collect();
-    let mut output = render_table(&headers, &rows);
-    match default_model {
-        Some(model) => output.push_str(&format!("\nDefault for build mode: {model}\n")),
-        None => output.push_str("\nNo default model configured.\n"),
+    inventory::write_table(out, width, &headers, &rows)?;
+    writeln!(out)?;
+    let summary = match default_model {
+        Some(model) if width.is_some() => {
+            format!("Default for build mode: {}", display::label(model))
+        }
+        Some(model) => format!("Default for build mode: {model}"),
+        None => "No default model configured.".to_owned(),
+    };
+    match width {
+        Some(width) => stats::layout::wrap(out, width, "", &summary),
+        None => writeln!(out, "{summary}"),
     }
-    output
 }
 
 fn yes_no(flag: bool) -> &'static str {
@@ -3495,13 +3553,13 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
             const FAILED: &str =
                 "An identical chat already exists. Import was skipped but printing failed.";
             return if args.json {
-                write_session_receipt(
+                write_mutation_receipt(
                     io::stdout().lock(),
                     serde_json::json!({"skipped":true}),
                     FAILED,
                 )
             } else {
-                write_session_receipt(
+                write_mutation_receipt(
                     io::stderr().lock(),
                     "Session already exists. Skipped an identical conversation in this workspace.",
                     FAILED,
@@ -3551,7 +3609,7 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
             result.session.model_id
         )
     };
-    write_session_receipt(
+    write_mutation_receipt(
         io::stdout().lock(),
         receipt,
         "The chat was imported but printing failed. Check session list --full before retrying.",
@@ -3832,14 +3890,15 @@ async fn agents_list_command(args: ListArgs) -> Result<i32, CliError> {
             ]
         })
         .collect();
-    let table = render_table(&headers, &rows);
+    let width = stats::layout::columns();
     print_listing(|out| {
-        out.write_all(table.as_bytes())?;
-        writeln!(out,
-            "\nBuilt-ins: `build` (main chat), `explore` and `general` (subagent tool). `automatic` model = the selected chat model; custom agents live in `.opencode/agents/*.md` (project) and the global agents directory."
+        inventory::write_table(out, width, &headers, &rows)?;
+        writeln!(out)?;
+        stats::layout::line(out, width.unwrap_or(usize::MAX),
+            "Built-ins: `build` (main chat), `explore` and `general` (subagent tool). `automatic` model = the selected chat model; custom agents live in `.opencode/agents/*.md` (project) and the global agents directory."
         )
     })?;
-    print_notices(&loaded.notices);
+    inventory::print_notices(&loaded.notices);
     Ok(EXIT_SUCCESS)
 }
 
@@ -3880,21 +3939,16 @@ async fn commands_list_command(args: ListArgs) -> Result<i32, CliError> {
             ]
         })
         .collect();
-    let table = render_table(&headers, &rows);
+    let width = stats::layout::columns();
     print_listing(|out| {
-        out.write_all(table.as_bytes())?;
-        writeln!(out,
-            "\nBuilt-ins are TUI slash commands. Custom commands are `.opencode/commands/*.md` files (project overrides global); use `--json` for hints and prompt templates."
+        inventory::write_table(out, width, &headers, &rows)?;
+        writeln!(out)?;
+        stats::layout::line(out, width.unwrap_or(usize::MAX),
+            "Built-ins are TUI slash commands. Custom commands are `.opencode/commands/*.md` files (project overrides global); use `--json` for hints and prompt templates."
         )
     })?;
-    print_notices(&loaded.notices);
+    inventory::print_notices(&loaded.notices);
     Ok(EXIT_SUCCESS)
-}
-
-fn print_notices(notices: &[String]) {
-    for notice in notices {
-        eprintln!("warning: {notice}");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3993,8 +4047,16 @@ async fn auth_set(
     let catalog = catalog_for(&paths)?;
     let auth_store = paths.auth_store();
     let auth = auth_store.load()?;
-    let provider = auth::provider_id(requested, &auth, Some(&catalog), auth::Target::Login)?;
+    let preview = auth::Environment::capture(&catalog)?;
+    let provider = auth::provider_id(
+        requested,
+        &auth,
+        Some(&catalog),
+        auth::Target::Login,
+        Some(&preview),
+    )?;
     let provider = provider.as_str();
+    let login_label = |id: &str| preview.label(&auth, id).into_owned();
     if catalog.provider(provider).is_none() || !login && Some(provider) != requested {
         if form.is_some() {
             return Err(CliError::Message(
@@ -4004,12 +4066,12 @@ async fn auth_set(
         let available = catalog
             .providers
             .iter()
-            .map(|spec| auth::label(&auth, &spec.id))
+            .map(|spec| login_label(&spec.id))
             .collect::<Vec<_>>()
             .join(", ");
         return Err(CliError::Message(format!(
             "unknown provider `{}`: not present in the model catalog (available: {available})",
-            auth::label(&auth, requested.unwrap_or_default())
+            login_label(requested.unwrap_or_default())
         )));
     }
 
@@ -4018,10 +4080,14 @@ async fn auth_set(
     }
     let expected = auth.providers.get(provider).map(|entry| entry.revision());
     let reviewed = form
-        .map(|answers| answers.profile(&auth_store, &auth, provider))
+        .map(|answers| answers.profile(&auth_store, &auth, provider, &preview))
         .transpose()?;
     let profile = reviewed.as_deref().or(profile);
-    let name = auth::label(&auth, provider).into_owned();
+    let name = login_label(provider);
+    let receipt_path = preview.path_label(&auth, &auth_store);
+    let overridden =
+        interactive && io::stderr().is_terminal() && preview.active(&catalog, provider);
+    drop(preview);
     if requested.is_none() || reviewed.is_some() {
         auth::reviewed_catalog(&paths, &catalog, requested, provider, auth::Target::Login)?;
         if auth_store
@@ -4038,8 +4104,14 @@ async fn auth_set(
     }
     drop(auth);
     let raw = if interactive {
+        // Present the notice with the prompt, after disabling echo.
+        let notice = if overridden {
+            "An environment key takes precedence. The saved key will be a fallback.\r\n"
+        } else {
+            ""
+        };
+        let prompt = format!("{notice}API key for provider `{name}`: ");
         loop {
-            let prompt = format!("API key for provider `{name}`: ");
             let key = zeroize::Zeroizing::new(read_secret_input(Some(&prompt))?);
             eprintln!();
             if !login || !key.trim().is_empty() {
@@ -4073,15 +4145,18 @@ async fn auth_set(
     } else {
         auth_store.save_api_key_if_current(provider, key, expected.as_ref())?;
     }
-    if reviewed.is_some() {
-        return print_listing(|out| writeln!(out, "Saved API key for the reviewed profile."));
-    }
-    // Never print the key itself: only where it was stored.
-    println!(
-        "Saved API key for provider `{name}` to {}",
-        auth_store.path().display()
-    );
-    Ok(EXIT_SUCCESS)
+    let receipt = if reviewed.is_some() {
+        "Saved API key for the reviewed profile.".to_owned()
+    } else if name.contains(key) || receipt_path.contains(key) {
+        "Saved API key.".to_owned()
+    } else {
+        format!("Saved API key for provider `{name}` to {receipt_path}")
+    };
+    write_mutation_receipt(
+        io::stdout().lock(),
+        receipt,
+        "The API key was saved but printing failed. Check auth list before retrying.",
+    )
 }
 
 /// Draw the prompt after disabling echo. Restore the original terminal on exit.
@@ -4191,7 +4266,7 @@ mod event_tests {
                 bytes: Vec::new(),
             };
             let result =
-                write_session_receipt(&mut out, "private title", "saved but printing failed");
+                write_mutation_receipt(&mut out, "private title", "saved but printing failed");
             assert!(
                 matches!(result, Err(CliError::Message(message)) if message == "saved but printing failed")
             );

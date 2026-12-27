@@ -10,7 +10,7 @@ import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { ACCESS_MODE_STORAGE_KEY, loadAccessModes } from '../lib/accessMode';
 import { DRAFTS_STORAGE_KEY, loadDrafts, loadPromptHistory, savePromptHistory } from '../lib/drafts';
 import { MAX_UNSENT_MESSAGES } from '../lib/sendRecovery';
-import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS } from '../lib/followups';
+import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, markPromptRecall, MAX_QUEUE_ITEMS, type QueuedPrompt } from '../lib/followups';
 import { setFieldValue } from '../lib/fieldEdit';
 import { NEW_THREAD_DRAFT_STORAGE_KEY } from '../lib/newThreadDraft';
 import { WORKSPACE_DRAFTS_KEY, draftAt, loadWorkspaceDrafts, saveWorkspaceDrafts } from '../lib/workspaceDrafts';
@@ -151,6 +151,145 @@ function expectNoSideEffects() {
       .includes(cmd))).toEqual([]);
 }
 
+describe('unsent draft edits across saved tabs', () => {
+  const row = (id: string) => '.session-row[data-session-id="' + id + '"]';
+  async function open() {
+    const first = session();
+    const second = session({ id: SESSION_ID_2, title: 'Second' });
+    displayed = pending(alpha, { session: first, sessions: [first, second] });
+    const base = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name: string, args) => {
+      if (name !== 'load_session') return base(name, args);
+      return { ...displayed, session: args.sessionId === second.id ? second : first };
+    });
+    await mount();
+    return first;
+  }
+
+  async function edit(text: string, start = input().value.length, inputType = 'insertText') {
+    await act(async () => {
+      const field = input();
+      field.focus();
+      field.setSelectionRange(start, field.value.length, 'backward');
+      field.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, inputType }));
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text);
+      field.setSelectionRange(text.length, text.length, 'forward');
+      field.dispatchEvent(new InputEvent('input', { bubbles: true, inputType }));
+    });
+  }
+
+  async function key(redo = false, options: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent('keydown', {
+      key: 'z', code: 'KeyZ', ctrlKey: true, shiftKey: redo, cancelable: true, bubbles: true, ...options,
+    });
+    await act(async () => { input().focus(); input().dispatchEvent(event); });
+    return event.defaultPrevented;
+  }
+
+  it('keeps native typing, restores the exact prior backward selection and scopes redo to the editor', async () => {
+    await open();
+    await type('plan safely');
+    await edit('plan carefully', 5);
+    const old = input();
+    expect(await key()).toBe(false);
+    await click(row(SESSION_ID_2));
+    expect(old.isConnected).toBe(false);
+    await type('second only');
+    await edit('plan carefully', 0);
+    await click(row(SESSION_ID));
+    expect(input().value).toBe('plan carefully');
+    expect(JSON.stringify(localStorage)).not.toContain('plan safely');
+    expect(await key(false, { repeat: true })).toBe(false);
+    expect(await key(false, { isComposing: true })).toBe(false);
+    expect(await key()).toBe(true);
+    expect([input().value, input().selectionStart, input().selectionEnd, input().selectionDirection])
+      .toEqual(['plan safely', 5, 11, 'backward']);
+    expect(loadDrafts()['session:' + SESSION_ID]).toBe('plan safely');
+    await click(row(SESSION_ID_2));
+    expect(await key()).toBe(true);
+    expect(input().value).toBe('second only');
+    await click(row(SESSION_ID));
+    expect(await key(true)).toBe(true);
+    expect(input().value).toBe('plan carefully');
+    expectNoSideEffects();
+  });
+
+  it('redoes a first word in the active empty editor only', async () => {
+    await open();
+    await edit('hello');
+    await click(row(SESSION_ID_2));
+    await click(row(SESSION_ID));
+    expect(await key()).toBe(true);
+    expect(input().value).toBe('');
+    expect(await key(true)).toBe(true);
+    expect(input().value).toBe('hello');
+    expect(await key()).toBe(true);
+    await click(row(SESSION_ID_2));
+    await click(row(SESSION_ID));
+    expect(await key(true)).toBe(false);
+    expect(input().value).toBe('');
+    expectNoSideEffects();
+  });
+
+  it.each(['storage', 'disk', 'composition', 'owner', 'clear', 'remount', 'command', 'recall',
+    'access', 'external access', 'attachment'])(
+    'retires on %s without sending a draft or changing the current field', async reason => {
+      if (reason === 'recall') savePromptHistory(['A previous prompt']);
+      const active = await open();
+      await type('prior value');
+      await edit('current', 0);
+      if (reason === 'attachment') {
+        const paste = new Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(paste, 'clipboardData', {
+          value: { files: [], types: ['text/plain'], getData: () => 'long fixture\n'.repeat(6000) },
+        });
+        await act(async () => { input().dispatchEvent(paste); });
+        expect(paste.defaultPrevented).toBe(true);
+        await click('.composer-attachment-remove');
+        expect(input().value).toBe('current');
+      }
+      if (reason === 'access') {
+        await click('.composer-access-trigger');
+        await click('[data-access-option="acceptEdits"]');
+        expect(access()).toBe('acceptEdits');
+        await click('.composer-access-trigger');
+        await click('[data-access-option="ask"]');
+        expect(access()).toBe('ask');
+      }
+      if (reason === 'recall') {
+        input().setSelectionRange(0, 0);
+        await key(false, { key: 'ArrowUp', ctrlKey: false, code: 'ArrowUp' });
+        expect(input().value).toBe('A previous prompt');
+        input().setSelectionRange(input().value.length, input().value.length);
+        await key(false, { key: 'ArrowDown', ctrlKey: false, code: 'ArrowDown' });
+        expect(input().value).toBe('current');
+      }
+      if (reason === 'composition') {
+        await act(async () => { input().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+        await act(async () => { input().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+      }
+      if (reason === 'clear' || reason === 'command') {
+        await edit(reason === 'clear' ? '' : '/compact', 0);
+        await type('current');
+      }
+      await click(row(SESSION_ID_2));
+      if (reason === 'storage') window.dispatchEvent(new StorageEvent('storage', { key: DRAFTS_STORAGE_KEY }));
+      if (reason === 'external access') window.dispatchEvent(new StorageEvent('storage', { key: ACCESS_MODE_STORAGE_KEY }));
+      if (reason === 'owner') active.created_at++;
+      await click(row(SESSION_ID));
+      if (reason === 'disk') localStorage.removeItem(DRAFTS_STORAGE_KEY);
+      if (reason === 'remount') {
+        act(() => root.unmount());
+        root = createRoot(container);
+        await mount();
+      }
+      expect(await key()).toBe(false);
+      expect(input().value).toBe('current');
+      expect(JSON.stringify(localStorage)).not.toContain('prior value');
+      expectNoSideEffects();
+    });
+});
+
 describe('first message delivery', () => {
   const stored = () => draftAt(loadWorkspaceDrafts(), alpha);
   const receipt = { session_id: SESSION_ID, created_workspace: alpha, created_session_at: 100 };
@@ -279,9 +418,13 @@ describe('first message delivery', () => {
     await act(async () => reject());
     expect(stored()?.text).toBe('Still typing');
     expect(stored()?.queue?.map(item => item.text)).toEqual(['Send me first', 'Afterwards']);
-    expect(stored()?.queue?.[0]).toEqual({
+    const restored: QueuedPrompt = {
       id: row.id, text: row.text, createdAt: row.createdAt, target: { kind: 'draft', workspace: alpha },
-    });
+    };
+    markPromptRecall(restored);
+    expect(restored.recall).toBeTypeOf('number');
+    expect(restored.recall).not.toBe(row.recall);
+    expect(stored()?.queue?.[0]).toEqual(restored);
     expect(stored()?.held).toBe(true);
     expect(loadPromptHistory()).toEqual([]);
     await restart();

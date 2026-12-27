@@ -126,6 +126,7 @@ impl<'a> Form<'a> {
         store: &AuthStore,
         auth: &AuthFile,
         provider: &str,
+        environment: &super::Environment<'_>,
     ) -> Result<String, CliError> {
         let action = match self.action {
             Some(action) => action,
@@ -154,7 +155,9 @@ impl<'a> Form<'a> {
             (_, None) if !interactive() => {
                 return Err(error("Supply --answer profile=NAME without a terminal."))
             }
-            (Action::Replace, None) => pick_profile(&names, auth)?.to_owned(),
+            (Action::Replace, None) => {
+                pick_profile(&names, auth, store, provider, environment)?.to_owned()
+            }
             (Action::Create, None) => new_name()?,
         };
         store.validate_profile(provider, &name)?;

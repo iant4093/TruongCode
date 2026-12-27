@@ -38,14 +38,15 @@ fn unsafe_char(c: char) -> bool {
         || matches!(c, '\u{00ad}' | '\u{2060}'..='\u{206f}' | '\u{fffd}')
 }
 
-fn visible(choice: &Choice<'_>) -> bool {
-    let name = choice.name;
-    !choice.private
-        && !name.is_empty()
-        && name.len() <= LIMIT
+pub(super) fn public_name(name: &str) -> bool {
+    !name.is_empty()
         && name.trim() == name
         && !name.chars().any(unsafe_char)
         && !crate::tui::sensitive_line(name)
+}
+
+fn visible(choice: &Choice<'_>) -> bool {
+    !choice.private && choice.name.len() <= LIMIT && public_name(choice.name)
 }
 
 /// Preserve exact case first. A mixed-case request can only resolve to one
@@ -81,13 +82,39 @@ fn ambiguous_name() -> CliError {
     CliError::Message("Ambiguous saved name. Use its exact spelling or check auth.toml.".into())
 }
 
+// Only named account rows have a compact presentation. Authorization and
+// account-action prompts continue to require their full labels and hints.
+#[derive(Clone, Copy)]
+pub(super) enum AccountField {
+    Provider,
+    SavedProvider,
+    Profile,
+}
+
+pub(super) fn choose_account(
+    field: AccountField,
+    labels: Labels,
+    choices: &[Choice<'_>],
+) -> Result<Option<usize>, CliError> {
+    select(labels, choices, Some(field))
+}
+
 pub(super) fn choose(labels: Labels, choices: &[Choice<'_>]) -> Result<Option<usize>, CliError> {
+    select(labels, choices, None)
+}
+
+fn select(
+    labels: Labels,
+    choices: &[Choice<'_>],
+    field: Option<AccountField>,
+) -> Result<Option<usize>, CliError> {
     if choices.len() > 4096 {
         return Err(CliError::Message(
             "Too many choices. Supply the exact name on the command line.".into(),
         ));
     }
     let mut menu = Menu::new(labels, choices);
+    menu.field = field;
     if menu.matches.is_empty() {
         return Err(CliError::Message(
             "No public names available to select. Supply the exact name on the command line."
@@ -102,6 +129,7 @@ pub(super) fn choose(labels: Labels, choices: &[Choice<'_>]) -> Result<Option<us
 }
 
 struct Menu<'a> {
+    field: Option<AccountField>,
     labels: Labels,
     choices: &'a [Choice<'a>],
     matches: Vec<usize>,
@@ -118,6 +146,7 @@ struct Menu<'a> {
 impl<'a> Menu<'a> {
     fn new(labels: Labels, choices: &'a [Choice<'a>]) -> Self {
         let mut menu = Self {
+            field: None,
             labels,
             choices,
             matches: Vec::new(),
@@ -285,7 +314,10 @@ fn split_row(text: &str, width: usize) -> Vec<&str> {
 fn draw(frame: &mut Frame, menu: &mut Menu<'_>, mono: bool) {
     menu.painted = None;
     let screen = frame.area();
-    if screen.width < 34 || screen.height < 8 {
+    let compact = menu
+        .field
+        .filter(|_| (18..34).contains(&screen.width) && screen.height >= 14);
+    if compact.is_none() && (screen.width < 34 || screen.height < 8) {
         frame.render_widget(
             Paragraph::new("Enlarge to 34 × 8. Esc cancels.").wrap(Wrap { trim: true }),
             screen,
@@ -315,13 +347,21 @@ fn draw(frame: &mut Frame, menu: &mut Menu<'_>, mono: bool) {
     let block = Block::default()
         .borders(Borders::ALL)
         .style(base)
-        .title(menu.labels.title);
+        .title(match compact {
+            Some(AccountField::Provider) => "Provider",
+            Some(AccountField::SavedProvider) => "Saved provider",
+            Some(AccountField::Profile) => "Profile",
+            None => menu.labels.title,
+        });
     let area = block.inner(panel);
     frame.render_widget(block, panel);
     let line = |index| Rect::new(area.x, area.y + index, area.width, 1);
-    let capacity = usize::from(area.height - 3);
+    let compact = compact.is_some();
+    let capacity = usize::from(area.height - if compact { 4 } else { 3 });
     let size = menu.matches.len();
-    let status = if menu.invalid {
+    let status = if compact {
+        compact_status(menu)
+    } else if menu.invalid {
         "Filter rejected. Backspace resets".to_owned()
     } else if size == 0 {
         menu.labels.empty.to_owned()
@@ -345,11 +385,16 @@ fn draw(frame: &mut Frame, menu: &mut Menu<'_>, mono: bool) {
     let text = |index: usize, active: bool| {
         let marker = if active { ">" } else { " " };
         let choice = &menu.choices[index];
-        format!("{marker} {:>3}. {}{}", index + 1, choice.name, choice.hint)
+        let hint = if active && compact { "" } else { choice.hint };
+        format!("{marker} {:>3}. {}{}", index + 1, choice.name, hint)
     };
     if let Some(&index) = menu.matches.get(menu.cursor) {
         let selected_text = text(index, true);
-        let selected_lines = split_row(&selected_text, usize::from(area.width));
+        let mut selected_lines = split_row(&selected_text, usize::from(area.width));
+        let hint = menu.choices[index].hint.trim();
+        if compact && !hint.is_empty() {
+            selected_lines.extend(split_row(hint, usize::from(area.width)));
+        }
         menu.page = capacity
             .saturating_sub(selected_lines.len())
             .saturating_add(1);
@@ -373,6 +418,26 @@ fn draw(frame: &mut Frame, menu: &mut Menu<'_>, mono: bool) {
             }
         }
     }
+    if compact {
+        let (prompt, action) = if menu.invalid {
+            ("Backspace or", "Ctrl+U resets")
+        } else if size == 0 {
+            ("Try typing again", "Ctrl+U clears")
+        } else if menu.painted.is_none() {
+            ("Enlarge for name", "↑↓ Move")
+        } else if !menu.moved && (menu.ambiguous || menu.query.is_empty()) {
+            ("Type to filter", "↑↓ then Enter")
+        } else {
+            ("↑↓ Move · Ctrl+U", "Enter selects")
+        };
+        frame.render_widget(Paragraph::new(prompt).style(base), line(area.height - 3));
+        frame.render_widget(Paragraph::new(action).style(muted), line(area.height - 2));
+        frame.render_widget(
+            Paragraph::new("Esc cancels").style(muted),
+            line(area.height - 1),
+        );
+        return;
+    }
     let prompt = if menu.invalid {
         "Ctrl+U clears the filter"
     } else if menu.retry && size == 0 {
@@ -393,4 +458,17 @@ fn draw(frame: &mut Frame, menu: &mut Menu<'_>, mono: bool) {
         "Enter Choose   ↑↓ Move   Esc Cancel"
     };
     frame.render_widget(Paragraph::new(help).style(muted), line(area.height - 1));
+}
+
+fn compact_status(menu: &Menu<'_>) -> String {
+    if menu.invalid {
+        "Filter rejected".into()
+    } else if menu.matches.is_empty() {
+        "No matches".into()
+    } else if menu.ambiguous && !menu.moved {
+        "Multiple matches".into()
+    } else {
+        let filter = if menu.query.is_empty() { "" } else { "Find " };
+        format!("{filter}{} / {}", menu.cursor + 1, menu.matches.len())
+    }
 }

@@ -108,13 +108,15 @@ pub(super) async fn preview(
             && catalog.providers.iter().filter(|p| p.id == id).count() == 1)
             .then_some(provider);
         return print_listing(|out| {
-            let mut skipped = 0;
-            for model in &preview.models {
-                if let Some(choice) = unique.and_then(|p| preview_id(catalog, p, &model.id)) {
-                    writeln!(out, "{choice}")?;
-                } else {
-                    skipped += 1;
-                }
+            let mut choices: Vec<_> = preview
+                .models
+                .iter()
+                .filter_map(|model| unique.and_then(|p| preview_id(catalog, p, &model.id)))
+                .collect();
+            let skipped = preview.models.len() - choices.len();
+            crate::runtime::model_choice::sort_selectors(&mut choices);
+            for choice in choices {
+                writeln!(out, "{choice}")?;
             }
             if skipped > 0 {
                 let noun = if skipped == 1 { "ID" } else { "IDs" };

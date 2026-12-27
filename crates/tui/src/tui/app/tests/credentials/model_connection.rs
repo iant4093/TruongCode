@@ -342,3 +342,45 @@ async fn model_connect_profile_review_backs_up_before_returning_from_discovery()
     assert_local(&host, &provider);
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn model_connection_and_effort_have_separate_lifetimes_and_both_return_to_the_same_filter() {
+    let provider = MockAnthropic::start().await;
+    let fixture = variant_fixture(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("unfinished");
+    host.state.open_models();
+    host.state.handle_paste("test-cheap");
+    assert!(draw(&mut host).contains("→ Effort"));
+    host_key_plain(&mut host, KeyCode::Right).await;
+    assert!(draw(&mut host).contains("Reasoning effort"));
+    connect(&mut host).await;
+    assert!(draw(&mut host).contains("Reasoning effort"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    let action = request(&mut host);
+    let Effect::ConnectModel(ticket) = action.clone() else {
+        panic!("expected connect")
+    };
+    host.execute_effect(action.clone()).await;
+    assert_eq!(form(&host).return_to_models, Some(ticket));
+    assert!(draw(&mut host).contains("Esc Models"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(selected(&host), "test-cheap");
+    assert_eq!(host.state.model_menu.query, "test-cheap");
+    assert!(host.state.model_connection(ticket).is_none());
+    host.execute_effect(action).await;
+    assert!(draw(&mut host).contains("→ Effort"));
+    let abandoned = request(&mut host);
+    host.state.close_overlay();
+    if let Effect::ConnectModel(id) = &abandoned {
+        assert!(host.state.model_connection(*id).is_none());
+    }
+    host.state.open_models();
+    host.state.handle_paste("test-cheap");
+    host.execute_effect(abandoned).await;
+    assert_eq!(selected(&host), "test-cheap");
+    assert_eq!(host.state.composer.text(), "unfinished");
+    assert_eq!(host.runner.config().model.id, "test-model");
+    assert_local(&host, &provider);
+    provider.shutdown();
+}

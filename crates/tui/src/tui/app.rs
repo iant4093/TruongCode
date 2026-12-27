@@ -1389,7 +1389,9 @@ impl Host {
             Overlay::Workspaces(menu) => menu.can_page(),
             _ => false,
         };
-        if matches!(&self.state.overlay, Overlay::Settings(menu) if menu.shortcuts.is_some() && menu.key_screen.is_none())
+        if matches!(self.state.overlay, Overlay::Model { .. })
+            && self.state.model_menu.awaiting_effort()
+            || matches!(&self.state.overlay, Overlay::Settings(menu) if menu.shortcuts.is_some() && menu.key_screen.is_none())
             || self.completion_pointer.waiting
             || self.state.context_paint_pending()
             || self
@@ -1627,6 +1629,7 @@ impl Host {
                 false
             };
             if dirty && !buffered {
+                self.state.model_menu.current_effort = self.runner.config().reasoning_effort;
                 self.state.colors.interactive = true;
                 colors.apply(self.state.colors, self.state.frame_colors());
                 self.prepare_file_search(true);
@@ -1878,6 +1881,9 @@ impl Host {
                                 dirty=true;
                                 continue;
                             }
+                            if matches!(self.state.overlay,Overlay::Model{..}) {
+                                self.state.model_menu.check_screen(terminal.size()?);
+                            }
                             if let Overlay::Settings(menu) = &mut self.state.overlay {
                                 if menu.key_screen.is_some() {
                                     menu.check_keys(terminal.size()?);
@@ -2032,7 +2038,8 @@ impl Host {
                                     || ((self.state.tab_pointer.captures_tab_scroll() || self.state.tabs.picker.is_some())
                                         && matches!(mouse.kind, ScrollUp | ScrollDown | ScrollLeft | ScrollRight))) {
                                     let size=terminal.size()?;
-                                    if self.state.sidebar.panel.as_ref().is_some_and(|panel|panel.screen!=size) {
+                                    if self.state.sidebar.panel.as_ref().is_some_and(|panel|panel.screen!=size)
+                                        || self.state.sidebar.meter.as_ref().is_some_and(|meter|meter.screen!=size) {
                                         self.state.retire_task_labels();
                                         dirty=true;
                                         continue;
@@ -2086,6 +2093,7 @@ impl Host {
                                 self.prompt_wheel=None;
                                 self.state.latest_pointer=None;
                                 self.state.directory_pointer=None;
+                                self.state.sidebar.meter=None;
                                 self.completion_pointer.invalidate();
                                 self.state.tool_pointer=None;
                                 self.state.tab_pointer.clear();
@@ -2303,11 +2311,15 @@ impl Host {
             return;
         }
         let previous = (!reset).then_some(prior_view);
-        let saved = self
-            .state
-            .view
-            .save(&self.runtime.loaded.paths.data_dir, previous)
-            .is_ok();
+        let folds_changed = self.state.view.sidebar_tasks_folded != prior_view.sidebar_tasks_folded
+            || self.state.view.sidebar_servers_folded != prior_view.sidebar_servers_folded;
+        let saved = (!folds_changed
+            || super::preference_store::private_directory(&self.runtime).is_some())
+            && self
+                .state
+                .view
+                .save(&self.runtime.loaded.paths.data_dir, previous)
+                .is_ok();
         self.view_saved = Some(super::display::live::Save::new(
             previous,
             self.state.view,
@@ -2750,6 +2762,12 @@ impl Host {
         if !matches!(&event,Event::Mouse(m) if m.kind==crossterm::event::MouseEventKind::Moved) {
             self.state.selection.hover = None;
         }
+        if matches!(
+            event,
+            Event::FocusLost | Event::FocusGained | Event::Resize(..) | Event::Paste(_)
+        ) {
+            self.state.model_menu.interrupt_effort();
+        }
         match event {
             Event::FocusLost => self.state.directory_blurred = true,
             Event::FocusGained => self.state.directory_blurred = false,
@@ -2802,7 +2820,12 @@ impl Host {
             self.state.close_overlay();
         }
         match action {
-            Action::FoldTasks | Action::FoldServers => self.state.fold_sidebar(action),
+            Action::FoldTasks | Action::FoldServers => {
+                let prior = self.state.view;
+                self.state.fold_sidebar(action);
+                self.persist_view(prior, false, false);
+            }
+            Action::Overview => self.state.open_overview(),
             Action::Servers => self.open_status_view(self.session_id),
             Action::TaskLabels { show: false, .. } => {}
             Action::Tasks | Action::TaskLabels { show: true, .. } => {
@@ -3903,6 +3926,22 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        // Take the one-use selection even if a later host guard vetoes it.
+        let model_effort = if let Effect::ApplyModelEffort(ticket) = effect {
+            let Some(pick) = self.state.model_menu.take_effort(ticket) else {
+                return;
+            };
+            if !self.state.overlay.is_none()
+                || !pick.owner_current(&self.state)
+                || self.active_clipboard.is_some()
+                || self.active_excerpt.is_some()
+            {
+                return;
+            }
+            Some(pick)
+        } else {
+            None
+        };
         if let Effect::Steer { session, ticket } = effect {
             // Consume even a rejected receipt. It cannot become valid
             // later when a modal closes or the original chat returns.
@@ -4145,6 +4184,7 @@ impl Host {
                     | Effect::CycleFavorite { .. }
                     | Effect::CycleModel { .. }
                     | Effect::SwitchModel(_)
+                    | Effect::ApplyModelEffort(_)
             ) {
                 return;
             }
@@ -4185,6 +4225,7 @@ impl Host {
                     | Effect::SetMode(_)
                     | Effect::SetAgent(_)
                     | Effect::SwitchModel(_)
+                    | Effect::ApplyModelEffort(_)
                     | Effect::CycleModel { .. }
                     | Effect::FavoriteModel(_)
                     | Effect::CycleFavorite { .. }
@@ -4588,6 +4629,11 @@ impl Host {
             Effect::Undo => self.undo().await,
             Effect::Redo => self.redo().await,
             Effect::Compact => self.start_compaction(),
+            Effect::ApplyModelEffort(_) => {
+                if let Some(pick) = model_effort {
+                    Box::pin(self.apply_model_effort(&pick)).await;
+                }
+            }
             Effect::SwitchModel(model_id) => {
                 if self
                     .state
@@ -5729,7 +5775,9 @@ impl Host {
         {
             // Construct the large runtime future only for a real switch.
             // Otherwise every tab, fork and key handler must reserve it.
-            if let Err(error) = Box::pin(self.switch_model_runtime(&session.model_id, None)).await {
+            if let Err(error) =
+                Box::pin(self.switch_model_runtime(&session.model_id, None, None)).await
+            {
                 self.state.push_notice(
                     NoticeKind::Warning,
                     format!(
@@ -6107,7 +6155,8 @@ impl Host {
     async fn switch_model_runtime(
         &mut self,
         model_id: &str,
-        persist: Option<Uuid>,
+        persist: Option<&SessionRecord>,
+        effort: Option<Option<opencode_core::ReasoningEffort>>,
     ) -> Result<(), String> {
         let options = self.options.clone().with_model(model_id.to_owned());
         let runtime_options = options.runtime_options();
@@ -6118,8 +6167,15 @@ impl Host {
             // A credential, catalog, or active-agent edit can race an
             // asynchronous rebuild. Only adopt the exact displayed route.
             let provider = &new_runtime.model.provider;
-            if !self.model_owner(session)
+            if !self.model_owner(session.id)
+                || !self
+                    .runtime
+                    .snapshot_manager
+                    .history_matches(&new_runtime.repository)
                 || self.runtime.workspace_root != new_runtime.workspace_root
+                || effort.is_some()
+                    && self.runtime.loaded.config.project_effort
+                        != new_runtime.loaded.config.project_effort
                 || self.runtime.loaded.paths.data_dir != new_runtime.loaded.paths.data_dir
                 || self.runtime.loaded.catalog.model(model_id) != Some(&new_runtime.model)
                 || self.runtime.loaded.catalog.provider(provider)
@@ -6135,7 +6191,12 @@ impl Host {
             }
             if new_runtime
                 .repository
-                .update_session_model(session, model_id)
+                .change_primary_model(
+                    session,
+                    self.active_agent.as_deref().unwrap_or("build"),
+                    model_id,
+                    effort.filter(|_| !new_runtime.loaded.config.project_effort),
+                )
                 .is_err()
             {
                 new_runtime.shutdown().await;
@@ -6916,7 +6977,7 @@ impl Host {
                 self.active_excerpt = None;
                 self.state.exit_excerpt();
                 self.track_input(pending.session_id, pending.id);
-                self.state.present_question(pending);
+                self.state.receive_question(pending);
             }
             QuestionEvent::Resolved(resolved) => {
                 self.bells.resolve(resolved.id);
@@ -6948,7 +7009,17 @@ impl Host {
     fn handle_secret_event(&mut self, event: SecretRequestEvent) {
         match event {
             SecretRequestEvent::Requested(pending) => {
-                if !self.is_current_session_or_child(pending.session_id) {
+                // Resolution can race delivery. As with forms, only a live,
+                // unchanged request for this workspace may take input.
+                let Ok(target) = self.secrets.target(pending.id) else {
+                    return;
+                };
+                if target.pending != pending {
+                    return;
+                }
+                if target.workspace_root != self.runtime.workspace_root
+                    || !self.is_current_session_or_child(pending.session_id)
+                {
                     if self.secrets.abandon(pending.id) {
                         tracing::debug!(
                             request = %pending.id,
@@ -7611,6 +7682,7 @@ mod tests {
     mod mcp_forms;
     mod mcp_prompt;
     mod media;
+    mod model_effort;
     mod move_session;
     mod new_location;
     mod new_worktree;

@@ -192,6 +192,70 @@ fn session_alias_keys_ignore_repeats_and_cancelled_or_unpainted_owners() {
 }
 
 #[test]
+fn visibility_shortcuts_ignore_extra_modifiers_and_held_keys_in_the_prompt_and_view() {
+    for menu in [false, true] {
+        for profile in [
+            "{}",
+            r#"{"session.thinking.toggle":"none","session.tool.details":"none"}"#,
+            r#"{"session.thinking.toggle":"f4","session.tool.details":"f5"}"#,
+        ] {
+            let mut s = state(profile);
+            s.view.hide_thinking = true;
+            s.view.hide_tool_details = true;
+            s.composer.set_text("Private draft");
+            if menu {
+                s.open_view();
+            }
+            let previous = s.view;
+            for code in [KeyCode::F(6), KeyCode::F(7)] {
+                for modifier in [Mods::SUPER, Mods::META, Mods::HYPER, Mods::SHIFT] {
+                    assert!(press(&mut s, code, modifier).is_empty());
+                    assert_eq!(s.view, previous, "{menu} {code:?} {modifier:?}");
+                }
+                for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                    let key = KeyEvent::new_with_kind(code, NONE, kind);
+                    assert!(s.handle_key(key, Instant::now()).is_empty());
+                    assert_eq!(s.view, previous);
+                }
+            }
+            assert_eq!(s.composer.text(), "Private draft");
+            assert_eq!(matches!(s.overlay, Overlay::Transcript { .. }), menu);
+        }
+    }
+}
+
+#[test]
+fn visibility_shortcuts_do_not_route_other_prompt_actions_into_the_unfiltered_view() {
+    let mut s = state(
+        r#"{"session.new":"f6","session.list":"f7","session.thinking.toggle":"ctrl+shift+t","session.tool.details":"<leader>z"}"#,
+    );
+    s.composer.set_text("Keep this");
+    s.open_view();
+    let before = s.view;
+    for (code, mods) in [
+        (KeyCode::F(6), NONE),
+        (KeyCode::F(7), NONE),
+        (KeyCode::Char('t'), CTRL | Mods::SHIFT),
+        (KeyCode::Char('x'), CTRL),
+    ] {
+        assert!(press(&mut s, code, mods).is_empty());
+        assert!(matches!(s.overlay, Overlay::Transcript { .. }));
+        assert_eq!(s.view, before);
+        assert!(!s.leader_pending());
+    }
+    assert!(press(&mut s, KeyCode::F(3), NONE).is_empty());
+    assert!(s.overlay.is_none());
+    assert_eq!(press(&mut s, KeyCode::F(6), NONE), vec![Effect::NewSession]);
+    assert_eq!(
+        press(&mut s, KeyCode::F(7), NONE),
+        vec![Effect::OpenSessions]
+    );
+    assert!(press(&mut s, KeyCode::Char('t'), CTRL | Mods::SHIFT).is_empty());
+    assert_ne!(s.view.hide_thinking, before.hide_thinking);
+    assert_eq!(s.composer.text(), "Keep this");
+}
+
+#[test]
 fn focused_prompt_key_precedes_session_key_and_unbind_closes_the_old_route() {
     let mut state = state(
         r#"{"session.list":"f7","input.buffer.end":"f7","input.buffer.home":"ctrl+home","input.line.home":"home","input.line.end":"end"}"#,

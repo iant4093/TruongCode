@@ -30,6 +30,15 @@ use zeroize::Zeroizing;
 const UNAVAILABLE: &str = "Folder unavailable or changed. Nothing copied.";
 const NOT_REVEALED: &str = "Folder unavailable or changed. Nothing revealed.";
 
+// A validated inline reference conceals only its two backticks. Check
+// both the source and the displayed phrase before admitting a review.
+fn safe_mention(guard: &Guard, text: &str, reply: bool) -> bool {
+    guard.automatic(text)
+        && (!reply
+            || !text.contains('`')
+            || guard.automatic(&Zeroizing::new(text.replace('`', ""))))
+}
+
 /// Returned only to the physical reader. Before launching it must check
 /// that no input was queued while directory permissions were being checked.
 pub(super) struct ReviewedFolder {
@@ -592,7 +601,10 @@ impl Host {
         if link.reply {
             if role != "assistant"
                 || !self.verified_reply_row(link)
-                || crate::tui::tabs::reply_mention(text) != Some(link.destination.target.id)
+                || crate::tui::tabs::reply_reference(text).is_none_or(|reference| {
+                    reference.target != link.destination.target.id
+                        || reference.inline.is_some() && state.view.markdown_source
+                })
             {
                 return false;
             }
@@ -605,7 +617,9 @@ impl Host {
         let Some(owner) = self.prompt_owner(self.session_id) else {
             return false;
         };
-        if !Guard::new(&self.runtime, &self.secret_store).is_ok_and(|guard| guard.automatic(text)) {
+        if !Guard::new(&self.runtime, &self.secret_store)
+            .is_ok_and(|guard| safe_mention(&guard, text, link.reply))
+        {
             return false;
         }
         let repo = &self.runtime.repository;
@@ -745,7 +759,7 @@ impl Host {
                 if !self.state.selectable_chat()
                     || !self.reply_access()
                     || !Guard::new(&self.runtime, &self.secret_store)
-                        .is_ok_and(|guard| guard.automatic(text))
+                        .is_ok_and(|guard| safe_mention(&guard, text, true))
                 {
                     return true;
                 }

@@ -4918,3 +4918,51 @@ mod transcript_display {
         assert_eq!(state.transcript, original);
     }
 }
+
+#[test]
+fn explicitly_installed_form_keeps_its_draft_without_stealing_a_masked_edit() {
+    let (mut state, request) =
+        secret_state(pending_secret("EXAMPLE_KEY", None, EnvSecretScope::Project));
+    let now = Instant::now();
+    type_text(&mut state, "first", now);
+    let pending = pending_question(vec![qp("PublicQuestion", None, &[], false, true)]);
+    let id = pending.id;
+    state.present_question(pending);
+    let shown = secret_text(&state, 120, 32);
+    assert!(shown.contains("EXAMPLE_KEY") && !shown.contains("PublicQuestion"));
+    state.handle_paste("ambiguous");
+    type_text(&mut state, "tail", now);
+    let secret = state.pending_secret.as_ref().unwrap();
+    assert_eq!(secret.value, "firsttail");
+    let form = state.pending_question.as_ref().unwrap();
+    assert_eq!(form.question_id, id);
+    assert!(form.draft().unwrap().custom.is_empty());
+    assert!(!form.submitting && state.composer.is_empty());
+    assert_eq!(
+        state.handle_key(press(KeyCode::Esc), now),
+        vec![Effect::SkipSecretRequest {
+            secret_request_id: request
+        }]
+    );
+    state.resolve_secret_request(&resolved_secret(
+        request,
+        SecretRequestResolution::Skipped,
+        "EXAMPLE_KEY",
+        EnvSecretScope::Project,
+    ));
+    let shown = secret_text(&state, 120, 32);
+    assert!(!shown.contains("EXAMPLE_KEY") && shown.contains("PublicQuestion"));
+    assert!(!shown.contains("firsttail"));
+    state.handle_paste("answer");
+    assert_eq!(
+        state
+            .pending_question
+            .as_ref()
+            .unwrap()
+            .draft()
+            .unwrap()
+            .custom_answer()
+            .as_deref(),
+        Some("answer")
+    );
+}

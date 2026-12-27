@@ -205,6 +205,46 @@ impl SqliteRepository {
         Ok(())
     }
 
+    /// Change the chat's model while keeping the selected primary. Callers
+    /// must resolve that primary against the new route before committing.
+    /// The model and an optional explicit effort share one transaction.
+    /// None makes no effort selection (a model change resets old choices),
+    /// Some(None) requests the provider default. Setting effort alone does
+    /// not update recency or clear another primary's choice.
+    pub fn change_primary_model(
+        &self,
+        expected: &SessionRecord,
+        agent: &str,
+        model_id: &str,
+        effort: Option<Option<ReasoningEffort>>,
+    ) -> Result<SessionRecord, StorageError> {
+        if !valid_id(model_id) {
+            return Err(StorageError::InvalidData {
+                column: "sessions.model_id",
+                value: "invalid model id".into(),
+            });
+        }
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut live = primary(&tx, expected)?.ok_or(StorageError::SessionNotFound(expected.id))?;
+        if !selected_agent(&tx, live.id, agent)? {
+            return Err(StorageError::SessionNotFound(live.id));
+        }
+        if live.model_id != model_id {
+            live.model_id = model_id.to_owned();
+            live.updated_at = now_millis().max(live.updated_at.saturating_add(1));
+            Self::write_session_fields(&tx, &live)?;
+        }
+        if let Some(choice) = effort {
+            store(&tx, live.id, agent, model_id, choice)?;
+        }
+        if !current(&tx, &live, agent, model_id)? {
+            return Err(StorageError::SessionNotFound(live.id));
+        }
+        tx.commit()?;
+        Ok(live)
+    }
+
     /// Select a chat model and return to the Build primary in one commit.
     /// The chat's read-only mode, if any, is preserved. Choosing a preset
     /// on the current model also clears previous primary-agent choices.

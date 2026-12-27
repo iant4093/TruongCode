@@ -1084,6 +1084,117 @@ async fn invalid_profile_rejects_login_before_reading_an_open_pipe() {
     }
 }
 
+async fn closed_auth_output(env: &TestEnv, args: &[&str], input: Option<&str>) -> Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut child = env
+        .command(args)
+        .env("OPENAI_API_KEY", ENV_OPENAI_SECRET)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(key) = input {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(key.as_bytes())
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn assert_lost_auth_receipt(output: &Output, outcome: &str) {
+    assert_exit(output, 1, "lost auth receipt");
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        stderr_of(output).trim_end(),
+        format!("error: {outcome} but printing failed. Check auth list before retrying.")
+    );
+}
+
+#[tokio::test]
+async fn closed_auth_receipts_report_each_completed_change_and_preserve_unrelated_profiles() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    store
+        .save_profile("anthropic", "other", ANTHROPIC_SECRET)
+        .unwrap();
+    let before = store.load().unwrap();
+    let saved = || {
+        let state = store.load().unwrap();
+        assert_eq!(state.providers["anthropic"], before.providers["anthropic"]);
+        state.providers["openai"].clone()
+    };
+    let key_saved = "The API key was saved";
+    let result = closed_auth_output(&env, &["auth", "set", "openai"], Some(LEGACY_SECRET)).await;
+    assert_lost_auth_receipt(&result, key_saved);
+    assert_eq!(saved().profile_names(), ["default"]);
+    assert_eq!(saved().api_key, LEGACY_SECRET);
+
+    let result = closed_auth_output(
+        &env,
+        &["login", "openai", "--profile", "personal"],
+        Some(OPENAI_SECRET),
+    )
+    .await;
+    assert_lost_auth_receipt(&result, key_saved);
+    assert_eq!(saved().active_profile(), "personal");
+    assert_eq!(saved().api_key, OPENAI_SECRET);
+
+    let args = [
+        "auth",
+        "login",
+        "openai",
+        "--answer",
+        "profile=work",
+        "--answer",
+        "action=create",
+    ];
+    let result = closed_auth_output(&env, &args, Some("synthetic-work")).await;
+    assert_lost_auth_receipt(&result, key_saved);
+    assert_eq!(saved().active_profile(), "work");
+    assert_eq!(saved().api_key, "synthetic-work");
+    assert_eq!(saved().profile_names().len(), 3);
+
+    let result = closed_auth_output(&env, &["auth", "switch", "openai", "personal"], None).await;
+    assert_lost_auth_receipt(&result, "The profile is selected");
+    assert_eq!(saved().api_key, OPENAI_SECRET);
+    assert_eq!(saved().profile_names().len(), 3);
+
+    let logout = ["auth", "logout", "openai", "work"];
+    let result = closed_auth_output(&env, &logout, None).await;
+    assert_lost_auth_receipt(&result, "The saved profile was removed");
+    assert_eq!(saved().profile_names(), ["personal", "default"]);
+    assert_eq!(saved().api_key, OPENAI_SECRET);
+    let after = store.load().unwrap();
+    for args in [
+        &logout[..],
+        &["auth", "logout", "openai", "personal"],
+        &["auth", "switch", "openai", "missing"],
+    ] {
+        let result = closed_auth_output(&env, args, None).await;
+        assert_exit(&result, 1, "no change");
+        assert!(!stderr_of(&result).contains("printing failed"));
+        assert_eq!(store.load().unwrap(), after);
+    }
+
+    let removed = closed_auth_output(&env, &["auth", "remove", "openai"], None).await;
+    assert_lost_auth_receipt(&removed, "The saved provider keys were removed");
+    assert_eq!(store.load().unwrap(), before);
+}
+
 #[tokio::test]
 async fn named_logins_preserve_legacy_keys_and_switch_without_printing_credentials() {
     let env = TestEnv::new();
@@ -1512,6 +1623,142 @@ async fn connected_inventory_groups_saved_profiles_and_the_effective_environment
     let table = stdout_of(&active);
     assert!(table.contains("selected, active") && table.contains("META_API_KEY"));
     assert!(!table.contains("META_MODEL_API_KEY") && !table.contains("OPENAI_API_KEY"));
+    assert!(std::fs::read(env.auth_path()).unwrap() == before);
+}
+
+#[tokio::test]
+async fn redirected_auth_tables_keep_their_columns_and_guidance_even_with_a_narrow_columns_hint() {
+    let env = TestEnv::new();
+    std::fs::write(&env.models_path,
+        "[[providers]]\nid='openai'\nkind='openai_compat'\nbase_url='http://127.0.0.1:9/v1'\napi_key_env='OPENAI_API_KEY'\n"
+    ).unwrap();
+    AuthStore::new(env.auth_path())
+        .save_profile("openai", "Work", OPENAI_SECRET)
+        .unwrap();
+    let vars = [("COLUMNS", "14")];
+    let normal = env.run_cli(&["auth", "list"], None, &vars).await;
+    let connected = env
+        .run_cli(&["auth", "list", "--connected"], None, &vars)
+        .await;
+    for output in [&normal, &connected] {
+        assert_exit(output, 0, "plain inventory");
+        assert!(output.stderr.is_empty());
+        assert_no_secret(output, &[OPENAI_SECRET], "plain inventory");
+    }
+    assert_eq!(stdout_of(&normal), format!(
+        "PROVIDER  ENV VAR         STORED  ENV SET  USABLE  SOURCE\n\
+        openai    OPENAI_API_KEY  yes     no       yes     auth.toml\n\n\
+        openai saved profiles (selected first)  Work\n\n\
+        Auth file: {}\n\
+        Key values are never printed. Store one with `opencode-rs auth set <provider>`; remove a stored key with `opencode-rs auth remove <provider>` (environment variables are untouched).\n",
+        env.auth_path().display()
+    ));
+    assert_eq!(
+        stdout_of(&connected),
+        "PROVIDER  ACCOUNT  SOURCE  STATUS\nopenai    Work     stored  selected, active\n"
+    );
+}
+
+#[tokio::test]
+async fn legacy_inventory_checks_every_displayed_name_before_text_or_json_output() {
+    let env = TestEnv::new();
+    env.write_models();
+    let vars = [
+        ("META_API_KEY", "synthetic-effective"),
+        ("META_MODEL_API_KEY", "  synthetic-shadowed  "),
+    ];
+    let auth = env.auth_path();
+    std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    let catalog = std::fs::read_to_string(&env.models_path).unwrap();
+    let normal = "[providers.openai]\napi_key='synthetic-current'\n[providers.openai.inactive_profiles]\nWork='synthetic-saved'\n";
+    for extra in [
+        "local-synthetic-current='synthetic-other'",
+        "prefix-synthetic-effective='synthetic-other'",
+        "prefix-synthetic-shadowed='synthetic-other'",
+        "'not a profile'='synthetic-other'",
+        "default='synthetic-other'",
+        "sk-credential='synthetic-other'",
+        "[providers.synthetic-saved]\napi_key='synthetic-other'",
+        "[providers.'legacy\u{00ad}hidden']\napi_key='synthetic-other'",
+        "[providers.legacy]\napi_key='META_MODEL_API_KEY'",
+        "[providers.legacy]\napi_key='data-home'",
+        "[providers.legacy]\napi_key='synthetic-other'\nactive_profile=' synthetic-padded '",
+    ] {
+        let source = format!("{normal}{extra}\n");
+        std::fs::write(&auth, &source).unwrap();
+        for flags in [&["auth", "list"][..], &["auth", "list", "--json"]] {
+            let output = env.run_cli(flags, None, &vars).await;
+            assert_exit(&output, 1, "private metadata");
+            assert!(output.stdout.is_empty());
+            assert_eq!(stderr_of(&output).trim_end(),
+                "error: Cannot display connections. Check your local provider and account settings.");
+        }
+        assert!(std::fs::read_to_string(&auth).unwrap() == source);
+    }
+
+    std::fs::write(&auth, normal).unwrap();
+    for binding in ["NOT A NAME", "invalid=binding", "HIDDEN\\u202eNAME"] {
+        std::fs::write(&env.models_path, catalog.replace("OPENAI_API_KEY", binding)).unwrap();
+        for flags in [&["auth", "list"][..], &["auth", "list", "--format", "json"]] {
+            let output = env.run_cli(flags, None, &vars).await;
+            assert_exit(&output, 1, "unsafe binding");
+            assert!(output.stdout.is_empty());
+            assert_eq!(stderr_of(&output).trim_end(),
+                "error: Cannot display connections. Check your local provider and account settings.");
+        }
+    }
+    std::fs::write(&env.models_path, catalog).unwrap();
+    let output = env.run_cli(&["auth", "list", "--json"], None, &vars).await;
+    assert_exit(&output, 0, "public metadata");
+    assert_no_secret(&output, &["synthetic-"], "public names");
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        auth_row(&payload, "openai")["profiles"],
+        serde_json::json!(["default", "Work"])
+    );
+    assert_eq!(
+        auth_row(&payload, "meta")["env_aliases"],
+        serde_json::json!(["META_MODEL_API_KEY"])
+    );
+}
+
+#[tokio::test]
+async fn account_receipts_and_missing_names_do_not_echo_shadowed_environment_values() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    let hidden = "synthetic-hidden";
+    let vars = [
+        ("META_API_KEY", ENV_OPENAI_SECRET),
+        ("META_MODEL_API_KEY", hidden),
+    ];
+    store.save_profile("openai", hidden, OPENAI_SECRET).unwrap();
+    store
+        .save_profile("openai", "visible", LEGACY_SECRET)
+        .unwrap();
+    for args in [
+        ["auth", "switch", "openai", hidden],
+        ["auth", "switch", "openai", "visible"],
+        ["auth", "logout", "openai", hidden],
+    ] {
+        let output = env.run_cli(&args, None, &vars).await;
+        assert_exit(&output, 0, "named action");
+        assert_no_secret(
+            &output,
+            &[hidden, ENV_OPENAI_SECRET, OPENAI_SECRET, LEGACY_SECRET],
+            "named action",
+        );
+    }
+    assert_eq!(
+        store.load().unwrap().providers["openai"].profile_names(),
+        ["visible"]
+    );
+    let before = std::fs::read(env.auth_path()).unwrap();
+    for action in ["remove", "set"] {
+        let output = env.run_cli(&["auth", action, hidden], None, &vars).await;
+        assert_exit(&output, 1, "unknown provider");
+        assert_no_secret(&output, &[hidden, ENV_OPENAI_SECRET], "unknown provider");
+    }
     assert!(std::fs::read(env.auth_path()).unwrap() == before);
 }
 
@@ -2235,6 +2482,35 @@ async fn login_environment_refuses_invalid_bindings_and_unsafe_catalog_input_wit
         .await;
     }
     assert!(!env.state_home.join("opencode-rs").exists());
+}
+
+#[tokio::test]
+async fn scripted_key_save_keeps_the_same_receipt_with_or_without_an_environment_override() {
+    let env = TestEnv::new();
+    env.write_models();
+    let command = ["login", "meta", "--profile", "work"];
+    let plain = env.run_cli(&command, Some(LEGACY_SECRET), &[]).await;
+    let overridden = env
+        .run_cli(
+            &command,
+            Some(OPENAI_SECRET),
+            &[("META_MODEL_API_KEY", ENV_META_ALIAS_SECRET)],
+        )
+        .await;
+    for output in [&plain, &overridden] {
+        assert_exit(output, 0, "scripted login");
+        assert!(output.stderr.is_empty());
+        assert!(!stdout_of(output).contains("META_MODEL_API_KEY"));
+        assert_no_secret(
+            output,
+            &[LEGACY_SECRET, OPENAI_SECRET, ENV_META_ALIAS_SECRET],
+            "scripted login",
+        );
+    }
+    assert_eq!(overridden.stdout, plain.stdout);
+    let saved = load_auth_file(&env.auth_path()).unwrap();
+    assert_eq!(saved.providers["meta"].active_profile(), "work");
+    assert_eq!(saved.providers["meta"].api_key, OPENAI_SECRET);
 }
 
 #[tokio::test]

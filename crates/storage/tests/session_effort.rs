@@ -431,3 +431,96 @@ fn an_old_picker_cannot_change_an_agent_or_model_after_a_move_or_another_choice(
         .is_err());
     assert_eq!(elsewhere.get_session_agent(second.id).unwrap(), None);
 }
+
+#[test]
+fn terminal_picks_keep_the_primary_and_commit_only_the_displayed_model_and_effort() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("local.db");
+    let db = SqliteRepository::open(&path).unwrap();
+    let other = SqliteRepository::open(&path).unwrap();
+    let row = chat(&db);
+    db.set_session_effort(&row, "build", "base", Some(Effort::Low))
+        .unwrap();
+    db.set_session_agent(row.id, Some("writer")).unwrap();
+    let renamed = other.update_session_title(row.id, "new title").unwrap();
+    let latest = other.update_session_mode(row.id, AgentMode::Plan).unwrap();
+    assert!(db
+        .change_primary_model(&row, "build", "changed", Some(None))
+        .is_err());
+    assert_eq!(other.get_session(row.id).unwrap().unwrap(), latest);
+    let same = db
+        .change_primary_model(&row, "writer", "base", Some(Some(Effort::High)))
+        .unwrap();
+    assert_eq!(same, latest);
+    assert_eq!(
+        other.session_effort(&same, "writer", "base").unwrap(),
+        Some(Some(Effort::High))
+    );
+    db.set_session_agent(row.id, None).unwrap();
+    assert_eq!(build(&other, &same), Some(Some(Effort::Low)));
+    db.set_session_agent(row.id, Some("writer")).unwrap();
+
+    let next = db
+        .change_primary_model(&row, "writer", "next", Some(None))
+        .unwrap();
+    assert_eq!(
+        other.get_session_agent(row.id).unwrap().as_deref(),
+        Some("writer")
+    );
+    assert_eq!(other.get_session(row.id).unwrap().unwrap(), next);
+    assert_eq!(next.title, renamed.title);
+    assert_eq!(next.mode, AgentMode::Plan);
+    assert!(next.updated_at > latest.updated_at);
+    assert_eq!(
+        other.session_effort(&next, "writer", "next").unwrap(),
+        Some(None)
+    );
+    assert!(db
+        .change_primary_model(&row, "writer", "base", Some(Some(Effort::Low)))
+        .is_err());
+    let plain = db
+        .change_primary_model(&next, "writer", "base", None)
+        .unwrap();
+    assert_eq!(
+        other.session_effort(&plain, "writer", "base").unwrap(),
+        None
+    );
+    other.set_session_agent(row.id, None).unwrap();
+    assert_eq!(build(&db, &plain), None);
+    other.move_session_to_workspace(row.id, "/another").unwrap();
+    assert!(db
+        .change_primary_model(&plain, "build", "next", None)
+        .is_err());
+    assert_eq!(other.get_session(row.id).unwrap().unwrap().model_id, "base");
+}
+
+#[test]
+fn terminal_picks_rollback_the_route_and_previous_preferences_on_an_ignored_effort_write() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("local.db");
+    let db = SqliteRepository::open(&path).unwrap();
+    let row = chat(&db);
+    db.set_session_effort(&row, "build", "base", Some(Effort::Medium))
+        .unwrap();
+    let client = Connection::open(&path).unwrap();
+    for statement in [
+        "UPDATE OF model_id ON sessions",
+        "INSERT ON session_efforts",
+    ] {
+        client
+            .execute_batch(&format!(
+                "CREATE TRIGGER ignore_pick BEFORE {statement} BEGIN SELECT RAISE(IGNORE); END;"
+            ))
+            .unwrap();
+        assert!(db
+            .change_primary_model(&row, "build", "new", Some(Some(Effort::High)))
+            .is_err());
+        assert_eq!(db.get_session(row.id).unwrap().unwrap(), row);
+        assert_eq!(build(&db, &row), Some(Some(Effort::Medium)));
+        client.execute_batch("DROP TRIGGER ignore_pick;").unwrap();
+    }
+    let next = db
+        .change_primary_model(&row, "build", "new", Some(Some(Effort::High)))
+        .unwrap();
+    assert_eq!(build(&db, &next), Some(Some(Effort::High)));
+}

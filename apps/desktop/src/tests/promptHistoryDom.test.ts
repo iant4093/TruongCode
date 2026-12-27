@@ -105,6 +105,21 @@ function historyViewport(count = 2) {
 }
 
 describe('Shift+Up sent-prompt browser', () => {
+  it('withholds old wrappers and commands from search and arrow recall without changing saved rows', async () => {
+    const old = ['Quoted context:\n> previously sent\n\nA question', '!tool', '/local:inspect raw',
+      'See @f.txt [local context 1 of 1, file]', 'Keep this question', 'API_KEY=value'];
+    await mount(old);
+    expect(key(editor(), 'ArrowUp')).toBe(true);
+    expect(editor().value).toBe('Keep this question');
+    expect(key(editor(), 'ArrowDown')).toBe(true);
+    open();
+    expect(rows().map(row => row.textContent)).toEqual(['Keep this question']);
+    type(filter(), 'previously sent');
+    expect(rows()).toEqual([]);
+    expect(loadPromptHistory()).toEqual(old);
+    noSend();
+  });
+
   it.each(['Enter', 'Tab', 'focus'])('rechecks visibility before %s even if scroll has not fired', async how => {
     await mount();
     open();

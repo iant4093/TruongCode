@@ -30,11 +30,12 @@ use serde::Serialize;
 
 use opencode_integrations::config::ConfigPaths;
 use opencode_integrations::env_secrets::{
-    validate_env_secret_name, EnvSecretScope, EnvSecretStore, MAX_ENV_SECRET_VALUE_BYTES,
+    validate_env_secret_name, EnvSecretError, EnvSecretScope, EnvSecretStore,
+    MAX_ENV_SECRET_NAME_LEN, MAX_ENV_SECRET_VALUE_BYTES,
 };
 
 use crate::cli::{read_masked_input, CliError, ListArgs, SecretsArgs, SecretsCommand};
-use crate::runtime::{self, EXIT_SUCCESS};
+use crate::runtime;
 
 /// One metadata row of `secrets list` (`--json` and the human table). Never
 /// contains a value, length or hash.
@@ -97,13 +98,27 @@ fn scope_for(global: bool) -> EnvSecretScope {
     }
 }
 
+// Rejected names may themselves contain private input. A corrupt store can
+// also report a nested validation failure for a different secret.
+fn store_error(error: EnvSecretError) -> CliError {
+    CliError::Message(match error {
+        EnvSecretError::InvalidName { .. } => format!(
+            "invalid secret name. Use 1-{MAX_ENV_SECRET_NAME_LEN} uppercase letters, digits or underscores, starting with a letter."
+        ),
+        EnvSecretError::ReservedName { .. } =>
+            "That secret name is reserved. Choose a dedicated variable name.".into(),
+        EnvSecretError::InvalidValue { reason, .. } => reason,
+        EnvSecretError::Corrupt { .. } =>
+            "The env secret store is unreadable or corrupt. It was not modified.".into(),
+        other => other.to_string(),
+    })
+}
+
 /// `opencode-rs secrets list [--json]` — metadata only, never values.
 fn list_command(args: ListArgs) -> Result<i32, CliError> {
     let (workspace_root, paths) = resolve(None)?;
     let store = EnvSecretStore::from_paths(&paths);
-    let rows = store
-        .list(&workspace_root)
-        .map_err(|error| CliError::Message(error.to_string()))?;
+    let rows = store.list(&workspace_root).map_err(store_error)?;
     let mut global = Vec::new();
     let mut project = Vec::new();
     for row in rows {
@@ -161,25 +176,26 @@ fn list_command(args: ListArgs) -> Result<i32, CliError> {
 /// `opencode-rs secrets set <name>` — store or rotate one secret.
 fn set_command(name: &str, global: bool, workspace: Option<&Path>) -> Result<i32, CliError> {
     // Validate the name before prompting for a value.
-    validate_env_secret_name(name).map_err(|error| CliError::Message(error.to_string()))?;
+    validate_env_secret_name(name).map_err(store_error)?;
     let (workspace_root, paths) = resolve(workspace)?;
     let scope = scope_for(global);
     let store = EnvSecretStore::from_paths(&paths);
     let value = read_secret_value(name, scope)?;
     let meta = store
         .set(&workspace_root, name, &value, scope)
-        .map_err(|error| CliError::Message(error.to_string()))?;
+        .map_err(store_error)?;
     // Never print the value: only the name, scope, store path and update time.
-    println!(
-        "Saved {scope} secret `{name}` (updated {}) to {}",
-        format_utc(meta.updated_at),
-        store.path().display()
-    );
-    println!(
-        "Shell commands in `{}` receive it on their next spawn; the value is write-only and was not printed.",
-        workspace_root.display()
-    );
-    Ok(EXIT_SUCCESS)
+    super::write_mutation_receipt(
+        io::stdout().lock(),
+        format_args!(
+            "Saved {scope} secret `{name}` (updated {}) to {}\n\
+             Shell commands in `{}` receive it on their next spawn; the value is write-only and was not printed.",
+            format_utc(meta.updated_at),
+            store.path().display(),
+            workspace_root.display()
+        ),
+        "The secret was saved but printing failed. Check secrets list before retrying.",
+    )
 }
 
 /// Read the write-only value: hidden prompt on a terminal, exact piped bytes
@@ -231,16 +247,23 @@ fn remove_command(name: &str, global: bool, workspace: Option<&Path>) -> Result<
     let store = EnvSecretStore::from_paths(&paths);
     let removed = store
         .remove(&workspace_root, name, scope)
-        .map_err(|error| CliError::Message(error.to_string()))?;
-    if removed {
-        println!(
+        .map_err(store_error)?;
+    if !removed {
+        return super::print_listing(|out| {
+            writeln!(
+                out,
+                "No {scope} secret named `{name}` is stored (nothing to remove)."
+            )
+        });
+    }
+    super::write_mutation_receipt(
+        io::stdout().lock(),
+        format_args!(
             "Removed {scope} secret `{name}` from {}",
             store.path().display()
-        );
-    } else {
-        println!("No {scope} secret named `{name}` is stored (nothing to remove).");
-    }
-    Ok(EXIT_SUCCESS)
+        ),
+        "The secret was removed but printing failed. Check secrets list before retrying.",
+    )
 }
 
 /// Normalized (`/`-separated) path string for the JSON payload.

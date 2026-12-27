@@ -6,6 +6,9 @@ use uuid::Uuid;
 
 use super::state::{AppState, Effect, NoticeKind, Overlay};
 
+mod efforts;
+pub(super) use efforts::ModelEffort;
+
 const FILTER_LIMIT: usize = 128;
 
 // A human label can collide with another release's exact ID. Keep the
@@ -89,6 +92,10 @@ pub(super) struct ModelMenu {
     pub(super) pending: Option<(Uuid, String)>,
     revision: Uuid,
     pub(super) visible: bool,
+    pub(super) effort: Option<Box<ModelEffort>>,
+    pub(super) current_effort: Option<opencode_core::ReasoningEffort>,
+    reviewed: Option<(Uuid, Box<ModelEffort>)>,
+    screen: Option<ratatui::layout::Size>,
     connection: Option<Connection>,
 }
 
@@ -107,6 +114,9 @@ impl ModelMenu {
         self.revision = Uuid::new_v4();
         self.notice = None;
         self.pending = None;
+        self.effort = None;
+        self.reviewed = None;
+        self.screen = None;
         self.visible = false;
         self.connection = None;
     }
@@ -216,6 +226,10 @@ impl AppState {
     }
 
     pub(super) fn edit_model_query(&mut self, text: Option<&str>) {
+        if self.model_menu.effort.is_some() {
+            self.model_menu.interrupt_effort();
+            return;
+        }
         let Overlay::Model { selected } = &mut self.overlay else {
             return;
         };
@@ -346,6 +360,14 @@ impl AppState {
     }
 
     pub(super) fn handle_model_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if self.model_menu.effort.is_some() {
+            return self.effort_key(key);
+        }
+        if key.code == KeyCode::Right && key.modifiers.is_empty() && key.kind == KeyEventKind::Press
+        {
+            self.open_model_efforts();
+            return Vec::new();
+        }
         let press = key.kind == KeyEventKind::Press;
         let plain = key.modifiers.is_empty();
         if press

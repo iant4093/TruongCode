@@ -23,7 +23,8 @@ pub(super) struct NewArgs {
     /// Use Build (default) or read-only Plan.
     #[arg(long, value_enum)]
     mode: Option<CliMode>,
-    /// Select build or a custom primary agent. Its fixed model takes priority.
+    /// Select build, read-only plan (including a custom plan.md) or a custom primary.
+    /// A custom primary's fixed model takes priority.
     #[arg(long, value_name = "NAME")]
     agent: Option<String>,
     /// Print a JSON object containing session_id instead of the bare UUID.
@@ -57,21 +58,34 @@ pub(super) fn title(raw: &str) -> Result<String, CliError> {
     Ok(title)
 }
 
-fn declared_model(paths: &ConfigPaths, agent: Option<&str>) -> Result<Option<String>, CliError> {
-    let Some(name) = agent else { return Ok(None) };
-    let invalid = || error("Choose build or an available custom primary agent for --agent.");
+fn primary<'a>(
+    paths: &ConfigPaths,
+    agent: Option<&'a str>,
+) -> Result<(Option<&'a str>, Option<String>), CliError> {
+    if agent.is_none_or(|name| name.trim() == "build") {
+        return Ok((None, None));
+    }
+    let invalid =
+        || error("Choose build, read-only plan or an available custom primary agent for --agent.");
     let definitions = load_custom_agents(paths).map_err(|_| invalid())?;
+    let Some(name) = super::super::resolve_plan_alias(agent, definitions.plan_file_present)
+        .filter(|name| *name != "build")
+    else {
+        return Ok((None, None));
+    };
     let definition = definitions
         .agents
         .get(name)
         .filter(|entry| entry.mode.is_primary_selectable())
         .ok_or_else(invalid)?;
-    Ok(definition.model.clone())
+    Ok((Some(name), definition.model.clone()))
 }
 
 pub(super) fn command(args: NewArgs) -> Result<i32, CliError> {
     let title = title(args.title.as_deref().unwrap_or("New session"))?;
-    let mode = args.mode.unwrap_or(CliMode::Build).as_agent_mode();
+    let mode = CliMode::requested(args.mode, args.agent.as_deref())?
+        .unwrap_or(CliMode::Build)
+        .as_agent_mode();
     let root = runtime::current_workspace_root()?;
     let changed = || error("Cannot confirm the current workspace. Retry from its directory.");
     let workspace = WorkspaceDirectory::open(&root).map_err(|_| changed())?;
@@ -83,12 +97,7 @@ pub(super) fn command(args: NewArgs) -> Result<i32, CliError> {
     })?;
     let catalog = catalog_for(&paths)
         .map_err(|_| error("Check the local model catalog before creating a session."))?;
-    let agent = args
-        .agent
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| *name != "build");
-    let declared = declared_model(&paths, agent)?;
+    let (agent, declared) = primary(&paths, args.agent.as_deref())?;
     let requested = args
         .model
         .as_deref()

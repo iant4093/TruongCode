@@ -110,7 +110,12 @@ pub(in crate::cli) fn line(out: &mut impl Write, width: usize, text: &str) -> io
     wrap(out, width, padding, &row)
 }
 
-fn wrap(out: &mut impl Write, width: usize, padding: &str, mut text: &str) -> io::Result<()> {
+pub(in crate::cli) fn wrap(
+    out: &mut impl Write,
+    width: usize,
+    padding: &str,
+    mut text: &str,
+) -> io::Result<()> {
     let room = width.saturating_sub(padding.len());
     loop {
         let mut taken = 0;

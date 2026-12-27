@@ -2,6 +2,29 @@ use super::{Action, Keymap, Stroke};
 use crate::tui::{display::TranscriptDisplay, state::AppState};
 
 impl Keymap {
+    /// Only plain function keys for the two visibility rows carry into
+    /// the unfiltered display menu. Other prompt actions stay outside.
+    pub(in crate::tui) fn visibility_key(
+        &self,
+        key: crossterm::event::KeyEvent,
+    ) -> Option<crate::tui::display::Setting> {
+        use crate::tui::display::Setting;
+        use crossterm::event::{KeyCode, KeyEventKind};
+        if key.kind != KeyEventKind::Press
+            || !key.modifiers.is_empty()
+            || !matches!(key.code, KeyCode::F(_))
+        {
+            return None;
+        }
+        let stroke = Stroke::pressed(key, false);
+        [
+            (Action::Thinking, Setting::Thinking),
+            (Action::Tools, Setting::Tools),
+        ]
+        .into_iter()
+        .find_map(|(action, setting)| self.active(action).contains(&stroke).then_some(setting))
+    }
+
     /// The original Ctrl+F and Super+F help row represents one binding.
     /// When a replacement owns Find or Ctrl+F, only mapped keys may run it.
     pub(in crate::tui) fn default_find(&self) -> bool {

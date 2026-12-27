@@ -54,6 +54,35 @@ afterEach(() => {
   expect(watches.size).toBe(0);
 });
 
+it('enters the action strip by Tab and refuses a Draft action outside the scrolled list', () => {
+  const target = { kind: 'chat' as const, sessionId: 'a', workspace: '/repo', createdAt: 1 };
+  const result = enqueuePrompt({}, 'a', 'Unsent', { typed: true, target });
+  if (!result.ok) throw Error('Queue fixture');
+  const onDraft = vi.fn();
+  render({ items: [result.item], onDraft });
+  const strip = host.querySelector('section')!;
+  expect(strip.tabIndex).toBe(0);
+  strip.focus();
+  key('Tab');
+  expect(document.activeElement).toBe(button('toggle'));
+  click('toggle');
+  const action = button('draft');
+  button('edit').focus();
+  key('Tab', { shiftKey: true });
+  expect(document.activeElement).toBe(action);
+  list().getBoundingClientRect = () => new DOMRect(0, 90, 200, 60);
+  action.getBoundingClientRect = () => new DOMRect(40, 10, 100, 20);
+  key('Enter');
+  expect(onDraft).not.toHaveBeenCalled();
+  action.getBoundingClientRect = () => new DOMRect(40, 100, 100, 20);
+  key(' ');
+  expect(onDraft).toHaveBeenCalledExactlyOnceWith(result.item);
+  expect(props.onSendNext).not.toHaveBeenCalled();
+  render({ items: [{ ...result.item }] });
+  expect(button('draft')).toBeNull();
+  expect(strip.tabIndex).toBe(-1);
+});
+
 it('discloses a short queue and handles successive Escape presses before a running turn can be stopped', () => {
   render();
   const outside = vi.fn();

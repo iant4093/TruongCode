@@ -752,11 +752,13 @@ import { permissionFeedback, visibleFeedbackRequest, type FeedbackOption } from 
 import type { ProjectApprovalControls } from './lib/projectApprovals';
 import {
   ACCEPT_ALL_IN_CHAT_TOAST,
+  ACCESS_MODE_STORAGE_KEY,
   NEW_CHAT_ACCESS_KEY,
   adoptNewChatAccessMode,
   accessModeLabel,
   defaultAccessMode,
   effectiveAccessMode,
+  accessModeChatKey,
   loadAccessModes,
   permissionAutoApproved,
   requiresOneTimeConsent,
@@ -804,6 +806,7 @@ import {
 import {
   clearDraftEntry,
   clearSessionDrafts,
+  DRAFTS_STORAGE_KEY,
   MAX_DRAFT_LENGTH,
   draftForSessionId,
   draftStorageKey,
@@ -881,6 +884,7 @@ import {
   moveQueuedPrompt,
   moveQueuedPromptTo,
   plainSteerText,
+  queuedRecall,
   allSessionPrompts,
   queueForSession,
   queueStorageKey,
@@ -896,6 +900,7 @@ import {
 import { acceptedDelivery, queueDelivery, writeSavedQueueChange } from './lib/queueDelivery';
 import { queueEditContent, QueueEdits, type QueueEdit } from './lib/queueEdits';
 import { QUEUE_UNDO_MS, removeForUndo } from './lib/queueUndo';
+import { moveToDraft, ordinaryDraft } from './lib/queueDraft';
 import { ArchiveSync, mergeSessionArchives } from './lib/archive';
 import {
   ARCHIVE_TOAST_MS, ArchiveHistory, restoredArchiveTabs, type ArchiveBatch,
@@ -932,6 +937,8 @@ import { mcpCatalogRefresh } from './lib/mcpCatalog';
 import { bindMcpDraft, checkedMcpResult, McpDrafts, resolveMcpDraft } from './lib/mcpDraft';
 import type { DirectSubmit, QueueIntent } from './lib/composerKeys';
 import { ComposerScroll } from './lib/composerScroll';
+import { ComposerUndo, type DraftEditing, type UndoOwner } from './lib/composerUndo';
+import { recallablePrompt, searchablePrompts } from './lib/promptHistory';
 import {
   defaultSessionExportPath,
   exportOwner,
@@ -1242,6 +1249,8 @@ interface AppState {
   setupDestination?: SetupDestination;
   setupReturn?: { target: SetupDestination; interrupted: boolean };
   draft: string;
+  /** Only live composer input can witness a raw draft before expansion. */
+  authoredDraft?: symbol;
   shellMode: boolean;
   shellDenial?: string;
   /** A price confirmation or a single direct send. Never written to drafts or preferences. */
@@ -1926,6 +1935,25 @@ function snapshotAllowed(s: AppState) {
     !!s.board.workspacePath && !selectionTransition(s) && !s.permissionPending &&
     !s.questions.pending.length && !s.secretRequests.pending.length && !s.secretEditor &&
     !s.sessionUi.archived.includes(session.id) && !s.sessionUi.hidden.includes(session.id);
+}
+
+function plainEditor(s: AppState) {
+  return !s.shellMode && !s.attachmentRead && !s.pendingAttachments.length && !s.quotes.length &&
+    s.historyCursor === null && !s.retainedSubmission && !s.sendingTurnId && !s.secretEditor &&
+    !s.secretReview && !s.setupFromComposer;
+}
+
+function undoOwner(s: AppState): UndoOwner | undefined {
+  const { activeSession: chat, workspacePath, agent, modelId, mode } = s.board;
+  const tab = s.preferences.activeTabId;
+  if (!chat || !tab || !snapshotAllowed(s) || !plainEditor(s) || !Number.isSafeInteger(chat.created_at) ||
+      !s.preferences.openTabs.some(row => row.id === tab && row.sessionId === chat.id)) return;
+  const access = effectiveAccessMode(s.accessModes, chat.id,
+    workspaceFallback(s.workspaceAccess, workspacePath, s.preferences.autoAcceptPermissions));
+  return {
+    workspace: workspacePath, chat: chat.id, created: chat.created_at, tab,
+    agent, mode, model: modelId, effort: s.board.reasoningEffort, access,
+  };
 }
 
 function dockSource(s: AppState) {
@@ -2633,6 +2661,7 @@ export function App() {
   // edit without retaining the old DOM node or automatically reopening it.
   const projectDraft = useRef<ProjectEditDraft | null>(null);
   const switchingSnooze = useRef<SnoozeTarget | null>(null);
+  const [composerUndo] = useState(() => new ComposerUndo());
   const update = useCallback((updater: (current: AppState) => AppState, adoptedDraftOwner?: number) => {
     let next = updater(ref.current);
     if (next === ref.current) return;
@@ -3138,6 +3167,11 @@ export function App() {
           : next.pendingAttachments,
       };
     }
+    if (next.authoredDraft && (!next.draft || next.shellMode || next.historyCursor !== null ||
+        next.pendingAttachments.length || next.composerEditor !== previous.composerEditor ||
+        (next.draft !== previous.draft && next.authoredDraft === previous.authoredDraft))) {
+      next = { ...next, authoredDraft: undefined };
+    }
     if (changedOwner || next.draft !== previous.draft || next.composerMenu !== previous.composerMenu) {
       const binding = changedOwner
         ? mcpDrafts.switch(previous.board, previous.mcpBinding, next.board, next.draft)
@@ -3533,6 +3567,37 @@ export function App() {
         if (!next.questions.pending.includes(item)) questionReplies.retire(item.id);
       }
     }
+    // Undo may outlive a keyed textarea, never its actual draft or trust
+    // boundary. Check intermediate transitions here even if React batches
+    // navigation back to the same chat before a render.
+    if (next.phase !== 'ready' || next.setupReconfigure || next.workspaceBusy || next.resyncing ||
+        next.board.workspacePath !== previous.board.workspacePath || next.permissionPending ||
+        next.board.permissions.length || next.questions.pending.length || next.secretRequests.pending.length ||
+        next.secretEditor || next.secretReview || next.view === 'settings' ||
+        next.workspaceAccess?.enabled !== previous.workspaceAccess?.enabled ||
+        next.preferences.autoAcceptPermissions !== previous.preferences.autoAcceptPermissions) {
+      composerUndo.clear();
+    } else {
+      composerUndo.retain((owner, text) => {
+        const { chat, tab } = owner;
+        if (next.preferences.openTabs !== previous.preferences.openTabs &&
+            !next.preferences.openTabs.some(row => row.id === tab && row.sessionId === chat)) return false;
+        if (next.sessionUi !== previous.sessionUi &&
+            (next.sessionUi.archived.includes(chat) || next.sessionUi.hidden.includes(chat))) return false;
+        if (next.accessModes !== previous.accessModes &&
+            next.accessModes[accessModeChatKey(chat)] !== previous.accessModes[accessModeChatKey(chat)]) return false;
+        if (next.board.activeSessionId !== chat) return !!text;
+        const current = next.board.activeSession;
+        if (!current || current.id !== chat || current.created_at !== owner.created || current.parent_id !== null ||
+            next.board.mode !== owner.mode || next.board.agent !== owner.agent || next.board.modelId !== owner.model ||
+            next.board.reasoningEffort !== owner.effort || next.draft !== text || !plainEditor(next)) return false;
+        // The incoming session and its tab may settle in separate updates.
+        // A different tab for the same chat is a different editor.
+        if (next.preferences.activeTabId !== tab &&
+            next.preferences.openTabs.some(row => row.id === next.preferences.activeTabId && row.sessionId === chat)) return false;
+        return !!text || (!changedOwner && next.preferences.activeTabId === tab && primaryComposerAvailable(next));
+      });
+    }
     ref.current = next;
     setState(next);
     if (restore) {
@@ -3639,6 +3704,9 @@ export function App() {
     // Even an unreadable external revision (which the editor rightly refuses
     // to install) should invalidate a pending approval.
     const onStorage = (event: StorageEvent) => {
+      if (event.key === DRAFTS_STORAGE_KEY || event.key === ACCESS_MODE_STORAGE_KEY || event.key === null) {
+        composerUndo.clear();
+      }
       if (event.key === REVIEW_COMMENTS_STORAGE_KEY || event.key === REVIEW_COMMENTS_LEGACY_STORAGE_KEY || event.key === null) {
         update(s => checkSourceQuotes(s, { savedReview: readReviewQuoteRows, externalReviewChange: true }));
       }
@@ -3647,8 +3715,11 @@ export function App() {
       }
     };
     window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
-  }, [update]);
+    return () => {
+      composerUndo.clear();
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [update, composerUndo]);
 
   // --- Composer drafts + prompt history store (T18) -----------------------
   // Loaded once synchronously at mount so the first session switch / reload
@@ -3682,6 +3753,7 @@ export function App() {
       const next = setDraftEntry(named, draftStorageKey(sessionId), value);
       if (next === named) return;
       composerScroll.forget(ref.current.board.workspacePath, sessionId);
+      composerUndo.retain((owner, text) => draftForSessionId(next, owner.chat) === text);
       draftsRef.current = projectPending(next, current.new);
       saveDrafts(next);
     }
@@ -3691,6 +3763,16 @@ export function App() {
   /** The saved composer draft for a session (or the new-thread bucket). */
   function draftForSession(sessionId: string | null): string {
     return draftForSessionId(draftsRef.current, sessionId);
+  }
+
+  // Keep the full payload in the transcript or queue. Only a confirmed,
+  // eligible question belongs in the device-wide recall list.
+  function rememberPrompt(raw: string | undefined, fresh = false) {
+    if (!raw || !queueClient.current.mounted) return;
+    const text = recallablePrompt(raw);
+    if (!text) return;
+    promptHistoryRef.current = recordPrompt(fresh ? loadPromptHistory() : promptHistoryRef.current, text);
+    savePromptHistory(promptHistoryRef.current);
   }
 
   const [archiveSync] = useState(() => new ArchiveSync(
@@ -3842,6 +3924,7 @@ export function App() {
     }
     if (movedDraft !== draftsRef.current) {
       composerScroll.forget(current.board.workspacePath, sessionId);
+      composerUndo.forget(sessionId);
       draftsRef.current = movedDraft;
       saveDrafts(withoutPending(movedDraft));
       setDraftsRevision((revision) => revision + 1);
@@ -3964,9 +4047,9 @@ export function App() {
 
   /** Keep an already saved first message recoverable until its host receipt
    * arrives. The next editable draft stays separate from this reservation. */
-  function reserveFirstMessage(workspace: string, source: string | QueuedPrompt) {
+  function reserveFirstMessage(workspace: string, source: string | QueuedPrompt, authored = false) {
     const book = draftBookRef.current;
-    const pending = draftDelivery(book, workspace, source);
+    const pending = draftDelivery(book, workspace, source, authored);
     if (!pending || pendingDraft.current || firstSendRef.current || !queueClient.current.mounted) return false;
     const remaining = typeof source === 'string' ? undefined :
       removeQueuedPrompt(queuesRef.current, null, source.id);
@@ -4803,9 +4886,7 @@ export function App() {
           if (!sending) return;
           const result = await sendPromptToSession(sessionId, item.text, queuedOverrides, target);
           if (!sending.finish(result)) return;
-          const nextHistory = recordPrompt(promptHistoryRef.current, item.text);
-          promptHistoryRef.current = nextHistory;
-          savePromptHistory(nextHistory);
+          rememberPrompt(queuedRecall(item, target));
           lastResyncAtRef.current = Date.now();
           update((s) => ({
             ...s,
@@ -4999,9 +5080,7 @@ export function App() {
           const result = await sendDisplayed(before.board, [current.text, undefined, queuedOverrides, null, target]);
           if (!queueClient.current.mounted || (!sending && !result.confirmed)) return;
           if (sending && !sending.finish(result)) return void resync();
-          const nextHistory = recordPrompt(promptHistoryRef.current, current.text);
-          promptHistoryRef.current = nextHistory;
-          savePromptHistory(nextHistory);
+          rememberPrompt(queuedRecall(current, target));
           lastResyncAtRef.current = Date.now();
           if (!result.stopped) afterSessionAdopted(result.session_id, result.migrated, resume);
           pushToast(
@@ -5040,9 +5119,7 @@ export function App() {
         if (sending && !sending.finish(result)) return void resync();
         // Prompt history records prompts when they are actually sent, never
         // when they are merely queued.
-        const nextHistory = recordPrompt(promptHistoryRef.current, current.text);
-        promptHistoryRef.current = nextHistory;
-        savePromptHistory(nextHistory);
+        rememberPrompt(queuedRecall(current, target));
         lastResyncAtRef.current = Date.now();
         // A held queue is resumed by an explicit queued send; a rare
         // first-turn-finished race settles once the session is adopted.
@@ -5207,6 +5284,7 @@ export function App() {
     const result = enqueuePrompt(queuesRef.current, sessionId, expanded?.text ?? cur.draft, {
       target,
       typed: expanded === null && !cur.quotes.length ? true : undefined,
+      omitRecall: expanded || !cur.authoredDraft ? true : undefined,
       quotes: cur.quotes,
       now: Date.now(),
       overrides,
@@ -5338,7 +5416,8 @@ export function App() {
       pushToast('warning', 'Enter a valid steer of up to 50,000 characters. Your draft is unchanged.');
       return;
     }
-    const tracked = target && directSteers.start(target, submitted, expanded === null ? rejectedDraft(cur) : undefined);
+    const tracked = target && directSteers.start(target, submitted,
+      expanded === null ? rejectedDraft(cur) : undefined, !!cur.authoredDraft);
     let result: SteerPromptResult;
     try {
       if (target) {
@@ -5381,11 +5460,7 @@ export function App() {
       }
       return;
     }
-    if (!tracked) {
-      const nextHistory = recordPrompt(promptHistoryRef.current, composed);
-      promptHistoryRef.current = nextHistory;
-      savePromptHistory(nextHistory);
-    }
+    if (!tracked && !expanded && cur.authoredDraft) rememberPrompt(cur.draft);
     const now = ref.current;
     const clearing = target && activeSteer(now.board) === target && sameSubmission(cur, now) &&
       now.preferences.activeTabId === cur.preferences.activeTabId;
@@ -5436,6 +5511,7 @@ export function App() {
     if (!disk) return false;
     draftsRef.current = projectPending(withoutPending(disk), draftsRef.current.new);
     composerScroll.forget(workspace, id);
+    composerUndo.forget(id);
     setDraftsRevision(n => n + 1);
     return true;
   }
@@ -5480,8 +5556,11 @@ export function App() {
         directSteers.remove(late);
         setSteerRecoveries(directSteers.recovery);
       }
-      promptHistoryRef.current = recordPrompt(loadPromptHistory(), entry.delivery.prompt);
-      savePromptHistory(promptHistoryRef.current);
+      const raw = entry.restore;
+      if (entry.authored && raw && !raw.pendingAttachments.length &&
+          steerText(composePromptWithQuotes(raw.draft, raw.quotes)) === entry.delivery.prompt) {
+        rememberPrompt(raw.draft, true);
+      }
       return;
     }
     if (!directSteers.pending.has(entry) || !entry.delivery.ended) return;
@@ -5705,8 +5784,7 @@ export function App() {
     } else if (!entry.held && !entry.delivery?.ended && activeSteer(ref.current.board) === entry.target) {
       heldQueuesRef.current.delete(queueStorageKey(id));
     }
-    promptHistoryRef.current = recordPrompt(promptHistoryRef.current, item.text);
-    savePromptHistory(promptHistoryRef.current);
+    if (written && item.target) rememberPrompt(queuedRecall(item, item.target));
   }
 
   function observeQueueSteer(entry: QueueSteer, action: DeliveryAction) {
@@ -5803,6 +5881,62 @@ export function App() {
       drainingRef.current !== queueStorageKey(session) && !firstSendRef.current &&
       (!session || (!hiddenDrainInFlightRef.current.has(session) && !queueSteersRef.current.has(session))) &&
       !(pending && (session ? pending.sessionId === session : pending.awaitingAdoption));
+  }
+
+  // The visible text in a restored or generated draft carries no live
+  // origin. A previous move can accept another row in this exact editor,
+  // but its joined text must never inherit global history eligibility.
+  const movedDraftRevision = useRef<number | undefined>(undefined);
+  function acceptsQueueDraft(s: AppState) {
+    const session = s.board.activeSessionId;
+    return plainEditor(s) && !s.fast && !s.mcpBinding && !currentParkedFiles(s) &&
+      !s.rejected.some(row => ownsRejectedDraft(s, row)) &&
+      (!session || snapshotAllowed(s)) &&
+      (!s.draft || !!s.authoredDraft || s.composerRevision === movedDraftRevision.current) &&
+      !directSteers.recovery.some(entry => steerChatDisplayed(s.board, entry)) &&
+      !Array.from(directSteers.pending).some(entry => steerChatDisplayed(s.board, entry));
+  }
+
+  function returnQueuedDraft(item: QueuedPrompt, owner: QueueTarget, revision: number) {
+    const cur = ref.current;
+    const field = composeInput.target.current?.field;
+    const session = cur.board.activeSessionId;
+    if (cur.composerRevision !== revision || !acceptsQueueDraft(cur) || !queueRemovalAvailable(cur) ||
+        !sameQueueTarget(owner, displayedQueueTarget(cur.board)) || !queueClient.current.mounted ||
+        sendInFlightRef.current || mcpPromptBusyRef.current || pendingDraft.current ||
+        (owner.kind === 'draft' && unsavedBook.current) || streamDocumentHidden() || !document.hasFocus() ||
+        !field?.isConnected || field.dataset.composing || field.disabled || field.readOnly ||
+        field.closest('[hidden], [inert], [aria-hidden="true"]') || field.value !== cur.draft ||
+        draftForSession(session) !== cur.draft || document.querySelector(
+          '.dictation-status, .composer-popup, .prompt-history, [data-queue-lifted], [aria-modal="true"], [role="menu"]',
+        )) return;
+    const result = moveToDraft(owner, item, queuesRef.current, cur.draft, draftBookRef.current, draftQueues);
+    const key = queueStorageKey(session);
+    if (typeof result === 'string') {
+      if (result === 'review') heldQueuesRef.current.add(key);
+      pushToast('warning', result === 'too-long' ? 'The combined draft is too long. Shorten it first.' :
+        result === 'review' ? 'Check the saved draft and queue after reloading. A copy may remain in both.' :
+          'Could not verify the saved draft and queue. Reload before moving this prompt.');
+      return;
+    }
+    if ('book' in result) {
+      commitDraftBook(result.book, true);
+      draftsRef.current = projectPending(draftsRef.current, result.text);
+    } else {
+      draftsRef.current = projectPending(withoutPending(result.drafts), draftsRef.current.new);
+      if (session) composerUndo.forget(session);
+    }
+    composerScroll.forget(owner.workspace, session);
+    setDraftsRevision(n => n + 1);
+    queueTransferEpoch.current++;
+    if (result.queue[key]?.length) heldQueuesRef.current.add(key);
+    else heldQueuesRef.current.delete(key);
+    commitQueues(result.queue, false);
+    update(s => ({
+      ...s, draft: result.text, authoredDraft: undefined, historyCursor: null,
+      historyDraft: '', focusSignal: s.focusSignal + 1,
+    }));
+    movedDraftRevision.current = ref.current.composerRevision;
   }
 
   // Verify storage immediately before each write. A draft and a saved chat
@@ -8634,7 +8768,7 @@ export function App() {
     for (const turn of pending) {
       const text = turn.request?.text ?? '';
       if (text.trim().length === 0) continue;
-      const result = enqueuePrompt(store, sessionId, text, { now: Date.now(), target });
+      const result = enqueuePrompt(store, sessionId, text, { now: Date.now(), target, omitRecall: true });
       if (result.ok) store = result.store;
       else dropped += 1;
     }
@@ -9955,8 +10089,8 @@ export function App() {
     }
     // T46: compose the quoted context once, at the send boundary. The raw
     // draft (persisted by drafts, restored on failure) stays the user's words;
-    // the composed text is what the optimistic bubble, `send_prompt`, prompt
-    // history and the persisted transcript carry. With no quote cards,
+    // the composed text is what the optimistic bubble, `send_prompt`
+    // and the persisted transcript carry. With no quote cards,
     // `composePromptWithQuotes` returns the prompt unchanged — the historical
     // payload is preserved exactly. For MCP prompts the expanded text is the
     // prompt and the raw command draft is what a failed send restores (T57).
@@ -10022,9 +10156,7 @@ export function App() {
       const clearedRevision = ref.current.composerRevision;
       try {
         const result = await sendDisplayed(cur.board, [prompt, undefined, overrides], retained);
-        const nextHistory = recordPrompt(promptHistoryRef.current, prompt);
-        promptHistoryRef.current = nextHistory;
-        savePromptHistory(nextHistory);
+        // This is an expanded subtask command, never a recallable draft.
         if (startingSessionId) heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
         if (!result.stopped) afterSessionAdopted(result.session_id, result.migrated, resume);
         lastResyncAtRef.current = Date.now();
@@ -10046,7 +10178,7 @@ export function App() {
     const recovering = !retained && startingSessionId === null && !attachments.length && !cur.quotes.length &&
       !speed && !expanded && rawDraft === prompt && plainSteerText(rawDraft.trim()) &&
       draftAt(draftBookRef.current, cur.board.workspacePath)?.text === rawDraft;
-    if (recovering && !reserveFirstMessage(cur.board.workspacePath, rawDraft)) {
+    if (recovering && !reserveFirstMessage(cur.board.workspacePath, rawDraft, !!cur.authoredDraft)) {
       pushToast('warning', allSessionPrompts(queuesRef.current, null).length >= MAX_QUEUE_ITEMS
         ? 'Queue full. Send or remove a queued prompt first. Your draft is unchanged.'
         : 'Could not save the first message for recovery. Your draft is unchanged.');
@@ -10083,11 +10215,9 @@ export function App() {
         cur.board, [prompt, attachments.length > 0 ? inputs : undefined, overrides, speed?.target], retained,
       );
       if (!queueClient.current.mounted || (recovering && !result.confirmed)) return;
-      // Remember real prompts (trimmed, newest first, consecutive duplicates
-      // collapsed). Slash commands never reach handleSend.
-      const nextHistory = recordPrompt(promptHistoryRef.current, prompt);
-      promptHistoryRef.current = nextHistory;
-      savePromptHistory(nextHistory);
+      const owner = displayedQueueTarget(cur.board);
+      if (result.confirmed && owner && (owner.kind === 'draft' || acceptedDelivery(owner, result)) &&
+          cur.authoredDraft && !expanded && !attachments.length && rawPrompt === rawDraft) rememberPrompt(rawDraft);
       if (!result.stopped) {
         // Adoption already moved the old new-thread hold. The currently
         // displayed new thread may now belong to a different project.
@@ -12352,6 +12482,7 @@ export function App() {
       let cleanedQueues = queuesRef.current;
       for (const removedId of removed) {
         composerScroll.forget(workspace, removedId);
+        composerUndo.forget(removedId);
         cleanedQueues = clearQueuedPrompts(cleanedQueues, removedId);
         heldQueuesRef.current.delete(queueStorageKey(removedId));
       }
@@ -18382,6 +18513,7 @@ export function App() {
         ? s
         : {
           ...s, draft: next, historyCursor: null, historyDraft: '',
+          authoredDraft: !media && !edit && !command && (!s.draft || s.authoredDraft) ? Symbol() : undefined,
           pendingAttachments: media ? (input === next ? media.next : plainAttachments(media.next)) : s.pendingAttachments,
         },
     );
@@ -18765,7 +18897,7 @@ export function App() {
    */
   function handleHistoryNavigate(direction: HistoryDirection) {
     const cur = ref.current;
-    const history = cur.historyCursor === null ? promptHistoryRef.current : recallRows.current;
+    const history = cur.historyCursor === null ? searchablePrompts(promptHistoryRef.current) : recallRows.current;
     if (!history?.length || isPrivateCommand(cur.draft)) return;
     if (direction === 'older') {
       const next = historyStep(cur.historyCursor, history.length, 'older');
@@ -20770,6 +20902,33 @@ export function App() {
     ownsAction() && state.preferences.activeTabId === ref.current.preferences.activeTabId &&
     primaryComposerAvailable(ref.current) && !sendInFlightRef.current && !mcpPromptBusyRef.current,
   [ownsAction, state.preferences.activeTabId]);
+  const draftEditing = useMemo<DraftEditing | undefined>(() => {
+    const chat = state.board.activeSessionId;
+    const editor = state.composerEditor;
+    if (!chat) return;
+    const live = () => {
+      const s = ref.current;
+      if (s.board.activeSessionId === chat && s.composerEditor === editor && ownsPrimaryPrompt() &&
+          draftForSessionId(draftsRef.current, chat) === s.draft) return undoOwner(s);
+    };
+    return {
+      observe(before, after, type, time) {
+        const owner = live();
+        if (owner && before.text === ref.current.draft) composerUndo.observe(owner, editor, before, after, type, time);
+        else composerUndo.forget(chat);
+      },
+      restore(redo) {
+        const owner = live();
+        if (owner) {
+          const text = ref.current.draft;
+          const target = composerUndo.restore(owner, editor, text, redo);
+          if (!target || draftForSessionId(loadDrafts(), chat) === text) return target;
+        }
+        composerUndo.forget(chat);
+      },
+      forget: () => composerUndo.forget(chat),
+    };
+  }, [composerUndo, ownsPrimaryPrompt, state.composerEditor, state.board.activeSessionId]);
   const onHistoryNavigateStable = useCallback((direction: HistoryDirection) => {
     if (ownsPrimaryPrompt() && !ref.current.shellMode && ref.current.historyNavSignal === state.historyNavSignal) {
       handleHistoryNavigate(direction);
@@ -20803,16 +20962,17 @@ export function App() {
     const warning = directoryDraftWarning(cur);
     if (warning) pushToast('info', warning);
   }, [ownsPrimaryPrompt]);
-  const historyEntries = promptHistoryRef.current;
+  const storedHistory = promptHistoryRef.current;
+  const historyEntries = useMemo(() => searchablePrompts(storedHistory), [storedHistory]);
   const promptHistory = useMemo(() => ({
     entries: historyEntries,
     current: () => {
       const cur = ref.current;
-      return ownsPrimaryPrompt() && promptHistoryRef.current === historyEntries &&
+      return ownsPrimaryPrompt() && promptHistoryRef.current === storedHistory &&
         !cur.shellMode && !cur.draft && !cur.pendingAttachments.length && !cur.quotes.length &&
         cur.historyCursor === null;
     },
-  }), [historyEntries, ownsPrimaryPrompt]);
+  }), [storedHistory, historyEntries, ownsPrimaryPrompt]);
   const onWorkspaceAccess = useCallback(() => {
     if (ownsAction()) openWorkspaceAccess();
   }, [ownsAction, state.workspaceAccess]);
@@ -21684,6 +21844,11 @@ export function App() {
   }, [activeQueue, queueEdit, queueLocked, queueDestination, queueEdits]);
   const queueBusy = board.busy;
   const queueTurn = board.streamingTurnId;
+  const simpleDraft = useMemo(() => activeQueue.length > 0 && ordinaryDraft(state.draft),
+    [activeQueue.length, state.draft]);
+  const draftRevision = activeQueue.length && !queueReview && !queueEdit &&
+    !activeQueue.some(item => item.sending || item.delivery || !sameQueueTarget(item.target, queueDestination)) &&
+    acceptsQueueDraft(state) && simpleDraft ? state.composerRevision : undefined;
   const queueActions = useMemo(() => {
     if (!activeQueue.length) return null;
     // An item ID is only unique in its own immutable bucket. Check that
@@ -21770,6 +21935,10 @@ export function App() {
         cancel() { if (queueReview && !queueReview.delivery) finishQueueSteer(queueReview, 'cancel'); },
       } : undefined,
       onRemove(id: string, keyboard?: boolean) { if (current()) handleRemoveQueued(id, keyboard); },
+      onDraft: destination && draftRevision !== undefined ? (item: QueuedPrompt) => {
+        if (current() && canMove() && queueClient.current.revision === queueRevision &&
+            activeQueue.includes(item)) returnQueuedDraft(item, destination, draftRevision);
+      } : undefined,
       onMove(id: string, direction: QueueDirection) { if (canMove()) handleMoveQueued(id, direction); },
       onReorder(item: QueuedPrompt, position: number) {
         if (canMove()) commitQueues(moveQueuedPromptTo(queuesRef.current, queueSession, item, position));
@@ -21787,7 +21956,8 @@ export function App() {
       },
     };
   }, [activeQueue, queueOwner, queueTab, queueSession, queueTargetTurn, queueReview, queueTitle,
-    queueWithdrawal, withdrawalDisabled, queueHeld, queueBusy, queueTurn, queueEdits, queueEdit, queueDestination, queueRevision]);
+    queueWithdrawal, withdrawalDisabled, queueHeld, queueBusy, queueTurn, queueEdits, queueEdit, queueDestination,
+    queueRevision, draftRevision]);
   const runningSessionIds = runningSessionIdsOf(board);
   const hasRunning = runningSessionIds.length > 0;
   // Index only the immutable local list. Running ownership and the mutable
@@ -24963,6 +25133,7 @@ export function App() {
               quickMentionField={quickMentionField}
               fileMentionOwner={state.composerOwner + '/' + state.preferences.activeTabId}
               editorOwner={state.composerEditor}
+              draftEditing={primaryAvailable ? draftEditing : undefined}
               viewport={composerViewport}
               goalIndicator={goalIndicator}
               todoIndicator={todoIndicator}

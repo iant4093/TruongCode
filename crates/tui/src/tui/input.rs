@@ -664,7 +664,7 @@ impl AppState {
 
         // 1. The T101 ask-user question form owns every key while it is open
         // (it is drawn above the permission modal if both are pending).
-        if self.pending_question.is_some() {
+        if self.focused_question().is_some() {
             return self.handle_question_key(key);
         }
 
@@ -836,12 +836,8 @@ impl AppState {
                     }
                     return vec![Effect::OpenSkills(String::new())];
                 }
-                KeyCode::F(6) if !shift => {
-                    self.change_view(Setting::Thinking, false);
-                    return Vec::new();
-                }
-                KeyCode::F(7) if !shift => {
-                    self.change_view(Setting::Tools, false);
+                KeyCode::F(6 | 7) => {
+                    self.handle_visibility_key(key);
                     return Vec::new();
                 }
                 KeyCode::F(9) => {
@@ -1008,7 +1004,14 @@ impl AppState {
                     TranscriptMotion::Latest.apply(self);
                     return Vec::new();
                 }
-                KeyCode::Char('k' | 'K') if !alt => {
+                // Restoring a prompt also pauses the remaining queue.
+                KeyCode::Char('k' | 'K')
+                    if key.kind == KeyEventKind::Press
+                        && key.modifiers == KeyModifiers::CONTROL
+                        && !self.picker_barrier
+                        && !self.clipboard_barrier
+                        && !self.context_paint_pending() =>
+                {
                     return self.queue_request(QueueAction::First);
                 }
                 KeyCode::Char(c @ ('n' | 'N' | 'l' | 'L' | 'r' | 'R')) => {
@@ -2060,7 +2063,7 @@ impl AppState {
 
     /// Avoid owner lookups for mouse motion and events outside the form.
     pub(super) fn question_mouse_active(&self, mouse: MouseEvent) -> bool {
-        self.pending_question.is_some()
+        self.focused_question().is_some()
             && self.view.mouse_capture
             && !self.awaiting_question_frame()
             && mouse.modifiers.is_empty()
@@ -2128,7 +2131,7 @@ impl AppState {
     /// Resolve the same shortcut for broker checks and dispatch. The
     /// ordinary editor keeps every printable key on an Other row.
     pub(super) fn question_shortcut(&self, key: KeyEvent) -> Option<KeyCode> {
-        let modal = self.pending_question.as_ref()?;
+        let modal = self.focused_question()?;
         if modal.submitting || key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
             return None;
         }
@@ -2330,6 +2333,7 @@ impl AppState {
             return Vec::new();
         }
         // Editing or changing the scope clears the previous inline error.
+        self.editing_secret = Some(request_id);
         self.painted_tool = None;
         modal.error = None;
         match key.code {
@@ -2479,6 +2483,14 @@ impl AppState {
         self.move_overlay_selection(next as isize - current as isize);
         self.await_picker_frame();
         true
+    }
+
+    fn handle_visibility_key(&mut self, key: KeyEvent) {
+        if self.prompt_available() && !self.picker_barrier && !self.clipboard_barrier {
+            if let Some(setting) = self.keymap.visibility_key(key) {
+                self.change_view(setting, false);
+            }
+        }
     }
 
     fn handle_overlay_key(&mut self, key: KeyEvent, protect: PromptGuard<'_>) -> Vec<Effect> {
@@ -2683,12 +2695,7 @@ impl AppState {
                             self.change_view(option, true);
                         }
                     }
-                    KeyCode::F(6) if key.kind == KeyEventKind::Press => {
-                        self.change_view(Setting::Thinking, false)
-                    }
-                    KeyCode::F(7) if key.kind == KeyEventKind::Press => {
-                        self.change_view(Setting::Tools, false)
-                    }
+                    KeyCode::F(_) => self.handle_visibility_key(key),
                     KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ')
                         if key.kind == KeyEventKind::Press =>
                     {

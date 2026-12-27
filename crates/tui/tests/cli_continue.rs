@@ -36,6 +36,8 @@ mod interrupt_ownership;
 mod interrupted;
 #[path = "cli_continue/mcp_input.rs"]
 mod mcp_input;
+#[path = "cli_continue/plan_agent.rs"]
+mod plan_agent;
 #[path = "cli_continue/pressure.rs"]
 mod pressure;
 mod support;

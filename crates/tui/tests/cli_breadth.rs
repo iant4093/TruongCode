@@ -43,6 +43,8 @@ mod support;
 
 #[path = "cli_breadth/inspection.rs"]
 mod inspection;
+#[path = "cli_breadth/offline_logging.rs"]
+mod offline_logging;
 
 const TEST_MODEL: &str = "test-model";
 const EXPORTED_MODEL: &str = "test-exported";
@@ -683,6 +685,35 @@ async fn models_distinguishes_chat_only_routes_and_unspecified_gateway_prices() 
     assert!(fields[index - 1].eq_ignore_ascii_case("no"));
     assert!(route.contains("unknown"));
     assert!(!route.contains("0.00"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirected_catalog_ignores_terminal_hint_and_keeps_precise_rates() {
+    let env = CliEnv::new();
+    let catalog = std::fs::read_to_string(&env.models_path).unwrap();
+    std::fs::write(&env.models_path, catalog.replace("1.5", "0.0001234567")).unwrap();
+    for args in [
+        &["models"][..],
+        &["models", "--ids"],
+        &["models", "--json"],
+        &["agents", "list"],
+        &["commands", "list"],
+    ] {
+        let plain = env.run(args, &[]).await;
+        let hinted = env.run(args, &[("COLUMNS", "14")]).await;
+        assert_success(&plain, args[0]);
+        assert_success(&hinted, args[0]);
+        assert_eq!(hinted.stderr, plain.stderr);
+        assert_eq!(hinted.stdout, plain.stdout);
+        if args == ["models"] {
+            let text = stdout_of(&plain);
+            assert!(text.starts_with("DEFAULT "));
+            assert!(text
+                .lines()
+                .any(|line| line.contains(TEST_MODEL) && line.contains("0.0001234567")));
+            assert!(text.ends_with("Default for build mode: test-model\n"));
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4067,6 +4098,92 @@ async fn model_discovery_uses_only_the_configured_origin_and_never_saves_remote_
     assert!(request
         .to_lowercase()
         .contains("authorization: bearer local-test-credential\r\n"));
+}
+
+#[tokio::test]
+async fn model_ids_order_qualified_routes_by_the_entire_spelling_before_breaking_case_ties() {
+    let env = CliEnv::new();
+    let mut catalog = String::new();
+    for (provider, ids) in [
+        ("openai", &["gpt-5"][..]),
+        ("OpenAI", &["b"]),
+        ("openai-x", &["a"]),
+        (
+            "anthropic",
+            &[
+                "claude-sonnet-5-5",
+                "claude-opus-5-5",
+                "Claude_10",
+                "claude.9",
+            ],
+        ),
+    ] {
+        catalog.push_str(&format!(
+            r#"
+[[providers]]
+id="{provider}"
+kind="openai_compat"
+base_url="http://127.0.0.1:9"
+api_key_env="TEST_API_KEY"
+"#
+        ));
+        for id in ids {
+            catalog.push_str(&format!(
+                r#"
+[[models]]
+id="{id}"
+provider="{provider}"
+context_window=4096
+max_output=512
+"#
+            ));
+        }
+    }
+    std::fs::write(&env.models_path, catalog).unwrap();
+    for (args, expected) in [
+        (
+            &["models", "--ids"][..],
+            concat!(
+                "anthropic/Claude_10\nanthropic/claude-opus-5-5\nanthropic/claude-sonnet-5-5\n",
+                "anthropic/claude.9\nopenai-x/a\nOpenAI/b\nopenai/gpt-5\n"
+            ),
+        ),
+        (
+            &["models", "--ids", "--provider", "openai"],
+            "openai/gpt-5\n",
+        ),
+        (&["models", "--ids", "--provider", "OpenAI"], "OpenAI/b\n"),
+    ] {
+        let out = env.run(args, &[]).await;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(stdout_of(&out), expected);
+        assert!(out.stderr.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn model_discovery_ids_use_the_same_full_route_order_as_offline_choices() {
+    let (ids, request) = discovery_oracle(
+        &[
+            "models",
+            "--provider",
+            "proxy",
+            "--discover",
+            "--ids",
+            "--anonymous",
+        ],
+        200,
+        r#"{"data":[{"id":"beta.2"},{"id":"Beta-1"},{"id":"Beta_3"},{"id":"beta-1"}]}"#,
+        "/responses",
+    )
+    .await;
+    assert!(ids.status.success(), "{ids:?}");
+    assert_eq!(
+        stdout_of(&ids),
+        "proxy/Beta_3\nproxy/beta-1\nproxy/Beta-1\nproxy/beta.2\n"
+    );
+    assert!(ids.stderr.is_empty());
+    assert!(!request.to_ascii_lowercase().contains("authorization:"));
 }
 
 #[tokio::test]

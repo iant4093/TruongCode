@@ -147,8 +147,17 @@ impl TuiEnv {
     }
 
     async fn run_cli(&self, args: &[&str], stdin_data: Option<&str>) -> Output {
+        self.run_with_stdout(args, stdin_data, Stdio::piped()).await
+    }
+
+    async fn run_with_stdout(
+        &self,
+        args: &[&str],
+        stdin_data: Option<&str>,
+        stdout: Stdio,
+    ) -> Output {
         let mut command = self.command(args);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.stdout(stdout).stderr(Stdio::piped());
         if stdin_data.is_some() {
             command.stdin(Stdio::piped());
         }
@@ -505,6 +514,67 @@ if ($env:T107_GLOBAL_TOKEN) { 'g=' + $env:T107_GLOBAL_TOKEN } else { 'g=unset' }
 // ---------------------------------------------------------------------------
 // CLI: `opencode-rs secrets ...`
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cli_secrets_closed_receipts_confirm_only_completed_changes_without_names_or_values() {
+    let env = TuiEnv::new();
+    let store = env.store();
+    let name = "SYNTHETIC_PRIVATE_NAME";
+    let closed = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        Stdio::from(writer)
+    };
+    store
+        .set(&env.workspace, name, SECRET_GLOBAL, EnvSecretScope::Global)
+        .unwrap();
+    let set = ["secrets", "set", name];
+    let remove = ["secrets", "remove", name];
+    for (args, value, action, current) in [
+        (&set, Some(SECRET_A), "saved", SECRET_A),
+        (&set, Some(SECRET_B), "saved", SECRET_B),
+        (&remove, None, "removed", SECRET_GLOBAL),
+    ] {
+        let output = env.run_with_stdout(args, value, closed()).await;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(stderr_text(&output).trim_end(), format!(
+            "error: The secret was {action} but printing failed. Check secrets list before retrying."
+        ));
+        assert!(store.resolve(&env.workspace).unwrap()[name] == current);
+    }
+    let previous = std::fs::read(store.path()).unwrap();
+    let noop = env.run_with_stdout(&remove, None, closed()).await;
+    assert!(noop.status.success() && noop.stdout.is_empty() && noop.stderr.is_empty());
+    for rejected in [name, "private-invalid", "LD_SYNTHETIC_PRIVATE"] {
+        let invalid = env
+            .run_with_stdout(&["secrets", "set", rejected], Some(""), closed())
+            .await;
+        assert_eq!(invalid.status.code(), Some(1));
+        let err = stderr_text(&invalid);
+        assert!(
+            !err.contains("printing failed")
+                && !err.contains(rejected)
+                && !err.contains(SECRET_GLOBAL)
+        );
+    }
+    assert!(std::fs::read(store.path()).unwrap() == previous);
+    let corrupt = String::from_utf8(previous)
+        .unwrap()
+        .replace(name, "private-invalid");
+    std::fs::write(store.path(), &corrupt).unwrap();
+    for args in [&remove[..], &["secrets", "list", "--json"]] {
+        let result = env.run_cli(args, None).await;
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        let err = stderr_text(&result);
+        assert!(err.contains("unreadable or corrupt"));
+        assert!(
+            !err.contains("private-invalid") && !err.contains(SECRET_GLOBAL) && !err.contains(name)
+        );
+        assert!(std::fs::read_to_string(store.path()).unwrap() == corrupt);
+    }
+}
 
 #[tokio::test]
 async fn cli_secrets_preserve_exact_byte_limits_and_reject_invalid_replacements() {

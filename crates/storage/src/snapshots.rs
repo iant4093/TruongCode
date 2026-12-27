@@ -274,6 +274,12 @@ impl GitSnapshotManager {
             && *self.inner.history_file.get_or_init(|| id) == id
     }
 
+    /// Whether the repository still addresses this manager's original
+    /// local database. Rebuilding a runtime cannot silently switch files.
+    pub fn history_matches(&self, repository: &crate::repository::SqliteRepository) -> bool {
+        repository.lock().is_ok_and(|db| self.history_attached(&db))
+    }
+
     pub(crate) fn owns_history(&self, workspace: &str) -> bool {
         // Older callers stored the injected native path, including macOS
         // temporary-directory aliases and Windows path separators. Accept

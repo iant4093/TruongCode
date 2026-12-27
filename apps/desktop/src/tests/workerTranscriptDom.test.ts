@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, ComposerCommand, ComposerMcpPrompt, McpCatalogChangedEvent, SessionDto, SettingsOverview, WorkspaceSnapshot } from '../contract';
-import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
+import { draftStorageKey, loadDrafts, loadPromptHistory, saveDrafts } from '../lib/drafts';
 import { MAX_UNSENT_MESSAGES } from '../lib/sendRecovery';
 import { loadAccessModes, saveAccessModes, type AccessMode } from '../lib/accessMode';
 import { draftAt, loadWorkspaceDrafts, projectPending, saveWorkspaceDrafts, withoutPending } from '../lib/workspaceDrafts';
@@ -1422,6 +1422,50 @@ describe('Selecting source in the active chat', () => {
     await act(async () => { quoteNote().dispatchEvent(event); });
     return event;
   }
+
+  it.each([false, true])('remembers just the typed question after a quoted file comment is sent (queued %s)', async queued => {
+    await mount(false, false, 'build', false, [], '');
+    await quoteSource();
+    await openNote();
+    await typeNote('Review the private source comment');
+    await noteKey('Enter');
+    await typeDraft('Explain that edit');
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation((name: string, ...args: unknown[]) =>
+      name === 'send_prompt' ? Promise.resolve({ session_id: owner.id }) : host(name, ...args));
+    await enterDraft(queued);
+    expect(sent()).toHaveLength(1);
+    const payload = sent()[0]![1].prompt;
+    expect(payload).toContain('let x = 2;');
+    expect(payload).toContain('Review the private source comment');
+    expect(payload).toContain('Explain that edit');
+    expect(loadPromptHistory()).toEqual(['Explain that edit']);
+  });
+
+  it.each(['typed', 'queued', 'subtask', 'mcp', 'media', 'foreign', 'sensitive', 'restored'])(
+    'keeps the %s payload out of history without changing delivery', async kind => {
+      const command = ['typed', 'queued', 'subtask'].includes(kind);
+      bridge.commands = [{ name: 'inspect', template: 'expanded $ARGUMENTS', hint: null,
+        description: 'Inspect', subtask: kind === 'subtask', builtin: false }];
+      bridge.prompts = [{ connection: 'client', server: 'demo', name: 'review', command: 'demo:review',
+        title: null, description: 'Review', hint: null, arguments: [{ name: 'topic', required: true, description: null }] }];
+      await mount(false, false, 'build', false, [], kind === 'restored' ? 'Previously generated' : '');
+      const text = command ? '/inspect sample' : kind === 'mcp' ? '/demo:review topic' :
+        kind === 'sensitive' ? 'test API_KEY=fixture' : kind === 'restored' ? 'Previously generated' : 'Project note';
+      if (kind === 'media') await (await beginPdf('example.pdf'))();
+      if (kind !== 'restored') await typeDraft(text);
+      const host = bridge.invoke.getMockImplementation()!;
+      bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) => {
+        if (name === 'invoke_mcp_prompt') return { server: 'demo', name: 'review', text: 'Generated explanation' };
+        if (name === 'send_prompt') return { session_id: kind === 'foreign' ? worker.id : owner.id };
+        return host(name, ...args);
+      });
+      await enterDraft(kind === 'queued');
+      expect(sent()).toHaveLength(1);
+      expect(sent()[0]![1].prompt).toBe(command ? 'expanded sample' : kind === 'mcp' ? 'Generated explanation' : text);
+      if (kind === 'media') expect(sent()[0]![1].attachments).toHaveLength(1);
+      expect(loadPromptHistory()).toEqual([]);
+    });
 
   it('reloads through Commands without sending or dropping the source comment, file or existing selection', async () => {
     await mount(false, false, 'build');

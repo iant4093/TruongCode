@@ -21,9 +21,10 @@ impl Lab {
         Self { root, paths }
     }
 
-    fn invoke(&self, args: &[&str], success: bool) {
+    fn command(&self, args: &[&str]) -> Command {
         let root = self.root.path();
-        let result = Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rs"));
+        command
             .args(["mcp", "add"])
             .args(args)
             .env_clear()
@@ -34,9 +35,12 @@ impl Lab {
             .env("XDG_STATE_HOME", root.join("state"))
             .env("HOME", root)
             .env("USERPROFILE", root)
-            .current_dir(&self.paths.workspace_root)
-            .output()
-            .unwrap();
+            .current_dir(&self.paths.workspace_root);
+        command
+    }
+
+    fn invoke(&self, args: &[&str], success: bool) {
+        let result = self.command(args).output().unwrap();
         assert_eq!(result.status.success(), success, "{result:?}");
         assert!(!String::from_utf8_lossy(&result.stdout).contains("secret"));
         assert!(!String::from_utf8_lossy(&result.stderr).contains("secret"));
@@ -47,6 +51,56 @@ impl Lab {
             assert!(result.stdout.is_empty());
         }
     }
+}
+
+#[test]
+fn closed_registration_receipts_confirm_the_config_change_without_settings() {
+    let lab = Lab::new();
+    let closed = |args: &[&str]| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = lab.command(args).stdout(writer).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let registered = [
+        "private-name",
+        "--global",
+        "--env",
+        "HIDDEN=synthetic",
+        "--",
+        "absent",
+    ];
+    let replaced = [
+        "private-name",
+        "--global",
+        "--replace",
+        "--disabled",
+        "--url",
+        "https://example.invalid/hidden",
+    ];
+    for (args, action) in [(&registered[..], "registered"), (&replaced[..], "replaced")] {
+        assert_eq!(closed(args).trim_end(), format!(
+            "error: The global MCP server was {action} but printing failed. Review your global configuration before retrying."
+        ));
+        let servers = load_config(&lab.paths).unwrap().mcp_servers;
+        assert_eq!(servers.len(), 1);
+        let server = &servers["private-name"];
+        if action == "registered" {
+            assert!(server.enabled && server.env["HIDDEN"] == "synthetic");
+        } else {
+            assert!(!server.enabled && server.env.is_empty());
+            assert_eq!(
+                server.url.as_deref(),
+                Some("https://example.invalid/hidden")
+            );
+        }
+    }
+    let before = fs::read(&lab.paths.global_config).unwrap();
+    let error = closed(&registered);
+    assert!(!error.contains("printing failed") && !error.contains("synthetic"));
+    assert_eq!(fs::read(&lab.paths.global_config).unwrap(), before);
 }
 
 #[test]
