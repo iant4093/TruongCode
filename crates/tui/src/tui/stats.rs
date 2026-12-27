@@ -217,8 +217,10 @@ impl AppState {
         let path = database_path(&runtime.loaded.paths);
         let labels = report::Labels::current(runtime);
         Some(move || {
-            let stats = scan.read_workspace(&path, &workspace, from, to).ok()?;
-            Some(Arc::new(labels.summarize(stats, from, to)))
+            let (stats, checks) = scan
+                .read_checked(&path, Some(&workspace), None, from, to)
+                .ok()?;
+            Some(Arc::new(labels.summarize(stats, checks, from, to)))
         })
     }
 

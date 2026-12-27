@@ -7,7 +7,7 @@ import {
 export const QUEUE_UNDO_MS = 8_000;
 
 function metadata(row: QueuedPrompt) {
-  return JSON.stringify([row.target, row.overrides, row.inPlace, row.quotePreview]);
+  return JSON.stringify([row.target, row.overrides, row.inPlace, row.quotePreview, row.delivery, row.sending]);
 }
 
 /**

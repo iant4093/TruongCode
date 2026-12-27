@@ -270,7 +270,9 @@ fn parse(text: &str, source: &'static str, protected: &ProtectedValues) -> Optio
 // parser once at receipt and keep only complete checked names for redraws.
 #[derive(Clone, PartialEq)]
 pub(in crate::tui::state) struct PatchHeading {
-    pub(in crate::tui::state) paths: String,
+    // A real filename can contain " · ". Keep the separator out of the
+    // approved labels until the terminal chooses its presentation.
+    pub(in crate::tui::state) paths: Vec<String>,
     pub(in crate::tui::state) count: String,
 }
 
@@ -284,7 +286,7 @@ impl PatchHeading {
         }
         let files = parse(text, "apply_patch", &guard.values)?;
         let mut seen = std::collections::HashSet::new();
-        let mut paths = String::new();
+        let mut paths = Vec::new();
         for file in &files {
             let path = &file.path;
             if !seen.insert(path)
@@ -301,16 +303,13 @@ impl PatchHeading {
                     "deleted" => "deleted",
                     _ => return None,
                 };
-                paths.push_str(" · ");
-                paths.push_str(action);
-                paths.push(' ');
-                paths.push_str(path);
+                paths.push(format!("{action} {path}"));
             }
         }
         let count = match files.len() {
             0 => return None,
-            1 => " · 1 file".to_owned(),
-            n => format!(" · {n} files"),
+            1 => "1 file".to_owned(),
+            n => format!("{n} files"),
         };
         Some(Self { paths, count })
     }

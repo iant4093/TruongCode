@@ -22,6 +22,40 @@ function checkedUsage(usage: RecordedUsage): RecordedUsage {
   return { steps, titles, compactions, asides, goal_checks, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd };
 }
 
+export function requests(usage: RecordedUsage) {
+  return usage.steps + (usage.titles ?? 0) + (usage.compactions ?? 0) + (usage.asides ?? 0) + (usage.goal_checks ?? 0);
+}
+
+function coverage(raw: WorkspaceStats, usage: RecordedUsage, models: WorkspaceStats['models']) {
+  if (!Object.hasOwn(raw, 'coverage')) return {};
+  const data = raw.coverage;
+  if (!data || typeof data !== 'object' || Array.isArray(data) ||
+      !['missing_steps', 'unconfirmed_costs', 'missing_tokens'].every(key => Object.hasOwn(data, key))) throw new Error();
+  const { missing_steps, unconfirmed_costs, missing_tokens } = data;
+  const total = requests(usage);
+  if (![missing_steps, unconfirmed_costs, missing_tokens].every(count) ||
+      missing_steps !== raw.assistant_messages - usage.steps ||
+      unconfirmed_costs > total || missing_tokens > total) throw new Error();
+
+  // A merged model row can contain both priced and unpriced calls. It
+  // gives a lower bound on unknown values, never an exact per-model count.
+  let unpriced = 0, priced = 0, unmeasured = 0, measured = 0;
+  for (const { usage: row } of models) {
+    const n = requests(row);
+    if (!n) throw new Error();
+    if (row.cost_usd > 0) priced += 1;
+    else unpriced += n;
+    if (row.input_tokens || row.output_tokens || row.cache_read_tokens || row.cache_write_tokens) measured += 1;
+    else unmeasured += n;
+  }
+  const hasTokens = !!(usage.input_tokens || usage.output_tokens || usage.cache_read_tokens || usage.cache_write_tokens);
+  if (models.reduce((sum, row) => sum + requests(row.usage), 0) !== total ||
+      unconfirmed_costs < unpriced || unconfirmed_costs > total - priced ||
+      missing_tokens < unmeasured || missing_tokens > total - measured ||
+      (usage.cost_usd > 0) !== (unconfirmed_costs < total) || hasTokens !== (missing_tokens < total)) throw new Error();
+  return { coverage: { missing_steps, unconfirmed_costs, missing_tokens } };
+}
+
 function checkedOutcomes(raw: WorkspaceToolOutcomes | undefined, calls: number): WorkspaceToolOutcomes {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
       !['succeeded', 'failed', 'unfinished'].every((key) => Object.hasOwn(raw, key))) throw new Error();
@@ -84,9 +118,10 @@ export function checkedStats(raw: WorkspaceStats, id: string, revision: number, 
       models.reduce((sum, row) => sum + row.tokens, 0) !== tokens ||
       (!history_limited && (activity.length !== active_days ||
         activity.reduce((sum, pair) => sum + pair[1], 0) !== assistant_messages))) throw new Error();
+  const usage = checkedUsage(raw.usage);
   return { id, revision, period, first_day, last_day, active_days, longest_streak, sessions, subagents,
     user_messages, assistant_messages, tool_calls, tokens, history_limited, unknown_cache, activity,
-    models, tools, ...(totals ? { tool_outcomes: totals } : {}), usage: checkedUsage(raw.usage) };
+    models, tools, ...(totals ? { tool_outcomes: totals } : {}), usage, ...coverage(raw, usage, models) };
 }
 
 export function replyBuckets(report: Pick<WorkspaceStats, 'first_day' | 'last_day' | 'activity'>) {

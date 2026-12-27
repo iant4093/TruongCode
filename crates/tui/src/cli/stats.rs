@@ -137,14 +137,22 @@ struct Report {
     cost_checks: Option<UsageChecks>,
 }
 
+/// Display a measured amount at the ordinary CLI precision, without
+/// rounding a positive sub-millionth charge to zero.
+pub(super) fn recorded_amount(usd: f64) -> String {
+    if (0.000001..1e15).contains(&usd) {
+        format!("${usd:.6}")
+    } else {
+        targets::amount(usd)
+    }
+}
+
 impl Report {
     fn amount(&self, usd: f64) -> String {
-        // Preserve ordinary six-place amounts and empty reports. Positive
-        // sub-millionth charges must not appear as a measured zero.
-        if self.targets.is_some()
-            || (self.cost_checks.is_some() && !(0.000001..1e15).contains(&usd))
-        {
+        if self.targets.is_some() {
             targets::amount(usd)
+        } else if self.cost_checks.is_some() {
+            recorded_amount(usd)
         } else {
             format!("${usd:.6}")
         }

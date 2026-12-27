@@ -476,3 +476,46 @@ fn estimated_input_sources_fit_or_regroup_without_losing_a_token() {
     }
     assert_eq!(view(&s).estimate(&s), Some(estimate));
 }
+
+#[test]
+fn history_prices_fit_both_widths_and_distinguish_zero_invalid_and_tiny_receipts() {
+    let mut state = chat();
+    assert_eq!(state.total_cost(4), "$0.0000");
+    assert!(!state.usage_details().contains("without a reported price"));
+    for amount in [f64::NAN, 0.0, 0.000038] {
+        let id = Uuid::new_v4();
+        state.transcript.push(TranscriptEntry::Assistant {
+            message_id: id,
+            text: "fixture".into(),
+        });
+        state.usage_step(
+            id,
+            "cached",
+            TokenUsage {
+                input_tokens: 12,
+                output_tokens: 1,
+                ..Default::default()
+            },
+            amount,
+        );
+    }
+    state.open_usage_history();
+    let history = view(&state);
+    assert_eq!(history.len(), 3);
+    for (row, price) in ["<$0.0001", "unpriced", "—"].into_iter().enumerate() {
+        assert_eq!(history.sample(&state, row).unwrap().cost(), price);
+    }
+    for width in [48, 92] {
+        let display = screen(&mut state, width, 18);
+        assert!(
+            display.contains("<$0.0001") && display.contains("unpriced"),
+            "{display}"
+        );
+        assert!(!display.contains("$0.0000") && !display.contains("NaN"));
+    }
+    assert!(state.usage_details().contains("cost unavailable"));
+    assert!(!state.usage_details().contains("partial cost"));
+    assert_eq!(money(0.0001, 4), "$0.0001");
+    assert_eq!(money(0.00001, 5), "$0.00001");
+    assert_eq!(money(0.00000001, 5), "<$0.00001");
+}

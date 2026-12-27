@@ -13,6 +13,28 @@ const sample: WorkspaceStats = {
 const checked = (changes: Partial<WorkspaceStats>) => checkedStats({ ...sample, ...changes }, id, 4, 'seven_days');
 
 describe('Workspace usage reports', () => {
+  it('checks coverage against replies, original requests, auxiliary usage and complete model rows', () => {
+    const coverage = { missing_steps: 2, unconfirmed_costs: 0, missing_tokens: 0 };
+    const extra = { ...coverage, text: '/private' };
+    expect(checked({ coverage: extra }).coverage).toEqual(coverage);
+    expect(checked({}).coverage).toBeUndefined();
+    for (const bad of [
+      null, undefined, [], 'private', {}, Object.create(coverage), { ...coverage, missing_steps: 1 },
+      { ...coverage, missing_steps: 4 }, { ...coverage, unconfirmed_costs: 1 }, { ...coverage, missing_tokens: 1 },
+      { ...coverage, unconfirmed_costs: -1 }, { ...coverage, unconfirmed_costs: 1.5 },
+      { ...coverage, missing_tokens: Number.MAX_VALUE }, { ...coverage, missing_tokens: '0' },
+    ]) expect(() => checked({ coverage: bad })).toThrow();
+    const combined = { ...usage, compactions: 1, asides: 1, titles: 1, goal_checks: 1 };
+    const partial = { ...coverage, unconfirmed_costs: 2, missing_tokens: 4 };
+    const options = { usage: combined, models: [{ ...sample.models[0], usage: combined }] };
+    expect(checked({ ...options, coverage: partial }).coverage).toEqual(partial);
+    expect(() => checked({ usage: combined, coverage: partial })).toThrow();
+    expect(() => checked({ ...options, coverage: { ...partial, missing_tokens: 5 } })).toThrow();
+    const zero = { ...usage, cost_usd: 0 };
+    expect(() => checked({ usage: zero, coverage })).toThrow();
+    expect(() => checked({ models: [{ ...sample.models[0], usage: zero }], coverage })).toThrow();
+  });
+
   it('bounds UTC days before formatting the chart with Intl', () => {
     const range = (end: number): Partial<WorkspaceStats> => ({
       first_day: end - 6, last_day: end, activity: [[end, 3]],

@@ -716,3 +716,67 @@ async fn detailed_mini_output_rate_fits_as_one_field_and_expires_on_replay_or_ag
 
 #[path = "usage/mini_failure.rs"]
 mod mini_failure;
+
+#[tokio::test]
+async fn usage_reports_only_visible_unique_unpriced_steps_and_never_rounds_tiny_charges_to_zero() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let first = step(session, Uuid::new_v4(), "test-model", [15, 2, 0, 0], 0.0);
+    host.handle_agent_event(first.clone());
+    host.handle_agent_event(first);
+    host.handle_agent_event(step(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "test-model",
+        [1, 2, 0, 0],
+        0.0,
+    ));
+    submit_draft(&mut host, "/usage").await;
+    let unpriced = notice(&host);
+    assert!(unpriced.contains("Last step · 15 prompt · 2 out · unpriced"));
+    assert!(unpriced.contains("1 step without a reported price"));
+    assert!(!unpriced.contains("partial cost") && !unpriced.contains("$0.00000"));
+
+    host.handle_agent_event(step(
+        session,
+        Uuid::new_v4(),
+        "test-model",
+        [1, 2, 0, 0],
+        0.0,
+    ));
+    host.handle_agent_event(step(
+        session,
+        Uuid::new_v4(),
+        "test-model",
+        [1, 3, 0, 0],
+        1e-8,
+    ));
+    assert!(rendered_screen(&host.state).contains("<$0.0001"));
+    for cmd in ["/usage", "/status"] {
+        submit_draft(&mut host, cmd).await;
+        let text = notice(&host);
+        assert!(
+            text.contains("Last step · 1 prompt · 3 out · <$0.00001"),
+            "{text}"
+        );
+        assert!(text.contains("Session usage · 3 steps · 17 prompt · 7 out · <$0.00001"));
+        assert!(text.contains("2 steps without a reported price · partial cost"));
+        assert!(!text.contains("$0.00000"));
+    }
+    host.state.usage.missed();
+    let partial = host.state.usage_details();
+    assert!(partial.contains("Recorded usage · incomplete"));
+    assert!(partial.contains("<$0.00001 recorded") && !partial.contains("≥<"));
+    assert_eq!(host.state.tokens.steps, 3);
+    assert_eq!(host.state.tokens.cost_usd, 1e-8);
+    assert!(host
+        .runtime
+        .repository
+        .load_messages(session)
+        .unwrap()
+        .is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

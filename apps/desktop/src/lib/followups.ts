@@ -39,6 +39,11 @@ export interface FollowUpStorage {
 export interface QueuedPrompt {
   /** Older or unverified messages stay readable, but cannot run unattended. */
   target?: QueueTarget;
+  /** Until acknowledged, the destination is only a label. Keeping it out
+   * of target also prevents an older client from replaying this row. */
+  delivery?: { attempt: string; destination?: QueueTarget };
+  /** Memory only. A restored delivery is always unconfirmed. */
+  sending?: true;
   id: string;
   text: string;
   createdAt: number;
@@ -240,7 +245,7 @@ function sameTypedPrompt(item: QueuedPrompt) {
 
 export function canSteerQueued(item: QueuedPrompt, owner: SteerOwner): boolean {
   const target = item.target;
-  return target?.kind === 'chat' && target.sessionId === owner.session_id &&
+  return !item.delivery && target?.kind === 'chat' && target.sessionId === owner.session_id &&
     target.workspace === owner.workspace_path && target.createdAt === owner.created_at && sameTypedPrompt(item);
 }
 
@@ -253,7 +258,7 @@ export function hiddenQueueTarget(
   cached?: QueueView,
 ): Extract<QueueTarget, { kind: 'chat' }> | undefined {
   const target = item.target;
-  if (target?.kind !== 'chat' || target.sessionId !== id) return;
+  if (item.delivery || target?.kind !== 'chat' || target.sessionId !== id) return;
   for (const view of [displayed, cached]) {
     if (!view) continue;
     if (view.activeSessionId === id && !sameQueueTarget(target, displayedQueueTarget(view))) return;
@@ -279,6 +284,14 @@ function cleanItem(value: unknown, seen: Set<string>, bucket: string): QueuedPro
       ? Math.trunc(value.createdAt)
       : 0;
   const overrides = cleanCommandOverrides(value.overrides);
+  if (bucket !== NEW_THREAD_QUEUE_KEY && Object.hasOwn(value, 'delivery')) {
+    const delivery = isRecord(value.delivery) ? value.delivery : {};
+    const attempt = typeof delivery.attempt === 'string' && /^[0-9a-f]{32}$/.test(delivery.attempt)
+      ? delivery.attempt : 'unconfirmed';
+    const destination = cleanTarget(delivery.destination, bucket);
+    return { id: rawId, text: rawText, createdAt, ...(overrides ? { overrides } : {}),
+      delivery: { attempt, ...(destination ? { destination } : {}) } };
+  }
   const target = cleanTarget(value.target, bucket);
   return { id: rawId, text: rawText, createdAt, ...(overrides ? { overrides } : {}), ...(target ? { target } : {}) };
 }
@@ -406,12 +419,23 @@ function setBucket(store: QueueStore, key: string, items: QueuedPrompt[]): Queue
   return next;
 }
 
-/** Ordered queued prompts for a session (empty array when none). */
-export function queueForSession(
+/** Full local order, including reserved and uncertain deliveries. Use for
+ * capacity, ownership checks, the queue editor and any destructive action. */
+export function allSessionPrompts(
   store: QueueStore,
   sessionId: string | null | undefined,
 ): QueuedPrompt[] {
   return store[queueStorageKey(sessionId)] ?? [];
+}
+
+/** Waiting prompts only. Auto-drain must still check the first row in the
+ * full queue, so it cannot jump past a delivery awaiting confirmation. */
+export function queueForSession(
+  store: QueueStore,
+  sessionId: string | null | undefined,
+): QueuedPrompt[] {
+  const rows = allSessionPrompts(store, sessionId);
+  return rows.some(item => item.delivery) ? rows.filter(item => !item.delivery) : rows;
 }
 
 let queueIdSeq = 0;

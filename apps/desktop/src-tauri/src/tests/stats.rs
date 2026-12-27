@@ -126,6 +126,12 @@ async fn workspace_stats_ipc_is_scoped_redacted_and_includes_auxiliary_costs_onc
     assert_eq!(report["activity"], json!([[now / DAY, 2]]));
     assert_eq!(report["tokens"], 169);
     assert_eq!(report["usage"]["steps"], 2);
+    assert_eq!(
+        report["coverage"],
+        json!({
+            "missing_steps":0,"unconfirmed_costs":0,"missing_tokens":0
+        })
+    );
     assert_eq!(report["usage"]["titles"], 1);
     assert_eq!(report["usage"]["compactions"], 1);
     assert!((report["usage"]["cost_usd"].as_f64().unwrap() - 0.9).abs() < 1e-8);
@@ -204,10 +210,48 @@ async fn workspace_stats_ipc_is_scoped_redacted_and_includes_auxiliary_costs_onc
     assert_eq!(goals["models"][1]["usage"]["asides"], 1);
     assert_eq!(goals["activity"], report["activity"]);
     assert!(!goals.to_string().contains("private"));
+    // Missing, unpriced, charge-only and conflicting reports all have
+    // different meanings. Include a concurrent child and a foreign scope.
+    for (session, parts) in [
+        (child, vec![MessagePart::text("private reply")]),
+        (
+            child,
+            vec![MessagePart::step_meta("private-route", 3, 7, 0, 0, 0.0)],
+        ),
+        (
+            parent.id,
+            vec![MessagePart::step_meta(TEST_MODEL, 0, 0, 0, 0, 0.25)],
+        ),
+        (
+            parent.id,
+            vec![
+                MessagePart::step_meta(TEST_MODEL, 999, 0, 0, 0, 50.0),
+                MessagePart::step_meta(TEST_MODEL, 888, 0, 0, 0, 80.0),
+            ],
+        ),
+        (foreign, vec![MessagePart::text("private outside")]),
+    ] {
+        repo.append_message(&Message::new(session, Role::Assistant, parts, now))
+            .unwrap();
+    }
+    let partial = read(5, "seven_days").unwrap();
+    assert_eq!(
+        partial["coverage"],
+        json!({
+            "missing_steps":2,"unconfirmed_costs":1,"missing_tokens":1
+        })
+    );
+    assert_eq!(partial["assistant_messages"], 6);
+    assert_eq!(partial["usage"]["steps"], 4);
+    assert_eq!(partial["tokens"], 193);
+    assert!((partial["usage"]["cost_usd"].as_f64().unwrap() - 1.30).abs() < 1e-8);
+    assert!(!partial.to_string().contains("private"));
+    assert!(read(5, "year").is_err());
     invoke_ipc(&view, "close_workspace_stats", json!({"id":id})).unwrap();
     assert!(read(3, "year").is_err());
     assert!(read(4, "year").is_err());
     assert!(read(5, "year").is_err());
+    assert!(read(6, "year").is_err());
     // A concurrent window moved the chat, leaving our in-memory owner stale.
     let stale = open(target(&owner)).unwrap();
     repo.move_session_to_workspace(parent.id, "/other-workspace")

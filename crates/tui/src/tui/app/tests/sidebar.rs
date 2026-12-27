@@ -406,3 +406,164 @@ async fn overview_and_welcome_report_live_connection_totals_only_for_the_active_
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+fn locate(host: &mut Host, text: &str) -> (u16, u16) {
+    let screen = draw(host);
+    let pos = screen[..screen
+        .find(text)
+        .unwrap_or_else(|| panic!("missing {text}: {screen}"))]
+        .chars()
+        .count() as u16;
+    (pos % 142, pos / 142)
+}
+
+async fn mouse(host: &mut Host, point: (u16, u16), kind: MouseEventKind) {
+    host.handle_terminal_event(Event::Mouse(MouseEvent {
+        kind,
+        column: point.0,
+        row: point.1,
+        modifiers: KeyModifiers::NONE,
+    }))
+    .await;
+}
+
+async fn click(host: &mut Host, text: &str) {
+    let point = locate(host, text);
+    mouse(host, point, MouseEventKind::Down(MouseButton::Left)).await;
+    assert_eq!(locate(host, text), point);
+    mouse(host, point, MouseEventKind::Up(MouseButton::Left)).await;
+}
+
+#[tokio::test]
+async fn painted_sidebar_headings_fold_independently_and_only_details_reveal_reviewed_rows() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(&mcp::entry("private-server", true));
+    let mut host = test_host(&fixture).await;
+    host.state.change_view(Setting::Sidebar, false);
+    host.handle_agent_event(AgentEvent::TodoListUpdated {
+        session_id: host.session_id,
+        todos: vec![TodoItem {
+            id: "private-id".into(),
+            content: "Review the release notes".into(),
+            status: TodoStatus::InProgress,
+        }],
+    });
+    host.state.composer.set_text("unsent draft");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    let screen = draw(&mut host);
+    assert!(!screen.contains("Review the release notes") && !screen.contains("private-server"));
+    assert!(screen.contains("1 in progress") && screen.contains("Tools 1"));
+    click(&mut host, "MCP servers").await;
+    let screen = draw(&mut host);
+    assert!(screen.contains("▸ MCP servers · 1/1 connected") && !screen.contains("Tools 1"));
+    click(&mut host, "Tasks ·").await;
+    let screen = draw(&mut host);
+    assert!(screen.contains("▸ Tasks · 0 of 1 complete") && !screen.contains("1 in progress"));
+    assert!(screen.contains("▸ MCP servers") && !screen.contains("View server status"));
+    click(&mut host, "MCP servers").await;
+    assert!(!draw(&mut host).contains("View tasks"));
+    click(&mut host, "View server status").await;
+    assert!(matches!(&host.state.overlay,Overlay::Mcp(menu) if menu.status_only()));
+    assert!(draw(&mut host).contains("MCP status"));
+    press(&mut host, KeyCode::Enter).await;
+    press(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.runtime.mcp.servers().len(), 1);
+    click(&mut host, "Tasks ·").await;
+    click(&mut host, "View tasks").await;
+    assert!(matches!(host.state.overlay, Overlay::Todos(_)));
+    assert!(draw(&mut host).contains("Review the release notes"));
+    press(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.text(), "unsent draft");
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn dock_clicks_require_matching_current_geometry_focus_and_owner() {
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Drag, Up};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.state.change_view(Setting::Sidebar, false);
+    host.state.composer.set_text("unsent");
+    let point = locate(&mut host, "View server status");
+    mouse(&mut host, point, Up(Left)).await;
+    assert!(host.state.overlay.is_none());
+    for interrupted in [
+        Event::Resize(142, 29),
+        Event::FocusLost,
+        Event::Mouse(MouseEvent {
+            kind: Drag(Left),
+            column: point.0,
+            row: point.1,
+            modifiers: KeyModifiers::NONE,
+        }),
+    ] {
+        draw(&mut host);
+        mouse(&mut host, point, Down(Left)).await;
+        host.handle_terminal_event(interrupted).await;
+        draw(&mut host);
+        mouse(&mut host, point, Up(Left)).await;
+        assert!(host.state.overlay.is_none());
+        host.handle_terminal_event(Event::FocusGained).await;
+    }
+    draw(&mut host);
+    mouse(&mut host, point, Down(Left)).await;
+    mouse(&mut host, (point.0 + 1, point.1), Up(Left)).await;
+    assert!(host.state.overlay.is_none());
+    draw(&mut host);
+    mouse(&mut host, point, Down(Left)).await;
+    fork_picker::draw(&mut host, 119, 29);
+    draw(&mut host);
+    mouse(&mut host, point, Up(Left)).await;
+    assert!(host.state.overlay.is_none());
+    host.state.view.mouse_capture = false;
+    assert!(!draw(&mut host).contains("View server status"));
+    mouse(&mut host, point, Down(Left)).await;
+    host.state.view.mouse_capture = true;
+    draw(&mut host);
+    mouse(&mut host, point, Up(Left)).await;
+    assert!(host.state.overlay.is_none());
+    draw(&mut host);
+    mouse(&mut host, point, Down(Left)).await;
+    host.runtime
+        .repository
+        .set_session_archived(host.session_id, true)
+        .unwrap();
+    mouse(&mut host, point, Up(Left)).await;
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.state.composer.text(), "unsent");
+}
+
+#[tokio::test]
+async fn overview_details_wait_for_paint_and_remain_read_only_through_focus_and_archive() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("draft");
+    overview(&mut host).await;
+    press(&mut host, KeyCode::Char('m')).await;
+    assert!(matches!(&host.state.overlay, Overlay::Overview(_)));
+    assert!(draw(&mut host).contains("m Servers"));
+    host.handle_terminal_event(Event::FocusLost).await;
+    press(&mut host, KeyCode::Char('m')).await;
+    assert!(matches!(&host.state.overlay, Overlay::Overview(_)));
+    host.handle_terminal_event(Event::FocusGained).await;
+    press(&mut host, KeyCode::Char('m')).await;
+    assert!(matches!(&host.state.overlay, Overlay::Overview(_)));
+    draw(&mut host);
+    press(&mut host, KeyCode::Char('m')).await;
+    assert!(matches!(&host.state.overlay,Overlay::Mcp(menu) if menu.status_only()));
+    press(&mut host, KeyCode::Esc).await;
+    overview(&mut host).await;
+    draw(&mut host);
+    host.runtime
+        .repository
+        .set_session_archived(host.session_id, true)
+        .unwrap();
+    press(&mut host, KeyCode::Char('t')).await;
+    assert!(matches!(&host.state.overlay, Overlay::Overview(_)));
+    assert_eq!(host.state.composer.text(), "draft");
+}

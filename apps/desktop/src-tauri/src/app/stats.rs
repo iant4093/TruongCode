@@ -6,7 +6,9 @@ use super::{
 };
 use opencode_core::{now_millis, ProviderKind};
 use opencode_storage::repository::SqliteRepository;
-use opencode_storage::stats::{Stats, StatsScan, ToolCounts, ToolOutcomes, ToolUsage, Usage};
+use opencode_storage::stats::{
+    Stats, StatsScan, ToolCounts, ToolOutcomes, ToolUsage, Usage, UsageChecks,
+};
 use opencode_tui::{
     cli::stats::{window, DAY},
     runtime::database_path,
@@ -209,7 +211,7 @@ impl AppRuntime {
             }
             let (from, to) = period.bounds(now_millis());
             let stats = scan
-                .read_workspace(&path, &owner.chat.workspace, from, to)
+                .read_checked(&path, Some(&owner.chat.workspace), None, from, to)
                 .ok()?;
             if !matches() {
                 return None;
@@ -249,10 +251,20 @@ pub(crate) struct Report {
     tool_calls: u64,
     tool_outcomes: ToolCounts,
     usage: Usage,
+    coverage: Coverage,
     tokens: u64,
     unknown_cache: bool,
     models: Vec<Model>,
     tools: Vec<ReportTool>,
+}
+
+// Only disclose aggregate counts from the same snapshot. Provider-aware
+// cache accounting is already handled separately by the report.
+#[derive(Serialize)]
+struct Coverage {
+    missing_steps: u64,
+    unconfirmed_costs: u64,
+    missing_tokens: u64,
 }
 
 #[derive(Serialize)]
@@ -377,7 +389,7 @@ impl Labels {
 
     fn summarize(
         self,
-        stats: Stats,
+        (stats, coverage): (Stats, UsageChecks),
         id: Uuid,
         revision: u32,
         period: Period,
@@ -483,6 +495,11 @@ impl Labels {
             tool_calls: stats.tool_calls,
             tool_outcomes,
             usage: stats.usage,
+            coverage: Coverage {
+                missing_steps: coverage.missing_steps,
+                unconfirmed_costs: coverage.unconfirmed_costs,
+                missing_tokens: coverage.missing_tokens,
+            },
         })
     }
 }
@@ -533,7 +550,14 @@ mod tests {
             record_tool(&mut source, &format!("tool-{n}"), 1, 1, 0);
         }
         let report = Labels { models, tools }
-            .summarize(source, Uuid::new_v4(), 1, Period::All, 0, 6 * DAY)
+            .summarize(
+                (source, UsageChecks::default()),
+                Uuid::new_v4(),
+                1,
+                Period::All,
+                0,
+                6 * DAY,
+            )
             .unwrap();
         assert_eq!(report.longest_streak, 3);
         assert_eq!(report.models.len(), ROW_LIMIT + 1);
@@ -578,7 +602,14 @@ mod tests {
                 .into(),
         };
         let report = labels
-            .summarize(source, Uuid::new_v4(), 2, Period::All, 0, DAY)
+            .summarize(
+                (source, UsageChecks::default()),
+                Uuid::new_v4(),
+                2,
+                Period::All,
+                0,
+                DAY,
+            )
             .unwrap();
         let wire = serde_json::to_value(report).unwrap();
         assert_eq!(wire["tool_calls"], 24);

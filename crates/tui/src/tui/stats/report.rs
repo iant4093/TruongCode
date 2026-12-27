@@ -1,7 +1,7 @@
 //! Transform untrusted, aggregate database rows into bounded display data.
 //! Unknown IDs may contain imported user text, even if they look printable.
 use opencode_core::ProviderKind;
-use opencode_storage::stats::{Stats, ToolCounts, Usage};
+use opencode_storage::stats::{Stats, ToolCounts, Usage, UsageChecks};
 use std::collections::{HashMap, HashSet};
 
 use crate::cli::stats::{levels, outcome_text, streak, tool_line, DAY};
@@ -26,10 +26,16 @@ pub(crate) struct Report {
 }
 
 fn money(usd: f64) -> String {
-    if usd.is_finite() && usd >= 0.0 {
-        format!("${usd:.5}")
-    } else {
+    if !usd.is_finite() || usd < 0.0 {
         "unavailable".into()
+    } else if usd == 0.0 {
+        "unreported".into()
+    } else if usd < 0.00001 {
+        "<$0.00001".into()
+    } else if usd >= 1e15 {
+        format!("${usd:e}")
+    } else {
+        format!("${usd:.5}")
     }
 }
 
@@ -72,7 +78,7 @@ impl Labels {
         }
     }
 
-    pub(super) fn summarize(self, stats: Stats, from: i64, to: i64) -> Report {
+    pub(super) fn summarize(self, stats: Stats, checks: UsageChecks, from: i64, to: i64) -> Report {
         const LIMIT: usize = 100;
         let mut models = Vec::new();
         let mut tools = Vec::new();
@@ -159,7 +165,11 @@ impl Labels {
         let mut summary = vec![
             format!(
                 "Primary prompts {} · User messages {} · Replies {} · Steps {} · Tool calls {}",
-                stats.primary_prompts, stats.user_messages, stats.assistant_messages, totals.steps, stats.tool_calls
+                stats.primary_prompts,
+                stats.user_messages,
+                stats.assistant_messages,
+                totals.steps,
+                stats.tool_calls
             ),
             format!(
                 "Reported input {} · Output {} · Cache {} read · {} written",
@@ -168,11 +178,31 @@ impl Labels {
                 totals.cache_read_tokens,
                 totals.cache_write_tokens
             ),
-            format!(
-                "Recorded estimate {} · Includes imports and excludes known fork copies. Unpriced requests may be missing.",
-                money(totals.cost_usd)
-            ),
         ];
+        if stats.assistant_messages == 0 && stats.models.is_empty() {
+            summary.push("No model requests recorded.".into());
+        } else {
+            let incomplete = checks.missing_steps > 0 || checks.unconfirmed_costs > 0;
+            let qualifier = if incomplete && totals.cost_usd > 0.0 {
+                " · partial"
+            } else {
+                ""
+            };
+            summary.push(format!(
+                "Recorded estimate {}{qualifier}",
+                money(totals.cost_usd)
+            ));
+            for (label, count) in [
+                ("Missing or ambiguous step reports", checks.missing_steps),
+                ("Requests with unconfirmed prices", checks.unconfirmed_costs),
+                ("Requests without token counts", checks.missing_tokens),
+            ] {
+                if count > 0 {
+                    summary.push(format!("{label} · {count}"));
+                }
+            }
+        }
+        summary.push("Includes imports and excludes known fork copies.".into());
         if stats.tool_outcomes.totals.calls() > 0 {
             summary.push(format!(
                 "Tool outcomes · {}",
@@ -230,6 +260,33 @@ mod tests {
     use opencode_storage::stats::{ModelUsage, ToolUsage};
 
     #[test]
+    fn estimates_distinguish_no_requests_unpriced_and_tiny_amounts() {
+        let report = Labels {
+            models: HashMap::new(),
+            tools: HashSet::new(),
+        }
+        .summarize(
+            Stats {
+                sessions: 1,
+                user_messages: 1,
+                ..Stats::default()
+            },
+            UsageChecks::default(),
+            0,
+            DAY,
+        );
+        assert!(report.has_history);
+        let text = report.summary.join(" ");
+        assert!(text.contains("No model requests recorded."));
+        assert!(!text.contains("unreported") && !text.contains("estimate"));
+        assert_eq!(money(0.0), "unreported");
+        assert_eq!(money(1e-12), "<$0.00001");
+        assert_eq!(money(0.00001), "$0.00001");
+        assert_eq!(money(0.375), "$0.37500");
+        assert_eq!(money(1e15), "$1e15");
+    }
+
+    #[test]
     fn unanswered_days_and_worker_prompts_are_distinct_in_terminal_totals() {
         let report = Labels {
             models: HashMap::new(),
@@ -246,6 +303,10 @@ mod tests {
                 activity: vec![(0, 1)],
                 ..Stats::default()
             },
+            UsageChecks {
+                missing_steps: 1,
+                ..Default::default()
+            },
             0,
             2 * DAY,
         );
@@ -253,6 +314,10 @@ mod tests {
             .metrics
             .contains("Active days 2 · Reply days 1 · Best streak 1 day"));
         assert!(report.summary[0].contains("Primary prompts 2 · User messages 3"));
+        let text = report.summary.join(" ");
+        assert!(text.contains("Recorded estimate unreported"));
+        assert!(text.contains("Missing or ambiguous step reports · 1"));
+        assert!(!text.contains("unconfirmed prices"));
     }
 
     #[test]
@@ -275,6 +340,11 @@ mod tests {
                 }],
                 ..Stats::default()
             },
+            UsageChecks {
+                unconfirmed_costs: 2,
+                missing_tokens: 2,
+                ..Default::default()
+            },
             0,
             DAY,
         );
@@ -283,6 +353,12 @@ mod tests {
         assert!(report.summary.join(" ").contains("Goal checks 2"));
         let models = report.models.join(" ");
         assert!(models.contains("Other models · 0 steps"));
+        assert!(models.ends_with("· unreported"));
+        let text = report.summary.join(" ");
+        assert!(text.contains("Recorded estimate unreported"));
+        assert!(text.contains("Requests with unconfirmed prices · 2"));
+        assert!(text.contains("Requests without token counts · 2"));
+        assert!(!text.contains("ambiguous") && !text.contains("$0.00000"));
         assert!(models.contains("Goal checks 2"));
         assert!(!models.contains("private-deployment"));
     }
@@ -311,7 +387,7 @@ mod tests {
             models: HashMap::new(),
             tools: HashSet::new(),
         }
-        .summarize(stats, 0, DAY);
+        .summarize(stats, UsageChecks::default(), 0, DAY);
         assert!(report.has_history);
         assert_eq!(report.tokens, 16);
         assert!(report
@@ -365,7 +441,7 @@ mod tests {
             activity: vec![(0, 1), (1, 2), (2, 1), (7, 1), (8, 5)],
             ..Stats::default()
         };
-        let report = labels.summarize(stats, 0, DAY * 10);
+        let report = labels.summarize(stats, UsageChecks::default(), 0, DAY * 10);
         assert_eq!(report.tokens, 330 + 25 + 3);
         assert_eq!(
             report.activity,

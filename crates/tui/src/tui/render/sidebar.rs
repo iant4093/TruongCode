@@ -3,7 +3,7 @@
 use super::{AppState, Frame, Rect, Theme};
 use crate::tui::{
     markdown::{wrap_line, WrapMode},
-    sidebar::{Overview, TaskCounts},
+    sidebar::{Action, Overview, Panel, TaskCounts},
 };
 use ratatui::{
     style::{Modifier, Style},
@@ -28,10 +28,15 @@ pub(super) fn content_width(area: Rect, state: &AppState) -> u16 {
     }
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) -> Rect {
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> (Rect, Option<Box<Panel>>) {
     let width = content_width(area, state);
     if width == area.width {
-        return area;
+        return (area, None);
     }
     let panel = Rect::new(area.right() - WIDTH, area.y, WIDTH, area.height);
     let style = Style::new().fg(theme.text).bg(theme.surface);
@@ -39,16 +44,22 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
         .borders(Borders::LEFT)
         .border_style(style.fg(theme.border))
         .padding(Padding::horizontal(2));
+    let mut controls = Panel::new(state, block.inner(panel));
     frame.render_widget(
-        Paragraph::new(rows(state, theme, style))
+        Paragraph::new(rows(state, theme, style, controls.as_deref_mut()))
             .style(style)
             .block(block),
         panel,
     );
-    Rect { width, ..area }
+    (Rect { width, ..area }, controls)
 }
 
-fn rows(state: &AppState, theme: &Theme, style: Style) -> Vec<Line<'static>> {
+fn rows(
+    state: &AppState,
+    theme: &Theme,
+    style: Style,
+    mut panel: Option<&mut Panel>,
+) -> Vec<Line<'static>> {
     let heading = style.fg(theme.accent).add_modifier(Modifier::BOLD);
     let muted = style.fg(theme.muted);
     let mut rows = vec![Line::styled("Session usage", heading)];
@@ -89,64 +100,137 @@ fn rows(state: &AppState, theme: &Theme, style: Style) -> Vec<Line<'static>> {
         rows.push(Line::styled("Tracked cost     —", muted));
     }
     rows.push(Line::default());
-    let todos = state.current_todos();
-    if todos.is_empty() {
-        rows.push(Line::styled("Tasks", heading));
-        rows.push(Line::styled("No live task list", muted));
-        rows.push(Line::default());
+    // The transient drawer stays fully expanded and scrollable at any
+    // width. Only the live, mouse-enabled dock has clickable headings.
+    let interactive = panel.is_some();
+    let folds = if interactive {
+        state.sidebar_folds()
     } else {
-        let tasks = TaskCounts::from_list(todos);
-        rows.push(Line::styled(
-            format!(
-                "Tasks · {} of {} complete{}",
-                tasks.completed,
-                todos.len(),
-                if state.todos_limited() {
-                    " (limited)"
-                } else {
-                    ""
-                }
-            ),
-            heading,
-        ));
-        rows.push(Line::raw(format!(
-            "{} in progress · {} pending",
-            tasks.active, tasks.pending
-        )));
-        rows.push(Line::styled(
-            format!(
-                "{} cancelled · {}",
-                tasks.cancelled,
-                if state.native_todos() {
-                    "/todos"
-                } else {
-                    "Ctrl+P · Tasks"
-                }
-            ),
-            muted,
-        ));
+        Default::default()
+    };
+    let arrow = |folded| {
+        if !interactive {
+            ""
+        } else if folded {
+            "▸ "
+        } else {
+            "▾ "
+        }
+    };
+    let mut push = |line: Line<'static>, action: Option<Action>| {
+        if let (Some(panel), Some(action)) = (panel.as_deref_mut(), action) {
+            panel.add(rows.len(), line.width(), action);
+        }
+        rows.push(line);
+    };
+    let todos = state.current_todos();
+    let tasks = TaskCounts::from_list(todos);
+    let summary = if todos.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " · {} of {} complete{}",
+            tasks.completed,
+            todos.len(),
+            if state.todos_limited() {
+                " (limited)"
+            } else {
+                ""
+            }
+        )
+    };
+    push(
+        Line::styled(format!("{}Tasks{summary}", arrow(folds.tasks)), heading),
+        Some(Action::FoldTasks),
+    );
+    if !folds.tasks {
+        if todos.is_empty() {
+            push(Line::styled("No live task list", muted), None);
+            if interactive {
+                push(
+                    Line::styled("View tasks →", style.fg(theme.secondary)),
+                    Some(Action::Tasks),
+                );
+            } else {
+                push(Line::default(), None);
+            }
+        } else {
+            push(
+                Line::raw(format!(
+                    "{} in progress · {} pending",
+                    tasks.active, tasks.pending
+                )),
+                None,
+            );
+            let link = if interactive {
+                "View tasks →"
+            } else if state.native_todos() {
+                "/todos"
+            } else {
+                "Ctrl+P · Tasks"
+            };
+            push(
+                Line::styled(
+                    format!("{} cancelled · {link}", tasks.cancelled),
+                    if interactive {
+                        style.fg(theme.secondary)
+                    } else {
+                        muted
+                    },
+                ),
+                Some(Action::Tasks),
+            );
+        }
     }
-    rows.push(Line::default());
-    rows.push(Line::styled("MCP servers", heading));
-    match state
+    push(Line::default(), None);
+    let status = state
         .mcp_overview
         .as_ref()
-        .filter(|overview| overview.workspace == state.workspace_root)
-    {
-        Some(overview) if overview.configured > 0 => {
-            rows.push(Line::raw(format!(
-                "{} of {} connected",
-                overview.connected, overview.configured
-            )));
-            rows.push(Line::raw(format!(
-                "Tools {} · Prompts {}",
-                overview.tools, overview.prompts
-            )));
+        .filter(|overview| overview.workspace == state.workspace_root);
+    let summary = if folds.servers {
+        status
+            .map(|s| format!(" · {}/{} connected", s.connected, s.configured))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    push(
+        Line::styled(
+            format!("{}MCP servers{summary}", arrow(folds.servers)),
+            heading,
+        ),
+        Some(Action::FoldServers),
+    );
+    if !folds.servers {
+        match status {
+            Some(overview) if overview.configured > 0 => {
+                push(
+                    Line::raw(format!(
+                        "{} of {} connected",
+                        overview.connected, overview.configured
+                    )),
+                    None,
+                );
+                push(
+                    Line::raw(format!(
+                        "Tools {} · Prompts {}",
+                        overview.tools, overview.prompts
+                    )),
+                    None,
+                );
+            }
+            Some(_) => push(Line::styled("No configured servers", muted), None),
+            None => push(Line::styled("Status unavailable", muted), None),
         }
-        Some(_) => rows.push(Line::styled("No configured servers", muted)),
-        None => rows.push(Line::styled("Status unavailable", muted)),
+        if interactive {
+            push(
+                Line::styled("View server status →", style.fg(theme.secondary)),
+                Some(Action::Servers),
+            );
+        } else {
+            push(Line::styled("/mcps · Manage connections", muted), None);
+        }
     }
-    rows.push(Line::styled("/mcps · Manage connections", muted));
     rows
 }
 
@@ -184,13 +268,15 @@ pub(super) fn drawer(
         });
     let body = block.inner(panel);
     let page = usize::from(body.height);
-    let lines: Vec<_> = rows(state, theme, style)
+    let lines: Vec<_> = rows(state, theme, style, None)
         .into_iter()
         .flat_map(|line| wrap_line(line, usize::from(body.width), WrapMode::Word, &[]))
         .collect();
     let end = lines.len().saturating_sub(page);
     let first = menu.offset.min(end);
-    let hint = if end != 0 && width >= 34 {
+    let hint = if end == 0 && width >= 36 {
+        " t Tasks · m Servers · Esc close ".into()
+    } else if end != 0 && width >= 34 {
         format!(" ↑↓ {}/{} · Esc close ", first + page, lines.len())
     } else if end != 0 && width >= 16 {
         " ↑↓ · Esc ".into()

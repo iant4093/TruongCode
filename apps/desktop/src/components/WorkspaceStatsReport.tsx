@@ -2,9 +2,9 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import {
   closeWorkspaceStats, openWorkspaceStats, readWorkspaceStats,
-  type RecordedUsage, type WorkspacePeriod, type WorkspaceStats, type WorkspaceStatsTarget, type WorkspaceToolOutcomes,
+  type WorkspacePeriod, type WorkspaceStats, type WorkspaceStatsTarget, type WorkspaceToolOutcomes,
 } from '../contract';
-import { checkedStats, replyBuckets, statsPeriods, validStatsId } from '../lib/workspaceStats';
+import { checkedStats, replyBuckets, requests, statsPeriods, validStatsId } from '../lib/workspaceStats';
 
 const exact = new Intl.NumberFormat('en-US');
 const cost = new Intl.NumberFormat('en-US', {
@@ -12,8 +12,26 @@ const cost = new Intl.NumberFormat('en-US', {
 });
 const utc = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
 const date = (day: number) => utc.format(new Date(day * 86_400_000));
-const requests = (usage: RecordedUsage) => usage.steps + (usage.titles ?? 0) + (usage.compactions ?? 0)
-  + (usage.asides ?? 0) + (usage.goal_checks ?? 0);
+
+function estimate(value: number, incomplete: boolean) {
+  if (value === 0 && incomplete) return 'Unreported';
+  if (value > 0 && value < 0.00001) return '<$0.00001';
+  return cost.format(value);
+}
+
+function Coverage({ report }: { report: WorkspaceStats }) {
+  const c = report.coverage;
+  if (!c || !(c.missing_steps || c.unconfirmed_costs || c.missing_tokens)) return null;
+  const number = (n: number, single: string, plural: string) => exact.format(n) + ' ' + (n === 1 ? single : plural);
+  return <aside className="workspace-stats-coverage" aria-label="Incomplete usage records">
+    <strong>Some usage is missing</strong>
+    <ul>
+      {c.missing_steps > 0 && <li>{number(c.missing_steps, 'reply', 'replies')} with missing or conflicting usage records.</li>}
+      {c.unconfirmed_costs > 0 && <li>{number(c.unconfirmed_costs, 'request', 'requests')} without a confirmed price.</li>}
+      {c.missing_tokens > 0 && <li>{number(c.missing_tokens, 'request', 'requests')} without token counts.</li>}
+    </ul>
+  </aside>;
+}
 
 function Activity({ report }: { report: WorkspaceStats }) {
   const buckets = replyBuckets(report);
@@ -95,10 +113,14 @@ function Tools({ report }: { report: WorkspaceStats }) {
 }
 
 function Totals({ report }: { report: WorkspaceStats }) {
-  const { usage, models } = report;
-  if (!report.sessions && !report.subagents && !report.tool_calls && !requests(usage)) {
+  const { usage, models, coverage } = report;
+  if (!report.sessions && !report.subagents && !report.tool_calls && !requests(usage) &&
+      !report.assistant_messages && !report.user_messages) {
     return <p role="status" className="workspace-stats-message">No recorded activity for this period.</p>;
   }
+  const partialCost = !!(coverage?.missing_steps || coverage?.unconfirmed_costs);
+  const partialTokens = !!(coverage?.missing_steps || coverage?.missing_tokens);
+  const noCounts = partialTokens && coverage?.missing_tokens === requests(usage);
   const metrics = [
     ['Active days', report.active_days], ['Longest streak', report.longest_streak],
     ['Chats', report.sessions], ['Workers', report.subagents],
@@ -111,9 +133,12 @@ function Totals({ report }: { report: WorkspaceStats }) {
   ] as const;
   return <div className="workspace-stats-body tabular" role="region" aria-label="Usage details" tabIndex={0}>
     <dl className="workspace-stats-totals">
-      <div><dt>Total tokens</dt><dd>{exact.format(report.tokens)}</dd></div>
-      <div><dt>Estimated cost</dt><dd>{cost.format(usage.cost_usd)}</dd></div>
+      <div><dt>{partialTokens ? 'Recorded tokens' : 'Total tokens'}</dt>
+        <dd>{noCounts ? 'Unreported' : exact.format(report.tokens)}</dd></div>
+      <div><dt>{partialCost ? 'Recorded cost' : 'Estimated cost'}</dt>
+        <dd>{estimate(usage.cost_usd, partialCost)}</dd></div>
     </dl>
+    <Coverage report={report} />
     <Activity report={report} />
     <dl className="workspace-stats-breakdown">
       {metrics.map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{exact.format(value)}</dd></div>)}
@@ -124,14 +149,15 @@ function Totals({ report }: { report: WorkspaceStats }) {
       <tbody>{models.map((item) => <tr key={item.name}>
         <th scope="row" className="mono">{item.name}</th>
         <td>{exact.format(requests(item.usage))}</td>
-        <td>{exact.format(item.tokens)}</td>
-        <td>{cost.format(item.usage.cost_usd)}</td>
+        <td>{coverage && !item.usage.input_tokens && !item.usage.output_tokens &&
+          !item.usage.cache_read_tokens && !item.usage.cache_write_tokens ? 'Unreported' : exact.format(item.tokens)}</td>
+        <td>{estimate(item.usage.cost_usd, partialCost)}</td>
       </tr>)}</tbody>
     </table>}
     <Tools report={report} />
     {report.unknown_cache && <p>Totals omit separate cache counts for unrecognized models.</p>}
     <p>Active days and streaks count days with replies. Requests include chat steps, titles, compactions, side questions and goal checks.
-      Imported history is included. Known fork copies are excluded. Some requests may have no recorded price.</p>
+      Imported history is included. Known fork copies are excluded.{!coverage && ' Some requests may have no recorded price.'}</p>
   </div>;
 }
 

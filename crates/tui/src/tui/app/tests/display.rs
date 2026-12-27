@@ -1467,6 +1467,101 @@ fn reasoning_markdown_links_and_controls_never_become_transcript_actions() {
 }
 
 #[test]
+fn mono_transcript_stream_cues_do_not_rewrite_replies_or_reasoning() {
+    use crate::tui::theme::{ColorMode, Theme};
+    let theme = Theme::default();
+    let mut state = AppState::new(".");
+    let session_id = Uuid::new_v4();
+    state.session_id = Some(session_id);
+    state.mini_replay = Some(20);
+    state.colors.choice = Some(ColorMode::Never);
+    state.busy = true;
+    let message_id = Uuid::new_v4();
+    state.apply_event(&AgentEvent::ReasoningDelta {
+        session_id,
+        message_id,
+        delta: "123456".into(),
+    });
+    let lines = |state: &AppState, width| render::transcript_lines(state, width, &theme).0;
+    let rows = lines(&state, 8);
+    assert_eq!(rows[0].to_string(), "- thinking");
+    assert_eq!(rows[1].to_string(), "| 123456");
+    assert_eq!(rows[2].to_string(), "| |");
+    state.apply_event(&AgentEvent::ReasoningDelta {
+        session_id,
+        message_id,
+        delta: "\nRAW │ ▌ ┄ · ⟳ café 界".into(),
+    });
+    for width in [1, 2, 3, 4, 8, 14, 90] {
+        let rows = lines(&state, width);
+        assert!(rows[1..].iter().all(|row| row.width() <= width));
+        assert!(rows.last().unwrap().to_string().ends_with('|'));
+    }
+    let text = |state: &AppState| {
+        lines(state, 90)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(text(&state).contains("| RAW │ ▌ ┄ · ⟳ café 界|"));
+    state.view.hide_thinking = true;
+    assert_eq!(text(&state), "- thinking hidden - F6");
+    state.view.hide_thinking = false;
+    state.change_view(Setting::Verbosity, true);
+    assert_eq!(text(&state), "- thinking~");
+    state.change_view(Setting::Verbosity, false);
+    state.mini_quiet = true;
+    assert!(!text(&state).contains("RAW"));
+    state.mini_quiet = false;
+
+    let reply = "answer ▌ · │ café";
+    state.apply_event(&AgentEvent::TextDelta {
+        session_id,
+        message_id,
+        delta: reply.into(),
+    });
+    for source in [false, true] {
+        state.view.markdown_source = source;
+        assert!(text(&state).contains("| RAW │ ▌ ┄ · ⟳ café 界\n* answer ▌ · │ café|"));
+    }
+    state.colors.choice = Some(ColorMode::Always);
+    assert!(text(&state).contains("│ RAW │ ▌ ┄ · ⟳ café 界"));
+    assert!(text(&state).ends_with("answer ▌ · │ café▌"));
+    state.mini_replay = None;
+    state.colors.choice = Some(ColorMode::Never);
+    assert!(text(&state).contains("┄ thinking"));
+    assert!(text(&state).ends_with("answer ▌ · │ café▌"));
+    assert!(
+        matches!(state.transcript.last(), Some(TranscriptEntry::Assistant { text, .. }) if text == reply)
+    );
+}
+
+#[test]
+fn mono_transcript_notices_keep_multiline_output_literal() {
+    use crate::tui::{
+        state::NoticeKind,
+        theme::{ColorMode, Theme},
+    };
+    for (kind, normal, ascii) in [
+        (NoticeKind::Info, "·", "."),
+        (NoticeKind::Success, "✓", "+"),
+        (NoticeKind::Warning, "!", "!"),
+        (NoticeKind::Error, "✗", "x"),
+    ] {
+        let mut state = AppState::new(".");
+        state.mini_replay = Some(20);
+        state.push_notice(kind, "status ✓ · ✗\nraw ▌ │ ⟳");
+        for (mode, marker) in [(ColorMode::Never, ascii), (ColorMode::Always, normal)] {
+            state.colors.choice = Some(mode);
+            let (lines, _) = render::transcript_lines(&state, 90, &Theme::default());
+            assert_eq!(lines[0].to_string(), format!("{marker} status ✓ · ✗"));
+            assert_eq!(lines[1].to_string(), "  raw ▌ │ ⟳");
+        }
+    }
+}
+
+#[test]
 fn reasoning_markdown_keeps_a_stream_cursor_on_full_rows_and_across_fence_redraws() {
     use crate::tui::theme::Theme;
     let theme = Theme::default();

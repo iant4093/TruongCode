@@ -4,8 +4,9 @@
 use opencode_core::agent::{AgentRunner, SteerError, SteerReceipt};
 use opencode_core::{background_shells::ShellEntry, AgentEvent, ToolContext};
 use std::collections::{hash_map::Entry, HashMap};
+use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -35,19 +36,59 @@ impl Request {
 
 struct Launch {
     requests: mpsc::Sender<Request>,
+    identity: Arc<()>,
+    state: LaunchState,
+}
+
+impl Launch {
+    fn running(&self) -> bool {
+        self.state.current().is_some()
+    }
+}
+
+#[derive(Clone)]
+struct LaunchState {
     cancel: CancellationToken,
     exited: CancellationToken,
     shell: Weak<ShellEntry>,
 }
 
-impl Launch {
-    fn running(&self) -> bool {
-        !self.cancel.is_cancelled()
-            && !self.exited.is_cancelled()
-            && self
-                .shell
-                .upgrade()
-                .is_some_and(|shell| shell.kill_reason().is_none() && shell.completion().is_none())
+impl LaunchState {
+    fn current(&self) -> Option<Arc<ShellEntry>> {
+        if self.cancel.is_cancelled() || self.exited.is_cancelled() {
+            return None;
+        }
+        self.shell
+            .upgrade()
+            .filter(|shell| shell.kill_reason().is_none() && shell.completion().is_none())
+    }
+}
+
+/// Read-only output activity for one foreground launch. No process, request
+/// channel, command or output tail is retained. A handoff drops the sole
+/// strong identity even if the original process continues to run.
+#[derive(Clone)]
+pub struct ForegroundOutput {
+    identity: Weak<()>,
+    state: LaunchState,
+    total: watch::Receiver<u64>,
+}
+
+impl PartialEq for ForegroundOutput {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity.ptr_eq(&other.identity)
+    }
+}
+
+impl ForegroundOutput {
+    /// Observed whole KiB, rounded down. Zero means some bytes but less than
+    /// one KiB. An empty or no longer foreground output has no indication.
+    pub fn kibibytes(&self, workspace: &Path) -> Option<u64> {
+        let total = *self.total.borrow();
+        if total == 0 || self.state.current()?.workspace_root() != workspace {
+            return None;
+        }
+        (self.identity.strong_count() == 1).then_some(total / 1024)
     }
 }
 
@@ -89,6 +130,28 @@ impl ForegroundShells {
             .is_some_and(Launch::running)
     }
 
+    /// Attach once to an owned foreground call's existing numeric watch.
+    /// Subsequent reads do not query the registry or access captured data.
+    pub fn output_activity(
+        &self,
+        session_id: Uuid,
+        message_id: Uuid,
+        call_id: &str,
+        workspace: &Path,
+    ) -> Option<ForegroundOutput> {
+        let launches = self.launches.lock().ok()?;
+        let launch = launches.get(&(session_id, message_id, call_id.to_owned()))?;
+        let shell = launch.state.current()?;
+        if shell.session_id() != session_id || shell.workspace_root() != workspace {
+            return None;
+        }
+        Some(ForegroundOutput {
+            identity: Arc::downgrade(&launch.identity),
+            state: launch.state.clone(),
+            total: shell.subscribe_output(),
+        })
+    }
+
     /// Admit an explicit user steer and release only that turn's blocking
     /// shell waits. The host verifies primary ownership before calling this.
     ///
@@ -108,8 +171,7 @@ impl ForegroundShells {
         }
         for ((session, _, _), launch) in launches.iter() {
             if *session == receipt.session_id
-                && launch.running()
-                && launch.shell.upgrade().is_some_and(|shell| {
+                && launch.state.current().is_some_and(|shell| {
                     shell.session_id() == *session
                         && shell.workspace_root() == runner.config().workspace_root
                 })
@@ -159,9 +221,12 @@ impl ForegroundShells {
         let (requests, receiver) = mpsc::channel(1);
         let launch = Launch {
             requests,
-            cancel: ctx.cancel.clone(),
-            exited: exited.clone(),
-            shell: Arc::downgrade(shell),
+            identity: Arc::new(()),
+            state: LaunchState {
+                cancel: ctx.cancel.clone(),
+                exited: exited.clone(),
+                shell: Arc::downgrade(shell),
+            },
         };
         let mut launches = self.launches.lock().unwrap_or_else(|p| p.into_inner());
         let Entry::Vacant(slot) = launches.entry(key.clone()) else {

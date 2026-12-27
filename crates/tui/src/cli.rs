@@ -2133,6 +2133,17 @@ impl ReasoningOutput {
     }
 }
 
+/// TurnOutcome counts attempts by the parent. Usage includes worker steps
+/// on the same bus, so their receipts cannot close a gap in the parent turn.
+#[derive(Default)]
+struct RunCoverage {
+    parent_receipts: u64,
+    workers: bool,
+    unpriced: bool,
+    missing_tokens: bool,
+    lagged: bool,
+}
+
 /// Renders agent events as a human-readable stream or JSON lines.
 struct EventRenderer {
     json: bool,
@@ -2145,8 +2156,9 @@ struct EventRenderer {
     text: Option<TextStream>,
     streamed_text: bool,
     text_ends_with_newline: bool,
-    input_tokens: u32,
-    output_tokens: u32,
+    input_tokens: u64,
+    output_tokens: u64,
+    coverage: RunCoverage,
     cost_usd: f64,
 }
 
@@ -2165,6 +2177,7 @@ impl EventRenderer {
             text_ends_with_newline: false,
             input_tokens: 0,
             output_tokens: 0,
+            coverage: RunCoverage::default(),
             cost_usd: 0.0,
         }
     }
@@ -2181,6 +2194,7 @@ impl EventRenderer {
                 format!("Incomplete {stream} stream. {skipped} events were dropped."),
             ));
         }
+        self.coverage.lagged = true;
         self.end_reasoning()?;
         eprintln!("warning: event stream lagged; {skipped} events were dropped");
         Ok(())
@@ -2202,11 +2216,11 @@ impl EventRenderer {
         {
             return Ok(false);
         }
-        self.handle(event)?;
+        self.handle(event, parent)?;
         Ok(matches!(event, AgentEvent::TurnFinished { session_id, .. } if *session_id == parent))
     }
 
-    fn handle(&mut self, event: &AgentEvent) -> io::Result<()> {
+    fn handle(&mut self, event: &AgentEvent, parent: Uuid) -> io::Result<()> {
         if self.json {
             // Exactly one compact JSON object per line; nothing else on stdout.
             let line = serde_json::to_string(event)
@@ -2216,7 +2230,7 @@ impl EventRenderer {
             stdout.write_all(b"\n")?;
             stdout.flush()
         } else {
-            self.render_human(event)
+            self.render_human(event, parent)
         }
     }
 
@@ -2227,7 +2241,7 @@ impl EventRenderer {
         Ok(())
     }
 
-    fn render_human(&mut self, event: &AgentEvent) -> io::Result<()> {
+    fn render_human(&mut self, event: &AgentEvent, parent: Uuid) -> io::Result<()> {
         if let Some(line) = &self.waiting {
             // SessionCreated normally announces the session before the first
             // tick. Any later visible output takes ownership of the line.
@@ -2327,11 +2341,28 @@ impl EventRenderer {
                 eprintln!("{}", tui::state::retry_label(*attempt, *delay_ms, *status));
             }
             AgentEvent::StepFinished {
-                usage, cost_usd, ..
+                session_id,
+                usage,
+                cost_usd,
+                ..
             } => {
-                self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
-                self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
-                self.cost_usd += *cost_usd;
+                if *session_id == parent {
+                    self.coverage.parent_receipts = self.coverage.parent_receipts.saturating_add(1);
+                } else {
+                    self.coverage.workers = true;
+                }
+                self.input_tokens = self
+                    .input_tokens
+                    .saturating_add(u64::from(usage.input_tokens));
+                self.output_tokens = self
+                    .output_tokens
+                    .saturating_add(u64::from(usage.output_tokens));
+                self.coverage.missing_tokens |= *usage == opencode_core::TokenUsage::default();
+                if cost_usd.is_finite() && *cost_usd > 0.0 {
+                    self.cost_usd += *cost_usd;
+                } else {
+                    self.coverage.unpriced = true;
+                }
             }
             // Fatal errors are returned from `run_turn` and printed by `run`;
             // only non-fatal warnings are rendered from the event stream here.
@@ -2390,11 +2421,37 @@ impl EventRenderer {
         } else {
             stop_reason_label(outcome.reason)
         };
+        let incomplete =
+            self.coverage.lagged || self.coverage.parent_receipts != u64::from(outcome.steps);
+        let mut amount = if !self.cost_usd.is_finite() {
+            "cost unavailable".into()
+        } else if self.cost_usd == 0.0 {
+            "cost unreported".into()
+        } else {
+            stats::recorded_amount(self.cost_usd)
+        };
+        if self.cost_usd.is_finite()
+            && self.cost_usd > 0.0
+            && (incomplete || self.coverage.unpriced)
+        {
+            amount.push_str(" (partial)");
+        }
+        if self.coverage.unpriced {
+            amount.push_str(" | pricing unconfirmed");
+        }
+        if incomplete {
+            amount.push_str(" | usage incomplete");
+        } else if self.coverage.missing_tokens {
+            amount.push_str(" | token counts incomplete");
+        }
+        if self.coverage.workers {
+            amount.push_str(" | tokens and cost include workers");
+        }
         let permission = if denied { " | permission denied" } else { "" };
         writeln!(
             out,
-            "session {} | {reason} | {} steps | {} in / {} out tokens | ${:.6}{permission}",
-            outcome.session_id, outcome.steps, self.input_tokens, self.output_tokens, self.cost_usd
+            "session {} | {reason} | {} steps | {} in / {} out tokens | {amount}{permission}",
+            outcome.session_id, outcome.steps, self.input_tokens, self.output_tokens
         )?;
         out.flush()
     }
@@ -4034,6 +4091,92 @@ mod event_tests {
         let table = render_table(&["TITLE"], &[vec!["one\nrow\u{1b}".into()]]);
         assert_eq!(table.lines().count(), 2);
         assert!(!table.contains('\u{1b}'));
+    }
+
+    fn summary_step(session_id: Uuid, tokens: u32, cost_usd: f64) -> AgentEvent {
+        AgentEvent::StepFinished {
+            session_id,
+            message_id: Uuid::new_v4(),
+            step: 1,
+            model_id: "hidden-model".into(),
+            usage: opencode_core::TokenUsage {
+                input_tokens: tokens,
+                output_tokens: tokens,
+                ..Default::default()
+            },
+            cost_usd,
+        }
+    }
+
+    fn summary_line(renderer: &EventRenderer, session_id: Uuid, steps: u32) -> String {
+        let result = TurnOutcome {
+            session_id,
+            steps,
+            reason: TurnStopReason::Completed,
+            final_message_id: None,
+            final_text: Some("untrusted charge $123".into()),
+        };
+        let mut out = Vec::new();
+        renderer.summary(&mut out, &result, false, false).unwrap();
+        let line = String::from_utf8(out).unwrap();
+        assert!(!line.contains("hidden-model") && !line.contains("$123"));
+        line
+    }
+
+    #[test]
+    fn run_totals_keep_wide_counts_and_workers_cannot_hide_a_missing_parent_receipt() {
+        let parent = Uuid::new_v4();
+        let mut report = EventRenderer::new(false);
+        for id in [parent, Uuid::new_v4()] {
+            report
+                .handle_for_turn(&summary_step(id, u32::MAX, 0.125), parent)
+                .unwrap();
+        }
+        let complete = summary_line(&report, parent, 1);
+        assert_eq!(
+            complete,
+            format!(
+                "session {parent} | completed | 1 steps | 8589934590 in / 8589934590 out tokens \
+                 | $0.250000 | tokens and cost include workers\n"
+            )
+        );
+        let missing = summary_line(&report, parent, 2);
+        assert!(missing.contains("$0.250000 (partial) | usage incomplete"));
+        assert!(missing.contains("tokens and cost include workers"));
+
+        report.lagged(1).unwrap();
+        let lagged = summary_line(&report, parent, 1);
+        assert!(lagged.contains("$0.250000 (partial) | usage incomplete"));
+        assert!(lagged.contains("tokens and cost include workers"));
+    }
+
+    #[test]
+    fn run_totals_preserve_known_spend_without_implying_free_or_infinite_usage() {
+        let parent = Uuid::new_v4();
+        let mut report = EventRenderer::new(false);
+        for invalid in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            report
+                .handle_for_turn(&summary_step(parent, 3, invalid), parent)
+                .unwrap();
+        }
+        let unknown = summary_line(&report, parent, 4);
+        assert!(
+            unknown.ends_with("12 in / 12 out tokens | cost unreported | pricing unconfirmed\n")
+        );
+        report
+            .handle_for_turn(&summary_step(parent, 0, 1e-9), parent)
+            .unwrap();
+        let partial = summary_line(&report, parent, 5);
+        assert!(partial
+            .ends_with("<$0.000001 (partial) | pricing unconfirmed | token counts incomplete\n"));
+        for _ in 0..2 {
+            report
+                .handle_for_turn(&summary_step(parent, 7, f64::MAX), parent)
+                .unwrap();
+        }
+        let overflow = summary_line(&report, parent, 7);
+        assert!(overflow.contains("cost unavailable"));
+        assert!(!overflow.contains("$inf") && !overflow.contains("NaN"));
     }
 
     #[tokio::test]

@@ -266,3 +266,182 @@ fn narrow_cost_views_report_incomplete_spend_without_leaking_or_recounting_hidde
         }
     }
 }
+
+#[test]
+fn historical_stats_cover_missing_and_tiny_prices_on_both_private_screens() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--no-replay"]
+        } else {
+            &["tui"]
+        };
+        let command = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            canonicalize_workspace(&root.path().join("project")).unwrap(),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db
+            .create_session(&NewSession::new(
+                normalize_path(&paths.workspace_root),
+                "fixture",
+            ))
+            .unwrap();
+        // The fixture's two older replies have no usage metadata.
+        for parts in [
+            vec![MessagePart::step_meta("fixture", 4, 2, 0, 0, 1e-8)],
+            vec![MessagePart::step_meta("PRIVATE_ROUTE", 0, 0, 0, 0, 0.0)],
+            vec![
+                MessagePart::step_meta("fixture", 17, 2, 0, 0, 90.0),
+                MessagePart::step_meta("fixture", 17, 2, 0, 0, 99.0),
+            ],
+        ] {
+            db.append_message(&Message::new(row.id, Role::Assistant, parts, 1))
+                .unwrap();
+        }
+        drop(db);
+        let mut term = Pty::attach_with_size(command, false, geometry(40, 50));
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(40.try_into().unwrap(), 50.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        term.send(b"/stats all\r");
+        screen.check(
+            &mut term,
+            &[
+                "Workspace statistics",
+                "Recorded estimate <$0.00001 · partial",
+                "Missing or ambiguous step reports · 3",
+                "Requests with unconfirmed prices · 1",
+                "Requests without token counts · 1",
+                "Other models",
+                "unreported",
+            ],
+            &["PRIVATE_ROUTE", "RECENT_REPLY", "$99", "$90", "$0.00000"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &[if mini {
+                "Scrollback on"
+            } else {
+                "RECENT_REPLY"
+            }],
+            &["Workspace statistics"],
+        );
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for label in [
+            "Recorded estimate",
+            "unconfirmed prices",
+            "Other models",
+            "Workspace statistics",
+        ] {
+            assert!(!public.contains(label), "exposed {label}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_ROUTE"));
+    }
+}
+
+#[test]
+fn chat_usage_keeps_tiny_and_unpriced_step_labels_private_in_both_terminal_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "2"]
+        } else {
+            &["tui"]
+        };
+        let (mut command, _) = Pty::session_fixture(
+            root.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            canonicalize_workspace(&root.path().join("project")).unwrap(),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        // Keep the standard fixture's private transcript in a separate chat.
+        let id = db
+            .create_session(&NewSession::new(
+                normalize_path(&paths.workspace_root),
+                "fixture",
+            ))
+            .unwrap()
+            .id;
+        command.args(["-s", &id.to_string()]);
+        for (reply, price) in [("OLDER_STEP", 0.0), ("LATEST_STEP", 1e-8)] {
+            db.append_message(&Message::new(
+                id,
+                Role::Assistant,
+                vec![
+                    MessagePart::text(reply),
+                    MessagePart::step_meta("fixture", 12, 4, 0, 0, price),
+                ],
+                opencode_core::now_millis(),
+            ))
+            .unwrap();
+        }
+        drop(db);
+        let mut term = Pty::attach(command, false);
+        term.wait(if mini { "Scrollback on" } else { "LATEST_STEP" });
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"/usage history\r");
+        screen.check(
+            &mut term,
+            &["Step usage", "<$0.0001", "unpriced"],
+            &["$0.0000", "private_question"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &[if mini { "Scrollback on" } else { "LATEST_STEP" }],
+            &["Step usage"],
+        );
+        if !mini {
+            term.send(b"/usage\r");
+            screen.check(
+                &mut term,
+                &[
+                    "Last step",
+                    "<$0.00001",
+                    "1 step without a reported price",
+                    "partial cost",
+                ],
+                &["$0.00000", "Step usage"],
+            );
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "Step usage",
+            "unpriced",
+            "without a reported price",
+            "partial cost",
+            "<$0.0001",
+        ] {
+            assert!(!public.contains(private), "exposed {private}");
+        }
+    }
+}

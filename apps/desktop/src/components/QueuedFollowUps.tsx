@@ -9,6 +9,7 @@ import type { KeyboardEvent, MouseEvent } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  Eye,
   ListOrdered,
   Pencil,
   Play,
@@ -38,6 +39,25 @@ function keepComposerSelection(event: MouseEvent<HTMLButtonElement>) {
   if (event.button === 0 && document.activeElement?.matches('.composer-input')) event.preventDefault();
 }
 
+function reviewKeys(event: KeyboardEvent<HTMLLIElement>) {
+  const modified = event.nativeEvent.isComposing || event.keyCode === 229 ||
+    event.ctrlKey || event.metaKey || event.altKey;
+  if ((event.key === 'Enter' || event.key === ' ') && (modified || event.repeat || event.shiftKey)) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  // WebKit may otherwise skip both buttons. Tab can still leave either end.
+  if (event.key !== 'Tab' || modified || event.defaultPrevented) return;
+  const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('pre[tabindex="0"],button:enabled'));
+  const index = controls.findIndex(el => document.activeElement === el);
+  const next = controls[index + (event.shiftKey ? -1 : 1)];
+  if (index >= 0 && next) {
+    event.preventDefault();
+    event.stopPropagation();
+    next.focus();
+  }
+}
+
 export interface QueuedFollowUpsProps {
   items: readonly QueuedPrompt[];
   /** A turn is running (the strip says it sends after this turn). */
@@ -63,7 +83,7 @@ export interface QueuedFollowUpsProps {
   onReorder?: (item: QueuedPrompt, position: number) => void;
   reorderLocked?: boolean;
   onClear: (keyboard?: boolean) => void;
-  onSendNext: () => void;
+  onSendNext: (reviewed?: QueuedPrompt) => void;
 }
 
 const QueueLabel = memo(function QueueLabel({ item }: { item: QueuedPrompt }) {
@@ -76,6 +96,7 @@ const QueueLabel = memo(function QueueLabel({ item }: { item: QueuedPrompt }) {
       title={item.text}
       data-queue-text={preview}
     >
+      {item.delivery && <strong>{item.sending ? 'Sending… ' : 'Unconfirmed · '}</strong>}
       {context ? <>
         <span className="followup-queue-question">{preview}</span>
         <span className="followup-queue-context">
@@ -136,6 +157,24 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   const editText = draft && draft.item === editingItem ? draft.text : edit?.draft.text ?? '';
   const focusEdit = useRef<QueuedPrompt | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
+  const [resend, setResend] = useState<{ rows: typeof items; send: typeof onSendNext }>();
+  const reviewButton = useRef<HTMLButtonElement>(null);
+  const returnToReview = useRef(false);
+  const recovery = resend?.rows === items && resend.send === onSendNext && !locked && !busy &&
+    !cancelling && !review && !editingId && items[0]?.delivery && !items[0].sending ? items[0] : undefined;
+  const cancelResend = () => {
+    returnToReview.current = true;
+    setResend(undefined);
+  };
+
+  useLayoutEffect(() => {
+    if (recovery) preview.current?.focus();
+    else if (resend) setResend(undefined);
+    else if (returnToReview.current) {
+      returnToReview.current = false;
+      if (document.activeElement === document.body) reviewButton.current?.focus();
+    }
+  }, [recovery, resend]);
 
   useLayoutEffect(() => {
     const original = restoreSteer.current;
@@ -301,18 +340,20 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
     }
   }
 
-  const editing = editingId !== null || reviewing;
+  const editing = editingId !== null || reviewing || !!recovery;
   const visible = !compact || expanded || editing;
   const moveDisabled = locked || !!reorderLocked || !!review || editing || cancelling || !visible;
   const drag = useQueueDrag(items, moveDisabled, onMove, onReorder);
   const canSendNext = !busy && !cancelling && !locked && !editing;
+  const sending = items.some(row => row.sending);
+  const unconfirmed = items.some(row => row.delivery && !row.sending);
   const sendNextTitle = busy
-    ? 'Sends after this turn'
+    ? unconfirmed ? 'Check delivery after this turn' : 'Sends after this turn'
     : cancelling
       ? 'Stopping the current turn…'
       : locked
         ? 'Refreshing workspace state…'
-        : 'Send the first queued prompt now';
+        : items[0]?.delivery ? 'Review before resending the first queued prompt' : 'Send the first queued prompt now';
 
   return (
     <section
@@ -327,7 +368,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
         event.preventDefault();
         event.stopPropagation();
         if (event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat) return;
-        if (reviewing) steer?.cancel();
+        if (recovery) cancelResend();
+        else if (reviewing) steer?.cancel();
         else if (editingId !== null) closeEdit(editingId);
         else {
           setExpanded(false);
@@ -354,10 +396,12 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
         )}
         <span className="followup-queue-title" role="status" aria-live="polite">
           <ListOrdered size={13} strokeWidth={1.8} aria-hidden="true" />
-          <span className="followup-queue-count">{paused || editingId !== null ? 'Paused' : 'Queued'} ({items.length})</span>
+          <span className="followup-queue-count">{paused || editingId !== null || unconfirmed ? 'Paused' : 'Queued'} ({items.length})</span>
         </span>
-        {review?.delivery ? (
+        {review?.delivery || sending ? (
           <span className="followup-queue-note" role="status">Waiting for delivery…</span>
+        ) : unconfirmed ? (
+          <span className="followup-queue-note" role="status">Delivery unconfirmed</span>
         ) : editingId !== null ? (
           <span className="followup-queue-note" role="status">
             {paused ? 'Choose Send next after editing' : 'Paused while editing'}
@@ -372,13 +416,19 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
             <button
               type="button"
               className="followup-queue-action followup-queue-send-next"
-              onClick={onSendNext}
+              ref={reviewButton}
+              onClick={(event) => {
+                if (event.detail > 1 || !canSendNext) return;
+                if (items[0]?.delivery) setResend({ rows: items, send: onSendNext });
+                else onSendNext();
+              }}
               disabled={!canSendNext}
               title={sendNextTitle}
-              aria-label="Send next queued prompt"
+              aria-label={items[0]?.delivery ? 'Review unconfirmed queued prompt' : 'Send next queued prompt'}
             >
-              <Play size={11} fill="currentColor" aria-hidden="true" />
-              <span>Send next</span>
+              {items[0]?.delivery ? <Eye size={13} aria-hidden="true" />
+                : <Play size={11} fill="currentColor" aria-hidden="true" />}
+              <span>{items[0]?.delivery ? 'Review' : 'Send next'}</span>
             </button>
           )}
           <button
@@ -396,23 +446,40 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
         </div>
       </div>
       {visible && drag.help}
-      <ol ref={drag.list} id={listId} className={reviewing ? 'followup-queue-list has-steer-review' : 'followup-queue-list'} hidden={!visible}>
+      <ol ref={drag.list} id={listId} className={reviewing || recovery ? 'followup-queue-list has-steer-review' : 'followup-queue-list'} hidden={!visible}>
         {visible && items.map((item, index) => {
           if (reviewing && review.item !== item) return null;
+          if (recovery) {
+            if (recovery !== item) return null;
+            const summary = commandOverrideSummary(item.overrides);
+            return (
+              <li key={'resend:' + item.id} className="followup-queue-row is-reviewing" data-queue-item={item.id}
+                onKeyDown={reviewKeys}>
+                <div id={listId + '-destination'} className="followup-steer-destination">
+                  <strong>Check the chat to avoid sending twice.</strong>
+                  {summary && <span title={summary}>{summary}</span>}
+                </div>
+                <pre ref={preview} tabIndex={0} className="followup-steer-preview" role="region"
+                  aria-label="Full unconfirmed message" aria-describedby={listId + '-destination'}>{item.text}</pre>
+                <div className="followup-queue-edit-actions">
+                  <button type="button" className="button button-quiet" onClick={cancelResend}>Cancel</button>
+                  <button type="button" className="button button-primary" aria-describedby={listId + '-destination'}
+                    onClick={event => {
+                      if (event.detail > 1) return;
+                      setResend(undefined);
+                      onSendNext(item);
+                    }}>Resend</button>
+                </div>
+              </li>
+            );
+          }
           const isEditing = editingId === item.id;
           const position = index + 1;
           if (steer && review?.item === item) {
             const { turn, agent, model } = review.target;
             return (
               <li key={item.id} className="followup-queue-row is-reviewing" data-queue-item={item.id}
-                onKeyDown={(event) => {
-                  if ((event.key === 'Enter' || event.key === ' ') &&
-                      (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229 ||
-                        event.ctrlKey || event.metaKey || event.altKey || event.shiftKey)) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                  }
-                }}>
+                onKeyDown={reviewKeys}>
                 <div id={listId + '-destination'} className="followup-steer-destination">
                   <strong title={review.title}>{review.title}</strong>
                   <span title={model + ' · ' + agent}>{model} · {agent}</span>

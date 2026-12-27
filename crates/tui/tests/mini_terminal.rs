@@ -105,6 +105,8 @@ mod run_progress;
 mod session_listing;
 #[path = "mini_terminal/settings_keys.rs"]
 mod settings_keys;
+#[path = "mini_terminal/shell_progress.rs"]
+mod shell_progress;
 #[path = "mini_terminal/shell_rows.rs"]
 mod shell_rows;
 #[path = "support/silent_video.rs"]

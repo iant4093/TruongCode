@@ -199,10 +199,24 @@ impl Usage {
 }
 
 fn money(value: f64, precision: usize) -> String {
-    if value.is_finite() && value >= 0.0 {
-        format!("${value:.precision$}")
+    observed_cost(value, precision, false)
+}
+
+fn observed_cost(value: f64, precision: usize, partial: bool) -> String {
+    if !value.is_finite() || value < 0.0 {
+        return "cost unavailable".into();
+    }
+    if value == 0.0 {
+        return "unpriced".into();
+    }
+    let unit = 1.0 / 10_f64.powi(precision as i32);
+    if value < unit {
+        // A threshold on the observed subtotal cannot bound missing steps.
+        let label = if partial { " recorded" } else { "" };
+        format!("<${unit:.precision$}{label}")
     } else {
-        "cost unavailable".into()
+        let marker = if partial { "≥" } else { "" };
+        format!("{marker}${value:.precision$}")
     }
 }
 
@@ -486,12 +500,11 @@ impl AppState {
         if self.usage.invalid_cost {
             return "cost unavailable".into();
         }
-        let amount = money(self.tokens.cost_usd, precision);
-        if self.usage.partial {
-            format!("≥{amount}")
-        } else {
-            amount
+        if self.tokens.steps == 0 && self.tokens.cost_usd == 0.0 {
+            // No steps yet is distinct from a step without a reported price.
+            return format!("${:.precision$}", 0.0);
         }
+        observed_cost(self.tokens.cost_usd, precision, self.usage.partial)
     }
 
     pub(super) fn usage_details(&self) -> String {
@@ -578,6 +591,25 @@ impl AppState {
             totals.output_tokens,
             self.total_cost(5)
         ));
+        // Count only accepted receipts, once when the user asks for details.
+        // The footer stays constant-time and replays already deduplicate by ID.
+        let unpriced = self
+            .usage
+            .reports
+            .values()
+            .filter(|report| report.cost == Some(0.0))
+            .count();
+        if unpriced != 0 {
+            let steps = if unpriced == 1 { "step" } else { "steps" };
+            let partial = if totals.cost_usd > 0.0 && !self.usage.invalid_cost {
+                " · partial cost"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "{unpriced} {steps} without a reported price{partial}"
+            ));
+        }
         lines.push(format!(
             "Recorded cache · {} read · {} written",
             totals.cache_read_tokens, totals.cache_write_tokens

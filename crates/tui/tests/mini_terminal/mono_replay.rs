@@ -1,5 +1,187 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mono_transcript_cursor_is_only_visible_during_live_deltas() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("reply.jsonl");
+    let reply = approval_cassette("read", serde_json::json!({}))
+        .lines()
+        .nth(1)
+        .unwrap()
+        .replace("All done", "LITERAL ▌ · │ café");
+    fs::write(&path, format!("{reply}\n")).unwrap();
+    let (arrived, ready) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    let server =
+        MockCassetteServer::start_with_frame_gates(path, vec![Some((3, (arrived, held)))]).await;
+    let mut term = Pty::launch_mode(root, server.base_url(), &["mini", "--mono"], None, None);
+    let mut screen = WorkbenchScreen::new();
+    screen.wait(&mut term, &["RECENT_REPLY"]);
+    term.send(b"Show me\r");
+    screen.check(&mut term, &["* LITERAL ▌ · │ café|"], &["café▌"]);
+    tokio::time::timeout(Duration::from_secs(12), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    release.send(()).unwrap();
+    screen.check(
+        &mut term,
+        &["* LITERAL ▌ · │ café", "* ready"],
+        &["café|", "café▌"],
+    );
+    term.shutdown();
+    assert_eq!(server.request_count(), 1);
+    assert!(!Pty::primary(&term.bytes).contains("LITERAL"));
+    server.shutdown().await;
+}
+
+#[test]
+fn mono_transcript_reasoning_and_summary_controls_never_replace_literal_data() {
+    use opencode_core::MessagePart;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut cmd, id) = Pty::session_fixture(
+        root,
+        "http://127.0.0.1:1",
+        &["mini", "--mono"],
+        None,
+        None,
+        None,
+        None,
+    );
+    let paths =
+        ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let now = opencode_core::now_millis();
+    let prefix = Message::text(id, Role::User, "summary fixture", now);
+    db.append_message(&prefix).unwrap();
+    let tail = "LITERAL ⟳ · text";
+    let summary = format!("{}{tail}", "context row\n".repeat(16));
+    db.append_message(&Message::new(
+        id,
+        Role::Assistant,
+        vec![MessagePart::compaction(summary, prefix.id)],
+        now + 1,
+    ))
+    .unwrap();
+    db.append_message(&Message::new(
+        id,
+        Role::Assistant,
+        vec![
+            MessagePart::reasoning("real ┄ │ thought", None),
+            MessagePart::text("AFTER_THOUGHT"),
+        ],
+        now + 2,
+    ))
+    .unwrap();
+    let before = db.load_messages(id).unwrap();
+    cmd.args(["-s", &id.to_string()]);
+    let mut term = Pty::attach_with_size(cmd, false, geometry(48, 120));
+    let mut screen = WorkbenchScreen {
+        parser: vt100::Parser::new(48u16.try_into().unwrap(), 120u16.try_into().unwrap(), 0),
+        parsed: 0,
+    };
+    screen.check(
+        &mut term,
+        &[
+            "= context compacted",
+            "~ 1 more summary lines - Ctrl+X C to expand",
+            "- thinking",
+            "| real ┄ │ thought",
+            "* AFTER_THOUGHT",
+        ],
+        &[tail],
+    );
+    term.send(b"\x18c");
+    screen.wait(&mut term, &[tail]);
+    term.send(b"\x18c");
+    screen.check(
+        &mut term,
+        &["= context compacted - summary folded - Ctrl+X C"],
+        &[tail],
+    );
+    term.send(b"\x1b[17~");
+    screen.check(
+        &mut term,
+        &["- thinking hidden - F6"],
+        &["real ┄ │ thought", tail],
+    );
+    term.shutdown();
+    assert_eq!(db.load_messages(id).unwrap(), before);
+    for hidden in [
+        tail,
+        "context compacted",
+        "real ┄ │ thought",
+        "AFTER_THOUGHT",
+    ] {
+        assert!(!Pty::primary(&term.bytes).contains(hidden));
+    }
+}
+
+#[test]
+fn mono_tool_replay_preserves_typed_and_recorded_unicode_and_full_and_no_color_controls() {
+    use opencode_core::MessagePart;
+    for (args, no_color, ascii) in [
+        (&["mini", "--mono"][..], None, true),
+        (&["tui", "--mono"], None, false),
+        (&["mini"], Some("1"), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut cmd, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", args, no_color, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let now = opencode_core::now_millis();
+        let saved = "PAYLOAD · ✓ … → café";
+        for (n, (role, part)) in [
+            (Role::User, MessagePart::text("check history")),
+            (
+                Role::Assistant,
+                MessagePart::tool_call(
+                    "mono",
+                    "bash",
+                    serde_json::json!({"command":"echo PRIVATE_COMMAND"}),
+                ),
+            ),
+            (
+                Role::Tool,
+                MessagePart::tool_result("mono", "bash", saved, false, false),
+            ),
+            (Role::Assistant, MessagePart::text("History ends here")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db.append_message(&Message::new(id, role, vec![part], now + n as i64))
+                .unwrap();
+        }
+        let before = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        let (folded, opened) = if ascii {
+            ("> + bash - ", "v + bash - ")
+        } else {
+            ("▸ ✓ bash · ", "▾ ✓ bash · ")
+        };
+        screen.check(
+            &mut term,
+            &[folded, "History ends here"],
+            &[saved, "PRIVATE_COMMAND"],
+        );
+        term.send(b"t");
+        screen.check(&mut term, &[opened, saved], &["PRIVATE_COMMAND"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        for hidden in [folded, opened, saved, "PRIVATE_COMMAND"] {
+            assert!(!Pty::primary(&term.bytes).contains(hidden));
+        }
+    }
+}
+
 #[test]
 fn mini_mono_preserves_unicode_content_and_keeps_private_controls_ascii_across_replay() {
     for (height, width) in [(16, 60), (30, 120)] {

@@ -2585,7 +2585,42 @@ impl Host {
             || (highlighted && !self.state.has_drag_highlight())
     }
 
+    fn inspect_sidebar(&mut self, control: super::sidebar::Control) {
+        use super::sidebar::{Action, Control};
+        if !self.status_review_owner(self.session_id)
+            || self
+                .turn_runner
+                .as_ref()
+                .is_some_and(|r| !self.same_tab_route(r))
+        {
+            self.state.sidebar.panel = None;
+            return;
+        }
+        let Control::Activate(action) = control else {
+            return;
+        };
+        self.state.suppress_repeat = true;
+        self.state.reset_interrupt();
+        self.state.sidebar.panel = None;
+        if matches!(self.state.overlay, Overlay::Overview(_)) {
+            self.state.close_overlay();
+        }
+        match action {
+            Action::FoldTasks | Action::FoldServers => self.state.fold_sidebar(action),
+            Action::Servers => self.open_status_view(self.session_id),
+            Action::Tasks => {
+                self.state.open_todos(false);
+                if !self.state.todos.is_empty() {
+                    let guard =
+                        excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok();
+                    self.state.recheck_todos(guard.as_ref());
+                }
+            }
+        }
+    }
+
     async fn handle_chat_event(&mut self, event: Event, windows: bool) -> bool {
+        let sidebar_press = self.state.sidebar_press(&event);
         let reflowed = self.review_screen.acknowledged(&event, &self.state);
         let same_tool = matches!(reflowed, Some(ReviewPage::Tool(..)));
         if self.state.user_shell != UserShell::Editing
@@ -2882,6 +2917,14 @@ impl Host {
             return changed;
         }
         let selected = self.state.selection.active();
+        if !selected && !clipboard {
+            if let Some(control) = self.state.sidebar_input(&event, sidebar_press) {
+                self.state.tab_pointer.clear();
+                self.state.scrollbar_input = None;
+                self.inspect_sidebar(control);
+                return true;
+            }
+        }
         if matches!(&self.state.overlay,Overlay::Settings(menu) if menu.shortcuts.is_some()) {
             self.state.selection.clear();
             if self.shortcut_input(
@@ -6533,6 +6576,33 @@ impl Host {
         self.state.apply_event_with(&event, || {
             excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
         });
+        // Bind only on the launch event. Redraws use the existing numeric
+        // watch and never consult the process registry or shell output.
+        if let AgentEvent::ToolCallProgress {
+            session_id,
+            call_id,
+            delta,
+        } = &event
+        {
+            if delta == "Running in foreground"
+                && self.session_id == *session_id
+                && self.active_job.is_some()
+                && self.subtask.is_none()
+                && self.turn_runner.as_ref().is_some_and(|runner| {
+                    !runner.is_cancelled()
+                        && runner.config().session_id == *session_id
+                        && runner.config().workspace_root == self.runtime.workspace_root
+                        && self.same_tab_route(runner)
+                })
+            {
+                self.state.bind_shell_activity(
+                    *session_id,
+                    call_id,
+                    &self.runtime.workspace_root,
+                    &self.runtime.foreground_shells,
+                );
+            }
+        }
         if let AgentEvent::PermissionRequested { request } = &event {
             if request.session_id == self.session_id
                 && self.active_job.is_some()

@@ -284,6 +284,56 @@ it('does not use a worker as a workspace authority', async () => {
   expect(open).not.toHaveBeenCalled();
 });
 
+it('distinguishes incomplete and very small charges and clears the notes on a complete refresh', async () => {
+  const tiny = { ...usage, cost_usd: 0.0000003 };
+  read.mockImplementationOnce((args: ReadArgs) => ({
+    ...report(args), usage: tiny, models: [{ name: 'Other models', tokens: 57, usage: tiny }],
+    coverage: { missing_steps: 2, unconfirmed_costs: 1, missing_tokens: 3, payload: 'private' },
+  }));
+  await mount();
+  await show();
+  const notes = get('[aria-label="Incomplete usage records"]');
+  expect(notes.textContent).toContain('2 replies with missing or conflicting usage records.');
+  expect(notes.textContent).toContain('1 request without a confirmed price.');
+  expect(notes.textContent).toContain('3 requests without token counts.');
+  expect(stats().textContent).toContain('Recorded tokens57');
+  expect(stats().textContent).toContain('Recorded cost<$0.00001');
+  expect(get('.workspace-stats tbody').textContent).toContain('<$0.00001');
+  expect(notes.textContent).not.toContain('private');
+  const complete = { ...usage, steps: 3 };
+  read.mockImplementationOnce((args: ReadArgs) => ({
+    ...report(args), usage: complete, models: [{ name: 'Other models', tokens: 57, usage: complete }],
+    coverage: { missing_steps: 0, unconfirmed_costs: 0, missing_tokens: 0 },
+  }));
+  await click(refresh());
+  expect(stats().textContent).toContain('Estimated cost$0.12345');
+  expect(stats().textContent).toContain('Total tokens57');
+  expect(stats().querySelector('[aria-label="Incomplete usage records"]')).toBeNull();
+  expect(stats().textContent).not.toContain('Some requests may have no recorded price');
+});
+
+it('never presents missing measurements as a free call or suppresses a reply with no step', async () => {
+  const none = { steps: 1, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0 };
+  read.mockImplementationOnce((args: ReadArgs) => ({
+    ...report(args), usage: none, tokens: 0, models: [{ name: 'Other models', tokens: 0, usage: none }],
+    coverage: { missing_steps: 2, unconfirmed_costs: 1, missing_tokens: 1 },
+  }));
+  await mount();
+  await show();
+  expect(stats().textContent).toContain('Recorded tokensUnreported');
+  expect(stats().textContent).toContain('Recorded costUnreported');
+  expect(get('.workspace-stats tbody').textContent).toContain('Other models1UnreportedUnreported');
+  expect(stats().textContent).not.toContain('$0.00');
+  read.mockImplementationOnce((args: ReadArgs) => ({
+    ...report(args), usage: { ...none, steps: 0 }, tokens: 0, models: [], sessions: 0, subagents: 0,
+    user_messages: 0, tools: [], tool_calls: 0, coverage: { missing_steps: 3, unconfirmed_costs: 0, missing_tokens: 0 },
+  }));
+  await click(refresh());
+  expect(stats().textContent).toContain('3 replies with missing or conflicting usage records.');
+  expect(stats().textContent).not.toContain('No recorded activity');
+  expect(stats().textContent).not.toContain('$0.00');
+});
+
 it('ignores out-of-order ranges and never reuses the result while refreshing', async () => {
   await mount();
   await show();

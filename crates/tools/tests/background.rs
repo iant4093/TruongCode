@@ -2886,6 +2886,85 @@ mod handoff {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn output_activity_is_scoped_to_one_launch_even_after_a_reused_call_id() {
+        let h = ShellHarness::new();
+        let ctx = h.ctx();
+        let host = ForegroundShells::default();
+        let root = h.temp.path();
+        let watch = |host: &ForegroundShells, ctx: &ToolContext| {
+            host.output_activity(
+                ctx.session_id,
+                ctx.message_id,
+                &ctx.call_id,
+                &ctx.workspace_root,
+            )
+        };
+        assert!(watch(&host, &ctx).is_none());
+        let mut previous: Option<opencode_tools::handoff::ForegroundOutput> = None;
+        for phase in ["finish", "handoff", "cancel"] {
+            let task = start(&host, &ctx, BashTool::new(), json!({"command": gated()})).await;
+            let current = watch(&host, &ctx).unwrap();
+            ready(&h).await;
+            timeout(GRACE, async {
+                while current.kibibytes(root).is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the foreground launch must produce an output indication");
+            assert_eq!(current.kibibytes(root), Some(0));
+            assert!(current.kibibytes(&root.join("other")).is_none());
+            assert!(watch(&ForegroundShells::default(), &ctx).is_none());
+            for field in 0..4 {
+                let mut other = ctx.clone();
+                match field {
+                    0 => other.session_id = Uuid::new_v4(),
+                    1 => other.message_id = Uuid::new_v4(),
+                    2 => other.call_id.push('x'),
+                    _ => other.workspace_root = root.join("other"),
+                }
+                assert!(watch(&host, &other).is_none());
+            }
+            if let Some(old) = &previous {
+                assert!(old != &current && old.kibibytes(root).is_none());
+            }
+            if phase == "handoff" {
+                assert_eq!(transfer(&host, &ctx).await, 1);
+                assert!(current.kibibytes(root).is_none());
+            } else if phase == "cancel" {
+                h.cancel.cancel();
+                assert!(current.kibibytes(root).is_none());
+            }
+            if phase != "cancel" {
+                std::fs::write(root.join("release"), []).unwrap();
+            }
+            let result = timeout(GRACE, task).await.unwrap().unwrap();
+            assert!(watch(&host, &ctx).is_none());
+            assert!(current.kibibytes(root).is_none());
+            if phase == "cancel" {
+                assert!(matches!(result, Err(ToolError::Cancelled)));
+            } else {
+                let output = result.unwrap();
+                if phase == "handoff" {
+                    let id = output.metadata["shell_id"].as_str().unwrap();
+                    let entry = BackgroundShells::global()
+                        .find(h.session, root, id)
+                        .unwrap();
+                    let done = timeout(GRACE, entry.wait_for_completion()).await.unwrap();
+                    assert_eq!(done.exit_code, Some(7));
+                } else {
+                    assert!(output.content.contains("late"));
+                }
+                std::fs::remove_file(root.join("release")).unwrap();
+                std::fs::remove_file(root.join("ready")).unwrap();
+            }
+            previous = Some(current);
+        }
+        assert_eq!(h.requester.recorded().len(), 3);
+        h.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn one_live_launch_scoped_to_runtime_message_session_and_call() {
         let h = ShellHarness::new();
         let ctx = h.ctx();

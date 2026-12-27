@@ -1874,6 +1874,14 @@ export interface WorkspaceToolOutcomes {
   unfinished: number;
 }
 
+/** The number of replies with no usable step and the number of measured
+ * requests with missing fields. A request can lack both price and tokens. */
+export interface WorkspaceUsageCoverage {
+  missing_steps: number;
+  unconfirmed_costs: number;
+  missing_tokens: number;
+}
+
 export interface WorkspaceStats {
   id: string;
   revision: number;
@@ -1890,6 +1898,8 @@ export interface WorkspaceStats {
   assistant_messages: number;
   tool_calls: number;
   usage: RecordedUsage;
+  /** Absent on older hosts. */
+  coverage?: WorkspaceUsageCoverage;
   tokens: number;
   unknown_cache: boolean;
   models: { name: string; tokens: number; usage: RecordedUsage }[];

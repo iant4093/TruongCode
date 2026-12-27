@@ -153,6 +153,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     // clock unless this draw actually paints a running tab.
     let prior_spinner = state.tabs.spinner.due.take();
     let prior_goal = state.goal_hint.take();
+    let mut prior_sidebar = state.sidebar.panel.take();
     state.tab_pointer.tooltip = None;
     if let Some(banner) = &mut state.failure {
         banner.painted = None;
@@ -474,6 +475,9 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
             if picker.workspace_press.is_some() {
                 state.await_picker_frame();
             }
+        }
+        if let (Some(panel), Some(previous)) = (&mut state.sidebar.panel, prior_sidebar.as_mut()) {
+            panel.redraw(previous);
         }
         if let Some(tools) = &mut state.tool_pointer {
             tools.keep_press(prior_tools);
@@ -801,6 +805,7 @@ fn draw_chat(
         state.suppress_repeat = true;
     }
     let (viewport, modals) = draw_frame(frame, state, true);
+    state.sidebar.panel = modals.sidebar;
     if let Overlay::Overview(menu) = &mut state.overlay {
         menu.layout(modals.overview);
     }
@@ -1002,6 +1007,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    sidebar: Option<Box<super::sidebar::Panel>>,
     overview: (usize, usize),
     failure: Option<failure::Target>,
     media: Option<super::media::PanelFrame>,
@@ -1057,6 +1063,7 @@ fn draw_frame(
             None,
             ModalLayout {
                 overview: (0, 0),
+                sidebar: None,
                 failure: None,
                 media: None,
                 pip: None,
@@ -1142,7 +1149,7 @@ fn draw_frame(
         footer_height,
     );
 
-    let mut transcript_area = sidebar::draw(frame, transcript_area, state, &theme);
+    let (mut transcript_area, sidebar) = sidebar::draw(frame, transcript_area, state, &theme);
     let mut animated_tabs = false;
     let tabs = if tab_width > 0 {
         let column = Rect {
@@ -1238,6 +1245,7 @@ fn draw_frame(
         render_completion_popups(frame, area, composer_area, state, &theme);
     let mut modals = render_modal_overlays(frame, area, state, &theme, width, dock);
     modals.pip = pip;
+    modals.sidebar = sidebar;
     modals.steer_visible = state.restored_review().is_some()
         && !super::find::active(state)
         && composer_area.height >= if compact_prompt(state) { 1 } else { 3 }
@@ -2173,7 +2181,11 @@ fn assistant_body(
         if body.last().is_some_and(|line| line.width() >= width) {
             body.push(Line::default());
         }
-        append_cursor(&mut body, theme.accent);
+        append_cursor(
+            &mut body,
+            theme.accent,
+            compact_prompts::Chrome::mini(state),
+        );
     }
     body
 }
@@ -2187,10 +2199,11 @@ fn reasoning_body(
     theme: &Theme,
     streaming: bool,
 ) -> Vec<Line<'static>> {
+    let chrome = compact_prompts::Chrome::mini(state);
     let rail = match width {
         0..=2 => "",
-        3 => "│",
-        _ => "│ ",
+        3 => chrome.choose("│", "|"),
+        _ => chrome.choose("│ ", "| "),
     };
     let gutter = Span::styled(rail, theme.muted_style());
     let available = width.saturating_sub(gutter.width()).max(1);
@@ -2213,7 +2226,7 @@ fn reasoning_body(
         .add_modifier(Modifier::ITALIC);
     for line in &mut body {
         if available == 1 && line.width() > available {
-            *line = Line::from("…");
+            *line = Line::from(chrome.choose("…", "~"));
         }
         for span in &mut line.spans {
             span.style = span.style.patch(style);
@@ -2223,7 +2236,7 @@ fn reasoning_body(
         if body.last().is_some_and(|line| line.width() >= available) {
             body.push(Line::default());
         }
-        append_cursor(&mut body, theme.reasoning);
+        append_cursor(&mut body, theme.reasoning, chrome);
     }
     if !rail.is_empty() {
         for line in &mut body {
@@ -2417,10 +2430,17 @@ fn transcript_layout(
                     group.end,
                 )
             });
-            let mark = if opened { "▾" } else { "▸" };
+            let ascii = state.ascii_mini();
+            let mark = tool_caret(ascii, opened);
             let summary = format!("  {mark} {title} · {}", group.summary);
+            // The activity summary consists only of generated counts.
+            let summary = if ascii {
+                summary.replace(" · ", " - ")
+            } else {
+                summary
+            };
             out.push(Line::styled(
-                truncate_display(&summary, width),
+                clip_tool_label(&summary, width, ascii),
                 theme.muted_style(),
             ));
             if group.cards > 0 && !state.view.hide_tool_details {
@@ -2570,16 +2590,22 @@ fn transcript_layout(
                 out.extend(assistant_body(state, entry_index, text, width, theme));
             }
             TranscriptEntry::Reasoning { .. } if state.view.hide_thinking => {
-                out.push(Line::styled("┄ thinking hidden · F6", theme.muted_style()));
+                out.push(Line::styled(
+                    chrome.choose("┄ thinking hidden · F6", "- thinking hidden - F6"),
+                    theme.muted_style(),
+                ));
             }
             TranscriptEntry::Reasoning { .. } if !state.view.thought_visible() => {
-                out.push(Line::styled("┄ thinking…", theme.muted_style()));
+                out.push(Line::styled(
+                    chrome.choose("┄ thinking…", "- thinking~"),
+                    theme.muted_style(),
+                ));
             }
             TranscriptEntry::Reasoning { message_id, text } => {
                 let streaming =
                     state.busy && is_last && state.stream_reasoning == Some(*message_id);
                 out.push(Line::from(Span::styled(
-                    "┄ thinking",
+                    chrome.choose("┄ thinking", "- thinking"),
                     Style::new()
                         .fg(theme.reasoning)
                         .add_modifier(Modifier::ITALIC),
@@ -2607,10 +2633,14 @@ fn transcript_layout(
                         theme,
                     );
                     if joined {
-                        const THOUGHT: &str = " · 1 thought";
+                        let thought = if state.ascii_mini() {
+                            " - 1 thought"
+                        } else {
+                            " · 1 thought"
+                        };
                         if let Some(line) = out.get_mut(start) {
-                            if line.width() + Span::raw(THOUGHT).width() <= width {
-                                line.spans.push(Span::styled(THOUGHT, theme.muted_style()));
+                            if line.width() + Span::raw(thought).width() <= width {
+                                line.spans.push(Span::styled(thought, theme.muted_style()));
                             }
                         }
                     }
@@ -2634,13 +2664,17 @@ fn transcript_layout(
                 }
             }
             TranscriptEntry::Notice { kind, text } => {
-                render_notice(&mut out, *kind, text, width, theme);
+                render_notice(&mut out, *kind, text, width, theme, chrome);
             }
             TranscriptEntry::Compaction { summary } => {
                 let line = out.len();
-                let title = Span::raw("⟳ context compacted").width();
+                let title =
+                    Span::raw(chrome.choose("⟳ context compacted", "= context compacted")).width();
                 if state.summary_folded(entry_index) {
-                    let label = "⟳ context compacted · summary folded · Ctrl+X C";
+                    let label = chrome.choose(
+                        "⟳ context compacted · summary folded · Ctrl+X C",
+                        "= context compacted - summary folded - Ctrl+X C",
+                    );
                     let full = Span::raw(label).width();
                     outputs.summaries.push(SummaryControl {
                         entry: entry_index,
@@ -2656,7 +2690,7 @@ fn transcript_layout(
                 }
                 out.push(Line::from(vec![
                     Span::styled(
-                        "⟳ ",
+                        chrome.choose("⟳ ", "= "),
                         Style::new()
                             .fg(theme.secondary)
                             .add_modifier(Modifier::BOLD),
@@ -2685,7 +2719,11 @@ fn transcript_layout(
                 if clipped {
                     let hidden = body.len() - MAX_COMPACTION_LINES;
                     body.truncate(MAX_COMPACTION_LINES);
-                    let prefix = format!("  … {hidden} more summary lines · ");
+                    let prefix = if chrome.compact() {
+                        format!("  ~ {hidden} more summary lines - ")
+                    } else {
+                        format!("  … {hidden} more summary lines · ")
+                    };
                     let action = "Ctrl+X C to expand";
                     outputs.summaries.push(SummaryControl {
                         entry: entry_index,
@@ -2712,8 +2750,11 @@ fn transcript_layout(
     (out, card_ranges)
 }
 
-fn append_cursor(lines: &mut Vec<Line<'static>>, color: Color) {
-    let cursor = Span::styled("▌", Style::new().fg(color).add_modifier(Modifier::BOLD));
+fn append_cursor(lines: &mut Vec<Line<'static>>, color: Color, chrome: compact_prompts::Chrome) {
+    let cursor = Span::styled(
+        chrome.choose("▌", "|"),
+        Style::new().fg(color).add_modifier(Modifier::BOLD),
+    );
     if let Some(last) = lines.last_mut() {
         last.spans.push(cursor);
     } else {
@@ -2727,16 +2768,17 @@ fn render_notice(
     text: &str,
     width: usize,
     theme: &Theme,
+    chrome: compact_prompts::Chrome,
 ) {
     let (glyph, color) = match kind {
-        NoticeKind::Info => ("·", theme.secondary),
-        NoticeKind::Success => ("✓", theme.success),
+        NoticeKind::Info => (chrome.choose("·", "."), theme.secondary),
+        NoticeKind::Success => (chrome.choose("✓", "+"), theme.success),
         NoticeKind::Warning => ("!", theme.warning),
-        NoticeKind::Error => ("✗", theme.error),
+        NoticeKind::Error => (chrome.choose("✗", "x"), theme.error),
     };
     let style = Style::new().fg(color);
     if let Some((heading, output)) = text.split_once('\n') {
-        render_notice(out, kind, heading, width, theme);
+        render_notice(out, kind, heading, width, theme, chrome);
         for row in output.lines() {
             out.extend(markdown::wrap_line(
                 Line::from(Span::styled(format!("  {row}"), theme.base())),
@@ -2775,6 +2817,25 @@ fn tool_heading(name: &str) -> &str {
     }
 }
 
+fn tool_caret(ascii: bool, expanded: bool) -> &'static str {
+    match (ascii, expanded) {
+        (true, true) => "v",
+        (true, false) => ">",
+        (false, true) => "▾",
+        (false, false) => "▸",
+    }
+}
+
+fn clip_tool_label(text: &str, width: usize, ascii: bool) -> String {
+    let mut clipped = truncate_display(text, width);
+    // Change only the one-cell truncation mark added by truncate_display.
+    if ascii && clipped != text && clipped.ends_with('…') {
+        clipped.pop();
+        clipped.push('~');
+    }
+    clipped
+}
+
 fn render_tool_card(
     out: &mut Vec<Line<'static>>,
     card: &ToolCard,
@@ -2786,6 +2847,9 @@ fn render_tool_card(
 ) -> Option<OutputHint> {
     let now = Instant::now();
     let worker = state.active_worker_at(entry);
+    let ascii = state.ascii_mini();
+    let separator = if ascii { " - " } else { " · " };
+    let more = if ascii { "~" } else { "…" };
     let (glyph, glyph_style) = match card.status {
         ToolStatus::Running => (
             activity_glyph(state).to_owned(),
@@ -2793,7 +2857,7 @@ fn render_tool_card(
         ),
         ToolStatus::Unknown => ("?".to_owned(), theme.muted_style()),
         ToolStatus::Cancelled => (
-            "⊘".to_owned(),
+            if ascii { "!" } else { "⊘" }.to_owned(),
             Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
         ),
         ToolStatus::Completed if worker => (
@@ -2801,20 +2865,22 @@ fn render_tool_card(
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         ),
         ToolStatus::Completed => (
-            "✓".to_owned(),
+            if ascii { "+" } else { "✓" }.to_owned(),
             Style::new().fg(theme.success).add_modifier(Modifier::BOLD),
         ),
         ToolStatus::Error => (
-            "✗".to_owned(),
+            if ascii { "x" } else { "✗" }.to_owned(),
             Style::new().fg(theme.error).add_modifier(Modifier::BOLD),
         ),
     };
     let caret = if state.view.hide_tool_details {
-        "·"
-    } else if card.expanded {
-        "▾"
+        if ascii {
+            "."
+        } else {
+            "·"
+        }
     } else {
-        "▸"
+        tool_caret(ascii, card.expanded)
     };
     let mut spans: Vec<Span<'static>> = vec![
         Span::styled(
@@ -2831,8 +2897,8 @@ fn render_tool_card(
         ToolStatus::Running => match card.elapsed_ms(now) {
             Some(ms) => {
                 let mut label = format!(" · running {:.1}s", ms as f64 / 1000.0);
-                if let Some(reading) = state.mcp_reading(entry) {
-                    let sample = format!(" · MCP {reading}");
+                if let Some(reading) = state.progress_reading(entry) {
+                    let sample = format!(" · {reading}");
                     if heading == card.name
                         && prefix
                             + heading.len().max(4)
@@ -2898,9 +2964,16 @@ fn render_tool_card(
             None => " · failed".to_owned(),
         },
     };
+    // This span contains only generated statuses, elapsed time and checked
+    // numeric readings. Never transform arguments, paths or tool output.
+    let status_text = if ascii {
+        status_text.replace(" · ", separator)
+    } else {
+        status_text
+    };
     let fixed = prefix + Span::raw(status_text.as_str()).width();
     spans.push(Span::styled(
-        truncate_display(heading, width.saturating_sub(fixed).max(4)),
+        clip_tool_label(heading, width.saturating_sub(fixed).max(4), ascii),
         Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
     ));
     if !state.view.hide_tool_details && !worker && !card.argument_label.is_empty() {
@@ -2918,7 +2991,7 @@ fn render_tool_card(
                     }
                     clipped.push_str(cluster.symbol);
                 }
-                clipped.push('…');
+                clipped.push_str(more);
                 target = Span::raw(clipped);
             }
             spans.push(Span::styled(
@@ -2936,17 +3009,29 @@ fn render_tool_card(
         }),
     ));
     if state.view.hide_tool_details {
-        spans.push(Span::styled(" · details hidden · F7", theme.muted_style()));
+        spans.push(Span::styled(
+            format!("{separator}details hidden{separator}F7"),
+            theme.muted_style(),
+        ));
     }
     if let Some((paths, count)) = card.patch_labels(state, entry) {
         let remaining = width.saturating_sub(spans.iter().map(Span::width).sum::<usize>());
         // A clipped path could look like another file. Prefer an accurate
         // count on narrow layouts, keeping the status and payload size.
-        if let Some(label) = [paths, count]
-            .into_iter()
-            .find(|s| !s.is_empty() && Span::raw(*s).width() <= remaining)
-        {
-            spans.push(Span::styled(label.to_owned(), theme.muted_style()));
+        let separator_width = Span::raw(separator).width();
+        let label_width = |label: &str| separator_width + Span::raw(label).width();
+        if !paths.is_empty() && paths.iter().map(|s| label_width(s)).sum::<usize>() <= remaining {
+            for path in paths {
+                spans.push(Span::styled(
+                    format!("{separator}{path}"),
+                    theme.muted_style(),
+                ));
+            }
+        } else if label_width(count) <= remaining {
+            spans.push(Span::styled(
+                format!("{separator}{count}"),
+                theme.muted_style(),
+            ));
         }
     }
     let mut header = Line::from(spans);
@@ -2966,9 +3051,10 @@ fn render_tool_card(
     }
     if card.status == ToolStatus::Unknown {
         out.push(Line::styled(
-            truncate_display(
+            clip_tool_label(
                 "    No result is available. Check the current state before retrying.",
                 width,
+                ascii,
             ),
             theme.muted_style(),
         ));
@@ -2987,12 +3073,13 @@ fn render_tool_card(
     let errors = state.current_file_errors(entry, card);
     if !errors.is_empty() {
         out.push(Line::styled(
-            truncate_display(
+            clip_tool_label(
                 &format!(
-                    "    Current file errors · {}",
+                    "    Current file errors{separator}{}",
                     state.short_hint("diagnostics.list", "Ctrl+X L", "/problems")
                 ),
                 width,
+                ascii,
             ),
             theme.muted_style(),
         ));
@@ -3002,7 +3089,7 @@ fn render_tool_card(
                 issue.line, issue.column, issue.message
             );
             out.push(Line::styled(
-                truncate_display(&row, width),
+                clip_tool_label(&row, width, ascii),
                 Style::new().fg(theme.error),
             ));
         }
@@ -3010,12 +3097,22 @@ fn render_tool_card(
     if card.status == ToolStatus::Running {
         if card.progress.is_empty() {
             out.push(Line::from(Span::styled(
-                "    running…",
+                format!("    running{more}"),
                 Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
             )));
         } else {
+            let plain;
+            let progress = if ascii && card.has_mcp_readings(state) {
+                plain = card
+                    .progress
+                    .replace(" · ", separator)
+                    .replace(" → ", " > ");
+                &plain
+            } else {
+                &card.progress
+            };
             out.extend(render_text_block(
-                &card.progress,
+                progress,
                 width,
                 Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
                 &[Span::raw("    ")],
@@ -3063,9 +3160,9 @@ fn render_tool_card(
                 {
                     let shortcut = format!("{} inspect", state.short_hint("", "Ctrl+X O", "Click"));
                     let prefix = if width < 65 {
-                        "  … ".into()
+                        format!("  {more} ")
                     } else {
-                        format!("    … {hidden} more output lines (view capped) · ")
+                        format!("    {more} {hidden} more output lines (view capped){separator}")
                     };
                     inspect = Some(OutputHint {
                         line: out.len() + lines.len(),
@@ -3073,12 +3170,12 @@ fn render_tool_card(
                         width: Span::raw(shortcut.as_str()).width(),
                     });
                     if width < 65 {
-                        format!("{prefix}{shortcut} · {hidden} more output lines")
+                        format!("{prefix}{shortcut}{separator}{hidden} more output lines")
                     } else {
                         format!("{prefix}{shortcut}")
                     }
                 } else {
-                    format!("    … {hidden} more output lines (view capped)")
+                    format!("    {more} {hidden} more output lines (view capped)")
                 },
                 Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
             )));
@@ -3092,7 +3189,7 @@ fn render_tool_card(
     }
     if card.truncated {
         out.push(Line::from(Span::styled(
-            "    … output truncated by the runtime",
+            format!("    {more} output truncated by the runtime"),
             Style::new()
                 .fg(theme.warning)
                 .add_modifier(Modifier::ITALIC),
@@ -5468,6 +5565,7 @@ fn render_modal_overlays(
     let question = render_question_modal(frame, area, state, theme, &mut question_pointer);
     ModalLayout {
         failure: None,
+        sidebar: None,
         overview,
         media,
         pip: None,

@@ -579,6 +579,7 @@ struct LiveProgress {
     rounds: u8,
     reports: u8,
     reading: Option<Box<str>>,
+    shell: Option<opencode_tools::handoff::ForegroundOutput>,
 }
 
 impl LiveProgress {
@@ -825,7 +826,7 @@ fn argument_label<'a>(
 }
 
 impl ToolCard {
-    pub(super) fn patch_labels(&self, state: &AppState, entry: usize) -> Option<(&str, &str)> {
+    pub(super) fn patch_labels(&self, state: &AppState, entry: usize) -> Option<(&[String], &str)> {
         let heading = self.patch_heading.as_deref()?;
         if state.quiet_mini()
             || state.view.hide_tool_details
@@ -842,6 +843,20 @@ impl ToolCard {
             return None;
         }
         Some((&heading.paths, &heading.count))
+    }
+
+    // A sample remains valid only if every preceding append was accepted
+    // by LiveProgress. Free-form tool progress is always kept verbatim.
+    pub(super) fn has_mcp_readings(&self, state: &AppState) -> bool {
+        self.status == ToolStatus::Running
+            && self.started_at.is_some()
+            && state.busy
+            && !state.cancelling
+            && self.live_progress.as_ref().is_some_and(|live| {
+                state.session_id == Some(live.session)
+                    && self.message_id == Some(live.message)
+                    && live.reading.is_some()
+            })
     }
 
     /// Build a standalone card from caller-provided metadata. Event and
@@ -2694,6 +2709,7 @@ pub struct AppState {
     pub todos: Vec<TodoItem>,
     pub(super) todo_scope: Option<super::todos::Scope>,
     pub(super) mcp_overview: Option<super::sidebar::McpOverview>,
+    pub(super) sidebar: super::sidebar::Sidebar,
     /// Recent diagnostic counts by normalized workspace-relative path.
     pub diagnostics: BTreeMap<String, usize>,
     pub(super) problems: super::diagnostics::Problems,
@@ -3009,6 +3025,7 @@ impl AppState {
             todos: Vec::new(),
             todo_scope: None,
             mcp_overview: None,
+            sidebar: Default::default(),
             diagnostics: BTreeMap::new(),
             problems: Default::default(),
             composer: Composer::default(),
@@ -3998,6 +4015,7 @@ impl AppState {
                         rounds: 0,
                         reports: 0,
                         reading: None,
+                        shell: None,
                     }));
                 }
                 self.first_live_tool.get_or_insert(self.transcript.len());
@@ -4018,6 +4036,7 @@ impl AppState {
                 if progress.session != *session_id || card.message_id != Some(progress.message) {
                     return;
                 }
+                progress.shell = None;
                 // MCP tool names always have two non-empty components
                 // joined by an underscore. Do not label a shell as MCP.
                 if active
@@ -4613,7 +4632,39 @@ impl AppState {
             })
     }
 
-    pub(super) fn mcp_reading(&self, entry: usize) -> Option<&str> {
+    pub(super) fn bind_shell_activity(
+        &mut self,
+        session: Uuid,
+        call_id: &str,
+        workspace: &std::path::Path,
+        launches: &opencode_tools::handoff::ForegroundShells,
+    ) {
+        if self.session_id != Some(session)
+            || self.worker_parent.is_some()
+            || self.workspace_root != workspace
+            || !self.busy
+            || self.cancelling
+            || call_id.len() > opencode_core::agent::MAX_TOOL_IDENTITY_BYTES
+        {
+            return;
+        }
+        let Some(card) = self.live_progress_card_mut(call_id) else {
+            return;
+        };
+        let Some(progress) = card.live_progress.as_mut() else {
+            return;
+        };
+        if card.name == "bash"
+            && card.progress == "Running in foreground"
+            && progress.session == session
+            && card.message_id == Some(progress.message)
+        {
+            progress.shell =
+                launches.output_activity(session, progress.message, call_id, workspace);
+        }
+    }
+
+    pub(super) fn progress_reading(&self, entry: usize) -> Option<String> {
         if !self.busy
             || self.cancelling
             || self.view.hide_tool_details
@@ -4634,7 +4685,21 @@ impl AppState {
         {
             return None;
         }
-        progress.reading.as_deref()
+        if card.name == "bash"
+            && self.worker_parent.is_none()
+            && card.progress == "Running in foreground"
+        {
+            return Some(
+                match progress.shell.as_ref()?.kibibytes(&self.workspace_root)? {
+                    0 => "output <1 KiB".to_owned(),
+                    total => format!("output {total} KiB"),
+                },
+            );
+        }
+        progress
+            .reading
+            .as_ref()
+            .map(|value| format!("MCP {value}"))
     }
 
     fn tool_card_mut(&mut self, call_id: &str) -> Option<&mut ToolCard> {

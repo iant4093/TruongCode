@@ -1298,6 +1298,291 @@ async fn collapsed_mcp_progress_follows_its_own_live_tab_until_interruption() {
     endpoint.shutdown();
 }
 
+#[tokio::test]
+async fn shell_progress_requires_one_live_visible_launch_and_respects_review_settings() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config("[permissions]\nshell = \"allow\"\n");
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    host.rename_session(session, "named".into());
+    #[cfg(windows)]
+    let command = r#"powershell.exe -NoProfile -NonInteractive -Command "Write-Output PRIVATE_SAMPLE; Start-Sleep -Seconds 30""#;
+    #[cfg(not(windows))]
+    let command = "printf PRIVATE_SAMPLE; sleep 30";
+    provider.queue(tool_use_sse(
+        "measure",
+        "bash",
+        &json!({"command":command,"timeout_ms":45000,"yield_ms":30000}),
+    ));
+    submit_draft(&mut host, "measure").await;
+    let label = "output <1 KiB";
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while host.state.foreground_shells().next().is_none() {
+            let event = host.events.recv().await.unwrap();
+            host.handle_agent_event(event);
+        }
+        while !progress_header(&host.state, 90).contains(label) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("yielded foreground output did not reach the private row");
+    let state = &mut host.state;
+    let full = progress_header(state, 90);
+    assert!(
+        full.contains("bash · running") && !full.contains("PRIVATE_SAMPLE"),
+        "{full}"
+    );
+    let narrow = progress_header(state, 33);
+    assert!(
+        narrow.contains("running") && !narrow.contains("output"),
+        "{narrow}"
+    );
+    state.view.hide_tool_details = true;
+    assert!(!progress_header(state, 90).contains(label));
+    state.view.hide_tool_details = false;
+    state.mini_replay = Some(20);
+    assert!(progress_header(state, 90).contains(label));
+    state.mini_quiet = true;
+    assert!(!progress_header(state, 90).contains(label));
+    state.mini_quiet = false;
+    state.mini_replay = None;
+    state.toggle_latest_tool();
+    let details = progress_header(state, 90);
+    assert!(
+        details.contains("Running in foreground")
+            && !details.contains(label)
+            && !details.contains("PRIVATE_SAMPLE")
+    );
+    state.toggle_latest_tool();
+    state.cancelling = true;
+    assert!(!progress_header(state, 90).contains(label));
+    state.cancelling = false;
+    state.worker_parent = Some(Uuid::new_v4());
+    assert!(!progress_header(state, 90).contains(label));
+    state.worker_parent = None;
+    let root = state.workspace_root.clone();
+    state.workspace_root = root.join("other");
+    assert!(!progress_header(state, 90).contains(label));
+    state.workspace_root = root;
+    state.session_id = Some(Uuid::new_v4());
+    assert!(!progress_header(state, 90).contains(label));
+    state.session_id = Some(session);
+    assert!(progress_header(state, 90).contains(label));
+
+    let row = host
+        .runtime
+        .repository
+        .get_session(session)
+        .unwrap()
+        .unwrap();
+    host.change_live_tab(None).unwrap();
+    assert!(!progress_header(&host.state, 90).contains(label));
+    host.change_live_tab(Some(&row)).unwrap();
+    assert!(progress_header(&host.state, 90).contains(label));
+    host.cancel_turn();
+    assert!(!progress_header(&host.state, 90).contains(label));
+    let result = next_turn(&mut host).await;
+    assert_eq!(result.reason, TurnStopReason::Cancelled);
+    assert!(!progress_header(&host.state, 90).contains(label));
+    assert_eq!(provider.turn_requests().len(), 1);
+    host.runtime.shutdown_background_shells().await;
+    provider.shutdown();
+}
+
+#[test]
+fn shell_progress_cannot_be_created_by_append_text_or_a_forged_launch() {
+    let (mut state, session, _) = progress_call("bash");
+    update_progress(&mut state, session, "Running in foreground");
+    state.bind_shell_activity(
+        session,
+        "measure",
+        std::path::Path::new("."),
+        &opencode_tools::handoff::ForegroundShells::default(),
+    );
+    assert!(!progress_header(&state, 90).contains("KiB"));
+    update_progress(&mut state, session, " · output 22 KiB\nPRIVATE_SAMPLE");
+    let row = progress_header(&state, 90);
+    assert!(
+        row.contains("bash · running") && !row.contains("KiB") && !row.contains("PRIVATE_SAMPLE")
+    );
+}
+
+#[test]
+fn mono_tool_controls_preserve_all_statuses_widths_and_unicode_payloads() {
+    use crate::tui::{
+        state::{ToolCard, ToolStatus},
+        theme::ColorMode,
+    };
+    let mut state = AppState::new(".");
+    state.mini_replay = Some(30);
+    state.colors.choice = Some(ColorMode::Never);
+    for (status, code, expected) in [
+        (ToolStatus::Completed, Some(0), "> + bash - exit 0"),
+        (ToolStatus::Error, Some(7), "> x bash - failed - exit 7"),
+        (ToolStatus::Error, None, "> x bash - failed"),
+        (ToolStatus::Cancelled, None, "> ! bash - cancelled"),
+        (ToolStatus::Unknown, None, "> ? bash - Outcome unknown"),
+    ] {
+        let mut card = ToolCard::new("one", "bash", json!({"command":"NEVER_PRINT"}));
+        card.status = status;
+        card.exit_code = code;
+        state.transcript = vec![TranscriptEntry::Tool(Box::new(card))];
+        let row = progress_header(&state, 90);
+        assert!(
+            row.is_ascii() && row.contains(expected) && !row.contains("NEVER_PRINT"),
+            "{row}"
+        );
+    }
+    let data = "text … · ✓ ✗ ⊘ ▾ ▸ 界";
+    let path = "src/café · ✓ ….rs";
+    let mut card = ToolCard::new("one", "read", json!({"path":path}));
+    card.status = ToolStatus::Completed;
+    card.expanded = true;
+    card.truncated = true;
+    card.output = data.to_owned();
+    state.transcript = vec![TranscriptEntry::Tool(Box::new(card))];
+    let text = progress_header(&state, 90);
+    assert!(
+        text.contains(&format!("v + read {path}"))
+            && text.contains(data)
+            && text.contains("~ output truncated"),
+        "{text}"
+    );
+    state.view.hide_tool_details = true;
+    let hidden = progress_header(&state, 90);
+    assert!(
+        hidden.is_ascii()
+            && hidden.contains(". + read - details hidden - F7")
+            && !hidden.contains(path),
+        "{hidden}"
+    );
+    state.view.hide_tool_details = false;
+    state.toggle_latest_tool();
+    let clipped = progress_header(&state, 17);
+    assert!(clipped.contains("src/c~"), "{clipped}");
+    let mut card = ToolCard::new("long", "really_long_name", json!({}));
+    card.status = ToolStatus::Completed;
+    state.transcript = vec![TranscriptEntry::Tool(Box::new(card))];
+    for width in 10..40 {
+        let plain = progress_header(&state, width);
+        state.colors.choice = Some(ColorMode::Always);
+        let regular = progress_header(&state, width);
+        state.colors.choice = Some(ColorMode::Never);
+        let cells = |s: &str| ratatui::text::Line::raw(s).width();
+        assert_eq!(cells(&plain), cells(&regular));
+        assert!(plain.is_ascii() && plain.contains("> +") && regular.contains("▸ ✓"));
+        assert!(cells(&plain) <= width);
+    }
+    state.mini_replay = None;
+    assert!(progress_header(&state, 90).contains("▸ ✓"));
+}
+
+#[test]
+fn mono_tool_progress_and_compact_rows_use_ascii_without_touching_tool_data() {
+    use crate::tui::{display::Setting, theme::ColorMode};
+    let (mut state, session, _) = progress_call("fixture_scan");
+    state.mini_replay = Some(30);
+    state.colors.choice = Some(ColorMode::Never);
+    update_progress(&mut state, session, "MCP progress · 5%");
+    update_progress(&mut state, session, " → 25%");
+    let meter = progress_header(&state, 90);
+    assert!(
+        meter.is_ascii()
+            && meter.contains("fixture_scan - running")
+            && meter.contains("s - MCP 25%"),
+        "{meter}"
+    );
+    state.toggle_latest_tool();
+    let expanded = progress_header(&state, 90);
+    assert!(
+        expanded.is_ascii() && expanded.contains("MCP progress - 5% > 25%"),
+        "{expanded}"
+    );
+    assert_eq!(
+        state.tool_card(0).unwrap().progress,
+        "MCP progress · 5% → 25%"
+    );
+    update_progress(&mut state, session, " arbitrary · → payload");
+    assert!(progress_header(&state, 90).contains("arbitrary · → payload"));
+    let (mut state, _, owner) = progress_call("bash");
+    state.change_view(Setting::Verbosity, true);
+    state.mini_replay = Some(30);
+    state.colors.choice = Some(ColorMode::Never);
+    state.transcript.insert(
+        0,
+        TranscriptEntry::Reasoning {
+            message_id: owner,
+            text: "PRIVATE".into(),
+        },
+    );
+    let compact = progress_header(&state, 90);
+    assert!(
+        compact.is_ascii()
+            && compact.contains(" - 1 thought")
+            && compact.contains("bash - running")
+            && !compact.contains("PRIVATE"),
+        "{compact}"
+    );
+}
+
+#[tokio::test]
+async fn mono_tool_patch_separators_never_rewrite_literal_filenames_or_partial_paths() {
+    use crate::tui::theme::ColorMode;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.mini_replay = Some(20);
+    let session_id = host.session_id;
+    let message_id = Uuid::new_v4();
+    let path = "src/café · added b.rs";
+    let patch = format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-private\n+updated\n--- /dev/null\n+++ b/other.txt\n");
+    host.handle_agent_event(AgentEvent::ToolCallStarted {
+        session_id,
+        message_id,
+        call_id: "patch".into(),
+        name: "apply_patch".into(),
+        arguments: json!({"patch":patch}),
+    });
+    host.handle_agent_event(AgentEvent::ToolCallCompleted {
+        session_id,
+        message_id,
+        call_id: "patch".into(),
+        name: "apply_patch".into(),
+        output: "PRIVATE_RESULT".into(),
+        is_error: false,
+        cancelled: false,
+        exit_code: None,
+        truncated: false,
+        diff: Some(patch),
+        images: vec![],
+    });
+    host.state.toggle_latest_tool();
+    host.state.colors.choice = Some(ColorMode::Never);
+    let wide = progress_header(&host.state, 132);
+    assert!(
+        wide.contains(&format!(" - updated {path} - added other.txt"))
+            && !wide.contains("PRIVATE_RESULT"),
+        "{wide}"
+    );
+    let small = progress_header(&host.state, 44);
+    assert!(
+        small.is_ascii() && small.contains(" - 2 files") && !small.contains("src/"),
+        "{small}"
+    );
+    host.state.colors.choice = Some(ColorMode::Always);
+    let ordinary = progress_header(&host.state, 132);
+    assert!(
+        ordinary.contains(&format!(" · updated {path} · added other.txt")),
+        "{ordinary}"
+    );
+    host.state.paired_outputs.clear();
+    assert!(!progress_header(&host.state, 132).contains(path));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[test]
 fn tool_headings_keep_registered_names_but_never_copy_untrusted_controls_or_long_inputs() {
     use crate::tui::{
@@ -1387,6 +1672,55 @@ mod pointer {
 
     fn expanded(host: &Host, ordinal: usize) -> bool {
         host.state.tool_card(ordinal).unwrap().expanded
+    }
+
+    #[tokio::test]
+    async fn mono_tool_pointer_keeps_generated_arrows_and_inspect_at_the_same_cells() {
+        use crate::tui::{display::Setting, theme::ColorMode};
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = Some(30);
+        append(&host, "one", lines(), false);
+        grouped(&host, "read", "file.rs");
+        host.load_session(host.session_id).await;
+        let size = (110, 68);
+        host.state.colors.choice = Some(ColorMode::Always);
+        let normal = paint(&mut host, size, "▸ ✓ bash");
+        assert_eq!(normal.len(), 1);
+        host.state.colors.choice = Some(ColorMode::Never);
+        assert_eq!(paint(&mut host, size, "> + bash"), normal);
+        let arrow = normal[0];
+        click(&mut host, (arrow.0 + 1, arrow.1)).await;
+        assert!(!expanded(&host, 0));
+        click(&mut host, arrow).await;
+        assert!(expanded(&host, 0));
+        assert_eq!(paint(&mut host, size, "v + bash"), normal);
+        let action = paint(&mut host, size, "Ctrl+X O inspect");
+        assert_eq!(action.len(), 1);
+        assert_eq!(paint(&mut host, size, "~ ").len(), 1);
+        host.state.colors.choice = Some(ColorMode::Always);
+        assert_eq!(paint(&mut host, size, "Ctrl+X O inspect"), action);
+        host.state.colors.choice = Some(ColorMode::Never);
+        assert_eq!(paint(&mut host, size, "Ctrl+X O inspect"), action);
+        click(&mut host, action[0]).await;
+        assert!(draw(&mut host).contains("COMPILER_START"));
+        key(&mut host, KeyCode::Esc).await;
+        assert_eq!(paint(&mut host, size, "v + bash"), normal);
+        click(&mut host, arrow).await;
+        assert!(!expanded(&host, 0));
+        host.state.selected_tool = None;
+        host.state.change_view(Setting::Verbosity, true);
+        let group = paint(&mut host, size, "> Activity - 1 command - 1 read");
+        assert_eq!(group.len(), 1);
+        click(&mut host, group[0]).await;
+        assert_eq!(
+            paint(&mut host, size, "v Activity - 1 command - 1 read"),
+            group
+        );
+        assert_eq!(paint(&mut host, size, "> + read").len(), 1);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
     }
 
     #[tokio::test]
@@ -1905,6 +2239,47 @@ mod pointer {
         TranscriptEntry::Compaction {
             summary: format!("{}{}", "summary line\n".repeat(16), tail),
         }
+    }
+
+    #[tokio::test]
+    async fn mono_transcript_summary_uses_the_same_title_and_hint_hit_cells() {
+        use crate::tui::theme::ColorMode;
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = Some(50);
+        host.state.composer.set_text("draft kept");
+        let entry = host.state.transcript.len();
+        let tail = "unchanged ⟳ · summary";
+        host.state.transcript.push(summary(tail));
+        let size = (112, 46);
+        host.state.colors.choice = Some(ColorMode::Always);
+        let title = paint(&mut host, size, "⟳ context compacted");
+        let hint = paint(&mut host, size, "Ctrl+X C to expand");
+        assert_eq!(title.len(), 1);
+        assert_eq!(hint.len(), 1);
+        host.state.colors.choice = Some(ColorMode::Never);
+        assert_eq!(paint(&mut host, size, "= context compacted"), title);
+        assert_eq!(paint(&mut host, size, "more summary lines - ").len(), 1);
+        assert_eq!(paint(&mut host, size, "Ctrl+X C to expand"), hint);
+        click(&mut host, (hint[0].0 - 1, hint[0].1)).await;
+        assert!(paint(&mut host, size, tail).is_empty());
+        click(&mut host, hint[0]).await;
+        assert_eq!(paint(&mut host, size, tail).len(), 1);
+        let header = paint(&mut host, size, "= context compacted")[0];
+        click(&mut host, header).await;
+        assert!(host.state.summary_folded(entry));
+        let folded = paint(
+            &mut host,
+            size,
+            "= context compacted - summary folded - Ctrl+X C",
+        );
+        assert_eq!(folded.len(), 1);
+        click(&mut host, folded[0]).await;
+        assert_eq!(paint(&mut host, size, tail).len(), 1);
+        assert_eq!(host.state.composer.text(), "draft kept");
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
     }
 
     #[tokio::test]

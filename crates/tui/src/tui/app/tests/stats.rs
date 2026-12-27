@@ -306,3 +306,89 @@ async fn stats_slash_rejects_invalid_filters_and_yields_to_a_custom_command() {
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn historical_cost_coverage_survives_compact_scrolling_and_refresh_without_revealing_rows() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let parent = saved_session(&host, "private title", None);
+    let worker = saved_session(&host, "private worker", Some(parent.id));
+    let db = host.runtime.repository.clone();
+    let charge = || MessagePart::step_meta("private-deployment", 1000, 999, 0, 0, 99.0);
+    for (id, parts) in [
+        (parent.id, vec![MessagePart::text("private reply")]),
+        (parent.id, vec![charge(), charge()]),
+        (
+            worker.id,
+            vec![MessagePart::step_meta(
+                "private-deployment",
+                0,
+                0,
+                0,
+                0,
+                0.0,
+            )],
+        ),
+    ] {
+        db.save_message(&Message::new(id, Role::Assistant, parts, 1))
+            .unwrap();
+    }
+    submit_draft(&mut host, "/stats all").await;
+    let ready = next_stats(&mut host).await;
+    host.handle_background(ready).await;
+    let initial = render_at(&mut host, 112, 42);
+    for visible in [
+        "Recorded estimate unreported",
+        "Missing or ambiguous step reports · 2",
+        "Requests with unconfirmed prices · 1",
+        "Requests without token counts · 1",
+        "Other models · 1 steps",
+    ] {
+        assert!(initial.contains(visible), "{visible} missing in {initial}");
+    }
+    for hidden in ["private", "partial", "$99", "$0.00000"] {
+        assert!(!initial.contains(hidden));
+    }
+
+    db.save_message(&Message::new(
+        parent.id,
+        Role::Assistant,
+        vec![MessagePart::step_meta("test-model", 5, 1, 0, 0, 1e-9)],
+        2,
+    ))
+    .unwrap();
+    host_key_plain(&mut host, KeyCode::Char('r')).await;
+    let refreshed = next_stats(&mut host).await;
+    host.handle_background(refreshed).await;
+    let screen = render_at(&mut host, 112, 42);
+    assert!(screen.contains("Recorded estimate <$0.00001 · partial"));
+    assert!(screen.contains("Replies 4 · Steps 2"));
+    assert!(screen.contains("Reported input 5 · Output 1"));
+    let mut pages = String::new();
+    for _ in 0..32 {
+        pages.push_str(&render_at(&mut host, 24, 8));
+        let old = view(&host).offset;
+        host_key_plain(&mut host, KeyCode::PageDown).await;
+        if view(&host).offset == old {
+            break;
+        }
+    }
+    for visible in [
+        "<$0.00001",
+        "partial",
+        "ambiguous",
+        "unconfirmed",
+        "unreported",
+    ] {
+        assert!(pages.contains(visible), "{visible} missing from {pages}");
+    }
+    assert!(!pages.contains("private") && !pages.contains("$99"));
+    host_key_plain(&mut host, KeyCode::Home).await;
+    assert_eq!(render_at(&mut host, 112, 42), screen);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(host.state.overlay.is_none() && host.state.composer.is_empty());
+    assert!(db.load_messages(host.session_id).unwrap().is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

@@ -32,7 +32,7 @@ impl Host {
             return changed;
         };
         if menu.status_only()
-            && (!menu.same_status_owner(&self.state) || !self.mcp_status_owner(menu.session))
+            && (!menu.same_status_owner(&self.state) || !self.status_review_owner(menu.session))
         {
             self.state.close_overlay();
             self.state.suppress_repeat = true;
@@ -141,7 +141,7 @@ impl Host {
 
     // The active turn retains its original runner even if the catalog changes.
     // Inspect only cached metadata, never retry or rebuild from a status query.
-    fn mcp_status_owner(&self, session: Uuid) -> bool {
+    pub(super) fn status_review_owner(&self, session: Uuid) -> bool {
         self.active_clipboard.is_none()
             && self.prompt_owner(session).is_some_and(|row| {
                 self.foreground_owner_matches(&row) && self.visible_copy_owner(&row)
@@ -158,7 +158,7 @@ impl Host {
     }
 
     pub(super) fn mcp_status_summary(&self) -> String {
-        if !self.mcp_status_owner(self.session_id) {
+        if !self.status_review_owner(self.session_id) {
             return String::new();
         }
         let snapshot = self.mcp_view(self.session_id, "", View::Status);
@@ -179,11 +179,16 @@ impl Host {
     }
 
     pub(super) fn show_mcp_status(&mut self, session: Uuid) {
-        if self.state.mcp_status_request() != Some(session) || !self.mcp_status_owner(session) {
+        if self.state.mcp_status_request() != Some(session) || !self.status_review_owner(session) {
             return;
         }
-        let view = self.mcp_view(session, "", View::Status);
         self.state.composer.clear();
+        self.open_status_view(session);
+    }
+
+    // The sidebar is not a slash command. Leave any saved draft alone.
+    pub(super) fn open_status_view(&mut self, session: Uuid) {
+        let view = self.mcp_view(session, "", View::Status);
         self.state.overlay = Overlay::Mcp(Box::new(view));
     }
 

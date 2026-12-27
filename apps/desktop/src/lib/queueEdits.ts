@@ -69,7 +69,7 @@ export class QueueEdits {
   }
 
   paused(rows: Rows) {
-    return rows.some(row => this.missed.has(row));
+    return rows.some(row => (row.delivery && !row.sending) || this.missed.has(row));
   }
 
   /** Called at the completion event, before waiting for any resync. Even

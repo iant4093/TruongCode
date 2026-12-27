@@ -274,3 +274,128 @@ async fn failed_reasoning_stream_closes_before_diagnostics_only_when_requested()
     assert_eq!(server.request_count(), 4);
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_run_costs_distinguish_tiny_and_unpriced_without_changing_json_events() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let answer = "A quoted cost $123.00 is only answer text.";
+    let turns = vec![text_turn(answer); 8];
+    let server = MockCassetteServer::start(write_cassette(&env, "run-prices", &turns)).await;
+    env.write_models(server.base_url());
+    let original = std::fs::read_to_string(&env.models_path).unwrap();
+    for (rate, expected, charge) in [
+        ("0.0", "cost unreported | pricing unconfirmed", 0.0),
+        ("0.001", "<$0.000001", 0.000000031),
+    ] {
+        let catalog = original
+            .replacen(
+                "input_cost_per_mtok = 1.0",
+                &format!("input_cost_per_mtok = {rate}"),
+                1,
+            )
+            .replacen(
+                "output_cost_per_mtok = 2.0",
+                &format!("output_cost_per_mtok = {rate}"),
+                1,
+            );
+        std::fs::write(&env.models_path, catalog).unwrap();
+        for format in ["default", "text", "json", "opencode"] {
+            let out = env
+                .run_cli(
+                    &["run", "--ephemeral", "--format", format, "question"],
+                    Some(TEST_API_KEY),
+                    None,
+                )
+                .await;
+            assert_exit(&out, 0, "run prices");
+            let stdout = stdout_of(&out);
+            let stderr = stderr_of(&out);
+            if matches!(format, "json" | "opencode") {
+                let charges: Vec<f64> = if format == "json" {
+                    parse_events(&stdout)
+                        .into_iter()
+                        .filter_map(|event| match event {
+                            AgentEvent::StepFinished { cost_usd, .. } => Some(cost_usd),
+                            _ => None,
+                        })
+                        .collect()
+                } else {
+                    stdout
+                        .lines()
+                        .map(|row| serde_json::from_str::<Value>(row).unwrap())
+                        .filter(|row| row["type"] == "step_finish")
+                        .map(|row| row["part"]["cost"].as_f64().unwrap())
+                        .collect()
+                };
+                assert_eq!(charges.len(), 1);
+                assert!((charges[0] - charge).abs() < 1e-16);
+                assert!(!stdout.contains(expected) && !stderr.contains(expected));
+                continue;
+            }
+            let summary = if format == "text" {
+                assert_eq!(stdout, format!("{answer}\n"));
+                assert!(!stderr.contains("$123"));
+                stderr
+            } else {
+                assert!(stdout.starts_with(&format!("{answer}\n\nsession ")));
+                assert!(!stderr.contains("| completed |"));
+                stdout
+            };
+            assert!(
+                summary.ends_with(&format!(
+                    "| completed | 1 steps | 24 in / 7 out tokens | {expected}\n"
+                )),
+                "{summary}"
+            );
+            assert!(!summary.contains("$0.000000"));
+        }
+    }
+    assert_eq!(server.request_count(), turns.len());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_run_discloses_partial_spend_when_a_followup_omits_token_counts() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("private.txt", "private body");
+    let mut followup: Value = serde_json::from_str(&text_turn("done")).unwrap();
+    for frame in followup["sse_frames"].as_array_mut().unwrap() {
+        let (event, data) = frame.as_str().unwrap().split_once("\ndata: ").unwrap();
+        let mut body: Value = serde_json::from_str(data).unwrap();
+        let owner = match event {
+            "event: message_start" => &mut body["message"],
+            "event: message_delta" => &mut body,
+            _ => continue,
+        };
+        assert!(owner.as_object_mut().unwrap().remove("usage").is_some());
+        *frame = Value::String(format!("{event}\ndata: {body}\n\n"));
+    }
+    let script = [
+        tool_use_turn("read_once", "read", &json!({"path":"private.txt"})),
+        followup.to_string(),
+    ];
+    let server = MockCassetteServer::start(write_cassette(&env, "run-partial", &script)).await;
+    env.write_models(server.base_url());
+    let out = env
+        .run_cli(
+            &["run", "--format=text", "question"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "partial cost");
+    assert_eq!(stdout_of(&out), "done\n");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.ends_with(concat!(
+            "2 steps | 24 in / 12 out tokens | $0.000048 (partial)",
+            " | pricing unconfirmed | token counts incomplete\n",
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("private"));
+    assert_eq!(server.request_count(), 2);
+    server.shutdown().await;
+}

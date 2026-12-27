@@ -13,7 +13,7 @@ import { REVIEW_COMMENTS_STORAGE_KEY } from '../lib/reviewComments';
 import { FILE_TABS_KEY } from '../lib/fileTabs';
 import { loadSourceComments, saveSourceComments, sourceFingerprint, SOURCE_COMMENTS_KEY } from '../lib/sourceComments';
 import { model } from './fixtures';
-import { enqueuePrompt, FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS, queueForSession, saveQueueStore } from '../lib/followups';
+import { allSessionPrompts, enqueuePrompt, FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS, queueForSession, saveQueueStore } from '../lib/followups';
 
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -2005,6 +2005,9 @@ describe('Selecting source in the active chat', () => {
     await pressPriority();
     expect(editor().value).toBe('My priority request');
     expect(queueForSession(loadQueueStore(), owner.id).map((entry) => entry.text)).toEqual(waiting);
+    const durable = allSessionPrompts(loadQueueStore(), owner.id);
+    expect(durable.map(entry => entry.text)).toEqual([...waiting, 'My parent draft']);
+    expect(durable.at(-1)?.delivery?.attempt).toMatch(/^[0-9a-f]{32}$/);
     await reject();
     expect(editor().value).toBe('My priority request');
     expect(queueForSession(loadQueueStore(), owner.id).map((entry) => entry.text)).toEqual([
@@ -2070,6 +2073,115 @@ describe('automatic delivery during inline queue edits', () => {
       return host(name, args);
     });
   }
+
+  const allRows = () => allSessionPrompts(loadQueueStore(), owner.id);
+  const recovery = '[aria-label="Full unconfirmed message"]';
+  const confirmRecovery = '.followup-queue-row.is-reviewing .button-primary';
+  const sends = () => bridge.invoke.mock.calls.filter(([name]) =>
+    name === 'send_prompt' || name === 'send_prompt_to_session');
+  const deferSend = () => {
+    let complete!: (result: { session_id: string }) => void;
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name, args) =>
+      name === 'send_prompt' || name === 'send_prompt_to_session'
+        ? new Promise(resolve => { complete = resolve; }) : host(name, args));
+    return (id: string = owner.id) => act(async () => complete({ session_id: id }));
+  };
+
+  it('holds a restored delivery across completion until the full reviewed text is explicitly resent', async () => {
+    await setup(false);
+    const accept = deferSend();
+    await click(next);
+    const attempt = allRows()[0].delivery?.attempt;
+    expect(attempt).toBeTruthy();
+    expect(saved()).toEqual(['Second']);
+    expect(sends()).toHaveLength(1);
+    act(() => root.unmount());
+    root = createRoot(container);
+    await mount(false, false, 'build');
+    const acceptAgain = deferSend();
+    await accept();
+    await finish();
+    expect(sends()).toHaveLength(1);
+    expect(allRows()[0].delivery?.attempt).toBe(attempt);
+    expect(button(next).textContent).toContain('Review');
+    await click(next);
+    expect(button(recovery).textContent).toBe('Original');
+    expect(document.activeElement).toBe(button(recovery));
+    const held = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
+    act(() => { button(confirmRecovery).dispatchEvent(held); });
+    expect(held.defaultPrevented).toBe(true);
+    act(() => { button(recovery).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(button(recovery)).toBeNull();
+    expect(document.activeElement).toBe(button(next));
+    await click(next);
+    const stale = button(confirmRecovery);
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: FOLLOWUPS_STORAGE_KEY })); });
+    expect(stale.isConnected).toBe(false);
+    await act(async () => stale.click());
+    expect(sends()).toHaveLength(1);
+    await click(next);
+    const resend = button(confirmRecovery);
+    await act(async () => { resend.click(); resend.click(); });
+    expect(sends()).toEqual(Array(2).fill(['send_prompt', { prompt: 'Original', queueTarget: target }]));
+    expect(allRows()[0].delivery?.attempt).not.toBe(attempt);
+    await acceptAgain();
+    expect(allRows().map(row => row.text)).toEqual(['Second']);
+  });
+
+  it('persists a hidden reservation before sending and releases only the exact acknowledgement', async () => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'parent-tab', sessionId: owner.id }, { id: 'worker-tab', sessionId: worker.id }],
+      activeTabId: 'parent-tab',
+    }));
+    await setup(true);
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name === 'load_session') return { ...snapshot(worker, false), running_session_ids: [owner.id], running_session_id: owner.id };
+      if (name === 'bootstrap') return snapshot(worker, false);
+      return host(name, args);
+    });
+    const accept = deferSend();
+    await click('[role="tab"][data-tab-id="worker-tab"]');
+    await finish();
+    expect(sends()[0][0]).toBe('send_prompt_to_session');
+    expect(sends()[0][1]).toMatchObject({ sessionId: owner.id, prompt: 'Original', queueTarget: target });
+    expect(allRows()[0]?.delivery?.destination).toEqual(target);
+    expect(allRows()[0]?.target).toBeUndefined();
+    expect(container.textContent).not.toContain('Original');
+    await finish();
+    expect(sends()).toHaveLength(1);
+    await accept();
+    expect(allRows().map(row => row.text)).toEqual(['Second']);
+  });
+
+  it.each(['before', 'during', 'denied', 'wrong session'])('keeps delivery conservative with a conflict %s', async when => {
+    await setup(false);
+    const accept = deferSend();
+    const replace = () => saveQueueStore(enqueuePrompt({}, owner.id, 'Elsewhere', { target }).store);
+    const original = Storage.prototype.setItem;
+    const writer = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (when === 'denied' && key === FOLLOWUPS_STORAGE_KEY) throw Error('private failure');
+      original.call(this, key, value);
+    });
+    try {
+      if (when === 'before') replace();
+      await click(next);
+      if (when === 'during') replace();
+      const admitted = when === 'during' || when === 'wrong session';
+      expect(sends()).toHaveLength(admitted ? 1 : 0);
+      if (admitted) await accept(when === 'wrong session' ? worker.id : owner.id);
+      if (when === 'wrong session') {
+        expect(allRows()[0]?.delivery?.destination).toEqual(target);
+        await finish();
+        expect(sends()).toHaveLength(1);
+      } else expect(saved()).toEqual(when === 'denied' ? ['Original', 'Second'] : ['Elsewhere']);
+      expect(container.textContent).not.toContain('private failure');
+      expect(container.textContent).not.toContain('Elsewhere');
+    } finally {
+      writer.mockRestore();
+    }
+  });
 
   it.each([
     ['save', 0, 'Updated in the queue', 'Second'],
