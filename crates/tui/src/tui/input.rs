@@ -2589,6 +2589,13 @@ impl AppState {
         }
         if key.kind == KeyEventKind::Press
             && key.modifiers.is_empty()
+            && key.code == KeyCode::F(2)
+            && self.activity_terminal_ready()
+        {
+            return self.select_activity_terminal();
+        }
+        if key.kind == KeyEventKind::Press
+            && key.modifiers.is_empty()
             && matches!(key.code, KeyCode::Left | KeyCode::Right)
             && self.activity_switch_available()
         {

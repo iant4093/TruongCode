@@ -150,13 +150,18 @@ pub fn search_sessions(
         .map(|page| page.hits)
 }
 
+pub(super) enum TranscriptLimit {
+    Deferred,
+    Partial,
+}
+
 #[derive(Default)]
 pub(super) struct SearchPage {
     pub hits: Vec<SessionSearchHit>,
     pub matching_sessions: usize,
     pub scanned: usize,
     pub next_offset: Option<usize>,
-    pub budget_exhausted: bool,
+    pub transcript_limit: Option<TranscriptLimit>,
 }
 
 pub(super) struct Filters<'a> {
@@ -166,6 +171,8 @@ pub(super) struct Filters<'a> {
     pub sort: SessionSort,
     pub offset: usize,
     pub match_offset: usize,
+    // Only a caller that offers continuation can withhold the last chat.
+    pub defer_partial: bool,
 }
 
 impl Default for Filters<'_> {
@@ -177,6 +184,7 @@ impl Default for Filters<'_> {
             sort: SessionSort::Relevance,
             offset: 0,
             match_offset: 0,
+            defer_partial: false,
         }
     }
 }
@@ -195,6 +203,7 @@ pub(super) fn search_sessions_scoped(
         sort,
         offset,
         match_offset,
+        defer_partial,
     } = filters;
     let query = normalize_query(raw_query);
     if query.chars().count() < SEARCH_MIN_QUERY_CHARS {
@@ -223,10 +232,11 @@ pub(super) fn search_sessions_scoped(
         Default::default()
     };
     let mut budget = SearchBudget::new(MAX_MESSAGES_SCANNED, MAX_TEXT_BYTES, MAX_PART_SCAN_CHARS);
-    // Count attempts in candidate order, including stale rows. Neither
+    // Count consumed candidates in order, including stale rows. Neither
     // relevance sorting nor the requested hit limit changes where to resume.
     let remaining = candidates.get(offset..).unwrap_or_default();
     let mut scanned = 0;
+    let mut transcript_limit = None;
     for &session in remaining.iter().take(SEARCH_MAX_SESSIONS_SCANNED) {
         if budget.exhausted() {
             break;
@@ -263,6 +273,17 @@ pub(super) fn search_sessions_scoped(
         if !current {
             continue;
         }
+        if budget.exhausted() {
+            // Storage cannot distinguish an exact fit from a truncated chat.
+            // Retry with the full allowance before ranking even title hits.
+            // Always consume the first chat so an oversized one cannot loop.
+            if defer_partial && scanned > 1 {
+                scanned -= 1;
+                transcript_limit = Some(TranscriptLimit::Deferred);
+                break;
+            }
+            transcript_limit = Some(TranscriptLimit::Partial);
+        }
         if let Some(hit) = accumulator.finish() {
             hits.push(hit);
         }
@@ -282,7 +303,7 @@ pub(super) fn search_sessions_scoped(
         matching_sessions,
         scanned,
         next_offset: (scanned < remaining.len()).then(|| offset + scanned),
-        budget_exhausted: budget.exhausted(),
+        transcript_limit,
     })
 }
 

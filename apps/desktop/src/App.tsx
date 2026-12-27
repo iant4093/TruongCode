@@ -415,6 +415,7 @@ import type { QuickOpenScope, TabScope } from './lib/quickOpen';
 import { FindBar } from './components/FindBar';
 import { McpPicker, type McpPickerAction } from './components/McpPicker';
 import { MessageNav } from './components/MessageNav';
+import { attachmentPrompts, currentAttachmentPrompt, type AttachmentPrompt } from './lib/messageNavMedia';
 import {
   adjacentPrompt, commandPrompts, promptRows, samePrompts, scrollToPrompt, type PromptCommands, type PromptCursor, type PromptRow,
 } from './lib/messageNav';
@@ -1566,7 +1567,9 @@ interface AppState {
   navigation: NavigationHistory;
   navigating: boolean;
   mcpPickerOpen: boolean;
-  messageNavSession: { id: string; rows: PromptRow[]; anchor: HTMLElement | null; fork?: ForkMenu } | null;
+  messageNavSession: {
+    id: string; rows: PromptRow[]; media?: AttachmentPrompt[]; anchor: HTMLElement | null; fork?: ForkMenu;
+  } | null;
   artifactLibrary: ArtifactOwner | null;
   workerActivity: { owner: WorkerOwner; anchor: HTMLElement; revision: number } | null;
   sessionJobs: SessionJobsReview | null;
@@ -2188,6 +2191,21 @@ function messageNavAvailable(s: AppState) {
     !s.workspaceOpen && !s.workspaceBusy && !s.navigating && !s.modelPickerOpen && !s.paletteOpen &&
     !s.findOpen && !s.quickOpenOpen && !s.fileViewerOpen && !s.resyncing && s.pendingSessionId === null &&
     !s.secretRequests.pending.length && !s.questions.pending.length && !currentPermission(s.board.permissions);
+}
+
+function messageMediaChat(s: AppState) {
+  const chat = s.board.activeSession;
+  return chat && chat.id === s.board.activeSessionId && chat.parent_id === null &&
+    !isSessionArchived(s.sessionUi, chat.id) && !isSessionHidden(s.sessionUi, chat.id) &&
+    !s.pendingDelete?.hiddenIds.includes(chat.id) ? chat : null;
+}
+
+function messageNavRows(s: AppState) {
+  const chat = messageMediaChat(s);
+  return {
+    rows: promptRows(s.board.turns),
+    media: chat ? attachmentPrompts(s.board.turns, chat, s.board.workspacePath) : undefined,
+  };
 }
 
 function jobsTarget(s: AppState) {
@@ -2992,7 +3010,8 @@ export function App() {
         !messageNavAvailable(next) || next.messageNavSession)) pendingPromptFocus.current = null;
     if (next.messageNavSession || pendingPromptJump.current) {
       const fork = next.messageNavSession?.fork;
-      if (promptOwnerChanged || !messageNavAvailable(next) || (fork && (
+      if (promptOwnerChanged || !messageNavAvailable(next) ||
+          (next.messageNavSession?.media?.length && !messageMediaChat(next)) || (fork && (
           next.board.activeSession !== fork.session || next.board.turns !== previous.board.turns ||
           changedInputs(previous, next) || next.board.busy || next.board.cancelling || next.shellMode ||
           next.board.mode !== previous.board.mode || next.board.modelId !== previous.board.modelId ||
@@ -3001,8 +3020,8 @@ export function App() {
         next = { ...next, messageNavSession: null };
       } else if (next.messageNavSession && next.messageNavSession === previous.messageNavSession &&
           !samePrompts(previous.board.turns, next.board.turns)) {
-        const rows = promptRows(next.board.turns);
-        next = { ...next, messageNavSession: rows.length ? { ...next.messageNavSession, rows } : null };
+        const prompts = messageNavRows(next);
+        next = { ...next, messageNavSession: prompts.rows.length ? { ...next.messageNavSession, ...prompts } : null };
       }
     }
     if (next.workspaceDock.split && (changedOwner || next.setupReconfigure || next.view !== 'workbench' ||
@@ -16011,10 +16030,10 @@ export function App() {
     const cur = ref.current;
     const id = cur.board.activeSessionId;
     if (!id || cur.messageNavSession || !canUseWorkbenchOverlay() || !messageNavAvailable(cur)) return;
-    const rows = promptRows(cur.board.turns);
-    if (!rows.length) return;
+    const prompts = messageNavRows(cur);
+    if (!prompts.rows.length) return;
     pendingPromptJump.current = null;
-    const messageNavSession = { id, rows, anchor: anchor instanceof HTMLElement ? anchor : null };
+    const messageNavSession = { id, ...prompts, anchor: anchor instanceof HTMLElement ? anchor : null };
     update((s) => ({ ...s, messageNavSession, projectMenuAnchor: null, sessionMenu: null }));
   }
 
@@ -16064,12 +16083,20 @@ export function App() {
     }));
   }
 
-  function closeMessageNav(turnId?: string) {
+  function closeMessageNav(turnId?: string, media?: AttachmentPrompt) {
     const picker = state.messageNavSession;
     if (!picker || ref.current.messageNavSession !== picker) return;
     const { id, anchor } = picker;
     const request = turnId ? state.board.turns.find((turn) => turn.id === turnId)?.request : null;
     if (turnId && !request) return;
+    function currentMedia() {
+      if (!media) return true;
+      const cur = ref.current;
+      const chat = messageMediaChat(cur);
+      return !!chat && media.turnId === turnId && !!picker?.media?.includes(media) &&
+        currentAttachmentPrompt(media, cur.board.turns, chat, cur.board.workspacePath);
+    }
+    if (!currentMedia()) return;
     const pending = Symbol();
     pendingPromptJump.current = pending;
     update((s) => ({ ...s, messageNavSession: null }));
@@ -16078,7 +16105,7 @@ export function App() {
       if (pendingPromptJump.current !== pending) return;
       pendingPromptJump.current = null;
       const board = ref.current.board;
-      if (!allowed() || board.activeSessionId !== id || !canUseWorkbenchOverlay()) return;
+      if (!allowed() || board.activeSessionId !== id || !canUseWorkbenchOverlay() || !currentMedia()) return;
       if (turnId && !board.turns.some((turn) => turn.id === turnId &&
           turn.request === request && !turn.steerPending)) return;
       (anchor?.isConnected ? anchor : scrollerRef.current)?.focus({ preventScroll: true });
@@ -26561,6 +26588,7 @@ export function App() {
           readingKeys={readingKeys}
           pickerKeymap={currentKeymap}
           rows={state.messageNavSession.rows}
+          media={state.messageNavSession.media}
           onDismiss={() => closeMessageNav()}
           onPick={closeMessageNav}
         />
@@ -26722,9 +26750,11 @@ export function App() {
         ref={toastStackRef}
         inert={modalOpen}
         onMouseDown={(event) => {
-          // Let buttons receive the click while preserving the active draft selection.
-          if (event.button === 0 && event.target instanceof Element && event.target.closest('button') &&
-            document.activeElement?.closest('.composer-dock')) event.preventDefault();
+          // A toast button can disappear on click. Skip the mouse focus transfer
+          // so typing continues in the same control unless the action moves focus.
+          if (event.button === 0 && event.target instanceof Element && event.target.closest('button')) {
+            event.preventDefault();
+          }
         }}
       >
         {state.toasts.map((toast) => {

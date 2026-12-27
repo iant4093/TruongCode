@@ -445,6 +445,13 @@ async fn malformed_search_visibility_never_requests_legacy_results_or_consumes_t
     assert!(search(json!({"query":"needle","request":token,"visiblity":visibility()})).is_err());
     for (key, bad) in [
         ("unknown", json!(true)),
+        ("cursor", Value::Null),
+        ("cursor", json!({})),
+        ("cursor", json!(false)),
+        ("cursor", json!("0".repeat(36))),
+        ("cursor", json!("a".repeat(37))),
+        ("cursor", json!("é".repeat(18))),
+        ("cursor", json!("0000000000000001ffff0000000000000000")),
         ("criteria", json!(null)),
         ("criteria", json!({})),
         ("criteria", json!({"since":null,"sort":"relevance"})),
@@ -613,4 +620,183 @@ async fn filtered_counts_are_rechecked_for_archive_move_and_omission_races() {
         serde_json::to_value(result).unwrap(),
         json!({"hits":[],"archived_count":1,"hidden_count":1})
     );
+}
+
+async fn paging_window(
+    fixture: &WorkspaceFixture,
+) -> (
+    tauri::App<MockRuntime>,
+    WebviewWindow<MockRuntime>,
+    Arc<AppRuntime>,
+) {
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let (host, _sink) = start_runtime(fixture).await;
+    host.bootstrap().await.unwrap();
+    app.manage(Arc::clone(&host));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    (app, main, host)
+}
+
+fn paged_search(
+    main: &WebviewWindow<MockRuntime>,
+    workspace: &str,
+    query: &str,
+    policy: &Value,
+) -> Result<Value, Value> {
+    invoke_ipc(
+        main,
+        "search_sessions",
+        json!({
+            "request":{"consumer":Uuid::new_v4(),"sequence":1},
+            "query":query,"limit":100,"workspace":workspace,"visibility":policy,
+        }),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn more_than_a_hundred_matches_repeat_ranking_and_refuse_a_changed_search() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (_app, main, host) = paging_window(&fixture).await;
+    let scope = add_project(&fixture, "focused");
+    let db = open_db(&fixture);
+    let outside = add_match(&db, &add_project(&fixture, "other"));
+    let matches: Vec<_> = (0..106).map(|_| add_match(&db, &scope)).collect();
+    let hidden = add_match(&db, &scope);
+    let archived = add_match(&db, &scope);
+    db.set_session_archived(archived, true).unwrap();
+    let mut policy = visibility();
+    policy["pinned"] = json!([matches[0]]);
+    policy["hidden"] = json!([hidden]);
+    let search = |filters: &Value| paged_search(&main, &scope, "needle", filters);
+    let first = search(&policy).unwrap();
+    assert_eq!(first["hits"].as_array().unwrap().len(), 100);
+    assert_eq!(first["hits"][0]["id"], matches[0].to_string());
+    assert_eq!(first["next"]["kind"], "matches");
+    policy["cursor"] = first["next"]["cursor"].clone();
+    let second = search(&policy).unwrap();
+    assert_eq!(second["hits"].as_array().unwrap().len(), 6);
+    assert!(second.get("next").is_none());
+    let mut all = std::collections::BTreeSet::new();
+    for page in [&first, &second] {
+        let wire = page.to_string();
+        for private in [outside, hidden, archived] {
+            assert!(!wire.contains(&private.to_string()));
+        }
+        for row in page["hits"].as_array().unwrap() {
+            assert!(all.insert(row["id"].as_str().unwrap().parse::<Uuid>().unwrap()));
+        }
+    }
+    assert_eq!(all, matches.iter().copied().collect());
+    let mut altered = policy.clone();
+    altered["showHidden"] = json!(true);
+    assert!(search(&altered).is_err());
+    assert!(paged_search(&main, &scope, "need", &policy).is_err());
+    assert!(paged_search(
+        &main,
+        &add_project(&fixture, "different"),
+        "needle",
+        &policy
+    )
+    .is_err());
+    let mut corrupt = policy.clone();
+    let token = policy["cursor"].as_str().unwrap();
+    let last = if token.ends_with('0') { "1" } else { "0" };
+    corrupt["cursor"] = json!(format!("{}{last}", &token[..token.len() - 1]));
+    assert!(search(&corrupt).is_err());
+    // A rank can change between the ordered scan and final delivery.
+    // Even if it was on page one, do not silently skip a different owner.
+    *host.searches.before_delivery.lock().unwrap() = Some(Box::new(move || {
+        db.set_session_archived(matches[0], true).unwrap();
+    }));
+    assert!(search(&policy).is_err());
+    assert!(search(&policy).is_err());
+    assert_eq!(provider.request_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_can_continue_after_five_hundred_misses_without_exposing_filtered_rows() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (_app, main, _host) = paging_window(&fixture).await;
+    let scope = add_project(&fixture, "deep");
+    let db = open_db(&fixture);
+    // Assign the matching transcript after creation, without changing its
+    // timestamp. Choose the actual oldest row even on a coarse clock.
+    let mut rows: Vec<_> = (0..501)
+        .map(|_| {
+            db.create_session(&NewSession::new(&scope, TEST_MODEL).with_title("chat"))
+                .unwrap()
+        })
+        .collect();
+    rows.sort_by_key(|row| (row.updated_at, row.created_at, std::cmp::Reverse(row.id)));
+    let target = rows[0].id;
+    db.append_message(&Message::new(
+        target,
+        Role::User,
+        vec![MessagePart::text("needle")],
+        1_700_000_000_000,
+    ))
+    .unwrap();
+    let mut policy = visibility();
+    let search = |filters: &Value| paged_search(&main, &scope, "needle", filters);
+    let first = search(&policy).unwrap();
+    assert_eq!(first["hits"], json!([]));
+    assert_eq!(first["next"]["kind"], "older");
+    assert!(!first.to_string().contains(&target.to_string()));
+    policy["cursor"] = first["next"]["cursor"].clone();
+    let last = search(&policy).unwrap();
+    assert_eq!(last["hits"][0]["id"], target.to_string());
+    assert!(last.get("next").is_none());
+    add_match(&db, &scope);
+    assert!(search(&policy).is_err());
+    assert_eq!(provider.request_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_search_revisits_the_whole_boundary_chat_and_reports_single_oversized_chats() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (_app, main, _host) = paging_window(&fixture).await;
+    let scope = add_project(&fixture, "boundary");
+    let db = open_db(&fixture);
+    let long = |project: &str, length: usize| {
+        let id = db
+            .create_session(&NewSession::new(project, TEST_MODEL).with_title("chat"))
+            .unwrap()
+            .id;
+        let mut parts = vec![MessagePart::text("needle start")];
+        parts.extend((0..length).map(|_| MessagePart::text("x".repeat(16_000))));
+        parts.push(MessagePart::text("needle end"));
+        db.append_message(&Message::new(id, Role::User, parts, 1_700_000_000_000))
+            .unwrap();
+        id
+    };
+    let a = long(&scope, 260);
+    let b = long(&scope, 260);
+    let mut policy = visibility();
+    let first = paged_search(&main, &scope, "needle", &policy).unwrap();
+    assert_eq!(first["next"]["kind"], "older");
+    policy["cursor"] = first["next"]["cursor"].clone();
+    let second = paged_search(&main, &scope, "needle", &policy).unwrap();
+    for page in [&first, &second] {
+        assert_eq!(page["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(page["hits"][0]["message_matches"], 2);
+        assert!(page.get("partial").is_none());
+    }
+    let seen = [&first, &second].map(|page| page["hits"][0]["id"].as_str().unwrap());
+    assert!(seen.contains(&a.to_string().as_str()) && seen.contains(&b.to_string().as_str()));
+    assert!(second.get("next").is_none());
+    let project = add_project(&fixture, "oversized");
+    let huge = long(&project, 501);
+    let limited = paged_search(&main, &project, "needle", &visibility()).unwrap();
+    assert_eq!(limited["hits"][0]["id"], huge.to_string());
+    assert_eq!(limited["hits"][0]["message_matches"], 1);
+    assert_eq!(limited["partial"], true);
+    assert!(limited.get("next").is_none());
+    assert_eq!(provider.request_count(), 0);
 }

@@ -269,36 +269,29 @@ impl Projection {
         if expected.is_some_and(|text| text != raw) {
             return None;
         }
-        let reference = crate::tui::tabs::reply_reference(raw)?;
-        let target = reference.target;
+        let targets = crate::tui::tabs::reply_targets(raw, state.view.markdown_source)?;
         if row.link(hit, raw) {
             return None;
         }
-        if let Some(token) = reference.inline {
-            if state.view.markdown_source || target == self.session {
-                return None;
-            }
-            // Only the delimiters of this one span may be concealed.
-            // Compare the real rendered rows and keep raw selection intact.
-            let width = usize::from(self.area.right().saturating_sub(row.x));
-            let body = crate::tui::render::message_body(state, raw, width, &Default::default());
-            let shown = Zeroizing::new(raw.replace('`', ""));
-            let click = text::aligned_range(
-                &shown,
-                &body,
-                (row.line, hit.from),
-                (row.line, hit.to),
-                false,
-            )?;
-            self.complete_token(hit, click, token, &body)?;
-        } else if self.clicked_mention(hit, raw) != Some(target) {
-            return None;
-        }
+        let width = usize::from(self.area.right().saturating_sub(row.x));
+        let body = crate::tui::render::message_body(state, raw, width, &Default::default());
+        let shown = Zeroizing::new(raw.replace('`', ""));
+        let click = text::aligned_range(
+            &shown,
+            &body,
+            (row.line, hit.from),
+            (row.line, hit.to),
+            false,
+        )?;
+        let token = targets.into_iter().find(|t| {
+            t.id != self.session && t.visible.start <= click.start && click.end <= t.visible.end
+        })?;
+        self.complete_token(hit, click, token.visible, &body)?;
         Some(Action::ReplyLink {
             index: row.entry,
             message,
             created,
-            target,
+            target: token.id,
         })
     }
 

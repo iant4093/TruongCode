@@ -11,6 +11,15 @@ async fn inline_session_links_need_the_same_private_review_in_both_layouts() {
 }
 
 async fn check_reply_choice(inline: bool) {
+    check_reply_set(inline, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn distinct_chat_references_require_private_review_of_the_clicked_paragraph() {
+    check_reply_set(true, true).await;
+}
+
+async fn check_reply_set(inline: bool, distinct: bool) {
     for mode in ["mini", "tui"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -23,17 +32,22 @@ async fn check_reply_choice(inline: bool) {
             format!("@session:{target}")
         };
         let shown = format!("Review {marker}, please.");
-        let reply = if inline {
+        let mut reply = if inline {
             format!("Review `{marker}`, please.")
         } else {
             shown.clone()
         };
+        let other = format!("@session:{}", uuid::Uuid::new_v4());
+        if distinct {
+            reply = format!("東京 {other}.\n\n{reply}");
+        }
         let path = root.join("reply.jsonl");
         let turn = approval_cassette("read", serde_json::Value::Null)
             .lines()
             .nth(1)
             .unwrap()
-            .replace("All done", &reply);
+            // The response JSON is itself encoded within the cassette.
+            .replace("All done", &reply.replace('\n', r"\\n"));
         fs::write(&path, format!("{turn}\n")).unwrap();
         let server = MockCassetteServer::start(path).await;
         let models = root.join("models.toml");
@@ -76,6 +90,9 @@ async fn check_reply_choice(inline: bool) {
             "Turn complete"
         };
         screen.wait(&mut term, &[&shown, "ready", complete]);
+        if distinct {
+            assert!(screen.parser.screen().contents().contains(&other));
+        }
         if inline {
             assert!(!screen.parser.screen().contents().contains(&reply));
         }
@@ -110,6 +127,7 @@ async fn check_reply_choice(inline: bool) {
         for text in [
             "ANSWER_SOURCE",
             "private unsent edit",
+            &other,
             &marker,
             &reply,
             "Enter opens mentioned chat",

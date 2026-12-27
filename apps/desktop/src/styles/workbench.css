@@ -36352,6 +36352,19 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
   max-height: min(460px, 72vh);
 }
 
+.message-nav-modes {
+  padding: 6px 12px 0;
+}
+
+.message-nav .message-file-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .message-nav .message-window {
   position: relative;
   overflow-anchor: none;

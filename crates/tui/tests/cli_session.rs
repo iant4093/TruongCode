@@ -698,6 +698,80 @@ fn match_offsets_follow_relevance_before_limit_even_in_the_final_batch() {
 }
 
 #[test]
+fn transcript_budget_resumes_at_the_partial_chat_without_ranking_it_twice() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    // Either chat fits by itself. Only the second chat's first match
+    // fits in the byte allowance remaining after the first chat.
+    for _ in 0..2 {
+        let new = NewSession::new(&key, "test").with_title("private subject");
+        let row = repo.create_session(&new).unwrap();
+        let mut parts = vec![MessagePart::text("private needle")];
+        parts.extend(vec![MessagePart::text("x".repeat(16_000)); 280]);
+        parts.push(MessagePart::text("private needle tail"));
+        repo.append_message(&Message::new(row.id, Role::User, parts, 100))
+            .unwrap();
+    }
+    let ordered = || {
+        let mut rows = repo.list_sessions_for_workspace(&key, None).unwrap();
+        rows.sort_by_key(|row| {
+            (
+                std::cmp::Reverse(row.updated_at),
+                std::cmp::Reverse(row.created_at),
+                row.id,
+            )
+        });
+        [rows[0].id, rows[1].id]
+    };
+    let search = |query: &str, offset: &str, flags: &[&str]| {
+        let output = lab.run(
+            &[
+                &[
+                    "session",
+                    "list",
+                    "--search",
+                    query,
+                    "--search-offset",
+                    offset,
+                ][..],
+                flags,
+            ]
+            .concat(),
+        );
+        assert!(output.status.success());
+        let hint = String::from_utf8(output.stderr).unwrap();
+        if offset == "0" {
+            assert!(hint.contains("Searched 1 of") && hint.contains("--search-offset 1."));
+            assert!(hint.contains("Showing 1 of 1") && !hint.contains("--match-offset"));
+            assert!(!hint.contains("private") && !hint.contains(query) && !hint.contains(&key));
+            assert!(!hint.contains("last chat may be incomplete"));
+        } else {
+            assert!(hint.is_empty());
+        }
+        output.stdout
+    };
+    for (offset, id) in ["0", "1"].into_iter().zip(ordered()) {
+        let page = search("needle", offset, &["--json", "--limit", "1"]);
+        let rows: Vec<Value> = serde_json::from_slice(&page).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], json!(id));
+        assert_eq!(rows[0]["message_matches"], 2);
+    }
+    for id in ordered() {
+        repo.set_session_archived(id, true).unwrap();
+    }
+    for (offset, id) in ["0", "1"].into_iter().zip(ordered()) {
+        let ids = search(
+            "tail",
+            offset,
+            &["--ids", "--archived", "--until", "1970-01-02"],
+        );
+        assert_eq!(ids, format!("{id}\n").as_bytes());
+    }
+}
+
+#[test]
 fn search_offsets_resume_after_the_actual_transcript_budget() {
     let lab = Lab::new();
     let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
@@ -2696,6 +2770,131 @@ fn guarded_import_refuses_an_unrelated_database_before_migrations_or_logging() {
     reject_import_profile(&lab);
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(std::fs::read_dir(&lab.paths.data_dir).unwrap().count(), 1);
+}
+
+#[test]
+fn native_import_requires_parts_when_a_message_carries_text_or_content() {
+    let lab = import_profile();
+    let path = lab.paths.workspace_root.join("chat.json");
+    for row in [
+        json!({"role":"user","text":"private sentence"}),
+        json!({"role":"assistant","content":[{"type":"text","text":"private reply"}]}),
+        json!({"role":"user","content":null}),
+    ] {
+        let data = json!({"session":{}, "messages":[{"role":"user","parts":[]},row]});
+        std::fs::write(&path, data.to_string()).unwrap();
+        for args in [
+            &["import", "chat.json"][..],
+            &[
+                "session",
+                "import",
+                "chat.json",
+                "--skip-existing",
+                "--json",
+            ],
+        ] {
+            let output = lab.offline(args);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(error.contains("message 2 has text or content but no parts array"));
+            assert!(!error.contains("private"));
+        }
+    }
+    for parts in [Value::Null, json!({"text":"private"}), json!("private")] {
+        let data = json!({"session":{}, "messages":[{"role":"user","parts":parts}]});
+        std::fs::write(&path, data.to_string()).unwrap();
+        let output = lab.offline(&["import", "chat.json"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            output.stdout.is_empty()
+                && !String::from_utf8_lossy(&output.stderr).contains("private")
+        );
+    }
+    assert!(!lab.root.path().join("data").exists());
+    assert!(!lab.root.path().join("state").exists());
+
+    let compatible = json!({"session":{}, "messages":[
+        {"role":"user","extension":"future"},
+        {"role":"assistant","parts":[],"text":"ignored"},
+        {"role":"user","parts":[{"type":"text","text":"kept"}],"content":["ignored"]}
+    ]});
+    std::fs::write(&path, compatible.to_string()).unwrap();
+    let output = lab.offline(&["session", "import", "chat.json", "--json"]);
+    assert!(output.status.success() && output.stderr.is_empty());
+    let receipt = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+    assert_eq!(receipt["messages"], 3);
+    assert_eq!(receipt["parts"], 1);
+    let saved = lab.offline(&["session", "export", receipt["session_id"].as_str().unwrap()]);
+    assert!(saved.status.success());
+    let export = serde_json::from_slice::<Value>(&saved.stdout).unwrap();
+    assert_eq!(export["messages"][0]["parts"], json!([]));
+    assert_eq!(export["messages"][1]["parts"], json!([]));
+    assert_eq!(export["messages"][2]["parts"][0]["text"], "kept");
+    assert!(!export.to_string().contains("ignored"));
+}
+
+#[test]
+fn malformed_native_imports_keep_data_private_in_both_aliases_and_formats() {
+    const PRIVATE: &str = "PrivateTransferSentinel";
+    let lab = import_profile();
+    let path = lab.paths.workspace_root.join("chat.json");
+    for row in [
+        json!({"role":PRIVATE}),
+        json!({"role":"user","parts":[{"type":format!("{PRIVATE}{}", "x".repeat(65_536))}]}),
+        json!({"role":"assistant","parts":[{"type":"step_meta","model_id":"test","input_tokens":PRIVATE}]}),
+    ] {
+        let payload = json!({"session":{"title":PRIVATE},"messages":[row]});
+        std::fs::write(&path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+        for args in [
+            &["import", "chat.json"][..],
+            &["import", "chat.json", "--json"],
+            &["session", "import", "chat.json"],
+            &[
+                "session",
+                "import",
+                "chat.json",
+                "--json",
+                "--skip-existing",
+            ],
+        ] {
+            let output = lab.offline(args);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(!error.contains(PRIVATE) && error.len() < 160);
+            let (line, column) = error
+                .trim_end()
+                .strip_prefix("error: this file is not a valid TruongCode session export at line ")
+                .unwrap()
+                .split_once(" column ")
+                .unwrap();
+            assert!(line.parse::<usize>().unwrap() > 0 && column.parse::<usize>().unwrap() > 0);
+        }
+    }
+    for info in [Value::Null, json!({"title":PRIVATE})] {
+        let mixed = json!({"session":{},"info":info,"messages":[]});
+        std::fs::write(&path, mixed.to_string()).unwrap();
+        let output = lab.offline(&["import", "chat.json"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("both session and info") && !error.contains(PRIVATE));
+    }
+    for root in ["state", "data", "cfg"] {
+        assert!(!lab.root.path().join(root).exists());
+    }
+
+    let future = json!({
+        "session":{"title":"Valid", "future_metadata":PRIVATE}, "future":PRIVATE,
+        "messages":[{"role":"user", "future_field":PRIVATE, "parts":[{"type":"text","text":"ok"}]}]
+    });
+    std::fs::write(&path, future.to_string()).unwrap();
+    let output = lab.offline(&["session", "import", "chat.json", "--json"]);
+    assert!(output.status.success() && output.stderr.is_empty());
+    let result = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+    assert!(!result.to_string().contains(PRIVATE));
+    assert_eq!(result["parts"], 1);
 }
 
 #[test]

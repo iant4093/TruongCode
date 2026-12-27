@@ -223,6 +223,110 @@ async fn point(host: &mut Host, kind: MouseEventKind, (column, row): (u16, u16))
 }
 
 #[tokio::test]
+async fn activity_terminals_pointer_only_targets_complete_visible_label_in_either_modal() {
+    let server = MockAnthropic::start().await;
+    for mini in [false, true] {
+        for jobs in [false, true] {
+            let fixture = TuiFixture::new(&server.base_url);
+            fixture.write_global_config(ALLOW);
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini.then_some(4);
+            submit_draft(&mut host, if jobs { "/jobs" } else { "/workers" }).await;
+            settle(&mut host).await;
+            host.state.composer.set_text("preserved");
+            let (w, h) = if jobs { (52, 11) } else { (64, 14) };
+            let label = "F2 Terminals";
+            let (x, y) = tab(&mut host, label, w, h).unwrap();
+            let end = x + label.len() as u16;
+            for column in [x - 1, end] {
+                point(&mut host, Down(Left), (column, y)).await;
+                point(&mut host, Up(Left), (column, y)).await;
+                assert!(!host.state.terminals.private());
+                assert_eq!(tab(&mut host, label, w, h), Some((x, y)));
+            }
+            let pos = (if jobs { x } else { end - 1 }, y);
+            point(&mut host, Down(Left), pos).await;
+            assert!(!host.state.terminals.private());
+            assert_eq!(tab(&mut host, label, w, h), Some((x, y)));
+            point(&mut host, Up(Left), pos).await;
+            let shown = screen(&mut host);
+            assert!(
+                shown.contains("Local terminals") && shown.contains("› + New terminal"),
+                "{shown}"
+            );
+            assert!(!shown.contains("Type OPEN") && !shown.contains("preserved"));
+            assert_eq!(host.state.composer.text(), "preserved");
+        }
+    }
+    assert!(server.turn_requests().is_empty());
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn activity_terminals_pointer_rejects_modal_stale_drag_and_unpainted_hits() {
+    let server = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&server.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    entry.append_output(b"inspection\n");
+    submit_draft(&mut host, "/jobs").await;
+    settle(&mut host).await;
+    let label = "F2 Terminals";
+    let pos = tab(&mut host, label, 104, 26).unwrap();
+    for case in 0..8 {
+        assert_eq!(tab(&mut host, label, 104, 26), Some(pos));
+        point(&mut host, Down(Left), pos).await;
+        match case {
+            0 => point(&mut host, MouseEventKind::Drag(Left), pos).await,
+            1 => point(&mut host, MouseEventKind::Moved, pos).await,
+            2 => host.state.transcript_epoch += 1,
+            3 => {
+                host.handle_terminal_event(Event::FocusLost).await;
+                host.handle_terminal_event(Event::FocusGained).await;
+            }
+            4 => assert!(tab(&mut host, label, 51, 10).is_none()),
+            5 => host.state.view.hide_tool_details = true,
+            6 => host.state.view.mouse_capture = false,
+            7 => host.state.busy = true,
+            _ => unreachable!(),
+        }
+        point(&mut host, Up(Left), pos).await;
+        assert!(!host.state.terminals.private(), "case {case}");
+        if case == 7 {
+            // The old idle Jobs menu expires when another turn starts.
+            assert!(host.state.overlay.is_none());
+            host.state.busy = false;
+            submit_draft(&mut host, "/jobs").await;
+            settle(&mut host).await;
+        }
+        assert!(
+            matches!(host.state.overlay, Overlay::Jobs(_)),
+            "case {case}"
+        );
+        host.state.view.mouse_capture = true;
+        host.state.view.hide_tool_details = false;
+    }
+    assert_eq!(tab(&mut host, label, 104, 26), Some(pos));
+    key(&mut host, KeyCode::Enter).await;
+    settle(&mut host).await;
+    assert!(tab(&mut host, label, 104, 26).is_none());
+    point(&mut host, Down(Left), pos).await;
+    point(&mut host, Up(Left), pos).await;
+    assert!(panel(&host).output.is_some());
+    key(&mut host, KeyCode::Esc).await;
+    assert_eq!(tab(&mut host, label, 104, 26), Some(pos));
+    ctrl(&mut host, 'd').await;
+    assert!(tab(&mut host, label, 104, 26).is_none());
+    point(&mut host, Down(Left), pos).await;
+    point(&mut host, Up(Left), pos).await;
+    assert!(!host.state.terminals.private() && entry.kill_reason().is_none());
+    assert!(server.turn_requests().is_empty());
+    finish(&entry);
+    server.shutdown();
+}
+
+#[tokio::test]
 async fn activity_tab_click_switches_only_between_visible_lists_in_both_layouts() {
     let server = MockAnthropic::start().await;
     for mini in [false, true] {

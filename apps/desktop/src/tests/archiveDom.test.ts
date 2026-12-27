@@ -6,6 +6,7 @@ import { App } from '../App';
 import type { SessionDto, WorkspaceSnapshot } from '../contract';
 import { PREFS_STORAGE_KEY, loadPreferences } from '../lib/preferences';
 import { emitToast } from '../lib/toastBus';
+import { setFieldValue } from '../lib/fieldEdit';
 import { emptySessionUiState, loadSessionState, saveSessionState } from '../lib/sessionState';
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -159,6 +160,66 @@ const archived = () => loadSessionState().archived;
 const owner = (row: SessionDto) => [row.id, snapshot.workspace_path, row.created_at];
 
 describe('grouped archive undo', () => {
+  it('preserves Find selection on pointer dismissal and keeps undo blocked until Find closes', async () => {
+    const replay = vi.fn(async () => true);
+    await mount(async () => ({}), { replay });
+    await archiveOther();
+    await act(async () => { emitToast('info', 'Other confirmation'); });
+    await chord({ key: 'f', code: 'KeyF' });
+    const field = container.querySelector<HTMLInputElement>('.session-find-bar .find-input')!;
+    await act(async () => {
+      field.focus();
+      setFieldValue(field, 'Current prompt', 0);
+      field.setSelectionRange(1, 6, 'backward');
+    });
+    const press = (target: Element, button = 0) => {
+      const event = new MouseEvent('mousedown', { button, bubbles: true, cancelable: true });
+      target.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    const toast = container.querySelector('.toast-stack .toast:last-child')!;
+    const close = toast.querySelector<HTMLButtonElement>('.toast-close')!;
+    expect(press(toast.querySelector('.toast-text')!)).toBe(false);
+    expect(press(close, 1)).toBe(false);
+    expect(press(close, 2)).toBe(false);
+    expect(press(close.querySelector('svg')!)).toBe(true);
+    await act(async () => close.click());
+    expect(toast.isConnected).toBe(false);
+    expect(document.activeElement).toBe(field);
+    expect(undo().disabled).toBe(true);
+    await act(async () => undo().click());
+    expect(replay).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(field);
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([1, 6, 'backward']);
+    await chord({ key: 'Escape', code: 'Escape', ctrlKey: false }, field);
+    expect(undo().disabled).toBe(false);
+    const row = button('.session-row.is-active');
+    await act(async () => row.focus());
+    expect(press(undo())).toBe(true);
+    await act(async () => undo().click());
+    expect(replay).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(row);
+  });
+
+  it('leaves an explicit focus transfer by the toast action intact', async () => {
+    const replay = vi.fn(async () => {
+      container.querySelector<HTMLTextAreaElement>('.composer-input')!.focus();
+      return true;
+    });
+    await mount(async () => ({}), { replay });
+    await archiveOther();
+    const row = button('.session-row.is-active');
+    await act(async () => row.focus());
+    expect(document.activeElement).toBe(row);
+    const action = undo();
+    await act(async () => {
+      action.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      action.click();
+    });
+    expect(replay).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(container.querySelector('.composer-input'));
+  });
+
   it('keeps actions usable without taking the draft focus when other toasts arrive', async () => {
     const replay = vi.fn(async () => true);
     await mount(async () => ({}), { replay });

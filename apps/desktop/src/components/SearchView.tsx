@@ -32,6 +32,7 @@ import { SearchReference, type OpenReference } from './SearchReference';
 import { searchProjects, type SearchProject } from '../lib/searchProjects';
 import { SearchProjects } from './SearchProjects';
 import { SearchMore } from './SearchMore';
+import type { SearchTrail } from '../lib/searchMore';
 import {
   SEARCH_DEBOUNCE_MS,
   SEARCH_EXPANDED_LIMIT,
@@ -55,7 +56,7 @@ import { Spinner } from './ui';
 
 type SearchOutcome = { query: string; workspace: string; filterKey: string | null } & (
   | { status: 'loading' }
-  | ({ status: 'ready'; expanded?: boolean; changed?: boolean } & ReturnType<typeof checkedSearchPage>)
+  | ({ status: 'ready'; expanded?: boolean; changed?: boolean; trail?: SearchTrail } & ReturnType<typeof checkedSearchPage>)
   | { status: 'error'; message: string }
 );
 
@@ -387,8 +388,10 @@ export function SearchView({
     hit.workspace_path === direct?.workspace_path && hit.created_at === direct.created_at ? hit : null;
   const visibleHits: (HomeSession | SessionSearchHit)[] = direct
     ? [...(reference ? [reference] : []), ...textHits.filter((row) => row.id !== direct.id)] : textHits;
-  const firstPage = searchReady && !searchReady.expanded && searchReady.hits.length === SEARCH_RESULT_LIMIT;
-  const more = firstPage && searchReady.counts && pendingSessionId === null;
+  const firstPage = !!searchReady && !searchReady.expanded && !searchReady.trail &&
+    searchReady.next?.kind !== 'older' && searchReady.hits.length === SEARCH_RESULT_LIMIT;
+  const more = searchReady && searchReady.counts && pendingSessionId === null &&
+    (firstPage || !!searchReady.next || (searchReady.trail?.number ?? 1) > 1);
   useLayoutEffect(() => {
     const pending = expandedFocus.current;
     if (!pending) return;
@@ -517,6 +520,10 @@ export function SearchView({
       ? ' · ' + SEARCH_EXPANDED_LIMIT + '-result limit' : ' · checked up to ' + SEARCH_EXPANDED_LIMIT;
   }
 
+  if (searchReady?.trail) summary += ' · page ' + searchReady.trail.number;
+  if (searchReady?.next?.kind === 'older') summary += ' · older chats available';
+  if (searchReady?.partial) summary += ' · a long chat may have more matches';
+
   // Keep one live node mounted across requests. The field can describe a
   // settled empty state without echoing a private query, title or snippet.
   const noRecents = workspace ? 'No recent sessions here. Search this project by title or message.' : 'No sessions yet.';
@@ -538,7 +545,8 @@ export function SearchView({
       announcement = 'All archived. Turn on Show archived to restore a session.';
     } else if (!filtering || allSearchMatchesFiltered) {
       announcement = 'Turn on Show archived and Show hidden to see these sessions.';
-    } else announcement = 'No matches. Try another word or clear search.';
+    } else announcement = searchReady?.next || searchReady?.partial || searchReady?.trail
+      ? summary : 'No matches. Try another word or clear search.';
   }
 
   if (projectMatches.length) announcement += ' Browse recent chats in matching projects.';
@@ -793,8 +801,10 @@ export function SearchView({
                 </div>
               ) : (
                 <div className="search-no-results">
-                  <p className="search-no-results-title">No sessions match “{trimmed}”</p>
-                  <p className="search-no-results-hint">Try another word or clear search.</p>
+                  <p className="search-no-results-title">{searchReady?.next || searchReady?.partial || searchReady?.trail
+                    ? 'No matches on this page' : <>No sessions match “{trimmed}”</>}</p>
+                  <p className="search-no-results-hint">{searchReady?.next?.kind === 'older'
+                    ? 'Search older chats to keep looking.' : 'Try another word or clear search.'}</p>
                   <button
                     type="button"
                     className="button"
@@ -834,12 +844,24 @@ export function SearchView({
               </div>
             )}
             {more && (
-              <SearchMore key={JSON.stringify([focusSignal, historyBoard?.workspacePath, workspace, query])}
-                page={searchReady}
+              <SearchMore key={JSON.stringify([focusSignal, historyBoard?.workspacePath, workspace, query,
+                searchReady.trail?.number, searchReady.expanded])}
+                page={searchReady} expand={firstPage}
+                restart={() => {
+                  // Retire old buttons in this input event. A key arriving
+                  // before the debounced request must not supersede its ID.
+                  searchSeq.current += 1;
+                  setSearch({ status: 'idle' });
+                  setRetryNonce(current => current + 1);
+                  inputRef.current?.focus();
+                }}
                 current={(request) => currentSearch() && (!request || request.sequence === searchSeq.current)}
                 begin={() => ({ consumer, sequence: ++searchSeq.current })}
                 accept={(next) => {
-                  const page = { ...searchReady, ...next };
+                  // Drop the old continuation and limit flags. Each response
+                  // replaces the preceding batch, even when it has no hits.
+                  const { query, workspace, filterKey } = searchReady;
+                  const page = { status: 'ready' as const, query, workspace, filterKey, ...next };
                   expandedFocus.current = { page, seen: new Set(visibleHits.map(row => row.id)) };
                   setSearch(page);
                 }} />

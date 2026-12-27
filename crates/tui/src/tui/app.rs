@@ -1936,6 +1936,9 @@ impl Host {
                             if let Overlay::Jobs(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
                             }
+                            if let Overlay::Workers(menu) = &mut self.state.overlay {
+                                menu.check_terminal_screen(terminal.size()?);
+                            }
                             if let Some(link)=&mut self.state.tab_link {
                                 if link.screen!=Some(terminal.size()?) {
                                     link.screen=None;
@@ -3013,6 +3016,9 @@ impl Host {
                 if matches!(event, Event::FocusLost | Event::FocusGained) {
                     menu.focused = matches!(event, Event::FocusGained);
                 }
+            }
+            if let Overlay::Workers(menu) = &mut self.state.overlay {
+                menu.terminal_screen = None;
             }
             if let Some(menu) = &mut self.state.skill_menu {
                 menu.invalidate();

@@ -964,6 +964,191 @@ async fn inline_session_replies_hover_copy_and_review_an_exact_visible_id() {
 }
 
 #[test]
+fn distinct_chat_references_match_exact_offsets_and_reject_incomplete_or_ambiguous_replies() {
+    use crate::tui::tabs::reply_targets;
+
+    let ids: Vec<_> = (0..9).map(|_| Uuid::new_v4()).collect();
+    let (first, second, third) = (ids[0], ids[1], ids[2]);
+    let raw = format!("東京  `{first}`, then @session:{second}.\n\nSee `@session:{third}`?");
+    let rendered = raw.replace('`', "");
+    let visible: Vec<_> = reply_targets(&raw, false)
+        .unwrap()
+        .into_iter()
+        .map(|target| (target.id, &rendered[target.visible]))
+        .collect();
+    assert_eq!(
+        visible,
+        [
+            (first, first.to_string().as_str()),
+            (second, format!("@session:{second}").as_str()),
+            (third, format!("@session:{third}").as_str()),
+        ]
+    );
+    assert!(reply_targets(&raw, true).is_none());
+    let joined = |n: usize| {
+        ids[..n]
+            .iter()
+            .map(|id| format!("@session:{id}"))
+            .collect::<Vec<_>>()
+            .join(" or ")
+    };
+    assert_eq!(reply_targets(&joined(8), true).unwrap().len(), 8);
+    assert!(reply_targets(&joined(9), false).is_none());
+    let mention = format!("@session:{first}");
+    for bad in [
+        format!("{mention}\n\n`{first}`"),
+        format!("{mention} @session:{}", first.to_string().to_uppercase()),
+        format!("{mention}\n\nBare {second}."),
+        format!("Open {mention}\nthen @session:{second}"),
+        format!("See {mention}.\n\n- @session:{second}"),
+        format!("See {mention}.\n\n1. @session:{second}"),
+        format!("See {mention}.\n\nwww.example.invalid"),
+        format!("https://example.invalid\n\n{mention}"),
+        format!("See {mention}.\n\nRun `opencode --session {second}`"),
+        format!("opencode --session {mention}"),
+        format!("{mention}\n\n```\n{second}\n```"),
+        format!("[{mention}](https://example.invalid)"),
+        format!("{mention} `{second}`.rs"),
+        format!("{mention} x`{second}`"),
+        format!("{mention}\u{202e} @session:{second}"),
+        format!("{}\n\n{mention}", "x".repeat(4096)),
+        format!("{mention} @session:{}", Uuid::nil()),
+        format!("{mention} @session:{second}/file"),
+    ] {
+        assert!(reply_targets(&bad, false).is_none(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn distinct_chat_references_hover_and_select_only_the_clicked_visible_open_chat() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let mut targets = Vec::new();
+        for title in ["First chat", "Second chat"] {
+            let id = host.session_id;
+            host.rename_session(id, title.into());
+            host.runtime
+                .repository
+                .append_message(&Message::text(
+                    id,
+                    Role::Assistant,
+                    "HIDDEN_BODY",
+                    opencode_core::now_millis(),
+                ))
+                .unwrap();
+            targets.push((id, title));
+            host.new_session();
+        }
+        let source = host.session_id;
+        host.state.mini_replay = mini.then_some(10);
+        let (a, b) = (targets[0].0, targets[1].0);
+        let raw = if mini {
+            format!("東京 `{a}`.\n\nOpen @session:{b} instead.")
+        } else {
+            format!("Compare @session:{a} with @session:{b}.")
+        };
+        provider.queue(text_sse(&raw));
+        submit_draft(&mut host, "Which chats?").await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        host.restore_open_tabs();
+        host.state.composer.set_text("unsent draft");
+        let saved = host.runtime.repository.load_messages(source).unwrap();
+        for (target, title) in targets {
+            let marker = target.to_string();
+            let hit = at(&paint(&mut host, 126), &marker);
+            assert!(event(&mut host, mouse(MouseEventKind::Moved, hit))
+                .await
+                .is_none());
+            let frame = paint(&mut host, 126);
+            at(&frame, &format!("@{title}"));
+            assert_eq!(at(&frame, &marker), hit);
+            assert!(locate(&frame, "HIDDEN_BODY").is_none());
+            assert!(event(&mut host, mouse(Down(Left), hit)).await.is_none());
+            paint(&mut host, 126);
+            assert!(event(&mut host, mouse(Up(Left), hit)).await.is_none());
+            assert!(focused_session(&host, target));
+            assert_eq!(host.session_id, source);
+            at(&paint(&mut host, 126), "Enter opens mentioned chat");
+            let key = if target == a {
+                KeyCode::Esc
+            } else {
+                host.runtime
+                    .repository
+                    .set_session_archived(target, true)
+                    .unwrap();
+                KeyCode::Enter
+            };
+            host.handle_terminal_event(Event::Key(KeyEvent::new(key, KeyModifiers::NONE)))
+                .await;
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.session_id, source);
+            assert_eq!(host.state.composer.text(), "unsent draft");
+            assert_eq!(
+                host.runtime.repository.load_messages(source).unwrap(),
+                saved
+            );
+        }
+    }
+    assert_eq!(provider.turn_requests().len(), 2);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn distinct_chat_references_reject_clipped_tokens_and_protected_other_paragraphs() {
+    let provider = MockAnthropic::start().await;
+    for clipped in [false, true] {
+        let (_fixture, mut host, target, _) = linked_reply_fixture(&provider, true, |id| {
+            let suffix = if clipped {
+                "after ".repeat(175)
+            } else {
+                String::new()
+            };
+            format!(
+                "Private reference @session:{}.\n\n`{id}` {suffix}end",
+                Uuid::new_v4()
+            )
+        })
+        .await;
+        host.restore_open_tabs();
+        let id = target.to_string();
+        let source = host.session_id;
+        let width = if clipped { 30 } else { 118 };
+        let hit = if clipped {
+            (0..80)
+                .find_map(|_| {
+                    host.state.scroll_up(1);
+                    let frame = paint(&mut host, width);
+                    assert!(locate(&frame, &id[..6]).is_none());
+                    locate(&frame, &id[id.len() - 6..])
+                })
+                .expect("end of a clipped ID")
+        } else {
+            host.secret_store
+                .set(
+                    &host.runtime.workspace_root,
+                    "EXTRA_API_KEY",
+                    "Private reference",
+                    EnvSecretScope::Project,
+                )
+                .unwrap();
+            at(&paint(&mut host, width), &id)
+        };
+        assert!(event(&mut host, mouse(MouseEventKind::Moved, hit))
+            .await
+            .is_none());
+        assert!(host.state.selection.hover.is_none());
+        assert!(event(&mut host, mouse(Down(Left), hit)).await.is_none());
+        paint(&mut host, width);
+        assert!(event(&mut host, mouse(Up(Left), hit)).await.is_none());
+        assert!(host.state.tab_link.is_none() && host.state.overlay.is_none());
+        assert_eq!(host.session_id, source);
+    }
+    provider.shutdown();
+}
+
+#[test]
 fn inline_session_ids_must_occupy_one_entire_unambiguous_span() {
     use crate::tui::tabs::reply_reference;
     let id = Uuid::new_v4();

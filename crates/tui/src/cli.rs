@@ -1364,7 +1364,16 @@ async fn run_command(
         return Err(CliError::Message(message.into()));
     }
     *stage = RunStage::Workspace;
-    let workspace_root = worktree::resolve(runtime::current_workspace_root()?, &args).await?;
+    let source = runtime::current_workspace_root()?;
+    if let Some(target) = &output.file {
+        // Worktrees share the same application directories. Refuse these
+        // paths before creating a checkout or opening the session database.
+        let paths = runtime::config_paths(&source)?;
+        *stage = RunStage::Output;
+        target.outside_profile(&paths, args.ephemeral)?;
+        *stage = RunStage::Workspace;
+    }
+    let workspace_root = worktree::resolve(source, &args).await?;
     let workspace_key = normalize_path(&workspace_root);
     let paths = runtime::config_paths(&workspace_root)?;
     if let Some(prompt) = title_prompt {
@@ -1382,9 +1391,6 @@ async fn run_command(
     let mut options = RuntimeOptions::new(workspace_root);
     options.headless_output = true;
     let existing = if args.ephemeral {
-        if let Some(target) = &output.file {
-            target.outside_profile(&paths)?;
-        }
         options.ephemeral = true;
         None
     } else {
@@ -2854,6 +2860,7 @@ async fn sessions_command(
                 preview_allowed,
                 offset,
                 match_offset,
+                defer_partial: true,
             },
         )
         .map_err(CliError::Message)?;
@@ -2881,7 +2888,7 @@ async fn sessions_command(
                     writeln!(out, "No more matches at this --match-offset.")
                 });
             }
-            if offset > 0 || page.next_offset.is_some() || page.budget_exhausted {
+            if offset > 0 || page.next_offset.is_some() || page.transcript_limit.is_some() {
                 return print_listing(|out| writeln!(out, "No matches in this search batch."));
             }
             if let Some(allowed) = preview_allowed {
@@ -2977,8 +2984,14 @@ fn search_notes(
         );
         return;
     }
-    if page.budget_exhausted {
-        let _ = writeln!(err, "Transcript search limit reached. The last chat may be incomplete. Narrow the dates with --since or --until.");
+    match page.transcript_limit {
+        Some(search::TranscriptLimit::Deferred) => {
+            let _ = writeln!(err, "Transcript search limit reached. The next batch will search the unfinished chat from the start.");
+        }
+        Some(search::TranscriptLimit::Partial) => {
+            let _ = writeln!(err, "Transcript search limit reached. The last chat may be incomplete. Narrow the dates with --since or --until.");
+        }
+        None => {}
     }
     let shown_through = match_offset.saturating_add(page.hits.len());
     if shown_through < page.matching_sessions {

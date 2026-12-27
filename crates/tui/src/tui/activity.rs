@@ -168,6 +168,55 @@ impl AppState {
         }
     }
 
+    pub(in crate::tui) fn activity_terminal_available(&self) -> bool {
+        !self.directory_blurred
+            && !self.selection.active()
+            && !self.quit_armed
+            && !self.leader_pending()
+            && !self.view.hide_tool_details
+            && !self.quiet_mini()
+            && self.shell_turn.is_none()
+            && self.terminal_available()
+            && self.terminal_command_present()
+            && self.activity_switch_available()
+            && match &self.overlay {
+                Overlay::Workers(_) => true,
+                Overlay::Jobs(menu) => menu.focused && menu.turn.is_none(),
+                _ => false,
+            }
+    }
+
+    pub(in crate::tui) fn activity_terminal_ready(&self) -> bool {
+        self.activity_terminal_available()
+            && match &self.overlay {
+                Overlay::Workers(menu) => menu.terminal_screen.is_some(),
+                Overlay::Jobs(menu) => menu.screen.is_some(),
+                _ => false,
+            }
+    }
+
+    /// The smaller Jobs list can fit where the two-tab switch cannot.
+    /// Bind the terminal affordance to the list actually on screen.
+    pub(in crate::tui) fn terminal_link_owner(&self) -> Option<BuiltinCommand> {
+        if !self.view.mouse_capture || !self.activity_terminal_ready() {
+            return None;
+        }
+        match &self.overlay {
+            Overlay::Workers(_) => Some(BuiltinCommand::Workers),
+            Overlay::Jobs(_) => Some(BuiltinCommand::Jobs),
+            _ => None,
+        }
+    }
+
+    pub(in crate::tui) fn select_activity_terminal(&mut self) -> Vec<Effect> {
+        use crate::tui::terminal_commands::{Control, Request};
+        if !self.activity_terminal_ready() {
+            return Vec::new();
+        }
+        self.close_overlay();
+        self.request_terminal(Request::Control(Control::List))
+    }
+
     pub(in crate::tui) fn switch_activity(&mut self) -> Vec<Effect> {
         let shells = matches!(self.overlay, Overlay::Workers(_));
         self.close_overlay();

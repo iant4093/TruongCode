@@ -6923,6 +6923,120 @@ async fn ephemeral_rechecks_saved_grants_while_the_provider_is_busy_even_with_ye
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answer_files_cannot_occupy_private_roots_before_a_model_is_selected() {
+    let env = TestEnv::new();
+    env.write_models("http://127.0.0.1:9");
+    let roots = [
+        env.data_home.join("opencode-rs"),
+        env.config_home.join("opencode-rs"),
+        env.state_home.join("opencode-rs"),
+    ];
+    let reject = async |path: PathBuf| {
+        for flags in [
+            &["-o"][..],
+            &["--output-last-message"],
+            &["--ephemeral", "-o"],
+            &["--no-session-persistence", "--output-last-message"],
+        ] {
+            let args = [
+                &["run", "--model", "private-invalid-model", "check"][..],
+                flags,
+                &[path.to_str().unwrap()],
+            ]
+            .concat();
+            let output = env.run_cli(&args, None, None).await;
+            assert_exit(&output, 1, "reserved output file");
+            assert!(output.stdout.is_empty());
+            let text = stderr_of(&output);
+            assert!(text.contains("outside the app data, settings and state folders"));
+            assert!(!text.contains("private") && !text.contains(&*path.to_string_lossy()));
+            assert_eq!(text.contains("temporary run"), flags.len() == 2);
+            assert!(!path.exists());
+        }
+    };
+    for root in &roots {
+        reject(root.clone()).await;
+        if cfg!(any(windows, target_os = "macos")) {
+            reject(root.with_file_name("OpenCode-RS")).await;
+        }
+        assert!(!root.exists());
+    }
+    for root in &roots {
+        std::fs::create_dir(root).unwrap();
+    }
+    for path in [
+        env.db_path(),
+        roots[0].join("opencode.db-wal"),
+        roots[1].join("config.toml"),
+        roots[2].join("debug.log"),
+    ] {
+        reject(path).await;
+    }
+    let nested = roots[1].join("agents");
+    std::fs::create_dir(&nested).unwrap();
+    reject(nested.join("private-agent.md")).await;
+    let file = nested.join("private-agent.md");
+    let event = env
+        .run_cli(
+            &[
+                "run",
+                "--format=opencode",
+                "--model=absent",
+                "check",
+                "-o",
+                file.to_str().unwrap(),
+            ],
+            None,
+            None,
+        )
+        .await;
+    assert_exit(&event, 1, "structured output refusal");
+    assert!(event.stderr.is_empty());
+    let output = serde_json::from_slice::<Value>(&event.stdout).unwrap();
+    assert_eq!(output["type"], "error");
+    assert!(output.to_string().contains("requested output file"));
+    assert!(!output.to_string().contains("private-agent") && !file.exists());
+    assert!(!env.db_path().exists());
+    assert!(!roots[2].join("debug.log").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answers_and_exports_leave_missing_profile_ancestors_available() {
+    let env = TestEnv::new();
+    env.write_models("http://127.0.0.1:9");
+    let name = if cfg!(any(windows, target_os = "macos")) {
+        "PENDING"
+    } else {
+        "pending"
+    };
+    let home = env.workspace.join("pending").join("private-state");
+    for args in [
+        &["run", "--model", "absent", "check", "-o", name][..],
+        &["session", "export", "-o", name],
+    ] {
+        let mut command = env.command_in(&env.workspace, args);
+        command.env("XDG_STATE_HOME", &home);
+        let output = run_child(command, "missing ancestor", None).await;
+        assert_exit(&output, 1, "reserved ancestor");
+        assert!(output.stdout.is_empty());
+        let text = stderr_of(&output);
+        assert!(text.contains("outside the app") && !text.contains("private-state"));
+        assert!(!env.workspace.join(name).exists());
+    }
+    let mut command = env.command_in(
+        &env.workspace,
+        &["run", "--model", "absent", "check", "-o", "pending.txt"],
+    );
+    command.env("XDG_STATE_HOME", &home);
+    let output = run_child(command, "unrelated file", None).await;
+    assert_exit(&output, 1, "model lookup");
+    assert!(stderr_of(&output).contains("unknown model"));
+    assert!(!env.workspace.join("pending.txt").exists());
+    assert!(!env.workspace.join("pending").exists());
+    assert!(!env.db_path().exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ephemeral_conflicts_and_unverifiable_locations_never_reach_the_provider() {
     let env = TestEnv::new();
     env.write_project_config("allow");

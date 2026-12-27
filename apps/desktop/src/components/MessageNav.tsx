@@ -1,11 +1,12 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { GitFork, Search, X } from 'lucide-react';
+import { GitFork, Paperclip, Search, X } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
 import type { EffectiveKeymap } from '../lib/keymap';
 import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
 import { optionInView, SCROLLED_AWAY, visibleOptionAtEdge } from '../lib/optionVisibility';
 import { formatRelativeTime } from '../lib/format';
 import { preparePromptSearch, type PromptRow, type PromptMatch } from '../lib/messageNav';
+import type { AttachmentPrompt } from '../lib/messageNavMedia';
 import {
   PROMPT_HEIGHT, PROMPT_WINDOW_THRESHOLD, promptIndices, promptPage, promptTop, promptViewport,
 } from '../lib/messageNavWindow';
@@ -15,10 +16,25 @@ interface Props {
   pickerKeymap?: EffectiveKeymap;
   readingKeys?: boolean;
   rows: readonly PromptRow[];
+  media?: readonly AttachmentPrompt[];
   loaded?: { partial: boolean };
   fork?: { total: number; reviewing: boolean; onFull: () => void };
-  onPick: (turnId: string) => void;
+  onPick: (turnId: string, media?: AttachmentPrompt) => void;
   onDismiss: () => void;
+}
+
+type Choice = string | PromptRow | null | typeof SCROLLED_AWAY;
+interface SavedView {
+  query: string;
+  selected: Choice;
+  top: number;
+  start: number;
+  end: number;
+  direction: HTMLInputElement['selectionDirection'];
+}
+
+function attachmentRow(row: PromptRow): row is AttachmentPrompt {
+  return 'count' in row && typeof row.count === 'number';
 }
 
 const SentTime = memo(function SentTime({ timestamp }: { timestamp: number | null }) {
@@ -48,33 +64,71 @@ const Excerpt = memo(function Excerpt({ match }: { match: PromptMatch }) {
   );
 });
 
-export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss, fork, loaded }: Props) {
+export function MessageNav({ pickerKeymap, readingKeys, rows, media, onPick, onDismiss, fork, loaded }: Props) {
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
   const close = useRef<HTMLButtonElement>(null);
+  const modes = useRef<HTMLDivElement>(null);
+  const [attachments, setAttachments] = useState(false);
+  const showModes = !fork && !loaded && (!!media?.length || attachments);
+  const inactive = useRef<SavedView | null>(null);
+  const restore = useRef<SavedView | null>(null);
+  const pressed = useRef<PromptRow | null>(null);
   const [query, setQuery] = useState('');
   // Null chooses the initial result (Full session when forking). Losing the
   // selection while browsing must never bring that default action back.
-  const [selected, setSelected] = useState<string | null | typeof SCROLLED_AWAY>(null);
-  const search = useMemo(() => preparePromptSearch(rows), [rows]);
+  const [selected, setSelected] = useState<Choice>(null);
+  const source = attachments ? media ?? [] : rows;
+  const search = useMemo(() => preparePromptSearch(source), [source]);
   const matches = useMemo(() => search(query), [search, query]);
   const full = !!fork && !query.trim();
   const offset = full ? 1 : 0;
   const count = matches.length + offset;
-  const position = typeof selected === 'string' ? matches.findIndex(({ row }) => row.turnId === selected) : -1;
+  // A refreshed attachment list can reuse a turn ID with different files.
+  // Require the precise row the user selected, including across view switches.
+  const position = selected === null || selected === SCROLLED_AWAY ? -1
+    : matches.findIndex(({ row }) => attachments ? row === selected : row.turnId === selected);
   const index = selected === null ? 0 : position < 0 ? -1 : position + offset;
   const current = matches[index - offset]?.row;
   const reviewing = fork?.reviewing === true;
   // Anchor even the default selection. A freshly delivered steer can
   // prepend a row between typing a search and pressing Enter.
   useLayoutEffect(() => {
-    const id = index < 0 ? SCROLLED_AWAY : current?.turnId ?? null;
-    if (id !== selected) setSelected(id);
-  }, [current?.turnId, selected, index]);
+    const choice = index < 0 ? SCROLLED_AWAY : (attachments ? current : current?.turnId) ?? null;
+    if (choice !== selected) setSelected(choice);
+  }, [current, attachments, selected, index]);
   useEffect(() => { if (!reviewing) input.current?.focus(); }, [reviewing]);
 
   const list = useRef<HTMLDivElement>(null);
+
+  function switchView(next: boolean) {
+    const field = input.current;
+    if (!field || !showModes || composing.current) return;
+    if (next === attachments) {
+      field.focus({ preventScroll: true });
+      return;
+    }
+    const saved = inactive.current ?? { query: '', selected: null, top: 0, start: 0, end: 0, direction: null };
+    inactive.current = {
+      query, selected, top: list.current?.scrollTop ?? 0,
+      start: field.selectionStart ?? 0, end: field.selectionEnd ?? 0, direction: field.selectionDirection,
+    };
+    restore.current = saved;
+    pressed.current = null;
+    setAttachments(next);
+    setQuery(saved.query);
+    setSelected(saved.selected);
+  }
+
+  function choose(row: PromptRow) {
+    if (attachments) {
+      if (attachmentRow(row)) onPick(row.turnId, row);
+    } else {
+      if (fork) setSelected(row.turnId);
+      onPick(row.turnId);
+    }
+  }
   const windowed = !readingKeys && count > PROMPT_WINDOW_THRESHOLD;
   const [viewport, setViewport] = useState(() => promptViewport(0, 400));
   const measure = useCallback(() => {
@@ -93,7 +147,13 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
     const active = current?.turnId;
     previous.current = windowed && !reviewing ? { matches, query, active } : null;
     if (reviewing || !el) return;
-    if (windowed && prior && (prior.active === active || index < 0) && prior.query === query) {
+    const saved = restore.current;
+    if (saved) {
+      restore.current = null;
+      el.scrollTop = saved.top;
+      input.current?.focus({ preventScroll: true });
+      input.current?.setSelectionRange(saved.start, saved.end, saved.direction ?? undefined);
+    } else if (windowed && prior && (prior.active === active || index < 0) && prior.query === query) {
       // A live prompt can arrive while browsing away from the active
       // option. Keep the same row at the top of the viewport.
       const top = promptTop(el.scrollTop);
@@ -130,7 +190,8 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
     else if (next === index) {
       document.getElementById(`${id}-${index}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     } else {
-      setSelected(matches[next - offset]?.row.turnId ?? null);
+      const row = matches[next - offset]?.row;
+      setSelected((attachments ? row : row?.turnId) ?? null);
     }
   }
 
@@ -157,14 +218,23 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
     const match = matches[i - offset];
     const { row, numbered } = match;
     return (
-      <div key={'prompt-' + row.turnId} {...props} onMouseDown={e => e.preventDefault()} onClick={() => {
-        if (fork) setSelected(row.turnId);
-        onPick(row.turnId);
-      }}>
+      <div key={(attachments ? 'files-' : 'prompt-') + row.turnId} {...props}
+        title={attachments ? row.label : undefined}
+        aria-label={attachments ? 'Prompt ' + row.number + ', ' + row.label : undefined}
+        onMouseDown={e => {
+          e.preventDefault();
+          if (attachments) pressed.current = e.button === 0 ? row : null;
+        }} onClick={e => {
+          if (attachments && ((e.detail > 0 && pressed.current !== row) || !optionInView(e.currentTarget))) return;
+          choose(row);
+        }}>
         <span aria-hidden="true" className="message-number">
           {numbered ? <mark>#{row.number}</mark> : `#${row.number}`}
         </span>
         <span className="sr-only">{loadedLabel('Prompt', row.number, fork?.total ?? rows.length)}</span>
+        {attachments && attachmentRow(row) && <span className="message-file-count" aria-hidden="true">
+          <Paperclip size={13} />{row.count}
+        </span>}
         <Excerpt match={match} />
         <SentTime timestamp={row.createdAt} />
       </div>
@@ -189,16 +259,20 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
             onDismiss();
           } else if (e.key === 'Tab') {
             e.preventDefault();
-            (e.target === input.current ? close : input).current?.focus();
+            const controls = [input.current, close.current, ...Array.from(modes.current?.querySelectorAll('button') ?? [])];
+            const at = controls.findIndex(el => el === e.target);
+            controls[(at + (e.shiftKey ? -1 : 1) + controls.length) % controls.length]?.focus();
+          } else if (modes.current?.contains(e.target as Node)) {
+            if (e.repeat && (e.key === 'Enter' || e.key === ' ')) e.preventDefault();
           } else if (e.target === input.current && count) {
             const alias = pickerStep(e.nativeEvent, { keymap: pickerKeymap, anchor: input.current });
             const plain = !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
             if (e.key === 'Enter') {
               e.preventDefault();
-              if (e.repeat || ((fork || loaded) && !plain)) return;
+              if (e.repeat || ((fork || loaded || attachments) && !plain)) return;
               // Recheck geometry in case the scroll event has not arrived.
               if (!visibleChoice()) setSelected(SCROLLED_AWAY);
-              else if (current) onPick(current.turnId);
+              else if (current) choose(current);
               else if (full) fork.onFull();
             } else if (plain && (e.key === 'PageDown' || e.key === 'PageUp')) {
               e.preventDefault();
@@ -220,20 +294,27 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
         </p>}
         <div className="palette-search" onMouseDown={focusFilterField}>
           <Search className="palette-search-icon" size={16} aria-hidden="true" />
-          <input type="text" role="combobox" aria-label="Search user messages" aria-expanded="true"
+          <input type="text" role="combobox" aria-label={attachments ? 'Search attachment names' : 'Search user messages'} aria-expanded="true"
             aria-autocomplete="list" aria-controls={id} spellCheck={false} autoComplete="off"
             aria-keyshortcuts={count ? pickerAliases(pickerKeymap) : undefined}
             onCompositionStart={() => { composing.current = true; }}
             onCompositionEnd={() => { composing.current = false; }}
             onBlur={() => { composing.current = false; }}
             aria-activedescendant={count && index >= 0 ? `${id}-${index}` : undefined}
-            ref={input} className="palette-search-input" placeholder={fork ? 'Search prompts…' : 'Jump to message…'}
+            ref={input} className="palette-search-input" maxLength={attachments ? 240 : undefined}
+            placeholder={fork ? 'Search prompts…' : attachments ? 'Search attachment names…' : 'Jump to message…'}
             value={query} onChange={(e) => { setQuery(e.target.value); setSelected(null); }} />
           <button type="button" className="palette-clear" aria-label="Close message picker" ref={close} onClick={onDismiss}>
             <X size={15} aria-hidden="true" />
           </button>
         </div>
-        <div className="palette-list" id={id} role="listbox" aria-label={fork ? 'Fork options' : 'User messages'}
+        {showModes && <div className="message-nav-modes">
+          <div ref={modes} className="segmented-control" role="group" aria-label="Jump to message filter">
+            <button type="button" className="button" aria-pressed={!attachments} onClick={() => switchView(false)}>Prompts</button>
+            <button type="button" className="button" aria-pressed={attachments} onClick={() => switchView(true)}>Attachments</button>
+          </div>
+        </div>}
+        <div className="palette-list" id={id} role="listbox" aria-label={fork ? 'Fork options' : attachments ? 'Prompts with attachments' : 'User messages'}
           ref={list} onScroll={() => {
             if (!reviewing && count && index >= 0 && !visibleChoice()) setSelected(SCROLLED_AWAY);
             measure();
@@ -244,7 +325,9 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
             </div>
           ) : options}
         </div>
-        {!count && <div className="palette-empty" role="status">No matching messages.</div>}
+        {!count && <div className="palette-empty" role="status">
+          {attachments ? 'No matching attachments.' : 'No matching messages.'}
+        </div>}
         {fork && rows.length > 0 && fork.total > rows.length && (
           <p className="fork-picker-guide">Only prompts that can be safely restored are shown.</p>
         )}

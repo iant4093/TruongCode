@@ -601,10 +601,9 @@ impl Host {
         if link.reply {
             if role != "assistant"
                 || !self.verified_reply_row(link)
-                || crate::tui::tabs::reply_reference(text).is_none_or(|reference| {
-                    reference.target != link.destination.target.id
-                        || reference.inline.is_some() && state.view.markdown_source
-                })
+                || crate::tui::tabs::reply_targets(text, state.view.markdown_source).is_none_or(
+                    |targets| !targets.iter().any(|t| t.id == link.destination.target.id),
+                )
             {
                 return false;
             }

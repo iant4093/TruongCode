@@ -369,13 +369,19 @@ impl OutputTarget {
         )
     }
 
-    /// An explicit answer remains an ordinary new file. In a temporary run
-    /// an absent app database, journal, log or config is not an output slot.
+    /// A new answer file must never occupy an application directory,
+    /// database, journal, log or configuration file.
     pub(super) fn outside_profile(
         &self,
         paths: &opencode_integrations::config::ConfigPaths,
+        ephemeral: bool,
     ) -> Result<(), TransferError> {
-        self.check_profile(paths, "Use --output-last-message outside the app data, settings and state folders for a temporary run.")
+        let message = if ephemeral {
+            "Use --output-last-message outside the app data, settings and state folders for a temporary run."
+        } else {
+            "Use --output-last-message outside the app data, settings and state folders."
+        };
+        self.check_profile(paths, message)
     }
 
     pub(super) fn outside_export_profile(
@@ -407,7 +413,22 @@ impl OutputTarget {
             let path = crate::worktrees::checked_user_directory(root).map_err(|_| bad())?;
             let protected = match std::fs::canonicalize(&path) {
                 Ok(real) => crate::runtime::strip_verbatim_prefix(real),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => path,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let first = Self::first_missing_component(&path).ok_or_else(bad)?;
+                    // Reserve ASCII case variants on these platforms even on
+                    // case-sensitive volumes. Never create probe files.
+                    if self.path == first
+                        || (cfg!(any(windows, target_os = "macos"))
+                            && self.path.parent() == first.parent()
+                            && self
+                                .path
+                                .as_os_str()
+                                .eq_ignore_ascii_case(first.as_os_str()))
+                    {
+                        return Err(bad());
+                    }
+                    path
+                }
                 Err(_) => return Err(bad()),
             };
             if self.path.starts_with(&protected) || protected.starts_with(&self.path) {
@@ -415,6 +436,24 @@ impl OutputTarget {
             }
         }
         Ok(())
+    }
+
+    // The destination's parent already exists. A file can block a missing
+    // root only by occupying the first absent component. Resolve the existing
+    // parent to the same physical spelling used by the selected directory.
+    fn first_missing_component(mut path: &Path) -> Option<std::path::PathBuf> {
+        while let Some(parent) = path.parent() {
+            match parent.canonicalize() {
+                Ok(real) => {
+                    return Some(
+                        crate::runtime::strip_verbatim_prefix(real).join(path.file_name()?),
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => path = parent,
+                Err(_) => return None,
+            }
+        }
+        None
     }
 
     fn select(
@@ -598,10 +637,20 @@ pub struct ParsedSessionImport {
 
 // Native and OpenCode containers have different rules for media, tools
 // and source metadata. Never let a mixed file pick one by field order.
+const MIXED_EXPORT: &str = "ambiguous session export with both session and info";
+
 fn mixed_envelope<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
-    Err(serde::de::Error::custom(
-        "ambiguous session export with both session and info",
-    ))
+    Err(serde::de::Error::custom(MIXED_EXPORT))
+}
+
+// Only omission defaults to None. Explicit null is still a supplied field
+// for IgnoredAny, and is an invalid parts array for Vec<MessagePart>.
+fn supplied<'de, D, T>(value: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(value).map(Some)
 }
 
 /// Tolerant wire shape of an export envelope: unknown fields are ignored, ids
@@ -610,8 +659,8 @@ fn mixed_envelope<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error
 #[derive(Debug, Deserialize)]
 struct ImportEnvelope {
     session: ImportSession,
-    #[serde(rename = "info", default, deserialize_with = "mixed_envelope")]
-    _other: (),
+    #[serde(default, deserialize_with = "supplied")]
+    info: Option<serde::de::IgnoredAny>,
     /// Source workspace path: validated as a string when present, ignored.
     #[serde(default, rename = "workspace_path")]
     _workspace_path: Option<String>,
@@ -649,8 +698,12 @@ struct ImportMessage {
     #[serde(default, rename = "session_id")]
     _session_id: Option<Uuid>,
     role: Role,
-    #[serde(default)]
-    parts: Vec<MessagePart>,
+    #[serde(default, deserialize_with = "supplied")]
+    parts: Option<Vec<MessagePart>>,
+    #[serde(default, deserialize_with = "supplied")]
+    text: Option<serde::de::IgnoredAny>,
+    #[serde(default, deserialize_with = "supplied")]
+    content: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     created_at: Option<i64>,
 }
@@ -782,13 +835,25 @@ fn parse_native(json: &str) -> Result<ImportInput, TransferError> {
     }
     let envelope: ImportEnvelope = serde_json::from_str(json).map_err(|error| {
         use serde_json::error::Category;
+        // Data errors may quote arbitrary values, including an entire private
+        // attachment. Only report the parser's numeric location.
+        const INVALID: &str = "this file is not a valid TruongCode session export";
         match error.classify() {
             Category::Syntax | Category::Eof => invalid("the session file is not valid JSON"),
-            _ => invalid(format!(
-                "this file is not a valid TruongCode session export: {error}"
+            _ if error.line() > 0 && error.column() > 0 => invalid(format!(
+                "{INVALID} at line {} column {}",
+                error.line(),
+                error.column()
             )),
+            _ => invalid(INVALID),
         }
     })?;
+    // Keep this specific diagnostic without inspecting a serde error string.
+    if envelope.info.is_some() {
+        return Err(invalid(format!(
+            "this file is not a valid TruongCode session export: {MIXED_EXPORT}"
+        )));
+    }
 
     if envelope.messages.len() > MAX_IMPORT_MESSAGES {
         return Err(invalid(format!(
@@ -799,7 +864,8 @@ fn parse_native(json: &str) -> Result<ImportInput, TransferError> {
     let total_parts: usize = envelope
         .messages
         .iter()
-        .map(|message| message.parts.len())
+        .filter_map(|message| message.parts.as_ref())
+        .map(Vec::len)
         .sum();
     if total_parts > MAX_IMPORT_TOTAL_PARTS {
         return Err(invalid(format!(
@@ -807,11 +873,17 @@ fn parse_native(json: &str) -> Result<ImportInput, TransferError> {
         )));
     }
     for (index, message) in envelope.messages.iter().enumerate() {
-        if message.parts.len() > MAX_IMPORT_PARTS_PER_MESSAGE {
+        if message.parts.is_none() && (message.text.is_some() || message.content.is_some()) {
             return Err(invalid(format!(
-                "message {} has too many parts ({}, limit {MAX_IMPORT_PARTS_PER_MESSAGE})",
-                index + 1,
-                message.parts.len()
+                "message {} has text or content but no parts array. Choose a complete session export.",
+                index + 1
+            )));
+        }
+        let count = message.parts.as_ref().map_or(0, Vec::len);
+        if count > MAX_IMPORT_PARTS_PER_MESSAGE {
+            return Err(invalid(format!(
+                "message {} has too many parts ({count}, limit {MAX_IMPORT_PARTS_PER_MESSAGE})",
+                index + 1
             )));
         }
     }
@@ -867,7 +939,7 @@ fn parse_native(json: &str) -> Result<ImportInput, TransferError> {
             Some(value) => value,
             None => now_millis(),
         };
-        let mut parts = message.parts;
+        let mut parts = message.parts.unwrap_or_default();
         validate_parts(position, message.role, &mut parts, &id_map)?;
         messages.push(ImportedMessage {
             id: new_ids[index],

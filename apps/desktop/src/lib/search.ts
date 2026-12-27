@@ -287,16 +287,29 @@ export function checkedSearchPage(
   page: VisibleSessionSearch | SessionSearchHit[],
   filters: SessionSearchVisibility,
   limit: typeof SEARCH_RESULT_LIMIT | typeof SEARCH_EXPANDED_LIMIT = SEARCH_RESULT_LIMIT,
-) {
+): {
+  hits: SessionSearchHit[];
+  counts: { archived: number; hidden: number; archivedRows: string[] } | null;
+  next?: VisibleSessionSearch['next'];
+  partial?: true;
+} {
   if (Array.isArray(page)) {
     // A bounded legacy page cannot be re-ranked or date-filtered locally.
-    if (filters.criteria) throw new Error('This app version cannot apply these filters. Reset filters or update the app.');
+    if (filters.criteria || filters.cursor) throw new Error('This app version cannot apply these filters. Reset filters or update the app.');
     return { hits: page, counts: null };
   }
   const invalid = () => new Error('The search results changed. Try again.');
   const count = (value: number) => Number.isSafeInteger(value) && value >= 0 && value <= 500;
   if (!page || !Array.isArray(page.hits) || page.hits.length > limit ||
       !count(page.hidden_count) || !count(page.archived_count)) throw invalid();
+  // A continuation belongs to this result only. Never follow a malformed,
+  // looping or contradictory page, even if the individual hits look valid.
+  const { next, partial } = page;
+  if ((next !== undefined && (!next || typeof next.cursor !== 'string' ||
+        !/^[0-9a-f]{36}$/.test(next.cursor) || next.cursor === filters.cursor ||
+        (next.kind !== 'matches' && next.kind !== 'older') ||
+        (next.kind === 'matches' && page.hits.length !== limit))) ||
+      (partial !== undefined && (partial !== true || page.hits.length > 1))) throw invalid();
   const excluded = new Set(filters.omitted);
   const hidden = new Set(filters.hidden);
   const archived = new Set(filters.archived);
@@ -311,7 +324,11 @@ export function checkedSearchPage(
     if (hidden.has(row.id)) hiddenRows++;
   }
   if (archivedRows.length > page.archived_count || hiddenRows > page.hidden_count) throw invalid();
-  return { hits: page.hits, counts: { archived: page.archived_count, hidden: page.hidden_count, archivedRows } };
+  return {
+    hits: page.hits, counts: { archived: page.archived_count, hidden: page.hidden_count, archivedRows },
+    ...(next ? { next: { kind: next.kind, cursor: next.cursor } } : {}),
+    ...(partial ? { partial } : {}),
+  };
 }
 
 /**

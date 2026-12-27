@@ -1345,3 +1345,126 @@ describe('server-filtered session pages', () => {
     expect(document.querySelector('.search-error')?.textContent).toContain('Please refresh');
   });
 });
+
+describe('searching later groups of chats', () => {
+  const props = { initialWorkspace: other, initialQuery: 'match', pinnedIds: [b!.id] };
+  const older = { kind: 'older', cursor: 'a'.repeat(36) };
+  const next = '[data-search-page=next]';
+  const previous = '[data-search-page=previous]';
+  const restart = '[data-search-page=restart]';
+  const summary = () => document.querySelector('.search-summary')!.textContent;
+  const batch = (offset: number, count: number) => ({
+    hits: Array.from({ length: count }, (_, index) => ({
+      ...b!, id: '72000000-1111-4111-8111-' + String(offset + index).padStart(12, '0'),
+      title: 'Search result ' + (offset + index), archived: false,
+    })),
+    hidden_count: 0, archived_count: 0,
+  });
+  async function initial(count = 0) {
+    find.mockResolvedValueOnce({ ...batch(1, count), next: older });
+    await show(props);
+    await settle();
+    expect(document.querySelector(next)?.textContent).toBe('Search older chats');
+  }
+
+  it('keeps a way forward from an empty scan and reloads the first group on return', async () => {
+    await initial();
+    expect(titles()).toEqual([]);
+    expect(host.textContent).toContain('No matches on this page');
+    expect(summary()).toContain('older chats available');
+    find.mockResolvedValueOnce({ ...batch(51, 1), partial: true });
+    await click(next);
+    expect(titles()).toEqual(['Search result 51']);
+    const [first, second] = searches();
+    expect(second).toEqual({
+      ...first, limit: 100, visibility: { ...first.visibility, cursor: older.cursor },
+      request: { consumer: first.request.consumer, sequence: first.request.sequence + 1 },
+    });
+    expect(document.querySelector(next)).toBeNull();
+    expect(document.activeElement?.querySelector('.session-result-title')?.textContent).toBe('Search result 51');
+    expect(summary()).toContain('page 2');
+    expect(summary()).toContain('long chat');
+    expect(summary()).not.toContain('older chats');
+    find.mockResolvedValueOnce({ ...batch(2, 2), next: older });
+    await click(previous);
+    expect(searches()[2].visibility).toEqual(first.visibility);
+    expect(titles()).toEqual(['Search result 2', 'Search result 3']);
+    expect(document.querySelector(previous)).toBeNull();
+    expect(summary()).not.toContain('long chat');
+    expect(query().value).toBe('match');
+    expect(scope().value).toBe(other);
+    expect(cancellations()).toHaveLength(0);
+  });
+
+  it('uses the latest expanded position, then pages within a batch before searching older chats', async () => {
+    const matches = { kind: 'matches', cursor: 'b'.repeat(36) };
+    find.mockResolvedValueOnce({ ...batch(1, 50), next: matches });
+    await show(props);
+    await settle();
+    const expanded = { ...matches, cursor: 'c'.repeat(36) };
+    find.mockResolvedValueOnce({ ...batch(1, 100), next: expanded });
+    await click('[data-search-page=expand]');
+    expect(titles()).toHaveLength(100);
+    expect(document.querySelector(next)?.textContent).toBe('Next matches');
+    expect(searches()[1].visibility.cursor).toBeUndefined();
+    find.mockResolvedValueOnce({ ...batch(101, 5), next: older });
+    await click(next);
+    expect(searches()[2].visibility.cursor).toBe(expanded.cursor);
+    expect(titles()).toHaveLength(5);
+    expect(titles()[0]).toBe('Search result 101');
+    find.mockResolvedValueOnce(batch(200, 1));
+    await click(next);
+    expect(searches()[3].visibility.cursor).toBe(older.cursor);
+    expect(titles()).toEqual(['Search result 200']);
+    expect(document.querySelector(restart)).not.toBeNull();
+    find.mockResolvedValueOnce({ ...batch(101, 5), next: older });
+    await click(previous);
+    expect(searches()[4].visibility.cursor).toBe(expanded.cursor);
+    expect(titles()).toHaveLength(5);
+    expect(summary()).toContain('page 2');
+  });
+
+  it('retains the current batch on a repeated owner or error and restarts without any position', async () => {
+    await initial(1);
+    find.mockResolvedValueOnce(batch(1, 1));
+    await click(next);
+    expect(host.textContent).toContain('Could not load more results');
+    expect(titles()).toEqual(['Search result 1']);
+    find.mockRejectedValueOnce(new Error('private stale history'));
+    await click(next);
+    expect(host.textContent).not.toContain('private stale history');
+    expect(titles()).toEqual(['Search result 1']);
+    find.mockResolvedValueOnce(batch(33, 1));
+    const staleButton = document.querySelector<HTMLButtonElement>(next)!;
+    await click(restart);
+    expect(document.querySelector(next)).toBeNull();
+    expect(staleButton.isConnected).toBe(false);
+    await act(async () => staleButton.click());
+    expect(searches()).toHaveLength(3);
+    await settle();
+    expect(titles()).toEqual(['Search result 33']);
+    expect(searches()[3].visibility.cursor).toBeUndefined();
+    expect(searches()[3].limit).toBe(50);
+    expect(document.activeElement).toBe(query());
+  });
+
+  it.each(['blur','cancel','filters','workspace','escape','pending'])(
+    'drops late pages on %s, without mixing results', async kind => {
+      await initial(1);
+      let deliver!: (data: unknown) => void;
+      find.mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
+      await click(next);
+      expect(document.querySelector(next)?.textContent).toContain('Cancel');
+      if (kind === 'blur') act(() => query().focus());
+      if (kind === 'cancel') await click(next);
+      if (kind === 'filters') await click('.search-hidden-toggle');
+      if (kind === 'workspace') await change(here);
+      if (kind === 'escape') await key(document.querySelector(next)!, 'Escape', {});
+      if (kind === 'pending') await show({ ...props, pendingSessionId: b!.id });
+      expect(cancellations()).toEqual([{ request: searches()[1].request }]);
+      await act(async () => deliver(batch(51, 1)));
+      expect(titles()).not.toContain('Search result 51');
+      expect(searches()).toHaveLength(2);
+    },
+  );
+});

@@ -119,9 +119,7 @@ pub(super) fn mention_at(text: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok()
 }
 
-/// An assistant cannot create a destination by formatting part of a
-/// link, code span, filename or similarly shaped identifier. Only one
-/// literal in a short, unambiguous line of prose is eligible.
+/// Check one literal without inferring links from filenames or prose.
 pub(super) fn reply_mention(text: &str) -> Option<Uuid> {
     let (before, _) = text.split_once(PREFIX)?;
     let token = &text[before.len()..];
@@ -150,12 +148,7 @@ pub(super) fn reply_reference(text: &str) -> Option<ReplyReference> {
     };
     let (code, tail) = rest.split_once('`')?;
     let id = code.strip_prefix(PREFIX).unwrap_or(code);
-    if id.len() != 36
-        || [before, tail].iter().any(|part| {
-            part.split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
-                .any(|token| token.len() == 36 && Uuid::parse_str(token).is_ok())
-        })
-    {
+    if id.len() != 36 || bare_id(before) || bare_id(tail) {
         return None;
     }
     Some(ReplyReference {
@@ -164,35 +157,95 @@ pub(super) fn reply_reference(text: &str) -> Option<ReplyReference> {
     })
 }
 
-fn reply_prose(text: &str, before: &str, tail: &str, id: Uuid) -> Option<Uuid> {
-    if text.len() > 4096
-        || text.trim() != text
-        || text.starts_with("- ")
-        || text.split_once(". ").is_some_and(|(prefix, _)| {
+fn bare_id(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+        .any(|token| token.len() == 36 && Uuid::parse_str(token).is_ok())
+}
+
+fn prose_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, ' ' | '.' | ',' | ';' | '?' | '!' | ':' | '\'' | '-')
+}
+
+fn prose_paragraph(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 4096
+        && text.trim() == text
+        && !text.starts_with("- ")
+        && !text.split_once(". ").is_some_and(|(prefix, _)| {
             !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit())
         })
-        || text
+        && !text
             .as_bytes()
             .windows(4)
             .any(|w| w.eq_ignore_ascii_case(b"www."))
-        || text
+        && !text
             .as_bytes()
             .windows(7)
             .any(|w| w.eq_ignore_ascii_case(b"mailto:"))
-    {
-        return None;
-    }
+}
+
+fn reply_prose(text: &str, before: &str, tail: &str, id: Uuid) -> Option<Uuid> {
     let after = tail.strip_prefix(['.', ',', ';', '?', '!']).unwrap_or(tail);
     if id.is_nil()
+        || !prose_paragraph(text)
         || (!before.is_empty() && !before.ends_with(' '))
         || (!after.is_empty() && !after.starts_with(' '))
-        || !before.chars().chain(after.chars()).all(|c| {
-            c.is_alphanumeric() || matches!(c, ' ' | '.' | ',' | ';' | '?' | '!' | ':' | '\'' | '-')
-        })
+        || !before.chars().chain(after.chars()).all(prose_char)
     {
         return None;
     }
     Some(id)
+}
+
+pub(super) struct ReplyTarget {
+    pub id: Uuid,
+    pub visible: std::ops::Range<usize>,
+}
+
+/// Admit the entire reply or none of it. The only syntax that can be
+/// stripped is one pair of backticks around a complete ID. The byte
+/// offsets address the corresponding projection with those pairs removed.
+pub(super) fn reply_targets(text: &str, source: bool) -> Option<Vec<ReplyTarget>> {
+    if text.len() > 4096 || !text.contains(['@', '`']) || (source && text.contains('`')) {
+        return None;
+    }
+    let mut targets = Vec::new();
+    let mut offset = 0;
+    for paragraph in text.split("\n\n") {
+        if !prose_paragraph(paragraph) {
+            return None;
+        }
+        for word in paragraph.split(' ') {
+            if word.contains(['@', '`']) {
+                let reference = reply_reference(word)?;
+                if targets.len() >= 8
+                    || targets
+                        .iter()
+                        .any(|t: &ReplyTarget| t.id == reference.target)
+                {
+                    return None;
+                }
+                let len = reference
+                    .inline
+                    .as_ref()
+                    .map_or(MENTION_LEN, |span| span.len());
+                targets.push(ReplyTarget {
+                    id: reference.target,
+                    visible: offset..offset + len,
+                });
+                offset += word.len() - if reference.inline.is_some() { 2 } else { 0 };
+            } else {
+                if !word.chars().all(prose_char) || word.starts_with('-') || bare_id(word) {
+                    return None;
+                }
+                offset += word.len();
+            }
+            offset += 1;
+        }
+        // The last word accounted for one separator. Paragraphs have two.
+        offset += 1;
+    }
+    (!targets.is_empty()).then_some(targets)
 }
 
 /// An open, idle, distinct primary chat. No title or transcript is held.

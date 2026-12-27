@@ -1078,6 +1078,7 @@ pub(super) struct ActivityLinks {
     pub workers: Option<ratatui::layout::Rect>,
     pub shells: Option<ratatui::layout::Rect>,
     pub switch: Option<(ratatui::layout::Rect, super::completions::BuiltinCommand)>,
+    pub terminal: Option<(ratatui::layout::Rect, super::completions::BuiltinCommand)>,
 }
 
 // Pure navigation. The receipt identifies a painted viewport, never the
@@ -1110,9 +1111,13 @@ impl Latest {
     fn current(&self, state: &AppState) -> bool {
         let offered = match self.links.switch {
             Some((_, tab)) => state.activity_tab() == Some(tab),
-            None => state.offers_latest(),
+            None => self.links.terminal.is_some() || state.offers_latest(),
         };
         offered
+            && self
+                .links
+                .terminal
+                .is_none_or(|(_, owner)| state.terminal_link_owner() == Some(owner))
             && self.mode == state.mode
             && self.turn == state.shell_turn
             && state.active_workers().eq(self.workers.iter().copied())
@@ -1241,7 +1246,11 @@ impl AppState {
             .links
             .switch
             .is_some_and(|(rect, _)| rect.contains(point.into()));
-        if !(switch || workers || shells || pointer.hit.contains(point.into()))
+        let terminal = pointer
+            .links
+            .terminal
+            .is_some_and(|(rect, _)| rect.contains(point.into()));
+        if !(switch || terminal || workers || shells || pointer.hit.contains(point.into()))
             || !pointer.current(self)
         {
             return None;
@@ -1253,6 +1262,8 @@ impl AppState {
             return None;
         } else if switch {
             self.switch_activity()
+        } else if terminal {
+            self.select_activity_terminal()
         } else if workers {
             self.request_workers(false)
         } else if shells {

@@ -757,6 +757,12 @@ fn draw_chat(
                 && state.pending_question.is_none()
                 && state.pending_secret.is_none(),
         );
+        let screen = state
+            .activity_terminal_available()
+            .then(|| frame.area().as_size());
+        if let Overlay::Workers(menu) = &mut state.overlay {
+            menu.terminal_screen = screen;
+        }
     }
     if let Overlay::Jobs(menu) = &mut state.overlay {
         jobs::prepare(
@@ -1314,6 +1320,7 @@ fn draw_frame(
     modals.status = status;
     if interactive {
         modals.status.activity.switch = activity_tabs(frame, area, state, &theme);
+        modals.status.activity.terminal = activity_terminal(frame, area, state, &theme);
     }
     modals.queue_labels = queue_labels;
     modals.composer_targets = composer_targets;
@@ -1326,6 +1333,41 @@ fn draw_frame(
 // ---------------------------------------------------------------------------
 // Status rail
 // ---------------------------------------------------------------------------
+
+/// Keyboard hint in either dialog, with a target only on underlined cells.
+fn activity_terminal(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> Option<(Rect, BuiltinCommand)> {
+    if !state.activity_terminal_ready() {
+        return None;
+    }
+    let panel = match &state.overlay {
+        Overlay::Workers(_) => workers::rect(area)?,
+        Overlay::Jobs(_) => jobs::geometry(area)?,
+        _ => return None,
+    };
+    let owner = state.terminal_link_owner();
+    let style = Style::new().fg(theme.accent_soft).bg(theme.surface);
+    let strip = Rect::new(panel.right() - 16, panel.bottom() - 1, 14, 1);
+    let label = Rect::new(strip.x + 1, strip.y, strip.width - 2, 1);
+    let hint_style = if owner.is_some() {
+        style.add_modifier(Modifier::UNDERLINED)
+    } else {
+        style
+    };
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled(" ", style),
+            Span::styled("F2 Terminals", hint_style),
+            Span::styled(" ", style),
+        ]),
+        strip,
+    );
+    owner.map(|tab| (label, tab))
+}
 
 /// The right side of the list border is free at the minimum size shared
 /// by both dialogs. Only the inactive tab is a target, never a row or a

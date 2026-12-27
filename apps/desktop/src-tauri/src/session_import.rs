@@ -126,6 +126,16 @@ struct ImportSession {
     updated_at: Option<i64>,
 }
 
+// Only omission defaults to None. Explicit null is still a supplied field
+// for IgnoredAny, and is an invalid parts array for Vec<MessagePart>.
+fn supplied<'de, D, T>(value: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(value).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct ImportMessage {
     /// Source message id: validated as a UUID when present, used only for the
@@ -136,8 +146,12 @@ struct ImportMessage {
     #[serde(default, rename = "session_id")]
     _session_id: Option<Uuid>,
     role: Role,
-    #[serde(default)]
-    parts: Vec<MessagePart>,
+    #[serde(default, deserialize_with = "supplied")]
+    parts: Option<Vec<MessagePart>>,
+    #[serde(default, deserialize_with = "supplied")]
+    text: Option<serde::de::IgnoredAny>,
+    #[serde(default, deserialize_with = "supplied")]
+    content: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     created_at: Option<i64>,
 }
@@ -181,7 +195,8 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, String> {
     let total_parts: usize = envelope
         .messages
         .iter()
-        .map(|message| message.parts.len())
+        .filter_map(|message| message.parts.as_ref())
+        .map(Vec::len)
         .sum();
     if total_parts > MAX_IMPORT_TOTAL_PARTS {
         return Err(format!(
@@ -189,12 +204,17 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, String> {
         ));
     }
     for (index, message) in envelope.messages.iter().enumerate() {
-        if message.parts.len() > MAX_IMPORT_PARTS_PER_MESSAGE {
+        if message.parts.is_none() && (message.text.is_some() || message.content.is_some()) {
             return Err(format!(
-                "Message {} has too many parts ({}, limit {}).",
-                index + 1,
-                message.parts.len(),
-                MAX_IMPORT_PARTS_PER_MESSAGE
+                "Message {} has text or content but no parts array. Choose a complete session export.",
+                index + 1
+            ));
+        }
+        let count = message.parts.as_ref().map_or(0, Vec::len);
+        if count > MAX_IMPORT_PARTS_PER_MESSAGE {
+            return Err(format!(
+                "Message {} has too many parts ({count}, limit {MAX_IMPORT_PARTS_PER_MESSAGE}).",
+                index + 1
             ));
         }
     }
@@ -246,7 +266,7 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, String> {
             Some(value) => value,
             None => now_millis(),
         };
-        let mut parts = message.parts;
+        let mut parts = message.parts.unwrap_or_default();
         validate_parts(position, message.role, &mut parts, &id_map)?;
         messages.push(ImportedMessage {
             id: new_ids[index],
@@ -579,6 +599,50 @@ mod tests {
             ],
             "future_unknown_field": { "tolerated": true }
         })
+    }
+
+    #[test]
+    fn native_parts_are_optional_only_for_messages_without_alternate_content() {
+        for parts in [Value::Null, json!({"text":"private"}), json!("private")] {
+            let payload = json!({"session":{}, "messages":[{"role":"user","parts":parts}]});
+            let error = parse_session_import(&payload.to_string()).unwrap_err();
+            assert!(!error.contains("private"));
+        }
+        let payload = json!({"session":{}, "messages":[
+            {"role":"user", "extension":"future"},
+            {"role":"assistant", "parts":[], "text":"ignored"},
+            {"role":"user", "parts":[{"type":"text","text":"kept"}], "content":["ignored"]}
+        ]});
+        let parsed = parse_session_import(&payload.to_string()).unwrap();
+        assert_eq!(parsed.messages.len(), 3);
+        assert!(parsed.messages[0].parts.is_empty() && parsed.messages[1].parts.is_empty());
+        assert_eq!(parsed.messages[2].parts, vec![MessagePart::text("kept")]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn desktop_import_refuses_unmapped_message_content_before_creating_a_chat() {
+        use crate::{
+            app::AppRuntime, bridge::test_support::RecordingSink, tests::WorkspaceFixture,
+        };
+        let fixture = WorkspaceFixture::new("http://127.0.0.1:9");
+        let host =
+            AppRuntime::start(fixture.options(), std::sync::Arc::new(RecordingSink::new())).await;
+        assert!(host.list_sessions().await.unwrap().is_empty());
+        for row in [
+            json!({"role":"user","text":"private sentence"}),
+            json!({"role":"assistant","content":[{"type":"text","text":"private reply"}]}),
+            json!({"role":"user","content":null}),
+        ] {
+            let payload = json!({"session":{}, "messages":[{"role":"user","parts":[]},row]});
+            let error = host
+                .import_session_json(&payload.to_string())
+                .await
+                .unwrap_err();
+            assert!(error.contains("Message 2 has text or content but no parts array"));
+            assert!(!error.contains("private"));
+            assert!(host.list_sessions().await.unwrap().is_empty());
+        }
+        host.shutdown().await;
     }
 
     #[test]

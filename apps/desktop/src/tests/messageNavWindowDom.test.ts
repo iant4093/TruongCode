@@ -249,3 +249,85 @@ it('counts the full-session option once, hides it on search and returns to the c
   expect(selected()?.textContent).toContain('Prompt 70 of 240');
   expect(onPick).toHaveBeenCalledTimes(1);
 });
+
+const fileRows = source.map(row => ({
+  ...row, count: 2, label: 'Image One.png · PDF Label-' + row.number + '.pdf',
+}));
+
+function showFiles(media = fileRows, readingKeys = false) {
+  act(() => root.render(createElement(MessageNav, { rows: source, media, onPick, onDismiss, readingKeys })));
+}
+
+const switchView = (index: number) => act(() => {
+  container.querySelectorAll<HTMLButtonElement>('.message-nav-modes button')[index].click();
+});
+
+it.each([false, true])('restores the filter, caret, scroll and selected prompt for each view (reading keys: %s)', readingKeys => {
+  showFiles(fileRows, readingKeys);
+  query('request');
+  key('ArrowDown');
+  field().setSelectionRange(1, 3, 'backward');
+  scroll(180);
+  switchView(1);
+  expect(field().getAttribute('aria-label')).toBe('Search attachment names');
+  expect(field().value).toBe('');
+  expect(list().scrollTop).toBe(0);
+  expect(selected()?.title).toBe('Image One.png · PDF Label-510.pdf');
+  expect(options().length).toBeLessThanOrEqual(readingKeys ? 510 : 30);
+  query('LABEL');
+  scroll(1260);
+  switchView(0);
+  expect(field().value).toBe('request');
+  expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([1, 3, 'backward']);
+  expect(list().scrollTop).toBe(180);
+  expect(selected()?.textContent).toContain('Request 509');
+  expect(document.activeElement).toBe(field());
+  switchView(1);
+  expect(list().scrollTop).toBe(1260);
+  expect(field().value).toBe('LABEL');
+  query('label-38.');
+  expect(selected()?.querySelector('mark')?.textContent).toBe('Label-38.');
+  key('Enter', { repeat: true });
+  key('Enter', { isComposing: true });
+  key('Enter', { altKey: true });
+  expect(onPick).not.toHaveBeenCalled();
+  key('Enter');
+  expect(onPick).toHaveBeenCalledExactlyOnceWith('row-38', fileRows[37]);
+});
+
+it('does not reuse an attachment selection after replacement, a stale press or a clipped option', () => {
+  showFiles();
+  switchView(1);
+  const prior = selected()!;
+  act(() => { prior.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
+  const refreshed = fileRows.map(row => ({ ...row, label: 'Image Changed.png' }));
+  showFiles(refreshed);
+  act(() => { prior.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
+  key('Enter');
+  expect(onPick).not.toHaveBeenCalled();
+  expect(selected()).toBeNull();
+  query('#47');
+  const clipped = selected()!;
+  vi.spyOn(clipped, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -8, 400, PROMPT_HEIGHT));
+  act(() => clipped.click());
+  key('Enter');
+  expect(onPick).not.toHaveBeenCalled();
+  expect(selected()).toBeNull();
+  showFiles([]);
+  expect(container.textContent).toContain('No matching attachments.');
+  key('Enter');
+  expect(onPick).not.toHaveBeenCalled();
+  showFiles(refreshed);
+  query('#8');
+  act(() => selected()!.click());
+  expect(onPick).toHaveBeenCalledExactlyOnceWith('row-8', refreshed[7]);
+});
+
+it('keeps attachment navigation out of the existing fork and detached pickers', () => {
+  show(40, { fork: true });
+  expect(container.querySelector('.message-nav-modes')).toBeNull();
+  show(40);
+  expect(container.querySelector('.message-nav-modes')).toBeNull();
+  showFiles([]);
+  expect(container.querySelector('.message-nav-modes')).toBeNull();
+});

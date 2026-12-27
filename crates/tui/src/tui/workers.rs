@@ -73,6 +73,7 @@ pub struct Menu {
     pub(in crate::tui) confirm: Option<Uuid>,
     pub(in crate::tui) details: Option<Details>,
     pub(in crate::tui) visible: bool,
+    pub(in crate::tui) terminal_screen: Option<ratatui::layout::Size>,
     pub(in crate::tui) notice: Option<&'static str>,
 }
 
@@ -86,6 +87,12 @@ impl Menu {
     pub(in crate::tui) fn disarm(&mut self) {
         self.confirm = None;
         self.visible = false;
+        self.terminal_screen = None;
+    }
+    pub(in crate::tui) fn check_terminal_screen(&mut self, size: ratatui::layout::Size) {
+        if self.terminal_screen != Some(size) {
+            self.terminal_screen = None;
+        }
     }
     pub(in crate::tui) fn update(&mut self, rows: Vec<Row>, truncated: bool) {
         let selected = self.row().map(|r| r.id);
@@ -261,6 +268,7 @@ impl AppState {
             confirm: None,
             details: None,
             visible: false,
+            terminal_screen: None,
             notice: None,
         });
         let request = menu.action(Action::List);

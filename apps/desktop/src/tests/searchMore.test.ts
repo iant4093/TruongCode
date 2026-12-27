@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import type { SessionSearchVisibility } from '../contract';
 import { checkedSearchPage, SEARCH_EXPANDED_LIMIT, SEARCH_RESULT_LIMIT } from '../lib/search';
-import { expandedResults } from '../lib/searchMore';
+import { adjacentResults, destination, expandedResults, type SearchTrail } from '../lib/searchMore';
 import { session } from './fixtures';
 
 const workspace = '/work/雪';
@@ -47,4 +47,41 @@ it('rejects legacy, incomplete, mixed-scope and overfull expansions and changed 
   for (const key of ['archived', 'omitted', 'hidden']) {
     expect(() => expandedResults(first, page, { ...filters, [key]: [hits.at(-1)!.id] }, workspace)).toThrow();
   }
+});
+
+it('accepts bounded positions only on coherent filtered responses', () => {
+  const older = { kind: 'older' as const, cursor: 'e'.repeat(36) };
+  const matches = { kind: 'matches' as const, cursor: 'a'.repeat(36) };
+  const last = { ...page, hits: hits.slice(-1), next: older, partial: true as const };
+  const full = { ...page, hits: first, next: matches };
+  expect(checkedSearchPage(last, filters)).toMatchObject({ next: older, partial: true });
+  expect(checkedSearchPage(full, filters).next).toEqual(matches);
+  expect(() => checkedSearchPage({ ...last, next: matches }, filters)).toThrow();
+  expect(() => checkedSearchPage({ ...full, partial: true }, filters)).toThrow();
+  expect(() => checkedSearchPage(last, { ...filters, cursor: older.cursor })).toThrow();
+  expect(() => checkedSearchPage(first, { ...filters, cursor: older.cursor })).toThrow();
+  for (const cursor of ['', 'a'.repeat(35), 'a'.repeat(37), 'A'.repeat(36), 'a'.repeat(35) + '\n']) {
+    expect(() => checkedSearchPage({ ...full, next: { ...matches, cursor } }, filters)).toThrow();
+  }
+});
+
+it('visits only distinct, scoped results and bounds local history to positions', () => {
+  const token = '1'.repeat(36);
+  const second = destination(undefined, token);
+  expect(second).toEqual({ number: 2, cursors: [null, token] });
+  expect(destination(second, null)).toEqual({ number: 1, cursors: [null] });
+  expect(() => destination(undefined, null)).toThrow();
+  expect(() => destination(second, token)).toThrow();
+  const rest = { ...page, hits: hits.slice(50) };
+  const scope = { ...filters, cursor: token };
+  expect(adjacentResults(first, rest, scope, workspace, second).hits).toEqual(rest.hits);
+  expect(() => adjacentResults(first, page, scope, workspace, second)).toThrow();
+  expect(() => adjacentResults(first, rest, scope, '/work/other', second)).toThrow();
+  expect(() => adjacentResults(first, rest, filters, workspace, second)).toThrow();
+  expect(() => adjacentResults(first, [], scope, workspace, second)).toThrow();
+  let state: SearchTrail | undefined;
+  for (let i = 1; i < 100; i++) state = destination(state, String(i).padStart(36, '0'));
+  expect(state?.number).toBe(100);
+  expect(state?.cursors).toHaveLength(32);
+  expect(JSON.stringify(state)).not.toContain(hits[0]!.title);
 });

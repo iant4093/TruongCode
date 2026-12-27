@@ -1,6 +1,128 @@
 use super::*;
 
 #[tokio::test]
+async fn activity_terminals_key_needs_a_current_idle_visible_list_even_without_mouse_capture() {
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    for jobs in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config(ALLOW);
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = false;
+        submit_draft(&mut host, if jobs { "/jobs" } else { "/workers" }).await;
+        settle(&mut host).await;
+        host.state.composer.set_text("preserved draft");
+        let f2 = KeyCode::F(2);
+        key(&mut host, f2).await;
+        assert!(!host.state.terminals.private());
+        assert!(fork_picker::draw(&mut host, 32, 9).contains("Enlarge"));
+        key(&mut host, f2).await;
+        assert!(!host.state.terminals.private());
+        assert!(screen(&mut host).contains("F2 Terminals"));
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+                f2,
+                KeyModifiers::NONE,
+                kind,
+            )))
+            .await;
+            assert!(!host.state.terminals.private());
+        }
+        host.handle_terminal_event(Event::Key(KeyEvent::new(f2, KeyModifiers::SHIFT)))
+            .await;
+        assert!(!host.state.terminals.private());
+        let changed = ratatui::layout::Size::new(105, 26);
+        match &mut host.state.overlay {
+            Overlay::Workers(menu) => menu.check_terminal_screen(changed),
+            Overlay::Jobs(menu) => menu.check_screen(changed),
+            _ => panic!("activity list lost"),
+        }
+        key(&mut host, f2).await;
+        assert!(!host.state.terminals.private());
+        assert!(screen(&mut host).contains("F2 Terminals"));
+        host.handle_terminal_event(Event::FocusLost).await;
+        assert!(!screen(&mut host).contains("F2 Terminals"));
+        host.handle_terminal_event(Event::FocusGained).await;
+        key(&mut host, f2).await;
+        assert!(!host.state.terminals.private());
+        assert!(screen(&mut host).contains("F2 Terminals"));
+        host.handle_terminal_event(Event::Resize(106, 26)).await;
+        key(&mut host, f2).await;
+        assert!(!host.state.terminals.private());
+        assert!(screen(&mut host).contains("F2 Terminals"));
+        key(&mut host, f2).await;
+        let menu = screen(&mut host);
+        assert!(
+            menu.contains("Local terminals") && menu.contains("› + New terminal"),
+            "{menu}"
+        );
+        assert!(!menu.contains("Type OPEN") && !menu.contains("preserved draft"));
+        assert_eq!(host.state.composer.text(), "preserved draft");
+        assert!(!host.state.busy);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn activity_terminals_key_stays_out_of_modal_idle_transitions_and_other_owners() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let worker = saved_session(&host, "worker", Some(id));
+    let job = register(id, host.runtime.workspace_root.clone());
+    job.append_output(b"inspected\n");
+    submit_draft(&mut host, "/workers").await;
+    assert!(screen(&mut host).contains("F2 Terminals"));
+    key(&mut host, KeyCode::Tab).await;
+    assert!(!screen(&mut host).contains("F2 Terminals"));
+    key(&mut host, KeyCode::F(2)).await;
+    assert!(matches!(&host.state.overlay, Overlay::Workers(menu) if menu.details.is_some()));
+    key(&mut host, KeyCode::Esc).await;
+    for jobs in [false, true] {
+        assert!(screen(&mut host).contains("F2 Terminals"));
+        host.state.busy = true;
+        assert!(!host.state.activity_terminal_ready());
+        host.state.busy = false;
+        host.state.worker_parent = Some(worker.id);
+        assert!(!host.state.activity_terminal_ready());
+        host.state.worker_parent = None;
+        host.state.session_id = Some(worker.id);
+        assert!(!host.state.activity_terminal_ready());
+        host.state.session_id = Some(id);
+        host.state.view.hide_tool_details = true;
+        assert!(!screen(&mut host).contains("F2 Terminals"));
+        key(&mut host, KeyCode::F(2)).await;
+        assert!(!host.state.terminals.private());
+        host.state.view.hide_tool_details = false;
+        assert!(screen(&mut host).contains("F2 Terminals"));
+        if !jobs {
+            key(&mut host, KeyCode::Right).await;
+            settle(&mut host).await;
+        }
+    }
+    key(&mut host, KeyCode::Enter).await;
+    settle(&mut host).await;
+    let output = screen(&mut host);
+    assert!(output.contains("inspected") && !output.contains("F2 Terminals"));
+    key(&mut host, KeyCode::F(2)).await;
+    assert!(panel(&host).output.is_some());
+    key(&mut host, KeyCode::Esc).await;
+    assert!(screen(&mut host).contains("F2 Terminals"));
+    ctrl(&mut host, 'd').await;
+    assert!(panel(&host).confirm.is_some());
+    assert!(!screen(&mut host).contains("F2 Terminals"));
+    key(&mut host, KeyCode::F(2)).await;
+    assert!(!host.state.terminals.private() && job.kill_reason().is_none());
+    assert_eq!(host.session_id, id);
+    assert!(provider.turn_requests().is_empty());
+    finish(&job);
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn activity_down_prefers_authorized_running_shells_and_switches_only_at_the_list() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

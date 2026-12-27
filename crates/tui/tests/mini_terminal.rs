@@ -6020,6 +6020,133 @@ fn mini_pty_keeps_workers_off_primary_screen_and_returns_to_scrollback() {
 }
 
 #[test]
+fn activity_terminals_pointer_opens_only_the_existing_picker_in_both_layouts() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[mode],
+            None,
+            None,
+            None,
+            None,
+        );
+        cmd.env("SHELL", "/bin/sh");
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY", "● ready"]);
+        for jobs in [false, true] {
+            term.send(b"\x1b[B");
+            screen.wait(&mut term, &["No active workers", "F2 Terminals"]);
+            if jobs {
+                term.send(b"\x1b[C");
+                screen.wait(&mut term, &["permission required", "bash_output list"]);
+                term.send(b"y");
+                screen.wait(
+                    &mut term,
+                    &["Background jobs", "unreported", "F2 Terminals"],
+                );
+            }
+            let contents = screen.parser.screen().contents();
+            let (x, y) = contents
+                .lines()
+                .enumerate()
+                .find_map(|(row, line)| {
+                    let (prefix, _) = line.split_once("F2 Terminals")?;
+                    Some((ratatui::text::Span::raw(prefix).width() + 5, row + 1))
+                })
+                .unwrap();
+            term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\r").as_bytes());
+            screen.check(
+                &mut term,
+                &["Local terminals", "› + New terminal", "Esc Hide"],
+                &["Type OPEN", "Open local terminal", "Terminal 1"],
+            );
+            term.send(F12);
+            screen.check(
+                &mut term,
+                &["RECENT_REPLY", "● ready"],
+                &["Local terminals"],
+            );
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "No active workers",
+            "F2 Terminals",
+            "Background jobs",
+            "Local terminals",
+        ] {
+            assert!(!public.contains(hidden), "{mode} leaked {hidden}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("Type OPEN"));
+    }
+}
+
+#[test]
+fn activity_terminals_key_opens_only_a_private_list_from_workers_and_jobs() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[mode],
+            None,
+            None,
+            None,
+            None,
+        );
+        cmd.env("SHELL", "/bin/sh");
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY", "● ready"]);
+        for jobs in [false, true] {
+            term.send(b"\x1b[B");
+            screen.wait(&mut term, &["No active workers", "F2 Terminals"]);
+            if jobs {
+                term.send(b"\x1b[C");
+                screen.check(
+                    &mut term,
+                    &["permission required", "bash_output list"],
+                    &["F2 Terminals", "New terminal"],
+                );
+                term.send(b"y");
+                screen.wait(
+                    &mut term,
+                    &["Background jobs", "unreported", "F2 Terminals"],
+                );
+            }
+            // Typeahead after F2 cannot even request a shell review.
+            term.send(b"\x1bOQ\r");
+            screen.check(
+                &mut term,
+                &["Local terminals", "› + New terminal"],
+                &["Type OPEN", "Open local terminal", "Terminal 1"],
+            );
+            term.send(F12);
+            screen.check(
+                &mut term,
+                &["RECENT_REPLY", "● ready"],
+                &["Local terminals"],
+            );
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "No active workers",
+            "F2 Terminals",
+            "bash_output list",
+            "Background jobs",
+            "Local terminals",
+        ] {
+            assert!(!public.contains(hidden), "{mode} leaked {hidden}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("Type OPEN"));
+    }
+}
+
+#[test]
 fn mini_pty_activity_switching_keeps_both_panels_and_permissions_private() {
     let root = tempfile::tempdir().unwrap();
     let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);

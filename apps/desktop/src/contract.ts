@@ -2179,10 +2179,19 @@ export interface SessionSearchVisibility {
   showArchived: boolean;
   showHidden: boolean;
   criteria?: SessionSearchCriteria;
+  /** Only a continuation returned by a filtered search in this view. */
+  cursor?: string;
+}
+
+export interface SessionSearchNext {
+  kind: 'matches' | 'older';
+  cursor: string;
 }
 
 export interface VisibleSessionSearch {
   hits: (SessionSearchHit & { archived: boolean })[];
+  next?: SessionSearchNext;
+  partial?: true;
   archived_count: number;
   hidden_count: number;
 }

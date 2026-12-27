@@ -102,6 +102,20 @@ export function recordingProof(request: TurnRequest, index: number) {
   return file;
 }
 
+/** Match the displayed media metadata against the saved message without
+ * reading, decoding or requesting any attachment data. */
+export function matchesRequestMedia(request: TurnRequest, session: string, index: number): boolean {
+  const proof = proofs.get(request);
+  const files = request.attachments ?? request.images;
+  const source = proof?.media[index];
+  const shown = files?.[index];
+  if (!source || !shown || proof?.sessionId !== session || files.length !== proof.media.length) return false;
+  if (!('kind' in shown)) return source.type === 'image' && shown.name === source.name &&
+    normalizeImageMime(shown.media_type) === shown.media_type;
+  if (shown.kind === 'pdf') return source.type === 'document' && shown.name === displayDocumentName(source.name);
+  return shown.kind === 'recording' && source.type === 'recording' && !!recordingProof(request, index);
+}
+
 export function rememberRequest(request: TurnRequest, message: MessageDto) {
   const fields = split(message);
   if (!fields || message.id !== request.id || fields.text !== request.text ||

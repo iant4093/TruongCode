@@ -56,6 +56,8 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+mod paging;
+
 const UNAVAILABLE: &str = "Could not search the saved conversations.";
 const STOPPED: &str = "The search changed. Try again.";
 const BUSY: &str = "Too many searches are running. Try again.";
@@ -287,6 +289,7 @@ impl SearchCriteria {
 /// Local preferences can only narrow the primary sessions admitted by the
 /// host. SQLite archive choices and project membership are checked separately.
 pub(crate) struct SearchVisibility {
+    cursor: Option<paging::Cursor>,
     criteria: SearchCriteria,
     archived: BTreeSet<Uuid>,
     hidden: BTreeSet<Uuid>,
@@ -319,7 +322,12 @@ impl SearchVisibility {
         };
         let filter = raw
             .as_object()
-            .filter(|obj| bound && obj.len() == 6 + usize::from(obj.contains_key("criteria")))
+            .filter(|obj| {
+                bound
+                    && obj.len()
+                        == 6 + usize::from(obj.contains_key("criteria"))
+                            + usize::from(obj.contains_key("cursor"))
+            })
             .ok_or(INVALID_FILTERS)?;
         let ids = |name: &str, max: usize| {
             let list = filter
@@ -347,6 +355,7 @@ impl SearchVisibility {
                 .ok_or(INVALID_FILTERS)
         };
         Ok(Some(Self {
+            cursor: filter.get("cursor").map(paging::Cursor::read).transpose()?,
             criteria: filter
                 .get("criteria")
                 .map(SearchCriteria::read)
@@ -366,7 +375,10 @@ impl SearchVisibility {
         ranked: Vec<SessionSearchHit>,
         archives: &BTreeMap<Uuid, bool>,
         limit: usize,
-    ) -> SearchReply {
+        page: paging::Page,
+        scanned: usize,
+        partial: bool,
+    ) -> Result<SearchReply, String> {
         let mut archived_count = 0;
         let mut hidden_count = 0;
         let mut hits = Vec::new();
@@ -384,12 +396,14 @@ impl SearchVisibility {
         }
         // A stable partition preserves the host's complete relevance order.
         hits.sort_by_key(|row| !self.pinned.contains(&row.hit.session.id));
-        hits.truncate(limit);
-        SearchReply::Filtered {
+        let next = page.select(&mut hits, limit, scanned)?;
+        Ok(SearchReply::Filtered {
             hits,
             archived_count,
             hidden_count,
-        }
+            next,
+            partial: partial.then_some(true),
+        })
     }
 }
 
@@ -402,6 +416,8 @@ pub struct VisibleSearchHit {
 
 /// Existing consumers receive the original plain hit array. Filtered
 /// responses expose only counts for sessions hidden by the chosen filters.
+/// Optional continuations only identify the next group of visible matches
+/// or the next range of candidates. They never include a hidden chat ID.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum SearchReply {
@@ -410,6 +426,11 @@ pub enum SearchReply {
         hits: Vec<VisibleSearchHit>,
         archived_count: usize,
         hidden_count: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next: Option<paging::Continuation>,
+        /// A single large conversation consumed a whole scan budget.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        partial: Option<bool>,
     },
 }
 
@@ -487,17 +508,33 @@ impl SearchScan {
             }
         }
         let limit = clamp_limit(self.limit);
-        let scan_limit = if self.visibility.is_some() {
-            SEARCH_MAX_SESSIONS_SCANNED
-        } else {
-            limit
-        };
-        let mut hits = search_candidates(
+        let ordered = newest_first(&candidates);
+        let page = self
+            .visibility
+            .as_ref()
+            .map(|policy| {
+                paging::Page::new(
+                    policy,
+                    &self.query,
+                    runtime,
+                    scope,
+                    &ordered,
+                    &archives,
+                    cancelled,
+                )
+            })
+            .transpose()?;
+        let offset = page.as_ref().map_or(0, paging::Page::offset);
+        let Batch {
+            mut hits,
+            scanned,
+            partial,
+        } = search_candidates(
             repository,
-            &candidates,
+            ordered.get(offset..).ok_or(STOPPED)?,
             &archives,
             &self.query,
-            scan_limit,
+            page.is_none().then_some(limit),
             criteria,
             cancelled,
         )?;
@@ -534,10 +571,13 @@ impl SearchScan {
         }
         hits.retain(|hit| verified.get(&hit.session.id) == Some(&hit.session));
         check(cancelled)?;
-        Ok(match self.visibility {
-            Some(policy) => policy.select(hits, &archives, limit),
-            None => SearchReply::Legacy(hits),
-        })
+        match (self.visibility, page) {
+            (Some(policy), Some(page)) => {
+                policy.select(hits, &archives, limit, page, scanned, partial)
+            }
+            (None, None) => Ok(SearchReply::Legacy(hits)),
+            _ => Err(STOPPED.into()),
+        }
     }
 }
 
@@ -683,30 +723,17 @@ pub fn search_sessions(
     let archives = repository.session_archives().map_err(|_| UNAVAILABLE)?;
     search_candidates(
         repository,
-        sessions,
+        &newest_first(sessions),
         &archives,
         &query,
-        clamp_limit(limit),
+        Some(clamp_limit(limit)),
         SearchCriteria::default(),
         &AtomicBool::new(false),
     )
+    .map(|batch| batch.hits)
 }
 
-fn search_candidates(
-    repository: &SqliteRepository,
-    sessions: &[SessionRecord],
-    archives: &BTreeMap<Uuid, bool>,
-    query: &str,
-    limit: usize,
-    criteria: SearchCriteria,
-    cancelled: &AtomicBool,
-) -> Result<Vec<SessionSearchHit>, String> {
-    check(cancelled)?;
-    if query.chars().count() < SEARCH_MIN_QUERY_CHARS {
-        return Ok(Vec::new());
-    }
-    let needle = Needle::new(query);
-
+fn newest_first(sessions: &[SessionRecord]) -> Vec<&SessionRecord> {
     // Newest sessions first so the scan budgets favour recent threads; ties
     // are deterministic. Child (subagent) sessions are never searched.
     let mut candidates: Vec<&SessionRecord> = sessions
@@ -720,14 +747,40 @@ fn search_candidates(
             .then_with(|| right.created_at.cmp(&left.created_at))
             .then_with(|| left.id.cmp(&right.id))
     });
+    candidates
+}
 
+#[derive(Default)]
+struct Batch {
+    hits: Vec<SessionSearchHit>,
+    scanned: usize,
+    partial: bool,
+}
+
+fn search_candidates(
+    repository: &SqliteRepository,
+    candidates: &[&SessionRecord],
+    archives: &BTreeMap<Uuid, bool>,
+    query: &str,
+    legacy_limit: Option<usize>,
+    criteria: SearchCriteria,
+    cancelled: &AtomicBool,
+) -> Result<Batch, String> {
+    check(cancelled)?;
+    if query.chars().count() < SEARCH_MIN_QUERY_CHARS {
+        return Ok(Batch::default());
+    }
+    let needle = Needle::new(query);
+    let limit = legacy_limit.unwrap_or(SEARCH_MAX_SESSIONS_SCANNED);
+    let mut scanned = 0;
+    let mut partial = false;
     let mut hits: Vec<SessionSearchHit> = Vec::new();
     let mut budget = SearchBudget::new(
         SEARCH_MAX_MESSAGES_SCANNED,
         SEARCH_MAX_TEXT_BYTES,
         SEARCH_MAX_PART_SCAN_CHARS,
     );
-    for session in candidates.into_iter().take(SEARCH_MAX_SESSIONS_SCANNED) {
+    for &session in candidates.iter().take(SEARCH_MAX_SESSIONS_SCANNED) {
         check(cancelled)?;
         if budget.exhausted() {
             break;
@@ -754,6 +807,16 @@ fn search_candidates(
                 },
             )
             .map_err(|_| UNAVAILABLE)?;
+        // A chat that used the remainder of a partly spent budget might
+        // fit in full at the start of the next batch. Defer its title and
+        // transcript together. The first chat must always make progress.
+        if legacy_limit.is_none() && current && budget.exhausted() {
+            if scanned != 0 {
+                break;
+            }
+            partial = true;
+        }
+        scanned += 1;
         // Skip stale title matches along with their transcript fields.
         if !current {
             continue;
@@ -771,7 +834,11 @@ fn search_candidates(
     } else {
         rank_and_truncate(&mut hits, limit);
     }
-    Ok(hits)
+    Ok(Batch {
+        hits,
+        scanned,
+        partial,
+    })
 }
 
 fn rank_and_truncate(hits: &mut Vec<SessionSearchHit>, limit: usize) {
