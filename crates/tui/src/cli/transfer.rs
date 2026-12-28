@@ -804,13 +804,23 @@ pub(super) struct ImportInput {
     redacted_only: bool,
 }
 
+/// The explicit format never falls back to a native or older envelope.
+pub(super) fn parse_current_opencode(json: &str) -> Result<ImportInput, TransferError> {
+    opencode::parse(json, opencode::Projection::Current)
+}
+
 pub(super) fn parse_input(
     json: &str,
     from_opencode: bool,
     include_media: bool,
 ) -> Result<(ImportInput, bool), TransferError> {
     if from_opencode {
-        return opencode::parse(json, include_media).map(|input| (input, true));
+        let mode = if include_media {
+            opencode::Projection::Media
+        } else {
+            opencode::Projection::Text
+        };
+        return opencode::parse(json, mode).map(|input| (input, true));
     }
     // Auto-detection is deliberately text-only. Media needs two explicit
     // options even if a future caller bypasses the CLI argument checks.
@@ -818,7 +828,7 @@ pub(super) fn parse_input(
         return Err(invalid("embedded OpenCode media requires --from-opencode"));
     }
     if opencode::current_export(json) {
-        return opencode::parse(json, false).map(|input| (input, true));
+        return opencode::parse(json, opencode::Projection::Text).map(|input| (input, true));
     }
     parse_native(json).map(|input| (input, false))
 }

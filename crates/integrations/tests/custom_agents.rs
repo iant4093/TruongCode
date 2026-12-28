@@ -830,3 +830,85 @@ fn plan_file_presence_follows_the_same_snapshot_even_for_ignored_definitions() {
     }
     assert!(!empty.plan_file_present);
 }
+
+#[test]
+fn default_agent_checks_visibility_scope_and_mode_after_layering() {
+    use opencode_core::AgentMode;
+
+    let fixture = Fixture::new();
+    let paths = &fixture.paths;
+    let choose = |name: &str| {
+        fixture.write(&paths.global_config, &format!("default_agent = '{name}'\n"));
+        fixture.load()
+    };
+    for (name, properties) in [
+        ("writer", "mode: primary"),
+        ("guide", "mode: all"),
+        ("worker", "mode: subagent"),
+        ("hidden", "mode: primary\nhidden: true"),
+        ("off", "mode: primary\ndisable: true"),
+    ] {
+        fixture.write(
+            &paths.global_agents_dir.join(format!("{name}.md")),
+            &format!("---\ndescription: Trusted\n{properties}\n---\nGlobal fixture.\n"),
+        );
+    }
+    for name in ["writer", "guide"] {
+        assert_eq!(
+            choose(name).default_primary_agent(),
+            Some((AgentMode::Build, name))
+        );
+    }
+    for name in ["worker", "hidden", "off", "missing", "general", "explore"] {
+        assert_eq!(choose(name).default_primary_agent(), None, "{name}");
+    }
+
+    for name in ["writer", "project", "plan"] {
+        fixture.write(
+            &paths.project_agents_dir.join(format!("{name}.md")),
+            "---\ndescription: Project\nmode: primary\n---\nProject fixture.\n",
+        );
+        let loaded = choose(name);
+        assert_eq!(loaded.custom_agents[name].scope, ConfigScope::Project);
+        let expected = (name == "plan").then_some((AgentMode::Plan, "build"));
+        assert_eq!(loaded.default_primary_agent(), expected, "{name}");
+    }
+    assert_eq!(
+        choose("guide").default_primary_agent(),
+        Some((AgentMode::Build, "guide"))
+    );
+}
+
+#[test]
+fn default_agent_never_overrides_a_deny_through_a_global_allow_or_ask() {
+    use opencode_core::{AgentMode, PermissionEffect};
+    let fixture = Fixture::new();
+    let paths = &fixture.paths;
+    fixture.write(&paths.global_config, "default_agent = 'privatechoice'\n");
+    fixture.write(&paths.project_config, "[permissions]\nedit = 'deny'\n");
+    for (value, effect) in [
+        ("allow", PermissionEffect::Allow),
+        ("ask", PermissionEffect::Ask),
+        ("deny", PermissionEffect::Deny),
+    ] {
+        fixture.write(&paths.global_agents_dir.join("privatechoice.md"), &format!(
+            "---\ndescription: Review\nmode: primary\npermission:\n  edit: {value}\n---\nInternal prompt"
+        ));
+        let loaded = fixture.load();
+        let expected =
+            (effect == PermissionEffect::Deny).then_some((AgentMode::Build, "privatechoice"));
+        assert_eq!(loaded.default_primary_agent(), expected, "{value}");
+        // A deliberate manual selection still sees the original definition.
+        assert_eq!(
+            loaded.custom_agents["privatechoice"].permissions[0].effect,
+            effect
+        );
+        let notices = loaded.custom_agent_notices.join(" ");
+        assert_eq!(
+            notices.contains("Default agent unavailable"),
+            expected.is_none()
+        );
+        assert!(!notices.contains("privatechoice"));
+        assert!(!notices.contains("Internal prompt"));
+    }
+}

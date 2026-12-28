@@ -23,10 +23,12 @@ const REPLACE: &str =
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ConfigCommand {
-    /// Preview global model and compaction preferences from OpenCode JSON or JSONC.
+    /// Preview global agent, model and compaction preferences from OpenCode JSON or JSONC.
     ///
-    /// Only known local models and summary options can be selected. This never
-    /// imports credentials, integrations, commands, plugins or permissions.
+    /// The built-in default applies to new chats without an explicit choice.
+    /// Build can edit and Plan is read-only. Importing a default requires both
+    /// modes to use the same model. This never imports custom agents,
+    /// credentials, integrations, commands, plugins or permissions.
     /// Project overrides remain in effect.
     Import {
         /// Explicit path to the local OpenCode configuration.
@@ -52,7 +54,7 @@ fn review(paths: &ConfigPaths, file: &Path, previous: &str) -> Result<Review, Cl
     let catalog = catalog_for(paths).map_err(|_| message(UNAVAILABLE))?;
     let safe = runtime::reference_text_check(paths);
     let auth = paths.auth_store();
-    Review::parse(&text, previous, &catalog, |provider, model| {
+    Review::parse_for_workspace(paths, &text, previous, &catalog, |provider, model| {
         let check = safe.as_ref()?;
         if !check(provider) || !check(model) || !check(&format!("{provider}/{model}")) {
             return None;
@@ -147,6 +149,14 @@ pub(super) fn command(args: ConfigCommand) -> Result<i32, CliError> {
         )?;
         for row in view.choices() {
             write!(out, "  {}={}", row.key, row.value)?;
+            if row.key == "default_agent" {
+                let role = if row.value == "plan" {
+                    "Plan is read-only"
+                } else {
+                    "Build can edit"
+                };
+                write!(out, "   (built-in for new chats, {role})")?;
+            }
             if let Some(current) = &row.current {
                 write!(out, "   (current {current}, requires --replace)")?;
             }
@@ -154,6 +164,9 @@ pub(super) fn command(args: ConfigCommand) -> Result<i32, CliError> {
                 write!(out, "   (provider unavailable)")?;
             }
             writeln!(out)?;
+        }
+        if let Some(reason) = view.default_agent_notice() {
+            writeln!(out, "{reason}")?;
         }
         writeln!(
             out,

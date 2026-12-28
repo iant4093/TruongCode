@@ -4,9 +4,9 @@
 use super::super::{model, runtime, CliError, CliMode, EXIT_SUCCESS};
 use crate::{tui::sessions::validate_session_title, worktrees::WorkspaceDirectory};
 use clap::Args;
-use opencode_core::normalize_path;
+use opencode_core::{normalize_path, AgentMode};
 use opencode_integrations::config::{
-    catalog_for, load_config, load_custom_agents, resolve_model, ConfigPaths,
+    catalog_for, load_config, load_custom_agents, resolve_model, Config, ConfigPaths,
 };
 use opencode_storage::repository::{NewSession, SqliteRepository};
 use serde_json::json;
@@ -20,7 +20,7 @@ pub(super) struct NewArgs {
     /// Model ID or provider/ID. A supported #variant is saved for this chat.
     #[arg(long, short = 'm', value_name = "ID")]
     model: Option<String>,
-    /// Use Build (default) or read-only Plan.
+    /// Use Build or read-only Plan instead of the global default agent.
     #[arg(long, value_enum)]
     mode: Option<CliMode>,
     /// Select build, read-only plan (including a custom plan.md) or a custom primary.
@@ -58,46 +58,94 @@ pub(super) fn title(raw: &str) -> Result<String, CliError> {
     Ok(title)
 }
 
+struct Primary<'a> {
+    mode: AgentMode,
+    agent: Option<&'a str>,
+    declared: Option<String>,
+}
+
 fn primary<'a>(
     paths: &ConfigPaths,
+    config: &'a Config,
+    mode: Option<CliMode>,
     agent: Option<&'a str>,
-) -> Result<(Option<&'a str>, Option<String>), CliError> {
-    if agent.is_none_or(|name| name.trim() == "build") {
-        return Ok((None, None));
-    }
+) -> Result<Primary<'a>, CliError> {
     let invalid =
         || error("Choose build, read-only plan or an available custom primary agent for --agent.");
-    let definitions = load_custom_agents(paths).map_err(|_| invalid())?;
-    let Some(name) = super::super::resolve_plan_alias(agent, definitions.plan_file_present)
-        .filter(|name| *name != "build")
-    else {
-        return Ok((None, None));
+    let implicit = mode.is_none() && agent.is_none();
+    // Only explicit --agent plan can select a plan.md definition.
+    let needs_files = match agent.map(str::trim) {
+        Some(name) => name != "build",
+        None => {
+            implicit
+                && !matches!(
+                    config.default_agent.as_deref(),
+                    None | Some("build" | "plan")
+                )
+        }
     };
+    let definitions = if needs_files {
+        load_custom_agents(paths).map_err(|_| invalid())?
+    } else {
+        Default::default()
+    };
+    let (mode, name) = if implicit {
+        config
+            .default_primary_agent(&definitions.agents)
+            .unwrap_or((AgentMode::Build, "build"))
+    } else {
+        (
+            mode.unwrap_or(CliMode::Build).as_agent_mode(),
+            super::super::resolve_plan_alias(agent, definitions.plan_file_present)
+                .unwrap_or("build"),
+        )
+    };
+    if name == "build" {
+        return Ok(Primary {
+            mode,
+            agent: None,
+            declared: None,
+        });
+    }
     let definition = definitions
         .agents
         .get(name)
         .filter(|entry| entry.mode.is_primary_selectable())
         .ok_or_else(invalid)?;
-    Ok((Some(name), definition.model.clone()))
+    if implicit
+        && !crate::tui::state::agent_label_check(paths)
+            .is_some_and(|safe| safe(name) && definition.model.as_deref().is_none_or(safe))
+    {
+        return Err(error(
+            "Cannot verify the default agent. Choose a primary with --agent.",
+        ));
+    }
+    Ok(Primary {
+        mode,
+        agent: Some(name),
+        declared: definition.model.clone(),
+    })
 }
 
 pub(super) fn command(args: NewArgs) -> Result<i32, CliError> {
     let title = title(args.title.as_deref().unwrap_or("New session"))?;
-    let mode = CliMode::requested(args.mode, args.agent.as_deref())?
-        .unwrap_or(CliMode::Build)
-        .as_agent_mode();
+    let mode = CliMode::requested(args.mode, args.agent.as_deref())?;
     let root = runtime::current_workspace_root()?;
     let changed = || error("Cannot confirm the current workspace. Retry from its directory.");
     let workspace = WorkspaceDirectory::open(&root).map_err(|_| changed())?;
     let paths = runtime::config_paths(&root)?;
-    // No provider construction, auth lookup, LSP or MCP startup. Avoid
-    // including private paths, model identifiers or agent bodies in errors.
+    // No provider construction, credential resolution, LSP or MCP startup.
+    // Only implicit custom labels need a read-only privacy check.
     let config = load_config(&paths).map_err(|_| {
         error("Check the global and project configuration before creating a session.")
     })?;
     let catalog = catalog_for(&paths)
         .map_err(|_| error("Check the local model catalog before creating a session."))?;
-    let (agent, declared) = primary(&paths, args.agent.as_deref())?;
+    let Primary {
+        mode,
+        agent,
+        declared,
+    } = primary(&paths, &config, mode, args.agent.as_deref())?;
     let requested = args
         .model
         .as_deref()
@@ -140,10 +188,11 @@ pub(super) fn command(args: NewArgs) -> Result<i32, CliError> {
     }
     let row = match variant {
         Some(model::Variant(effort)) => {
-            repo.create_session_with_effort(&new, agent, None, &id, effort)?
+            repo.create_session_with_effort(&new, agent, None, &id, effort)
         }
-        None => repo.create_session_with_settings(&new, agent, None)?,
-    };
+        None => repo.create_session_with_settings(&new, agent, None),
+    }
+    .map_err(|_| error("Cannot save the new chat. Check the local history and try again."))?;
     // The row is already committed. A failed receipt must not delete a
     // conversation another client could now be using.
     let mut stdout = io::stdout().lock();

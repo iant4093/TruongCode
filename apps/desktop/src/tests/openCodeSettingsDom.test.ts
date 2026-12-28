@@ -107,6 +107,35 @@ async function mount(overrides: Partial<WorkspaceSnapshot> = {}) {
   expect(host.apply).not.toHaveBeenCalled();
 }
 
+it('offers a built-in default separately with no automatic selection or session change', async () => {
+  await mount();
+  host.preview.mockResolvedValueOnce({ ...receipt, choices: [
+    { key: 'default_agent', value: 'plan', current: null, ready: true }, ...receipt.choices,
+  ] });
+  await click(trigger());
+  expect(checks().map((el) => el.checked)).toEqual([false, false, false, false]);
+  expect(dialog().textContent).toContain('Built-in agent for new chats');
+  expect(dialog().textContent).toContain('Plan (read-only)');
+  expect(apply().disabled).toBe(true);
+  await click(checks()[0]);
+  expect(host.apply).not.toHaveBeenCalled();
+  await click(apply());
+  expect(host.apply).toHaveBeenCalledExactlyOnceWith({ workspacePath, reviewId, selected: ['default_agent'] });
+  expect(dialog()).toBeNull();
+});
+
+it('explains an omitted policy-bearing default while keeping other choices independent', async () => {
+  await mount();
+  host.preview.mockResolvedValueOnce({ ...receipt, default_agent_notice: 'policy' });
+  await click(trigger());
+  expect(dialog().textContent).toContain('permissions');
+  expect(checks()).toHaveLength(3);
+  expect(apply().disabled).toBe(true);
+  await click(checks()[2]);
+  await click(apply());
+  expect(host.apply).toHaveBeenCalledExactlyOnceWith({ workspacePath, reviewId, selected: ['buffer'] });
+});
+
 it('opens one native JSON or JSONC file explicitly and shows only an unchecked, read-only review', async () => {
   await mount();
   expect(settingsTarget(container, 'Choose OpenCode config')).toBe(trigger());

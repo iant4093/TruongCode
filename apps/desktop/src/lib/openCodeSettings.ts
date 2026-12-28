@@ -12,11 +12,20 @@ export const importLabels = {
   background: 'Background summaries',
   buffer: 'Space reserved for summaries',
   keep_tokens: 'Recent tokens to keep',
+  default_agent: 'Built-in agent for new chats',
 } satisfies Record<OpenCodeSettingKey, string>;
+
+export const agentNotices = {
+  policy: 'Skipped the default agent because its permissions or tool restrictions cannot be imported.',
+  route: 'Skipped the default agent because Build and Plan use different models.',
+  saved: 'Kept your existing default agent.',
+  unsupported: 'Only an unmodified built-in Build or Plan default can be imported.',
+} satisfies Record<NonNullable<OpenCodeSettingsPreview['default_agent_notice']>, string>;
 
 export function settingValue(key: OpenCodeSettingKey, value: string | null): string {
   if (value === null) return 'Not set';
   if (value === '(other)') return 'Other setting';
+  if (key === 'default_agent') return value === 'plan' ? 'Plan (read-only)' : 'Build (can edit)';
   if (key === 'automatic' || key === 'background') return value === 'true' ? 'On' : 'Off';
   if ((key === 'buffer' || key === 'keep_tokens') && !value.endsWith('%')) {
     return value + (value === '1' ? ' token' : ' tokens');
@@ -26,6 +35,7 @@ export function settingValue(key: OpenCodeSettingKey, value: string | null): str
 
 function validValue(key: OpenCodeSettingKey, value: unknown): value is string {
   if (typeof value !== 'string' || !value.length || value.length > 256) return false;
+  if (key === 'default_agent') return value === 'plan' || value === 'build';
   if (key.endsWith('_model')) {
     return /^[A-Za-z0-9._:+-]+\/[A-Za-z0-9._:/+-]+$/.test(value) &&
       !value.includes('//') && !value.includes(':/') && !value.split('/').some((part) => part === '.' || part === '..');
@@ -54,13 +64,23 @@ export function checkedPreview(input: OpenCodeSettingsPreview): OpenCodeSettings
   for (const entry of input.choices) {
     if (!entry || typeof entry.key !== 'string' || !Object.hasOwn(importLabels, entry.key)) return null;
     const { key, value, current, ready } = entry;
+    if (key === 'default_agent' && current !== null) return null;
     if (seen.has(key) || typeof ready !== 'boolean' || (!ready && !key.endsWith('_model')) ||
         !validValue(key, value) || current === value ||
         !(current === null || current === '(other)' || validValue(key, current))) return null;
     seen.add(key);
     choices.push({ key, value, current, ready });
   }
-  return { review_id: input.review_id, skipped: input.skipped, unchanged: input.unchanged, choices };
+  const review: OpenCodeSettingsPreview = {
+    review_id: input.review_id, skipped: input.skipped, unchanged: input.unchanged, choices,
+  };
+  const notice = input.default_agent_notice;
+  if (notice !== undefined) {
+    if (typeof notice !== 'string' || !Object.hasOwn(agentNotices, notice) ||
+        !input.skipped || seen.has('default_agent') || choices.length + input.unchanged >= limit) return null;
+    review.default_agent_notice = notice;
+  }
+  return review;
 }
 
 /** Send only a nonempty, exact selection in the order it was presented. */

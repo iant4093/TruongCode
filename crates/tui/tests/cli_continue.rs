@@ -25,6 +25,8 @@
 //!   `read`, then checks the live `tool_call_completed` image, the persisted
 //!   `ToolResult.images`, and the image block in the next Anthropic request.
 
+#[path = "cli_continue/default_agent.rs"]
+mod default_agent;
 #[path = "cli_continue/denial.rs"]
 mod denial;
 #[path = "cli_continue/file_directory.rs"]

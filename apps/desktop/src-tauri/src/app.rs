@@ -2094,6 +2094,36 @@ fn primary_agent_options(
     rows
 }
 
+/// An implicit choice must be just as visible and selectable as an
+/// explicit one. Never pass a hidden model or private alias to the WebView.
+fn new_chat_profile(
+    runtime: &Runtime,
+    inherited: AgentMode,
+) -> Result<(AgentMode, String), String> {
+    let (mode, agent) = runtime.fresh_chat_profile(inherited)?;
+    let Some(agent) = agent else {
+        return Ok((mode, DEFAULT_AGENT_ID.to_owned()));
+    };
+    let labels = agent_labels::Labels::read(runtime);
+    if !primary_agent_options(runtime, &labels)
+        .iter()
+        .any(|row| row.name == agent)
+    {
+        return Err(
+            "The default agent is unavailable. Choose a visible primary in Settings.".into(),
+        );
+    }
+    agent_model::select(runtime, &agent)?;
+    Ok((mode, agent))
+}
+
+// Initial setup and deletion cannot depend on a custom primary remaining
+// visible. Fall back to the built-in primary without relaxing read-only mode.
+fn initial_chat_profile(runtime: &Runtime, inherited: AgentMode) -> (AgentMode, String) {
+    new_chat_profile(runtime, inherited)
+        .unwrap_or_else(|_| (inherited, DEFAULT_AGENT_ID.to_owned()))
+}
+
 /// T65: normalize a requested/stored agent id: Build or a loaded custom
 /// primary. Unknown ids and subagent-only definitions fall back to Build.
 fn normalize_agent(runtime: &Runtime, agent: &str) -> String {
@@ -2572,7 +2602,7 @@ impl AppRuntime {
             &options,
             &workspace,
             options.model.clone(),
-            mode,
+            ChatStart::Fresh(mode),
             None,
             None,
         )
@@ -2583,6 +2613,7 @@ impl AppRuntime {
                 // (for example the first `SessionCreated`) cannot be missed.
                 let receiver = runtime.events.subscribe();
                 let bridge = spawn_event_bridge(receiver, Arc::clone(&sink));
+                (inner.mode, inner.agent) = initial_chat_profile(&runtime, runtime.mode);
                 inner.replace_runtime(Arc::new(runtime));
                 inner.bridge = Some(bridge);
             }
@@ -4933,10 +4964,9 @@ impl AppRuntime {
         if expected.is_some_and(|owner| !owner.matches(&state, &runtime)) {
             return Err(PAIRED_ACTION_CHANGED.into());
         }
-        let mode = state.mode;
+        let (mode, agent) = new_chat_profile(&runtime, state.mode)?;
         let new_session = NewSession::new(runtime.workspace_key.clone(), runtime.model.id.clone())
             .with_mode(mode);
-        let agent = DEFAULT_AGENT_ID.to_owned();
         let session = create_primary_chat(&runtime, &new_session, &agent, None, false)?;
         let prepared = prepare_display(&runtime, &session)?;
         let detail = apply_display(&mut state, &runtime, prepared, &agent);
@@ -4950,8 +4980,8 @@ impl AppRuntime {
     /// The UI's lazy New session no longer calls `new_session` (which remains
     /// for API/test compatibility and the T64 concurrent path). Instead it
     /// clears the displayed session here: `state.session` becomes `None`, the
-    /// idle runner is dropped and the pending agent returns to the default
-    /// **Build** agent. The next `send_prompt` then creates the session on
+    /// idle runner is dropped and the pending agent returns to the trusted
+    /// new-chat default. The next `send_prompt` then creates the session on
     /// demand exactly like the existing T65/T23/T60 first-send path (pending
     /// agent is persisted, access mode/draft/queue migrate in the WebView).
     ///
@@ -4977,12 +5007,14 @@ impl AppRuntime {
                     "another workspace operation is in progress; try again in a moment".to_owned(),
                 );
             }
-            if state.runtime.is_none() {
-                return Err(state.unavailable_error());
-            }
+            let runtime = state
+                .runtime
+                .as_ref()
+                .ok_or_else(|| state.unavailable_error())?;
             if state.pending_new_goal.is_some() {
                 return Err(goal::BUSY.into());
             }
+            let (mode, agent) = new_chat_profile(runtime, state.mode)?;
             // A new empty thread has a different owner even when all of its
             // settings match. Drop any outstanding picker and goal review.
             state.worktree_review = None;
@@ -4996,15 +5028,15 @@ impl AppRuntime {
             state.pending_import = None;
             state.goal_review = None;
             state.review_export = Default::default();
-            // Only the displayed identity is cleared. `state.mode` (Build on desktop) and the
-            // runtime model are kept so the composer shows the same model.
+            // Keep the base model and the running chat's original identity.
             state.draft_effort = None;
             state.session = None;
             // An empty draft has no session row. Revoke this preview now,
             // without losing the running summary of the previous chat.
             state.mcp_preview = None;
             state.runner = None;
-            state.agent = DEFAULT_AGENT_ID.to_owned();
+            state.agent = agent;
+            state.mode = mode;
         }
         self.snapshot().await
     }
@@ -8654,7 +8686,9 @@ impl AppRuntime {
                         .or_else(|| self.options.model.clone()),
                 )
             };
-            let runtime = self.build_preferred(&workspace, preferred, mode).await?;
+            let runtime = self
+                .build_preferred(&workspace, preferred, ChatStart::Fresh(mode))
+                .await?;
             self.install_runtime(runtime).await
         }
         .await;
@@ -8742,7 +8776,8 @@ impl AppRuntime {
                 built.shutdown().await;
                 return Err(CHANGED.into());
             }
-            self.replace_display_runtime(built, false).await?;
+            self.replace_display_runtime(built, false, (mode, DEFAULT_AGENT_ID.to_owned()))
+                .await?;
             self.snapshot().await
         }
         .await;
@@ -9109,7 +9144,7 @@ impl AppRuntime {
                     &self.options,
                     &workspace_path,
                     Some(model_id.clone()),
-                    mode,
+                    ChatStart::Fresh(mode),
                     self.shared_repository(),
                     self.shared_snapshot_for(&workspace_path),
                 )
@@ -10076,7 +10111,17 @@ impl AppRuntime {
                 effort.as_str()
             ));
         }
+        let default_agent = runtime
+            .loaded
+            .default_primary_agent()
+            .and_then(|(_, name)| {
+                agents
+                    .iter()
+                    .find(|row| row.name == name)
+                    .map(|row| row.name.clone())
+            });
         let snapshot = WorkspaceSnapshot {
+            default_agent,
             proposed_move: None,
             context_policy: policy,
             workspace_path: runtime.workspace_key.clone(),
@@ -10125,7 +10170,9 @@ impl AppRuntime {
                         .or_else(|| self.options.model.clone()),
                 )
             };
-            let runtime = self.build_preferred(&workspace, preferred, mode).await?;
+            let runtime = self
+                .build_preferred(&workspace, preferred, ChatStart::Fresh(mode))
+                .await?;
             self.install_runtime(runtime).await
         }
         .await;
@@ -10149,13 +10196,15 @@ impl AppRuntime {
     /// caller must hold the transition flag (`begin_transition`) so display
     /// lifecycle commands cannot race the swap; background turns keep running.
     async fn install_runtime(&self, runtime: Runtime) -> Result<(), String> {
-        self.replace_display_runtime(runtime, true).await
+        let profile = initial_chat_profile(&runtime, runtime.mode);
+        self.replace_display_runtime(runtime, true, profile).await
     }
 
     async fn replace_display_runtime(
         &self,
         runtime: Runtime,
         stop_old_shells: bool,
+        profile: (AgentMode, String),
     ) -> Result<(), String> {
         let (new_runtime, new_bridge) = self.adopt_display_runtime(runtime);
         // T90: keep the live auto-resume flag in sync with the (possibly
@@ -10177,7 +10226,7 @@ impl AppRuntime {
             state.draft_effort = None;
             state.session = None;
             state.runner = None;
-            state.agent = DEFAULT_AGENT_ID.to_owned();
+            (state.mode, state.agent) = profile;
             state.startup_error = None;
             state.auto_resume = auto_resume;
             state.sync_running_summary();
@@ -10219,8 +10268,9 @@ impl AppRuntime {
         &self,
         workspace_root: &Path,
         preferred_model: Option<String>,
-        mode: AgentMode,
+        mode: impl Into<ChatStart>,
     ) -> Result<Runtime, String> {
+        let mode = mode.into();
         let Some(model_id) = preferred_model else {
             return build_runtime(
                 &self.options,
@@ -11118,14 +11168,30 @@ fn windows_launcher_directory(current: &Path, exe: Option<&Path>, system: Option
 
 /// Build the shared runtime for one workspace with the interactive permission
 /// engine (so permission prompts reach the UI), mirroring the CLI/TUI wiring.
+#[derive(Clone, Copy)]
+enum ChatStart {
+    Selected(AgentMode),
+    Fresh(AgentMode),
+}
+
+impl From<AgentMode> for ChatStart {
+    fn from(mode: AgentMode) -> Self {
+        Self::Selected(mode)
+    }
+}
+
 async fn build_runtime(
     options: &DesktopOptions,
     workspace_root: &Path,
     model: Option<String>,
-    mode: AgentMode,
+    start: impl Into<ChatStart>,
     repository: Option<SqliteRepository>,
     snapshot_manager: Option<GitSnapshotManager>,
 ) -> Result<Runtime, RuntimeError> {
+    let start = start.into();
+    let mode = match start {
+        ChatStart::Selected(mode) | ChatStart::Fresh(mode) => mode,
+    };
     let mut runtime_options = RuntimeOptions::new(workspace_root)
         .with_mode(mode)
         .with_permission_mode(PermissionMode::Interactive);
@@ -11151,7 +11217,10 @@ async fn build_runtime(
     if let Some(state_root) = &options.state_root {
         runtime_options = runtime_options.with_state_root(state_root.clone());
     }
-    let mut runtime = Runtime::build(runtime_options).await?;
+    let mut runtime = match start {
+        ChatStart::Selected(_) => Runtime::build(runtime_options).await?,
+        ChatStart::Fresh(_) => Runtime::build_fresh_chat(runtime_options).await?,
+    };
     runtime.enable_context_estimates();
     // T38: the browser tools talk to the desktop BrowserManager through a
     // direct in-process bridge; they are registered on every runtime build so

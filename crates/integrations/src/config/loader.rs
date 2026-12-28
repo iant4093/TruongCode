@@ -49,7 +49,36 @@ pub struct LoadedConfig {
     pub system_prompt: SystemPrompt,
 }
 
+impl Config {
+    /// Resolve the fresh-chat preference without loading unrelated services.
+    /// Supply the layered definitions from [`load_custom_agents`] so a
+    /// workspace shadow cannot activate a global agent. Built-ins need no files.
+    pub fn default_primary_agent(
+        &self,
+        agents: &BTreeMap<String, CustomAgentDefinition>,
+    ) -> Option<(AgentMode, &str)> {
+        match self.default_agent.as_deref()? {
+            "build" => Some((AgentMode::Build, "build")),
+            "plan" => Some((AgentMode::Plan, "build")),
+            name => {
+                let definition = agents.get(name)?;
+                (definition.name == name && definition.can_be_default_primary())
+                    .then_some((AgentMode::Build, name))
+            }
+        }
+    }
+}
+
 impl LoadedConfig {
+    /// An optional trusted (mode, primary) pair for a new, unconfigured chat.
+    /// Callers retain saved and explicit choices, including saved Build chats
+    /// that have no custom agent sidecar. Plan always means read-only mode
+    /// with the built-in primary, even if this workspace defines `plan.md`.
+    /// Never implicitly start an agent supplied or shadowed by a workspace.
+    pub fn default_primary_agent(&self) -> Option<(AgentMode, &str)> {
+        self.config.default_primary_agent(&self.custom_agents)
+    }
+
     /// An [`AuthStore`] bound to [`ConfigPaths::auth_file`].
     pub fn auth_store(&self) -> AuthStore {
         self.paths.auth_store()
@@ -162,7 +191,7 @@ impl ConfigLoader {
         let skills = load_skills_with_compatibility(paths, config.compatible_skills)?;
         let custom_agents = load_custom_agents(paths)?;
         let system_prompt = load_system_prompt(paths)?;
-        Ok(LoadedConfig {
+        let mut loaded = LoadedConfig {
             config,
             catalog,
             paths: paths.clone(),
@@ -173,7 +202,13 @@ impl ConfigLoader {
             plan_file_present: custom_agents.plan_file_present,
             custom_agent_notices: custom_agents.notices,
             system_prompt,
-        })
+        };
+        if loaded.config.default_agent.is_some() && loaded.default_primary_agent().is_none() {
+            loaded.custom_agent_notices.push(
+                "Default agent unavailable. New chats use Build. Choose an enabled global primary without Allow or Ask overrides, or select the agent explicitly.".into(),
+            );
+        }
+        Ok(loaded)
     }
 }
 

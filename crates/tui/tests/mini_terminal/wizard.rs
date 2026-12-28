@@ -493,6 +493,51 @@ fn wizard_short_debug_choice_needs_a_visible_review_after_resize_and_a_separate_
 }
 
 #[test]
+fn wizard_login_alias_reopens_the_key_method_without_changing_spelling_or_signing_in() {
+    for (prefix, alias) in [(&["login"][..], "API key"), (&["auth", "login"][..], "KeY")] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let args = [prefix, &["openai", "--method", alias, "--wizard"]].concat();
+        let command = export_command(root.path(), &paths.workspace_root, &args);
+        let mut term = Pty::attach(command, true);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(
+            &mut term,
+            &["Command wizard", "openai", alias, "F10 Review"],
+        );
+        term.send(b"\x1b[B\x1b[B\x1b[B");
+        screen.wait(&mut term, &["› --method", "Space Choose"]);
+        term.send(b" ");
+        screen.check(
+            &mut term,
+            &["Choose --method", "› key", "j/k Move"],
+            &["› api"],
+        );
+        term.send(b"\r");
+        screen.wait(&mut term, &["› --method", alias, "Enter Edit"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["Edit --method", alias]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["› --method", alias, "F10 Review"]);
+        term.send(b"\x1b[21~");
+        screen.wait(
+            &mut term,
+            &[
+                "Run this command",
+                "openai",
+                &format!("--method  \"{alias}\""),
+            ],
+        );
+        term.send(b"n");
+        assert!(finish_export(&mut term, 0).is_empty());
+        assert_eq!(Pty::primary(&term.bytes).trim(), "Wizard cancelled.");
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("API key for provider"));
+        assert!(!paths.auth_file.exists() && !paths.global_config.exists());
+        assert!(!database_path(&paths).exists());
+    }
+}
+
+#[test]
 fn wizard_fixed_choices_follow_jk_and_arrows_at_sixty_columns_then_dispatch_only_after_review() {
     let root = tempfile::tempdir().unwrap();
     let paths = export_workspace(root.path());

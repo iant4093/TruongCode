@@ -934,13 +934,7 @@ impl Host {
                 .map_err(crate::runtime::RuntimeError::from)?;
             (session, messages)
         } else {
-            let session = runtime.create_session()?;
-            if let Some(name) = agent.as_deref() {
-                if let Err(error) = runtime.repository.set_session_agent(session.id, Some(name)) {
-                    let _ = runtime.repository.delete_session(session.id);
-                    return Err(crate::runtime::RuntimeError::from(error).into());
-                }
-            }
+            let session = runtime.create_session_with_agent("", agent.as_deref())?;
             (session, Vec::new())
         };
         let runner = runtime.runner_for_agent(&session, agent.as_deref());
@@ -5956,30 +5950,35 @@ impl Host {
     }
 
     fn new_session(&mut self) {
-        self.remember_tab_update();
-        self.cancel_active_work();
-        self.active_job = None;
-        let mode = self.state.mode;
+        let (mode, agent) = match self.runtime.fresh_chat_profile(self.state.mode) {
+            Ok(choice) => choice,
+            Err(reason) => {
+                self.state.push_notice(NoticeKind::Warning, reason);
+                return;
+            }
+        };
         let new_session = NewSession::new(
             self.runtime.workspace_key.clone(),
             self.runtime.model.id.clone(),
         )
         .with_mode(mode);
-        match self.runtime.repository.create_session(&new_session) {
+        match self.runtime.repository.create_session_with_settings(
+            &new_session,
+            agent.as_deref(),
+            None,
+        ) {
             Ok(session) => {
-                self.active_agent = None;
+                self.remember_tab_update();
+                self.cancel_active_work();
+                self.active_job = None;
                 self.restore_variant();
                 self.runtime.announce_session(&session);
-                let runner = self.runtime.runner_for(&session);
-                self.runner = runner;
-                self.session_id = session.id;
-                self.state.begin_session(&session, &[]);
-                self.state.set_model(&self.runtime.model.id);
-                self.refresh_agent_choices();
+                self.adopt_primary_chat(&session, &[], agent);
+                self.sync_file_policy();
             }
-            Err(error) => self.state.push_notice(
+            Err(_) => self.state.push_notice(
                 NoticeKind::Error,
-                format!("Failed to create a new session: {error}"),
+                "Could not create a new chat. Your original chat is still open.",
             ),
         }
     }
@@ -8095,6 +8094,7 @@ mod tests {
     mod completion_choices;
     mod credentials;
     mod debug;
+    mod default_agent;
     mod diagnostics;
     mod diff;
     mod diff_committed;

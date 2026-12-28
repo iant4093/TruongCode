@@ -9,7 +9,6 @@
 // pen and touch), keyboard ArrowLeft/Right/Home/End and double-click reset.
 // The width is persisted under `truongcode.ui.workspaceDockWidth.v1`.
 import {
-  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -17,6 +16,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import { FileDiff, FolderTree, Globe2, Rows2, Wrench, X } from 'lucide-react';
 import {
@@ -80,6 +80,26 @@ export interface WorkspaceDockProps {
   children: ReactNode;
 }
 
+// These layout effects can outlive many chats. Keep their cleanups scoped
+// to the host element and the gesture, outside the per-chat callbacks.
+function useDockWidth(rootRef: RefObject<HTMLDivElement | null>, width: number) {
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    const host = root?.closest<HTMLElement>('.workspace-body') ?? root?.parentElement ?? null;
+    if (host === null) return undefined;
+    host.style.setProperty('--workspace-dock-width', `${width}px`);
+    return () => {
+      host.style.removeProperty('--workspace-dock-width');
+    };
+  }, [rootRef, width]);
+}
+
+function useResizeCleanup(open: boolean, expanded: boolean, viewport: number, room: number, scale: number) {
+  const cleanup = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => () => cleanup.current?.(), [open, expanded, viewport, room, scale]);
+  return cleanup;
+}
+
 export function WorkspaceDock({
   open,
   tab,
@@ -111,7 +131,6 @@ export function WorkspaceDock({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const { viewport, room, scale, height } = useWorkspaceDockLayout(rootRef, 'dock');
   const effectiveWidth = clampWorkspaceDockWidth(dragWidth ?? width, viewport, room);
-  const dragCleanupRef = useRef<(() => void) | null>(null);
   const tabRefs = useRef(new Map<WorkspaceDockTab, HTMLButtonElement>());
   const splitToggle = useRef<HTMLButtonElement>(null);
   const splitFocus = useRef(false);
@@ -147,10 +166,10 @@ export function WorkspaceDock({
     }
   }, [split, below, sourceBelow, source, lower, splitOwner, canShowSplit, open, tab, onSplitChange, onSourceClose]);
 
-  const commitWidth = useCallback((next: number) => {
+  function commitWidth(next: number) {
     setWidth(next);
     writeWorkspaceDockWidth(next);
-  }, []);
+  }
 
   // Opening the dock from outside (top-right trigger / shortcut / palette /
   // dock toggle) moves keyboard focus onto the active tab: ←/→ then switch
@@ -178,19 +197,8 @@ export function WorkspaceDock({
   // `.workspace-body`, so the single dock margin follows the same variable as
   // the dock width. Written on the host element (not via App state) to keep
   // the drag smooth.
-  useLayoutEffect(() => {
-    const root = rootRef.current;
-    const host = root?.closest<HTMLElement>('.workspace-body') ?? root?.parentElement ?? null;
-    if (host === null) return undefined;
-    host.style.setProperty('--workspace-dock-width', `${effectiveWidth}px`);
-    return () => {
-      host.style.removeProperty('--workspace-dock-width');
-    };
-  }, [effectiveWidth]);
-
-  // A live gesture belongs to one layout. A changed scale, narrower column
-  // or overlay cancels it before another pointer event can write a width.
-  useLayoutEffect(() => () => dragCleanupRef.current?.(), [open, expanded, viewport, room, scale]);
+  useDockWidth(rootRef, effectiveWidth);
+  const dragCleanupRef = useResizeCleanup(open, expanded, viewport, room, scale);
 
   const beginResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     if ((event.button !== undefined && event.button !== 0) || dragCleanupRef.current || event.isPrimary === false) return;

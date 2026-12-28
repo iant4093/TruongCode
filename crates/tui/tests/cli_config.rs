@@ -70,6 +70,88 @@ impl Lab {
 }
 
 #[test]
+fn builtin_default_requires_exact_review_and_keeps_policy_and_provider_selection_separate() {
+    let lab = Lab::new();
+    let file = lab.paths.workspace_root.join(FILE);
+    let source = r#"{
+        // Deliberate, distinct choices
+        "default_agent":"plan",
+        "agent":{"plan":{"model":"opencode/big-pickle"}},
+        "compaction":{"auto":false},
+    }"#;
+    fs::write(&file, source).unwrap();
+    let text = lab.run(true, &[]);
+    assert!(text.contains("default_agent=plan") && text.contains("read-only"));
+    assert!(!lab.paths.global_config.exists());
+    for args in [
+        &["--apply", "default_agent=build"][..],
+        &[
+            "--apply",
+            "default_agent=plan",
+            "--apply",
+            "default_agent=plan",
+        ],
+        &[
+            "--apply",
+            "default_agent=plan",
+            "--apply",
+            "plan_model=opencode/big-pickle",
+        ],
+    ] {
+        lab.run(false, args);
+        assert!(!lab.paths.global_config.exists());
+    }
+    fs::write(
+        &lab.paths.project_config,
+        "[agents.plan]\nmodel='private-model'\n",
+    )
+    .unwrap();
+    let hidden: Value = serde_json::from_str(&lab.run(true, &["--json"])).unwrap();
+    assert_eq!(hidden["default_agent_notice"], "route");
+    assert_eq!(hidden["choices"][0]["key"], "plan_model");
+    lab.run(false, &["--apply", "default_agent=plan", "--replace"]);
+    fs::write(&lab.paths.project_config, "[permissions]\nshell='deny'\n").unwrap();
+    let preview: Value = serde_json::from_str(&lab.run(true, &["--json"])).unwrap();
+    assert_eq!(
+        preview["choices"][0],
+        json!({"key":"default_agent","value":"plan","current":null,"ready":true})
+    );
+    lab.run(true, &["--apply", "default_agent=plan"]);
+    let saved = fs::read_to_string(&lab.paths.global_config).unwrap();
+    assert_eq!(saved.parse::<toml::Table>().unwrap().len(), 1);
+    assert_eq!(
+        load_config(&lab.paths).unwrap().default_agent.as_deref(),
+        Some("plan")
+    );
+    fs::write(&file, r#"{"default_agent":"build"}"#).unwrap();
+    lab.run(false, &["--apply", "default_agent=build", "--replace"]);
+    assert_eq!(fs::read_to_string(&lab.paths.global_config).unwrap(), saved);
+    assert!(!lab.paths.auth_file.exists());
+}
+
+#[test]
+fn builtin_default_policy_notice_never_discloses_unsupported_fields() {
+    let lab = Lab::new();
+    fs::write(
+        lab.paths.workspace_root.join(FILE),
+        r#"{
+        "default_agent":"build",
+        "permissions":{"shell":"private-deny"},
+        "compaction":{"auto":false}
+    }"#,
+    )
+    .unwrap();
+    let text = lab.run(true, &[]);
+    assert!(text.contains("permissions") && text.contains("automatic=false"));
+    let preview: Value = serde_json::from_str(&lab.run(true, &["--json"])).unwrap();
+    assert_eq!(preview["default_agent_notice"], "policy");
+    assert_eq!(preview["skipped"], 2); // The agent and the unsupported permissions block.
+    lab.run(true, &["--apply", "automatic=false"]);
+    let result = fs::read_to_string(&lab.paths.global_config).unwrap();
+    assert!(!result.contains("default_agent") && !result.contains("permission"));
+}
+
+#[test]
 fn preview_is_read_only_and_explicit_pairs_cannot_import_executable_or_private_settings() {
     let lab = Lab::new();
     let text = lab.run(true, &[]);

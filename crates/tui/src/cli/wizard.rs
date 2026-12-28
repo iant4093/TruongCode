@@ -170,7 +170,23 @@ impl Field<'_> {
         !self.choices.is_empty() && !self.switch() && !self.sensitive
     }
 
+    // Clap lists canonical login methods only. Match their accepted aliases
+    // for navigation, leaving the original argument intact for review.
+    fn choice_label<'a>(&self, value: &'a str) -> &'a str {
+        if self.arg.get_id().as_str() == "method" && self.choices == super::LoginMethod::METHODS {
+            super::LoginMethod::key_id(value).unwrap_or(value)
+        } else {
+            value
+        }
+    }
+
+    fn editor_choice(&self, value: &str) -> Option<usize> {
+        let label = self.choice_label(value);
+        self.choices.iter().position(|choice| choice == label)
+    }
+
     fn choice_index(&self, value: &str) -> Option<usize> {
+        let value = self.choice_label(value);
         self.arg
             .get_possible_values()
             .into_iter()
@@ -496,7 +512,7 @@ impl<'a> Wizard<'a> {
                     return;
                 }
                 if !(field.choices.is_empty()
-                    || field.choices.contains(&edit.value)
+                    || field.editor_choice(&edit.value).is_some()
                     || (field.optional_value() && edit.value.is_empty()))
                 {
                     self.error = Some("Use ↑ or ↓ to choose an available value.".into());
@@ -523,17 +539,16 @@ impl<'a> Wizard<'a> {
             {
                 let backwards = matches!(key.code, KeyCode::BackTab | KeyCode::Up);
                 let n = field.choices.len();
-                let index = field
-                    .choices
-                    .iter()
-                    .position(|value| value == &edit.value)
-                    .map_or(if backwards { n - 1 } else { 0 }, |i| {
+                let index = field.editor_choice(&edit.value).map_or(
+                    if backwards { n - 1 } else { 0 },
+                    |i| {
                         if backwards {
                             (i + n - 1) % n
                         } else {
                             (i + 1) % n
                         }
-                    });
+                    },
+                );
                 edit.value = field.choices[index].clone();
                 edit.cursor = edit.value.len();
             }

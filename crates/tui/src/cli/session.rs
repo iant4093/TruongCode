@@ -26,6 +26,22 @@ enum ListFormat {
     OpenCode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum ImportFormat {
+    #[value(name = "opencode")]
+    OpenCode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+struct SessionImport {
+    #[command(flatten)]
+    options: ImportArgs,
+    /// Require a current OpenCode export and import only visible, settled text.
+    /// Implies --skip-existing. Print the new local UUID or a duplicate notice.
+    #[arg(long, value_enum, conflicts_with_all = ["json", "from_opencode", "include_media"])]
+    format: Option<ImportFormat>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 struct ListArgs {
     #[command(flatten)]
@@ -142,8 +158,8 @@ enum Operation {
     /// --json and --wizard also default to the latest active chat. Use --pick
     /// to choose interactively. Recording exports require an ID or --pick.
     Export(ExportArgs),
-    /// Import a JSON export as a new local session (same as `import`).
-    Import(ImportArgs),
+    /// Import a JSON export into this workspace.
+    Import(SessionImport),
     /// Archive a session so --continue will skip it.
     Archive(ArchiveArgs),
     /// Return an archived session to the active list.
@@ -265,7 +281,7 @@ pub(super) async fn command(args: SessionArgs, explicit_log: bool) -> Result<i32
             }
             return export_command(export, mode).await;
         }
-        Operation::Import(args) => return import_command(args).await,
+        Operation::Import(args) => return import_command(args.options, args.format).await,
         Operation::Archive(args) => return archive_command(args, true),
         Operation::Unarchive(args) => return archive_command(args, false),
         Operation::Delete { id, yes, json } => (id, yes, json),

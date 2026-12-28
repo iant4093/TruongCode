@@ -216,7 +216,16 @@ impl Host {
         &self,
         target: Option<&SessionRecord>,
     ) -> Result<Box<Self>, &'static str> {
-        let mode = target.map_or(self.state.mode, |row| row.mode);
+        let (mode, agent) = match target {
+            Some(row) => (
+                row.mode,
+                self.runtime
+                    .repository
+                    .get_session_agent(row.id)
+                    .map_err(|_| INVALID)?,
+            ),
+            None => self.runtime.fresh_chat_profile(self.state.mode)?,
+        };
         let mut runtime = if self.active_job.is_some() {
             self.new_tab_runtime(mode)?
         } else {
@@ -227,11 +236,7 @@ impl Host {
             runtime = runtime.select_tab_model(&row.model_id)?;
             options = options.with_model(row.model_id.clone());
         }
-        let agent = target
-            .map(|row| runtime.repository.get_session_agent(row.id))
-            .transpose()
-            .map_err(|_| INVALID)?
-            .flatten();
+        options.mode = mode;
         if let Some(name) = agent.as_deref() {
             // An unavailable override can normally fall back to Automatic.
             // Switching while another chat runs must keep the exact profile.

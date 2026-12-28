@@ -4,7 +4,7 @@ import { FileJson } from 'lucide-react';
 import { pickOpenCodeSettingsFile, previewOpenCodeSettings } from '../contract';
 import type { OpenCodeSettingKey, OpenCodeSettingsPreview } from '../contract';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
-import { checkedPreview, importLabels, selectedSettings, settingValue } from '../lib/openCodeSettings';
+import { agentNotices, checkedPreview, importLabels, selectedSettings, settingValue } from '../lib/openCodeSettings';
 
 export interface OpenCodeSettingsControls {
   workspacePath: string;
@@ -88,7 +88,7 @@ export function OpenCodeSettings({ controls }: { controls: OpenCodeSettingsContr
     <>
       <button type="button" className="button button-quiet" data-opencode-settings
         ref={trigger} disabled={controls.blocked || !!active} aria-haspopup="dialog"
-        title={controls.blocked ? 'Wait for changes and active chats to finish.' : 'Review model and summary preferences from a JSON or JSONC file'}
+        title={controls.blocked ? 'Wait for changes and active chats to finish.' : 'Review agent, model and summary preferences from a JSON or JSONC file'}
         onClick={() => void choose()}>
         <FileJson size={14} aria-hidden="true" />Choose OpenCode config
       </button>
@@ -149,7 +149,7 @@ function Review({ step, onCancel, onRetry, onApply }: {
         <h3 className="settings-page-title" id="settings-import-title">Review OpenCode settings</h3>
         <div className="settings-import-scroll">
           {step.phase === 'picking' && <p role="status">Choose a JSON or JSONC file…</p>}
-          {step.phase === 'reading' && <p role="status">Checking model and summary preferences…</p>}
+          {step.phase === 'reading' && <p role="status">Checking agent, model and summary preferences…</p>}
           {step.phase === 'unavailable' && (
             <p role="alert">Could not review this file. Choose a local OpenCode JSON or JSONC file up to 2 MiB.</p>
           )}
@@ -165,6 +165,7 @@ function Review({ step, onCancel, onRetry, onApply }: {
               <p className="muted">{empty ? 'No changes available. ' : ''}
                 {review.unchanged} unchanged · {review.skipped} skipped
               </p>
+              {review.default_agent_notice && <p>{agentNotices[review.default_agent_notice]}</p>}
               {review.choices.map(({ key, value, current, ready }) => (
                 <label key={key} className="settings-import-row">
                   <input type="checkbox" checked={selection.includes(key)} disabled={!ready || applying}
@@ -178,6 +179,10 @@ function Review({ step, onCancel, onRetry, onApply }: {
                     <span id={'setting-detail-' + key} className="settings-import-detail">
                       <span>Current <bdi>{settingValue(key, current)}</bdi></span>
                       <span>From OpenCode <bdi>{settingValue(key, value)}</bdi></span>
+                      {key === 'default_agent' && (
+                        <span>Applies to new chats without an explicit choice. Build and Plan must keep the same
+                          model. Custom agents and permissions stay unchanged.</span>
+                      )}
                       {!ready && <span>Connect this provider before importing its model.</span>}
                     </span>
                   </span>

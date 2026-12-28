@@ -250,6 +250,19 @@ pub struct CustomAgentDefinition {
 }
 
 impl CustomAgentDefinition {
+    /// Whether an active definition can be selected automatically for a
+    /// fresh chat. Use the layered map so a project shadow takes priority.
+    /// Allow and Ask can override a denial, including under auto-approval.
+    pub fn can_be_default_primary(&self) -> bool {
+        self.scope == ConfigScope::Global
+            && !matches!(self.name.as_str(), "build" | "plan")
+            && self.mode.is_primary_selectable()
+            && self
+                .permissions
+                .iter()
+                .all(|rule| rule.effect == PermissionEffect::Deny)
+    }
+
     /// A description suitable for a read-only preview, before checking
     /// credentials. The parser also accepts a prompt line as a default
     /// description. Since its origin isn't recorded, hide identical labels.

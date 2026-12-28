@@ -354,7 +354,8 @@ impl AppRuntime {
                         state.draft_effort = None;
                         state.session = None;
                         state.runner = None;
-                        state.agent = DEFAULT_AGENT_ID.to_owned();
+                        (state.mode, state.agent) =
+                            super::initial_chat_profile(&runtime, state.mode);
                     }
                 }
             }

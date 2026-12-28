@@ -37,8 +37,8 @@ it('requires a continuous pixel gesture and discards stale movement, noise and d
 let host: HTMLElement;
 let root: Root;
 const change = vi.fn();
-function Probe({ enabled }: { enabled: boolean }) {
-  useWheelZoom(change, { enabled });
+function Probe({ enabled, onZoom = change }: { enabled: boolean; onZoom?: typeof change }) {
+  useWheelZoom(onZoom, { enabled });
   return null;
 }
 function mount(enabled = true) {
@@ -64,6 +64,19 @@ afterEach(() => {
   host.remove();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it('delivers an uninterrupted wheel gesture once to the current zoom action after a rerender', () => {
+  vi.spyOn(performance, 'now').mockReturnValue(1_000);
+  mount();
+  const listen = vi.spyOn(window, 'addEventListener');
+  expect(wheel({ deltaMode: 0, deltaY: -12 })).toBe(true);
+  const next = vi.fn();
+  act(() => root.render(createElement(StrictMode, {}, createElement(Probe, { enabled: true, onZoom: next }))));
+  expect(wheel({ deltaMode: 0, deltaY: -8 })).toBe(true);
+  expect(change).not.toHaveBeenCalled();
+  expect(next).toHaveBeenCalledExactlyOnceWith(1);
+  expect(listen.mock.calls.filter(([name]) => name === 'wheel')).toHaveLength(0);
 });
 
 it('consumes only deliberate control-wheel zoom, including subthreshold pixels and blocked ticks', () => {

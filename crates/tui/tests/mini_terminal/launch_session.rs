@@ -784,6 +784,151 @@ fn terminal_unreadable_assistant_content_is_private_during_open_and_fork() {
 }
 
 #[test]
+fn terminal_default_agent_applies_only_at_a_fresh_direct_launch_in_both_layouts() {
+    use opencode_core::AgentMode::{Build, Plan};
+    for layout in ["tui", "mini"] {
+        for (preferred, flags, mode, agent) in [
+            ("plan", &[][..], Plan, None),
+            ("guide", &[], Build, Some("guide")),
+            ("guide", &["--mode", "plan"], Plan, None),
+            ("plan", &["--agent", "build"], Build, None),
+            ("guide", &["--continue", "--fork"], Build, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut cmd, db, old) = saved(dir.path(), layout);
+            let before = db.get_session(old).unwrap();
+            let global = dir.path().join("config/opencode-rs");
+            fs::create_dir_all(global.join("agents")).unwrap();
+            fs::write(
+                global.join("config.toml"),
+                format!("default_agent = '{preferred}'\n"),
+            )
+            .unwrap();
+            fs::write(
+                global.join("agents/guide.md"),
+                "---\nmode: primary\n---\nGUIDE_BODY\n",
+            )
+            .unwrap();
+            let project = dir.path().join("project/.opencode/agents");
+            fs::create_dir_all(&project).unwrap();
+            fs::write(
+                project.join("plan.md"),
+                "---\nmode: primary\n---\nPROJECT_PLAN_BODY\n",
+            )
+            .unwrap();
+            cmd.args(flags);
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            let shown = if agent.is_some() {
+                "agent: guide"
+            } else {
+                "fixture"
+            };
+            screen.check(
+                &mut term,
+                &[shown],
+                &["GUIDE_BODY", "PROJECT_PLAN_BODY", KEY],
+            );
+            let rows = db.list_sessions().unwrap();
+            assert_eq!(rows.len(), 2);
+            let fresh = rows.iter().find(|row| row.id != old).unwrap();
+            assert_eq!(fresh.mode, mode, "{layout} {preferred} {flags:?}");
+            assert_eq!(db.get_session_agent(fresh.id).unwrap().as_deref(), agent);
+            assert_eq!(db.get_session(old).unwrap(), before);
+            term.shutdown();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_default_agent_does_not_attach_to_an_empty_continue_draft() {
+    for layout in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cmd, db, server, titles) = continue_fixture(dir.path(), true).await;
+        let global = dir.path().join("config/opencode-rs");
+        fs::create_dir_all(global.join("agents")).unwrap();
+        fs::write(
+            global.join("config.toml"),
+            "default_agent='guide'\ntitle_model='title-fixture'\n",
+        )
+        .unwrap();
+        fs::write(
+            global.join("agents/guide.md"),
+            "---\nmode: primary\n---\nGUIDE_BODY\n",
+        )
+        .unwrap();
+        cmd.args([layout, "--continue", "--prompt", "REVIEW_DRAFT"]);
+        let mut term = Pty::attach(cmd, false);
+        term.wait_for_draft_frame("REVIEW_DRAFT");
+        assert!(db.list_sessions().unwrap().is_empty());
+        assert_eq!(server.request_count(), 0);
+        assert_eq!(titles.request_count(), 0);
+        term.send(b"\r");
+        let completed = if layout == "mini" {
+            "Done ·"
+        } else {
+            "Turn complete"
+        };
+        WorkbenchScreen::new().wait(&mut term, &["All done", "● ready", completed]);
+        term.shutdown();
+        let rows = db.list_sessions().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(db.get_session_agent(rows[0].id).unwrap().is_none());
+        assert_eq!(rows[0].mode, opencode_core::AgentMode::Build);
+        assert_eq!(server.request_count(), 1);
+        assert!(!server.recorded_requests()[0].json()["system"]
+            .to_string()
+            .contains("GUIDE_BODY"));
+        server.shutdown().await;
+        titles.shutdown().await;
+    }
+}
+
+#[test]
+fn terminal_default_agent_checks_private_labels_before_setup_and_keeps_explicit_build() {
+    for layout in ["tui", "mini"] {
+        for (name, model, explicit) in [
+            (KEY, "fixture", false),
+            ("guide", KEY, false),
+            (KEY, "fixture", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut cmd, db, _) = saved(dir.path(), layout);
+            let before = db.list_sessions().unwrap();
+            let global = dir.path().join("config/opencode-rs");
+            fs::create_dir_all(global.join("agents")).unwrap();
+            fs::write(
+                global.join("config.toml"),
+                format!("default_agent = '{name}'\n"),
+            )
+            .unwrap();
+            fs::write(
+                global.join(format!("agents/{name}.md")),
+                format!("---\nmode: primary\nmodel: {model}\n---\nPRIVATE_BODY\n"),
+            )
+            .unwrap();
+            if explicit {
+                cmd.args(["--agent", "build"]);
+            }
+            let mut term = Pty::attach(cmd, false);
+            if explicit {
+                WorkbenchScreen::new().wait(&mut term, &["fixture"]);
+                term.shutdown();
+            } else {
+                wait_for_export_exit(&mut term, 1);
+                let text = String::from_utf8_lossy(&term.bytes);
+                assert!(text.contains("Cannot verify the default agent"));
+                assert!(!text.contains(ENTER) && !text.contains("API key"));
+                assert!(!dir.path().join("state").exists());
+                assert_eq!(db.list_sessions().unwrap(), before);
+            }
+            let text = String::from_utf8_lossy(&term.bytes);
+            assert!(!text.contains(KEY) && !text.contains("PRIVATE_BODY"));
+        }
+    }
+}
+
+#[test]
 fn terminal_plan_agent_reopens_in_read_only_mode_without_creating_another_chat() {
     for layout in ["tui", "mini"] {
         let dir = tempfile::tempdir().unwrap();

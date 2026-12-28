@@ -83,6 +83,76 @@ async fn opencode_settings_ipc_limits_review_to_the_main_window_and_updates_only
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_settings_ipc_binds_builtin_default_to_the_selected_file_and_routes() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let workspace = workspace_key(&fixture.workspace);
+    let path = fixture.workspace.join("opencode.jsonc");
+    let config = &fixture.paths.global_config;
+    let previous = "# local rules\n[permissions]\nshell='deny'\n";
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, previous).unwrap();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let (runtime, _) = start_runtime(&fixture).await;
+    app.manage(Arc::clone(&runtime));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let preview = |input: &str| {
+        std::fs::write(&path, input).unwrap();
+        let receipt = invoke_ipc(
+            &main,
+            "preview_opencode_settings",
+            json!({"workspacePath":workspace,"path":path}),
+        )
+        .unwrap();
+        assert!(!receipt.to_string().contains("private-"));
+        receipt
+    };
+    let apply = |receipt: &Value, selected: Value| {
+        invoke_ipc(
+            &main,
+            "apply_opencode_settings",
+            json!({"workspacePath":workspace,"reviewId":receipt["review_id"],"selected":selected}),
+        )
+    };
+    let selected = || json!(["default_agent"]);
+    let restricted = preview(r#"{"default_agent":"build","permission":{"shell":"private-deny"}}"#);
+    assert_eq!(restricted["default_agent_notice"], "policy");
+    assert_eq!(restricted["choices"], json!([]));
+    assert!(apply(&restricted, selected()).is_err());
+    let source = r#"{
+        // The workspace pins the same model for both modes.
+        "default_agent":"plan",
+        "agent":{"plan":{"model":"anthropic/cheap-model"}},
+        "compaction":{"auto":false},
+    }"#;
+    let stale = preview(source);
+    assert_eq!(
+        stale["choices"][0],
+        json!({"key":"default_agent","value":"plan","current":null,"ready":true})
+    );
+    std::fs::write(&path, r#"{"default_agent":"build"}"#).unwrap();
+    assert!(apply(&stale, selected()).is_err());
+    let mixed = preview(source);
+    assert!(apply(&mixed, json!(["default_agent", "plan_model"])).is_err());
+    assert_eq!(std::fs::read_to_string(config).unwrap(), previous);
+    let fresh = preview(source);
+    apply(&fresh, selected()).unwrap();
+    assert!(apply(&fresh, selected()).is_err());
+    let saved = std::fs::read_to_string(config)
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved["permissions"]["shell"].as_str(), Some("deny"));
+    assert_eq!(saved["default_agent"].as_str(), Some("plan"));
+    assert_eq!(provider.request_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opencode_settings_ipc_rejects_old_reviews_changed_files_or_permissions_and_stale_windows()
 {
     let provider = MockProvider::start(Vec::new()).await;

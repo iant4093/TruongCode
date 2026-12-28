@@ -8,7 +8,7 @@
 // template shell (208px sidebar + 51px header + content viewport + slide-over
 // inspector drawer) with the React 19 stack used by the other Truong apps.
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
 import {
   Activity,
@@ -2542,6 +2542,26 @@ function initialAppState(): AppState {
   };
 }
 
+// A workspace can outlive many displayed chats. Keep the lookup and its
+// cleanup separate from App's per-render transcript and command handlers.
+function useEditorInventory(
+  phase: Phase, workspace: string, ref: RefObject<AppState>, update: (apply: (current: AppState) => AppState) => void,
+) {
+  useEffect(() => {
+    if (phase !== 'ready') return;
+    let cancelled = false;
+    void listOpenInEditors(true)
+      .then((editors) => {
+        if (cancelled || ref.current.phase !== 'ready' || ref.current.board.workspacePath !== workspace) return;
+        update((current) => ({ ...current, openInEditors: editorInventory(editors, current.preferredEditor) }));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [phase, workspace, ref, update]);
+}
+
 export function App() {
   const [state, setState] = useState<AppState>(initialAppState);
   const [recentModels, setRecentModels] = useState(loadRecentModels);
@@ -4490,20 +4510,7 @@ export function App() {
     openSessionChipMenu,
   });
 
-  useEffect(() => {
-    if (state.phase !== 'ready') return;
-    let cancelled = false;
-    const workspace = state.board.workspacePath;
-    void listOpenInEditors(true)
-      .then((editors) => {
-        if (cancelled || ref.current.phase !== 'ready' || ref.current.board.workspacePath !== workspace) return;
-        update((current) => ({ ...current, openInEditors: editorInventory(editors, current.preferredEditor) }));
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [state.phase, state.board.workspacePath, update]);
+  useEditorInventory(state.phase, state.board.workspacePath, ref, update);
 
   // --- Toasts --------------------------------------------------------------
   /**
@@ -4630,11 +4637,14 @@ export function App() {
 
   // --- Resync (bootstrap is the source of truth after a turn / reconnect) --
   async function resync(preserveDisplay: boolean | 'background' = false): Promise<void> {
-    await syncWorkspace(preserveDisplay, false);
+    await syncWorkspace(preserveDisplay, 'refresh');
   }
 
-  async function syncWorkspace(preserveDisplay: boolean | 'background', reload: boolean, safeFailure?: string): Promise<boolean> {
+  async function syncWorkspace(
+    preserveDisplay: boolean | 'background', source: 'refresh' | 'reload' | 'focus', safeFailure?: string,
+  ): Promise<boolean> {
     if (ref.current.phase !== 'ready') return false;
+    const reload = source === 'reload';
     // Apply any buffered streaming deltas before bootstrap replaces the board.
     flushPendingDeltas();
     if (resyncInFlightRef.current) {
@@ -4661,6 +4671,12 @@ export function App() {
           resyncQueuedRef.current = true;
           return { ...s, resyncing: false };
         }
+        // A passive refresh may adopt an external display only while the
+        // original tab still owns it. Never supersede an explicit selection.
+        if (source === 'focus' && (s.pendingSessionId !== null ||
+            beforeRefresh.composerOwner !== s.composerOwner ||
+            beforeRefresh.preferences.activeTabId !== s.preferences.activeTabId ||
+            !sameComposerOrigin(origin, s.board))) return { ...s, resyncing: false };
         if (preserveDisplay && (!sameComposerOrigin(origin, s.board) ||
             origin.workspacePath !== snapshot.workspace_path || origin.activeSessionId !== nextSessionId)) {
           return { ...s, resyncing: false };
@@ -4702,6 +4718,9 @@ export function App() {
             : null),
         };
       });
+      if (applied && source === 'focus' && nextSessionId !== null && nextSessionId !== origin.activeSessionId) {
+        reconcileWorkbenchTab(nextSessionId);
+      }
       if (applied && snapshot.proposed_move) {
         showMoveProposal(snapshot.proposed_move, beforeRefresh);
       }
@@ -4725,7 +4744,7 @@ export function App() {
     if (resyncQueuedRef.current) {
       resyncQueuedRef.current = false;
       const settled = await syncWorkspace(
-        preserveDisplay || handoffRevision.current !== beforeHandoff, false, safeFailure,
+        preserveDisplay || handoffRevision.current !== beforeHandoff, 'refresh', safeFailure,
       );
       return resyncOk && applied && settled;
     }
@@ -7895,7 +7914,7 @@ export function App() {
         titleModelError: null, generalModelError: null, subagentModelError: null,
       }));
       pushToast('success', selected.length === 1 ? 'Updated 1 global setting.' : 'Updated ' + selected.length + ' global settings.');
-      void syncWorkspace(true, false, 'Your settings were saved. Could not refresh the workspace.');
+      void syncWorkspace(true, 'refresh', 'Your settings were saved. Could not refresh the workspace.');
       return true;
     } catch {
       // Never forward provider, configuration or picker errors into the UI.
@@ -8696,6 +8715,7 @@ export function App() {
     if (
       cur.phase !== 'ready' ||
       cur.board.busy ||
+      cur.pendingSessionId !== null ||
       resyncInFlightRef.current ||
       modalOpenNow ||
       isUpdateInFlight(cur.update.phase)
@@ -8706,7 +8726,7 @@ export function App() {
       observeCompletion();
       return;
     }
-    const refresh = syncWorkspace(!!unseenCompletion.current, false);
+    const refresh = syncWorkspace(!!unseenCompletion.current, 'focus');
     focusRefresh.current = refresh;
     void refresh.finally(() => {
       if (focusRefresh.current === refresh) focusRefresh.current = null;
@@ -8719,7 +8739,10 @@ export function App() {
   // for a hidden document. Every non-delta event and every
   // explicit action flushes synchronously first, so event ordering and the
   // final `turn_finished` state are exact.
-  function applyPendingDeltas(events: readonly DeltaEvent[]) {
+  // The coalescer is created lazily and survives chat switches. Give it
+  // the mount's stable dispatcher, so the first token cannot keep that
+  // render's transcript alive. Resolve both owners at flush time.
+  const applyPendingDeltas = useCallback((events: readonly DeltaEvent[]) => {
     const current = ref.current;
     if (current.phase !== 'ready' || events.length === 0) return;
     // T70: streaming deltas of any background running session must never touch
@@ -8744,7 +8767,7 @@ export function App() {
     if (nextBoard !== current.board) {
       update((s) => ({ ...s, board: nextBoard }));
     }
-  }
+  }, [update]);
 
   function getDeltaCoalescer(): DeltaCoalescer {
     if (deltaCoalescerRef.current === null) {
@@ -9949,6 +9972,7 @@ export function App() {
         emptySessionIds: [],
         focusSignal: s.focusSignal + 1,
       }));
+      if (snapshot.session) reconcileWorkbenchTab(snapshot.session.id);
       void refreshProjects(true);
       void refreshHomeOverview(true);
       // T43: a question may have been asked while the webview was reloading;
@@ -20100,7 +20124,7 @@ export function App() {
       pushToast('info', 'Another workspace update is in progress. Try again in a moment.');
       return;
     }
-    if (!(await syncWorkspace(true, true))) return;
+    if (!(await syncWorkspace(true, 'reload'))) return;
     const current = () => ref.current.phase === 'ready' &&
       sameComposerOrigin(cur.board, ref.current.board);
     if (!current()) return;
@@ -21460,7 +21484,7 @@ export function App() {
     const baselineModelId = newThreadBaselineModel(current ?? null, state.newThreadBaselineModelId, modelId);
     const agent = state.board.agent;
     const effort = state.draftEffort;
-    const explicit = effort !== undefined || agent !== 'build' || modelId !== baselineModelId;
+    const explicit = effort !== undefined || agent !== state.board.defaultAgent || modelId !== baselineModelId;
     if (!explicit && !existing?.text && !existing?.queue?.length) {
       if (current) rememberDraft({ choice: undefined }, workspace);
       return;
@@ -21472,7 +21496,7 @@ export function App() {
     const choice: DraftChoice = { agent, modelId, baselineModelId, effort, effectiveModelId };
     rememberDraft({ choice }, workspace);
   }, [
-    state.phase, state.board.activeSessionId, state.board.workspacePath, state.board.agent,
+    state.phase, state.board.activeSessionId, state.board.workspacePath, state.board.agent, state.board.defaultAgent,
     state.board.modelId, state.board.draftModelId, state.pendingSessionId, state.resyncing,
     state.selection, state.draftEffort, state.newThreadBaselineModelId, state.draft, queues.new,
   ]);
@@ -22478,6 +22502,7 @@ export function App() {
       imageCount: state.pendingAttachments.length,
       quoteCount: state.quotes.length,
       agent: board.agent,
+      defaultAgent: board.defaultAgent,
       modelId: baseModel(board),
       accessMode: access,
       baselineModelId: baseline,
@@ -22501,7 +22526,7 @@ export function App() {
         }),
       );
     } else if (newThreadMeta !== null) {
-      if (newThreadMeta.agent !== 'build') {
+      if (newThreadMeta.agent !== board.defaultAgent) {
         flags.push(`Agent: ${agentDisplayName(newThreadMeta.agent, board.agents)}`);
       }
       if (
@@ -22527,6 +22552,7 @@ export function App() {
     state.draftEffort,
     board.activeSessionId,
     board.agent,
+    board.defaultAgent,
     board.agents,
     board.modelId,
     board.draftModelId,

@@ -1513,6 +1513,25 @@ describe('WorkspaceDock — resizable, persisted width + separator keyboard', ()
     expect(window.localStorage.getItem('truongcode.ui.workspaceDockWidth.v1')).toBe('640');
   });
 
+  it('keeps a live resize across a panel rerender and releases the host width and gesture on unmount', async () => {
+    const initial = { open: true, tab: 'files' as const, expanded: false };
+    await renderHarness(initial);
+    const oldHost = host();
+    const handle = separator();
+    pointer(handle, 'pointerdown', { clientX: 1000 });
+    pointer(window, 'pointermove', { clientX: 920 });
+    await renderHarness(initial);
+    expect(separator()).toBe(handle);
+    expect(oldHost.classList.contains('is-dock-resizing')).toBe(true);
+    pointer(window, 'pointermove', { clientX: 900 });
+    expect(oldHost.style.getPropertyValue('--workspace-dock-width')).toBe('620px');
+    act(() => root.render(null));
+    expect(oldHost.classList.contains('is-dock-resizing')).toBe(false);
+    expect(oldHost.style.getPropertyValue('--workspace-dock-width')).toBe('');
+    pointer(window, 'pointerup');
+    expect(localStorage.getItem('truongcode.ui.workspaceDockWidth.v1')).toBeNull();
+  });
+
   it('supports keyboard resizing (←/→, Shift, Home/End), double-click reset and reload persistence', async () => {
     await renderHarness({ open: true, tab: 'files', expanded: false });
     const sep = separator();

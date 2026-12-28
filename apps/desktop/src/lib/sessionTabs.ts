@@ -104,13 +104,20 @@ export function renameFromTabMenu(anchor: HTMLElement, action: TabRenameAction) 
   void begin(anchor, action, true).open();
 }
 
-export function useTabRename(prepare: PrepareTabRename | undefined, disabled: boolean) {
+// Keep only the pending gesture in the unmount handler, never the first
+// render's activation and rename callbacks.
+function usePendingRename() {
   const pending = useRef<ReturnType<typeof begin> | null>(null);
+  useLayoutEffect(() => () => pending.current?.cancel(), []);
+  return pending;
+}
+
+export function useTabRename(prepare: PrepareTabRename | undefined, disabled: boolean) {
+  const pending = usePendingRename();
   useLayoutEffect(() => {
     if (pending.current && (disabled || !prepare || !pending.current.anchor.isConnected ||
         document.querySelector(OVERLAY))) pending.current.cancel();
   });
-  useLayoutEffect(() => () => pending.current?.cancel(), []);
 
   function select(event: MouseEvent<HTMLDivElement>, id: string) {
     pending.current?.cancel();

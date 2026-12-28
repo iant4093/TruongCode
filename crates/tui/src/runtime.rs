@@ -1070,7 +1070,20 @@ impl Runtime {
     /// * [`RuntimeError::Storage`] / [`RuntimeError::Snapshot`] — the SQLite
     ///   database or hidden snapshot directory cannot be opened;
     /// * [`RuntimeError::Permission`] — a configured permission glob is invalid.
-    pub async fn build(mut options: RuntimeOptions) -> Result<Self, RuntimeError> {
+    pub async fn build(options: RuntimeOptions) -> Result<Self, RuntimeError> {
+        Self::build_configured(options, false).await
+    }
+
+    /// Select the initial mode of an empty workspace before model/key
+    /// resolution. Never use this to open an existing chat or execute a turn.
+    pub async fn build_fresh_chat(options: RuntimeOptions) -> Result<Self, RuntimeError> {
+        Self::build_configured(options, true).await
+    }
+
+    async fn build_configured(
+        mut options: RuntimeOptions,
+        fresh: bool,
+    ) -> Result<Self, RuntimeError> {
         options.workspace_root = canonicalize_workspace(&options.workspace_root)?;
         let paths = match options.paths.take() {
             Some(paths) => paths,
@@ -1078,6 +1091,11 @@ impl Runtime {
         };
         paths.validate_global_roots()?;
         let loaded = ConfigLoader::new(paths).load()?;
+        if fresh && !options.mode.is_read_only() {
+            if let Some((mode, _)) = loaded.default_primary_agent() {
+                options.mode = mode;
+            }
+        }
         Self::build_loaded(options, loaded).await
     }
 
@@ -1707,6 +1725,47 @@ impl Runtime {
         });
     }
 
+    /// Resolve a new interactive chat, keeping the current model and any
+    /// read-only restriction. Saved or expressly selected agents use their
+    /// own paths. An already open window must not silently activate a changed
+    /// definition, even if a replacement has the same name.
+    pub fn fresh_chat_profile(
+        &self,
+        inherited: AgentMode,
+    ) -> Result<(AgentMode, Option<String>), &'static str> {
+        const CHANGED: &str = "The default agent changed. Reload the workspace and try again.";
+        let Some((preferred, name)) = self.loaded.default_primary_agent() else {
+            return Ok((inherited, None));
+        };
+        let mode = if inherited.is_read_only() {
+            inherited
+        } else {
+            preferred
+        };
+        if name == "build" {
+            return Ok((mode, None));
+        }
+        let paths = &self.loaded.paths;
+        let current = opencode_integrations::config::load_config(paths).map_err(|_| CHANGED)?;
+        let visible = crate::tui::state::agent_label_check(paths).ok_or(CHANGED)?;
+        let selected = self.custom_primary_agent(name).ok_or(CHANGED)?;
+        if current.default_agent != self.loaded.config.default_agent
+            || !opencode_integrations::config::load_custom_agents(paths).is_ok_and(|definitions| {
+                definitions.agents.get(name) == self.loaded.custom_agents.get(name)
+            })
+            || !visible(name)
+            || selected
+                .definition
+                .model
+                .as_deref()
+                .is_some_and(|model| !visible(model))
+        {
+            return Err(CHANGED);
+        }
+        self.review_agent_model(name)?;
+        Ok((mode, Some(name.to_owned())))
+    }
+
     /// Create a session for the workspace, selected model and mode through
     /// `SqliteRepository::create_session`, then publish [`AgentEvent::SessionCreated`].
     ///
@@ -1721,10 +1780,22 @@ impl Runtime {
         &self,
         title: &str,
     ) -> Result<SessionRecord, RuntimeError> {
+        self.create_session_with_agent(title, None)
+    }
+
+    /// Publish a fresh session only after the primary and title are committed
+    /// together. A failed sidecar write must leave no row or creation event.
+    pub(crate) fn create_session_with_agent(
+        &self,
+        title: &str,
+        agent: Option<&str>,
+    ) -> Result<SessionRecord, RuntimeError> {
         let new_session = NewSession::new(self.workspace_key.clone(), self.model.id.clone())
             .with_mode(self.mode)
             .with_title(title);
-        let session = self.repository.create_session(&new_session)?;
+        let session = self
+            .repository
+            .create_session_with_settings(&new_session, agent, None)?;
         self.announce_session(&session);
         Ok(session)
     }

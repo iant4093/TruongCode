@@ -38050,6 +38050,7 @@ mod chat_recording;
 mod chat_window;
 mod closed_tabs;
 mod compaction;
+mod default_agent;
 mod directory_owner;
 mod draft_picks;
 mod empty_sessions;

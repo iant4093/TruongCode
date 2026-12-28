@@ -244,6 +244,47 @@ import { WORKTREE_MENU_ID } from './WorktreeMenu';
 const MIN_HEIGHT = 46;
 const MAX_HEIGHT = 192;
 
+// The resize callback and fallback observer stay mounted across chats.
+// Bind them to the live field alone, outside the per-chat callbacks.
+function useFieldSizing(textareaRef: RefObject<HTMLTextAreaElement | null>) {
+  // Native field sizing tracks wraps, fonts, IME edits and dock width without
+  // synchronously laying out a long transcript to read scrollHeight per key.
+  const nativeSize = useMemo(() =>
+    typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content') === true, []);
+  const resize = useCallback(() => {
+    if (nativeSize) return;
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    // At minimum height the current scrollHeight is already sufficient to
+    // detect wrapping. Taller fields must shrink before measuring deletions.
+    if (textarea.style.height !== MIN_HEIGHT + 'px') textarea.style.height = 'auto';
+    const content = textarea.scrollHeight;
+    const next = Math.min(Math.max(content, MIN_HEIGHT), MAX_HEIGHT);
+    textarea.style.height = next + 'px';
+    textarea.style.overflowY = content > MAX_HEIGHT ? 'auto' : 'hidden';
+  }, [nativeSize, textareaRef]);
+
+  useEffect(() => {
+    if (nativeSize) return;
+    // Older WebViews need remeasurement after changes to the sidebar or dock
+    // as well. Ignore block-size changes from the measurement itself.
+    const card = textareaRef.current?.parentElement;
+    let width: number | undefined;
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(([entry]) => {
+      if (!entry || entry.contentRect.width === width) return;
+      width = entry.contentRect.width;
+      resize();
+    });
+    if (card) observer?.observe(card);
+    window.addEventListener('resize', resize);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', resize);
+    };
+  }, [nativeSize, resize, textareaRef]);
+  return { nativeSize, resize };
+}
+
 function editablePrompt(field: HTMLTextAreaElement | null): field is HTMLTextAreaElement {
   return !!field && !field.disabled && !field.readOnly;
 }
@@ -1360,22 +1401,7 @@ function ComposerImpl({
     return () => document.removeEventListener('pointerdown', dismiss, true);
   }, [popupOpen]);
 
-  // Native field sizing tracks wraps, fonts, IME edits and dock width without
-  // synchronously laying out a long transcript to read scrollHeight per key.
-  const nativeSize = useMemo(() =>
-    typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content') === true, []);
-  const resize = useCallback(() => {
-    if (nativeSize) return;
-    const textarea = textareaRef.current;
-    if (!textarea) return;
-    // At minimum height the current scrollHeight is already sufficient to
-    // detect wrapping. Taller fields must shrink before measuring deletions.
-    if (textarea.style.height !== MIN_HEIGHT + 'px') textarea.style.height = 'auto';
-    const content = textarea.scrollHeight;
-    const next = Math.min(Math.max(content, MIN_HEIGHT), MAX_HEIGHT);
-    textarea.style.height = next + 'px';
-    textarea.style.overflowY = content > MAX_HEIGHT ? 'auto' : 'hidden';
-  }, [nativeSize]);
+  const { nativeSize, resize } = useFieldSizing(textareaRef);
 
   useLayoutEffect(() => {
     resize();
@@ -1408,25 +1434,6 @@ function ComposerImpl({
     textarea.setSelectionRange(position, position);
     setCaret(position);
   }, [value]);
-
-  useEffect(() => {
-    if (nativeSize) return;
-    // Older WebViews need remeasurement after changes to the sidebar or dock
-    // as well. Ignore block-size changes from the measurement itself.
-    const card = textareaRef.current?.parentElement;
-    let width: number | undefined;
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(([entry]) => {
-      if (!entry || entry.contentRect.width === width) return;
-      width = entry.contentRect.width;
-      resize();
-    });
-    if (card) observer?.observe(card);
-    window.addEventListener('resize', resize);
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener('resize', resize);
-    };
-  }, [nativeSize, resize]);
 
   useEffect(() => {
     const saved = mounted.current?.saved;

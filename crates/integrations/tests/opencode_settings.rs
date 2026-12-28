@@ -20,6 +20,163 @@ fn all(review: &Review) -> Vec<String> {
 }
 
 #[test]
+fn builtin_default_is_an_exact_optional_choice_independent_of_other_declarations() {
+    let previous = "# do not replace\r\n[permissions]\r\nshell = 'deny'\r\n";
+    for name in ["build", "plan"] {
+        let source = format!(
+            r#"{{
+          // Only the real built-in is eligible.
+          "default_agent":"{name}",
+          "agent":{{"private-agent":{{"permission":{{"shell":"allow"}}}}}},
+          "agents":{{"{name}":{{"disabled":false,"mode":"primary","hidden":false}}}},
+          "compaction":{{"auto":false}},
+        }}"#
+        );
+        let review = parse(&source, previous);
+        assert_eq!(all(&review), ["default_agent", "automatic"]);
+        let row = &review.choices()[0];
+        assert_eq!(row.value, name);
+        assert!(row.ready && row.current.is_none());
+        assert!(!serde_json::to_string(&review)
+            .unwrap()
+            .contains("private-agent"));
+        let other = review.edit(previous, &["automatic".into()]).unwrap();
+        assert!(!other.contains("default_agent"));
+        let next = review.edit(previous, &["default_agent".into()]).unwrap();
+        assert!(next.contains("# do not replace\r\n"));
+        assert!(next.contains("[permissions]\r\nshell = 'deny'\r\n"));
+        let saved = next.parse::<toml::Table>().unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved["default_agent"].as_str(), Some(name));
+        assert_eq!(parse(&source, &next).unchanged, 1);
+        assert!(matches!(
+            review.edit(&next, &all(&review)),
+            Err(ImportError::Changed)
+        ));
+    }
+}
+
+#[test]
+fn builtin_default_never_activates_custom_restricted_or_ambiguous_input() {
+    let mut unsupported = vec![
+        r#""default_agent":"private-agent""#.to_owned(),
+        r#""default_agent":" plan ""#.to_owned(),
+        r#""default_agent":"PLAN""#.to_owned(),
+        r#""default_agent":"explore""#.to_owned(),
+        r#""default_agent":true"#.to_owned(),
+        r#""default_agent":"build","default\u005fagent":"plan""#.to_owned(),
+        r#""default_agent":"plan","agent":{},"agent":{}"#.to_owned(),
+        r#""default_agent":"plan","agent":{"plan":{}},"mode":{"plan":{}}"#.to_owned(),
+        r#""default_agent":"plan","agent":{"plan":{"hidden":true},"plan":{}}"#.to_owned(),
+        r#""default_agent":"plan","permission":{"read":"deny"}"#.to_owned(),
+        r#""default_agent":"plan","permissions":{"edit":"ask"}"#.to_owned(),
+    ];
+    for section in ["agent", "agents", "mode"] {
+        for bad in [
+            "true",
+            "null",
+            "[]",
+            r#"{"disable":true}"#,
+            r#"{"disabled":true}"#,
+            r#"{"hidden":true}"#,
+            r#"{"hidden":true,"hidden":false}"#,
+            r#"{"mode":"subagent"}"#,
+            r#"{"mode":""}"#,
+            r#"{"model":"missing-provider"}"#,
+            r#"{"model":{"model":"nothing"}}"#,
+            r#"{"model":{"providerID":"private-a","providerID":"private-b","model":"nothing"}}"#,
+            r#"{"permission":{"shell":"deny"}}"#,
+            r#"{"tools":{"edit":false}}"#,
+            r#"{"system":"private-override"}"#,
+        ] {
+            unsupported.push(format!(
+                r#""default_agent":"plan","{section}":{{"plan":{bad}}}"#
+            ));
+        }
+    }
+    for fields in unsupported {
+        let review = parse(&format!(r#"{{{fields},"compaction":{{"auto":true}}}}"#), "");
+        assert_eq!(all(&review), ["automatic"], "{fields}");
+        // Unsupported policy blocks and malformed model choices are counted
+        // separately, even if the primary preference itself is also skipped.
+        let top_level_policy = fields.starts_with(r#""default_agent":"plan","permission"#);
+        let malformed_model = fields.contains(r#""model":"#);
+        assert_eq!(
+            review.skipped,
+            1 + usize::from(top_level_policy) + usize::from(malformed_model),
+            "{fields}"
+        );
+        assert!(!serde_json::to_string(&review).unwrap().contains("private-"));
+        assert!(review.edit("", &["default_agent".into()]).is_err());
+    }
+}
+
+#[test]
+fn builtin_default_checks_combined_choices_against_current_project_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_roots(
+        dir.path().join("config"),
+        dir.path().join("data"),
+        dir.path().join("workspace"),
+    );
+    fs::create_dir_all(&paths.workspace_root).unwrap();
+    let catalog = load_model_catalog(None).unwrap();
+    let old = "default_model='claude-sonnet-5-6'\n";
+    let source = r#"{"default_agent":"plan","model":"opencode/big-pickle"}"#;
+    let review =
+        || Review::parse_for_workspace(&paths, source, old, &catalog, |_, _| Some(true)).unwrap();
+    let both = ["default_agent".into(), "default_model".into()];
+    let original = review();
+    assert_eq!(all(&original), both);
+    let (_, after) = original.proposal(&paths, old, &both).unwrap();
+    assert_eq!(after.default_agent.as_deref(), Some("plan"));
+    assert_eq!(after.default_model.as_deref(), Some("big-pickle"));
+    fs::write(
+        &paths.project_config,
+        "[agents.plan]\nmodel='claude-sonnet-5-6'\n",
+    )
+    .unwrap();
+    let pinned = review();
+    assert_eq!(all(&pinned), both);
+    assert!(matches!(
+        pinned.proposal(&paths, old, &both),
+        Err(ImportError::AgentRoute)
+    ));
+    assert!(pinned.proposal(&paths, old, &both[..1]).is_ok());
+    assert!(pinned.proposal(&paths, old, &both[1..]).is_ok());
+    fs::write(&paths.project_config, "[agents.plan]\nmodel='big-pickle'\n").unwrap();
+    assert_eq!(all(&review()), ["default_model"]);
+    assert!(matches!(
+        pinned.proposal(&paths, old, &both[..1]),
+        Err(ImportError::AgentRoute)
+    ));
+    assert!(!paths.global_config.exists());
+}
+
+#[test]
+fn builtin_default_does_not_replace_an_existing_preference_or_silently_change_route() {
+    let source = r#"{"default_agent":"plan","agent":{"plan":{"model":"opencode/big-pickle"}}}"#;
+    for previous in [
+        "default_agent='private-agent'",
+        "default_agent='build'",
+        "default_agent=false",
+        "[agents.build]\nmodel='private-model'",
+        "default_model='big-pickle'\n[agents.plan]\nmodel='private-model'",
+    ] {
+        let review = parse(source, previous);
+        assert_eq!(all(&review), ["plan_model"]);
+        assert!(!serde_json::to_string(&review).unwrap().contains("private-"));
+        assert!(review.edit(previous, &["default_agent".into()]).is_err());
+    }
+    let review = parse(source, "");
+    assert_eq!(all(&review), ["default_agent", "plan_model"]);
+    assert!(review.edit("", &all(&review)).is_err());
+    assert!(review.edit("", &["plan_model".into()]).is_ok());
+    let next = review.edit("", &["default_agent".into()]).unwrap();
+    assert!(!next.contains("model"));
+}
+
+#[test]
 fn supports_both_generations_without_changing_unrelated_global_or_project_settings() {
     let source = r#"{
       // No interpolation or migration of provider credentials.

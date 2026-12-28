@@ -59,6 +59,16 @@ describe('isNewThreadStarted (draft row conditions)', () => {
     expect(newThreadChoiceChanges(input())).toEqual({ agent: false, model: false, access: false });
   });
 
+  it('counts Build only when the automatic primary differs', () => {
+    const automatic = input({ agent: 'coach', defaultAgent: 'coach' });
+    const manual = input({ agent: 'build', defaultAgent: 'coach' });
+    expect(isNewThreadStarted(automatic)).toBe(false);
+    expect(newThreadChoiceFlags(automatic)).toEqual([]);
+    expect(isNewThreadStarted(manual)).toBe(true);
+    expect(newThreadChoiceFlags(manual)).toEqual(['build']);
+    expect(isNewThreadStarted({ ...automatic, text: 'question' })).toBe(true);
+  });
+
   it('typed text, staged images or quote cards start the draft', () => {
     expect(isNewThreadStarted(input({ text: 'Fix the sidebar' }))).toBe(true);
     expect(isNewThreadStarted(input({ imageCount: 1 }))).toBe(true);

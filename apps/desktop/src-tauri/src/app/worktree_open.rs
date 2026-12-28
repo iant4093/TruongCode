@@ -323,7 +323,11 @@ impl AppRuntime {
                 return Err(CHANGED.into());
             }
             let built = self
-                .build_preferred(Path::new(path), Some(runtime.model.id.clone()), mode)
+                .build_preferred(
+                    Path::new(path),
+                    Some(runtime.model.id.clone()),
+                    super::ChatStart::Fresh(mode),
+                )
                 .await?;
             if built.workspace_key != path || check().await.is_err() || !current().await {
                 built.shutdown().await;

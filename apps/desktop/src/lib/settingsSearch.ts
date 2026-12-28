@@ -75,7 +75,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
   providers: [['Providers', 'connect credentials api key setup anthropic openai']],
   models: [
     ['Models', 'visibility hide show all model picker'],
-    ['Choose OpenCode config', 'import open code settings global model preferences JSON JSONC compaction summaries'],
+    ['Choose OpenCode config', 'import open code settings global model preferences JSON JSONC compaction summaries default agent build plan'],
     ['Title generation model', 'automatic rename sessions'],
     ['Conversation summaries', 'compaction summary model automatic background reserve buffer keep tokens context window threshold native OpenAI xAI Grok Responses'],
     ['Explore subagent model', 'read only research'],

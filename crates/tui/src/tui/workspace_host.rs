@@ -767,7 +767,7 @@ impl Host {
         let same = self.runtime.workspace_root == target.path;
         let directory = self.workspaces.current.ok_or(STALE)?;
         let saved = self.workspaces.parked.get(&target.path);
-        let agent = if reload {
+        let mut agent = if reload {
             self.active_agent.clone()
         } else if let Some(id) = target.session {
             self.runtime
@@ -802,26 +802,37 @@ impl Host {
         if same {
             build = build.with_snapshot_manager(self.runtime.snapshot_manager.clone());
         }
-        let mut runtime = if checkout.is_some()
-            && !same
-            && chat.is_none()
-            && saved.is_none()
-            && build.model.is_none()
-        {
-            // The current chat may be configured only by an uncommitted
-            // opencode.toml. Use the reviewed fallback exclusively for a
-            // pinned checkout with *no* preference. An invalid destination
-            // choice, changed model or different endpoint is still an error.
+        let fresh = chat.is_none() && !reload;
+        let mut runtime = if fresh {
+            // A workspace with no selected chat can have a Plan model but
+            // no Build model. Choose the mode from the same snapshot used
+            // to wire the provider, before starting any services.
             build.workspace_root =
                 canonicalize_workspace(&build.workspace_root).map_err(|_| STALE)?;
             if !current() || build.workspace_root != target.path {
                 return Err(STALE);
             }
-            let loaded =
-                opencode_integrations::config::ConfigLoader::new(build.paths.take().ok_or(CONFIG)?)
-                    .load()
-                    .map_err(|_| CONFIG)?;
-            if loaded.config.model_id_for_mode(build.mode).is_none() {
+            let paths = build.paths.take().ok_or(CONFIG)?;
+            paths.validate_global_roots().map_err(|_| CONFIG)?;
+            let loaded = opencode_integrations::config::ConfigLoader::new(paths)
+                .load()
+                .map_err(|_| CONFIG)?;
+            if !options.mode.is_read_only() {
+                if let Some((mode, _)) = loaded.default_primary_agent() {
+                    build.mode = mode;
+                    options.mode = mode;
+                }
+            }
+            // The current chat may be configured only by an uncommitted
+            // opencode.toml. Use the reviewed fallback exclusively for a
+            // pinned checkout with *no* preference. An invalid destination
+            // choice, changed model or different endpoint is still an error.
+            if checkout.is_some()
+                && !same
+                && saved.is_none()
+                && build.model.is_none()
+                && loaded.config.model_id_for_mode(build.mode).is_none()
+            {
                 let id = &self.runtime.model.id;
                 let source = self.runtime.loaded.resolve_model(id).map_err(|_| CONFIG)?;
                 let destination = loaded.resolve_model(id).map_err(|_| CONFIG)?;
@@ -861,6 +872,9 @@ impl Host {
                 if self.runtime.repository.get_session_agent(id).map_err(|_| STORAGE)? != agent {
                     return Err(STALE);
                 }
+            }
+            if fresh {
+                agent = runtime.fresh_chat_profile(options.mode)?.1;
             }
             if agent.as_deref().is_some_and(|name| runtime.custom_primary_agent(name).is_none()) {
                 return Err("The selected primary agent is unavailable. Check its configuration first.");

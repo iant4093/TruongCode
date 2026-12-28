@@ -11,6 +11,7 @@ import * as sessionState from '../lib/sessionState';
 import * as sounds from '../lib/sounds';
 import * as recordings from '../lib/recordings';
 import { PromptFolds } from '../lib/promptFold';
+import { DeltaCoalescer } from '../lib/streamCoalescer';
 import * as workers from '../lib/workerTranscript';
 import { setFieldValue } from '../lib/fieldEdit';
 import { buildInboxModel } from '../lib/inbox';
@@ -20,6 +21,7 @@ import { CHILD_SESSION_ID, MESSAGE_ID, MESSAGE_ID_2, NOW, SESSION_ID, SESSION_ID
 
 const host = vi.hoisted(() => ({
   invoke: vi.fn(), sidebar: vi.fn(), indicator: vi.fn(), turn: vi.fn(),
+  committed: vi.fn(),
   receive: null as ((event: { payload: AgentEvent }) => void) | null,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: host.invoke }));
@@ -66,6 +68,13 @@ vi.mock('../components/TurnCard', async (original) => {
     ...actual,
     TurnCard: react.memo((props: ComponentProps<typeof actual.TurnCard>) => {
       host.turn(props);
+      // Read the accessible selection in the commit itself, before any
+      // fallback effects could repaint the card under a different tab.
+      react.useLayoutEffect(() => {
+        host.committed(props.turn.request?.id, document.querySelector(
+          '[role="tab"][aria-selected="true"]',
+        )?.getAttribute('data-session-id'));
+      });
       return react.createElement(actual.TurnCard, props);
     }),
   };
@@ -92,6 +101,7 @@ const palette = () => act(async () => {
 });
 
 beforeEach(() => {
+  host.committed.mockClear();
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame'] });
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('__TAURI_INTERNALS__', {});
@@ -143,6 +153,81 @@ async function mount(layout: 'side' | 'inbox' = 'side', newChat = false, changes
   host.sidebar.mockClear();
   vi.mocked(buildInboxModel).mockClear();
 }
+
+it.each(['empty', 'other', 'inactive', 'duplicate'])('commits the initial transcript once under its accessible tab (%s)', async which => {
+  const active = { id: 'primary', sessionId: SESSION_ID };
+  const other = { id: 'other', sessionId: SESSION_ID_2 };
+  const tabs = which === 'empty' ? [] : which === 'other' ? [other] : which === 'inactive'
+    ? [other, active] : [{ ...active, id: 'second' }, other, active];
+  const messages = Array.from({ length: 5 }, (_, i) => userMessage('first-' + i, 'Initial ' + i, NOW + i));
+  host.turn.mockClear();
+  await mount('side', false, { messages, busy: false, running_session_id: null, running_session_ids: [] }, tabs);
+  expect(host.committed.mock.calls).toEqual(messages.map(row => [row.id, SESSION_ID]));
+  expect(host.turn).toHaveBeenCalledTimes(messages.length);
+  const prefs = loadPreferences();
+  expect(prefs.openTabs.filter(t => t.sessionId === SESSION_ID)).toHaveLength(which === 'duplicate' ? 2 : 1);
+  if (which === 'duplicate') expect(prefs.activeTabId).toBe('second');
+  expect(host.invoke.mock.calls.filter(([cmd]) => cmd === 'load_session')).toEqual([]);
+});
+
+it.each(['focus first', 'selection first'])('keeps selection and focus refresh mutually exclusive (%s)', async order => {
+  const sessions = [SESSION_ID, SESSION_ID_2, CHILD_SESSION_ID].map((id, i) => session({ id, title: 'Chat ' + i }));
+  const tabs = sessions.slice(0, 2).map(({ id }, i) => ({ id: 'tab-' + i, sessionId: id }));
+  await mount('side', false, { sessions, busy: false, running_session_id: null, running_session_ids: [] }, tabs);
+  await edit('Original draft');
+  field().setSelectionRange(1, 6, 'backward');
+  const invoke = host.invoke.getMockImplementation()!;
+  const pending: { cmd: string; finish: () => void }[] = [];
+  // The directory is an independent native request after bootstrap. Hold
+  // it separately so a legitimate chip title refresh has its own commit.
+  const directory: (() => void)[] = [];
+  host.invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'get_home_overview') return new Promise(resolve => directory.push(() => resolve({
+      workspace_path: '/work/demo', projects: [],
+      sessions: [{ ...sessions[0], workspace_path: '/work/demo', updated_at: NOW, title: 'Renamed sibling' }],
+    })));
+    if (cmd !== 'bootstrap' && cmd !== 'load_session') return invoke(cmd, args);
+    const target = cmd === 'bootstrap' ? sessions[2] : sessions.find(t => t.id === args.sessionId)!;
+    const text = cmd === 'bootstrap' ? '@session:' + SESSION_ID : target.title!;
+    return new Promise(resolve => pending.push({ cmd, finish: () => resolve(snapshot({
+      session: target, sessions, messages: [userMessage('for-' + target.id, text, NOW, target.id)],
+    })) }));
+  });
+  const select = (tab: number) => act(async () => one('[role="tab"][data-tab-id="tab-' + tab + '"]').click());
+  const focus = () => act(async () => { window.dispatchEvent(new Event('focus')); });
+  const finish = async (cmd: string, id: string) => {
+    expect(pending.map(call => call.cmd)).toEqual([cmd]);
+    await act(async () => pending.shift()!.finish());
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(host.committed.mock.calls).toEqual([['for-' + id, id]]);
+    host.committed.mockClear();
+  };
+  host.committed.mockClear();
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);
+  if (order === 'focus first') {
+    await focus();
+    await select(1);
+    await finish('bootstrap', CHILD_SESSION_ID);
+    expect(one('.turn-session-link').textContent).toContain('Chat 0');
+    expect(directory).toHaveLength(1);
+    await act(async () => directory.shift()!());
+    expect(one('.turn-session-link').textContent).toContain('Renamed sibling');
+    expect(host.committed.mock.calls).toEqual([['for-' + CHILD_SESSION_ID, CHILD_SESSION_ID]]);
+    host.committed.mockClear();
+    await select(1);
+  } else {
+    await select(1);
+    await focus();
+  }
+  await finish('load_session', SESSION_ID_2);
+  expect(directory).toHaveLength(0);
+  expect(field().value).toBe('');
+  expect(loadPreferences().openTabs).toHaveLength(order === 'focus first' ? 3 : 2);
+  await select(0);
+  await finish('load_session', SESSION_ID);
+  expect(field().value).toBe('Original draft');
+  expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([1, 6, 'backward']);
+});
 
 it('renders a successful sidebar selection once per card with the confirmed active tab', async () => {
   await mount('side', false, { busy: false, running_session_id: null, running_session_ids: [] });
@@ -281,6 +366,57 @@ it('does not open a tab for a failed sidebar load or overwrite a newer tab list'
   expect(container.textContent?.match(/Preferences changed in another window/g)).toHaveLength(1);
 });
 
+it('routes a held first delta to its hidden chat and reuses one live dispatcher across switches', async () => {
+  const push = vi.spyOn(DeltaCoalescer.prototype, 'push');
+  const primary = session({ title: 'First run' });
+  const other = session({ id: SESSION_ID_2, title: 'Second run' });
+  const sessions = [primary, other];
+  const live = { sessions, busy: true, running_session_ids: sessions.map(row => row.id) };
+  await mount('side', false, { ...live, session: primary });
+  const invoke = host.invoke.getMockImplementation()!;
+  host.invoke.mockImplementation(async (cmd, args) => {
+    if (cmd !== 'load_session') return invoke(cmd, args);
+    const target = sessions.find(row => row.id === args.sessionId)!;
+    return snapshot({ ...live, session: target, running_session_id: target.id,
+      messages: [userMessage(MESSAGE_ID, target === primary ? 'Original text' : 'Other text', NOW, target.id)] });
+  });
+  const select = (id: string) => one('.session-row[data-session-id="' + id + '"]').click();
+  const text = () => one('.turns').textContent;
+  await act(async () => select(other.id));
+  await edit('Private draft');
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  const piece = (id: string, delta: string): AgentEvent => ({
+    type: 'text_delta', session_id: id, message_id: MESSAGE_ID_2, delta,
+  });
+  // The first event arrives offscreen for a different session. Even
+  // matching message IDs must not cause text to cross owner boundaries.
+  await publish(piece(primary.id, 'First reply'));
+  await publish(piece(other.id, 'Second reply'));
+  expect(text()).toContain('Other text');
+  expect(text()).not.toContain('reply');
+  hidden.mockReturnValue(false);
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  expect(text()).toContain('Second reply');
+  expect(text()).not.toContain('First reply');
+  await act(async () => {
+    // Switching before the next animation frame must synchronously
+    // flush both streams and preserve their exact sequence on reentry.
+    host.receive!({ payload: piece(other.id, ' resumed') });
+    host.receive!({ payload: piece(primary.id, ' continued') });
+    select(primary.id);
+  });
+  expect(text()).toContain('First reply continued');
+  expect(text()).not.toContain('Second reply');
+  await publish(piece(primary.id, ' after switching'));
+  expect(text()).toContain('First reply continued after switching');
+  await act(async () => select(other.id));
+  expect(field().value).toBe('Private draft');
+  expect(text()).toContain('Second reply resumed');
+  expect(text()).not.toContain('First reply');
+  expect(push).toHaveBeenCalledTimes(5);
+  expect(new Set(push.mock.contexts).size).toBe(1);
+});
+
 it('keeps the working plan control stable through streaming tokens and draft edits', async () => {
   await mount();
   const update = (content: string) => publish({
@@ -374,6 +510,39 @@ it('keeps a new-thread row live on the side rail and routes Home and Search thro
   await act(async () => one('.sidebar-nav-item[title^="Search sessions"]').click());
   expect(one('.sidebar-nav-item[title^="Search sessions"]').getAttribute('aria-current')).toBe('page');
   expect(one(row).textContent).toContain('Retain the latest text');
+});
+
+it('measures only the live editor after a chat switch and shares one workspace inventory', async () => {
+  vi.stubGlobal('CSS', { supports: () => false });
+  const sessions = [session(), session({ id: SESSION_ID_2 })];
+  await mount('side', false, { sessions, busy: false, running_session_id: null, running_session_ids: [] });
+  const invoke = host.invoke.getMockImplementation()!;
+  host.invoke.mockImplementation(async (cmd, args) => {
+    if (cmd !== 'load_session') return invoke(cmd, args);
+    const target = sessions.find(row => row.id === args.sessionId)!;
+    return snapshot({ session: target, sessions, messages: [userMessage(MESSAGE_ID, 'Text', NOW, target.id)] });
+  });
+  const inventory = () => host.invoke.mock.calls.filter(([cmd]) => cmd === 'open_in_editors');
+  expect(inventory()).toEqual([['open_in_editors', { includeTerminals: true }]]);
+  const original = field();
+  const retired = vi.fn(() => 68);
+  Object.defineProperty(original, 'scrollHeight', { configurable: true, get: retired });
+  await act(async () => one('.session-row[data-session-id="' + SESSION_ID_2 + '"]').click());
+  const current = field();
+  expect(original.isConnected).toBe(false);
+  const height = vi.fn(() => 117);
+  Object.defineProperty(current, 'scrollHeight', { configurable: true, get: height });
+  await edit('New chat draft');
+  current.setSelectionRange(1, 5, 'backward');
+  retired.mockClear();
+  height.mockClear();
+  await act(async () => { window.dispatchEvent(new Event('resize')); });
+  expect(retired).not.toHaveBeenCalled();
+  expect(height).toHaveBeenCalledOnce();
+  expect(current.style.height).toBe('117px');
+  expect(field()).toBe(current);
+  expect([current.selectionStart, current.selectionEnd, current.selectionDirection]).toEqual([1, 5, 'backward']);
+  expect(inventory()).toHaveLength(1);
 });
 
 it('leaves measurement to native field sizing on edits and streaming updates', async () => {

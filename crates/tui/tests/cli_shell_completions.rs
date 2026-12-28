@@ -88,6 +88,10 @@ fn shell_scripts_cover_nested_commands_and_visible_flags_without_setup() {
             ("/login/", &["--answer", "--profile", "--method"][..]),
             ("/sessions/", &["--search-offset", "--match-offset"][..]),
             ("/session/list/", &["--search-offset", "--match-offset"][..]),
+            (
+                "/session/import/",
+                &["--format", "--skip-existing", "--from-opencode"][..],
+            ),
             ("/session/rename/", &["--title", "--json"][..]),
             ("/mcp/skills/", &["--uri", "--file", "--json"][..]),
         ] {
@@ -518,6 +522,8 @@ fn bash_and_zsh_complete_values_in_the_selected_command_with_literal_prefixes() 
 probe run --format ''
 probe run --format=o
 probe session list --format ''
+probe session import --format ''
+probe session import --format=o
 probe auth list --format ''
 probe session create --title 'a b' --mode p
 probe session new --mode=b
@@ -547,6 +553,8 @@ test ! -e bad
         "[default json opencode text transcript]",
         "[--format=opencode]",
         "[table json opencode]",
+        "[opencode]",
+        "[--format=opencode]",
         "[default json]",
         "[plan]",
         "[--mode=build]",

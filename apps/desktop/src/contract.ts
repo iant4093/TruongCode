@@ -837,6 +837,8 @@ export interface WorkspaceSnapshot {
    * always sends it and `stateFromSnapshot` defaults missing values to Build.
    */
   agent?: string;
+  /** Visible trusted primary for a fresh thread. Build on older hosts. */
+  default_agent?: string | null;
   /**
    * T65: loaded custom **primary** agents (`mode: 'primary'` or `'all'`),
    * sorted by name. Empty when there are no custom primaries — the composer
@@ -3480,11 +3482,12 @@ async function pickOpenCodeConfig(title: string): Promise<string | null> {
 /** Only these global preferences may appear in a model and summary review.
  * The picker path is used for preview only. Apply sends the native receipt. */
 export type OpenCodeSettingKey =
-  | 'default_model' | 'build_model' | 'plan_model' | 'explore_model' | 'general_model'
+  | 'default_agent' | 'default_model' | 'build_model' | 'plan_model' | 'explore_model' | 'general_model'
   | 'title_model' | 'compaction_model' | 'automatic' | 'background' | 'buffer' | 'keep_tokens';
 
 export interface OpenCodeSettingsPreview {
   review_id: string;
+  default_agent_notice?: 'policy' | 'route' | 'saved' | 'unsupported';
   choices: Array<{ key: OpenCodeSettingKey; value: string; current: string | null; ready: boolean }>;
   skipped: number;
   unchanged: number;

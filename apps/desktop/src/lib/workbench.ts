@@ -89,6 +89,8 @@ export interface WorkbenchState extends TodoView {
    * exist (picker hidden, `⌘.` no-op).
    */
   agent: string;
+  /** The workspace's automatic agent. An explicit Build choice may differ. */
+  defaultAgent: string;
   agents: AgentOption[];
   /** Current reasoning-effort variant (T6.1); null = Default. */
   reasoningEffort: ReasoningEffort | null;
@@ -215,6 +217,7 @@ export function initialState(): WorkbenchState {
     modelId: '',
     mode: 'build',
     agent: 'build',
+    defaultAgent: 'build',
     agents: [],
     reasoningEffort: null,
     reasoningVariants: [],
@@ -1117,6 +1120,8 @@ export function stateFromSnapshot(
     draftModelId: snapshot.session ? undefined : snapshot.base_model_id,
     mode: snapshot.mode,
     agent: snapshot.agent ?? 'build',
+    defaultAgent: snapshot.agents?.find((row) => row.name === snapshot.default_agent &&
+      row.scope === 'global' && (row.mode === 'primary' || row.mode === 'all'))?.name ?? 'build',
     agents: snapshot.agents ?? [],
     reasoningEffort: snapshot.reasoning_effort ?? null,
     reasoningVariants: snapshot.reasoning_variants ?? [],

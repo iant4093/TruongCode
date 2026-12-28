@@ -175,6 +175,7 @@ export interface NewThreadDraftInput {
   imageCount: number;
   quoteCount: number;
   agent: string;
+  defaultAgent?: string;
   modelId: string;
   accessMode: AccessMode;
   /** Model the empty new thread started with (`null` when unknown). */
@@ -194,7 +195,7 @@ export function newThreadChoiceChanges(input: NewThreadDraftInput): NewThreadCho
   const agent =
     typeof input.agent === 'string' &&
     input.agent.trim().length > 0 &&
-    input.agent !== NEW_THREAD_DEFAULT_AGENT;
+    input.agent !== (input.defaultAgent ?? NEW_THREAD_DEFAULT_AGENT);
   const model =
     input.baselineModelId !== null &&
     input.baselineModelId.length > 0 &&

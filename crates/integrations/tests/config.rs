@@ -3751,3 +3751,41 @@ fn claude_progress_requires_an_independent_global_opt_in_and_respects_project_ve
     assert!(config.anthropic_thinking_updates && !config.anthropic_thinking_titles);
     assert!(config.reasoning_effort.is_none());
 }
+
+#[test]
+fn default_agent_is_optional_global_only_and_tolerates_other_value_shapes() {
+    let fixture = Fixture::new();
+    fixture.write_project("default_agent = 'plan'\nmax_steps_per_turn = 9\n");
+    let absent = fixture.load();
+    assert_eq!(absent.config.default_agent, None);
+    assert_eq!(absent.default_primary_agent(), None);
+    for value in [
+        "false",
+        "3",
+        "{}",
+        "['agent']",
+        "''",
+        "'a/b'",
+        "'new agent'",
+        "'../outside'",
+    ] {
+        fixture.write_global(&format!("default_agent = {value}\n"));
+        let ignored = fixture.load();
+        assert_eq!(ignored.config.default_agent, None, "{value}");
+        assert_eq!(ignored.config.max_steps_per_turn, 9);
+        assert_eq!(ignored.default_primary_agent(), None);
+    }
+    fixture.write_global("default_agent = 'build'\n");
+    assert_eq!(
+        fixture.load().default_primary_agent(),
+        Some((AgentMode::Build, "build"))
+    );
+    fixture.write_project("default_agent = { name = 'build' }\n");
+    fixture.write_global("default_agent = '  plan  '\n");
+    let plan = fixture.load();
+    assert_eq!(plan.config.default_agent.as_deref(), Some("plan"));
+    assert_eq!(
+        plan.default_primary_agent(),
+        Some((AgentMode::Plan, "build"))
+    );
+}

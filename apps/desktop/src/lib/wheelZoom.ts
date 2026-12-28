@@ -76,13 +76,20 @@ function wantsZoom(event: WheelEvent) {
     !event.getModifierState('AltGraph') && event.deltaY !== 0;
 }
 
+// The listeners outlive a chat. Isolate the changing callback from their
+// closure, including the callback passed when zoom was first enabled.
+function useZoomAction(change: (step: ZoomStep) => void) {
+  const action = useRef(change);
+  useLayoutEffect(() => { action.current = change; });
+  return action;
+}
+
 /** The main window already dispatches its fixed zoom chords. A detached
  * window owns only its local bindings and a caller-provided zoom action. */
 export function useWheelZoom(change: (step: ZoomStep) => void, {
   enabled, keyboard = false,
 }: { enabled: boolean; keyboard?: boolean }) {
-  const action = useRef(change);
-  useLayoutEffect(() => { action.current = change; });
+  const action = useZoomAction(change);
   useLayoutEffect(() => {
     const lifetime = new AbortController();
     const { signal } = lifetime;

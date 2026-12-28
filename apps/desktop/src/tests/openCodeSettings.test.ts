@@ -5,7 +5,7 @@ import { paletteSettings, searchSettings } from '../lib/settingsSearch';
 
 const sample: OpenCodeSettingsPreview = {
   review_id: '6e256cef-ed14-401d-9403-84243ad8a25b', skipped: 8, unchanged: 0,
-  choices: (Object.keys(importLabels) as OpenCodeSettingKey[]).map((key) => ({
+  choices: (Object.keys(importLabels) as OpenCodeSettingKey[]).filter((key) => key !== 'default_agent').map((key) => ({
     key,
     value: key.endsWith('_model') ? 'provider-1/family.name/model_2:v1+beta'
       : key === 'buffer' ? '17.50%' : key === 'keep_tokens' ? '4294967295' : 'false',
@@ -13,6 +13,29 @@ const sample: OpenCodeSettingsPreview = {
     ready: key !== 'explore_model',
   })),
 };
+
+const primary = { key: 'default_agent', value: 'plan', current: null, ready: true } as const;
+const complete = { ...sample, choices: [...sample.choices, primary] };
+
+it('recognizes only reviewed built-in defaults and closed sets of omission reasons', () => {
+  expect(complete.choices).toHaveLength(12);
+  expect(checkedPreview(complete)).toEqual(complete);
+  expect(selectedSettings(complete, ['default_agent'])).toEqual(['default_agent']);
+  expect(settingValue('default_agent', 'plan')).toContain('read-only');
+  expect(settingValue('default_agent', 'build')).toContain('can edit');
+  for (const value of ['build', 'plan']) {
+    const review = { ...sample, choices: [{ ...primary, value }] };
+    expect(checkedPreview(review)).toEqual(review);
+  }
+  for (const change of [
+    { value: 'private-override' }, { value: ' plan' }, { value: 'plan\n' }, { value: 'PLAN' },
+    { value: 'false' }, { value: 'explore' }, { current: '(other)' }, { current: 'build' }, { ready: false },
+  ]) expect(checkedPreview({ ...sample, choices: [{ ...primary, ...change }] })).toBeNull();
+  expect(checkedPreview({ ...sample, default_agent_notice: 'policy' })?.default_agent_notice).toBe('policy');
+  expect(checkedPreview({ ...complete, default_agent_notice: 'policy' })).toBeNull();
+  const malformed: unknown = { ...sample, default_agent_notice: 'private-override' };
+  expect(checkedPreview(malformed as OpenCodeSettingsPreview)).toBeNull();
+});
 
 it('matches bounded model and compaction receipts and retains none of the unreviewed fields', () => {
   expect(sample.choices).toHaveLength(11);
@@ -43,7 +66,7 @@ it('rejects malformed receipts, paths, markup and invalid numbers as a whole', (
     { review_id: 'not-an-id' }, { skipped: -1 }, { skipped: 1.5 }, { unchanged: 1 }, { choices: null },
     { choices: [first, first] }, { choices: [first, null] }, { choices: [...sample.choices, first] },
   ]) {
-    expect(checkedPreview({ ...sample, ...change } as OpenCodeSettingsPreview)).toBeNull();
+    expect(checkedPreview({ ...complete, ...change } as OpenCodeSettingsPreview)).toBeNull();
   }
   for (const change of [
     { key: 'mcp' }, { key: '__proto__' }, { value: '/path' }, { current: 'C:/Users/secret' },
@@ -62,5 +85,6 @@ it('rejects malformed receipts, paths, markup and invalid numbers as a whole', (
 it('keeps OpenCode model settings and MCP imports independently discoverable', () => {
   expect(paletteSettings('settings import opencode')[0]).toMatchObject({ tab: 'models', label: 'Choose OpenCode config' });
   expect(searchSettings('JSONC summaries').flat()[0]?.tab).toBe('models');
+  expect(searchSettings('import default agent').flat()[0]?.tab).toBe('models');
   expect(searchSettings('mcp import').flat()[0]?.tab).toBe('mcp');
 });

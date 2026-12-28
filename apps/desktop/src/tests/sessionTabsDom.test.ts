@@ -119,6 +119,35 @@ it.each(['side', 'top'])('applies the repeat guard only to Stop in the %s layout
   expect(onStopTabTurn).toHaveBeenCalledExactlyOnceWith('b');
 });
 
+it.each(['rename', 'drag'])('uses the live %s action, preserves a held gesture and releases its listeners on unmount', kind => {
+  const prepare = () => ({
+    onPrepareTabMove: vi.fn(() => null),
+    onPrepareTabRename: vi.fn(() => ({ activate: async () => {}, rename: vi.fn() })),
+  });
+  const stale = prepare();
+  renderStrip(stale);
+  const current = prepare();
+  renderStrip(current);
+  const listen = vi.spyOn(window, 'addEventListener');
+  const tab = tabById('tab:b')!;
+  act(() => {
+    tab.dispatchEvent(new MouseEvent(kind === 'drag' ? 'pointerdown' : 'click',
+      { bubbles: true, cancelable: true, button: 0, detail: 1 }));
+  });
+  expect(stale.onPrepareTabMove).not.toHaveBeenCalled();
+  expect(stale.onPrepareTabRename).not.toHaveBeenCalled();
+  expect(kind === 'drag' ? current.onPrepareTabMove : current.onPrepareTabRename)
+    .toHaveBeenCalledExactlyOnceWith('tab:b');
+  const listener = kind === 'drag' ? 'pointermove' : 'input';
+  const options = listen.mock.calls.find(([event]) => event === listener)?.[2] as AddEventListenerOptions;
+  expect(options.signal?.aborted).toBe(false);
+  renderStrip(prepare());
+  expect(tabById('tab:b')).toBe(tab);
+  expect(options.signal?.aborted).toBe(false);
+  act(() => root.render(null));
+  expect(options.signal?.aborted).toBe(true);
+});
+
 describe('SessionTabsStrip — compact Side-layout tab strip (T73)', () => {
   it('prevents middle autoscroll and closes on release, preserving focus, modifiers and blocked states', () => {
     const props = renderStrip();

@@ -13,6 +13,7 @@
 //!   early summary request while tools run. A project can disable it.
 //!   A project cannot opt back in after a global veto. Explicit thresholds
 //!   use the full model window, including an explicit value of `0.80`.
+//! * Only the trusted global file can choose a primary agent for new chats.
 //! * Only a global `[experimental] subagent_depth = 2` allows a built-in
 //!   General worker to delegate to Explore. Projects can reduce this to 1.
 //! * `[agents.*]` merge per field, so a project `[agents.build] model` keeps a
@@ -158,6 +159,9 @@ impl AgentModels {
 pub struct Config {
     /// Model id used when a mode has no explicit `[agents.<mode>] model`.
     pub default_model: Option<String>,
+    /// Requested global primary for fresh chats. Use
+    /// [`super::LoadedConfig::default_primary_agent`] to check availability.
+    pub default_agent: Option<String>,
     /// Context-usage fraction at or above which the runner compacts. Default `0.80`.
     pub compaction_threshold: f64,
     /// Space to reserve before a summary. None keeps the legacy threshold.
@@ -288,6 +292,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             default_model: None,
+            default_agent: None,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
             compaction_buffer: None,
             compaction_keep_tokens: None,
@@ -514,6 +519,7 @@ pub fn load_config_documents(
 struct RawConfig {
     provider_timeouts: Option<toml::Value>,
     default_model: Option<String>,
+    default_agent: Option<toml::Value>,
     compaction: RawCompaction,
     compaction_threshold: Option<f64>,
     auto_compaction: Option<bool>,
@@ -664,6 +670,7 @@ struct ConfigLayer {
     present: bool,
     provider_timeouts: ProviderTimeoutSettings,
     default_model: Option<String>,
+    default_agent: Option<String>,
     compaction_buffer: Option<CompactionBuffer>,
     compaction_keep_tokens: Option<u32>,
     compaction_model: Option<String>,
@@ -705,6 +712,7 @@ fn load_layer(
             present: false,
             provider_timeouts: ProviderTimeoutSettings::default(),
             default_model: None,
+            default_agent: None,
             compaction_threshold: None,
             compaction_buffer: None,
             compaction_keep_tokens: None,
@@ -746,6 +754,16 @@ fn parse_layer(
     let raw: RawConfig = toml::from_str(source)
         .map_err(|error| ConfigError::malformed_toml(path, source, &error))?;
 
+    let default_agent = if scope == PermissionScope::Global {
+        raw.default_agent
+            .as_ref()
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|name| super::agents::validate_agent_name_format(name).is_ok())
+            .map(str::to_owned)
+    } else {
+        None
+    };
     let default_model = raw
         .default_model
         .map(|value| validate_model_id(value, "default_model", path))
@@ -884,6 +902,7 @@ fn parse_layer(
             ProviderTimeoutSettings::default()
         },
         default_model,
+        default_agent,
         compaction_threshold,
         compaction_buffer: buffer,
         compaction_keep_tokens: raw.compaction.keep.tokens,
@@ -1141,6 +1160,7 @@ fn merge_layers(
     Ok(Config {
         provider_timeouts: global.provider_timeouts,
         default_model,
+        default_agent: global.default_agent,
         compaction_threshold: threshold.unwrap_or(DEFAULT_COMPACTION_THRESHOLD),
         compaction_buffer: buffer,
         compaction_keep_tokens: project

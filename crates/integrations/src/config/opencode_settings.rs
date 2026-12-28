@@ -1,11 +1,10 @@
-//! Explicit import of model choices and summary preferences. This module
+//! Explicit import of built-in defaults, models and summary preferences. This module
 //! never discovers files, expands placeholders or registers integrations.
-//! Every candidate must be a scalar recognized by the existing local catalog
-//! or by the local summary settings. Files and credentials stay with the host.
+//! Only supported scalar settings are offered. Files and credentials stay with the host.
 
 use super::{strip_jsonc, OPENCODE_MCP_IMPORT_MAX_BYTES};
-use opencode_core::{agent::CompactionBuffer, ModelCatalog};
-use serde::Serialize;
+use opencode_core::{agent::CompactionBuffer, AgentMode, ModelCatalog};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, io::Read, path::Path};
@@ -24,6 +23,8 @@ pub enum ImportError {
     InvalidTarget,
     #[error("The reviewed settings changed. Review the file again.")]
     Changed,
+    #[error("Build and Plan must keep the same model when importing the default agent. Review the model choices separately.")]
+    AgentRoute,
     #[error("Choose one or more available preferences from this review, each only once.")]
     Selection,
 }
@@ -93,10 +94,163 @@ pub struct Review {
     choices: Vec<Choice>,
     pub skipped: usize,
     pub unchanged: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_agent_notice: Option<AgentNotice>,
     #[serde(skip)]
     source: [u8; 32],
     #[serde(skip)]
     previous: [u8; 32],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AgentNotice {
+    Policy,
+    Route,
+    Saved,
+    Unsupported,
+}
+
+// Parse a second, narrow view only when a built-in is requested. serde_json::Value
+// alone would silently keep the last of duplicate keys. Ignore unrelated agents
+// entirely, including any custom prompts, launchers or permissions they contain.
+#[derive(Deserialize)]
+struct Defaults<T> {
+    #[serde(rename = "default_agent")]
+    _name: String,
+    agent: Option<T>,
+    mode: Option<T>,
+    agents: Option<T>,
+}
+
+#[derive(Deserialize)]
+struct Build {
+    build: Option<Declaration>,
+}
+
+#[derive(Deserialize)]
+struct Plan {
+    plan: Option<Declaration>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Declaration {
+    disable: bool,
+    disabled: bool,
+    hidden: bool,
+    #[serde(rename = "mode")]
+    _mode: serde::de::IgnoredAny,
+    // Models are independent choices. This never selects the model on the user's behalf.
+    model: Option<DeclaredModel>,
+}
+
+// Reject duplicate identifiers inside an object-valued role model too.
+// The ordinary model review below still decides whether it can be offered.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DeclaredModel {
+    Name(String),
+    Pair {
+        #[serde(rename = "providerID")]
+        provider: String,
+        model: String,
+    },
+}
+
+fn builtin<'a>(raw: &str, root: &'a Value, saved: &toml::Table) -> Result<&'a str, AgentNotice> {
+    use AgentNotice::{Policy, Route, Saved, Unsupported};
+    let name = root["default_agent"].as_str().ok_or(Unsupported)?;
+    if !matches!(name, "build" | "plan") {
+        return Err(Unsupported);
+    }
+    let restricted = |value: &Value| {
+        ["permission", "permissions", "tools"]
+            .iter()
+            .any(|key| value.get(key).is_some())
+    };
+    if restricted(root) {
+        return Err(Policy);
+    }
+    let mut defined = false;
+    for key in ["agent", "mode", "agents"] {
+        let Some(section) = root.get(key) else {
+            continue;
+        };
+        let Some(row) = section.as_object().ok_or(Unsupported)?.get(name) else {
+            continue;
+        };
+        if restricted(row) {
+            return Err(Policy);
+        }
+        if defined
+            || !row.is_object()
+            || row
+                .get("mode")
+                .is_some_and(|value| !matches!(value.as_str(), Some("primary" | "all")))
+            || row
+                .get("model")
+                .is_some_and(|value| selection(value).is_none())
+        {
+            return Err(Unsupported);
+        }
+        defined = true;
+    }
+    let declaration = if name == "plan" {
+        let m: Defaults<Plan> = serde_json::from_str(raw).map_err(|_| Unsupported)?;
+        [m.agent, m.mode, m.agents]
+            .into_iter()
+            .flatten()
+            .find_map(|row| row.plan)
+    } else {
+        let m: Defaults<Build> = serde_json::from_str(raw).map_err(|_| Unsupported)?;
+        [m.agent, m.mode, m.agents]
+            .into_iter()
+            .flatten()
+            .find_map(|row| row.build)
+    };
+    if declaration.is_some_and(|row| {
+        row.disable
+            || row.disabled
+            || row.hidden
+            || row.model.is_some_and(|value| match value {
+                DeclaredModel::Name(raw) => raw
+                    .split_once('/')
+                    .and_then(|(provider, model)| display(provider, model))
+                    .is_none(),
+                DeclaredModel::Pair { provider, model } => display(&provider, &model).is_none(),
+            })
+    }) {
+        return Err(Unsupported);
+    }
+    if let Some(current) = saved.get("default_agent") {
+        if current.as_str() != Some(name) {
+            return Err(Saved);
+        }
+    }
+    if !same_global_model(saved) {
+        return Err(Route);
+    }
+    Ok(name)
+}
+
+// Check the global layer separately. A project can temporarily hide a
+// divergent model that would become active in the user's next workspace.
+fn same_global_model(settings: &toml::Table) -> bool {
+    let model = |name| {
+        settings
+            .get("agents")
+            .and_then(|agents| agents.get(name))
+            .and_then(|role| role.get("model"))
+            .or_else(|| settings.get("default_model"))
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+    };
+    model("build") == model("plan")
+}
+
+fn same_model(settings: &super::Config) -> bool {
+    settings.model_id_for_mode(AgentMode::Build) == settings.model_id_for_mode(AgentMode::Plan)
 }
 
 const ROLES: [(&str, &str); 6] = [
@@ -110,6 +264,7 @@ const ROLES: [(&str, &str); 6] = [
 
 fn destination(key: &str) -> Option<(&'static [&'static str], Option<&'static str>)> {
     Some(match key {
+        "default_agent" => (&["default_agent"], None),
         "default_model" => (&["default_model"], None),
         "title_model" => (&["title_model"], None),
         "build_model" => (&["agents", "build", "model"], None),
@@ -211,6 +366,38 @@ fn current(
 }
 
 impl Review {
+    /// Bind a host preview to the global settings and the current project's
+    /// mode-specific routes. Use this on both sides of the review boundary.
+    pub fn parse_for_workspace(
+        paths: &super::ConfigPaths,
+        source: &str,
+        previous: &str,
+        catalog: &ModelCatalog,
+        available: impl Fn(&str, &str) -> Option<bool>,
+    ) -> Result<Self, ImportError> {
+        let mut review = Self::parse(source, previous, catalog, available)?;
+        if review.choices.iter().any(|row| row.key == "default_agent") {
+            let effective = super::settings::load_with_global(paths, Some(previous.to_owned()))
+                .map_err(|_| ImportError::InvalidTarget)?;
+            if !same_model(&effective) {
+                review.choices.retain(|row| row.key != "default_agent");
+                review.default_agent_notice = Some(AgentNotice::Route);
+                review.skipped += 1;
+            }
+        }
+        Ok(review)
+    }
+
+    /// A fixed explanation only, without the untrusted name or policy.
+    pub fn default_agent_notice(&self) -> Option<&'static str> {
+        Some(match self.default_agent_notice? {
+            AgentNotice::Policy => "Skipped the default agent because its permissions or tool restrictions cannot be imported.",
+            AgentNotice::Route => "Skipped the default agent because Build and Plan use different models.",
+            AgentNotice::Saved => "Kept your existing default agent.",
+            AgentNotice::Unsupported => "Only an unmodified built-in Build or Plan default can be imported.",
+        })
+    }
+
     /// The host decides which catalog entries can be displayed and used.
     /// None hides a sensitive identifier, false marks a missing credential.
     pub fn parse(
@@ -235,6 +422,7 @@ impl Review {
                     !matches!(
                         key.as_str(),
                         "$schema"
+                            | "default_agent"
                             | "model"
                             | "agent"
                             | "agents"
@@ -245,9 +433,25 @@ impl Review {
                 })
                 .count(),
             unchanged: 0,
+            default_agent_notice: None,
             source: Sha256::digest(source.as_bytes()).into(),
             previous: Sha256::digest(previous.as_bytes()).into(),
         };
+        if fields.contains_key("default_agent") {
+            match builtin(&raw, &root, &saved) {
+                Ok(_) if saved.contains_key("default_agent") => review.unchanged += 1,
+                Ok(name) => review.choices.push(Choice {
+                    key: "default_agent",
+                    value: name.to_owned(),
+                    current: None,
+                    ready: true,
+                }),
+                Err(notice) => {
+                    review.skipped += 1;
+                    review.default_agent_notice = Some(notice);
+                }
+            }
+        }
         let mut add = |key: &'static str, input: Option<&Value>| {
             let Some(input) = input else {
                 return;
@@ -324,6 +528,9 @@ impl Review {
         let next = Zeroizing::new(self.edit(previous, selected)?);
         let config = super::settings::load_with_global(paths, Some(next.to_string()))
             .map_err(|_| ImportError::InvalidTarget)?;
+        if selected.iter().any(|key| key == "default_agent") && !same_model(&config) {
+            return Err(ImportError::AgentRoute);
+        }
         Ok((next, config))
     }
 
@@ -359,7 +566,7 @@ impl Review {
                         .ok_or(ImportError::Selection)?
                         .1,
                 )
-            } else if choice.value.ends_with('%') {
+            } else if key == "default_agent" || choice.value.ends_with('%') {
                 Scalar::from(choice.value.as_str())
             } else if let Ok(v) = choice.value.parse::<bool>() {
                 Scalar::from(v)
@@ -388,7 +595,11 @@ impl Review {
         if body.len() != previous.len() {
             next.insert(0, '\u{feff}');
         }
-        toml::from_str::<toml::Table>(&next).map_err(|_| ImportError::InvalidTarget)?;
+        let checked =
+            toml::from_str::<toml::Table>(&next).map_err(|_| ImportError::InvalidTarget)?;
+        if selected.iter().any(|key| key == "default_agent") && !same_global_model(&checked) {
+            return Err(ImportError::AgentRoute);
+        }
         Ok(next)
     }
 }

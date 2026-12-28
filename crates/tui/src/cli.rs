@@ -917,6 +917,13 @@ struct LoginMethod;
 
 impl LoginMethod {
     const METHODS: [&'static str; 7] = ["api", "api-key", "env", "profile", "browse", "mcp", "key"];
+
+    // The connected-account ID and its label refer to the same key flow.
+    // Keep exact spellings for methods that select other login flows.
+    fn key_id(method: &str) -> Option<&'static str> {
+        (method.eq_ignore_ascii_case("key") || method.eq_ignore_ascii_case("API key"))
+            .then_some("key")
+    }
 }
 
 impl clap::builder::TypedValueParser for LoginMethod {
@@ -928,12 +935,8 @@ impl clap::builder::TypedValueParser for LoginMethod {
         arg: Option<&clap::Arg>,
         value: &std::ffi::OsStr,
     ) -> Result<String, clap::Error> {
-        // The connected-account ID and its label refer to the same key flow.
-        // Keep exact spellings for methods that select other login flows.
-        if value.to_str().is_some_and(|method| {
-            method.eq_ignore_ascii_case("key") || method.eq_ignore_ascii_case("API key")
-        }) {
-            return Ok("key".into());
+        if let Some(id) = value.to_str().and_then(Self::key_id) {
+            return Ok(id.into());
         }
         clap::builder::PossibleValuesParser::new(Self::METHODS).parse_ref(cmd, arg, value)
     }
@@ -1347,12 +1350,10 @@ async fn dispatch(
     auto: bool,
     log_level: Option<LogLevel>,
 ) -> Result<i32, CliError> {
-    let continuing = match &command {
-        Command::Run(args) => args.session.is_some() || args.continue_session,
-        Command::Tui(args) => args.session.is_some() || args.resume,
-        Command::Mini(args) => args.interactive.session.is_some() || args.interactive.resume,
-        _ => false,
-    };
+    let chat_command = matches!(
+        &command,
+        Command::Run(_) | Command::Tui(_) | Command::Mini(_)
+    );
     let result = match command {
         Command::Tui(args) => Box::pin(interactive::launch(args, auto, log_level)).await,
         Command::Mini(args) => Box::pin(interactive::launch_mini(args, log_level)).await,
@@ -1379,7 +1380,7 @@ async fn dispatch(
         Command::Undo(args) => undo_command(args).await,
         Command::Redo(args) => redo_command(args).await,
         Command::Export(args) => export_command(args, export_pick::Mode::Required).await,
-        Command::Import(args) => import_command(args).await,
+        Command::Import(args) => import_command(args, None).await,
         Command::Review(args) => review_command(args).await,
         Command::Mcp(args) => mcp_command(args).await,
         Command::Agents(args) => agents_command(args).await,
@@ -1398,14 +1399,14 @@ async fn dispatch(
     // A damaged session or transcript can put stored text into a SQLite
     // or decoding error. Let OpenCode classify the typed startup error
     // above before choosing a safe diagnostic for the terminal.
-    if continuing {
-        result.map_err(continuation_error)
+    if chat_command {
+        result.map_err(chat_storage_error)
     } else {
         result
     }
 }
 
-fn continuation_error(error: CliError) -> CliError {
+fn chat_storage_error(error: CliError) -> CliError {
     match &error {
         CliError::Storage(row)
         | CliError::Runtime(RuntimeError::Storage(row))
@@ -1605,20 +1606,23 @@ async fn run_command(
     } else {
         PermissionMode::NonInteractive
     };
-    // T93: a new session defaults to Build; a continued session keeps its
-    // recorded mode unless `--mode` is given explicitly.
-    let mode = match (existing.as_ref(), args.mode) {
-        (Some(session), None) => session.mode,
-        (_, Some(mode)) => mode.as_agent_mode(),
-        (None, None) => AgentMode::Build,
-    };
+    *stage = RunStage::Model;
+    let loaded = ConfigLoader::new(paths).load()?;
+    let explicit_agent = args.agent.is_some();
+    *stage = RunStage::Agent;
+    // A worktree requested a new Build chat before creating its checkout.
+    let (mode, agent) = launch_primary(
+        &loaded,
+        existing.as_ref(),
+        args.mode,
+        args.agent.as_deref(),
+        args.worktree.is_none(),
+    )?;
+    args.agent = agent;
+    *stage = RunStage::Model;
     let mut options = options
         .with_mode(mode)
         .with_permission_mode(permission_mode);
-    *stage = RunStage::Model;
-    let loaded = ConfigLoader::new(paths).load()?;
-    args.agent =
-        resolve_plan_alias(args.agent.as_deref(), loaded.plan_file_present).map(str::to_owned);
     let mut missing_model = false;
     let mut variant = None;
     if let Some(requested) = &args.model {
@@ -1653,7 +1657,7 @@ async fn run_command(
         args.agent.as_deref(),
         args.session.is_some(),
     )?;
-    if args.agent.is_some() {
+    if explicit_agent {
         if !args.ephemeral && log_level.is_some() {
             logging::init(log_level);
         }
@@ -1863,6 +1867,43 @@ fn resolve_requested_agent(runtime: &Runtime, requested: &str) -> Result<Option<
         requested,
         &runtime.loaded.paths,
     )
+}
+
+/// Apply a trusted preference only to a fresh direct launch. A saved
+/// Build chat without an agent is itself a selection. The built-in Plan
+/// preference must also stay independent of any workspace plan.md.
+fn launch_primary(
+    loaded: &LoadedConfig,
+    saved: Option<&SessionRecord>,
+    mode: Option<CliMode>,
+    agent: Option<&str>,
+    direct: bool,
+) -> Result<(AgentMode, Option<String>), CliError> {
+    if direct && saved.is_none() && mode.is_none() && agent.is_none() {
+        if let Some((mode, name)) = loaded.default_primary_agent() {
+            if name == "build" {
+                return Ok((mode, None));
+            }
+            let model = loaded
+                .custom_agents
+                .get(name)
+                .and_then(|agent| agent.model.as_deref());
+            if !tui::state::agent_label_check(&loaded.paths)
+                .is_some_and(|safe| safe(name) && model.is_none_or(safe))
+            {
+                return Err(CliError::Message(
+                    "Cannot verify the default agent. Choose a primary with --agent.".into(),
+                ));
+            }
+            return Ok((mode, Some(name.to_owned())));
+        }
+    }
+    let mode = mode
+        .map(CliMode::as_agent_mode)
+        .or_else(|| saved.map(|session| session.mode))
+        .unwrap_or_default();
+    let agent = resolve_plan_alias(agent, loaded.plan_file_present).map(str::to_owned);
+    Ok((mode, agent))
 }
 
 /// The default primary in Plan mode has no saved custom agent. Keep
@@ -2321,22 +2362,10 @@ async fn execute_run(
             }
             session
         }
-        None => {
-            let session =
-                runtime.create_session_with_title(args.title.as_deref().unwrap_or_default())?;
-            if let Some(agent) = &agent {
-                if let Err(error) = runtime
-                    .repository
-                    .set_session_agent(session.id, Some(agent))
-                {
-                    // Never leave an empty orphan session behind when the
-                    // sidecar write fails.
-                    let _ = runtime.repository.delete_session(session.id);
-                    return Err(error.into());
-                }
-            }
-            session
-        }
+        None => runtime.create_session_with_agent(
+            args.title.as_deref().unwrap_or_default(),
+            agent.as_deref(),
+        )?,
     };
     if args.archived {
         // Only fresh rows reach this branch. No user prompt or tool call
@@ -4040,7 +4069,11 @@ struct ImportJson<'a> {
     parts: usize,
 }
 
-async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
+async fn import_command(
+    args: ImportArgs,
+    format: Option<session::ImportFormat>,
+) -> Result<i32, CliError> {
+    let current = format == Some(session::ImportFormat::OpenCode);
     let workspace_root = match args.directory {
         Some(dir) => dir,
         None => runtime::current_workspace_root()?,
@@ -4048,16 +4081,29 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
     let workspace_key = opencode_core::normalize_path(&workspace_root);
     // Validate the file before opening SQLite or loading any other state, so a
     // bad import is a pure read error and never leaves a database row behind.
-    let json = transfer::read_import_file(&args.file)?;
-    let (input, from_opencode) =
-        transfer::parse_input(&json, args.from_opencode, args.include_media)?;
+    let json = match transfer::read_import_file(&args.file) {
+        Err(_) if current => {
+            let _ = writeln!(io::stderr().lock(), "Failed to read session data");
+            return Ok(EXIT_ERROR);
+        }
+        result => result?,
+    };
+    let (input, from_opencode) = if current {
+        let Ok(input) = transfer::parse_current_opencode(&json) else {
+            let _ = writeln!(io::stderr().lock(), "Failed to import session: Bad Request");
+            return Ok(EXIT_ERROR);
+        };
+        (input, true)
+    } else {
+        transfer::parse_input(&json, args.from_opencode, args.include_media)?
+    };
     let paths = runtime::config_paths(&workspace_root)?;
     let loaded = ConfigLoader::new(paths).load()?;
     let prepared = input.prepare(&workspace_key, &loaded)?;
     let path = session::history_directory(&loaded.paths)?.join(runtime::DB_FILENAME);
     let repository =
         SqliteRepository::open_history(path).map_err(|_| session::history_unavailable())?;
-    let outcome = prepared.commit(&repository, args.skip_existing)?;
+    let outcome = prepared.commit(&repository, current || args.skip_existing)?;
     let (result, incomplete) = match outcome {
         transfer::ImportOutcome::Skipped => {
             const FAILED: &str =
@@ -4071,7 +4117,11 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
             } else {
                 write_mutation_receipt(
                     io::stderr().lock(),
-                    "Session already exists. Skipped an identical conversation in this workspace.",
+                    if current {
+                        "Session already exists"
+                    } else {
+                        "Session already exists. Skipped an identical conversation in this workspace."
+                    },
                     FAILED,
                 )
             };
@@ -4080,7 +4130,12 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
     };
     let warning = incomplete
         .then_some("Could not fully compare this conversation. Imported a fresh session.");
-    let receipt = if args.json {
+    if let Some(warning) = warning.filter(|_| !args.json) {
+        let _ = writeln!(io::stderr().lock(), "warning: {warning}");
+    }
+    let receipt = if current {
+        format!("Imported session: {}", result.session.id)
+    } else if args.json {
         let payload = ImportJson {
             skipped: args.skip_existing.then_some(false),
             warning,
@@ -4099,9 +4154,6 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
         };
         serde_json::to_string(&payload)?
     } else {
-        if let Some(warning) = warning {
-            let _ = writeln!(io::stderr().lock(), "warning: {warning}");
-        }
         let note = if args.include_media {
             "Imported visible OpenCode text and any embedded user images, PDFs and recordings. Links, tools, reasoning and settings were omitted.\n"
         } else if from_opencode {

@@ -914,6 +914,75 @@ fn wizard_masks_pending_mcp_labels_without_changing_the_target_or_payload() {
 }
 
 #[test]
+fn wizard_login_alias_picker_highlights_key_and_preserves_the_reviewed_spelling() {
+    let root = root();
+    for prefix in [&["login"][..], &["auth", "login"]] {
+        for alias in ["key", "KeY", "API key", "aPi KeY"] {
+            let args = words(&[prefix, &["openai", "--method", alias]].concat());
+            let mut wizard = Wizard::new(&root, &args).unwrap();
+            focus_option(&mut wizard, "--method");
+            let selected = wizard.selected;
+            screen::paint(&mut wizard, 96, 20);
+            key(&mut wizard, KeyCode::Char(' '));
+            assert!(screen::paint(&mut wizard, 96, 20).contains("› key"));
+            key(&mut wizard, KeyCode::Enter);
+            assert_eq!(wizard.fields.as_ref().unwrap()[selected].values, [alias]);
+            key(&mut wizard, KeyCode::Enter);
+            key(&mut wizard, KeyCode::Enter);
+            assert!(wizard.editor.is_none() && wizard.error.is_none());
+            assert_eq!(wizard.fields.as_ref().unwrap()[selected].values, [alias]);
+            wizard.review();
+            let expected =
+                Cli::try_parse_from(std::iter::once(OsString::from(BIN_NAME)).chain(args)).unwrap();
+            assert_eq!(wizard.approved.as_deref(), Some(&expected));
+        }
+    }
+}
+
+#[test]
+fn wizard_login_alias_typed_values_and_arrows_use_the_same_method_as_clap() {
+    let root = root();
+    let args = words(&["login", "openai", "--method", "api-key"]);
+    let mut wizard = Wizard::new(&root, &args).unwrap();
+    focus_option(&mut wizard, "--method");
+    let selected = wizard.selected;
+    screen::paint(&mut wizard, 96, 20);
+    key(&mut wizard, KeyCode::Enter);
+    let clear = |w: &mut Wizard<'_>| {
+        w.handle(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        )))
+    };
+    for method in ["EnV", "MCP", "API  key", "KEY "] {
+        clear(&mut wizard);
+        type_text(&mut wizard, method);
+        key(&mut wizard, KeyCode::Enter);
+        assert!(wizard.error.is_some() && wizard.editor.is_some());
+        assert_eq!(
+            wizard.fields.as_ref().unwrap()[selected].values,
+            ["api-key"]
+        );
+    }
+    clear(&mut wizard);
+    type_text(&mut wizard, "API Key");
+    key(&mut wizard, KeyCode::Enter);
+    assert!(wizard.editor.is_none() && wizard.error.is_none());
+    assert_eq!(
+        wizard.fields.as_ref().unwrap()[selected].values,
+        ["API Key"]
+    );
+    key(&mut wizard, KeyCode::Enter);
+    key(&mut wizard, KeyCode::Up);
+    assert_eq!(wizard.editor.as_ref().unwrap().value, "mcp");
+    key(&mut wizard, KeyCode::Esc);
+    assert_eq!(
+        wizard.fields.as_ref().unwrap()[selected].values,
+        ["API Key"]
+    );
+}
+
+#[test]
 fn wizard_space_browses_choice_hints_without_reinterpreting_json_or_changing_an_alias() {
     let root = root();
     let args = words(&["run", "--format", "opencode-json", "review"]);

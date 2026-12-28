@@ -527,6 +527,31 @@ describe('completed move proposals in an active chat', () => {
 });
 
 describe('pending project drafts', () => {
+  it('leaves the trusted primary untouched on the blank composer and scopes it to this workspace', async () => {
+    displayed = pending(alpha, { agent: 'coach', default_agent: 'coach', model_id: 'special' });
+    await mount();
+    expect(agent()).toBe('coach');
+    expect(container.querySelector('[data-testid="sidebar-new-thread-draft-row"]')).toBeNull();
+    expect(draftAt(loadWorkspaceDrafts(), alpha)).toBeUndefined();
+    await project(bravo);
+    expect(agent()).toBe('build');
+    expect(draftAt(loadWorkspaceDrafts(), alpha)).toBeUndefined();
+    expect(draftAt(loadWorkspaceDrafts(), bravo)).toBeUndefined();
+    expect(bridge.restore).not.toHaveBeenCalled();
+    expect(bridge.send).not.toHaveBeenCalled();
+  });
+
+  it('retains an explicit Build selection against the automatic custom primary', async () => {
+    displayed = pending(alpha, { agent: 'build', default_agent: 'coach' });
+    await mount();
+    expect(agent()).toBe('build');
+    expect(container.querySelector('[data-testid="sidebar-new-thread-draft-row"]')).not.toBeNull();
+    expect(draftAt(loadWorkspaceDrafts(), alpha)?.choice).toMatchObject({
+      agent: 'build', modelId: 'base', baselineModelId: 'base',
+    });
+    expect(bridge.send).not.toHaveBeenCalled();
+  });
+
   it('returns to the original draft position when switching projects during a history preview', async () => {
     const text = 'Private draft here. '.repeat(48);
     saveWorkspaceDrafts({ entries: [alpha, bravo].map(workspace => ({ workspace, text })) });

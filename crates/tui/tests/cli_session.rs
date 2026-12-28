@@ -1,4 +1,7 @@
-//! Session maintenance against isolated temporary stores, without provider setup.
+//! Session maintenance against isolated temporary stores. Only the follow-up
+//! run after preallocation sends a request, to a local cassette server.
+
+mod support;
 
 use std::process::{Command, Output};
 
@@ -1537,6 +1540,254 @@ fn session_new_creates_only_fresh_visible_primary_ids_and_survives_empty_chat_cl
 }
 
 #[test]
+fn session_new_prefers_only_the_builtin_plan_and_explicit_selections_still_win() {
+    use opencode_core::AgentMode::{Build, Plan};
+    let lab = allocation_fixture("plan");
+    std::fs::write(
+        lab.paths.global_agents_dir.join("plan.md"),
+        "---\nmode: primary\n---\nGLOBAL_PLAN",
+    )
+    .unwrap();
+    let definitions = opencode_integrations::config::load_custom_agents(&lab.paths).unwrap();
+    assert!(!definitions.agents["plan"].can_be_default_primary());
+    std::fs::create_dir_all(&lab.paths.project_agents_dir).unwrap();
+    std::fs::write(
+        lab.paths.project_agents_dir.join("plan.md"),
+        "---\nmode: primary\nmodel: claude-sonnet-5-5\n---\nPROJECT_PLAN",
+    )
+    .unwrap();
+    for (flags, mode, model, agent) in [
+        (&[][..], Plan, "gpt-6.2-sol", None),
+        (&["--mode", "build"], Build, "claude-sonnet-5-5", None),
+        (&["--agent", "build"], Build, "claude-sonnet-5-5", None),
+        (
+            &["--agent", "plan"],
+            Plan,
+            "claude-sonnet-5-5",
+            Some("plan"),
+        ),
+    ] {
+        let id = new_id(
+            lab.offline(&[&["session", "new"][..], flags].concat()),
+            false,
+        );
+        let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+        let row = db.get_session(id).unwrap().unwrap();
+        assert_eq!((row.mode, row.model_id.as_str()), (mode, model));
+        assert_eq!(db.get_session_agent(id).unwrap().as_deref(), agent);
+    }
+    assert!(!lab.paths.auth_file.exists());
+}
+
+fn allocation_fixture(default: &str) -> Lab {
+    let lab = Lab::new();
+    std::fs::create_dir_all(&lab.paths.global_agents_dir).unwrap();
+    std::fs::write(
+        &lab.paths.global_config,
+        format!("default_agent = '{default}'\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        &lab.paths.project_config,
+        "default_model = 'claude-sonnet-5-5'\n[agents.plan]\nmodel = 'gpt-6.2-sol'\n",
+    )
+    .unwrap();
+    lab
+}
+
+#[test]
+fn session_new_rejects_automatic_elevation_and_project_shadows_but_keeps_explicit_agents() {
+    let lab = allocation_fixture("guide");
+    let global = lab.paths.global_agents_dir.join("guide.md");
+    std::fs::create_dir_all(&lab.paths.project_agents_dir).unwrap();
+    for policy in ["allow", "ask", "deny"] {
+        let definition = format!(
+            "---\nmode: primary\nmodel: gpt-6.2-sol\npermission:\n  edit: {policy}\n---\nGLOBAL\n"
+        );
+        std::fs::write(&global, definition).unwrap();
+        if policy == "deny" {
+            std::fs::write(
+                lab.paths.project_agents_dir.join("guide.md"),
+                "---\nmode: primary\nmodel: gpt-6.2-sol\n---\nPROJECT\n",
+            )
+            .unwrap();
+        }
+        let implicit = new_id(lab.offline(&["session", "new", "--json"]), true);
+        let explicit = new_id(lab.offline(&["session", "new", "--agent", "guide"]), false);
+        let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+        let row = db.get_session(implicit).unwrap().unwrap();
+        assert_eq!(row.mode, opencode_core::AgentMode::Build);
+        assert_eq!(row.model_id, "claude-sonnet-5-5");
+        assert_eq!(db.get_session_agent(implicit).unwrap(), None);
+        assert_eq!(
+            db.get_session_agent(explicit).unwrap().as_deref(),
+            Some("guide")
+        );
+        assert_eq!(
+            db.get_session(explicit).unwrap().unwrap().model_id,
+            "gpt-6.2-sol"
+        );
+    }
+}
+
+#[test]
+fn session_new_checks_implicit_labels_and_literal_models_before_history() {
+    const SECRET: &str = "synthetic-private-key-2549";
+    for (name, model, message) in [
+        (SECRET, "gpt-6.2-sol", "Cannot verify the default agent"),
+        ("writer", SECRET, "Cannot verify the default agent"),
+        (
+            "writer",
+            "openai/gpt-6.2-sol",
+            "Choose a unique, available model",
+        ),
+    ] {
+        let lab = allocation_fixture(name);
+        std::fs::write(
+            lab.paths.global_agents_dir.join(format!("{name}.md")),
+            format!("---\nmode: primary\nmodel: {model}\n---\nPRIVATE_BODY\n"),
+        )
+        .unwrap();
+        let failed = lab
+            .command(&["session", "new", "--json"])
+            .env("EXTRA_API_KEY", SECRET)
+            .env_remove("OPENCODE_RS_MODELS")
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(failed.stdout.is_empty());
+        let diagnostic = String::from_utf8(failed.stderr).unwrap();
+        assert!(diagnostic.contains(message), "{diagnostic}");
+        assert!(!diagnostic.contains(SECRET) && !diagnostic.contains("PRIVATE_BODY"));
+        assert!(!database_path(&lab.paths).exists() && !lab.paths.auth_file.exists());
+        assert!(!lab.root.path().join("state/opencode-rs").exists());
+        let id = new_id(lab.offline(&["session", "new", "--mode", "build"]), false);
+        let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+        assert_eq!(db.get_session_agent(id).unwrap(), None);
+    }
+    let lab = allocation_fixture("author");
+    std::fs::write(
+        lab.paths.global_agents_dir.join("author.md"),
+        "---\nmode: primary\n---\nAuthor prompt",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&lab.paths.data_dir).unwrap();
+    std::fs::write(&lab.paths.auth_file, "unrelated [").unwrap();
+    let out = lab.offline(&["session", "new"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("Cannot verify the default agent"));
+    assert!(!database_path(&lab.paths).exists());
+    assert_eq!(
+        std::fs::read_to_string(&lab.paths.auth_file).unwrap(),
+        "unrelated ["
+    );
+}
+
+#[test]
+fn session_new_rejected_default_primary_write_leaves_no_partial_chat_or_private_error() {
+    let lab = allocation_fixture("guide");
+    std::fs::write(
+        lab.paths.global_agents_dir.join("guide.md"),
+        "---\nmode: primary\nmodel: gpt-6.2-sol\n---\nGUIDE\n",
+    )
+    .unwrap();
+    let db_path = database_path(&lab.paths);
+    let mismatch = lab.offline(&["session", "new", "--model", "claude-sonnet-5-5"]);
+    assert_eq!(mismatch.status.code(), Some(1));
+    assert!(mismatch.stdout.is_empty() && !db_path.exists());
+    assert!(String::from_utf8(mismatch.stderr)
+        .unwrap()
+        .contains("specifies its own model"));
+    let old = new_id(lab.offline(&["session", "new", "--agent", "build"]), false);
+    let db = SqliteRepository::open(&db_path).unwrap();
+    let before = db.list_sessions().unwrap();
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_selection BEFORE INSERT ON session_agents
+        BEGIN SELECT RAISE(ABORT, 'PRIVATE_TRIGGER'); END;",
+        )
+        .unwrap();
+    for flags in [&[][..], &["--model", "openai/gpt-6.2-sol#high"]] {
+        let out = lab.offline(
+            &[
+                &["session", "new", "--title", "PRIVATE_TITLE", "--json"][..],
+                flags,
+            ]
+            .concat(),
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains("Cannot save the new chat") && !error.contains("PRIVATE"));
+        assert_eq!(db.list_sessions().unwrap(), before);
+        assert!(db.get_session_agent(old).unwrap().is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_new_saves_the_trusted_default_then_run_session_preserves_it_after_a_change() {
+    let lab = allocation_fixture("guide");
+    let guide = "---\nmode: primary\nmodel: reviewer\ntools: read\npermission:\n  edit: deny\n---\nGUIDE_BODY\n";
+    std::fs::write(lab.paths.global_agents_dir.join("guide.md"), guide).unwrap();
+    let server = support::MockCassetteServer::start(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/cassettes/anthropic/text_stream.jsonl"),
+    )
+    .await;
+    let catalog = lab.root.path().join("models.toml");
+    let models = format!(
+        "[[providers]]\nid='anthropic'\nkind='anthropic'\nbase_url='{}'\n\
+         api_key_env='OFFLINE_TEST_API_KEY'\n[[models]]\nid='reviewer'\n\
+         provider='anthropic'\ncontext_window=200000\nmax_output=4096\n",
+        server.base_url(),
+    );
+    std::fs::write(&catalog, models).unwrap();
+    let result = lab
+        .command(&["session", "new", "--title", "Reserved", "--json"])
+        .env("OPENCODE_RS_MODELS", &catalog)
+        .env_remove("OFFLINE_TEST_API_KEY")
+        .output()
+        .unwrap();
+    let id = new_id(result, true);
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let allocated = db.get_session(id).unwrap().unwrap();
+    assert_eq!(allocated.title, "Reserved");
+    assert_eq!(allocated.model_id, "reviewer");
+    assert!(db.load_messages(id).unwrap().is_empty());
+    assert_eq!(db.get_session_agent(id).unwrap().as_deref(), Some("guide"));
+    assert_eq!(server.request_count(), 0);
+    assert!(!lab.paths.auth_file.exists());
+    std::fs::write(&lab.paths.global_config, "default_agent = 'plan'\n").unwrap();
+    let out = lab
+        .command(&["run", "--session", &id.to_string(), "look", "--json"])
+        .env("OPENCODE_RS_MODELS", &catalog)
+        .env("OFFLINE_TEST_API_KEY", "local-script-key")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(server.remaining_turns(), 0);
+    let requests = server.recorded_requests();
+    assert_eq!(requests[0].method, "POST");
+    assert!(requests[0].path.ends_with("/messages"));
+    assert_eq!(requests[0].header("x-api-key"), Some("local-script-key"));
+    let body = requests[0].json();
+    assert_eq!(body["model"], "reviewer");
+    assert!(body["system"].to_string().contains("GUIDE_BODY"));
+    assert_eq!(db.list_sessions().unwrap().len(), 1);
+    assert_eq!(
+        db.get_session(id).unwrap().unwrap().mode,
+        opencode_core::AgentMode::Build
+    );
+    assert_eq!(db.get_session_agent(id).unwrap().as_deref(), Some("guide"));
+    server.shutdown().await;
+}
+
+#[test]
 fn session_new_saves_custom_model_and_explicit_effort_without_auth_or_turn_startup() {
     use opencode_core::ReasoningEffort;
     let lab = Lab::new();
@@ -2479,6 +2730,255 @@ fn current_opencode_import_recognizes_named_empty_sessions_and_replaces_location
         .contains("fully compare"));
     assert_ne!(receipt["session_id"], row.id.to_string());
     assert_eq!(repo.list_sessions().unwrap().len(), 2);
+}
+
+#[test]
+fn opencode_format_checks_current_transfers_before_storage_and_keeps_errors_private() {
+    let lab = Lab::new();
+    let file = lab.paths.workspace_root.join("PRIVATE.json");
+    let args = ["session", "import", "PRIVATE.json", "--format", "opencode"];
+    let absent = lab.offline(&args);
+    assert_eq!(absent.status.code(), Some(1));
+    assert!(absent.stdout.is_empty());
+    assert_eq!(absent.stderr, b"Failed to read session data\n");
+    for extra in [
+        &["--json"][..],
+        &["--from-opencode"],
+        &["--include-media"],
+        &["--from-opencode", "--include-media"],
+    ] {
+        let usage = lab.offline(&[&args[..], extra].concat());
+        assert_eq!(usage.status.code(), Some(2));
+        assert!(usage.stdout.is_empty());
+    }
+    let top = lab.offline(&args[1..]);
+    assert_eq!(top.status.code(), Some(2));
+    let reject = |wire: &str| {
+        std::fs::write(&file, wire).unwrap();
+        let result = lab.offline(&args);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert_eq!(result.stderr, b"Failed to import session: Bad Request\n");
+        assert!(!lab.root.path().join("data").exists());
+        assert!(!lab.root.path().join("state").exists());
+    };
+    reject("PRIVATE malformed");
+    reject(r#"{"session":{"title":"PRIVATE"},"messages":[]}"#);
+    let mut doc = current_opencode_export();
+    doc["info"]["title"] = json!("PRIVATE title");
+    doc["messages"] = json!([
+        {"type":"user","id":"msg_q","text":"PRIVATE question","time":{"created":1}},
+        {"type":"assistant","id":"msg_a","time":{"created":2,"completed":3},
+         "agent":"build","model":{"id":"PRIVATE","providerID":"local"},
+         "content":[{"type":"text","text":"PRIVATE answer"}]}
+    ]);
+    for (path, value) in [
+        ("/info/tokens", Value::Null),
+        (
+            "/messages/0",
+            json!({"id":"msg_q","role":"user","text":"PRIVATE"}),
+        ),
+        (
+            "/messages/1",
+            json!({"info":{"id":"msg_a","role":"assistant"},"parts":[{"type":"text","text":"PRIVATE"}]}),
+        ),
+        ("/messages/0/time", Value::Null),
+        ("/messages/1/time/completed", json!(1)),
+        ("/messages/1/time/completed", Value::Null),
+        ("/messages/1/model/providerID", json!("")),
+        ("/messages/1/agent", Value::Null),
+        ("/messages/1/id", json!("msg_q")),
+        (
+            "/messages/1/content/0",
+            json!({"type":"text","text":"PRIVATE","messageID":"msg_q"}),
+        ),
+    ] {
+        let mut bad = doc.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        reject(&bad.to_string());
+    }
+    for (row, key, value) in [
+        (0, "role", json!("user")),
+        (0, "parts", json!([])),
+        (0, "files", json!({"PRIVATE":"wrong shape"})),
+        (1, "sessionID", json!("ses_PRIVATE")),
+    ] {
+        let mut bad = doc.clone();
+        bad["messages"][row][key] = value;
+        reject(&bad.to_string());
+    }
+    doc["messages"][1]["time"] = json!({"created":2});
+    doc["messages"].as_array_mut().unwrap().remove(0);
+    reject(&doc.to_string());
+}
+
+fn opencode_import_receipt(out: Output, incomplete: bool) -> Uuid {
+    assert!(out.status.success(), "{out:?}");
+    if incomplete {
+        assert_eq!(
+            out.stderr,
+            b"warning: Could not fully compare this conversation. Imported a fresh session.\n"
+        );
+    } else {
+        assert!(out.stderr.is_empty(), "{out:?}");
+    }
+    let line = String::from_utf8(out.stdout).unwrap();
+    let id = Uuid::parse_str(line.trim_end().strip_prefix("Imported session: ").unwrap()).unwrap();
+    assert_eq!(line, format!("Imported session: {id}\n"));
+    id
+}
+
+#[test]
+fn opencode_format_imports_settled_text_and_skips_exact_local_repeats() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let root = &lab.paths.workspace_root;
+    let file = root.join("input.json");
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let mut doc = current_opencode_export();
+    doc["info"]["title"] = json!("PRIVATE title");
+    doc["messages"] = json!([
+        {"type":"user","id":"msg_q","time":{"created":1},"text":"settled question",
+         "files":[{"name":"private.png","source":{"type":"uri","uri":"file:///private.png"}}]},
+        {"type":"assistant","id":"msg_pending","time":{"created":2},
+         "agent":"build","model":{"id":"PRIVATE","providerID":"local"},
+         "content":[{"type":"text","text":"unfinished"}]},
+        {"type":"shell","id":"msg_shell","time":{"created":3},"shellID":"sh_unused","status":"running","command":"PRIVATE"},
+        {"type":"assistant","id":"msg_done","time":{"created":4,"completed":5},
+         "agent":"build","model":{"id":"PRIVATE","providerID":"local"},
+         "content":[{"type":"reasoning","text":"PRIVATE"},{"type":"text","text":"settled answer"}]},
+        {"type":"idle","id":"msg_idle","time":{"created":6},"outcome":"succeeded"}
+    ]);
+    let import = |value: &Value| {
+        std::fs::write(&file, value.to_string()).unwrap();
+        lab.offline(&[
+            "session",
+            "import",
+            "--format=opencode",
+            "input.json",
+            "--directory",
+            "sub/..",
+        ])
+    };
+    let id = opencode_import_receipt(import(&doc), false);
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let before = repo.list_sessions().unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].id, id);
+    assert_eq!(before[0].workspace_path, normalize_path(root));
+    assert_ne!(before[0].model_id, "PRIVATE");
+    let rows = repo.load_messages(id).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].parts, [MessagePart::text("settled question")]);
+    assert_eq!(rows[1].parts, [MessagePart::text("settled answer")]);
+    assert!(rows.iter().all(|row| row.session_id == id));
+    doc["info"]["id"] = json!("ses_fresh");
+    let skip = import(&doc);
+    assert!(skip.status.success() && skip.stdout.is_empty());
+    assert_eq!(skip.stderr, b"Session already exists\n");
+    assert_eq!(repo.list_sessions().unwrap(), before);
+    assert_eq!(repo.load_messages(id).unwrap(), rows);
+    doc["messages"][0]["text"] = json!("different question");
+    assert_ne!(opencode_import_receipt(import(&doc), false), id);
+    // Existing migration readers retain their explicit compatibility choices.
+    let normal = lab.offline(&[
+        "session",
+        "import",
+        "input.json",
+        "--from-opencode",
+        "--json",
+    ]);
+    assert!(normal.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&normal.stdout).unwrap()["messages"],
+        3
+    );
+    assert!(!lab.root.path().join("state").exists());
+}
+
+#[test]
+fn opencode_format_retries_after_a_lost_receipt_without_another_import() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let mut doc = current_opencode_export();
+    doc["messages"] =
+        json!([{"id":"msg_question","type":"user","text":"PRIVATE","time":{"created":1}}]);
+    std::fs::write(lab.paths.workspace_root.join("input.json"), doc.to_string()).unwrap();
+    let args = ["session", "import", "input.json", "--format", "opencode"];
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let lost = lab
+        .command(&args)
+        .env_remove("OPENCODE_RS_MODELS")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .stdout(write)
+        .output()
+        .unwrap();
+    assert_eq!(lost.status.code(), Some(1));
+    assert_eq!(lost.stderr,b"error: The chat was imported but printing failed. Check session list --full before retrying.\n");
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let saved = repo.list_sessions().unwrap();
+    assert_eq!(saved.len(), 1);
+    let retry = lab.offline(&args);
+    assert!(retry.status.success() && retry.stdout.is_empty());
+    assert_eq!(retry.stderr, b"Session already exists\n");
+    assert_eq!(repo.list_sessions().unwrap(), saved);
+}
+
+#[test]
+fn opencode_format_round_trips_local_full_empty_and_sanitized_exports() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let root = &lab.paths.workspace_root;
+    std::fs::create_dir(root.join("target")).unwrap();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let src = seed(&repo, &normalize_path(root), None);
+    let import = || {
+        lab.offline(&[
+            "session",
+            "import",
+            "input.json",
+            "--format",
+            "opencode",
+            "--directory",
+            "target",
+            "--skip-existing",
+        ])
+    };
+    let file = root.join("input.json");
+    std::fs::write(&file, current_opencode_export().to_string()).unwrap();
+    let empty = opencode_import_receipt(import(), true);
+    assert!(repo.load_messages(empty).unwrap().is_empty());
+    for redacted in [false, true] {
+        let id = src.to_string();
+        let mut args = vec!["export", &id, "--to-opencode"];
+        if redacted {
+            args.push("--sanitize");
+        }
+        let out = lab.offline(&args);
+        assert!(out.status.success(), "{out:?}");
+        std::fs::write(&file, out.stdout).unwrap();
+        let new = opencode_import_receipt(import(), redacted);
+        assert_ne!(src, new);
+        let text = if redacted {
+            "[redacted: text]"
+        } else {
+            "private prompt"
+        };
+        assert_eq!(
+            repo.load_messages(new).unwrap()[0].parts,
+            [MessagePart::text(text)]
+        );
+        if redacted {
+            assert_ne!(opencode_import_receipt(import(), true), new);
+        } else {
+            let skip = import();
+            assert!(skip.status.success() && skip.stdout.is_empty());
+            assert_eq!(skip.stderr, b"Session already exists\n");
+        }
+    }
+    assert_eq!(repo.list_sessions().unwrap().len(), 5);
 }
 
 #[test]

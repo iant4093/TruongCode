@@ -1471,6 +1471,10 @@ pub struct WorkspaceSnapshot {
     /// agentic Build agent, otherwise the custom primary agent's name.
     #[serde(default = "default_agent_id")]
     pub agent: String,
+    /// Public custom primary suggested for an untouched new draft.
+    /// Missing for built-in modes and unavailable or private definitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_agent: Option<String>,
     /// T65: loaded custom **primary** agents (`mode: primary` or `all`),
     /// sorted by name. Empty when there are no custom primaries — the composer
     /// agent picker and `⌘.` cycle are hidden/no-ops in that case. Build is
@@ -2008,6 +2012,7 @@ mod tests {
             model_id: "claude-sonnet-4-5".to_owned(),
             mode: AgentMode::Plan,
             agent: "build".to_owned(),
+            default_agent: None,
             agents: Vec::new(),
             reasoning_effort: Some(ReasoningEffort::High),
             reasoning_variants: variants.clone(),

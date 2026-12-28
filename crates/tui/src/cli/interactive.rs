@@ -250,18 +250,24 @@ async fn launch_with_layout(
         )
     }?;
     let review_draft = allow_draft && existing.is_none();
-    let mode = args
-        .mode
-        .map(CliMode::as_agent_mode)
-        .or_else(|| existing.as_ref().map(|session| session.mode))
-        .unwrap_or_default();
     if !interactive {
         return Err(CliError::Message(
             "The interactive UI requires a terminal. Use opencode-rs run for scripts.".into(),
         ));
     }
+    tui::terminal::install_panic_hook();
+    // Agent, model, setup and runtime all use this same snapshot.
+    let loaded = ConfigLoader::new(paths).load()?;
+    let (mode, agent) = super::launch_primary(
+        &loaded,
+        existing.as_ref(),
+        args.mode,
+        args.agent.as_deref(),
+        !args.resume,
+    )?;
+    let requested_agent = agent.as_deref();
     let mut options = TuiOptions::new(root)
-        .with_paths(paths.clone())
+        .with_paths(loaded.paths.clone())
         .with_mode(mode);
     options.colors.choice = if args.mono {
         Some(tui::theme::ColorMode::Never)
@@ -269,7 +275,7 @@ async fn launch_with_layout(
         args.color
     };
     if let Some(layout) = mini {
-        let (saved, quiet) = tui::mini_defaults(&paths.data_dir, layout.scrollback);
+        let (saved, quiet) = tui::mini_defaults(&loaded.paths.data_dir, layout.scrollback);
         options.mini_replay = Some(layout.replay_limit(saved));
         options.mini_quiet = layout.quiet.unwrap_or(quiet);
         // Saving a display choice can never opt into terminal retention.
@@ -288,12 +294,6 @@ async fn launch_with_layout(
     if let Some(repository) = repository {
         runtime_options = runtime_options.with_repository(repository);
     }
-    tui::terminal::install_panic_hook();
-    // Resolve the explicit variant, continued chat or mode default once.
-    // The same immutable snapshot owns both key setup and the live runtime.
-    let loaded = ConfigLoader::new(paths).load()?;
-    let requested_agent =
-        super::resolve_plan_alias(args.agent.as_deref(), loaded.plan_file_present);
     let mut missing_model = false;
     let mut review_model = false;
     let (id, variant) = if let Some(model) = &args.model {
@@ -308,7 +308,7 @@ async fn launch_with_layout(
                     && !args.resume
                     && args.session.is_none()
                     && !args.fork
-                    && args.agent.is_none()
+                    && requested_agent.is_none()
                     && args.prompt.is_none()
                     && piped_bytes == 0
                     && !model.contains('#') =>
@@ -364,7 +364,7 @@ async fn launch_with_layout(
         alternatives: existing.is_none()
             && (args.model.is_none() || review_model)
             && args.prompt.is_none()
-            && args.agent.is_none(),
+            && requested_agent.is_none(),
         automatic: auto,
         prompt: args.prompt.is_some() && !review_draft,
     };
@@ -378,7 +378,7 @@ async fn launch_with_layout(
     // keys for a saved chat, a setup form or an automatic launch prompt.
     let compose = ready.terminal.is_none()
         && args.prompt.is_none()
-        && args.agent.is_none()
+        && requested_agent.is_none()
         && !args.resume
         && args.session.is_none()
         && !args.fork

@@ -39,17 +39,23 @@ function locate(strip: HTMLElement, move: TabMove, x: number, y: number) {
   return { drop: movedTabIds(move, drop) ? drop : null, scroll };
 }
 
+// The lifetime cleanup must not capture the first tab's prepare callback.
+function useTabPress() {
+  const press = useRef<Press | null>(null);
+  useLayoutEffect(() => () => press.current?.cancel(true), []);
+  return press;
+}
+
 /** Internal pointer gestures only. No draggable elements, data transfer or
  * document drop targets. Keep the composer's focus until a click is certain. */
 export function useTabDrag(prepare: PrepareTabMove | undefined, disabled: boolean) {
-  const press = useRef<Press | null>(null);
+  const press = useTabPress();
   const suppressClick = useRef(false);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
 
   useLayoutEffect(() => {
     if (press.current && (disabled || !prepare || !press.current.current())) press.current.cancel();
   });
-  useLayoutEffect(() => () => press.current?.cancel(true), []);
 
   function onPointerDownCapture(event: ReactPointerEvent<HTMLDivElement>) {
     press.current?.cancel();

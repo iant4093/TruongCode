@@ -192,18 +192,104 @@ fn redaction_marker(part: &MessagePart) -> bool {
 
 /// Import only visible user and assistant text, ignoring all attachment data.
 pub fn parse_opencode_text(json: &str) -> Result<ParsedSessionImport, TransferError> {
-    Ok(parse(json, false)?.parsed)
+    Ok(parse(json, Projection::Text)?.parsed)
 }
 
 /// Import visible text plus supported user images, PDFs and recordings whose bytes are
 /// present in this export. No path or URL in the JSON is dereferenced.
 pub fn parse_opencode_media(json: &str) -> Result<ParsedSessionImport, TransferError> {
-    Ok(parse(json, true)?.parsed)
+    Ok(parse(json, Projection::Media)?.parsed)
 }
 
-pub(super) fn parse(json: &str, include_media: bool) -> Result<super::ImportInput, TransferError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Projection {
+    Text,
+    Media,
+    Current,
+}
+
+// Check only the envelope and fields needed for a current conversation.
+// Keep compatibility readers tolerant of older projections. Provider routing
+// is never taken from this data, even when a current row names a model.
+fn current_message(raw: &RawValue, entry: &Entry<'_>) -> Result<bool, TransferError> {
+    #[derive(Deserialize)]
+    struct Current {
+        #[serde(
+            rename = "role",
+            alias = "info",
+            alias = "parts",
+            default,
+            deserialize_with = "super::mixed_envelope"
+        )]
+        _legacy: (),
+        time: Times,
+        agent: Option<String>,
+        model: Option<Model>,
+    }
+    #[derive(Deserialize)]
+    struct Times {
+        #[serde(default, deserialize_with = "super::supplied")]
+        completed: Option<i64>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        id: String,
+        #[serde(rename = "providerID")]
+        provider: String,
+    }
+    let current: Current = serde_json::from_str(raw.get()).map_err(|_| malformed())?;
+    let valid = |s: &str| !s.trim().is_empty() && !s.chars().any(char::is_control);
+    let created = entry.time.as_ref().ok_or_else(malformed)?.created;
+    if !valid_import_timestamp(created)
+        || current
+            .time
+            .completed
+            .is_some_and(|end| !valid_import_timestamp(end) || end < created)
+        || !entry
+            .id
+            .as_deref()
+            .and_then(|id| id.strip_prefix("msg_"))
+            .is_some_and(valid)
+    {
+        return Err(malformed());
+    }
+    match entry.kind.as_deref() {
+        Some("user")
+            if entry.text.is_some()
+                && entry.content.is_none()
+                && entry.files.is_none_or(|files| files.get().starts_with('[')) =>
+        {
+            Ok(true)
+        }
+        Some("assistant")
+            if entry.text.is_none()
+                && entry.files.is_none()
+                && entry
+                    .content
+                    .is_some_and(|items| items.get().starts_with('['))
+                && current.agent.as_deref().is_some_and(valid)
+                && current
+                    .model
+                    .is_some_and(|m| valid(&m.id) && valid(&m.provider)) =>
+        {
+            // An in-progress answer is not a settled assistant message.
+            Ok(current.time.completed.is_some())
+        }
+        Some(
+            "system" | "skill" | "synthetic" | "shell" | "compaction" | "agent-switched"
+            | "model-switched" | "location-switched" | "idle",
+        ) => Ok(false),
+        _ => Err(malformed()),
+    }
+}
+
+pub(super) fn parse(json: &str, mode: Projection) -> Result<super::ImportInput, TransferError> {
     if json.len() > MAX_SESSION_IMPORT_BYTES {
         return Err(too_large());
+    }
+    let include_media = mode == Projection::Media;
+    if mode == Projection::Current && !current_export(json) {
+        return Err(malformed());
     }
     let Export { info, messages, .. } = serde_json::from_str(json).map_err(|_| malformed())?;
     if !info.id.starts_with("ses_") || info.id.len() <= 4 {
@@ -222,10 +308,16 @@ pub(super) fn parse(json: &str, include_media: bool) -> Result<super::ImportInpu
             .title
             .as_deref()
             .is_some_and(|s| s.chars().any(|c| !c.is_control() && !c.is_whitespace()))
-        && current_export(json);
+        && (mode == Projection::Current || current_export(json));
     for (index, row) in entries.into_iter().enumerate() {
         let entry: Entry<'_> = serde_json::from_str(row.get()).map_err(|_| malformed())?;
         if entry.synthetic || entry.hidden || entry.ignored {
+            continue;
+        }
+        if mode == Projection::Current && !current_message(row, &entry)? {
+            if !seen.insert(entry.id.ok_or_else(malformed)?) {
+                return Err(malformed());
+            }
             continue;
         }
         let legacy = entry.info.is_some();

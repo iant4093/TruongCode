@@ -62,7 +62,8 @@ fn read(runtime: &Runtime, path: &Path) -> Result<(Review, Option<String>), &'st
     let original = previous(&runtime.loaded.paths.global_config)?;
     let text = read_source(path).map_err(|_| UNAVAILABLE)?;
     let guard = runtime.task_guard()();
-    let review = Review::parse(
+    let review = Review::parse_for_workspace(
+        &runtime.loaded.paths,
         &text,
         original.as_deref().unwrap_or_default(),
         &runtime.loaded.catalog,
@@ -172,16 +173,31 @@ impl AppRuntime {
         };
         let result: Result<(), &'static str> = async {
             let current = Arc::clone(&runtime);
-            let (review, original) =
-                tokio::task::spawn_blocking(move || read(&current, &ticket.path))
-                    .await
-                    .map_err(|_| FAILED)??;
-            if ticket.review != review {
-                return Err(CHANGED);
+            let offered = ticket.review.choices();
+            if selected.len() > offered.len()
+                || selected
+                    .iter()
+                    .any(|key| !offered.iter().any(|row| row.ready && row.key == key))
+            {
+                return Err(FAILED);
             }
-            let next = review
-                .edit(original.as_deref().unwrap_or_default(), selected)
-                .map_err(|_| FAILED)?;
+            let selected = selected.to_owned();
+            let (original, next) = tokio::task::spawn_blocking(move || {
+                let (review, original) = read(&current, &ticket.path)?;
+                if ticket.review != review {
+                    return Err(CHANGED);
+                }
+                let (next, _) = review
+                    .proposal(
+                        &current.loaded.paths,
+                        original.as_deref().unwrap_or_default(),
+                        &selected,
+                    )
+                    .map_err(|_| FAILED)?;
+                Ok((original, next))
+            })
+            .await
+            .map_err(|_| FAILED)??;
             if ticket.window != self.review_window.load(Ordering::Acquire)
                 || !runtime.handoff_settings_current()
                 || previous(&runtime.loaded.paths.global_config)? != original
