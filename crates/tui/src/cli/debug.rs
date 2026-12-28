@@ -42,6 +42,11 @@ pub enum DebugCommand {
         json: bool,
     },
     /// Summarize configuration sources, trust boundaries and effective settings.
+    ///
+    /// To adjust generation timeouts in global config.toml, set headers_ms,
+    /// stream_idle_ms or error_body_ms in `[provider_timeouts]`. Each is a
+    /// positive whole number of milliseconds. Stream activity resets the idle
+    /// timer. These settings do not limit the total length of a response.
     Config {
         /// Show only configured permission rules in evaluation order. Resource filters stay hidden.
         /// Excludes saved approvals and agent policies. Target-specific restrictions still apply.
@@ -239,6 +244,7 @@ fn permission_report(paths: &ConfigPaths) -> Result<Value, CliError> {
 
 fn config_report(loaded: &LoadedConfig) -> Value {
     let config = &loaded.config;
+    let timeouts = crate::runtime::provider_timeouts(config);
     let reserve = config.compaction_buffer.map(|buffer| {
         use opencode_core::agent::CompactionBuffer;
         match buffer {
@@ -301,6 +307,7 @@ fn config_report(loaded: &LoadedConfig) -> Value {
             "compaction_model": "global_only",
             "native_compaction_models": "global_only",
             "session_control": "global_opt_in_project_veto",
+            "provider_timeouts":"global_only",
             "websearch_provider": "global_only",
             "project_permissions": "narrowing_only",
             "worktree_startup": "project_only",
@@ -313,6 +320,11 @@ fn config_report(loaded: &LoadedConfig) -> Value {
                 "plan": config.agents.plan.is_some(),
                 "explore": config.agents.explore.is_some(),
                 "general": config.agents.general.is_some(),
+            },
+            "provider_timeouts":{
+                "headers_ms":timeouts.headers.as_millis(),
+                "stream_idle_ms":timeouts.stream_idle.as_millis(),
+                "error_body_ms":timeouts.error_body.as_millis(),
             },
             "max_steps_per_turn": config.max_steps_per_turn,
             "compaction_threshold": config.compaction_threshold,

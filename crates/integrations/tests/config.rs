@@ -249,6 +249,55 @@ fn paths_from_env_lookup_uses_appdata_on_windows() {
 }
 
 #[test]
+fn provider_timeouts_are_positive_and_trusted_only_from_global_config() {
+    let fixture = Fixture::new();
+    let defaults = fixture.load().config.provider_timeouts;
+    assert_eq!(defaults, Default::default());
+    fixture
+        .write_project("[provider_timeouts]\nheaders_ms=900\nstream_idle_ms=999\nerror_body_ms=1");
+    assert_eq!(fixture.load().config.provider_timeouts, defaults);
+    fixture.write_global("[provider_timeouts]\nheaders_ms=1\nstream_idle_ms=4294967295");
+    let limits = fixture.load().config.provider_timeouts;
+    assert_eq!(limits.headers_ms.unwrap().get(), 1);
+    assert_eq!(limits.stream_idle_ms.unwrap().get(), u32::MAX);
+    assert_eq!(limits.error_body_ms, None);
+    fixture.write_project("provider_timeouts=['private-setting']");
+    assert_eq!(fixture.load().config.provider_timeouts, limits);
+    fixture.write_global("[provider_timeouts]\nerror_body_ms=100");
+    let limits = fixture.load().config.provider_timeouts;
+    assert_eq!(limits.error_body_ms.unwrap().get(), 100);
+    assert!(limits.headers_ms.is_none() && limits.stream_idle_ms.is_none());
+}
+
+#[test]
+fn invalid_provider_timeouts_reject_the_entire_global_layer_privately() {
+    let fixture = Fixture::new();
+    for raw in [
+        "0",
+        "-1",
+        "4294967296",
+        "4.5",
+        "false",
+        "'private-setting'",
+        "[]",
+        "[1,2,3]",
+        "{private-setting=1}",
+        "{headers_ms=0}",
+        "{stream_idle_ms=0}",
+        "{error_body_ms=0}",
+        "{headers_ms=12,stream_idle_ms=-1}",
+        "{error_body_ms='private-setting'}",
+    ] {
+        fixture.write_global(&format!("provider_timeouts={raw}"));
+        let Err(ConfigError::Invalid { path, message }) = fixture.load_result() else {
+            panic!("accepted or misclassified {raw}")
+        };
+        assert_eq!(path, fixture.paths.global_config);
+        assert!(message.contains("[provider_timeouts]") && !message.contains("private-setting"));
+    }
+}
+
+#[test]
 fn background_compaction_requires_global_opt_in_and_both_automatic_layers() {
     let on = "background_compaction = true";
     let off = "background_compaction = false";

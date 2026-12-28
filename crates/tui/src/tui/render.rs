@@ -650,7 +650,11 @@ fn draw_chat(
     }
     let prompt_idle = state.tab_idle() && state.worker_parent.is_none();
     if let Overlay::McpPrompt(menu) = &mut state.overlay {
-        mcp_prompt::prepare(frame.area(), menu, prompt_idle);
+        let eligible = prompt_idle
+            && !state.directory_blurred
+            && state.session_id == Some(menu.session)
+            && state.transcript_epoch == menu.epoch;
+        mcp_prompt::prepare(area, menu, eligible);
     }
     let mcp_ready = prompt_idle
         && !state.directory_blurred
@@ -1292,7 +1296,7 @@ fn draw_frame(
             offset.as_mut().map(|view| &mut view.image_hits),
             (interactive
                 && (state.dock_ready()
-                    || state.may_review_by_enter()
+                    || state.queue_enter_available()
                     || state.may_steer_by_enter()))
             .then_some(&mut queue_labels),
         )
@@ -3915,6 +3919,7 @@ fn render_composer(
         return None;
     }
     let mut queue_visible = false;
+    let mut front_visible = false;
     if let Some((_, count)) = state.steer_label().filter(|_| inner.height > 1) {
         // Only a complete label is actionable. The instruction itself stays
         // inside the review. An active draft still owns the editor.
@@ -4035,10 +4040,23 @@ fn render_composer(
                 Span::styled(rest, style),
                 Span::styled(truncate_display(&preview, width), theme.muted_style()),
             ]);
-            frame.render_widget(
-                Paragraph::new(line),
-                Rect::new(inner.x, inner.y, inner.width, 1),
-            );
+            let row = Rect::new(inner.x, inner.y, inner.width, 1);
+            frame.render_widget(Paragraph::new(line), row);
+            // Busy, empty composers hide the cursor. Check the live queue
+            // and input owner separately from that visual focus.
+            if index == 0 && labels.is_some() && state.enter_front().is_some() {
+                // A count by itself permits review only. To send, every
+                // grapheme must be readable in its actual painted cell.
+                let offset = Span::raw(label.as_str()).width();
+                let pending_visible = state.steer_label().is_none()
+                    || labels
+                        .as_ref()
+                        .is_some_and(|hits| hits[super::queue::STEER_LABEL].is_some());
+                front_visible = pending_visible
+                    && offset + Span::raw(draft.as_str()).width() <= width
+                    && painted_text(frame, row, row.x, &label)
+                    && painted_text(frame, row, row.x + offset as u16, draft);
+            }
             inner.height -= 1;
             inner.y += 1;
         }
@@ -4116,15 +4134,24 @@ fn render_composer(
         return targets;
     }
     let input_style = theme.muted_style().add_modifier(Modifier::ITALIC);
-    let cue = "Enter pauses and reviews queue";
+    let cue = if front_visible {
+        "Enter steers queued line 1"
+    } else {
+        "Enter pauses and reviews queue"
+    };
     let review = labels.filter(|_| {
         queue_visible
             && inner.height > 0
             && cue.len() <= usize::from(inner.width)
-            && state.may_review_by_enter()
+            && (front_visible || state.may_review_by_enter())
     });
     let placeholder = if let Some(hits) = review {
-        hits[super::queue::ENTER_LABEL] = Some(Rect::new(inner.x, inner.y, cue.len() as u16, 1));
+        let slot = if front_visible {
+            super::queue::FRONT_LABEL
+        } else {
+            super::queue::ENTER_LABEL
+        };
+        hits[slot] = Some(Rect::new(inner.x, inner.y, cue.len() as u16, 1));
         cue.to_owned()
     } else if state.worker_parent.is_some() {
         "Use Ctrl+L to open the parent chat".to_owned()
@@ -4966,8 +4993,13 @@ fn footer_with_hint(
             }
             add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
-        Overlay::McpPrompt(_) => {
-            add_key_hint(&mut spans, "↑↓", "navigate", theme);
+        Overlay::McpPrompt(menu) => {
+            if matches!(&menu.content, super::mcp_prompt::Content::Browse(list) if list.filter_rejected)
+            {
+                add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
+            } else if !menu.paste_blocked {
+                add_key_hint(&mut spans, "↑↓", "navigate", theme);
+            }
             add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
         Overlay::Mcp(menu) => {

@@ -114,6 +114,7 @@ actions! {
     ClearPrompt => ("prompt.clear","Clear prompt","none"),
     QueuePrompt => ("prompt.queue","Queue prompt during a turn","<leader>return"),
     BusySteer => ("prompt.steer.busy","Steer an active turn with Enter","none"),
+    QueuedSteer => ("prompt.steer.queued","Steer a queued line with Enter","none"),
     StashPrompt => ("prompt.stash","Stash prompt","f9"),
     RestorePrompt => ("prompt.stash.pop","Restore latest stashed prompt","shift+f9"),
     StashList => ("prompt.stash.list","Browse drafts","f10,shift+f10"),
@@ -220,6 +221,7 @@ enum Scope {
     Diff,
     Queue,
     Busy,
+    EmptyBusy,
     Find,
 }
 
@@ -233,10 +235,15 @@ impl Action {
                     .any(|other| *other != self && other.id().starts_with(query)))
     }
 
+    fn enter_steer(self) -> bool {
+        matches!(self, Self::BusySteer | Self::QueuedSteer)
+    }
+
     fn scope(self) -> Scope {
         match self {
             Self::QueueUndo | Self::QueueDelete => Scope::Queue,
             Self::BusySteer => Scope::Busy,
+            Self::QueuedSteer => Scope::EmptyBusy,
             Self::FindNext | Self::FindPrevious => Scope::Find,
             _ if self.review() => Scope::Diff,
             _ => Scope::Prompt,
@@ -298,7 +305,7 @@ impl Action {
         }
         // Opt-in to steering admits exactly one stroke, never a general
         // Enter binding. Find's own optional Enter only cycles search hits.
-        if self == Self::BusySteer {
+        if self.enter_steer() {
             return Stroke::plain_enter(raw).map(|key| vec![key]);
         }
         let mut keys: Vec<Stroke> = Vec::new();

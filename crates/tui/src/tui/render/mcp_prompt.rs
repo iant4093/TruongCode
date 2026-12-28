@@ -11,10 +11,21 @@ use ratatui::{
     widgets::{Clear, Paragraph},
 };
 
-fn rect(area: Rect) -> Rect {
+fn rect(area: Rect, menu: &Panel) -> Rect {
+    // A long command can exceed the ordinary width even when the terminal
+    // has room. Never require more space for optional argument hints.
+    let width = match &menu.content {
+        Content::Browse(list) => list.selection().map_or(106, |binding| {
+            let name = Line::raw(binding.info.command.as_str()).width();
+            u16::try_from(name.saturating_add(6))
+                .unwrap_or(u16::MAX)
+                .max(106)
+        }),
+        Content::Request(_) => 106,
+    };
     centered_rect(
         area,
-        area.width.saturating_sub(2).min(106),
+        area.width.saturating_sub(2).min(width),
         area.height.saturating_sub(2).min(23),
     )
 }
@@ -71,27 +82,40 @@ fn dimensions(rect: Rect) -> (usize, usize) {
 }
 
 pub(super) fn prepare(area: Rect, menu: &mut Panel, eligible: bool) {
-    let (width, height) = dimensions(rect(area));
-    menu.visible = false;
-    if width < 42 || height < 6 || !eligible {
+    let (width, height) = dimensions(rect(area, menu));
+    menu.disarm();
+    if width < 42 || height < 6 || !eligible || menu.paste_blocked {
         return;
     }
     match &menu.content {
-        Content::Browse(_) => {
+        Content::Browse(list) => {
             menu.page = height - 3;
-            menu.visible = true;
+            if list.selection().is_some_and(|binding| {
+                let label = truncate_display(&binding.info.usage(), width.saturating_sub(2));
+                label.starts_with(&format!("/{}", binding.info.command))
+            }) {
+                menu.mark_visible(area.as_size());
+            }
         }
         Content::Request(req) => {
             let page = request_page(req, width, height);
             menu.page = page.size;
             menu.max = page.body.len().saturating_sub(menu.page);
             menu.top = menu.top.min(menu.max);
-            menu.visible = menu.page >= 2;
+            if menu.page >= 2 {
+                menu.mark_visible(area.as_size());
+            }
         }
     }
 }
 
-fn browse(list: &List, width: usize, height: usize, accent: Style) -> Vec<Line<'static>> {
+fn browse(
+    list: &List,
+    width: usize,
+    height: usize,
+    accent: Style,
+    ready: bool,
+) -> Vec<Line<'static>> {
     let mut rows = vec![Line::styled(
         truncate_display(&format!("Filter › {}", list.query), width),
         accent,
@@ -118,7 +142,11 @@ fn browse(list: &List, width: usize, height: usize, accent: Style) -> Vec<Line<'
             width,
         )));
         rows.push(Line::styled(
-            "Enter insert · Quote multi-word values",
+            if ready {
+                "Enter insert · Quote multi-word values"
+            } else {
+                "Enlarge or focus to review"
+            },
             accent,
         ));
     } else {
@@ -128,7 +156,7 @@ fn browse(list: &List, width: usize, height: usize, accent: Style) -> Vec<Line<'
 }
 
 pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Panel, theme: &Theme) {
-    let rect = rect(area);
+    let rect = rect(area, menu);
     let title = match &menu.content {
         Content::Browse(_) => "MCP prompts",
         Content::Request(req) if matches!(req.phase, Phase::Preview(_)) => {
@@ -143,15 +171,27 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Panel, theme: &Theme) {
     frame.render_widget(block, rect);
     let accent = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
     let small = || vec![Line::raw("Enlarge to review · Esc cancel")];
-    let rows = if width < 42 || height < 6 {
+    let rows = if menu.paste_blocked {
+        vec![
+            Line::styled("Paste ignored", accent),
+            Line::raw("Esc to return to your draft"),
+        ]
+    } else if matches!(&menu.content, Content::Browse(list) if list.filter_rejected) {
+        vec![
+            Line::styled("Filter rejected", Style::new().fg(theme.warning)),
+            Line::styled("Ctrl+U clear filter", accent),
+        ]
+    } else if width < 42 || height < 6 {
         small()
     } else {
         match &menu.content {
-            Content::Browse(list) => browse(list, width, height, accent),
+            Content::Browse(list) => browse(list, width, height, accent, menu.visible()),
             Content::Request(req) => {
                 let mut page = request_page(req, width, height);
                 if page.size < 2 {
                     small()
+                } else if !menu.visible() && !matches!(req.phase, Phase::Loading) {
+                    vec![Line::raw("Focus to review · Esc cancel")]
                 } else {
                     let mut lines = page.header;
                     let total = page.body.len();

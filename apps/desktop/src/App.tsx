@@ -301,7 +301,7 @@ import {
 import { RecordingIndicator } from './components/RecordingIndicator';
 import { DiagnosticHistory } from './lib/diagnosticHistory';
 import { providerReport, type ProviderReport } from './lib/providerDiagnostics';
-import { PendingStop } from './lib/pendingStop';
+import { PendingStop, receivedTurnId } from './lib/pendingStop';
 import { acceptedSteer, activeSteer, resolveSteer, sameSteerTurn, steerOwner, type ActiveSteer } from './lib/steering';
 import {
   canQueueWithdrawn, DirectSteers, pendingSteers, plainDirectSteer, steerChatDisplayed, steerText,
@@ -586,10 +586,9 @@ import {
   turnCommand,
   slashQuery,
   hasCommandControl,
-  buildMcpPromptArguments,
+  validateMcpPromptDraft,
   commandPrefill,
   directoryArgument,
-  mcpPromptUsage,
 } from './lib/composer';
 import {
   commandOverridesForMatch,
@@ -779,6 +778,7 @@ import {
 import { agentDisplayName, nextAgentId } from './lib/agents';
 import {
   ensureNotificationPermission,
+  guardedNotification,
   sendDesktopNotification,
 } from './lib/nativeNotify';
 import { NotificationActivations } from './lib/notificationActivation';
@@ -962,6 +962,7 @@ import {
   isSessionPinned,
   isSessionSilenced,
   isSessionUnread,
+  quietSessionOutcome,
   loadSessionState,
   MAX_SESSION_STATE_IDS,
   readSessionState,
@@ -2567,7 +2568,11 @@ export function App() {
   const [notificationTaps] = useState(() => new NotificationActivations<NotificationTarget>(
     (target, active) => { void actionsRef.current.activateNotification(target, active); },
   ));
-  useEffect(() => () => notificationTaps.dispose(), [notificationTaps]);
+  const notificationEpoch = useRef(0);
+  useEffect(() => () => {
+    notificationEpoch.current++;
+    notificationTaps.dispose();
+  }, [notificationTaps]);
   const chipMenuSequence = useRef(0);
   const questionLoad = useRef(0);
   useEffect(() => () => {
@@ -2965,6 +2970,7 @@ export function App() {
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
     if (changedOwner || previous.preferences.activeTabId !== next.preferences.activeTabId ||
         (next.board.streamingTurnId && next.board.streamingTurnId !== previous.board.streamingTurnId)) {
+      notificationEpoch.current++;
       notificationTaps.retire();
     }
     // Duplicate tabs share a chat. Invalidate a pending context read
@@ -4054,9 +4060,11 @@ export function App() {
       }
       if (ticket?.requested) {
         const id = result.session_id;
-        const owned = first ? result.confirmed : id === ticket.session;
-        if (owned) heldQueuesRef.current.add(queueStorageKey(id));
-        if (ticket.consume() && owned && result.turn_id) {
+        const target = displayedQueueTarget(board);
+        const owned = first ? result.confirmed : target?.kind === 'chat' && acceptedDelivery(target, result);
+        const held = owned && ticket.consume(id);
+        if (held) heldQueuesRef.current.add(queueStorageKey(id));
+        if (held && receivedTurnId(result.turn_id)) {
           void stopAccepted(ticket, id, result.turn_id);
         } else {
           releasePendingStop(ticket, owned ? id : ticket.session);
@@ -4578,11 +4586,11 @@ export function App() {
   }
 
   // --- Resync (bootstrap is the source of truth after a turn / reconnect) --
-  async function resync(preserveDisplay = false): Promise<void> {
+  async function resync(preserveDisplay: boolean | 'background' = false): Promise<void> {
     await syncWorkspace(preserveDisplay, false);
   }
 
-  async function syncWorkspace(preserveDisplay: boolean, reload: boolean, safeFailure?: string): Promise<boolean> {
+  async function syncWorkspace(preserveDisplay: boolean | 'background', reload: boolean, safeFailure?: string): Promise<boolean> {
     if (ref.current.phase !== 'ready') return false;
     // Apply any buffered streaming deltas before bootstrap replaces the board.
     flushPendingDeltas();
@@ -4621,8 +4629,21 @@ export function App() {
             origin.activeSession?.parent_id !== snapshot.session?.parent_id)) {
           return { ...s, resyncing: false };
         }
+        // An unrelated completion can refresh the displayed chat between
+        // submission and persistence. Only this same uninterrupted editor
+        // may ask the reducer to keep its exact local request.
+        const optimistic = preserveDisplay === 'background' && !reload &&
+          origin.streamingTurnId?.startsWith('optimistic-');
+        if (optimistic && (s.pendingSessionId || beforeRefresh.composerOwner !== s.composerOwner ||
+            beforeRefresh.preferences.activeTabId !== s.preferences.activeTabId ||
+            origin.streamingTurnId !== s.board.streamingTurnId ||
+            origin.activeSession?.created_at !== s.board.activeSession?.created_at ||
+            !sameSelectionOwner(origin, s.board))) return { ...s, resyncing: false };
         const switched = s.board.activeSessionId !== nextSessionId;
-        const nextBoard = stateFromSnapshot(snapshot, s.board);
+        const request = optimistic ? origin.turns.at(-1)?.request : undefined;
+        const nextBoard = stateFromSnapshot(snapshot, s.board, request ? {
+          optimistic: { request, sending: pendingStop.current?.visible(s.board) === true },
+        } : undefined);
         applied = true;
         return {
           ...s,
@@ -4699,7 +4720,7 @@ export function App() {
     // busy. Keep this exact failure through it, never a later admission.
     const failure = ref.current.tabFailures.find((item) => item.sessionId === sessionId);
     if (failure) settlingFailures.current.add(failure);
-    try { await resync(true); }
+    try { await resync('background'); }
     finally { if (failure) settlingFailures.current.delete(failure); }
     const cur = ref.current;
     if (cur.phase !== 'ready' || !runningSessionIdsOf(cur.board).includes(sessionId)) return;
@@ -4710,7 +4731,7 @@ export function App() {
       backgroundResyncTimerRef.current = null;
       const now = ref.current;
       if (now.phase === 'ready' && runningSessionIdsOf(now.board).includes(sessionId)) {
-        void resync(true);
+        void resync('background');
       }
     }, 160);
   }
@@ -6335,7 +6356,7 @@ export function App() {
     // A second Enter while the first `prompts/get` is in flight is ignored
     // silently (the first submit owns the draft) — never send raw command text.
     if (mcpPromptBusyRef.current) return { busy: true };
-    const validated = buildMcpPromptArguments(match.prompt, match.args);
+    const validated = validateMcpPromptDraft(match);
     if (!validated.ok) {
       return {
         error:
@@ -7090,6 +7111,14 @@ export function App() {
     );
   }
 
+  function quietOutcome(s: AppState, id: string | null) {
+    if (!id) return false;
+    const displayed = s.board.activeSessionId === id && s.board.activeSession?.id === id &&
+      s.view === 'workbench' && !s.pendingSessionId;
+    return quietSessionOutcome(id, displayed, s.sessionUi, readSessionState(),
+      s.board, hiddenRunningRef.current.get(id)?.board);
+  }
+
   function notificationTarget(
     kind: DesktopNotificationKind, source: string | null | undefined, prompt?: PermissionRequest | PendingQuestion,
   ): NotificationTarget | undefined {
@@ -7224,7 +7253,20 @@ export function App() {
     if (!chime && !desktop) return;
     if (isSessionSilenced(sessionUi, sessionId, board.sessions, board.activeSession, overview?.sessions)) return;
     if (chime) playSoundForPreferences(kind, prefs);
-    if (desktop) void notifyDesktop(kind, context, notificationTarget(kind, sessionId, prompt));
+    if (!desktop) return;
+    const target = notificationTarget(kind, sessionId, prompt);
+    if (!target && sessionId && (kind === 'agent' || kind === 'errors')) {
+      // Even when the platform cannot support activation, recheck the
+      // displayed owner and archive after asynchronous OS permission.
+      const epoch = notificationEpoch.current;
+      context = guardedNotification(context, () => {
+        const s = ref.current;
+        return epoch === notificationEpoch.current && s.board.activeSessionId === sessionId &&
+          !quietOutcome(s, sessionId) && notificationToggle(s.preferences, kind) &&
+          (!windowFocusedRef.current || streamDocumentHidden());
+      });
+    }
+    void notifyDesktop(kind, context, target);
   }
 
   function activeSessionTitle(): string {
@@ -9464,7 +9506,9 @@ export function App() {
 
     // Capture the verified owner before the finish releases its running
     // cache. Late duplicates, foreign workers and idle ids cannot claim it.
-    const failure = event.type === 'turn_finished' && isErrorStopReason(event.reason) &&
+    const quietFinish = event.type === 'turn_finished' && event.reason !== 'cancelled' &&
+      quietOutcome(cur, event.session_id);
+    const failure = !quietFinish && event.type === 'turn_finished' && isErrorStopReason(event.reason) &&
       runningIdsAtEvent.includes(event.session_id)
       ? tabFailure(cur, event.session_id, permissionScope(cur.board, event.session_id)) : undefined;
 
@@ -9686,7 +9730,7 @@ export function App() {
       // silent. Completed turns use Agent; error / max-steps use Errors. T31:
       // a muted session (or one under a muted root) suppresses both the OS
       // notification and the chime — the in-app transcript is unaffected.
-      if (event.session_id === cur.board.activeSessionId) {
+      if (!quietFinish && event.session_id === cur.board.activeSessionId) {
         if (event.reason === 'completed') {
           notifySessionEvent('agent', { sessionTitle: activeSessionTitle() }, event.session_id);
         } else if (isErrorStopReason(event.reason)) {
@@ -9713,7 +9757,7 @@ export function App() {
         ) {
           markUnreadFor(event.session_id, failure);
         }
-      } else if (hiddenFinish) {
+      } else if (!quietFinish && hiddenFinish) {
         // T56: the turn finished in the session that was running in the
         // background. No auto-jump: toast the honest outcome and mark that
         // session unread (an explicit cancel never marks unread) so its
@@ -9784,7 +9828,8 @@ export function App() {
     if (
       event.type === 'error' &&
       event.fatal &&
-      (event.session_id === null || event.session_id === cur.board.activeSessionId)
+      (event.session_id === null || event.session_id === cur.board.activeSessionId) &&
+      !quietOutcome(cur, event.session_id ?? cur.board.activeSessionId)
     ) {
       const now = Date.now();
       if (now - lastErrorNotifyAtRef.current > 1500) {
@@ -10332,7 +10377,11 @@ export function App() {
     clearDrainTimer();
     update((s) => ({ ...s, board: setCancelling(s.board, true) }));
     if (ticket && waiting) {
-      ticket.hold(() => releasePendingStop(ticket, ticket.session));
+      ticket.hold(() => releasePendingStop(ticket, ticket.session), (session) => {
+        const { board, phase } = ref.current;
+        return pendingStop.current === ticket && queueClient.current.mounted && phase === 'ready' &&
+          !firstSendRef.current?.replaced && board.busy && board.cancelling && ticket.visible(board, session);
+      });
       return;
     }
     const stillHere = () => ref.current.board.activeSessionId === running &&
@@ -23289,10 +23338,10 @@ export function App() {
   const mcpPromptHint = useMemo(() => {
     const match = resolveMcpDraft(state.mcpBinding, state.draft, state.composerMenu?.mcp_prompts ?? []);
     if (match === null || 'error' in match) return null;
-    const validated = buildMcpPromptArguments(match.prompt, match.args);
+    const validated = validateMcpPromptDraft(match);
     return {
       title: `${match.prompt.server}/${match.prompt.name}`,
-      usage: mcpPromptUsage(match.prompt),
+      usage: validated.usage,
       error: validated.error,
     };
   }, [state.draft, state.composerMenu, state.mcpBinding]);

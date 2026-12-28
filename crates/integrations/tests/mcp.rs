@@ -190,6 +190,21 @@ fn run_mock_stdio_server(mode: &str) {
             continue;
         };
         let params = message.get("params").cloned().unwrap_or(Value::Null);
+        if mode == "late_discovery" && matches!(method, "server/discover" | "initialize") {
+            // Relay only the handshake to the parent on this process's
+            // lifeline. A blank reply deliberately leaves that probe pending.
+            let mut control = lifeline.as_ref().unwrap();
+            writeln!(control, "{trimmed}").unwrap();
+            let mut reply = String::new();
+            std::io::BufReader::new(control)
+                .read_line(&mut reply)
+                .unwrap();
+            if !reply.trim().is_empty() {
+                write!(out, "{reply}").unwrap();
+                out.flush().unwrap();
+            }
+            continue;
+        }
         if mode == "modern"
             && method == "tools/call"
             && params["arguments"]["place"]["label"] == "tc-progress"
@@ -252,7 +267,7 @@ fn run_mock_stdio_server(mode: &str) {
                 tools.push(live_tool("ambiguous"));
             }
             reply
-        } else if matches!(mode, "modern" | "cancel_modern") {
+        } else if matches!(mode, "modern" | "cancel_modern" | "late_discovery") {
             modern_reply(&id, method, &params)
         } else if live {
             live_response(mode, &id, method, &params, live_changed)
@@ -1054,6 +1069,8 @@ impl RecordedHttpRequest {
 enum HttpMode {
     /// Plain `application/json` responses.
     Json,
+    /// The first test input returns a non-boolean tool outcome.
+    MalformedToolStatus,
     /// `text/event-stream` responses with a notification event, multi-line `data:` fields and a
     /// body split across two TCP writes.
     Sse,
@@ -1088,6 +1105,10 @@ enum HttpMode {
     /// `list_changed` notifications before the tool result; later list requests serve a grown
     /// catalog. The server advertises `listChanged` capabilities.
     LiveSse,
+    /// A previously usable prompt publishes a malformed replacement.
+    LivePromptSignature,
+    PromptResponseShape,
+    ResourceResponseShape,
     /// T87: like `LiveSse`, but the three `list_changed` notifications are pushed on the
     /// standalone `GET` SSE stream the client opens when the server advertises `listChanged`.
     LiveGet,
@@ -1103,8 +1124,17 @@ fn http_extras_mode(mode: HttpMode) -> bool {
             | HttpMode::SessionExpiredRead
             | HttpMode::SessionDropsResources
             | HttpMode::LiveSse
+            | HttpMode::LivePromptSignature
+            | HttpMode::PromptResponseShape
+            | HttpMode::ResourceResponseShape
             | HttpMode::LiveGet
     )
+}
+
+#[derive(Default)]
+struct PromptGate {
+    arrived: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 struct HttpMock {
@@ -1116,6 +1146,10 @@ struct HttpMock {
 
 impl HttpMock {
     async fn start(mode: HttpMode) -> Self {
+        Self::start_with_gate(mode, None).await
+    }
+
+    async fn start_with_gate(mode: HttpMode, prompt_gate: Option<Arc<PromptGate>>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("bind mock HTTP listener");
@@ -1135,7 +1169,7 @@ impl HttpMock {
                             let Ok((stream, _)) = accepted else { break; };
                             let requests = requests.clone();
                             let notified = notified.clone();
-                            if let Err(error) = handle_http_connection(stream, mode, requests, notified).await {
+                            if let Err(error) = handle_http_connection(stream, mode, requests, notified, prompt_gate.as_deref()).await {
                                 eprintln!("mock HTTP connection error: {error}");
                             }
                         }
@@ -1216,6 +1250,7 @@ async fn handle_http_connection(
     mode: HttpMode,
     requests: Arc<Mutex<Vec<RecordedHttpRequest>>>,
     notified: Arc<AtomicBool>,
+    prompt_gate: Option<&PromptGate>,
 ) -> std::io::Result<()> {
     let Some(request) = read_http_request(&mut stream).await? else {
         return Ok(());
@@ -1316,6 +1351,12 @@ async fn handle_http_connection(
         // Notification (`notifications/initialized`): accept without a body.
         return write_empty(&mut stream, 202).await;
     };
+    if let Some(gate) = prompt_gate.filter(|_| rpc_method == "prompts/get") {
+        gate.arrived.notify_one();
+        tokio::time::timeout(SMALL_TIMEOUT, gate.release.notified())
+            .await
+            .map_err(|_| std::io::ErrorKind::TimedOut)?;
+    }
     if matches!(mode, HttpMode::Delayed(method) if method == rpc_method) {
         tokio::time::sleep(Duration::from_millis(650)).await;
     }
@@ -1361,7 +1402,10 @@ async fn handle_http_connection(
         "initialize" => (
             rpc_result(
                 &id,
-                if matches!(mode, HttpMode::LiveSse | HttpMode::LiveGet) {
+                if matches!(
+                    mode,
+                    HttpMode::LiveSse | HttpMode::LiveGet | HttpMode::LivePromptSignature
+                ) {
                     json!({
                         "protocolVersion": "2025-06-18",
                         "capabilities": {
@@ -1427,9 +1471,58 @@ async fn handle_http_connection(
             };
             (rpc_result(&id, result), None)
         }
+        "tools/call"
+            if mode == HttpMode::MalformedToolStatus
+                && rpc_params["arguments"]["text"] == "malformed" =>
+        {
+            (
+                rpc_result(
+                    &id,
+                    json!({
+                        "isError":"true", "content":[
+                            {"type":"text","text":"PRIVATE_ANSWER"},
+                            {"type":"image","mimeType":"image/png","data":"PRIVATE_IMAGE"}
+                        ],
+                        "structuredContent":{"payload":"PRIVATE_STRUCTURE"}
+                    }),
+                ),
+                None,
+            )
+        }
         "tools/call" => (http_tool_call_response(&id, &rpc_params), None),
+        "prompts/list" if mode == HttpMode::LivePromptSignature => {
+            let mut review = live_prompt("review");
+            let mut prompts = vec![live_prompt("sibling")];
+            if notified.load(Ordering::SeqCst) {
+                // Dropping the duplicate would leave exactly the same
+                // signature as the one reviewed before this notification.
+                review["arguments"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":"topic","required":true}));
+                prompts.push(live_prompt("fresh"));
+            }
+            prompts.push(review);
+            (rpc_result(&id, json!({"prompts":prompts})), None)
+        }
         "prompts/list" if http_extras_mode(mode) => {
             (mock_prompts_list_response(&id, "extras", &rpc_params), None)
+        }
+        "prompts/get" if mode == HttpMode::PromptResponseShape => {
+            let user = json!({"role":"user","content":"valid user"});
+            let assistant =
+                json!({"role":"assistant","content":{"type":"text","text":"valid assistant"}});
+            let bad_role = json!({"role":"system","content":{"type":"text","text":"PRIVATE_ROLE"}});
+            let bad_text = json!({"role":"user","content":{"type":"text","text":["PRIVATE_TEXT"]}});
+            let messages = match rpc_params["arguments"]["topic"].as_str() {
+                Some("role") => json!([bad_role]),
+                Some("text") => json!([bad_text]),
+                Some("mixed") => json!([user, bad_role, bad_text, assistant]),
+                _ => json!([user,assistant,{"role":"user","content":{
+                    "type":"image","mimeType":"image/png","data":"QUJDRA=="
+                }}]),
+            };
+            (rpc_result(&id, json!({"messages":messages})), None)
         }
         "prompts/get" if http_extras_mode(mode) => {
             (mock_prompts_get_response(&id, &rpc_params, "remote"), None)
@@ -1451,6 +1544,10 @@ async fn handle_http_connection(
         "resources/templates/list" if http_extras_mode(mode) => {
             (mock_resource_templates_response(&id, "extras"), None)
         }
+        "resources/read" if mode == HttpMode::ResourceResponseShape => (
+            rpc_result(&id, json!({"contents":{"text":"PRIVATE_RESOURCE"}})),
+            None,
+        ),
         "resources/read" if http_extras_mode(mode) => (
             mock_resources_read_response(&id, "extras", &rpc_params),
             None,
@@ -1515,7 +1612,14 @@ async fn handle_http_connection(
         )
         .await;
     }
-    if mode == HttpMode::LiveSse && rpc_method == "tools/call" {
+    if matches!(mode, HttpMode::LiveSse | HttpMode::LivePromptSignature)
+        && rpc_method == "tools/call"
+    {
+        if mode == HttpMode::LivePromptSignature {
+            // The client can start processing list_changed before the
+            // rest of this SSE response has reached its socket.
+            notified.store(true, Ordering::SeqCst);
+        }
         let body = live_sse_body(&response);
         let headers = vec![
             ("Content-Type", "text/event-stream"),
@@ -2830,6 +2934,47 @@ async fn stdio_cancellation_and_shutdown_kill_child_processes() {
     assert_lifeline_closed(lifeline).await;
     assert!(manager.tools().is_empty());
     manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_completion_status_malformed_result_cannot_be_returned_or_replayed() {
+    let mock = HttpMock::start(HttpMode::MalformedToolStatus).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    manager.connect(&mock.config("demo")).await.unwrap();
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allowing_context(&temp);
+    let echo = find_tool(&manager.tools(), "demo_echo");
+    let failure = echo
+        .execute(json!({"text":"malformed"}), &ctx)
+        .await
+        .unwrap_err();
+    let ToolError::Other(message) = failure else {
+        panic!("Expected a protocol error")
+    };
+    assert_eq!(
+        message,
+        "MCP protocol error: tools/call returned a non-boolean isError flag."
+    );
+    // A malformed reply is terminal for this request. The user can still
+    // choose to issue another call on the same connection.
+    let next = echo.execute(json!({"text":"again"}), &ctx).await.unwrap();
+    assert_eq!(next.content, "echo[http]: again");
+    let requests = mock.recorded();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.rpc_method() == Some("initialize"))
+            .count(),
+        1
+    );
+    let calls = requests
+        .iter()
+        .filter(|r| r.rpc_method() == Some("tools/call"))
+        .map(|r| r.body["params"]["arguments"]["text"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(calls, ["malformed", "again"]);
+    manager.shutdown().await;
+    mock.stop().await;
 }
 
 #[tokio::test]
@@ -4310,6 +4455,109 @@ async fn prompt_calls_have_a_per_call_timeout() {
     manager.shutdown().await;
 }
 
+#[tokio::test]
+async fn prompt_response_shape_requires_complete_messages_before_submission() {
+    let mock = HttpMock::start(HttpMode::PromptResponseShape).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    manager.connect(&mock.config("demo")).await.unwrap();
+    let args = |topic: &str| BTreeMap::from([("topic".to_owned(), topic.to_owned())]);
+    for topic in ["role", "text"] {
+        let error = manager
+            .get_prompt("demo", "review", &args(topic))
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("No prompt messages are available"));
+        assert!(!error.to_string().contains("PRIVATE"));
+    }
+    let report = manager
+        .get_prompt("demo", "review", &args("mixed"))
+        .await
+        .unwrap();
+    assert!(report.truncated);
+    assert_eq!(report.messages.len(), 2);
+    assert_eq!(report.messages[0].role, McpPromptRole::User);
+    assert_eq!(report.messages[1].role, McpPromptRole::Assistant);
+    assert!(report
+        .text
+        .starts_with("valid user\n\nAssistant: valid assistant\n\n[MCP prompt truncated"));
+    assert!(!report.submission_text().contains("PRIVATE"));
+
+    let complete = manager
+        .get_prompt("demo", "review", &args("valid"))
+        .await
+        .unwrap();
+    assert!(!complete.truncated);
+    assert_eq!(complete.messages.len(), 3);
+    assert_eq!(
+        complete.text,
+        "valid user\n\nAssistant: valid assistant\n\n[image: image/png, 8 base64 chars]"
+    );
+    assert_eq!(
+        mock.recorded()
+            .iter()
+            .filter(|r| r.rpc_method() == Some("prompts/get"))
+            .count(),
+        4
+    );
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn resource_response_shape_reports_only_the_bad_read_and_keeps_other_tools_live() {
+    let mock = HttpMock::start(HttpMode::ResourceResponseShape).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    manager.connect(&mock.config("demo")).await.unwrap();
+    let temp = TempDir::new().unwrap();
+    let (ctx, requester) = allowing_context(&temp);
+    let expected = "MCP protocol error: The MCP server returned an invalid resources/read response. Other tools on this server may still work.";
+    let direct = manager
+        .read_resource("demo", "file:///notes.md")
+        .await
+        .unwrap_err();
+    assert_eq!(direct.to_string(), expected);
+
+    let read = ReadMcpResourceTool::new(manager.clone());
+    let failure = read
+        .execute(json!({"server":"demo","uri":"file:///notes.md"}), &ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(failure, ToolError::Other(ref message) if message == expected),
+        "{failure}"
+    );
+    assert_eq!(
+        requester.recorded().last().unwrap().target,
+        "mcp resource: demo:file:///notes.md"
+    );
+
+    let echo = find_tool(&manager.tools(), "demo_echo");
+    let output = echo
+        .execute(json!({"text":"still available"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(output.content, "echo[http]: still available");
+    let requests = mock.recorded();
+    let methods = requests
+        .iter()
+        .filter_map(RecordedHttpRequest::rpc_method)
+        .filter(|method| matches!(*method, "initialize" | "resources/read" | "tools/call"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "resources/read",
+            "resources/read",
+            "tools/call"
+        ]
+    );
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_extras_prompts_resources_instructions_and_session_expiry_reinit() {
     let mock = HttpMock::start(HttpMode::Extras).await;
@@ -5607,6 +5855,173 @@ async fn stateless_stdio_negotiates_discovers_push_events_and_checks_permission(
     assert!(!manager.supports_events());
 }
 
+// Each accepted control socket belongs to one freshly spawned process.
+async fn discovery_request(listener: &TcpListener, method: &str) -> (TcpStream, Value) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    tokio::time::timeout(SMALL_TIMEOUT, async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], method);
+        assert!(request["id"].is_u64());
+        (reader.into_inner(), request)
+    })
+    .await
+    .expect("expected a fresh handshake")
+}
+
+async fn elapse_discovery_budget(socket: &mut TcpStream) {
+    // Advance only after the real child has received the request. Two
+    // advances exceed one startup window but not two separate windows.
+    socket.write_all(b"\n").await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+}
+
+enum DiscoveryCase {
+    Recover,
+    Stall,
+    QuotedId,
+    Mixed,
+    OtherError,
+    ExplicitRefusal,
+}
+
+async fn check_late_discovery(case: DiscoveryCase) {
+    use opencode_integrations::mcp::McpProtocol;
+    let (listener, address) = start_lifeline().await;
+    let mut config = stdio_config("late", "late_discovery", None);
+    config.env.insert(MOCK_LIFELINE_ENV.to_owned(), address);
+    config.protocol = Some(McpProtocol::Auto);
+    let budget = Duration::from_secs(120);
+    let manager = McpManager::with_timeout(budget);
+    let mut opening = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.connect(&config).await }
+    });
+    let (mut first, probe) = discovery_request(&listener, "server/discover").await;
+    if matches!(case, DiscoveryCase::ExplicitRefusal) {
+        let rejected = rpc_error(&probe["id"], -32601, "unknown method");
+        first
+            .write_all(format!("{rejected}\n").as_bytes())
+            .await
+            .unwrap();
+    } else {
+        elapse_discovery_budget(&mut first).await;
+    }
+    assert_lifeline_closed(first).await;
+    let (mut legacy, request) = discovery_request(&listener, "initialize").await;
+    let mut rejection = rpc_error(&request["id"], -32022, "Unsupported protocol version");
+    rejection["error"]["data"] =
+        json!({"supported":["2026-07-28"],"requested":request["params"]["protocolVersion"]});
+    match case {
+        DiscoveryCase::QuotedId => rejection["id"] = json!(request["id"].to_string()),
+        DiscoveryCase::Mixed => rejection["result"] = json!({}),
+        DiscoveryCase::OtherError => rejection["error"]["code"] = json!(-32603),
+        _ => {}
+    }
+    legacy
+        .write_all(format!("{rejection}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_lifeline_closed(legacy).await;
+    let mut retry = None;
+    if matches!(case, DiscoveryCase::Recover | DiscoveryCase::Stall) {
+        let (mut third, request) = tokio::select! {
+            next = discovery_request(&listener, "server/discover") => next,
+            ended = &mut opening => panic!("missing modern retry: {ended:?}"),
+        };
+        if matches!(case, DiscoveryCase::Stall) {
+            elapse_discovery_budget(&mut third).await;
+        } else {
+            let success = modern_reply(&request["id"], "server/discover", &request["params"]);
+            third
+                .write_all(format!("{success}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        retry = Some(third);
+    }
+    let result = tokio::time::timeout(SMALL_TIMEOUT, opening)
+        .await
+        .expect("connection exceeded its original startup budget")
+        .unwrap();
+    match case {
+        DiscoveryCase::Recover => {
+            assert_eq!(result.unwrap().tool_count, 1);
+            let temp = TempDir::new().unwrap();
+            let (ctx, _) = allowing_context(&temp);
+            let ping = find_tool(&manager.tools(), "late_ping");
+            assert_eq!(ping.execute(json!({}), &ctx).await.unwrap().content, "pong");
+        }
+        DiscoveryCase::Stall => {
+            assert!(
+                matches!(result, Err(McpError::StartupTimeout { timeout, .. }) if timeout == budget)
+            );
+        }
+        _ => assert!(result.is_err()),
+    }
+    manager.shutdown().await;
+    if let Some(child) = retry {
+        assert_lifeline_closed(child).await;
+    }
+    // No fourth child on success or timeout, no third on rejection.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn late_discovery_never_restarts_an_explicitly_pinned_server() {
+    use opencode_integrations::mcp::McpProtocol;
+    let (listener, address) = start_lifeline().await;
+    let mut config = stdio_config("pinned", "late_discovery", None);
+    config.env.insert(MOCK_LIFELINE_ENV.to_owned(), address);
+    config.protocol = Some(McpProtocol::Modern);
+    let manager = McpManager::with_timeout(Duration::from_secs(60));
+    let opening = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.connect(&config).await }
+    });
+    let (mut child, _) = discovery_request(&listener, "server/discover").await;
+    elapse_discovery_budget(&mut child).await;
+    let result = tokio::time::timeout(SMALL_TIMEOUT, opening)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(McpError::StartupTimeout { .. })));
+    manager.shutdown().await;
+    assert_lifeline_closed(child).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn late_discovery_retries_only_a_missing_probe_and_preserves_the_startup_deadline() {
+    check_late_discovery(DiscoveryCase::Recover).await;
+    check_late_discovery(DiscoveryCase::Stall).await;
+}
+
+#[tokio::test]
+async fn late_discovery_does_not_retry_invalid_unrelated_or_untimed_rejections() {
+    for case in [
+        DiscoveryCase::QuotedId,
+        DiscoveryCase::Mixed,
+        DiscoveryCase::OtherError,
+        DiscoveryCase::ExplicitRefusal,
+    ] {
+        check_late_discovery(case).await;
+    }
+}
+
 #[tokio::test]
 async fn stateless_only_rejects_legacy_while_auto_negotiates_a_fresh_session() {
     use opencode_integrations::mcp::McpProtocol;
@@ -5977,6 +6392,55 @@ async fn live_notification_targets_the_connected_client_even_for_duplicate_displ
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_signature_malformed_refresh_retires_the_old_binding_without_a_get() {
+    let mock = HttpMock::start(HttpMode::LivePromptSignature).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    manager.connect(&mock.config("demo")).await.unwrap();
+    let (connection, review) = manager
+        .bound_prompts()
+        .into_iter()
+        .find(|(_, prompt)| prompt.name == "review")
+        .unwrap();
+    assert_eq!(review.argument_hint(), "[topic]");
+    let mut changes = manager.subscribe_changes();
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allowing_context(&temp);
+    let echo = find_tool(&manager.tools(), "demo_echo");
+    assert_eq!(
+        echo.execute(json!({"text":"refresh"}), &ctx)
+            .await
+            .unwrap()
+            .content,
+        "echo[http]: refresh"
+    );
+    wait_for_catalog_change(&mut changes, "prompt refresh", |change| {
+        change.kind == McpCatalogChangeKind::Prompts
+    })
+    .await;
+    let args = BTreeMap::from([("topic".to_owned(), "PRIVATE_PROMPT_ARGUMENT".to_owned())]);
+    let stale = manager
+        .get_prompt_if_current(&review, connection, &args)
+        .await;
+    assert!(!mock
+        .recorded()
+        .iter()
+        .any(|request| request.rpc_method() == Some("prompts/get")));
+    let error = stale.unwrap_err().to_string();
+    assert!(
+        error.contains("selected prompt changed") && !error.contains("PRIVATE_PROMPT_ARGUMENT")
+    );
+    let bound = manager.bound_prompts();
+    assert_eq!(bound.len(), 2);
+    for name in ["sibling", "fresh"] {
+        assert!(bound
+            .iter()
+            .any(|(id, prompt)| *id == connection && prompt.name == name));
+    }
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bound_prompt_rejects_reconnected_client_and_changed_or_invalid_arguments_before_dispatch()
 {
     let first = HttpMock::start(HttpMode::Extras).await;
@@ -6059,6 +6523,63 @@ async fn bound_prompt_rejects_reconnected_client_and_changed_or_invalid_argument
     manager.shutdown().await;
     first.stop().await;
     second.stop().await;
+}
+
+#[tokio::test]
+async fn bound_prompt_inflight_rechecks_the_reviewed_alias_after_a_remote_answer() {
+    for (server, stale) in [("unrelated", false), ("demo.one", true)] {
+        let gate = Arc::new(PromptGate::default());
+        let first = HttpMock::start_with_gate(HttpMode::Extras, Some(Arc::clone(&gate))).await;
+        let second = HttpMock::start(HttpMode::Extras).await;
+        let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+        manager.connect(&first.config("demo/one")).await.unwrap();
+        let (id, reviewed) = manager
+            .bound_prompts()
+            .into_iter()
+            .find(|(_, p)| p.command == "demo_one:review")
+            .unwrap();
+        let args = BTreeMap::from([("topic".to_owned(), "INFLIGHT_PRIVATE".to_owned())]);
+        let request = manager.get_prompt_if_current(&reviewed, id, &args);
+        tokio::pin!(request);
+        tokio::select! {
+            () = gate.arrived.notified() => {},
+            early = &mut request => panic!("prompts/get was not gated: {early:?}"),
+        }
+
+        // The server has received the arguments, but has not sent its reply.
+        // A catalog change must be possible during this interval.
+        manager.connect(&second.config(server)).await.unwrap();
+        let selected = manager
+            .bound_prompts()
+            .into_iter()
+            .find(|(_, p)| p.command == reviewed.command)
+            .unwrap();
+        assert_eq!(selected.0 != id, stale);
+        gate.release.notify_one();
+        let result = request.await;
+        if stale {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("the selected prompt changed"));
+            assert!(!error.contains("INFLIGHT_PRIVATE"));
+        } else {
+            assert!(result.unwrap().text.contains("INFLIGHT_PRIVATE"));
+        }
+        assert_eq!(
+            first
+                .recorded()
+                .iter()
+                .filter(|r| r.rpc_method() == Some("prompts/get"))
+                .count(),
+            1
+        );
+        assert!(!second
+            .recorded()
+            .iter()
+            .any(|r| r.rpc_method() == Some("prompts/get")));
+        manager.shutdown().await;
+        first.stop().await;
+        second.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

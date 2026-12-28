@@ -329,6 +329,7 @@ impl OpenAiCompatProvider {
     }
 
     /// Override the response header, error body and stream inactivity limits.
+    /// Each limit must be positive. A zero limit fails before any request.
     pub fn with_timeouts(mut self, timeouts: ProviderTimeouts) -> Self {
         self.timeouts = timeouts;
         self
@@ -818,6 +819,7 @@ impl OpenAiCompatProvider {
         on_retry: Option<&RetryObserver>,
         schema: Option<&Value>,
     ) -> Result<ProviderStream, ProviderError> {
+        self.timeouts.validate()?;
         // Retain the selected local route for eligibility, replay and
         // caching. Change only the serialized wire field, exactly once.
         let remote = self.model_aliases.get(&request.model_id);
@@ -1919,35 +1921,21 @@ impl ResponseState {
             })
     }
 
-    fn handle_event(&mut self, event_name: &str, payload: &str) {
-        let event_name = if self.responses.is_some() {
-            event_name.trim()
-        } else {
-            event_name
-        };
-        let trimmed = payload.trim();
-        if let Some(decoder) = self.interactions.as_mut() {
-            match decoder.event(event_name, trimmed, &mut self.queue) {
-                Ok(complete) => self.terminal = complete,
-                Err(error) => self.fail(error),
+    fn handle_error_event(&mut self, trimmed: &str) {
+        let parsed = serde_json::from_str::<Value>(trimmed);
+        if let Ok(value) = &parsed {
+            if let Some(decoder) = &self.responses {
+                self.queue
+                    .extend(decoder.error_usage(value).into_iter().map(Ok));
+            } else {
+                self.observe_chat_usage(value);
+                self.private_errors = self.private_chat_error(value);
             }
-            return;
+        } else if self.chat_billing.is_some() {
+            // Malformed billing envelopes can still contain private details.
+            self.private_errors = true;
         }
-        if event_name == "error" {
-            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-                if let Some(decoder) = &self.responses {
-                    self.queue
-                        .extend(decoder.error_usage(&value).into_iter().map(Ok));
-                } else {
-                    self.observe_chat_usage(&value);
-                    self.private_errors = self.private_chat_error(&value);
-                }
-            } else if self.chat_billing.is_some() {
-                // Malformed billing envelopes can still contain private details.
-                self.private_errors = true;
-            }
-        }
-        if self.private_errors && event_name == "error" {
+        if self.private_errors {
             // Do not echo provider bodies, which may contain tool arguments.
             let provider = if self.responses.is_some() {
                 "Responses"
@@ -1963,20 +1951,43 @@ impl ResponseState {
             self.fail_stream(format!("{provider} provider returned an error event"));
             return;
         }
+        let detail = match parsed {
+            Ok(value) => {
+                let error = value
+                    .get("error")
+                    .filter(|e| !e.is_null())
+                    .unwrap_or(&value);
+                chat_error_detail(error, &self.api_key)
+            }
+            // Some gateways use plain text for a named error. A broken
+            // object may contain private fields, so never quote its bytes.
+            Err(_) if trimmed.starts_with(['{', '[', '"']) => String::new(),
+            Err(_) => stream_excerpt(trimmed, &self.api_key),
+        };
+        let message = if detail.is_empty() {
+            "provider sent an error event with no details".to_string()
+        } else {
+            format!("provider sent an error event: {detail}")
+        };
+        self.fail_stream(message);
+    }
+
+    fn handle_event(&mut self, event_name: &str, payload: &str) {
+        let event_name = if self.responses.is_some() {
+            event_name.trim()
+        } else {
+            event_name
+        };
+        let trimmed = payload.trim();
+        if let Some(decoder) = self.interactions.as_mut() {
+            match decoder.event(event_name, trimmed, &mut self.queue) {
+                Ok(complete) => self.terminal = complete,
+                Err(error) => self.fail(error),
+            }
+            return;
+        }
         if event_name == "error" {
-            let detail = match serde_json::from_str::<Value>(trimmed) {
-                Ok(value) => {
-                    error_message_from_value(&value).unwrap_or_else(|| bounded_excerpt(trimmed))
-                }
-                Err(_) => bounded_excerpt(trimmed),
-            };
-            let message = if detail.is_empty() {
-                "provider sent an error event with no details".to_string()
-            } else {
-                format!("provider sent an error event: {detail}")
-            };
-            let message = redact_secret(&message, &self.api_key);
-            self.fail_stream(message);
+            self.handle_error_event(trimmed);
             return;
         }
         if trimmed.is_empty() {
@@ -2046,13 +2057,8 @@ impl ResponseState {
                 self.fail_stream("Chat provider returned an error event".into());
                 return;
             }
-            let detail = error_message_from_value(error)
-                .unwrap_or_else(|| bounded_excerpt(&value.to_string()));
-            let message = redact_secret(
-                &format!("provider reported an error: {detail}"),
-                &self.api_key,
-            );
-            self.fail_stream(message);
+            let detail = chat_error_detail(error, &self.api_key);
+            self.fail_stream(format!("provider reported an error: {detail}"));
             return;
         }
         if self.chat_failure.is_some() {
@@ -2738,32 +2744,39 @@ fn value_as_u32(value: &Value) -> Option<u32> {
         .map(|number| u32::try_from(number).unwrap_or(u32::MAX))
 }
 
-fn error_message_from_value(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => Some(bounded_excerpt(text)),
-        Value::Object(object) => {
-            let message = object.get("message").and_then(Value::as_str);
-            let code = object.get("code").and_then(|code| match code {
-                Value::String(code) => Some(code.clone()),
-                Value::Number(code) => Some(code.to_string()),
-                _ => None,
-            });
-            let kind = object.get("type").and_then(Value::as_str);
-            match (message, code, kind) {
-                (Some(message), Some(code), _) => {
-                    Some(bounded_excerpt(&format!("{message} (code {code})")))
-                }
-                (Some(message), None, Some(kind)) => {
-                    Some(bounded_excerpt(&format!("{message} ({kind})")))
-                }
-                (Some(message), None, None) => Some(bounded_excerpt(message)),
-                (None, Some(code), _) => Some(format!("error code {code}")),
-                (None, None, Some(kind)) => Some(format!("error type {kind}")),
-                (None, None, None) => None,
-            }
-        }
-        _ => None,
+// Never stringify a whole response as the diagnostic for a missing
+// message. Error objects can sit next to prompts and tool arguments.
+fn chat_error_detail(value: &Value, secret: &str) -> String {
+    let mut message = value
+        .as_str()
+        .or_else(|| value["message"].as_str())
+        .map(|s| stream_excerpt(s, secret))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "OpenAI Chat stream error".to_string());
+    let label = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+            && (secret.is_empty() || !s.contains(secret))
+    };
+    if let Some(code) = value["code"].as_str().filter(|s| label(s)) {
+        message.push_str(&format!(" (code {code})"));
+    } else if let Some(code) = value["code"].as_i64() {
+        message.push_str(&format!(" (code {code})"));
+    } else if let Some(kind) = value["type"].as_str().filter(|s| label(s)) {
+        message.push_str(&format!(" ({kind})"));
     }
+    redact_secret(&bounded_excerpt(&message), secret)
+}
+
+fn stream_excerpt(text: &str, secret: &str) -> String {
+    // Check before clipping. Even a partial key at the excerpt boundary
+    // must not escape, and an echoed key can signal other private material.
+    if !secret.is_empty() && text.contains(secret) {
+        return "[redacted]".into();
+    }
+    bounded_excerpt(text).chars().map(|c|if c.is_control() || matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'){' '}else{c}).collect::<String>().trim().to_string()
 }
 
 fn bounded_excerpt(text: &str) -> String {

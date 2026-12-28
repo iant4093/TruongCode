@@ -91,8 +91,28 @@ fn visible(part: &Value) -> bool {
         && !part.as_object().is_some_and(super::resources::app_part)
 }
 
-fn visible_content(content: &Value) -> bool {
-    visible(content) && content.get("resource").is_none_or(visible)
+fn visible_message(raw: &Value) -> Option<(McpPromptRole, &Value)> {
+    let role = match raw.get("role")?.as_str()? {
+        "user" => McpPromptRole::User,
+        "assistant" => McpPromptRole::Assistant,
+        _ => return None,
+    };
+    let content = raw.get("content")?;
+    if !visible(raw)
+        || !visible(content)
+        || content.get("resource").is_some_and(|part| !visible(part))
+    {
+        return None;
+    }
+    // Older servers return a single literal string. For typed blocks,
+    // distinguish an intentionally empty text from a missing text field.
+    if !content.is_string() {
+        let kind = content.get("type")?.as_str()?;
+        if kind.trim().is_empty() || (kind == "text" && !content.get("text")?.is_string()) {
+            return None;
+        }
+    }
+    Some((role, content))
 }
 
 /// Render one prompt message's content block as model-readable text.
@@ -163,16 +183,20 @@ impl McpPromptResult {
     }
 }
 
+// These names are sent back to the server. Trimming a value could bind
+// the request to a different prompt or a different argument.
+fn prompt_key(value: &Value, limit: usize) -> Option<&str> {
+    let key = value.as_str()?;
+    valid_identifier(key, limit).filter(|valid| *valid == key)
+}
+
 /// Parse one `prompts/list` entry into a definition, or `None` when it is malformed.
 pub(crate) fn parse_prompt_definition(server: &str, raw: &Value) -> Option<McpPromptInfo> {
     let object = raw.as_object()?;
     if !visible(raw) {
         return None;
     }
-    let name = valid_identifier(
-        object.get("name").and_then(Value::as_str).unwrap_or(""),
-        MAX_PROMPT_NAME_CHARS,
-    )?;
+    let name = prompt_key(object.get("name")?, MAX_PROMPT_NAME_CHARS)?;
     let title = bound_optional(
         object.get("title").and_then(Value::as_str),
         MAX_METADATA_CHARS,
@@ -183,27 +207,21 @@ pub(crate) fn parse_prompt_definition(server: &str, raw: &Value) -> Option<McpPr
     );
     let mut arguments: Vec<McpPromptArgument> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    if let Some(items) = object.get("arguments").and_then(Value::as_array) {
+    if let Some(items) = object.get("arguments") {
+        // Positional input relies on the complete, ordered signature.
+        // Skipping one item would shift every subsequent value.
+        let items = items.as_array()?;
+        if items.len() > MAX_PROMPT_ARGUMENTS {
+            return None;
+        }
         for item in items {
-            if arguments.len() >= MAX_PROMPT_ARGUMENTS {
-                break;
-            }
-            // Dropping a required argument would silently change the server
-            // contract. Suppress the command instead of exposing that name.
             if !visible(item) {
                 return None;
             }
-            let Some(argument) = item.as_object() else {
-                continue;
-            };
-            let Some(argument_name) = valid_identifier(
-                argument.get("name").and_then(Value::as_str).unwrap_or(""),
-                MAX_ARGUMENT_NAME_CHARS,
-            ) else {
-                continue;
-            };
+            let argument = item.as_object()?;
+            let argument_name = prompt_key(argument.get("name")?, MAX_ARGUMENT_NAME_CHARS)?;
             if !seen.insert(argument_name.to_owned()) {
-                continue;
+                return None;
             }
             arguments.push(McpPromptArgument {
                 name: argument_name.to_owned(),
@@ -211,10 +229,10 @@ pub(crate) fn parse_prompt_definition(server: &str, raw: &Value) -> Option<McpPr
                     argument.get("description").and_then(Value::as_str),
                     MAX_METADATA_CHARS,
                 ),
-                required: argument
-                    .get("required")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                required: match argument.get("required") {
+                    Some(flag) => flag.as_bool()?,
+                    None => false,
+                },
             });
         }
     }
@@ -427,22 +445,11 @@ pub(crate) fn parse_prompt_result(
             truncated = true;
             break;
         }
-        let Some(message) = raw.as_object() else {
+        let Some((role, content)) = visible_message(raw) else {
             truncated = true;
             continue;
         };
-        if !visible(raw) || !message.get("content").is_some_and(visible_content) {
-            truncated = true;
-            continue;
-        }
-        let role = match message.get("role").and_then(Value::as_str) {
-            Some("assistant") => McpPromptRole::Assistant,
-            _ => McpPromptRole::User,
-        };
-        let content = message
-            .get("content")
-            .map(prompt_content_text)
-            .unwrap_or_default();
+        let content = prompt_content_text(content);
         let budget = remaining.min(MAX_PROMPT_MESSAGE_BYTES);
         let (mut text, message_truncated) = truncate_utf8(&content, budget);
         remaining = remaining.saturating_sub(text.len());
@@ -542,6 +549,88 @@ mod tests {
     }
 
     #[test]
+    fn prompt_signature_rejects_partial_or_shifted_argument_lists() {
+        let mut too_many = (0..=MAX_PROMPT_ARGUMENTS)
+            .map(|i| json!({"name":format!("field{i}"),"required":i==MAX_PROMPT_ARGUMENTS}))
+            .collect::<Vec<_>>();
+        for invalid in [
+            Value::Null,
+            json!({"name":"topic"}),
+            json!("not a list"),
+            json!([null,{"name":"style"}]),
+            json!([1,{"name":"style"}]),
+            json!([{"required":true},{"name":"style"}]),
+            json!([{"name":"","required":true},{"name":"style"}]),
+            json!([{"name":"display\nname"},{"name":"style"}]),
+            json!([{"name":"shifted "},{"name":"style"}]),
+            json!([{"name":"長".repeat(MAX_ARGUMENT_NAME_CHARS+1)},{"name":"style"}]),
+            json!([{"name":"topic","required":null}]),
+            json!([{"name":"topic","required":"false"}]),
+            json!([{"name":"topic","required":0}]),
+            json!([{"name":"topic"},{"name":"topic","required":true}]),
+            json!(too_many),
+        ] {
+            let bad = json!({"name":"bad","arguments":invalid});
+            assert!(
+                parse_prompt_definition("server", &bad).is_none(),
+                "{invalid}"
+            );
+            let accepted = parse_prompt_definitions("server", &[bad, json!({"name":"safe"})]);
+            assert_eq!(accepted.len(), 1);
+            assert_eq!(accepted[0].command, "server:safe");
+        }
+        too_many.pop();
+        let exact =
+            parse_prompt_definition("server", &json!({"name":"all","arguments":too_many})).unwrap();
+        assert_eq!(exact.arguments.len(), MAX_PROMPT_ARGUMENTS);
+        assert!(validate_prompt_arguments(&exact, &BTreeMap::new()).is_ok());
+    }
+
+    #[test]
+    fn prompt_signature_keeps_exact_wire_keys_order_and_omitted_optional_fields() {
+        for name in [" renamed", "trailing ", "changed\n"] {
+            assert!(parse_prompt_definition("server", &json!({"name":name})).is_none());
+        }
+        let label = "朝".repeat(MAX_ARGUMENT_NAME_CHARS);
+        let parsed = parse_prompt_definition(
+            "server",
+            &json!({
+                "name":"review", "arguments":[
+                    {"name":"Topic","required":true,"description":"Primary value"},
+                    {"name":"topic","required":false},
+                    {"name":label}
+                ],
+                "extra":{"name":"extension"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.arguments[0].description.as_deref(),
+            Some("Primary value")
+        );
+        assert_eq!(parsed.argument_hint(), format!("<Topic> [topic] [{label}]"));
+        assert!(validate_prompt_arguments(
+            &parsed,
+            &BTreeMap::from([("Topic".into(), String::new())])
+        )
+        .is_ok());
+        assert!(validate_prompt_arguments(
+            &parsed,
+            &BTreeMap::from([("topic".into(), String::new())])
+        )
+        .is_err());
+        for item in [
+            json!({"name":"ping"}),
+            json!({"name":"ping","arguments":[]}),
+        ] {
+            assert!(parse_prompt_definition("server", &item)
+                .unwrap()
+                .arguments
+                .is_empty());
+        }
+    }
+
+    #[test]
     fn argument_validation_rejects_missing_and_unknown_with_usage() {
         let prompt = prompt();
         let mut args = BTreeMap::new();
@@ -564,6 +653,66 @@ mod tests {
         extra.insert("x".to_owned(), "1".to_owned());
         let message = validate_prompt_arguments(&no_args, &extra).expect_err("takes no arguments");
         assert!(message.contains("does not take arguments"), "{message}");
+    }
+
+    #[test]
+    fn prompt_response_shape_never_relabels_unknown_roles_or_loses_text_silently() {
+        for bad in [
+            json!({"content":"private answer"}),
+            json!({"role":"system","content":"private answer"}),
+            json!({"role":"User","content":"private answer"}),
+            json!({"role":null,"content":"private answer"}),
+            json!({"role":["user"],"content":"private answer"}),
+            json!({"role":"user","content":null}),
+            json!({"role":"user","content":[]}),
+            json!({"role":"user","content":{"text":"private answer"}}),
+            json!({"role":"user","content":{"type":"text"}}),
+            json!({"role":"user","content":{"type":"text","text":null}}),
+            json!({"role":"user","content":{"type":"text","text":["private answer"]}}),
+            json!({"role":"assistant","content":{"type":"text","text":{"private":"answer"}}}),
+        ] {
+            let error =
+                parse_prompt_result("demo", "review", &json!({"messages":[bad]})).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("No prompt messages are available"));
+            assert!(!error.to_string().contains("private"));
+            let mixed = parse_prompt_result(
+                "demo",
+                "review",
+                &json!({"messages":[
+                    {"role":"assistant","content":"safe before"},
+                    bad,
+                    {"role":"user","content":{"type":"text","text":"safe after"}}
+                ]}),
+            )
+            .unwrap();
+            assert!(mixed.truncated);
+            assert_eq!(mixed.messages.len(), 2);
+            assert_eq!(mixed.messages[0].role, McpPromptRole::Assistant);
+            assert_eq!(mixed.messages[1].role, McpPromptRole::User);
+            assert!(mixed
+                .text
+                .starts_with("Assistant: safe before\n\nsafe after\n\n[MCP prompt truncated"));
+            assert!(!mixed.submission_text().contains("private"));
+        }
+    }
+
+    #[test]
+    fn prompt_response_shape_preserves_valid_raw_and_typed_text() {
+        let prompt = parse_prompt_result(
+            "demo",
+            "review",
+            &json!({"messages":[
+                {"role":"user","content":"初めまして"},
+                {"role":"assistant","content":{"type":"text","text":"legacy and typed"}},
+                {"role":"user","content":{"type":"text","text":""}},
+            ]}),
+        )
+        .unwrap();
+        assert!(!prompt.truncated);
+        assert_eq!(prompt.messages.len(), 3);
+        assert_eq!(prompt.text, "初めまして\n\nAssistant: legacy and typed\n\n");
     }
 
     #[test]

@@ -43,6 +43,7 @@ import {
   matchMcpPromptDraft,
   mcpPromptUsage,
   parseMcpPromptArguments,
+  validateMcpPromptDraft,
   mentionEmptyLabel,
   mentionQuery,
   removeMention,
@@ -914,6 +915,39 @@ const mcpPrompt = (overrides: Partial<ComposerMcpPrompt> = {}): ComposerMcpPromp
 });
 
 describe('MCP prompt slash commands (T57)', () => {
+  const reviewed = (raw: string) => validateMcpPromptDraft(
+    matchMcpPromptDraft('/demo:review ' + raw, [mcpPrompt()])!,
+  );
+
+  it('rejects incomplete or concatenated quote groups before exposing any argument', () => {
+    for (const raw of [
+      "'", '"', "don't 'unfinished", "src/O'Neill.rs '", 'odd"word "unfinished',
+      '"incomplete"tail', "'x'y", "'one''two'", "[Image 1]'oops", "[image  2]'ok'",
+      "start\uFEFF'", '"closed" "" "forgotten', '"many words"tail',
+    ]) {
+      expect(reviewed(raw), raw).toEqual({
+        ok: false, arguments: {}, usage: '/demo:review <topic> [style]',
+        error: 'Close each quoted argument and leave a space between values.',
+      });
+    }
+    expect(parseMcpPromptArguments("don't 'unfinished")).toEqual(["don't", 'unfinished']);
+  });
+
+  it('preserves literal paths, contractions and deliberate empty and quoted values for delivery', () => {
+    for (const [raw, topic, style] of [
+      [`don't "Ada's notes"`, "don't", "Ada's notes"],
+      [`src/O'Neill.rs ''`, "src/O'Neill.rs", ''],
+      [`"Ada's report.md" 'say "hello"'`, "Ada's report.md", 'say "hello"'],
+      [String.raw`C:\Ada's\a.rs [Image  1]`, String.raw`C:\Ada's\a.rs`, '[Image  1]'],
+      ['a"b c"d', 'a"b', 'c"d'],
+      [`文\u00A0'東京 駅'`, '文', '東京 駅'],
+    ] as const) {
+      expect(reviewed(raw), raw).toMatchObject({ ok: true, arguments: { topic, style }, error: null });
+    }
+    expect(reviewed('').error).toContain('needs topic');
+    expect(reviewed('one two three').error).toContain('Too many arguments');
+  });
+
   it('parses OpenCode-style positional arguments keeping quoted strings whole', () => {
     expect(parseMcpPromptArguments("don't \"Ada's book\" user's")).toEqual([
       "don't", "Ada's book", "user's",

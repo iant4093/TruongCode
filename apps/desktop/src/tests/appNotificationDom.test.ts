@@ -6,11 +6,12 @@ import { App } from '../App';
 import type { AgentEvent, PendingQuestion } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
 import { currentPreferences, defaultPreferences, savePreferences } from '../lib/preferences';
-import { emptySessionUiState, saveSessionState } from '../lib/sessionState';
+import { emptySessionUiState, readSessionState, saveSessionState } from '../lib/sessionState';
 import { MESSAGE_ID, MESSAGE_ID_2, NOW, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
 const host = vi.hoisted(() => ({
   invoke: vi.fn(), restore: vi.fn(), notify: vi.fn(), onAction: vi.fn(), unregister: vi.fn(),
+  permission: vi.fn(), sound: vi.fn(),
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: host.invoke }));
@@ -22,7 +23,10 @@ vi.mock('@tauri-apps/api/event', () => ({
   },
 }));
 vi.mock('@tauri-apps/plugin-notification', () => ({
-  isPermissionGranted: async () => true, sendNotification: host.notify, onAction: host.onAction,
+  isPermissionGranted: host.permission, sendNotification: host.notify, onAction: host.onAction,
+}));
+vi.mock('../lib/sounds', async original => ({
+  ...await original<typeof import('../lib/sounds')>(), playSoundForPreferences: host.sound,
 }));
 
 const scroll = Element.prototype.scrollIntoView;
@@ -61,6 +65,8 @@ beforeEach(async () => {
   localStorage.clear();
   running = true;
   savePreferences({ ...defaultPreferences(), interfaceLayout: 'side', notifyErrors: true });
+  host.permission.mockReset().mockResolvedValue(true);
+  host.sound.mockReset().mockReturnValue(true);
   host.notify.mockReset();
   host.restore.mockReset();
   host.onAction.mockReset().mockResolvedValue({ unregister: host.unregister.mockReset().mockResolvedValue(undefined) });
@@ -120,6 +126,132 @@ it('restores the current workbench once without replacing the editor or copying 
   expect(call('load_session')).toEqual([]);
   expect(field()).toBe(editor);
   expect([editor.value, editor.selectionStart, editor.selectionEnd]).toEqual(['My unsent draft', 3, 9]);
+});
+
+async function reopen(sessions: typeof rows, archived: string[] = []) {
+  act(() => root.unmount());
+  root = createRoot(container);
+  const invoke = host.invoke.getMockImplementation()!;
+  host.invoke.mockImplementation(async (name, args) => {
+    if (name === 'get_session_archives') return Object.fromEntries(archived.map(id => [id, true]));
+    const reply = await invoke(name, args);
+    if (name !== 'bootstrap') return reply;
+    return { ...reply, sessions, session: sessions[0] };
+  });
+  await act(async () => root.render(createElement(App)));
+  await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+}
+const quiet = () => {
+  expect(host.sound).not.toHaveBeenCalled();
+  expect(host.notify).not.toHaveBeenCalled();
+  expect(host.onAction).not.toHaveBeenCalled();
+  expect(call('set_taskbar_attention').filter(([, args]) => args.count > 0)).toEqual([]);
+  expect(readSessionState()?.unread).toEqual([]);
+};
+
+it.each(['local', 'stored', 'fatal', 'failure', 'fallback'])(
+  'suppresses an archived primary before alerts and unread state (%s)', async kind => {
+    if (kind === 'local') {
+      await reopen(rows, [SESSION_ID]);
+      expect(readSessionState()?.archived).toEqual([SESSION_ID]);
+      saveSessionState(emptySessionUiState());
+    } else saveSessionState({ ...emptySessionUiState(), archived: [SESSION_ID] });
+    if (kind === 'fallback') vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Linux');
+    if (kind === 'fatal') {
+      await act(async () => emit({ type: 'error', fatal: true, message: 'Routine failure', session_id: SESSION_ID }));
+    } else {
+      running = false;
+      await act(async () => emit({
+        type: 'turn_finished', session_id: SESSION_ID, reason: kind === 'failure' ? 'error' : 'completed', steps: 1,
+      }));
+    }
+    quiet();
+  });
+
+it.each(['archived', 'worker', 'worker failure'])('cleans up a background %s without revealing its title', async kind => {
+  if (kind === 'archived') saveSessionState({ ...emptySessionUiState(), archived: [SESSION_ID_2] });
+  else await reopen([rows[0], { ...rows[1], parent_id: SESSION_ID }]);
+  const calls = call('bootstrap').length;
+  running = false;
+  await act(async () => emit({
+    type: 'turn_finished', session_id: SESSION_ID_2, reason: kind === 'worker failure' ? 'error' : 'completed', steps: 1,
+  }));
+  expect(call('bootstrap')).toHaveLength(calls + 1);
+  const notices = Array.from(container.querySelectorAll('[role=status],[role=alert]'), node => node.textContent);
+  expect(notices.join(' ')).not.toContain('Second chat');
+  quiet();
+});
+
+it.each(['visible', 'archived', 'parent', 'ancestor'])('honours the selected worker and its archive chain (%s)', async kind => {
+  const worker = { ...rows[0], parent_id: SESSION_ID_2 };
+  const parent = { ...rows[1], parent_id: MESSAGE_ID };
+  const chain = [worker, parent, session({ id: MESSAGE_ID })];
+  await reopen(chain);
+  if (kind !== 'visible') saveSessionState({ ...emptySessionUiState(),
+    archived: [kind === 'archived' ? SESSION_ID : kind === 'parent' ? SESSION_ID_2 : MESSAGE_ID] });
+  await act(async () => finish());
+  if (kind === 'visible') {
+    expect(host.sound).toHaveBeenCalledExactlyOnceWith('agent', expect.anything());
+    expect(host.notify).toHaveBeenCalledExactlyOnceWith({ title: 'TruongCode', body: 'Turn complete — Fix the failing test' });
+    expect(host.onAction).not.toHaveBeenCalled();
+  } else quiet();
+});
+
+it('does not reserve the error cooldown for an archived run after unarchive', async () => {
+  saveSessionState({ ...emptySessionUiState(), archived: [SESSION_ID] });
+  await act(async () => emit({ type: 'error', fatal: true, message: 'Private failure', session_id: SESSION_ID }));
+  quiet();
+  saveSessionState(emptySessionUiState());
+  running = false;
+  await act(async () => emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'error', steps: 1 }));
+  expect(host.sound).toHaveBeenCalledExactlyOnceWith('errors', expect.anything());
+  expect(host.notify).toHaveBeenCalledOnce();
+  expect(readSessionState()?.unread).toEqual([SESSION_ID]);
+});
+
+it.each(['primary', 'fallback', 'worker'])('rechecks the archive when OS permission for a %s arrives late', async mode => {
+  if (mode === 'worker') await reopen([{ ...rows[0], parent_id: SESSION_ID_2 }, rows[1]]);
+  if (mode === 'fallback') vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Linux');
+  let allow!: () => void;
+  host.permission.mockImplementationOnce(() => new Promise(resolve => { allow = () => resolve(true); }));
+  await act(async () => finish());
+  expect(host.notify).not.toHaveBeenCalled();
+  saveSessionState({ ...emptySessionUiState(), archived: [mode === 'worker' ? SESSION_ID_2 : SESSION_ID] });
+  await act(async () => allow());
+  expect(host.notify).not.toHaveBeenCalled();
+  expect(host.onAction).not.toHaveBeenCalled();
+});
+
+it('drops the generic notification if the workspace changed during the permission check', async () => {
+  vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Linux');
+  let allow!: () => void;
+  host.permission.mockImplementationOnce(() => new Promise(resolve => { allow = () => resolve(true); }));
+  const invoke = host.invoke.getMockImplementation()!;
+  const next = session({ title: 'Different project' });
+  host.invoke.mockImplementation(async (name, args) => name === 'bootstrap' ?
+    snapshot({ workspace_path: '/work/elsewhere', session: next, sessions: [next] }) : invoke(name, args));
+  // No new unread stamp is needed for an already unread chat.
+  saveSessionState({ ...emptySessionUiState(), unread: [SESSION_ID] });
+  await act(async () => finish());
+  expect(container.textContent).toContain('Different project');
+  await act(async () => allow());
+  expect(host.notify).not.toHaveBeenCalled();
+  expect(host.onAction).not.toHaveBeenCalled();
+});
+
+it('keeps an unrelated primary completion visible when another chat is archived', async () => {
+  saveSessionState({ ...emptySessionUiState(), archived: [SESSION_ID] });
+  await act(async () => emit({ type: 'turn_finished', session_id: SESSION_ID_2, reason: 'completed', steps: 1 }));
+  expect(container.textContent).toContain('Turn finished in “Second chat”.');
+  expect(readSessionState()?.unread).toEqual([SESSION_ID_2]);
+});
+
+it.each(['permissions', 'questions'])('keeps %s available while suppressing an archived completion', async kind => {
+  saveSessionState({ ...emptySessionUiState(), archived: [SESSION_ID] });
+  await act(async () => kind === 'permissions' ? approval(MESSAGE_ID) : question(MESSAGE_ID));
+  expect(host.sound).toHaveBeenCalledExactlyOnceWith(kind, expect.anything());
+  expect(container.textContent).toContain(kind === 'permissions' ? 'private-file' : 'Private choice?');
+  expect(host.notify).not.toHaveBeenCalled();
 });
 
 it('returns from Home only to the existing chat, without a session read', async () => {

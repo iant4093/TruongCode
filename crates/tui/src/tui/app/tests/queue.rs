@@ -2763,6 +2763,299 @@ mod pointer {
         endpoint.shutdown();
     }
 
+    const FRONT_STEER: &str = "Enter steers queued line 1";
+    const FRONT_PROFILE: &str = r#"{"prompt.steer.queued":"enter"}"#;
+
+    #[tokio::test]
+    async fn queued_enter_delivers_only_the_reviewed_first_row_and_keeps_later_prompts_paused() {
+        for mouse in [true, false] {
+            let (fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
+            let session = host.session_id;
+            host.state.view.mouse_capture = mouse;
+            host.state.mini_replay = (!mouse).then_some(8);
+            std::fs::write(fixture.paths.data_dir.join("tui-keys.json"), FRONT_PROFILE).unwrap();
+            host.state.keymap = serde_json::from_str(FRONT_PROFILE).unwrap();
+            physical_line(&mut host, "First λ").await;
+            physical_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
+            physical_line(&mut host, "Keep second").await;
+            physical_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
+            assert_eq!(waiting(&host), ["First λ", "Keep second"]);
+            let screen = busy_screen(&mut host, 116);
+            assert!(
+                screen.contains(FRONT_STEER) && screen.contains("First λ"),
+                "{screen}"
+            );
+            physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            assert_eq!(host.runner.pending_steers(), 1);
+            assert_eq!(waiting(&host), ["First λ", "Keep second"]);
+            assert!(host.state.followups.delivery_pending(session));
+            assert!(!host.state.followups.running(session));
+            assert!(!busy_screen(&mut host, 116).contains(FRONT_STEER));
+            physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            assert_eq!(host.runner.pending_steers(), 1);
+            release.send(()).unwrap();
+            next_turn(&mut host).await;
+            assert_eq!(waiting(&host), ["Keep second"]);
+            let requests = endpoint.turn_requests();
+            assert_eq!(requests.len(), 2);
+            assert!(!requests[0].contains("First λ"));
+            assert_eq!(requests[1].matches("First λ").count(), 1);
+            assert!(!requests[1].contains("Keep second"));
+            endpoint.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_enter_needs_a_private_complete_frame_current_route_and_unmodified_physical_key()
+    {
+        let (fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
+        let session = host.session_id;
+        let path = fixture.paths.data_dir.join("tui-keys.json");
+        std::fs::write(&path, FRONT_PROFILE).unwrap();
+        host.state.keymap = serde_json::from_str(FRONT_PROFILE).unwrap();
+        physical_line(&mut host, "A queued line that will be clipped").await;
+        physical_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
+        let enter = KeyEvent::from(KeyCode::Enter);
+        let owner = host.checkout_owner.clone();
+        let repo = host.runtime.repository.clone();
+        // Typeahead with no fresh frame has no authority.
+        host.handle_terminal_event(Event::Key(enter)).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.runner.pending_steers(), 0);
+        for case in [
+            "repeat",
+            "release",
+            "owner",
+            "job",
+            "archive",
+            "reassigned",
+            "editor",
+            "resize",
+            "disabled",
+            "file",
+            "epoch",
+            "picker",
+            "clipboard",
+            "worker",
+            "selected",
+            "synthetic",
+        ] {
+            let screen = busy_screen(&mut host, 116);
+            assert!(screen.contains(FRONT_STEER), "{case}: {screen}");
+            let mut key = enter;
+            match case {
+                "repeat" => key.kind = KeyEventKind::Repeat,
+                "release" => key.kind = KeyEventKind::Release,
+                "owner" => host.checkout_owner = Arc::new(()),
+                "job" => host.job_seq += 1,
+                "archive" => repo.set_session_archived(session, true).unwrap(),
+                "reassigned" => {
+                    repo.set_session_agent(session, Some("elsewhere")).unwrap();
+                }
+                "editor" => {
+                    host.state.composer.set_text("other");
+                    host.state.composer.clear();
+                }
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(100, 24)).await;
+                }
+                "disabled" => host.state.keymap = serde_json::from_str(STEER_PROFILE).unwrap(),
+                "file" => std::fs::write(&path, STEER_PROFILE).unwrap(),
+                "epoch" => host.state.transcript_epoch += 1,
+                "picker" => host.state.picker_barrier = true,
+                "clipboard" => host.state.clipboard_barrier = true,
+                "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+                "selected" => host.state.selected_tool = Some(0),
+                _ => {}
+            }
+            if case == "synthetic" {
+                assert!(host.state.handle_key(key, Instant::now()).is_empty());
+            } else {
+                host.handle_terminal_event(Event::Key(key)).await;
+            }
+            assert!(host.state.overlay.is_none(), "{case}");
+            assert_eq!(host.runner.pending_steers(), 0, "{case}");
+            assert_eq!(waiting(&host), ["A queued line that will be clipped"]);
+            assert!(host.state.followups.running(session), "{case}");
+            match case {
+                "owner" => host.checkout_owner = owner.clone(),
+                "job" => host.job_seq -= 1,
+                "archive" => repo.set_session_archived(session, false).unwrap(),
+                "reassigned" => {
+                    repo.set_session_agent(session, None).unwrap();
+                }
+                "disabled" => host.state.keymap = serde_json::from_str(FRONT_PROFILE).unwrap(),
+                "file" => std::fs::write(&path, FRONT_PROFILE).unwrap(),
+                "picker" => host.state.picker_barrier = false,
+                "clipboard" => host.state.clipboard_barrier = false,
+                "worker" => host.state.worker_parent = None,
+                "selected" => host.state.selected_tool = None,
+                _ => {}
+            }
+        }
+        let clipped = busy_screen(&mut host, 44);
+        assert!(
+            !clipped.contains(FRONT_STEER) && clipped.contains("Enter pauses and reviews queue"),
+            "{clipped}"
+        );
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(matches!(host.state.overlay, Overlay::Queue(_)));
+        assert_eq!(host.runner.pending_steers(), 0);
+        host.runner.cancel();
+        drop(release);
+        next_turn(&mut host).await;
+        assert_eq!(endpoint.turn_requests().len(), 1);
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn queued_enter_cannot_arm_paste_reordered_rows_or_a_different_job() {
+        let (fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
+        let session = host.session_id;
+        std::fs::write(fixture.paths.data_dir.join("tui-keys.json"), FRONT_PROFILE).unwrap();
+        host.state.keymap = serde_json::from_str(FRONT_PROFILE).unwrap();
+        for text in [
+            "Pasted line",
+            "Restricted @mention",
+            "With trailing space ",
+            "password=private-value",
+        ] {
+            if text == "Pasted line" {
+                host.handle_terminal_event(Event::Paste(text.to_owned()))
+                    .await;
+            } else {
+                physical_line(&mut host, text).await;
+            }
+            if text == "Restricted @mention" {
+                assert!(matches!(host.state.overlay, Overlay::Files { .. }));
+                physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+                assert!(host.state.overlay.is_none());
+            }
+            assert_eq!(host.state.composer.text(), text);
+            physical_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
+            assert_eq!(waiting(&host), [text]);
+            assert!(!busy_screen(&mut host, 116).contains(FRONT_STEER));
+            assert_eq!(
+                host.state.followups.remove(session, 0).as_deref(),
+                Some(text)
+            );
+        }
+        for _ in 0..2 {
+            physical_line(&mut host, "Same input").await;
+            physical_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
+        }
+        assert!(busy_screen(&mut host, 116).contains(FRONT_STEER));
+        assert_eq!(host.state.followups.move_prompt(session, 1, true), Some(0));
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert_eq!(host.runner.pending_steers(), 0);
+        assert!(!busy_screen(&mut host, 116).contains(FRONT_STEER));
+        host.state.followups.begin(session, host.job_seq + 1, true);
+        host.state.followups.enable_steering();
+        assert!(host.state.followups.enter_front(session).is_none());
+        assert_eq!(waiting(&host), ["Same input", "Same input"]);
+        host.runner.cancel();
+        drop(release);
+        next_turn(&mut host).await;
+        assert_eq!(endpoint.turn_requests().len(), 1);
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn queued_enter_after_a_direct_instruction_rechecks_the_pending_identity_and_preserves_both_on_cancel(
+    ) {
+        for case in [
+            "direct",
+            "changed",
+            "different turn",
+            "replaced owner",
+            "cancel",
+        ] {
+            let (fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
+            let id = host.session_id;
+            std::fs::write(fixture.paths.data_dir.join("tui-keys.json"), FRONT_PROFILE).unwrap();
+            host.state.keymap = serde_json::from_str(FRONT_PROFILE).unwrap();
+            if matches!(case, "different turn" | "replaced owner") {
+                let (mut owner, directory) = host.steer_owner(id).unwrap();
+                if case == "replaced owner" {
+                    owner.created_at += 1;
+                }
+                let job = if case == "different turn" {
+                    host.job_seq + 1
+                } else {
+                    host.job_seq
+                };
+                host.state.composer.set_text("Older");
+                let draft = host.state.composer.take_accepted_steer("Older".into());
+                host.state
+                    .followups
+                    .track_direct(owner, directory, job, Uuid::new_v4(), draft);
+            } else {
+                pending_steers::direct(&mut host, "Earlier instruction").await;
+            }
+            physical_line(&mut host, "New line").await;
+            physical_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
+            let screen = busy_screen(&mut host, 116);
+            assert!(
+                screen.contains("Pending steer") && screen.contains("New line"),
+                "{case}: {screen}"
+            );
+            assert!(!screen.contains("Earlier instruction"));
+            if case == "different turn" {
+                assert!(!screen.contains(FRONT_STEER), "{screen}");
+            }
+            if case == "changed" {
+                // A new receipt retires the earlier frame even though the
+                // front prompt and editor projection have not changed.
+                let (owner, directory) = host.steer_owner(id).unwrap();
+                let mut other = crate::tui::state::Composer::default();
+                other.set_text("Changed");
+                host.state.followups.track_direct(
+                    owner,
+                    directory,
+                    host.job_seq,
+                    Uuid::new_v4(),
+                    other.take_accepted_steer("Changed".into()),
+                );
+            }
+            physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            let accepted = matches!(case, "direct" | "cancel");
+            assert_eq!(
+                host.state.followups.delivery_pending(id),
+                accepted,
+                "{case}"
+            );
+            assert_eq!(waiting(&host), ["New line"], "{case}");
+            assert_eq!(
+                host.runner.pending_steers(),
+                match case {
+                    "changed" => 1,
+                    "direct" | "cancel" => 2,
+                    _ => 0,
+                },
+                "{case}"
+            );
+            if case == "direct" {
+                release.send(()).unwrap();
+                next_turn(&mut host).await;
+                assert!(waiting(&host).is_empty() && !host.state.followups.has_direct(id));
+                let requests = endpoint.turn_requests();
+                assert_eq!(requests.len(), 2);
+                let body = &requests[1];
+                assert_eq!(body.matches("Earlier instruction").count(), 1);
+                assert_eq!(body.matches("New line").count(), 1);
+                assert!(body.find("Earlier instruction").unwrap() < body.find("New line").unwrap());
+            } else {
+                host.runner.cancel();
+                drop(release);
+                next_turn(&mut host).await;
+                assert_eq!(endpoint.turn_requests().len(), 1);
+                assert_eq!(waiting(&host), ["New line"]);
+                assert!(host.state.followups.has_direct(id));
+                assert!(!host.state.followups.delivery_pending(id));
+            }
+            endpoint.shutdown();
+        }
+    }
     const ENTER_STEERS: &str = "Enter steers this turn";
     const STEER_PROFILE: &str = r#"{"prompt.steer.busy":"enter"}"#;
 

@@ -851,8 +851,9 @@ impl McpManager {
 
     /// Resolve an explicitly reviewed prompt only on the original client.
     /// Check the entire definition, including the assigned command and
-    /// argument order, under the lock used to capture that client. A refresh
-    /// or reconnect cannot silently transfer arguments to another command.
+    /// argument order, when capturing the client and after its reply. A
+    /// refresh or reconnect cannot silently transfer arguments or results
+    /// to another command.
     pub async fn get_prompt_if_current(
         &self,
         expected: &McpPromptInfo,
@@ -860,7 +861,9 @@ impl McpManager {
         arguments: &BTreeMap<String, String>,
     ) -> Result<McpPromptResult, McpError> {
         let client = self.lock_state().prompt_client(expected, connection)?;
-        self.fetch_prompt(client, expected, arguments).await
+        let result = self.fetch_prompt(client, expected, arguments).await?;
+        self.lock_state().prompt_client(expected, connection)?;
+        Ok(result)
     }
 
     /// Fetch one prompt live with `prompts/get`, validating the declared arguments first.
@@ -1407,6 +1410,7 @@ impl McpManager {
             server: name.to_owned(),
             timeout,
         };
+        let started = tokio::time::Instant::now();
         let startup = async {
             // Existing unversioned registrations keep their original handshake
             // and can still discover a modern-only server on a method rejection.
@@ -1415,6 +1419,7 @@ impl McpManager {
                 Some(McpProtocol::Modern | McpProtocol::Auto)
             );
             let mut retry = matches!(config.protocol, None | Some(McpProtocol::Auto));
+            let mut missed_probe = false;
             loop {
                 // A legacy stdio process may have exited on the unknown probe.
                 // A new attempt must not reuse a session ID or old notifications.
@@ -1439,7 +1444,7 @@ impl McpManager {
                     // not enqueue a second copy of every burst notification.
                     let _ = tx.try_send(());
                 });
-                let transport = self.create_transport(config, name, handler)?;
+                let transport = self.create_transport(config, name, handler, missed_probe)?;
                 let client = Arc::new(McpClient::new(
                     name.to_owned(),
                     transport,
@@ -1452,7 +1457,11 @@ impl McpManager {
                 let handshake = if modern && retry {
                     tokio::time::timeout(timeout / 2, client.initialize())
                         .await
-                        .unwrap_or_else(|_| Err(timeout_error()))
+                        .unwrap_or_else(|_| {
+                            missed_probe = config.transport == McpTransport::Stdio
+                                && config.protocol == Some(McpProtocol::Auto);
+                            Err(timeout_error())
+                        })
                 } else {
                     client.initialize().await
                 };
@@ -1460,6 +1469,20 @@ impl McpManager {
                     Ok(initialized) => initialized,
                     Err(error) => {
                         client.close().await;
+                        // A slow modern-only process can miss the probe, then
+                        // reject the legacy handshake. Try discovery on one
+                        // fresh process with the original deadline still in force.
+                        if missed_probe
+                            && !modern
+                            && matches!(error, McpError::Rpc { code: -32022, .. })
+                        {
+                            if started.elapsed() >= timeout {
+                                return Err(timeout_error());
+                            }
+                            missed_probe = false;
+                            modern = true;
+                            continue;
+                        }
                         if !retry || !can_retry_handshake(modern, &error) {
                             return Err(error);
                         }
@@ -1471,7 +1494,6 @@ impl McpManager {
                 break Ok::<_, McpError>((client, initialized, (rx, pending)));
             }
         };
-        let started = tokio::time::Instant::now();
         let (client, initialized, notification_rx) = tokio::time::timeout(timeout, startup)
             .await
             .map_err(|_| timeout_error())??;
@@ -1685,11 +1707,16 @@ impl McpManager {
         config: &McpServerConfig,
         name: &str,
         handler: NotificationHandler,
+        verify_initial_rejection: bool,
     ) -> Result<Arc<dyn RpcTransport>, McpError> {
         match config.transport {
             McpTransport::Stdio => {
-                let transport: Arc<dyn RpcTransport> =
-                    Arc::new(StdioTransport::spawn(name, config, handler)?);
+                let transport: Arc<dyn RpcTransport> = Arc::new(StdioTransport::spawn(
+                    name,
+                    config,
+                    handler,
+                    verify_initial_rejection,
+                )?);
                 Ok(transport)
             }
             McpTransport::StreamableHttp => {

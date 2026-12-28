@@ -6,6 +6,15 @@ impl Keymap {
         self.bound_in(Stroke::PLAIN_ENTER, super::Scope::Busy) == Some(Action::BusySteer)
     }
 
+    pub(in crate::tui) fn queued_enter_steers(&self) -> bool {
+        self.bound_in(Stroke::PLAIN_ENTER, super::Scope::EmptyBusy) == Some(Action::QueuedSteer)
+    }
+
+    pub(super) fn enables_enter_steering(&self, next: &Self) -> bool {
+        (!self.busy_enter_steers() && next.busy_enter_steers())
+            || (!self.queued_enter_steers() && next.queued_enter_steers())
+    }
+
     pub(in crate::tui) fn find_enter_cycles(&self) -> bool {
         self.bound_in(Stroke::PLAIN_ENTER, super::Scope::Find) == Some(Action::FindNext)
     }

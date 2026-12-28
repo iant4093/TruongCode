@@ -213,6 +213,7 @@ impl StdioTransport {
         server: &str,
         config: &McpServerConfig,
         handler: NotificationHandler,
+        mut verify_initial_rejection: bool,
     ) -> Result<Self, McpError> {
         let command = config
             .command
@@ -380,7 +381,21 @@ impl StdioTransport {
                             };
                             let sender = reader_shared.pending_guard().remove(&id);
                             if let Some(sender) = sender {
-                                if let Some(outcome) = protocol::take_response(candidate, id) {
+                                if let Some(mut outcome) = protocol::take_response(candidate, id) {
+                                    // Only the first exchange on a fresh fallback child is
+                                    // initialize. Keep normal peers' lenient response parsing.
+                                    if std::mem::take(&mut verify_initial_rejection)
+                                        && matches!(
+                                            outcome,
+                                            Err(McpError::Rpc { code: -32022, .. })
+                                        )
+                                        && !protocol::version_mismatch(trimmed.as_bytes(), id)
+                                    {
+                                        outcome = Err(McpError::Protocol(
+                                            "Invalid MCP version rejection during initialization."
+                                                .into(),
+                                        ));
+                                    }
                                     let _ = sender.send(outcome);
                                 }
                             }

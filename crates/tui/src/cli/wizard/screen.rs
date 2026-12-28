@@ -87,23 +87,18 @@ pub(in crate::cli) fn interact<S, T>(
             let mono = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
             loop {
                 terminal.draw(|frame| draw(frame, state, mono))?;
-                let event = input.read()?;
+                let mut event = input.read()?;
                 let actual = measure()?;
                 if actual != area {
                     area = actual;
                     terminal.resize(area)?;
-                    // A queued confirmation can predate the new layout. Require a
-                    // complete draw of the new geometry before acting on it.
-                    let cancel = matches!(
-                        &event,
-                        event::Event::Key(key)
-                            if key.code == event::KeyCode::Esc
-                                || key.modifiers == event::KeyModifiers::CONTROL
-                                    && matches!(key.code, event::KeyCode::Char('c' | 'C'))
-                    );
-                    if !cancel {
+                    // A queued answer can span multiple events. Discard
+                    // the whole old frame's input before painting any new
+                    // options, keeping a cancellation if one was requested.
+                    let Some(cancel) = after_resize(input, event)? else {
                         continue;
-                    }
+                    };
+                    event = cancel;
                 }
                 if let ControlFlow::Break(result) = handle(state, event) {
                     return Ok(result);
@@ -111,6 +106,32 @@ pub(in crate::cli) fn interact<S, T>(
             }
         },
     )
+}
+
+fn after_resize(input: &Prompt, mut next: event::Event) -> io::Result<Option<event::Event>> {
+    // Repeated resizes and long unbracketed pastes must not spin here.
+    // Use a positive duration so the Unix reader also checks its parser.
+    for _ in 0..256 {
+        match next {
+            event::Event::Key(key)
+                if key.code == event::KeyCode::Esc
+                    || key.modifiers == event::KeyModifiers::CONTROL
+                        && matches!(key.code, event::KeyCode::Char('c' | 'C' | 'd' | 'D')) =>
+            {
+                return Ok(Some(event::Event::Key(key)))
+            }
+            event::Event::Paste(text) => drop(zeroize::Zeroizing::new(text)),
+            _ => {}
+        }
+        if !event::poll(std::time::Duration::from_millis(1))? {
+            return Ok(None);
+        }
+        next = input.read()?;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "Too much queued input during a terminal resize.",
+    ))
 }
 
 fn row(area: Rect, y: u16, height: u16) -> Rect {
@@ -259,6 +280,8 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
             } else {
                 super::form::COUNT_ERROR.into()
             };
+        } else if let Some(default) = field.number_default() {
+            details = format!("Empty uses {default}. Ctrl+U clears the value.");
         } else if !field.choices.is_empty() {
             details = format!("↑↓ Choose · {}", field.choices.join(" · "));
         } else if field.sensitive {

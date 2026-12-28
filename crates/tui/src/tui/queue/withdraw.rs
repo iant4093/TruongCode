@@ -45,6 +45,26 @@ impl fmt::Debug for Menu {
     }
 }
 
+impl super::super::followups::Pending<'_> {
+    /// Shared admission check for the pending review and a later queued steer.
+    pub(in crate::tui) fn belongs_to(
+        &self,
+        target: &Target,
+        directory: DirectoryId,
+        job: u64,
+        guard: &Guard,
+    ) -> bool {
+        let owner = &target.owner;
+        self.job == job
+            && self.owner.id == owner.id
+            && self.owner.created_at == owner.created_at
+            && self.owner.workspace_path == owner.workspace_path
+            && self.owner.parent_id.is_none()
+            && self.directory.is_none_or(|at| at == directory)
+            && guard.safe(self.text)
+    }
+}
+
 impl Menu {
     pub(in crate::tui) fn new(
         state: &AppState,
@@ -56,13 +76,7 @@ impl Menu {
         let owner = &target.owner;
         let mut rows = Vec::new();
         for item in state.followups.pending(owner.id) {
-            if item.job != job
-                || item.owner.created_at != owner.created_at
-                || item.owner.workspace_path != owner.workspace_path
-                || item.owner.parent_id.is_some()
-                || item.directory.is_some_and(|at| at != directory)
-                || !guard.safe(item.text)
-            {
+            if !item.belongs_to(&target, directory, job, guard) {
                 return None;
             }
             let park = item.queued

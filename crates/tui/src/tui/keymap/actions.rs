@@ -109,8 +109,8 @@ impl AppState {
             DiffClose | DiffDown | DiffUp | DiffPageDown | DiffPageUp | DiffHalfDown
             | DiffHalfUp | DiffFirst | DiffLast | DiffNextHunk | DiffPrevHunk | DiffNextFile
             | DiffPrevFile | DiffTree | DiffSingle | DiffChoose | DiffView | DiffFull
-            | DiffMark | DiffWrap | DiffHelp | QueueUndo | QueueDelete | BusySteer | FindNext
-            | FindPrevious => {}
+            | DiffMark | DiffWrap | DiffHelp | QueueUndo | QueueDelete | BusySteer
+            | QueuedSteer | FindNext | FindPrevious => {}
             NextTab | PreviousTab | UnreadPrevious | UnreadNext => {
                 return self.tab_request(
                     TabAction::Cycle {

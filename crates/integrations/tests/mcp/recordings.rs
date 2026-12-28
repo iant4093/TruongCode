@@ -83,6 +83,16 @@ async fn mcp_recordings_require_a_native_route_and_visible_approved_media() {
             assert!(result.is_err());
             continue;
         }
+        if label == "bad" {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error,ToolError::Other(message) if message=="MCP protocol error: tools/call returned a non-boolean isError flag.")
+            );
+            for marker in ["before", "after", "demo:///clip", "demo.invalid/video"] {
+                assert!(!debug.contains(marker), "{marker}");
+            }
+            continue;
+        }
         let output = result.unwrap();
         assert!(output.documents.is_empty());
         if label != "live" {

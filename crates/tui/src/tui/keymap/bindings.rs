@@ -177,8 +177,8 @@ impl Stroke {
     // Permit plain editing keys only within the editor. They must never
     // switch chats, move focus out of the prompt or become a prefix.
     pub(super) fn accepted_by(self, action: Action) -> bool {
-        if action == Action::BusySteer || self == Self::PLAIN_ENTER {
-            return matches!(action, Action::BusySteer | Action::FindNext)
+        if action.enter_steer() || self == Self::PLAIN_ENTER {
+            return (action.enter_steer() || action == Action::FindNext)
                 && self == Self::PLAIN_ENTER;
         }
         if action.scope() == super::Scope::Find {

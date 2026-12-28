@@ -141,11 +141,11 @@ pub(crate) fn reusable_ids<'a>(
         })
 }
 
-pub(crate) fn resolve(
-    catalog: &ModelCatalog,
-    requested: &str,
-) -> Result<(String, Option<Variant>), SelectionError> {
-    let (model, suffix) = lookup(
+fn catalog_match<'c, 'r>(
+    catalog: &'c ModelCatalog,
+    requested: &'r str,
+) -> Result<(&'c ModelSpec, Option<&'r str>), ConfigError> {
+    lookup(
         requested,
         |id| catalog.model(id),
         |provider, id| {
@@ -154,7 +154,25 @@ pub(crate) fn resolve(
                 .iter()
                 .find(|m| m.provider == provider && m.id == id)
         },
-    )?;
+    )
+}
+
+/// Check the CLI interpretation of a non-literal agent declaration without
+/// enabling that spelling as an override. A literal ID still takes priority.
+pub(super) fn conflicting_reference(catalog: &ModelCatalog, requested: &str) -> bool {
+    catalog_match(catalog, requested).is_ok_and(|(model, _)| {
+        matches!(
+            opencode_integrations::config::resolve_model(catalog, &model.id),
+            Err(ConfigError::AmbiguousModel | ConfigError::AmbiguousProvider)
+        )
+    })
+}
+
+pub(crate) fn resolve(
+    catalog: &ModelCatalog,
+    requested: &str,
+) -> Result<(String, Option<Variant>), SelectionError> {
+    let (model, suffix) = catalog_match(catalog, requested)?;
 
     // Sessions store the model ID alone. Reject a duplicate rather than
     // authenticating against one provider and resuming against another.

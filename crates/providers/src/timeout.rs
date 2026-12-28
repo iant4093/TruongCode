@@ -34,6 +34,23 @@ impl Default for ProviderTimeouts {
 }
 
 impl ProviderTimeouts {
+    // A zero Tokio timeout can still poll its future once. Do not let a
+    // configuration error start a billable request or a socket upgrade.
+    pub(crate) fn validate(self) -> Result<(), ProviderError> {
+        for (stage, limit) in [
+            ("headers", self.headers),
+            ("stream_idle", self.stream_idle),
+            ("error_body", self.error_body),
+        ] {
+            if limit.is_zero() {
+                return Err(ProviderError::Other(format!(
+                    "Provider timeout {stage} must be greater than zero."
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// A slow response may already have been billed. Return the timeout
     /// outside the normal transient transport retry path.
     pub(crate) async fn wait_for_headers<F: Future>(

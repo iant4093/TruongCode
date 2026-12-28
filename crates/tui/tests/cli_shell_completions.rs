@@ -489,6 +489,7 @@ fn static_values_only_include_visible_clap_choices_on_every_shell() {
             "--method=env",
             "--method=profile",
             "--method=browse",
+            "--method=mcp",
             "--sort=relevance",
             "--completions=powershell",
             "--color=always",

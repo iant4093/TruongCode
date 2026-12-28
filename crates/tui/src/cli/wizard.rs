@@ -342,6 +342,17 @@ impl<'a> Wizard<'a> {
 
     fn review(&mut self) {
         let Some(fields) = &self.fields else { return };
+        // Prefilled callback timeouts must be checked even when the editor
+        // was skipped. A zero used to make it as far as the auth command.
+        if let Some((index, error)) = fields
+            .iter()
+            .enumerate()
+            .find_map(|(i, field)| Some((i, field.number_error(field.values.first()?)?)))
+        {
+            self.selected = index;
+            self.error = Some(error.into());
+            return;
+        }
         match form::review(&self.path, fields) {
             Err(message) => {
                 // A prefilled value was parsed leniently to allow corrections.
@@ -386,7 +397,13 @@ impl<'a> Wizard<'a> {
         } else {
             field.selected
         };
-        let value = field.values.get(index).cloned().unwrap_or_default();
+        let value = field
+            .values
+            .get(index)
+            .map(String::as_str)
+            .or_else(|| field.number_default())
+            .unwrap_or_default()
+            .to_owned();
         self.editor = Some(Editor {
             field: self.selected,
             index,
@@ -411,9 +428,26 @@ impl<'a> Wizard<'a> {
                     self.error = Some(form::COUNT_ERROR.into());
                     return;
                 }
+                if edit.value.is_empty() && field.number_default().is_some() {
+                    // Keep the default implicit. The final review and the
+                    // command parser must agree that no override is set.
+                    field.remove();
+                    self.editor = None;
+                    return;
+                }
+                if let Some(error) = field.number_error(&edit.value) {
+                    self.error = Some(error.into());
+                    return;
+                }
                 if edit.value.is_empty() && !field.optional_value() {
-                    self.error =
-                        Some("Enter a value, or press Esc and Delete to clear the field.".into());
+                    self.error = Some(
+                        if field.arg.is_required_set() {
+                            "Required. Enter a value or press Esc to go back."
+                        } else {
+                            "Enter a value, or press Esc and Delete to clear the field."
+                        }
+                        .into(),
+                    );
                     return;
                 }
                 if !(field.choices.is_empty()

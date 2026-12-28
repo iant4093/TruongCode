@@ -28,7 +28,7 @@ use std::io::{self, IsTerminal};
 use std::sync::Arc;
 use std::time::Duration;
 
-use opencode_integrations::config::{load_config, ConfigPaths, McpServerConfig};
+use opencode_integrations::config::{load_config, ConfigPaths, McpLogin, McpServerConfig};
 use opencode_integrations::mcp::{
     revoke_stored_tokens, McpOAuthFlow, McpTransport, OAuthBrowserOpener, OAuthTokenStore,
     StoredServerAuth, MCP_OAUTH_FILE_NAME, REVOCATION_TIMEOUT,
@@ -87,6 +87,7 @@ fn validate_oauth_server(name: &str, server: &McpServerConfig) -> Result<(), Cli
 struct Selection<'a> {
     server: &'a McpServerConfig,
     previous: Option<StoredServerAuth>,
+    group: Option<(&'a str, &'a McpLogin)>,
 }
 
 pub(super) fn selectable(server: &McpServerConfig) -> bool {
@@ -182,6 +183,7 @@ fn pick_server<'a>(
     Ok(Some(Selection {
         server,
         previous: saved.remove(&server.name),
+        group: None,
     }))
 }
 
@@ -236,6 +238,7 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
         Selection {
             server,
             previous: store.read_server(&server.name)?,
+            group: None,
         }
     } else {
         let Some(choice) = pick_server(&config.mcp_servers, &store)? else {
@@ -274,19 +277,96 @@ pub(super) async fn from_picker(
         no_browser: false,
         timeout: 300,
     };
-    authorize(args, paths, store, Selection { server, previous }, true).await
+    authorize(
+        args,
+        paths,
+        store,
+        Selection {
+            server,
+            previous,
+            group: None,
+        },
+        true,
+    )
+    .await
+}
+
+/// Reuse the ordinary MCP sign-in. Answers have already been discarded.
+/// The group is retained solely to invalidate a changed routing decision.
+pub(super) async fn from_group(
+    paths: ConfigPaths,
+    store: OAuthTokenStore,
+    group: (&str, &McpLogin),
+    server: &McpServerConfig,
+    previous: Option<StoredServerAuth>,
+    no_browser: bool,
+) -> Result<i32, CliError> {
+    let interactive = super::auth::interactive();
+    if !interactive && !no_browser {
+        return Err(CliError::Message(
+            "A manual sign-in without a terminal needs --no-browser.".into(),
+        ));
+    }
+    let args = McpAuthArgs {
+        server: Some(server.name.clone()),
+        no_browser,
+        timeout: 300,
+    };
+    authorize(
+        args,
+        paths,
+        store,
+        Selection {
+            server,
+            previous,
+            group: Some(group),
+        },
+        interactive,
+    )
+    .await
 }
 
 async fn authorize(
     args: McpAuthArgs,
     paths: ConfigPaths,
     store: OAuthTokenStore,
-    Selection { server, previous }: Selection<'_>,
+    Selection {
+        server,
+        previous,
+        group,
+    }: Selection<'_>,
     interactive: bool,
 ) -> Result<i32, CliError> {
     let server_url = server.url.clone().unwrap_or_default();
     let name = server.name.as_str();
     let label = display::label(name);
+    let verify = || {
+        if let Some((group_name, reviewed)) = group {
+            if !McpLogin::load(&paths, group_name).is_ok_and(|current| &current == reviewed) {
+                return Err(CliError::Message(
+                    "The MCP login group or registration changed. Review it again.".into(),
+                ));
+            }
+            Ok(())
+        } else {
+            verify_registration(&paths, server)
+        }
+    };
+    if group.is_some() {
+        verify()?;
+        if store.read_server(name)? != previous {
+            return Err(CliError::Message(
+                "The MCP sign-in changed. Review it again.".into(),
+            ));
+        }
+        if interactive
+            && previous.is_none()
+            && !super::confirm::ask(&format!("Sign in to MCP server {label}?"))?
+        {
+            eprintln!("Cancelled.");
+            return Ok(EXIT_SUCCESS);
+        }
+    }
     if previous.is_some() && interactive {
         if !super::confirm::ask(&format!(
             "MCP server `{label}` has a saved sign-in. Re-authenticate?"
@@ -300,7 +380,7 @@ async fn authorize(
         );
     }
     if interactive {
-        verify_registration(&paths, server)?;
+        verify()?;
         if store.read_server(name)? != previous {
             return Err(CliError::Message(
                 "The MCP sign-in changed. Review it again.".into(),
@@ -347,7 +427,7 @@ async fn authorize(
         return Ok(EXIT_CANCELLED);
     };
     let auth = auth?;
-    verify_registration(&paths, server)?;
+    verify()?;
     store.write_server_if_current(name, previous.as_ref(), &auth)?;
     super::write_mutation_receipt(
         io::stdout().lock(),

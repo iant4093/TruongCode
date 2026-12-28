@@ -1285,6 +1285,114 @@ async fn malformed_json_in_stream_maps_to_decode_error() {
 }
 
 #[tokio::test]
+async fn chat_error_without_a_message_never_prints_unrelated_fields_or_retries() {
+    for named in [false, true] {
+        for (error, expected) in [
+            (json!("capacity exhausted"), "capacity exhausted"),
+            (
+                json!({"message":null,"code":429,"detail":"private-field"}),
+                "429",
+            ),
+            (
+                json!({"message":"   ","detail":"private-field"}),
+                "OpenAI Chat stream error",
+            ),
+            (
+                json!({"request":{"prompt":"private-field"}}),
+                "OpenAI Chat stream error",
+            ),
+            (json!(["private-field"]), "OpenAI Chat stream error"),
+            (
+                json!({"code":"rate_limit_exceeded","message":"Back off"}),
+                "rate_limit_exceeded",
+            ),
+            (
+                json!({"message":"remote\u{1b}[2Jmessage\u{202e}","type":"busy"}),
+                "remote",
+            ),
+            (
+                json!({"message":format!("{}test-key","ą".repeat(508))}),
+                "[redacted]",
+            ),
+            (
+                json!({"code":"private-field".repeat(400)}),
+                "OpenAI Chat stream error",
+            ),
+        ] {
+            let frame = json!({"error":error,"debug":"private-field","usage":{"prompt_tokens":11,"completion_tokens":7}});
+            let server = MockServer::start(vec![CassetteTurn {
+                status: 200,
+                headers: HashMap::from([("content-type".into(), "text/event-stream".into())]),
+                sse_frames: vec![
+                    format!(
+                        "{}data: {frame}\n\n",
+                        if named { "event: error\n" } else { "" }
+                    ),
+                    "data: [DONE]\n\n".into(),
+                ],
+            }])
+            .await;
+            let chunks = collect_chunks(&provider(&server.base_url), base_request()).await;
+            let [Ok(StreamChunk::Usage(usage)), Err(ProviderError::Stream { message })] =
+                chunks.as_slice()
+            else {
+                panic!("expected usage followed by just a stream error: {chunks:?}")
+            };
+            assert_eq!((usage.input_tokens, usage.output_tokens), (11, 7));
+            assert!(
+                message.contains(expected),
+                "{named} expected {expected:?}, got {message:?}"
+            );
+            assert!(!message.contains("private-field") && !message.contains("test-"));
+            assert!(!message.contains('\u{202e}') && !message.chars().any(char::is_control));
+            assert!(message.chars().count() < 600);
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn named_chat_errors_use_public_details_without_falling_back_to_json() {
+    for (payload, expected) in [
+        ("service unavailable", "service unavailable"),
+        (
+            r#"{"message":"Try again","input":"private-field"}"#,
+            "Try again",
+        ),
+        (
+            r#"{"error":{"message":"Try later"},"message":"private-field"}"#,
+            "Try later",
+        ),
+        (
+            r#"{"error":{},"message":"private-field"}"#,
+            "OpenAI Chat stream error",
+        ),
+        (
+            r#"{"metadata":"private-field"}"#,
+            "OpenAI Chat stream error",
+        ),
+        (r#"{"message":"private-field""#, "no details"),
+        ("", "no details"),
+    ] {
+        let server = MockServer::start(vec![CassetteTurn {
+            status: 200,
+            headers: HashMap::from([("content-type".into(), "text/event-stream".into())]),
+            sse_frames: vec![
+                format!("event: error\ndata: {payload}\n\n"),
+                "data: [DONE]\n\n".into(),
+            ],
+        }])
+        .await;
+        let chunks = collect_chunks(&provider(&server.base_url), base_request()).await;
+        assert!(
+            matches!(chunks.as_slice(), [Err(ProviderError::Stream{message})] if message.contains(expected)&& !message.contains("private-field")),
+            "{payload:?}: {chunks:?}"
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn sse_error_event_maps_to_stream_error() {
     let turns = vec![CassetteTurn {
         status: 200,

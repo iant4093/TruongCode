@@ -1231,7 +1231,15 @@ fn image_marker_len(chars: &[char]) -> Option<usize> {
 /// phrases and image markers. MCP historically skips a dangling opener.
 /// Custom templates retain it as literal text, like OpenCode.
 pub fn parse_command_arguments(input: &str) -> Vec<String> {
-    parse_arguments(input, ArgumentUse::Prompt)
+    parse_arguments(input, ArgumentUse::Prompt).values
+}
+
+/// Parse positional values for a reviewed MCP request. Return None if a
+/// leading quote does not form one whole argument. Interior apostrophes
+/// in ordinary words and paths are literal, just as in the draft parser.
+pub fn parse_reviewed_prompt_arguments(input: &str) -> Option<Vec<String>> {
+    let parsed = parse_arguments(input, ArgumentUse::Prompt);
+    (!parsed.malformed_quote).then_some(parsed.values)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1240,9 +1248,15 @@ enum ArgumentUse {
     Template,
 }
 
-fn parse_arguments(input: &str, usage: ArgumentUse) -> Vec<String> {
+struct ParsedArguments {
+    values: Vec<String>,
+    malformed_quote: bool,
+}
+
+fn parse_arguments(input: &str, usage: ArgumentUse) -> ParsedArguments {
     let chars: Vec<_> = input.chars().collect();
     let mut tokens = Vec::new();
+    let mut malformed_quote = false;
     let mut index = 0;
     while index < chars.len() {
         let ch = chars[index];
@@ -1270,6 +1284,10 @@ fn parse_arguments(input: &str, usage: ArgumentUse) -> Vec<String> {
                 }
             }
         }
+        // A complete quoted argument already advanced past this point.
+        // Preserve the legacy fallback for drafts and custom templates,
+        // but let a reviewed request reject the entire ambiguous input.
+        malformed_quote |= quote;
         let start = index;
         while index < chars.len() && !command_whitespace(chars[index]) {
             index += 1;
@@ -1287,7 +1305,10 @@ fn parse_arguments(input: &str, usage: ArgumentUse) -> Vec<String> {
         };
         tokens.push(split.iter().collect());
     }
-    tokens
+    ParsedArguments {
+        values: tokens,
+        malformed_quote,
+    }
 }
 
 /// Read a positive, one-based position immediately following a dollar sign.
@@ -1321,7 +1342,7 @@ pub fn expand_command_template(template: &str, args_text: &str) -> String {
         .filter_map(|part| positional_placeholder(part).map(|(number, _)| number))
         .max();
     let positional = if highest.is_some() {
-        parse_arguments(args, ArgumentUse::Template)
+        parse_arguments(args, ArgumentUse::Template).values
     } else {
         Vec::new()
     };
@@ -2604,6 +2625,58 @@ mod tests {
         assert_eq!(
             parse_command_arguments("don't \"Ada's book\" user's"),
             ["don't", "Ada's book", "user's"]
+        );
+    }
+
+    #[test]
+    fn mcp_reviewed_words_use_the_same_token_boundaries_as_draft_values() {
+        for (raw, expected) in [
+            ("", vec![]),
+            (
+                "don't user's src/O'Neill.rs",
+                vec!["don't", "user's", "src/O'Neill.rs"],
+            ),
+            (r#"C:\Ada's\a.rs"#, vec![r#"C:\Ada's\a.rs"#]),
+            (
+                r#""Ada's report.md" 'say "hello"' [Image 1]"#,
+                vec!["Ada's report.md", r#"say "hello""#, "[Image 1]"],
+            ),
+            (r#"'' "" [image  21]"#, vec!["", "", "[image  21]"]),
+            ("文\u{a0}'東京 駅'\u{feff}\"\"", vec!["文", "東京 駅", ""]),
+            (r#"x'y'z a"b c"d"#, vec!["x'y'z", "a\"b", "c\"d"]),
+        ] {
+            let reviewed = parse_reviewed_prompt_arguments(raw).unwrap();
+            assert_eq!(reviewed, expected, "{raw}");
+            assert_eq!(reviewed, parse_command_arguments(raw), "{raw}");
+        }
+        for malformed in [
+            "'",
+            "don't 'unfinished",
+            "src/O'Neill.rs '",
+            "don't 'incomplete value",
+            r#"odd"word "unfinished"#,
+            r#""incomplete"tail"#,
+            "'x'y",
+            "'one''two'",
+            "[Image 1]'oops",
+            "start\u{feff}'",
+            r#""closed" '' "forgotten"#,
+        ] {
+            assert_eq!(
+                parse_reviewed_prompt_arguments(malformed),
+                None,
+                "{malformed}"
+            );
+        }
+        // Requests require review. The same unfinished text remains
+        // editable in drafts and literal in custom command expansion.
+        assert_eq!(
+            parse_command_arguments("don't 'unfinished"),
+            ["don't", "unfinished"]
+        );
+        assert_eq!(
+            expand_command_template("$1|$2", "don't 'unfinished"),
+            "don't|'unfinished"
         );
     }
 

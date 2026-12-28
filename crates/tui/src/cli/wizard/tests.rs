@@ -988,3 +988,85 @@ fn wizard_choice_window_tracks_both_edges_and_never_saves_hidden_or_unpainted_ro
         Cli::try_parse_from(["tc", "debug", "paths", "config"]).unwrap()
     );
 }
+
+#[test]
+fn wizard_validates_prefilled_numbers_and_restores_only_public_fixed_defaults() {
+    let root = root();
+    for (command, label, initial, default, invalid) in [
+        (&["stats"][..], "--limit", "42", "10", "65536"),
+        (
+            &["mcp", "auth", "example"][..],
+            "--timeout",
+            "120",
+            "300",
+            "0",
+        ),
+    ] {
+        let start = [command, &[label, initial]].concat();
+        let mut wizard = Wizard::new(&root, &words(&start)).unwrap();
+        let select = |w: &mut Wizard<'_>| {
+            w.selected = w
+                .fields
+                .as_ref()
+                .unwrap()
+                .iter()
+                .position(|f| f.label == label)
+                .unwrap();
+            key(w, KeyCode::Enter);
+        };
+        select(&mut wizard);
+        assert_eq!(wizard.editor.as_ref().unwrap().value, initial);
+        type_text(&mut wizard, "x");
+        key(&mut wizard, KeyCode::Enter);
+        assert!(wizard
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("Expected a number"));
+        assert_eq!(wizard.editor.as_ref().unwrap().value, format!("{initial}x"));
+        key(&mut wizard, KeyCode::Backspace);
+        assert!(wizard.error.is_none());
+        key(&mut wizard, KeyCode::Esc);
+        select(&mut wizard);
+        assert_eq!(wizard.editor.as_ref().unwrap().value, initial);
+        wizard.handle(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        )));
+        key(&mut wizard, KeyCode::Enter);
+        assert!(wizard.editor.is_none() && wizard.error.is_none());
+        assert!(wizard.fields.as_ref().unwrap()[wizard.selected]
+            .values
+            .is_empty());
+        select(&mut wizard);
+        assert_eq!(wizard.editor.as_ref().unwrap().value, default);
+        key(&mut wizard, KeyCode::Esc);
+        let expected =
+            Cli::try_parse_from(std::iter::once("tc").chain(command.iter().copied())).unwrap();
+        assert_eq!(confirm(&mut wizard), expected);
+        let mut wizard =
+            Wizard::new(&root, &words(&[command, &[label, invalid]].concat())).unwrap();
+        key(&mut wizard, KeyCode::F(10));
+        assert!(wizard.approved.is_none());
+        assert!(wizard
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("Expected a number"));
+        assert_eq!(
+            wizard.fields.as_ref().unwrap()[wizard.selected].label,
+            label
+        );
+        key(&mut wizard, KeyCode::Enter);
+        assert_eq!(wizard.editor.as_ref().unwrap().value, invalid);
+    }
+    for cmd in [&["sessions"][..], &["session", "list"][..]] {
+        let wizard = Wizard::new(&root, &words(cmd)).unwrap();
+        assert!(wizard
+            .fields
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|f| f.number_default().is_none()));
+    }
+}

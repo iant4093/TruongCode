@@ -1665,3 +1665,41 @@ fn function_key_toggles_leave_queue_stash_restore_and_other_modifiers_protected(
     let defaults = Keymap::default();
     assert!(defaults.queue_on_f8() && defaults.stash_on_f9());
 }
+
+#[test]
+fn empty_enter_review_needs_fresh_opt_in_even_with_typed_steering_enabled() {
+    use super::editor::{Decision, Editor, Page};
+    let state = state(r#"{"prompt.steer.busy":"enter"}"#);
+    let mut editor = Editor::new(&state.keymap, state.view, state.session_id);
+    for ch in "prompt.steer.queued".chars() {
+        editor.input(KeyEvent::from(KeyCode::Char(ch)), true);
+    }
+    let enter = KeyEvent::from(KeyCode::Enter);
+    let yes = KeyEvent::new(KeyCode::Char('y'), CTRL);
+    editor.input(enter, true);
+    assert!(matches!(editor.page(), Page::Record { busy: true, .. }));
+    editor.input(enter, true);
+    let Page::Review {
+        lines,
+        opt_in: true,
+        ..
+    } = editor.page()
+    else {
+        panic!("expected opt-in")
+    };
+    let body = lines.join(" ");
+    for s in [
+        "empty draft",
+        "Enter steers queued",
+        "full text",
+        "model costs",
+    ] {
+        assert!(body.contains(s), "{body}");
+    }
+    let mut repeat = yes;
+    repeat.kind = KeyEventKind::Repeat;
+    for (key, painted) in [(enter, true), (yes, false), (repeat, true)] {
+        assert!(matches!(editor.input(key, painted), Decision::Stay));
+    }
+    assert!(matches!(editor.input(yes, true), Decision::Save));
+}

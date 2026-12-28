@@ -27,6 +27,9 @@ use tokio::task::JoinHandle;
 
 use opencode_tui::runtime::canonicalize_workspace;
 
+#[path = "cli_oauth/mcp_login.rs"]
+mod mcp_login;
+
 const SERVER_NAME: &str = "protected";
 const MCP_PATH: &str = "/mcp";
 

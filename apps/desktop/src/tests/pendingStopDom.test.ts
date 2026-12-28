@@ -5,9 +5,12 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, SendPromptResult, WorkspaceSnapshot } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
-import { loadQueueStore, queueForSession } from '../lib/followups';
+import { enqueuePrompt, loadQueueStore, queueForSession, saveQueueStore } from '../lib/followups';
 import { PendingStop } from '../lib/pendingStop';
-import { session, snapshot, SESSION_ID_2 } from './fixtures';
+import { beginOptimisticTurn, initialState } from '../lib/workbench';
+import {
+  assistantMessage, MESSAGE_ID, MESSAGE_ID_2, session, snapshot, SESSION_ID_2, textPart, userMessage,
+} from './fixtures';
 
 const host = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -210,6 +213,123 @@ it('restores a rejected optimistic first prompt without targeting another sessio
   expect(calls('cancel_turn')).toHaveLength(0);
 });
 
+const foreground = 'Run this again';
+const prefix = [userMessage(MESSAGE_ID, foreground), assistantMessage(MESSAGE_ID_2, [textPart('Older response')])];
+const previous = () => snapshot({ sessions: [existing, own], messages: prefix, steer_turn_id: null });
+const prompts = () => Array.from(container.querySelectorAll('.turn-bubble-text'), row => row.textContent);
+const finishHidden = () => emit({ type: 'turn_finished', session_id: own.id, reason: 'completed', steps: 1 });
+const beginForeground = async () => {
+  displayed = { ...previous(), running_session_ids: [own.id], running_session_id: own.id };
+  await act(async () => root.render(createElement(App)));
+  await edit(foreground);
+  await key('Enter');
+  expect(prompts()).toEqual([foreground, foreground]);
+  displayed = previous();
+};
+const admitForeground = () => act(async () => accept({ session_id: existing.id, turn_id: run }));
+
+it.each(['pending', 'idle', 'busy'])('keeps two same-text prompts during a %s background refresh and adopts the real row once', async when => {
+  await beginForeground();
+  if (when !== 'pending') await admitForeground();
+  if (when === 'busy') displayed = {
+    ...displayed, busy: true, running_session_id: existing.id, running_session_ids: [existing.id], steer_turn_id: run,
+  };
+  await finishHidden();
+  expect(calls('bootstrap')).toHaveLength(2);
+  expect(prompts()).toEqual([foreground, foreground]);
+  expect(button('Stop').disabled).toBe(false);
+  if (when === 'pending') await admitForeground();
+  const message = 'aaaa3333-1111-4111-a111-111111111111';
+  await emit({ type: 'text_delta', session_id: existing.id, message_id: message, delta: 'New response' });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 90)); });
+  expect(container.textContent).toContain('New response');
+  expect(prompts()).toEqual([foreground, foreground]);
+  displayed = {
+    ...previous(), messages: [
+      ...prefix, userMessage('aaaa4444-1111-4111-a111-111111111111', foreground),
+      assistantMessage(message, [textPart('New response')]),
+    ],
+  };
+  await emit({ type: 'turn_finished', session_id: existing.id, reason: 'completed', steps: 1 });
+  expect(button('Stop')).toBeNull();
+  expect(prompts()).toEqual([foreground, foreground]);
+  expect(container.textContent?.match(/New response/g)).toHaveLength(1);
+  expect(calls('send_prompt')).toHaveLength(1);
+});
+
+it.each(['decline', 'stop'])('retains the exact pending %s across a hidden completion', async action => {
+  await beginForeground();
+  if (action === 'stop') await key('Escape');
+  await finishHidden();
+  expect(prompts()).toEqual([foreground, foreground]);
+  expect(calls('cancel_turn')).toHaveLength(0);
+  if (action === 'stop') {
+    expect(button('Stopping…').disabled).toBe(true);
+    await admitForeground();
+    expect(calls('cancel_turn')).toEqual([['cancel_turn', { sessionId: existing.id, expectedTurn: run }]]);
+  } else {
+    await act(async () => reject('Refused'));
+    expect(prompts()).toEqual([foreground]);
+    expect(input().value).toBe(foreground);
+    expect(button('Stop')).toBeNull();
+  }
+  expect(calls('send_prompt')).toHaveLength(1);
+});
+
+it.each(['accepted', 'refused', 'completed'])('ignores a stale hidden refresh after the displayed send was %s', async when => {
+  await beginForeground();
+  let release!: (result: WorkspaceSnapshot) => void;
+  const original = host.invoke.getMockImplementation()!;
+  host.invoke.mockImplementation(async (...args) => {
+    if (args[0] === 'bootstrap' && !release) return new Promise(resolve => { release = resolve; });
+    return original(...args);
+  });
+  await finishHidden();
+  expect(calls('bootstrap')).toHaveLength(2);
+  if (when === 'refused') await act(async () => reject('Refused'));
+  else await admitForeground();
+  if (when === 'completed') {
+    displayed = {
+      ...previous(), messages: [
+        ...prefix, userMessage('saved', foreground), assistantMessage('reply', [textPart('Confirmed response')]),
+      ],
+    };
+    await emit({ type: 'turn_finished', session_id: existing.id, reason: 'completed', steps: 1 });
+  }
+  await act(async () => release(previous()));
+  expect(prompts()).toEqual(when === 'refused' ? [foreground] : [foreground, foreground]);
+  if (when === 'refused') {
+    // A refresh was in flight at refusal. The existing recovery card
+    // requires explicit restoration after that interruption.
+    expect(input().value).toBe('');
+    const restore = container.querySelector<HTMLButtonElement>('.composer-recovery .button')!;
+    expect(restore.disabled).toBe(false);
+    await act(async () => restore.click());
+    expect(container.querySelector('.composer-recovery')).toBeNull();
+  }
+  expect(input().value).toBe(when === 'refused' ? foreground : '');
+  if (when === 'accepted') expect(button('Stop').disabled).toBe(false);
+  else expect(button('Stop')).toBeNull();
+  if (when === 'completed') expect(container.textContent).toContain('Confirmed response');
+  expect(calls('send_prompt')).toHaveLength(1);
+});
+
+it.each(['rewritten', 'different message', 'changed response', 'recreated', 'worker'])(
+  'never overlays a pending request on %s history', async cause => {
+    await beginForeground();
+    if (cause === 'rewritten') displayed.messages = [userMessage(MESSAGE_ID, 'Replaced'), prefix[1]];
+    if (cause === 'different message') displayed.messages = [userMessage(run, foreground), prefix[1]];
+    if (cause === 'changed response') displayed.messages = [prefix[0], assistantMessage(MESSAGE_ID_2, [textPart('Changed')])];
+    if (cause === 'recreated') displayed.session = session({ created_at: existing.created_at + 1 });
+    if (cause === 'worker') displayed.session = session({ parent_id: own.id });
+    await finishHidden();
+    expect(prompts()).toHaveLength(1);
+    await admitForeground();
+    expect(prompts()).toHaveLength(1);
+    expect(calls('cancel_turn')).toHaveLength(0);
+  },
+);
+
 it.each([
   { ...receipt, turn_id: undefined }, { ...receipt, created_workspace: '/elsewhere' },
   { ...receipt, session_id: existing.id }, { ...receipt, created_session_at: -1 },
@@ -221,15 +341,133 @@ it.each([
   expect(button('Stopping…')).toBeNull();
 });
 
-it('releases an expired Stop and does not replay it across a delayed acceptance', async () => {
-  await start();
+it.each([
+  { first: true, wait: 15_001 }, { first: false, wait: 15_001 },
+  { first: true, wait: 61_000 }, { first: false, wait: 61_000 },
+  { first: true, wait: 'suspended' }, { first: false, wait: 'suspended' },
+])('holds only the same pending send through $wait ms, first=$first', async ({ first, wait }) => {
+  await start(first);
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   await key('g', true);
   expect(button('Stopping…').disabled).toBe(true);
-  await act(async () => vi.advanceTimersByTime(15_001));
+  if (typeof wait === 'number') await act(async () => { vi.advanceTimersByTime(wait); });
+  else vi.setSystemTime(Date.now() + 61_000);
+  expect(calls('cancel_turn')).toEqual([]);
+  expect(button('Stopping…').disabled).toBe(true);
+  await key('Escape');
+  const result = first ? receipt : { session_id: existing.id, turn_id: run };
+  await act(async () => accept(result));
+  expect(calls('cancel_turn')).toEqual([['cancel_turn', { sessionId: result.session_id, expectedTurn: run }]]);
+  expect(calls('send_prompt')).toHaveLength(1);
+  expect(calls('stop_session_turn')).toEqual([]);
+});
+
+it.each([0, 15_001])('releases a retired Stop without replaying it across a delayed acceptance at %i ms', async delay => {
+  await beginForeground();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  await key('g', true);
+  expect(button('Stopping…').disabled).toBe(true);
+  displayed = {
+    ...previous(), busy: true, running_session_id: existing.id, running_session_ids: [existing.id],
+    session: { ...existing, created_at: existing.created_at + 1 },
+    steer_turn_id: '11111111-2222-4333-8444-555555555555',
+  };
+  await finishHidden();
+  await act(async () => { vi.advanceTimersByTime(delay); });
   expect(button('Stop').disabled).toBe(false);
+  await admitForeground();
+  expect(calls('cancel_turn')).toEqual([]);
+});
+
+it('retains a displayed queued Stop across multiple checks without interrupting or delivering the tail', async () => {
+  displayed = snapshot();
+  const target = {
+    kind: 'chat' as const, workspace: displayed.workspace_path, sessionId: existing.id, createdAt: existing.created_at,
+  };
+  const head = enqueuePrompt(loadQueueStore(), existing.id, 'Read this file', { target }).store;
+  saveQueueStore(enqueuePrompt(head, existing.id, 'Later', { target }).store);
+  await act(async () => root.render(createElement(App)));
+  await act(async () => button('Send next queued prompt').click());
+  expect(calls('send_prompt')).toHaveLength(1);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  await act(async () => button('Stop').click());
+  await act(async () => { vi.advanceTimersByTime(30_001); });
+  expect(button('Stopping…').disabled).toBe(true);
+  expect(calls('cancel_turn')).toEqual([]);
+  await admitForeground();
+  expect(calls('cancel_turn')).toEqual([['cancel_turn', { sessionId: existing.id, expectedTurn: run }]]);
+  await emit({ type: 'turn_finished', session_id: existing.id, reason: 'completed', steps: 1 });
+  await act(async () => { vi.advanceTimersByTime(5_001); });
+  expect(queueForSession(loadQueueStore(), existing.id).map(row => row.text)).toEqual(['Later']);
+  expect(calls('send_prompt')).toHaveLength(1);
+});
+
+it('does not revive a hold if its live invocation disappears at a check', () => {
+  vi.useFakeTimers();
+  const ticket = new PendingStop({ workspacePath: '/demo', activeSessionId: own.id, streamingTurnId: 'local' });
+  const expired = vi.fn();
+  const active = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false).mockReturnValue(true);
+  ticket.hold(expired, active);
+  vi.advanceTimersByTime(15_001);
+  expect(expired).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(15_001);
+  expect(expired).toHaveBeenCalledOnce();
+  expect(active.mock.calls).toEqual([[own.id], [own.id]]);
+  expect(ticket.consume(own.id)).toBe(false);
+});
+
+it('does not mistake a repeated prompt or a reused ticket number for the same request', () => {
+  const board = { ...initialState(), activeSession: existing, activeSessionId: existing.id };
+  const original = beginOptimisticTurn(board, 'Again', 1);
+  const another = beginOptimisticTurn(board, 'Again', 1);
+  const ticket = new PendingStop(original);
+  expect(another.streamingTurnId).toEqual(original.streamingTurnId);
+  expect(ticket.visible({ ...original, turns: [...original.turns] })).toBe(true);
+  expect(ticket.visible(another)).toBe(false);
+  expect(ticket.visible({ ...original, activeSession: { ...existing, created_at: existing.created_at + 1 } })).toBe(false);
+});
+
+it.each([
+  { turn_id: run, created_workspace: '/another' }, { turn_id: run, created_session_at: existing.created_at + 1 },
+  { turn_id: '00000000-0000-0000-0000-000000000000' }, { turn_id: 'bad' },
+])('never interrupts a saved chat using a conflicting or malformed late receipt %#', async result => {
+  await start(false);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  await key('Escape');
+  await act(async () => { vi.advanceTimersByTime(15_001); });
+  await act(async () => accept({ session_id: existing.id, ...result }));
+  expect(calls('cancel_turn')).toEqual([]);
+  expect(button('Stop').disabled).toBe(false);
+});
+
+it('discards the hold when a first send has already finished by the time its receipt is confirmed', async () => {
+  await start();
+  await key('Escape');
+  await emit({ type: 'turn_finished', session_id: own.id, reason: 'completed', steps: 1 });
   await act(async () => accept(receipt));
   expect(calls('cancel_turn')).toEqual([]);
+});
+
+it('drops an unmounted hold before a suspended WebView resumes', async () => {
+  await start();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  await key('Escape');
+  await act(async () => root.render(null));
+  vi.setSystemTime(Date.now() + 61_000);
+  await act(async () => accept(receipt));
+  expect(calls('cancel_turn')).toEqual([]);
+});
+
+it('releases an unverified hold once when its original deadline expires', () => {
+  vi.useFakeTimers();
+  const ticket = new PendingStop({ workspacePath: '/demo', activeSessionId: null, streamingTurnId: 'local' });
+  const expired = vi.fn();
+  ticket.hold(expired);
+  vi.advanceTimersByTime(15_001);
+  expect(expired).toHaveBeenCalledOnce();
+  expect(ticket.consume()).toBe(false);
+  vi.advanceTimersByTime(15_001);
+  expect(expired).toHaveBeenCalledOnce();
 });
 
 it('does not expose a failed cancel payload or lock out a fresh Stop', async () => {

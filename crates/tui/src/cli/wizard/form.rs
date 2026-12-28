@@ -41,6 +41,37 @@ pub(super) struct Field<'a> {
 }
 
 impl Field<'_> {
+    // Only the two public, single-value numeric options with explicit
+    // clap defaults. --limit on a session search has no fixed default.
+    pub fn number_default(&self) -> Option<&str> {
+        if self.sensitive
+            || self.repeatable()
+            || self.optional_value()
+            || !matches!(self.arg.get_long(), Some("limit" | "timeout"))
+        {
+            return None;
+        }
+        let [default] = self.arg.get_default_values() else {
+            return None;
+        };
+        default
+            .to_str()
+            .filter(|s| s.parse::<u64>().is_ok_and(|n| n > 0))
+    }
+
+    pub fn number_error(&self, value: &str) -> Option<&'static str> {
+        self.number_default()?;
+        match self.arg.get_long()? {
+            "limit" if !value.parse::<u16>().is_ok_and(|n| n > 0) => {
+                Some("Expected a number from 1 to 65535.")
+            }
+            "timeout" if !value.parse::<u64>().is_ok_and(|n| n > 0) => {
+                Some("Expected a number of seconds greater than zero.")
+            }
+            _ => None,
+        }
+    }
+
     pub fn max_count(&self) -> bool {
         self.arg.get_long() == Some("max-count")
     }
@@ -252,6 +283,9 @@ pub(super) fn review(path: &[&Command], fields: &[Field<'_>]) -> Result<Cli, Str
     }
     if let Some(super::super::Command::Stats(stats)) = &parsed.command {
         stats.validate_scope()?;
+    }
+    if let Some(login) = parsed.command.as_ref().and_then(|cmd| cmd.login_args()) {
+        login.validate_browser()?;
     }
     Ok(parsed)
 }

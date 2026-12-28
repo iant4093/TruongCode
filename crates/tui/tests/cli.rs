@@ -3314,6 +3314,76 @@ async fn run_provider_error_exits_1_with_pure_event_stream() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_respects_global_provider_timeouts_once_on_both_adapters() {
+    for (stage, frames, openai) in [
+        ("headers_ms", 0, true),
+        ("headers_ms", 0, false),
+        ("stream_idle_ms", 1, false),
+    ] {
+        let env = TestEnv::new();
+        env.write_project_config("ask");
+        for (path, limit) in [
+            (env.global_config_path(), 500),
+            (env.config_path.clone(), 60000),
+        ] {
+            let original = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(
+                path,
+                format!("{original}\n[provider_timeouts]\n{stage}={limit}\n"),
+            )
+            .unwrap();
+        }
+        let (arrived, mut ready) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let server = MockCassetteServer::start_with_frame_gates(
+            one_turn_cassette(&env),
+            vec![Some((frames, (arrived, gate)))],
+        )
+        .await;
+        env.write_models(server.base_url());
+        let mut cmd = env.command(&["run", "hello", "--yes", "--json"]);
+        if openai {
+            let models = std::fs::read_to_string(&env.models_path).unwrap();
+            std::fs::write(
+                &env.models_path,
+                models.replace("provider = \"anthropic\"", "provider = \"openai\""),
+            )
+            .unwrap();
+            cmd.env("OPENAI_API_KEY", TEST_API_KEY);
+        } else {
+            cmd.env("ANTHROPIC_API_KEY", TEST_API_KEY);
+        }
+        let output = tokio::time::timeout(Duration::from_secs(15), run_child(cmd, stage, None))
+            .await
+            .unwrap();
+        assert_exit(&output, 1, stage);
+        assert_eq!(ready.try_recv(), Ok(()));
+        assert_eq!(server.request_count(), 1);
+        let events = parse_events(&stdout_of(&output));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error { fatal: true, .. })),
+            "{events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::TurnFinished {
+                reason: TurnStopReason::Error,
+                ..
+            })
+        ));
+        let text = format!("{} {}", stdout_of(&output), stderr_of(&output));
+        assert!(
+            text.contains("Timed out waiting for") && !text.contains(TEST_API_KEY),
+            "{stage}: {text}"
+        );
+        drop(release);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_warns_about_failed_mcp_server_and_still_completes() {
     use std::io::Write as _;
 

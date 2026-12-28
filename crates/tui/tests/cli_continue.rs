@@ -36,6 +36,8 @@ mod interrupt_ownership;
 mod interrupted;
 #[path = "cli_continue/mcp_input.rs"]
 mod mcp_input;
+#[path = "cli_continue/opencode_metadata.rs"]
+mod opencode_metadata;
 #[path = "cli_continue/plan_agent.rs"]
 mod plan_agent;
 #[path = "cli_continue/pressure.rs"]
@@ -4376,6 +4378,527 @@ async fn run_stdin_refuses_invalid_bytes_before_any_session_or_provider_setup() 
         assert!(!env.state_home.join("opencode-rs").exists());
     }
     assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_launch_rejects_conflicting_declarations_before_setup_history_and_provider_work() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "unused", "unused")).await;
+    env.write_models(server.base_url());
+    let catalog = std::fs::read_to_string(&env.models_path).unwrap();
+    let duplicate = format!("\n[[models]]\nid='{CHEAP_MODEL}'\nprovider='openai'\ncontext_window=4096\nmax_output=512\n");
+    let conflicting_provider = format!("{catalog}\n[[providers]]\nid='openai'\nkind='openai_compat'\nbase_url='{}'\napi_key_env='PRIVATE_PROVIDER_ENV'\n[[models]]\nid='secondary'\nprovider='openai'\ncontext_window=4096\nmax_output=512\n", server.base_url());
+    #[cfg(unix)]
+    let marker = install_startup_marker(&env);
+    let agent = |id: &str| {
+        env.write_project_agent(
+            "coach",
+            &format!("---\nmode: primary\nmodel: {id}\n---\nPRIVATE COACH BODY\n"),
+        );
+    };
+    agent(CHEAP_MODEL);
+    std::fs::write(&env.models_path, format!("{catalog}{duplicate}")).unwrap();
+    let fresh = env
+        .run_cli(
+            &["run", "PRIVATE_DRAFT", "--agent", "coach", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&fresh, 1, "conflicting primary on new chat");
+    assert!(fresh.stdout.is_empty());
+    assert!(stderr_of(&fresh).contains("Duplicate model or provider IDs"));
+    assert!(!env.db_path().exists());
+    assert!(std::fs::read_dir(&env.state_home).unwrap().next().is_none());
+    #[cfg(unix)]
+    assert!(!marker.exists());
+    let db = env.repository();
+    let source = db
+        .create_session_with_settings(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("Existing"),
+            Some("coach"),
+            None,
+        )
+        .unwrap();
+    let id = source.id.to_string();
+    let before = db.list_sessions().unwrap();
+    for (declared, data) in [
+        (CHEAP_MODEL, format!("{duplicate}{catalog}")),
+        ("anthropic/test-cheap", format!("{catalog}{duplicate}")),
+        (
+            "anthropic/test-cheap#default",
+            format!("{duplicate}{catalog}"),
+        ),
+        ("secondary", conflicting_provider),
+    ] {
+        agent(declared);
+        std::fs::write(&env.models_path, data).unwrap();
+        for flags in [
+            &["--continue", "--mode", "plan", "--json"][..],
+            &["--session", &id, "--fork", "--format", "opencode"],
+            &["--session", &id, "--agent", "coach", "--model", TEST_MODEL],
+        ] {
+            let args = [&["run", "PRIVATE_DRAFT"][..], flags].concat();
+            let output = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+            assert_exit(&output, 1, "conflicting primary continuation");
+            if flags.contains(&"opencode") {
+                let event: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(event["type"], "error");
+                assert_eq!(event["sessionID"], "");
+                assert!(event["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("primary agent"));
+            } else {
+                assert!(output.stdout.is_empty());
+                assert!(
+                    stderr_of(&output).contains("Duplicate model or provider IDs"),
+                    "{declared}: {}",
+                    stderr_of(&output)
+                );
+            }
+            for private in [
+                "PRIVATE_DRAFT",
+                "PRIVATE COACH BODY",
+                "PRIVATE_PROVIDER_ENV",
+                TEST_API_KEY,
+            ] {
+                assert!(
+                    !stdout_of(&output).contains(private) && !stderr_of(&output).contains(private)
+                );
+            }
+            assert_eq!(db.list_sessions().unwrap(), before);
+            assert_eq!(
+                db.get_session_agent(source.id).unwrap().as_deref(),
+                Some("coach")
+            );
+            assert!(db.load_messages(source.id).unwrap().is_empty());
+            #[cfg(unix)]
+            assert!(!marker.exists());
+        }
+    }
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_launch_rechecks_the_declared_provider_when_the_catalog_changes_during_setup() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "unused", "unused")).await;
+    env.write_models(server.base_url());
+    env.write_project_agent(
+        "coach",
+        "---\nmode: primary\nmodel: test-cheap\n---\nPRIVATE COACH BODY\n",
+    );
+    let db = env.repository();
+    let source = db
+        .create_session_with_settings(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("Existing"),
+            Some("coach"),
+            None,
+        )
+        .unwrap();
+    let before = db.list_sessions().unwrap();
+    let changed = env.root.path().join("replacement.toml");
+    let catalog = std::fs::read_to_string(&env.models_path).unwrap();
+    std::fs::write(&changed, format!("{catalog}\n[[models]]\nid='{CHEAP_MODEL}'\nprovider='openai'\ncontext_window=4096\nmax_output=512\n")).unwrap();
+    let global = env.config_home.join("opencode-rs/config.toml");
+    std::fs::write(
+        global,
+        format!(
+            r#"[mcp.servers.catalog]
+transport = "stdio"
+command = "/bin/sh"
+args = ["-c", '/bin/cp "$1" "$2"', "probe", {}, {}]
+"#,
+            serde_json::to_string(&changed).unwrap(),
+            serde_json::to_string(&env.models_path).unwrap()
+        ),
+    )
+    .unwrap();
+    let output = env
+        .run_cli(
+            &["run", "PRIVATE_DRAFT", "--continue", "--fork", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_eq!(
+        std::fs::read(&env.models_path).unwrap(),
+        std::fs::read(changed).unwrap()
+    );
+    assert_exit(&output, 1, "declaration changed during setup");
+    assert!(output.stdout.is_empty());
+    assert!(stderr_of(&output).contains("Duplicate model or provider IDs"));
+    assert_eq!(db.list_sessions().unwrap(), before);
+    assert_eq!(
+        db.get_session_agent(source.id).unwrap().as_deref(),
+        Some("coach")
+    );
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_launch_rejects_a_different_valid_saved_primary_after_setup() {
+    let env = TestEnv::new();
+    let server = MockCassetteServer::start(one_text_cassette(&env, "unreviewed", "unused")).await;
+    configure_run_routes(&env, server.base_url());
+    let db = env.repository();
+    let source = db
+        .create_session_with_settings(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("Source"),
+            Some("coach"),
+            None,
+        )
+        .unwrap();
+    let started = env.root.path().join("started");
+    let release = env.root.path().join("release");
+    let script = r#"printf ready > "$1"
+i=0
+while [ ! -f "$2" ] && [ "$i" -lt 200 ]; do
+  /bin/sleep 0.05
+  i=$((i + 1))
+done"#;
+    let args = serde_json::to_string(&("-c", script, "gate", &started, &release)).unwrap();
+    std::fs::write(
+        env.config_home.join("opencode-rs/config.toml"),
+        format!("[mcp.servers.gate]\ntransport='stdio'\ncommand='/bin/sh'\nargs={args}\n"),
+    )
+    .unwrap();
+    let run = env.run_cli(
+        &[
+            "run",
+            "PRIVATE_DRAFT",
+            "--continue",
+            "--mode",
+            "plan",
+            "--json",
+        ],
+        Some(TEST_API_KEY),
+        None,
+    );
+    let replace = async {
+        tokio::time::timeout(Duration::from_secs(7), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        db.set_session_agent(source.id, Some("mentor")).unwrap();
+        std::fs::write(&release, b"done").unwrap();
+    };
+    let (output, ()) = tokio::join!(run, replace);
+    assert_exit(&output, 1, "different saved primary");
+    assert!(stderr_of(&output).contains("saved agent changed during startup"));
+    assert!(!stderr_of(&output).contains("PRIVATE_DRAFT"));
+    assert!(output.stdout.is_empty());
+    assert_eq!(db.get_session(source.id).unwrap().unwrap(), source);
+    assert_eq!(
+        db.get_session_agent(source.id).unwrap().as_deref(),
+        Some("mentor")
+    );
+    assert!(db.load_messages(source.id).unwrap().is_empty());
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_launch_keeps_literal_gateway_ids_ahead_of_an_ambiguous_qualified_name() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let frame = json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"gateway reply"},"finish_reason":"stop"}]});
+    let turn = json!({"status":200,"sse_frames":[format!("data: {frame}\n\n"),"data: [DONE]\n\n"]});
+    let server =
+        MockCassetteServer::start(write_cassette(&env, "literal", &[turn.to_string()])).await;
+    env.write_models(server.base_url());
+    let catalog = std::fs::read_to_string(&env.models_path).unwrap().replace(
+        "api_key_env = \"OPENAI_API_KEY\"",
+        "api_key_env = \"OPENAI_API_KEY\"\nmodel_aliases = {\"openai/test-cheap\" = \"test-cheap\"}",
+    );
+    std::fs::write(&env.models_path, format!("{catalog}\n[[models]]\nid='test-cheap'\nprovider='openai'\ncontext_window=4096\nmax_output=512\n[[models]]\nid='openai/test-cheap'\nprovider='openai'\ncontext_window=4096\nmax_output=512\n")).unwrap();
+    env.write_project_agent(
+        "coach",
+        "---\nmode: primary\nmodel: openai/test-cheap\n---\nLITERAL COACH BODY\n",
+    );
+    let mut command = env.command_in(
+        &env.workspace,
+        &[
+            "run",
+            "route check",
+            "--agent",
+            "coach",
+            "--title",
+            "Gateway",
+            "--json",
+        ],
+    );
+    command
+        .env("OPENAI_API_KEY", TEST_API_KEY)
+        .env("ANTHROPIC_API_KEY", TEST_API_KEY);
+    let output = run_child(command, "literal gateway override", None).await;
+    assert_exit(&output, 0, "literal gateway override");
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/chat/completions");
+    assert_eq!(requests[0].json()["model"], CHEAP_MODEL);
+    assert!(requests[0]
+        .json()
+        .to_string()
+        .contains("LITERAL COACH BODY"));
+    let id = first_session_id(&parse_events(&stdout_of(&output)));
+    assert_eq!(session_record(&env, id).model_id, TEST_MODEL);
+    assert_eq!(
+        env.repository().get_session_agent(id).unwrap().as_deref(),
+        Some("coach")
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_fallback_warns_privately_before_a_response_and_keeps_the_selected_model() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_project_agent(
+        "coach",
+        "---\nmode: primary\nmodel: anthropic/test-cheap\n---\nPRIVATE COACH PROMPT\n",
+    );
+    let (arrived, wait) = tokio::sync::oneshot::channel();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let server = MockCassetteServer::start_with_gate(
+        one_text_cassette(&env, "unavailable-declaration", "clean answer"),
+        Some((arrived, gate)),
+    )
+    .await;
+    env.write_models(server.base_url());
+    let mut child = env
+        .command_in(
+            &env.workspace,
+            &[
+                "run", "hello", "--agent", "coach", "--title", "Recovery", "--model", TEST_MODEL,
+                "--json",
+            ],
+        )
+        .env("ANTHROPIC_API_KEY", TEST_API_KEY)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    tokio::time::timeout(Duration::from_secs(15), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut notice = String::new();
+    tokio::time::timeout(Duration::from_secs(5), stderr.read_line(&mut notice))
+        .await
+        .expect("an unavailable agent model must be disclosed before the first reply")
+        .unwrap();
+    assert_eq!(
+        notice.trim_end(),
+        "warning: Agent model unavailable. Using the selected chat model."
+    );
+    release.send(()).unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_exit(&output, 0, "intentional Automatic fallback");
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).await.unwrap();
+    assert!(rest.is_empty(), "{rest}");
+    let stdout = stdout_of(&output);
+    let id = first_session_id(&parse_events(&stdout));
+    assert!(stdout.contains("clean answer"));
+    for private in [
+        "Agent model unavailable",
+        "PRIVATE COACH PROMPT",
+        TEST_API_KEY,
+    ] {
+        assert!(!stdout.contains(private));
+    }
+    assert_eq!(
+        env.repository().get_session_agent(id).unwrap().as_deref(),
+        Some("coach")
+    );
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].json()["model"], TEST_MODEL);
+    assert!(system_text(&requests[0].json()).contains("PRIVATE COACH PROMPT"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_fallback_disclosure_tracks_saved_and_forked_selections_and_explicit_replacements() {
+    for action in ["saved", "fork", "build", "automatic", "available"] {
+        let env = TestEnv::new();
+        env.write_project_config("ask");
+        let server = MockCassetteServer::start(one_text_cassette(&env, action, "answer")).await;
+        env.write_models(server.base_url());
+        // The catalog entry exists, but the isolated profile has no key for it.
+        let mut catalog = std::fs::read_to_string(&env.models_path).unwrap();
+        catalog.push_str("\n[[models]]\nid='private-assignment'\nprovider='openai'\ncontext_window=4096\nmax_output=512\n");
+        std::fs::write(&env.models_path, catalog).unwrap();
+        env.write_project_agent(
+            "coach",
+            "---\nmode: primary\nmodel: private-assignment\n---\nPRIVATE COACH BODY\n",
+        );
+        env.write_project_agent("flex", "---\nmode: primary\n---\nFLEX BODY\n");
+        env.write_project_agent(
+            "fixed",
+            "---\nmode: primary\nmodel: test-cheap\n---\nFIXED BODY\n",
+        );
+        let db = env.repository();
+        let original = db
+            .create_session_with_settings(
+                &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("Source"),
+                Some("coach"),
+                None,
+            )
+            .unwrap();
+        let mut args = vec!["run", "follow-up", "--continue"];
+        let (agent, model) = match action {
+            "saved" => {
+                args.extend(["--format", "text"]);
+                (Some("coach"), TEST_MODEL)
+            }
+            "fork" => {
+                args.extend(["--fork", "--format", "opencode"]);
+                (Some("coach"), TEST_MODEL)
+            }
+            "build" => {
+                args.extend(["--agent", "build", "--json"]);
+                (None, TEST_MODEL)
+            }
+            "automatic" => {
+                args.extend(["--agent", "flex", "--json"]);
+                (Some("flex"), TEST_MODEL)
+            }
+            "available" => {
+                args.extend(["--agent", "fixed", "--json"]);
+                (Some("fixed"), CHEAP_MODEL)
+            }
+            _ => unreachable!(),
+        };
+        let output = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&output, 0, action);
+        let stdout = stdout_of(&output);
+        let stderr = stderr_of(&output);
+        let fallback = agent == Some("coach");
+        let warning = "warning: Agent model unavailable. Using the selected chat model.";
+        assert_eq!(
+            stderr.lines().filter(|line| *line == warning).count(),
+            usize::from(fallback),
+            "{action}: {stderr}"
+        );
+        assert!(!stdout.contains("Agent model unavailable"));
+        for private in ["private-assignment", "PRIVATE COACH BODY", TEST_API_KEY] {
+            assert!(!stdout.contains(private) && !stderr.contains(private));
+        }
+        let current = match action {
+            "saved" => {
+                assert_eq!(stdout.trim_end(), "answer");
+                original.id
+            }
+            "fork" => {
+                let frames: Vec<Value> = stdout
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert!(frames.iter().any(|frame| frame["type"] == "text"));
+                assert_eq!(db.list_sessions().unwrap().len(), 2);
+                assert_eq!(
+                    db.get_session_agent(original.id).unwrap().as_deref(),
+                    Some("coach")
+                );
+                assert!(db.load_messages(original.id).unwrap().is_empty());
+                db.list_sessions()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.id != original.id)
+                    .unwrap()
+                    .id
+            }
+            _ => first_session_id(&parse_events(&stdout)),
+        };
+        assert_eq!(db.get_session_agent(current).unwrap().as_deref(), agent);
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        let body = requests[0].json();
+        assert_eq!(body["model"], model);
+        assert_eq!(system_text(&body).contains("PRIVATE COACH BODY"), fallback);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn agent_launch_preserves_automatic_recovery_and_explicit_build_replacement() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "recovery",
+        &[text_turn("fallback"), text_turn("build")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    env.write_project_agent(
+        "coach",
+        "---\nmode: primary\nmodel: removed\n---\nRECOVERY COACH BODY\n",
+    );
+    let output = env
+        .run_cli(
+            &[
+                "run", "recover", "--agent", "coach", "--json", "--title", "Recovery",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "missing override");
+    let id = first_session_id(&parse_events(&stdout_of(&output)));
+    assert_eq!(
+        env.repository().get_session_agent(id).unwrap().as_deref(),
+        Some("coach")
+    );
+    let catalog = std::fs::read_to_string(&env.models_path).unwrap();
+    std::fs::write(&env.models_path, format!("{catalog}\n[[models]]\nid='test-cheap'\nprovider='openai'\ncontext_window=4096\nmax_output=512\n")).unwrap();
+    env.write_project_agent(
+        "coach",
+        "---\nmode: primary\nmodel: test-cheap\n---\nCONFLICTING COACH BODY\n",
+    );
+    let output = env
+        .run_cli(
+            &[
+                "run",
+                "new role",
+                "--continue",
+                "--agent",
+                "build",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "explicit build replaces ambiguous saved agent");
+    assert_eq!(first_session_id(&parse_events(&stdout_of(&output))), id);
+    assert!(env.repository().get_session_agent(id).unwrap().is_none());
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|request| request.json()["model"] == TEST_MODEL));
+    assert!(system_text(&requests[0].json()).contains("RECOVERY COACH BODY"));
+    assert!(!system_text(&requests[1].json()).contains("COACH BODY"));
     server.shutdown().await;
 }
 

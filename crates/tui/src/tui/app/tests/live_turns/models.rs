@@ -450,6 +450,504 @@ async fn a_missing_destination_key_never_falls_back_to_the_active_provider() {
 
 const COACH: &str = "---\nmode: primary\nmodel: other-chat\ntools: read, edit, question\npermission:\n  edit: deny\n---\nPRIVATE COACH INSTRUCTIONS";
 
+fn command_route(fixture: &TuiFixture, name: &str, agent: &str, child: bool, model: Option<&str>) {
+    let model = model.map(|id| format!("model: {id}\n")).unwrap_or_default();
+    fixture.write_command(
+        name,
+        &format!("---\nagent: {agent}\nsubtask: {child}\n{model}---\nInspect $ARGUMENTS"),
+    );
+}
+
+#[tokio::test]
+async fn command_agent_rejects_ambiguous_and_stale_choices_before_child_creation_or_redo_loss() {
+    let left = MockAnthropic::start().await;
+    let right = MockAnthropic::start().await;
+    for (provider, changed) in [(false, false), (true, true)] {
+        let f = TuiFixture::new(&left.base_url);
+        add_provider(&f, &right, true);
+        f.write_workspace_file("opencode.toml", &format!("default_model='test-model'\n[agents.explore]\nmodel='{MODEL}'\n[agents.general]\nmodel='{MODEL}'\n"));
+        f.write_project_agent("coach", &COACH.replace("primary", "all"));
+        f.write_project_agent("helper", &COACH.replace("primary", "subagent"));
+        for (name, agent, child) in [
+            ("coachmain", "coach", false),
+            ("coachchild", "coach", true),
+            ("helperchild", "helper", true),
+            ("lookaround", "explore", true),
+            ("generalchild", "general", true),
+        ] {
+            command_route(&f, name, agent, child, None);
+        }
+        command_route(&f, "changedmain", "build", false, Some("test-cheap"));
+        command_route(&f, "changedchild", "coach", true, Some("test-cheap"));
+        let path = f.paths.model_catalog.as_ref().unwrap();
+        let catalog = std::fs::read_to_string(path).unwrap();
+        let conflict = duplicate_coach_route(&catalog, &left, provider);
+        if !changed {
+            std::fs::write(path, &conflict).unwrap();
+        }
+        let mut host = test_host(&f).await;
+        let tracked = seed_shell_redo(&host, &f).await;
+        let child = Uuid::new_v4();
+        host.turn_children.insert(child);
+        let db = host.runtime.repository.clone();
+        let before = db.list_sessions().unwrap();
+        std::fs::write(
+            path,
+            conflict.replace("max_output = 8192", "max_output = 4096"),
+        )
+        .unwrap();
+        for name in [
+            "coachmain",
+            "coachchild",
+            "helperchild",
+            "lookaround",
+            "generalchild",
+            "changedmain",
+            "changedchild",
+        ] {
+            let draft = format!("/{name} unsent");
+            submit_draft(&mut host, &draft).await;
+            assert_eq!(host.state.composer.text(), draft);
+            assert!(!host.state.busy && host.active_job.is_none());
+            assert!(host.turn_runner.is_none() && host.subtask.is_none());
+            assert!(host.turn_children.contains(&child));
+            let error = host.state.last_error.as_deref().unwrap();
+            assert_eq!(
+                error,
+                if name.starts_with("changed") {
+                    "The command model or provider changed. Reload the project and retry."
+                } else {
+                    "Duplicate model or provider IDs. Check the agent model and reload."
+                }
+            );
+            assert_eq!(db.list_sessions().unwrap(), before);
+            assert!(db.load_messages(host.session_id).unwrap().is_empty());
+            assert!(db.get_session_agent(host.session_id).unwrap().is_none());
+            assert_shell_redo(&host, &tracked, true);
+            assert!(left.turn_requests().is_empty() && right.turn_requests().is_empty());
+            host.state.composer.clear();
+            host.state.overlay = Overlay::None;
+        }
+    }
+    left.shutdown();
+    right.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_agent_uses_the_declared_route_or_explicit_override_and_warns_before_fallback() {
+    for (available, key, explicit) in [
+        (true, true, false),
+        (true, true, true),
+        (false, false, false),
+        (true, false, false),
+    ] {
+        let left = MockAnthropic::start().await;
+        let right = MockAnthropic::start().await;
+        let f = TuiFixture::new(&left.base_url);
+        if available {
+            add_provider(&f, &right, key);
+        }
+        if explicit {
+            let path = f.paths.model_catalog.as_ref().unwrap();
+            let original = std::fs::read_to_string(path).unwrap();
+            std::fs::write(path, duplicate_coach_route(&original, &left, false)).unwrap();
+        }
+        f.write_project_agent("coach", &COACH.replace("primary", "all"));
+        let model = explicit.then_some("test-cheap");
+        command_route(&f, "coachmain", "coach", false, model);
+        command_route(&f, "coachchild", "coach", true, model);
+        let mut host = test_host(&f).await;
+        let parent = host.session_id;
+        let db = host.runtime.repository.clone();
+        let (used, unused, expected) = if explicit {
+            (&left, &right, "test-cheap")
+        } else if key {
+            (&right, &left, MODEL)
+        } else {
+            (&left, &right, "test-model")
+        };
+        for (count, name) in [(1, "coachmain"), (2, "coachchild")] {
+            used.queue(text_sse("done"));
+            submit_draft(&mut host, &format!("/{name} sample")).await;
+            assert!(host.state.busy);
+            let notices = host.state.transcript.iter().filter(|item| matches!(item, TranscriptEntry::Notice{kind:NoticeKind::Warning,text} if text == AGENT_MODEL_FALLBACK)).count();
+            assert_eq!(notices, if key { 0 } else { count });
+            if count == 1 {
+                assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+            } else {
+                let id = next_subtask(&mut host).await;
+                assert_eq!(host.state.last_stop, Some(TurnStopReason::Completed));
+                let child = db.get_session(id).unwrap().unwrap();
+                assert_eq!(child.parent_id, Some(parent));
+                assert_eq!(child.model_id, expected);
+                assert_eq!(db.get_session_agent(id).unwrap().as_deref(), Some("coach"));
+            }
+            assert!(unused.turn_requests().is_empty());
+            let requests = used.turn_requests();
+            assert_eq!(requests.len(), count);
+            let body = request_json(requests.last().unwrap());
+            assert_eq!(request_model(&body), expected);
+            assert!(system_text(&body).contains("PRIVATE COACH INSTRUCTIONS"));
+            assert_eq!(
+                db.get_session(parent).unwrap().unwrap().model_id,
+                "test-model"
+            );
+            assert!(db.get_session_agent(parent).unwrap().is_none());
+            assert_eq!(host.runner.config().model.id, "test-model");
+        }
+        left.shutdown();
+        right.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn command_agent_review_binds_declaration_policy_and_provider_even_if_model_id_stays_the_same(
+) {
+    let left = MockAnthropic::start().await;
+    let right = MockAnthropic::start().await;
+    let f = TuiFixture::new(&left.base_url);
+    add_provider(&f, &right, true);
+    let review = || async {
+        let runtime = Runtime::build(f.options().runtime_options()).await.unwrap();
+        runtime.review_agent_model("coach").unwrap()
+    };
+    f.write_project_agent("coach", &COACH.replace("model: other-chat\n", ""));
+    let inherited = review().await;
+    assert!(!inherited.uses_fallback());
+    f.write_project_agent("coach", COACH);
+    let chosen = review().await;
+    assert!(!chosen.uses_fallback());
+    assert!(inherited != chosen);
+    assert!(chosen == review().await);
+    f.write_project_agent("coach", &COACH.replace("edit: deny", "edit: ask"));
+    assert!(chosen != review().await);
+    f.write_project_agent("coach", COACH);
+    let path = f.paths.model_catalog.as_ref().unwrap();
+    let original = std::fs::read_to_string(path).unwrap();
+    std::fs::write(
+        path,
+        original.replace("provider = \"other-provider\"", "provider = \"anthropic\""),
+    )
+    .unwrap();
+    assert!(chosen != review().await);
+    assert!(left.turn_requests().is_empty() && right.turn_requests().is_empty());
+    left.shutdown();
+    right.shutdown();
+}
+
+fn saved_coach(host: &Host, model: &str) -> SessionRecord {
+    host.runtime
+        .repository
+        .create_session_with_settings(
+            &NewSession::new(&host.runtime.workspace_key, model).with_title("Destination"),
+            Some("coach"),
+            None,
+        )
+        .unwrap()
+}
+
+fn duplicate_coach_route(original: &str, other: &MockAnthropic, provider: bool) -> String {
+    if provider {
+        format!("{original}\n[[providers]]\nid='{PROVIDER}'\nkind='anthropic'\nbase_url='{}'\napi_key_env='PRIVATE_CONFLICT_ENV'\n", other.base_url)
+    } else {
+        format!("{original}\n[[models]]\nid='{MODEL}'\nprovider='anthropic'\ncontext_window=4096\nmax_output=512\n")
+    }
+}
+
+#[tokio::test]
+async fn agent_switch_rejects_conflicts_before_overwriting_the_draft_effort_or_sidecar() {
+    use opencode_core::ReasoningEffort::High;
+    let left = MockAnthropic::start().await;
+    let right = MockAnthropic::start().await;
+    for (duplicate_provider, changed) in [(false, false), (true, false), (true, true)] {
+        let f = variant_fixture(&left.base_url);
+        add_provider(&f, &right, true);
+        f.write_project_agent("conflict", COACH);
+        let path = f.paths.model_catalog.as_ref().unwrap();
+        let original = std::fs::read_to_string(path).unwrap();
+        let duplicate = duplicate_coach_route(&original, &left, duplicate_provider);
+        if !changed {
+            std::fs::write(path, &duplicate).unwrap();
+        }
+        let mut host = test_host(&f).await;
+        // Unrelated conflicts must not interfere with the live selection.
+        submit_draft(&mut host, "/agent coach").await;
+        submit_draft(&mut host, "/effort high").await;
+        assert_eq!(host.active_agent.as_deref(), Some("coach"));
+        assert_eq!(host.runner.config().reasoning_effort, Some(High));
+        if changed {
+            std::fs::write(path, &duplicate).unwrap();
+        }
+        let db = host.runtime.repository.clone();
+        let owner = db.get_session(host.session_id).unwrap().unwrap();
+        let runner = host.runner.config().provider.clone();
+        let policy = host.runner.config().permission_requester.clone();
+        host.state.composer.set_text("Keep this draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        for effect in host.state.switch_agent("conflict") {
+            host.execute_effect(effect).await;
+        }
+        assert_eq!(host.state.composer.text(), "Keep this draft");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(host.active_agent.as_deref(), Some("coach"));
+        assert_eq!(host.state.active_agent, host.active_agent);
+        assert_eq!(host.runner.config().model.id, "test-cheap");
+        assert_eq!(host.runner.config().reasoning_effort, Some(High));
+        assert!(Arc::ptr_eq(&runner, &host.runner.config().provider));
+        assert!(Arc::ptr_eq(
+            &policy,
+            &host.runner.config().permission_requester
+        ));
+        assert_eq!(db.get_session_agent(owner.id).unwrap(), host.active_agent);
+        assert_eq!(db.get_session(owner.id).unwrap().unwrap(), owner);
+        assert_eq!(
+            db.session_effort(&owner, "coach", "test-cheap").unwrap(),
+            Some(Some(High))
+        );
+        assert!(db.load_messages(owner.id).unwrap().is_empty());
+        let screen = rendered_screen(&host.state);
+        assert!(
+            screen.contains("Duplicate model or provider IDs"),
+            "{screen}"
+        );
+        for secret in [
+            "PRIVATE COACH INSTRUCTIONS",
+            "PRIVATE_CONFLICT_ENV",
+            PROVIDER,
+            MODEL,
+        ] {
+            assert!(!screen.contains(secret), "{screen}");
+        }
+        host.switch_agent(None);
+        assert!(host.active_agent.is_none());
+        assert!(db.get_session_agent(owner.id).unwrap().is_none());
+    }
+    assert!(left.turn_requests().is_empty() && right.turn_requests().is_empty());
+    left.shutdown();
+    right.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_switch_warns_on_automatic_fallback_and_keeps_an_available_override() {
+    for (available, key) in [(false, false), (true, false), (true, true)] {
+        let left = MockAnthropic::start_scripted(vec![text_sse("left")]).await;
+        let right = MockAnthropic::start_scripted(vec![text_sse("right")]).await;
+        let f = TuiFixture::new(&left.base_url);
+        if available {
+            add_provider(&f, &right, key);
+        }
+        f.write_project_agent("coach", COACH);
+        let mut host = test_host(&f).await;
+        submit_draft(&mut host, "/agent coach").await;
+        let screen = rendered_screen(&host.state);
+        assert_eq!(screen.contains("Agent model unavailable"), !key, "{screen}");
+        assert!(!screen.contains("PRIVATE COACH INSTRUCTIONS"));
+        if !key {
+            assert!(screen.contains("Using the selected chat model."));
+            assert!(!screen.contains(PROVIDER) && !screen.contains(MODEL));
+        }
+        assert_eq!(host.active_agent.as_deref(), Some("coach"));
+        assert_eq!(
+            host.runtime
+                .repository
+                .get_session_agent(host.session_id)
+                .unwrap(),
+            host.active_agent
+        );
+        assert!(left.turn_requests().is_empty() && right.turn_requests().is_empty());
+        submit_draft(&mut host, "use the selected guide").await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        let (used, unused) = if key {
+            (&right, &left)
+        } else {
+            (&left, &right)
+        };
+        assert!(unused.turn_requests().is_empty());
+        let requests = used.turn_requests();
+        assert_eq!(requests.len(), 1);
+        let body = request_json(&requests[0]);
+        assert_eq!(request_model(&body), if key { MODEL } else { "test-model" });
+        assert!(system_text(&body).contains("PRIVATE COACH INSTRUCTIONS"));
+        left.shutdown();
+        right.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn saved_primary_override_rejects_duplicate_models_or_providers_even_when_the_chat_model_is_unique(
+) {
+    let left = MockAnthropic::start().await;
+    let right = MockAnthropic::start().await;
+    for (provider, selected) in [(false, "test-model"), (true, "test-cheap")] {
+        let f = TuiFixture::new(&left.base_url);
+        add_provider(&f, &right, true);
+        f.write_project_agent("coach", COACH);
+        let path = f.paths.model_catalog.as_ref().unwrap();
+        let original = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, duplicate_coach_route(&original, &left, provider)).unwrap();
+        let mut host = test_host(&f).await;
+        let db = host.runtime.repository.clone();
+        let source = db.get_session(host.session_id).unwrap().unwrap();
+        let target = saved_coach(&host, selected);
+        let saved = db.list_sessions().unwrap();
+        let runner = host.runner.config().provider.clone();
+        host.state.composer.set_text("unsent local draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        host.load_session(target.id).await;
+        assert_eq!(host.session_id, source.id);
+        assert!(host.visit_tab(&source, &target).await.is_err());
+        assert_eq!(host.state.session_id, Some(source.id));
+        assert_eq!(host.runner.config().session_id, source.id);
+        assert_eq!(host.state.composer.text(), "unsent local draft");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert!(host.active_agent.is_none());
+        assert!(Arc::ptr_eq(&runner, &host.runner.config().provider));
+        assert_eq!(db.list_sessions().unwrap(), saved);
+        assert_eq!(
+            db.get_session_agent(target.id).unwrap().as_deref(),
+            Some("coach")
+        );
+        let screen = rendered_screen(&host.state);
+        assert!(screen.contains("Duplicate model or provider IDs"));
+        for hidden in [
+            "PRIVATE COACH INSTRUCTIONS",
+            "PRIVATE_CONFLICT_ENV",
+            PROVIDER,
+            MODEL,
+        ] {
+            assert!(!screen.contains(hidden), "{hidden}");
+        }
+        // The bad override is unrelated to a different chat on the same base model.
+        let ordinary = another(&host, selected);
+        host.load_session(ordinary).await;
+        assert_eq!(host.session_id, ordinary);
+        assert_eq!(host.runner.config().model.id, selected);
+    }
+    assert!(left.turn_requests().is_empty() && right.turn_requests().is_empty());
+    left.shutdown();
+    right.shutdown();
+}
+
+#[tokio::test]
+async fn saved_primary_override_is_rechecked_before_replacing_and_forking_history() {
+    let left = MockAnthropic::start().await;
+    let right = MockAnthropic::start().await;
+    let f = TuiFixture::new(&left.base_url);
+    add_provider(&f, &right, true);
+    f.write_project_agent("coach", COACH);
+    let mut host = test_host(&f).await;
+    let owner = host.session_id;
+    host.rename_session(owner, "Source".into());
+    let db = host.runtime.repository.clone();
+    let target = saved_coach(&host, "test-model");
+    db.append_message(&Message::text(target.id, Role::User, "first prompt", 1))
+        .unwrap();
+    let before = db.list_sessions().unwrap();
+    let path = f.paths.model_catalog.as_ref().unwrap();
+    let original = std::fs::read_to_string(path).unwrap();
+    host.state.composer.set_text("original draft");
+    host.open_sessions();
+    host_type(&mut host, "Source").await;
+    host_key_plain(&mut host, KeyCode::Delete).await;
+    assert_eq!(host.delete_review.as_ref().unwrap().root().id, owner);
+    std::fs::write(path, duplicate_coach_route(&original, &left, false)).unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, owner);
+    assert_eq!(host.state.composer.text(), "original draft");
+    assert_eq!(db.list_sessions().unwrap(), before);
+    std::fs::write(path, &original).unwrap();
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, target.id);
+    assert_eq!(host.runner.config().model.id, MODEL);
+    assert_eq!(host.active_agent.as_deref(), Some("coach"));
+    assert!(db.get_session(owner).unwrap().is_none());
+
+    let before = db.list_sessions().unwrap();
+    host.state.composer.set_text("/fork 1");
+    std::fs::write(path, duplicate_coach_route(&original, &left, true)).unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, target.id);
+    assert_eq!(host.state.composer.text(), "/fork 1");
+    assert_eq!(db.list_sessions().unwrap(), before);
+    std::fs::write(path, &original).unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_ne!(host.session_id, target.id);
+    assert_eq!(host.runner.config().model.id, MODEL);
+    assert_eq!(db.list_sessions().unwrap().len(), 2);
+    assert_eq!(
+        db.get_session_agent(host.session_id).unwrap().as_deref(),
+        Some("coach")
+    );
+    assert!(left.turn_requests().is_empty() && right.turn_requests().is_empty());
+    left.shutdown();
+    right.shutdown();
+}
+
+#[tokio::test]
+async fn saved_primary_override_does_not_clear_a_new_selection_during_stale_agent_repair() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_project_agent("coach", &COACH.replace(MODEL, "test-model"));
+    let mut host = test_host(&f).await;
+    let db = host.runtime.repository.clone();
+    let id = another(&host, "test-cheap");
+    db.set_session_agent(id, Some("removed-agent")).unwrap();
+    let row = db.get_session(id).unwrap().unwrap();
+    let prepared = host.prepare_session_model(&row).await.unwrap();
+    db.set_session_agent(id, Some("coach")).unwrap();
+    host.activate_prepared_session(row, &[], prepared).await;
+    assert_eq!(db.get_session_agent(id).unwrap().as_deref(), Some("coach"));
+    assert_ne!(host.active_agent.as_deref(), Some("coach"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_primary_override_warns_on_missing_model_or_key_and_uses_a_valid_override() {
+    let left = MockAnthropic::start().await;
+    let right = MockAnthropic::start_scripted(vec![text_sse("coach response")]).await;
+    for (available, key) in [(false, false), (true, false), (true, true)] {
+        let f = TuiFixture::new(&left.base_url);
+        if available {
+            add_provider(&f, &right, key);
+        }
+        f.write_project_agent("coach", COACH);
+        let mut host = test_host(&f).await;
+        let target = saved_coach(&host, "test-cheap");
+        host.load_session(target.id).await;
+        assert_eq!(host.session_id, target.id);
+        assert_eq!(host.active_agent.as_deref(), Some("coach"));
+        assert_eq!(
+            host.runner.config().model.id,
+            if key { MODEL } else { "test-cheap" }
+        );
+        assert_eq!(
+            host.runtime
+                .repository
+                .get_session(target.id)
+                .unwrap()
+                .unwrap(),
+            target
+        );
+        let screen = rendered_screen(&host.state);
+        assert_eq!(screen.contains("Agent model unavailable"), !key);
+        assert!(!screen.contains("PRIVATE COACH INSTRUCTIONS"));
+        if key {
+            submit_draft(&mut host, "for the saved agent").await;
+            assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        }
+    }
+    assert!(left.turn_requests().is_empty());
+    let requests = right.turn_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("for the saved agent"));
+    left.shutdown();
+    right.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custom_primary_tab_preserves_its_provider_policy_draft_and_broker() {
     let base = MockAnthropic::start_scripted(vec![

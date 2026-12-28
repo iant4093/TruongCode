@@ -179,6 +179,254 @@ api_key_env="PRIVATE_AUTH"
 }
 
 #[test]
+fn terminal_agent_fallback_is_private_for_explicit_saved_and_forked_overrides() {
+    for layout in ["tui", "mini"] {
+        for action in ["explicit", "saved", "fork", "build"] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut cmd, db, id) = saved(root.path(), layout);
+            let agents = root.path().join("project/.opencode/agents");
+            fs::create_dir_all(&agents).unwrap();
+            fs::write(
+                agents.join("coach.md"),
+                "---\nmode: primary\nmodel: missing-private-target\n---\nPRIVATE PROMPT\n",
+            )
+            .unwrap();
+            let before = db.load_messages(id).unwrap();
+            cmd.arg("--continue");
+            if action != "explicit" {
+                db.set_session_agent(id, Some("coach")).unwrap();
+            }
+            match action {
+                "explicit" => cmd.args(["--agent", "coach"]),
+                "fork" => cmd.arg("--fork"),
+                "build" => cmd.args(["--agent", "build"]),
+                _ => &mut cmd,
+            };
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            let warning = "Agent model unavailable";
+            if action == "build" {
+                screen.check(&mut term, &["RECENT_REPLY", "fixture"], &[warning]);
+            } else {
+                screen.check(
+                    &mut term,
+                    &["RECENT_REPLY", warning, "Using the selected chat model."],
+                    &["missing-private-target", "PRIVATE PROMPT"],
+                );
+            }
+            term.shutdown();
+            let outside = Pty::primary(&term.bytes);
+            for text in [warning, "Using the selected chat", "coach", "RECENT_REPLY"] {
+                assert!(!outside.contains(text));
+            }
+            let output = String::from_utf8_lossy(&term.bytes);
+            for text in ["missing-private-target", "PRIVATE PROMPT"] {
+                assert!(!output.contains(text));
+            }
+            assert_eq!(db.load_messages(id).unwrap(), before);
+            let rows = db.list_sessions().unwrap();
+            assert_eq!(rows.len(), if action == "fork" { 2 } else { 1 });
+            for row in rows {
+                assert_eq!(
+                    db.get_session_agent(row.id).unwrap().as_deref(),
+                    (action != "build").then_some("coach")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_agent_launch_blocks_ambiguous_overrides_before_opening_copying_or_onboarding() {
+    for mode in ["tui", "mini"] {
+        for action in ["new", "resume", "fork", "build"] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut cmd, db, id) = saved(root.path(), mode);
+            let models = root.path().join("models.toml");
+            let mut catalog = fs::read_to_string(&models).unwrap();
+            for window in [4096, 8192] {
+                catalog.push_str(&format!("\n[[models]]\nid='secondary'\nprovider='anthropic'\ncontext_window={window}\nmax_output=512\n"));
+            }
+            fs::write(models, catalog).unwrap();
+            let agents = root.path().join("project/.opencode/agents");
+            fs::create_dir_all(&agents).unwrap();
+            let override_id = if action == "fork" {
+                "anthropic/secondary"
+            } else {
+                "secondary"
+            };
+            fs::write(
+                agents.join("coach.md"),
+                format!("---\nmode: primary\nmodel: {override_id}\n---\nPRIVATE AGENT BODY\n"),
+            )
+            .unwrap();
+            if action == "new" {
+                cmd.env_remove("PTY_TEST_KEY").args(["--agent", "coach"]);
+            } else {
+                db.set_session_agent(id, Some("coach")).unwrap();
+                match action {
+                    "resume" => cmd.args(["--continue", "--mode", "plan"]),
+                    "fork" => cmd.args(["--session", &id.to_string(), "--fork"]),
+                    "build" => cmd.args(["--continue", "--agent", "build"]),
+                    _ => unreachable!(),
+                };
+            }
+            let sessions = db.list_sessions().unwrap();
+            let before = db.load_messages(id).unwrap();
+            let mut term = Pty::attach(cmd, false);
+            if action == "build" {
+                let mut screen = WorkbenchScreen::new();
+                screen.wait(&mut term, &["RECENT_REPLY", "fixture"]);
+                term.shutdown();
+                assert!(db.get_session_agent(id).unwrap().is_none());
+            } else {
+                wait_for_export_exit(&mut term, 1);
+                let text = String::from_utf8_lossy(&term.bytes);
+                assert!(
+                    text.contains("Duplicate model or provider IDs"),
+                    "{mode} {action}: {text}"
+                );
+                for hidden in [
+                    ENTER,
+                    "API key",
+                    "private_title",
+                    "RECENT_REPLY",
+                    "PRIVATE AGENT BODY",
+                    KEY,
+                ] {
+                    assert!(!text.contains(hidden), "{mode} {action}: {text}");
+                }
+                assert_eq!(db.list_sessions().unwrap(), sessions);
+                assert_eq!(
+                    db.get_session_agent(id).unwrap().as_deref(),
+                    (action != "new").then_some("coach")
+                );
+                assert!(!root.path().join("state").exists());
+            }
+            assert_eq!(db.list_sessions().unwrap().len(), 1);
+            assert_eq!(db.load_messages(id).unwrap(), before);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_agent_switch_rejects_ambiguity_and_keeps_the_prior_agent_on_the_wire() {
+    for layout in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let bench = completion_choices::Workbench::new(root.path(), layout).await;
+        let models = root.path().join("models.toml");
+        let mut catalog = fs::read_to_string(&models).unwrap();
+        for window in [4096, 8192] {
+            catalog.push_str(&format!("\n[[models]]\nid='private-conflict'\nprovider='anthropic'\ncontext_window={window}\nmax_output=512\n"));
+        }
+        fs::write(&models, catalog).unwrap();
+        bench.write(
+            ".opencode/agents/guide.md",
+            "---\nmode: primary\nmodel: fixture\ntools: read\n---\nPRIVATE_BODY_GUIDE",
+        );
+        bench.write(
+            ".opencode/agents/coach.md",
+            "---\nmode: primary\nmodel: anthropic/private-conflict\n---\nPRIVATE_BODY_COACH",
+        );
+        bench
+            .db
+            .set_session_agent(bench.session, Some("guide"))
+            .unwrap();
+        let (mut term, mut screen) = bench.launch();
+        let before = bench.db.get_session(bench.session).unwrap();
+        term.send(b"/agent coach");
+        screen.wait(&mut term, &["/agent coach"]);
+        term.send(b"\r");
+        let warning = "Duplicate model or provider IDs";
+        screen.check(
+            &mut term,
+            &[warning],
+            &["Agent switched to", "private-conflict"],
+        );
+        assert_eq!(bench.db.get_session(bench.session).unwrap(), before);
+        assert_eq!(
+            bench
+                .db
+                .get_session_agent(bench.session)
+                .unwrap()
+                .as_deref(),
+            Some("guide")
+        );
+        let prompt = "KEEP_PRIOR_TURN";
+        term.send(prompt.as_bytes());
+        screen.wait(&mut term, &[prompt]);
+        let body = bench
+            .send(
+                term,
+                screen,
+                prompt,
+                &[warning, "private-conflict", "/agent coach"],
+            )
+            .await;
+        assert_eq!(body["model"], "fixture");
+        let system = body["system"].to_string();
+        assert!(system.contains("PRIVATE_BODY_GUIDE"));
+        assert!(!system.contains("PRIVATE_BODY_COACH"));
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "read");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_command_agent_keeps_the_failed_draft_and_honors_a_model_override() {
+    for layout in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let bench = completion_choices::Workbench::new(root.path(), layout).await;
+        let models = root.path().join("models.toml");
+        let mut catalog = fs::read_to_string(&models).unwrap();
+        for window in [4096, 8192] {
+            catalog.push_str(&format!("\n[[models]]\nid='private-ambiguous'\nprovider='anthropic'\ncontext_window={window}\nmax_output=512\n"));
+        }
+        fs::write(&models, catalog).unwrap();
+        bench.write(
+            ".opencode/agents/coach.md",
+            "---\nmode: all\nmodel: private-ambiguous\ntools: read\n---\nPRIVATE_BODY_COACH",
+        );
+        bench.write(
+            ".opencode/commands/coachchild.md",
+            "---\nagent: coach\nsubtask: true\n---\nReview $ARGUMENTS",
+        );
+        bench.write(
+            ".opencode/commands/coachmain.md",
+            "---\nagent: coach\nmodel: fixture\n---\nCheck $ARGUMENTS",
+        );
+        let (mut term, mut screen) = bench.launch();
+        let before = bench.db.get_session(bench.session).unwrap();
+        term.send(b"/coachchild unsent");
+        screen.wait(&mut term, &["/coachchild unsent"]);
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["Duplicate model", "/coachchild unsent"],
+            &["private-ambiguous", "Review unsent"],
+        );
+        bench.idle();
+        assert_eq!(bench.db.get_session(bench.session).unwrap(), before);
+        // Ctrl+U is workspace undo in the full terminal. Replace the
+        // rejected draft using the normal editor in either layout.
+        term.send(&[0x7f; b"/coachchild unsent".len()]);
+        term.send(b"/coachmain proceed");
+        screen.wait(&mut term, &["/coachmain proceed"]);
+        let body = bench
+            .send(
+                term,
+                screen,
+                "Check proceed",
+                &["/coachchild", "private-ambiguous", "Check proceed"],
+            )
+            .await;
+        assert_eq!(body["model"], "fixture");
+        assert!(body["system"].to_string().contains("PRIVATE_BODY_COACH"));
+    }
+}
+
+#[test]
 fn terminal_agent_preflight_precedes_onboarding_and_mcp_but_preserves_session_and_model_errors() {
     let missing = uuid::Uuid::new_v4().to_string();
     for (args, key, reason) in [

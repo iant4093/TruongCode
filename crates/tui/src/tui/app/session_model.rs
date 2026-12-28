@@ -1,7 +1,7 @@
 //! Prepare the saved route while the current owner, draft and runner are intact.
 //! Reviewed deletes can prepare their replacement before committing the removal.
 use super::{Host, Message, NoticeKind, Runtime, SessionRecord, TuiOptions};
-use crate::runtime::{catalog_route_current, offline_catalog};
+use crate::runtime::{catalog_route_current, offline_catalog, primary_override};
 use opencode_integrations::config::{resolve_model, ConfigError, ResolvedModel};
 
 const AMBIGUOUS: &str = "Duplicate model or provider IDs. Check the catalog and use /reload.";
@@ -10,14 +10,14 @@ const UNAVAILABLE: &str =
     "Could not open the saved model. Check its provider and API key, then retry.";
 
 pub(super) enum SessionModel {
-    Current,
-    Missing,
-    Switch(Box<(TuiOptions, Runtime)>),
+    Current(Option<String>),
+    Missing(Option<String>),
+    Switch(Box<(TuiOptions, Runtime)>, Option<String>),
 }
 
 impl SessionModel {
     pub(super) async fn discard(self) {
-        if let Self::Switch(prepared) = self {
+        if let Self::Switch(prepared, _) = self {
             prepared.1.shutdown().await;
         }
     }
@@ -69,13 +69,19 @@ impl Host {
         }
         // A worker transcript is read-only. It never adopts its saved route.
         if session.parent_id.is_some() {
-            return Ok(SessionModel::Current);
+            return Ok(SessionModel::Current(None));
         }
+        let agent = self
+            .runtime
+            .repository
+            .get_session_agent(session.id)
+            .map_err(|_| CHANGED)?;
+        let agent_route = primary_override(&self.runtime.loaded, agent.as_deref())?;
         let Some(reviewed) = self.saved_route(&session.model_id)? else {
-            return Ok(SessionModel::Missing);
+            return Ok(SessionModel::Missing(agent));
         };
         if self.running_session_route(reviewed) {
-            return Ok(SessionModel::Current);
+            return Ok(SessionModel::Current(agent));
         }
         if !self.workspace_identity_matches()
             || !self
@@ -106,11 +112,16 @@ impl Host {
                 .repository
                 .get_session(session.id)
                 .is_ok_and(|row| row.as_ref() == Some(session))
+            || !runtime
+                .repository
+                .get_session_agent(session.id)
+                .is_ok_and(|current| current == agent)
+            || primary_override(&runtime.loaded, agent.as_deref()) != Ok(agent_route)
         {
             runtime.shutdown().await;
             return Err(CHANGED);
         }
-        Ok(SessionModel::Switch(Box::new((options, runtime))))
+        Ok(SessionModel::Switch(Box::new((options, runtime)), agent))
     }
 
     pub(super) fn check_fork_route(&self, source: &SessionRecord) -> Result<(), &'static str> {
@@ -130,6 +141,7 @@ impl Host {
         {
             return Err(CHANGED);
         }
+        primary_override(&self.runtime.loaded, self.active_agent.as_deref())?;
         Ok(())
     }
 
@@ -178,8 +190,12 @@ impl Host {
         }
         let id = fork.id;
         self.runtime.announce_session(&fork);
-        self.activate_prepared_session(fork, messages, SessionModel::Current)
-            .await;
+        self.activate_prepared_session(
+            fork,
+            messages,
+            SessionModel::Current(self.active_agent.clone()),
+        )
+        .await;
         self.session_id == id && self.state.session_id == Some(id)
     }
 }

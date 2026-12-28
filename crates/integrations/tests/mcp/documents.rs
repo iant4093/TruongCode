@@ -157,26 +157,38 @@ async fn approved_inline_documents_are_filtered_rechecked_and_never_persisted() 
             assert!(!err.contains(SECRET) && !err.contains("JVBERi0"));
             continue;
         }
-        let out = result.unwrap();
-        if label == "live" {
-            assert_eq!(out.documents.len(), 2);
-            assert_eq!(out.documents[0].data, pdf("report", 96));
-            assert_eq!(out.documents[1].data, pdf("second", 30));
-            assert_eq!(approvals[1].action, PermissionAction::Read);
-            assert_eq!(approvals[1].target, "mcp resource: docs:docs:///report");
-            assert_eq!(approvals[2].target, "mcp resource: docs:docs:///second");
-            assert!(approvals[1]
-                .description
-                .as_deref()
-                .unwrap()
-                .contains("all pages"));
+        // A malformed status must withhold the *entire* response. Check
+        // the same private markers on the error and the approval record.
+        let view = if label == "bad flag" {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error,ToolError::Other(message) if message=="MCP protocol error: tools/call returned a non-boolean isError flag.")
+            );
+            let view = format!("{error:?} {error} {approvals:?}");
+            assert!(!view.contains("Start") && !view.contains("End") && !view.contains("docs:///"));
+            view
         } else {
-            assert!(out.documents.is_empty());
-        }
-        let view = format!(
-            "{out:?} {approvals:?} {}",
-            serde_json::to_string(&out).unwrap()
-        );
+            let out = result.unwrap();
+            if label == "live" {
+                assert_eq!(out.documents.len(), 2);
+                assert_eq!(out.documents[0].data, pdf("report", 96));
+                assert_eq!(out.documents[1].data, pdf("second", 30));
+                assert_eq!(approvals[1].action, PermissionAction::Read);
+                assert_eq!(approvals[1].target, "mcp resource: docs:docs:///report");
+                assert_eq!(approvals[2].target, "mcp resource: docs:docs:///second");
+                assert!(approvals[1]
+                    .description
+                    .as_deref()
+                    .unwrap()
+                    .contains("all pages"));
+            } else {
+                assert!(out.documents.is_empty());
+            }
+            format!(
+                "{out:?} {approvals:?} {}",
+                serde_json::to_string(&out).unwrap()
+            )
+        };
         for text in [
             SECRET,
             "JVBERi0",

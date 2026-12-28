@@ -397,6 +397,43 @@ export function forgetSessions(
 
 type SessionParent = { id: string; parent_id?: string | null };
 
+/** Finish/error notices are separate from requests for intervention. A
+ * deliberately displayed worker may announce its own outcome. A background
+ * worker never competes with the primary chat's notice. Archive evidence
+ * from either window wins, including an archived ancestor. */
+export function quietSessionOutcome(
+  id: string, displayed: boolean, local: Pick<SessionUiState, 'archived'>,
+  persisted: Pick<SessionUiState, 'archived'> | null,
+  ...boards: ({ activeSession: SessionParent | null; sessions: readonly SessionParent[] } | undefined)[]
+): boolean {
+  if (local.archived.includes(id) || persisted?.archived.includes(id)) return true;
+  const worker = (row: SessionParent) => row.id === id && !!row.parent_id;
+  const child = boards.some(board => board && ((board.activeSession && worker(board.activeSession)) ||
+    board.sessions.some(worker)));
+  if (!displayed || !child) return child;
+  if (!local.archived.length && !persisted?.archived.length) return false;
+  const archived = new Set([...local.archived, ...(persisted?.archived ?? [])]);
+  const parents = new Map<string, string[]>();
+  const add = (row: SessionParent) => {
+    if (!row.parent_id) return;
+    const links = parents.get(row.id);
+    if (links) links.push(row.parent_id);
+    else parents.set(row.id, [row.parent_id]);
+  };
+  for (const board of boards) {
+    if (!board) continue;
+    if (board.activeSession) add(board.activeSession);
+    for (const row of board.sessions) add(row);
+  }
+  // Visit each known ancestor once even for conflicting or cyclic rows.
+  const seen = new Set([id]);
+  for (const child of seen) for (const parent of parents.get(child) ?? []) {
+    if (archived.has(parent)) return true;
+    seen.add(parent);
+  }
+  return false;
+}
+
 /**
  * True when `sessionId` or any ancestor is muted. OpenCode silences a session
  * muted itself or through its root (`preferences::silenced`), so a subagent's

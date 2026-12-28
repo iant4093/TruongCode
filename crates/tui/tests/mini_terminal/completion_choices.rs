@@ -2,16 +2,16 @@
 //! single loopback answer. Everything remains inside the temporary project.
 use super::*;
 
-struct Workbench {
+pub(super) struct Workbench {
     template: Command,
-    session: uuid::Uuid,
-    db: SqliteRepository,
+    pub(super) session: uuid::Uuid,
+    pub(super) db: SqliteRepository,
     server: MockCassetteServer,
     completed: &'static str,
 }
 
 impl Workbench {
-    async fn new(root: &Path, mode: &str) -> Self {
+    pub(super) async fn new(root: &Path, mode: &str) -> Self {
         let cassette = root.join("one-turn.jsonl");
         let reply = include_str!("../../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
             .lines()
@@ -37,13 +37,13 @@ impl Workbench {
         }
     }
 
-    fn write(&self, name: &str, text: &str) {
+    pub(super) fn write(&self, name: &str, text: &str) {
         let path = self.template.get_current_dir().unwrap().join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
 
-    fn launch(&self) -> (Pty, WorkbenchScreen) {
+    pub(super) fn launch(&self) -> (Pty, WorkbenchScreen) {
         let mut command = Command::new(self.template.get_program());
         command
             .current_dir(self.template.get_current_dir().unwrap())
@@ -63,13 +63,13 @@ impl Workbench {
         (term, screen)
     }
 
-    fn idle(&self) {
+    pub(super) fn idle(&self) {
         assert_eq!(self.server.request_count(), 0);
         assert_eq!(self.db.list_sessions().unwrap().len(), 1);
         assert_eq!(self.db.load_messages(self.session).unwrap().len(), 4);
     }
 
-    async fn send(
+    pub(super) async fn send(
         self,
         mut term: Pty,
         mut screen: WorkbenchScreen,

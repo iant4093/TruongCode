@@ -11,9 +11,9 @@ use clap::Args;
 use uuid::Uuid;
 
 use super::{
-    display, latest_continuation, launch_repository, logging, model, normalize_path, primary_agent,
-    resolve_continued_session, runtime, select_session, tui, CliError, CliMode, ConfigError,
-    ConfigLoader, Continuation, LaunchNotice, LogLevel, Runtime, TuiOptions,
+    display, latest_continuation, launch_repository, logging, model, normalize_path,
+    resolve_continued_session, review_launch_agent, runtime, select_session, tui, CliError,
+    CliMode, ConfigError, ConfigLoader, Continuation, LaunchNotice, LogLevel, Runtime, TuiOptions,
 };
 
 /// Options accepted by both the root command and the explicit TUI subcommand.
@@ -319,12 +319,17 @@ async fn launch_with_layout(
         }
         (id, None)
     };
-    if let Some(requested) = requested_agent {
+    if requested_agent.is_some() {
         if let Some(id) = id.as_deref() {
             loaded.resolve_model(id)?;
         }
-        primary_agent(loaded.custom_agents.values(), requested)?;
     }
+    let reviewed_agent = review_launch_agent(
+        &loaded,
+        runtime_options.repository.as_ref(),
+        existing.as_ref(),
+        requested_agent,
+    )?;
     if deferred_log && log_level.is_some() {
         logging::init(log_level);
     }
@@ -376,8 +381,8 @@ async fn launch_with_layout(
         existing,
         mode,
         requested_agent,
+        reviewed_agent.as_deref(),
         args.fork,
-        None,
         |notice| notices.push(notice),
     );
     let (session, agent) = match selected {

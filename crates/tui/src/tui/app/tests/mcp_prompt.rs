@@ -51,6 +51,17 @@ fn mcp_prompt_stdio_peer() {
                     Some("review") if params["arguments"] == json!({"topic":"brief"}) => {
                         "Optional values omitted".to_owned()
                     }
+                    Some("review") if params["arguments"] == json!({"topic":"don't"}) => {
+                        "Contraction arrived".to_owned()
+                    }
+                    Some("review")
+                        if params["arguments"]
+                            == json!({
+                                "topic":"src/O'Neill.rs","style":"Ada's notes","format":""
+                            }) =>
+                    {
+                        "Filename and style arrived".to_owned()
+                    }
                     Some("summary") => (0..40).map(|n| format!("Line {n} · 中\n")).collect(),
                     _ => "Wrong mapping".to_owned(),
                 };
@@ -127,6 +138,255 @@ async fn reply(host: &mut Host) {
         .unwrap();
     assert!(matches!(message, Background::McpPrompt { .. }));
     host.handle_background(message).await;
+}
+
+fn prompt_press(host: &mut Host, sending: bool) -> Vec<Effect> {
+    let key = if sending {
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+    } else {
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)
+    };
+    host.state.handle_key(key, Instant::now())
+}
+
+#[tokio::test]
+async fn mcp_prompt_guard_invalid_filters_survive_catalog_refresh_and_need_repair() {
+    let (provider, _fixture, mut host, marker) = prompt_host().await;
+    host.state.open_mcp_prompts(Some("demo"));
+    for bad in [
+        "X".repeat(crate::tui::paste::MAX_PASTE_BYTES + 1),
+        format!("{}東", " ".repeat(125)),
+        "\n".into(),
+        "\u{202e}".into(),
+    ] {
+        host.state.handle_paste("rev");
+        assert!(draw(&mut host).contains("Enter insert"));
+        host.handle_terminal_event(Event::Paste(bad)).await;
+        assert!(prompt_press(&mut host, true).is_empty());
+        assert!(host.state.composer.is_empty());
+        assert!(draw(&mut host).contains("Filter rejected"));
+        let mut catalog = mcp_prompt_host::catalog(&host.runtime);
+        catalog.reverse();
+        assert!(host.state.install_mcp_prompts(catalog));
+        assert!(host.sync_prompt_catalog());
+        let view = draw(&mut host);
+        assert!(
+            view.contains("Ctrl+U") && !view.contains("Enter insert"),
+            "{view}"
+        );
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+        host.state.handle_paste("summ");
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        let repeat = KeyEvent::new_with_kind(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Repeat,
+        );
+        assert!(host.state.handle_key(repeat, Instant::now()).is_empty());
+        assert!(draw(&mut host).contains("Filter rejected"));
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        let query = "🦊".repeat(128);
+        host.state.handle_paste(&query);
+        assert!(matches!(&panel(&host).content,Content::Browse(list) if list.query==query));
+        host_key_plain(&mut host, KeyCode::Char('X')).await;
+        assert!(draw(&mut host).contains("Filter rejected"));
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    }
+    host.state.handle_paste("summ");
+    assert!(draw(&mut host).contains("/demo:summary"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "/demo:summary ");
+    assert!(!marker.exists() && provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_prompt_guard_paste_cannot_fetch_or_send_even_after_redraw() {
+    let (provider, _fixture, mut host, marker) = prompt_host().await;
+    for (index, pasted) in [
+        String::new(),
+        "ignored paste".into(),
+        "X".repeat(crate::tui::paste::MAX_PASTE_BYTES + 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index == 0 {
+            submit_draft(&mut host, DRAFT).await;
+        } else {
+            host_key_plain(&mut host, KeyCode::Enter).await;
+        }
+        for sending in [false, true] {
+            let shortcut = if sending {
+                "Enter send all"
+            } else {
+                "Ctrl+Y fetch"
+            };
+            if sending {
+                fetch(&mut host).await;
+                reply(&mut host).await;
+            }
+            assert!(draw(&mut host).contains(shortcut));
+            host.handle_terminal_event(Event::Paste(pasted.clone()))
+                .await;
+            assert!(prompt_press(&mut host, sending).is_empty());
+            host.handle_terminal_event(Event::Resize(92, 19)).await;
+            let blocked = draw(&mut host);
+            assert!(
+                blocked.contains("Paste ignored") && !blocked.contains(shortcut),
+                "{blocked}"
+            );
+            assert!(prompt_press(&mut host, sending).is_empty());
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.state.composer.text(), DRAFT);
+            if !sending {
+                host_key_plain(&mut host, KeyCode::Enter).await;
+            }
+        }
+    }
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "3");
+    assert!(provider.turn_requests().is_empty() && !host.state.busy);
+}
+
+#[tokio::test]
+async fn mcp_prompt_guard_focus_invalidates_browse_request_and_preview() {
+    let (provider, _fixture, mut host, marker) = prompt_host().await;
+    host.state.open_mcp_prompts(Some("demo"));
+    host.state.handle_paste("review");
+    assert!(draw(&mut host).contains("Enter insert"));
+    host.handle_terminal_event(Event::Paste(String::new()))
+        .await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(host.state.composer.is_empty());
+    assert!(draw(&mut host).contains("Enter insert"));
+    host.handle_terminal_event(Event::FocusLost).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(host.state.composer.is_empty());
+    host.handle_terminal_event(Event::FocusGained).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(host.state.composer.is_empty());
+    draw(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "/demo:review ");
+    host_type(&mut host, "brief").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    for sending in [false, true] {
+        let hint = if sending {
+            "Enter send all"
+        } else {
+            "Ctrl+Y fetch"
+        };
+        assert!(draw(&mut host).contains(hint));
+        host.handle_terminal_event(Event::FocusLost).await;
+        assert!(prompt_press(&mut host, sending).is_empty());
+        assert!(!draw(&mut host).contains(hint));
+        host.handle_terminal_event(Event::FocusGained).await;
+        assert!(prompt_press(&mut host, sending).is_empty());
+        if !sending {
+            fetch(&mut host).await;
+            reply(&mut host).await;
+        }
+    }
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "1");
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_prompt_guard_never_inserts_a_clipped_or_superseded_command() {
+    let (provider, _fixture, mut host, marker) = prompt_host().await;
+    let mut catalog = mcp_prompt_host::catalog(&host.runtime);
+    catalog.truncate(1);
+    let command = format!("demo:{}", "x".repeat(110));
+    Arc::make_mut(&mut catalog[0].info).command = command.clone();
+    assert!(host.state.install_mcp_prompts(catalog));
+    host.state.open_mcp_prompts(Some("demo"));
+    let view = fork_picker::draw(&mut host, 58, 18);
+    assert!(
+        view.contains("Enlarge") && !view.contains("Enter insert"),
+        "{view}"
+    );
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(host.state.composer.is_empty());
+    let full = fork_picker::draw(&mut host, 150, 18);
+    assert!(
+        full.contains(&command) && full.contains("Enter insert"),
+        "{full}"
+    );
+    // The visible binding no longer belongs to this live catalog. A
+    // physical Enter may repaint the server's choices, never insert one.
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )))
+    .await;
+    assert!(host.state.composer.is_empty());
+    let updated = draw(&mut host);
+    assert!(updated.contains("/demo:review") && !updated.contains(&command));
+    assert!(!marker.exists() && provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_prompt_guard_only_a_current_confirmed_action_can_cross_the_host() {
+    let (provider, _fixture, mut host, marker) = prompt_host().await;
+    submit_draft(&mut host, DRAFT).await;
+    assert!(host.awaiting_confirmation_frame());
+    assert!(draw(&mut host).contains("Ctrl+Y fetch"));
+    let Content::Request(request) = &panel(&host).content else {
+        panic!()
+    };
+    let ticket = request.ticket;
+    host.execute_effect(Effect::FetchMcpPrompt(ticket)).await;
+    assert!(!marker.exists());
+    assert!(matches!(&panel(&host).content, Content::Request(req) if req.phase == Phase::Confirm));
+    if let Overlay::McpPrompt(menu) = &mut host.state.overlay {
+        menu.check_screen(ratatui::layout::Size::new(101, 22));
+    }
+    assert!(prompt_press(&mut host, false).is_empty());
+    assert!(host.awaiting_confirmation_frame());
+    draw(&mut host);
+    assert_eq!(
+        prompt_press(&mut host, false),
+        [Effect::FetchMcpPrompt(ticket)]
+    );
+    assert!(prompt_press(&mut host, false).is_empty());
+    host.handle_terminal_event(Event::Resize(102, 22)).await;
+    draw(&mut host);
+    host.execute_effect(Effect::FetchMcpPrompt(ticket)).await;
+    assert!(!marker.exists());
+    assert!(matches!(&panel(&host).content, Content::Request(req) if req.phase == Phase::Confirm));
+    fetch(&mut host).await;
+    reply(&mut host).await;
+    assert!(draw(&mut host).contains("Enter send all"));
+    host.execute_effect(Effect::SendMcpPrompt(ticket)).await;
+    assert!(provider.turn_requests().is_empty() && !host.state.busy);
+    assert_eq!(
+        prompt_press(&mut host, true),
+        [Effect::SendMcpPrompt(ticket)]
+    );
+    assert!(prompt_press(&mut host, true).is_empty());
+    host.handle_terminal_event(Event::Paste("other".into()))
+        .await;
+    host.execute_effect(Effect::SendMcpPrompt(ticket)).await;
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "1");
+    assert!(provider.turn_requests().is_empty() && !host.state.busy);
+    assert_eq!(host.state.composer.text(), DRAFT);
+}
+
+#[tokio::test]
+async fn mcp_prompt_guard_does_not_insert_after_workspace_change() {
+    let (provider, _fixture, mut host, marker) = prompt_host().await;
+    host.state.open_mcp_prompts(Some("demo"));
+    assert!(draw(&mut host).contains("Enter insert"));
+    host.state.workspace_root.push("stale");
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )))
+    .await;
+    assert!(host.state.composer.is_empty() && host.state.overlay.is_none());
+    assert!(!marker.exists() && provider.turn_requests().is_empty());
 }
 
 #[tokio::test]
@@ -239,6 +499,51 @@ async fn mcp_prompt_partial_omitted_unknown_private_and_unbalanced_arguments_nev
     host_key_plain(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.text(), "/demo:review brief");
     assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_reviewed_words_preserve_contractions_and_quoted_filenames_at_the_server() {
+    let (provider, _fixture, mut host, marker) = prompt_host().await;
+    for (draft, answer) in [
+        ("/demo:review don't", "Contraction arrived"),
+        (
+            r#"/demo:review src/O'Neill.rs "Ada's notes" ''"#,
+            "Filename and style arrived",
+        ),
+    ] {
+        host.state.composer.clear();
+        submit_draft(&mut host, draft).await;
+        fetch(&mut host).await;
+        reply(&mut host).await;
+        let view = draw(&mut host);
+        assert!(
+            view.contains(answer) && view.contains("Enter send all"),
+            "{view}"
+        );
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), draft);
+    }
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "2");
+    assert!(provider.turn_requests().is_empty() && !host.state.busy);
+}
+
+#[tokio::test]
+async fn mcp_reviewed_words_reject_dangling_openers_even_after_apostrophes() {
+    let (provider, _fixture, mut host, marker) = prompt_host().await;
+    for draft in [
+        "/demo:review don't 'unfinished",
+        "/demo:review src/O'Neill.rs '",
+        r#"/demo:review odd"word "unfinished"#,
+        r#"/demo:review "incomplete"tail"#,
+        "/demo:review 'x'y",
+    ] {
+        host.state.composer.clear();
+        submit_draft(&mut host, draft).await;
+        assert!(host.state.overlay.is_none(), "{draft}");
+        assert_eq!(host.state.composer.text(), draft);
+        assert!(host.state.take_direct_prompt().is_none());
+        assert!(!host.state.busy && !marker.exists() && provider.turn_requests().is_empty());
+    }
 }
 
 #[tokio::test]

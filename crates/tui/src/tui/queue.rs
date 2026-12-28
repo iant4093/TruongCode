@@ -19,7 +19,8 @@ pub(super) const WAITING_LABEL: usize = STEER_LABEL + 1;
 // The final slots describe keyboard cues, never mouse targets.
 pub(super) const ENTER_LABEL: usize = WAITING_LABEL + 1;
 pub(super) const BUSY_LABEL: usize = ENTER_LABEL + 1;
-pub(super) type Labels = [Option<ratatui::layout::Rect>; BUSY_LABEL + 1];
+pub(super) const FRONT_LABEL: usize = BUSY_LABEL + 1;
+pub(super) type Labels = [Option<ratatui::layout::Rect>; FRONT_LABEL + 1];
 
 const QUERY_CHARS: usize = 256;
 const OCCUPIED: &str = "Empty the draft and detach files before restoring a follow-up.";
@@ -44,6 +45,17 @@ pub struct QueueRequest {
     clicked: Option<usize>,
     row: Option<(usize, Uuid)>,
     draft: Option<String>,
+}
+
+impl QueueRequest {
+    pub(super) fn enter_review(&self, session: Uuid, revision: Uuid) -> bool {
+        self.action == QueueAction::Inspect { slash: false }
+            && self.session == session
+            && self.revision == revision
+            && self.clicked == Some(ENTER_LABEL)
+            && self.row.is_none()
+            && self.draft.is_none()
+    }
 }
 
 impl fmt::Debug for QueueRequest {
@@ -251,14 +263,28 @@ impl AppState {
         if self.current_busy_line().is_none() {
             return false;
         }
-        let text = self.composer.text();
+        Self::plain_enter_line(&self.composer.text())
+    }
+
+    pub(super) fn enter_front(&self) -> Option<(u64, &str)> {
+        if !self.keymap.queued_enter_steers()
+            || !self.empty_queue_input()
+            || self.terminals.focused()
+        {
+            return None;
+        }
+        let (job, text) = self.followups.enter_front(self.session_id?)?;
+        (text.chars().count() <= 512 && Self::plain_enter_line(text)).then_some((job, text))
+    }
+
+    fn plain_enter_line(text: &str) -> bool {
         text.trim() == text
             && !text.contains('@')
             && !text.chars().any(super::palette::unsafe_character)
-            && super::followups::plain_prompt(&text)
-            && !super::credentials::reserved(&text)
-            && !super::editor::sensitive_line(&text)
-            && !opencode_core::agent::contains_background_result(&text)
+            && super::followups::plain_prompt(text)
+            && !super::credentials::reserved(text)
+            && !super::editor::sensitive_line(text)
+            && !opencode_core::agent::contains_background_result(text)
             && !text.starts_with("[Forwarded from chat ")
     }
 
@@ -286,12 +312,19 @@ impl AppState {
                 .is_some_and(|s| self.followups.running(s) && !self.followups.delivery_pending(s))
     }
 
-    pub(super) fn may_review_by_enter(&self) -> bool {
+    fn empty_queue_input(&self) -> bool {
         self.composer.is_empty()
             && self.selected_tool.is_none()
             && self.queued().is_some()
             && self.may_use_busy_enter()
-            && self.pending_steer_id().is_none()
+    }
+
+    pub(super) fn may_review_by_enter(&self) -> bool {
+        self.empty_queue_input() && self.pending_steer_id().is_none()
+    }
+
+    pub(super) fn queue_enter_available(&self) -> bool {
+        self.may_review_by_enter() || self.enter_front().is_some()
     }
 
     pub(super) fn explain_busy_enter(&mut self) {
@@ -1156,12 +1189,12 @@ impl AppState {
 
     pub(super) fn begin_queue_delivery(
         &mut self,
-        source: Source,
+        job: u64,
+        index: usize,
         owner: SessionRecord,
         receipt: Uuid,
     ) {
-        self.followups
-            .wait_for_delivery(owner, source.job, source.index, receipt);
+        self.followups.wait_for_delivery(owner, job, index, receipt);
         self.close_queue();
         self.push_notice(
             NoticeKind::Info,

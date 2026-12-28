@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::McpTransport;
 
 mod field;
+pub(crate) use field::safe as safe_form_label;
 use field::{checked, Field};
 
 type Checked<T> = Result<T, &'static str>;

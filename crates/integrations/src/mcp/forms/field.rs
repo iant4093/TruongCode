@@ -31,7 +31,7 @@ enum Kind {
 // Reject credential collection, control characters and lookalike redirects.
 // This supplements the always-visible warning. Labels and descriptions
 // remain untrusted content and can never change the actual wire values.
-fn safe(s: &str, limit: usize) -> bool {
+pub(crate) fn safe(s: &str, limit: usize) -> bool {
     if s.is_empty()
         || s.trim() != s
         || s.len() > limit * 4

@@ -223,6 +223,44 @@ describe('MCP prompt delivery identity', () => {
     }
   }
 
+  it.each(['send', 'queue', 'steer'])('retains an incomplete quoted MCP %s until it is corrected', async (delivery) => {
+    const prompt = {
+      ...initial,
+      arguments: [...initial.arguments, { name: 'style', required: false, description: null }],
+    };
+    bridge.prompts = [prompt];
+    await mount(delivery !== 'send', false, 'build');
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) => {
+      if (name === 'invoke_mcp_prompt') return { server: prompt.server, name: prompt.name, text: 'Expanded review' };
+      if (name === 'send_prompt' || name === 'steer_prompt') return { session_id: owner.id, message_id: 'accepted' };
+      return host(name, ...args);
+    });
+    const unfinished = "/peer_one:review don't 'unfinished";
+    const input = await typeDraft(unfinished);
+    await enterDraft(delivery === 'queue');
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'invoke_mcp_prompt')).toEqual([]);
+    expectNoSubmissions();
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expect(input.value).toBe(unfinished);
+    expect(container.querySelector('.composer-mcp-hint-error')?.textContent)
+      .toBe('Close each quoted argument and leave a space between values.');
+
+    await typeDraft(`/peer_one:review don't "Ada's notes"`);
+    expect(container.querySelector('.composer-mcp-hint-error')).toBeNull();
+    await enterDraft(delivery === 'queue');
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'invoke_mcp_prompt'))
+      .toEqual([['invoke_mcp_prompt', {
+        expectedWorkspace: '/work/demo', expected: prompt, arguments: { topic: "don't", style: "Ada's notes" },
+      }]]);
+    const sent = bridge.invoke.mock.calls.filter(([name]) => ['send_prompt', 'send_prompt_to_session', 'steer_prompt'].includes(name));
+    expect(sent.map(([name, { prompt }]) => [name, prompt])).toEqual(
+      delivery === 'queue' ? [] : [[delivery === 'send' ? 'send_prompt' : 'steer_prompt', 'Expanded review']],
+    );
+    expect(queueForSession(loadQueueStore(), owner.id).map((row) => row.text))
+      .toEqual(delivery === 'queue' ? ['Expanded review'] : []);
+  });
+
   it('never forwards a restored command to a freshly connected server without reselection', async () => {
     bridge.prompts = [initial];
     await mount(false, false, 'build', false, [], '/peer_one:review private');

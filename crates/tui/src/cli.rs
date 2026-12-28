@@ -101,7 +101,7 @@ use opencode_core::permission::engine::PermissionMode;
 use opencode_core::snapshot::SnapshotError;
 use opencode_integrations::config::{
     catalog_for, load_config, ConfigError, ConfigLoader, ConfigPaths, CustomAgentDefinition,
-    MissingApiKey,
+    LoadedConfig, MissingApiKey,
 };
 use opencode_integrations::mcp::{McpServerOutcome, OAuthError};
 use opencode_storage::git_review::GitReviewOptions;
@@ -388,12 +388,14 @@ pub struct RunArgs {
     /// Pass --title "" for a short title from the positional prompt alone.
     /// Uses up to 50 UTF-16 units plus ... if shortened, without including
     /// redirected input or file contents. The title is saved in history.
+    /// With --format opencode, resuming without --fork ignores --title.
     #[arg(long, value_name = "TEXT")]
     pub title: Option<String>,
     /// Archive the new session or fork before sending the prompt.
     ///
     /// Archived sessions are skipped by --continue. Use --session to
     /// explicitly resume one without changing its archive status.
+    /// With --format opencode, resuming without --fork ignores --archived.
     #[arg(long)]
     pub archived: bool,
     /// Continue a top-level session UUID belonging to this workspace.
@@ -821,7 +823,8 @@ pub struct AuthListArgs {
 pub struct LoginArgs {
     /// Catalog provider ID. Omit to choose in a terminal. When global MCP
     /// sign-ins are available, the picker offers those too. Use --method api
-    /// to see only catalog providers.
+    /// to see only catalog providers. For --method mcp supply the global
+    /// login group name instead.
     pub provider: Option<String>,
     /// Save and select a named local key, retaining the previous profile.
     #[arg(long)]
@@ -833,6 +836,9 @@ pub struct LoginArgs {
     /// alone to rotate the selected profile. Missing fields require a terminal.
     /// Profile names use 1–64 ASCII letters, digits, dots, dashes or underscores.
     /// Never put a key in an answer. Enter it privately or pipe it to stdin.
+    ///
+    /// With --method mcp use non-secret group fields instead. Supply strings
+    /// directly and use JSON for other values, including lists of choices.
     #[arg(
         long,
         value_name = "FIELD=VALUE",
@@ -853,11 +859,51 @@ pub struct LoginArgs {
     /// Use browse in a terminal to choose from global MCP sign-ins and
     /// API providers together. Omit the provider, --profile and --answer.
     /// Selecting MCP requires a separate browser confirmation.
-    #[arg(long, value_parser = ["api", "api-key", "env", "profile", "browse"])]
+    ///
+    /// Use mcp with a named sign-in group from global config.toml. Each set of
+    /// answers selects one existing MCP server. Answers stay local. For
+    /// example, given registered servers east and west, use these settings
+    ///
+    /// [mcp.logins.team]
+    /// fields = [{ key="region", type="string", options=["us","eu"], required=true }]
+    /// routes = [{ server="east", answers={region="us"} }, { server="west", answers={region="eu"} }]
+    ///
+    /// Run opencode-rs auth login team --method mcp --answer region=eu
+    #[arg(long, verbatim_doc_comment, value_parser = ["api", "api-key", "env", "profile", "browse", "mcp"])]
     pub method: Option<String>,
+    /// Print the MCP authorization link on stderr for manual sign-in.
+    /// Required for --method mcp without a terminal. Never share the link.
+    #[arg(long, requires = "method")]
+    pub no_browser: bool,
+}
+
+impl Command {
+    fn login_args(&self) -> Option<&LoginArgs> {
+        match self {
+            Self::Login(args)
+            | Self::Auth(AuthArgs {
+                command: AuthCommand::Login(args),
+            }) => Some(args),
+            _ => None,
+        }
+    }
 }
 
 impl LoginArgs {
+    fn mcp_group(&self) -> bool {
+        self.method.as_deref() == Some("mcp")
+    }
+
+    fn validate_browser(&self) -> Result<(), &'static str> {
+        if self.no_browser && !self.mcp_group() {
+            return Err("Use --no-browser only with --method mcp.");
+        }
+        if self.mcp_group() && (self.profile.is_some() || self.provider.is_none()) {
+            return Err("Supply a global MCP login group name and omit --profile.");
+        }
+        Ok(())
+    }
+
     fn checks_environment(&self) -> bool {
         self.method.as_deref() == Some("env")
     }
@@ -1108,7 +1154,19 @@ pub async fn run(cli: Cli) -> i32 {
     }
     // The root launch option never grants access to a subcommand.
     let auto = cli.auto && cli.command.is_none();
-    let command = cli.command.unwrap_or(Command::Tui(cli.interactive));
+    let mut command = cli.command.unwrap_or(Command::Tui(cli.interactive));
+    if let Command::Run(args) = &mut command {
+        // In OpenCode these are creation options. Ignore them before
+        // --title="" can defer logging or derive a title from input.
+        if args.format == Some(RunFormat::OpenCode)
+            && !args.ephemeral
+            && !args.fork
+            && (args.continue_session || args.session.is_some())
+        {
+            args.title = None;
+            args.archived = false;
+        }
+    }
     if matches!(&command, Command::Session(args) if args.incompatible_search_format()) {
         eprintln!("error: --format opencode cannot be used with --search. Use --format json for search results.");
         return EXIT_ERROR;
@@ -1119,14 +1177,14 @@ pub async fn run(cli: Cli) -> i32 {
             return EXIT_ERROR;
         }
     }
-    let login = match &command {
-        Command::Login(args)
-        | Command::Auth(AuthArgs {
-            command: AuthCommand::Login(args),
-        }) => Some(args),
-        _ => None,
-    };
-    if !login.is_some_and(LoginArgs::checks_environment)
+    let login = command.login_args();
+    if let Some(args) = login {
+        if let Err(reason) = args.validate_browser() {
+            eprintln!("{reason}");
+            return EXIT_ERROR;
+        }
+    }
+    if !login.is_some_and(|args| args.checks_environment() || args.mcp_group())
         && !matches!(
             &command,
             Command::Upgrade(_)
@@ -1298,6 +1356,7 @@ fn print_missing_key_hint(missing: &MissingApiKey) {
 
 struct RunSetup<'a> {
     stage: &'a mut RunStage,
+    reviewed_agent: Option<String>,
     attachments: Vec<UserAttachment>,
     output: final_output::RunOutput,
 }
@@ -1490,9 +1549,14 @@ async fn run_command(
             None => loaded.resolve_mode_model(mode)?,
         };
     }
-    let explicit_agent = if let Some(requested) = args.agent.as_deref() {
-        *stage = RunStage::Agent;
-        let selected = primary_agent(loaded.custom_agents.values(), requested)?;
+    *stage = RunStage::Agent;
+    let reviewed_agent = review_launch_agent(
+        &loaded,
+        options.repository.as_ref(),
+        existing.as_ref(),
+        args.agent.as_deref(),
+    )?;
+    if args.agent.is_some() {
         if !args.ephemeral && log_level.is_some() {
             logging::init(log_level);
         }
@@ -1501,11 +1565,8 @@ async fn run_command(
                 SqliteRepository::open_existing(runtime::database_path(&loaded.paths))
                     .map_err(runtime::history_open_error)?;
         }
-        *stage = RunStage::Model;
-        selected
-    } else {
-        None
-    };
+    }
+    *stage = RunStage::Model;
     let check_route = args.fast || !attachments.is_empty();
     if implicit_log && !check_route {
         logging::init(None);
@@ -1515,13 +1576,9 @@ async fn run_command(
         // Resolve credentials and custom model fallbacks once. An impossible
         // request must not start MCP, snapshots, or a new local history.
         *stage = RunStage::Agent;
-        let candidate = match (args.agent.as_ref(), existing.as_ref()) {
-            (None, Some(source)) => prepared.session_agent(source.id)?,
-            _ => explicit_agent,
-        };
         validate_run_route(
             &prepared.primary_models(),
-            candidate.as_deref(),
+            reviewed_agent.as_deref(),
             &args,
             model_note.is_some(),
             &attachments,
@@ -1549,6 +1606,7 @@ async fn run_command(
         variant,
         RunSetup {
             stage,
+            reviewed_agent,
             attachments,
             output,
         },
@@ -1651,6 +1709,27 @@ fn resolve_continued_session(
         return Err(CliError::Message(FORK_SOURCE_REQUIRED.into()));
     }
     Ok(None)
+}
+
+/// Resolve only the active selection before startup. An explicit Build or
+/// Plan choice replaces a saved custom agent, even if its model is stale.
+fn review_launch_agent(
+    loaded: &LoadedConfig,
+    repository: Option<&SqliteRepository>,
+    existing: Option<&SessionRecord>,
+    requested: Option<&str>,
+) -> Result<Option<String>, CliError> {
+    let selected = match (requested, existing) {
+        (Some(name), _) => primary_agent(loaded.custom_agents.values(), name)?,
+        (None, Some(session)) => repository
+            .ok_or_else(session::history_unavailable)?
+            .get_session_agent(session.id)
+            .map_err(|_| session::history_unavailable())?,
+        (None, None) => None,
+    };
+    runtime::primary_override(loaded, selected.as_deref())
+        .map_err(|message| CliError::Message(message.into()))?;
+    Ok(selected)
 }
 
 /// Repeat the launch check against the actual wired agents before
@@ -1767,7 +1846,10 @@ fn read_session_selection(
         None => None,
     };
     let stored = match &existing {
-        Some(session) => runtime.repository.get_session_agent(session.id)?,
+        Some(session) => runtime
+            .repository
+            .get_session_agent(session.id)
+            .map_err(|_| session::history_unavailable())?,
         None => None,
     };
     Ok(SessionSelection {
@@ -1784,17 +1866,18 @@ fn select_session(
     existing: Option<SessionRecord>,
     mode: AgentMode,
     requested_agent: Option<&str>,
+    reviewed_agent: Option<&str>,
     fork: bool,
-    title: Option<&str>,
     report: impl FnMut(LaunchNotice),
 ) -> Result<(Option<SessionRecord>, Option<String>), CliError> {
     let selection = read_session_selection(runtime, existing, requested_agent)?;
-    apply_session_selection(runtime, selection, mode, fork, title, report)
+    apply_session_selection(runtime, selection, reviewed_agent, mode, fork, None, report)
 }
 
 fn apply_session_selection(
     runtime: &Runtime,
     selection: SessionSelection,
+    reviewed_agent: Option<&str>,
     mode: AgentMode,
     fork: bool,
     title: Option<&str>,
@@ -1805,6 +1888,17 @@ fn apply_session_selection(
         explicit_agent,
         stored,
     } = selection;
+    // A running integration may have changed the saved selection or the
+    // catalog. Keep the earlier media diagnostics, then check the exact agent
+    // and its declared route before any fork, mode change or first message.
+    let current = explicit_agent.as_ref().unwrap_or(&stored).as_deref();
+    if current != reviewed_agent {
+        return Err(CliError::Message(
+            "The saved agent changed during startup. Reopen the chat.".into(),
+        ));
+    }
+    runtime::primary_override(&runtime.loaded, current)
+        .map_err(|message| CliError::Message(message.into()))?;
     let (existing, agent) = match existing {
         Some(mut session) => {
             let agent = match &explicit_agent {
@@ -1874,6 +1968,16 @@ fn apply_session_selection(
         }
         None => (None, explicit_agent.flatten()),
     };
+    // Only the final, selected primary may cause a fallback. A preferred
+    // model can be present in the catalog but lack a usable provider key.
+    if agent
+        .as_deref()
+        .is_some_and(|name| runtime.exact_primary_model(name).is_none())
+    {
+        report(LaunchNotice::Warning(
+            "Agent model unavailable. Using the selected chat model.".into(),
+        ));
+    }
     Ok((existing, agent))
 }
 
@@ -1969,6 +2073,7 @@ async fn run_with_runtime(
     let (existing, agent) = apply_session_selection(
         runtime,
         selection,
+        setup.reviewed_agent.as_deref(),
         mode,
         args.fork,
         args.title.as_deref(),
@@ -2001,6 +2106,7 @@ async fn execute_run(
         stage,
         attachments,
         output,
+        ..
     } = setup;
     *stage = RunStage::Session;
     let opencode = args.format == Some(RunFormat::OpenCode);
@@ -4126,6 +4232,9 @@ async fn doctor_command(args: DoctorArgs) -> Result<i32, CliError> {
 // ---------------------------------------------------------------------------
 
 async fn login_command(args: LoginArgs) -> Result<i32, CliError> {
+    if args.mcp_group() {
+        return Box::pin(auth::mcp_login::run(&args)).await;
+    }
     if args.checks_environment() {
         return auth::login::check_environment(&args);
     }

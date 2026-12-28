@@ -18,6 +18,7 @@
 
 pub(super) mod browse;
 pub(super) mod login;
+pub(super) mod mcp_login;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;

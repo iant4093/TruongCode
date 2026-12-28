@@ -243,6 +243,65 @@ async fn observed_vetoes_timeouts_and_partial_streams_never_announce_a_retry() {
 }
 
 #[tokio::test]
+async fn zero_stage_limits_fail_locally_even_before_fast_or_structured_delivery() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/private-route", listener.local_addr().unwrap());
+    let schema = serde_json::json!({"type":"object","description":"private shape"});
+    for (stage, limits) in [
+        (
+            "headers",
+            ProviderTimeouts {
+                headers: Duration::ZERO,
+                ..Default::default()
+            },
+        ),
+        (
+            "stream_idle",
+            ProviderTimeouts {
+                stream_idle: Duration::ZERO,
+                ..Default::default()
+            },
+        ),
+        (
+            "error_body",
+            ProviderTimeouts {
+                error_body: Duration::ZERO,
+                ..Default::default()
+            },
+        ),
+    ] {
+        for provider in [
+            Adapter::Anthropic.provider(base.clone(), limits),
+            Adapter::Chat.provider(base.clone(), limits),
+            Adapter::Chat.provider(format!("{base}/responses"), limits),
+        ] {
+            let retry: opencode_core::provider::RetryObserver =
+                Arc::new(|_, _, _| panic!("invalid deadline entered retry"));
+            for attempt in [
+                provider.stream(request()),
+                provider.stream_observed(request(), false, retry.clone()),
+                provider.stream_fast(request()),
+                provider.stream_structured(request(), false, retry.clone(), &schema),
+            ] {
+                let err = attempt
+                    .now_or_never()
+                    .expect("must reject before I/O")
+                    .err()
+                    .expect("accepted invalid duration");
+                assert_eq!(
+                    err,
+                    ProviderError::Other(format!(
+                        "Provider timeout {stage} must be greater than zero."
+                    ))
+                );
+                assert!(!err.is_retryable());
+                assert!(err.retry_after().is_none());
+                assert!(listener.accept().now_or_never().is_none());
+            }
+        }
+    }
+}
+#[tokio::test]
 async fn malformed_configuration_never_reaches_the_listener_or_announces_a_retry() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local = format!("http://{}", listener.local_addr().unwrap());

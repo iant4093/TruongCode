@@ -301,7 +301,7 @@ impl<'a> Menu<'a> {
     }
 }
 
-fn split_row(text: &str, width: usize) -> Vec<&str> {
+pub(super) fn split_row(text: &str, width: usize) -> Vec<&str> {
     let mut lines = Vec::new();
     let mut start = 0;
     let mut end = 0;

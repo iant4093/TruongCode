@@ -94,6 +94,9 @@ impl AppState {
 
     pub(super) fn handle_paste_from(&mut self, text: &str, original: bool) {
         self.reset_interrupt();
+        if let super::state::Overlay::McpPrompt(menu) = &mut self.overlay {
+            menu.interrupt_for_paste();
+        }
         if let super::state::Overlay::Mcp(menu) = &mut self.overlay {
             // A paste at confirmation is never a change to the selected
             // server. Keep the review inert through redraw until Esc.
@@ -313,7 +316,7 @@ impl AppState {
             return;
         }
         if let super::state::Overlay::McpPrompt(menu) = &mut self.overlay {
-            if self.pending_permission.is_none() && text.len() <= MAX_PASTE_BYTES {
+            if self.pending_permission.is_none() {
                 menu.edit(Some(text));
             }
             return;

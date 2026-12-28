@@ -176,6 +176,7 @@ mod tool;
 mod transport;
 
 pub use app_views::{McpAppDocument, McpAppLink};
+pub(crate) use forms::safe_form_label;
 pub use forms::{
     McpForm, McpFormAnswer, McpFormHandler, McpFormOption, McpFormOrigin, McpFormOutcome,
     McpFormPrompt,

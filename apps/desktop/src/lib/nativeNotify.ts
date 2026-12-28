@@ -25,6 +25,15 @@ export type NotificationSendResult = {
   content: NotificationContent;
 };
 
+// Generic notifications cannot issue a tap receipt. Keep a one-use
+// eligibility check off the notification and out of the OS payload.
+const pending = new WeakMap<NotificationContext, () => boolean>();
+export function guardedNotification(context: NotificationContext, current: () => boolean) {
+  const request = { ...context };
+  pending.set(request, current);
+  return request;
+}
+
 /** Check (and if needed request) OS permission to show desktop notifications. */
 export async function ensureNotificationPermission(): Promise<NotificationPermissionResult> {
   try {
@@ -45,6 +54,8 @@ export async function sendDesktopNotification(
   context: NotificationContext = {},
   activation?: NotificationDelivery,
 ): Promise<NotificationSendResult> {
+  const current = pending.get(context);
+  pending.delete(context);
   const content = formatNotification(kind, context);
   const permission = await ensureNotificationPermission();
   if (permission !== 'granted') {
@@ -53,6 +64,7 @@ export async function sendDesktopNotification(
   let revoke: (() => void) | undefined;
   try {
     await activation?.ready();
+    if (current && !current()) return { status: 'stale', content };
     const receipt = activation?.issue();
     if (receipt === false) return { status: 'stale', content };
     revoke = receipt?.revoke;

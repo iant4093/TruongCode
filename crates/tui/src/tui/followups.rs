@@ -119,6 +119,9 @@ pub(super) struct Followups {
     delivery: Option<PendingDelivery>,
     drafts: HashMap<Uuid, Drafts>,
     active: Option<(Uuid, u64)>,
+    // Only a fresh append to this turn's queue can arm the optional
+    // empty-composer shortcut. A pause, reorder or new job retires it.
+    enter_front: Option<Uuid>,
     /// Invalidates position-based editor actions across mutations and turns.
     revision: Uuid,
 }
@@ -174,6 +177,30 @@ impl Followups {
             && !self.delivery_pending(session)
             && !self.has_direct(session))
         .then_some(job)
+    }
+
+    // Explicitly queued input can follow accepted steers from this turn.
+    // An old, missing or uncertain receipt must remain a separate review.
+    fn accepts_front(&self, session: Uuid, job: u64) -> bool {
+        self.steerable == Some((session, job))
+            && self.active == self.steerable
+            && !self.delivery_pending(session)
+            && self
+                .direct
+                .iter()
+                .filter(|item| item.owner.id == session)
+                .all(|item| item.job == job && item.delivery == Delivery::Pending)
+    }
+
+    pub(super) fn enter_front(&self, session: Uuid) -> Option<(u64, &str)> {
+        let (_, job) = self.steerable?;
+        if !self.accepts_front(session, job)
+            || self.enter_front != Some(self.revision)
+            || !self.mergeable(session, 0)
+        {
+            return None;
+        }
+        Some((job, self.list(session)?.front()?.as_str()))
     }
 
     pub(super) fn wait_for_delivery(
@@ -676,12 +703,18 @@ impl AppState {
                 warning
             } else {
                 let origin = self.composer.queue_origin(&draft);
+                let eligible = if self.followups.waiting(session) {
+                    self.followups.enter_front(session).is_some()
+                } else {
+                    self.followups.accepts_front(session, job) && origin.mergeable
+                };
                 self.followups
                     .drafts
                     .entry(session)
                     .or_default()
                     .push(draft, origin);
                 self.followups.revision = Uuid::new_v4();
+                self.followups.enter_front = eligible.then_some(self.followups.revision);
                 self.composer.clear();
                 return;
             };

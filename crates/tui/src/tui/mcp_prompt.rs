@@ -8,6 +8,7 @@ use super::{
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_integrations::mcp::McpPromptInfo;
 use opencode_storage::repository::SessionRecord;
+use ratatui::layout::Size;
 use std::{fmt, sync::Arc};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -73,16 +74,18 @@ pub(super) struct List {
     pub(super) server: Option<String>,
     pub(super) rows: Vec<Binding>,
     pub(super) query: String,
+    pub(super) filter_rejected: bool,
     pub(super) matches: Vec<usize>,
     pub(super) selected: usize,
 }
 
 impl List {
-    fn new(rows: Vec<Binding>, server: Option<&str>, query: &str) -> Self {
+    fn new(rows: Vec<Binding>, server: Option<&str>) -> Self {
         let mut list = Self {
             server: server.map(str::to_owned),
             rows,
-            query: query.to_owned(),
+            query: String::new(),
+            filter_rejected: false,
             matches: Vec::new(),
             selected: 0,
         };
@@ -92,6 +95,10 @@ impl List {
 
     fn filter(&mut self) {
         self.selected = 0;
+        if self.filter_rejected {
+            self.matches.clear();
+            return;
+        }
         let query = self.query.to_lowercase();
         self.matches = self
             .rows
@@ -124,12 +131,32 @@ pub(super) enum Content {
     Request(Box<Invocation>),
 }
 
+// Bind the selected command or exact request phase to this frame. The
+// invocation already owns its private draft and response. Do not copy
+// either into the receipt when the viewport moves.
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Insert,
+    Fetch(Uuid),
+    Send(Uuid),
+}
+
+#[derive(Clone, PartialEq)]
+struct Paint {
+    screen: Size,
+    top: usize,
+    binding: Binding,
+    action: Action,
+    confirmed: bool,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct Panel {
     pub(super) session: Uuid,
     pub(super) epoch: u64,
     pub(super) content: Content,
-    pub(super) visible: bool,
+    pub(super) paste_blocked: bool,
+    paint: Option<Paint>,
     pub(super) top: usize,
     pub(super) page: usize,
     pub(super) max: usize,
@@ -147,23 +174,93 @@ impl Panel {
             session,
             epoch,
             content,
-            visible: false,
+            paste_blocked: false,
+            paint: None,
             top: 0,
             page: 1,
             max: 0,
         }
     }
 
+    fn target(&self) -> Option<(Action, &Binding)> {
+        if self.paste_blocked {
+            return None;
+        }
+        match &self.content {
+            Content::Browse(list) => Some((Action::Insert, list.selection()?)),
+            Content::Request(request) => {
+                let action = match request.phase {
+                    Phase::Confirm => Action::Fetch(request.ticket),
+                    Phase::Preview(_) => Action::Send(request.ticket),
+                    Phase::Loading => return None,
+                };
+                Some((action, &request.binding))
+            }
+        }
+    }
+
+    pub(super) fn mark_visible(&mut self, screen: Size) {
+        self.paint = self.target().map(|(action, binding)| Paint {
+            screen,
+            top: self.top,
+            binding: binding.clone(),
+            action,
+            confirmed: false,
+        });
+    }
+
+    pub(super) fn check_screen(&mut self, screen: Size) {
+        if self
+            .paint
+            .as_ref()
+            .is_some_and(|paint| paint.screen != screen)
+        {
+            self.disarm();
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.paint = None;
+    }
+
+    pub(super) fn visible(&self) -> bool {
+        self.paint.as_ref().is_some_and(|paint| {
+            paint.top == self.top && self.target() == Some((paint.action, &paint.binding))
+        })
+    }
+
+    pub(super) fn confirmed(&self) -> bool {
+        self.visible() && self.paint.as_ref().is_some_and(|paint| paint.confirmed)
+    }
+
+    pub(super) fn awaiting_frame(&self) -> bool {
+        self.target().is_some() && !self.visible()
+    }
+
+    pub(super) fn interrupt_for_paste(&mut self) {
+        self.disarm();
+        if matches!(self.content, Content::Request(_)) {
+            self.paste_blocked = true;
+        }
+    }
+
     pub(super) fn edit(&mut self, text: Option<&str>) {
         if let Content::Browse(list) = &mut self.content {
-            self.visible = false;
+            self.paint = None;
+            if list.filter_rejected {
+                return;
+            }
             if let Some(text) = text {
                 let remaining = 128usize.saturating_sub(list.query.chars().count());
-                list.query.extend(
-                    text.chars()
-                        .filter(|&c| !unsafe_character(c))
-                        .take(remaining),
-                );
+                if text.len() > 4 * remaining
+                    || text.chars().count() > remaining
+                    || text.chars().any(unsafe_character)
+                {
+                    list.query.clear();
+                    list.filter_rejected = true;
+                } else {
+                    list.query.push_str(text);
+                }
             } else {
                 list.query.pop();
             }
@@ -172,7 +269,7 @@ impl Panel {
     }
 
     pub(super) fn step(&mut self, delta: isize) {
-        self.visible = false;
+        self.disarm();
         if let Content::Browse(list) = &mut self.content {
             list.selected = list
                 .selected
@@ -214,18 +311,19 @@ impl AppState {
             .retain(|c| !matches!(c.kind, SlashCommandKind::McpPrompt(_)));
         self.commands.extend(commands.iter().map(Binding::command));
         if let Overlay::McpPrompt(menu) = &mut self.overlay {
-            match &menu.content {
+            match &mut menu.content {
                 Content::Browse(list) => {
-                    let mut next = List::new(commands, list.server.as_deref(), &list.query);
-                    if let Some(old) = list.selection() {
-                        next.selected = next
+                    let previous = list.selection().cloned();
+                    list.rows = commands;
+                    list.filter();
+                    if let Some(old) = previous {
+                        list.selected = list
                             .matches
                             .iter()
-                            .position(|&i| &next.rows[i] == old)
+                            .position(|&i| list.rows[i] == old)
                             .unwrap_or_default();
                     }
-                    menu.content = Content::Browse(next);
-                    menu.visible = false;
+                    menu.disarm();
                 }
                 Content::Request(request) if !commands.contains(&request.binding) => {
                     self.close_overlay();
@@ -337,7 +435,7 @@ impl AppState {
         if !self.tab_idle() || self.worker_parent.is_some() {
             return;
         }
-        let list = List::new(self.bound_commands().cloned().collect(), server, "");
+        let list = List::new(self.bound_commands().cloned().collect(), server);
         self.overlay = Overlay::McpPrompt(Box::new(Panel::new(
             session,
             self.transcript_epoch,
@@ -372,6 +470,7 @@ impl AppState {
     }
 
     pub(super) fn mcp_prompt_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let eligible = self.tab_idle() && self.worker_parent.is_none() && !self.directory_blurred;
         let Overlay::McpPrompt(menu) = &mut self.overlay else {
             return vec![];
         };
@@ -388,6 +487,25 @@ impl AppState {
             self.suppress_repeat = true;
             return vec![];
         }
+        if !eligible || menu.paste_blocked {
+            menu.disarm();
+            return vec![];
+        }
+        if press
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('u' | 'U'))
+        {
+            if let Content::Browse(list) = &mut menu.content {
+                if list.filter_rejected || !list.query.is_empty() {
+                    list.filter_rejected = false;
+                    list.query.clear();
+                    list.filter();
+                    menu.disarm();
+                    self.suppress_repeat = true;
+                }
+            }
+            return vec![];
+        }
         if key.modifiers == KeyModifiers::SHIFT {
             if let KeyCode::Char(c) = key.code {
                 menu.edit(Some(&c.to_string()));
@@ -400,35 +518,34 @@ impl AppState {
                 KeyCode::PageDown => menu.step(menu.page as isize),
                 KeyCode::Home => menu.step(isize::MIN),
                 KeyCode::End => menu.step(isize::MAX),
-                KeyCode::Char(c) if !unsafe_character(c) => menu.edit(Some(&c.to_string())),
+                KeyCode::Char(c) => menu.edit(Some(&c.to_string())),
                 KeyCode::Backspace => menu.edit(None),
                 _ => {}
             }
         }
-        if !press || !menu.visible {
+        if !press || !menu.visible() {
             return vec![];
         }
-        match &menu.content {
-            Content::Browse(list) if plain && key.code == KeyCode::Enter => {
-                if let Some(binding) = list.selection().cloned() {
-                    self.insert_mcp_prompt(binding, true);
-                }
+        let Some(paint) = menu.paint.as_mut().filter(|paint| !paint.confirmed) else {
+            return vec![];
+        };
+        match paint.action {
+            Action::Insert if plain && key.code == KeyCode::Enter => {
+                let binding = paint.binding.clone();
+                self.insert_mcp_prompt(binding, true);
             }
-            Content::Request(request)
+            Action::Fetch(ticket)
                 if key.modifiers == KeyModifiers::CONTROL
-                    && matches!(key.code, KeyCode::Char('y' | 'Y'))
-                    && request.phase == Phase::Confirm =>
+                    && matches!(key.code, KeyCode::Char('y' | 'Y')) =>
             {
+                paint.confirmed = true;
                 self.suppress_repeat = true;
-                return vec![Effect::FetchMcpPrompt(request.ticket)];
+                return vec![Effect::FetchMcpPrompt(ticket)];
             }
-            Content::Request(request)
-                if plain
-                    && key.code == KeyCode::Enter
-                    && matches!(request.phase, Phase::Preview(_)) =>
-            {
+            Action::Send(ticket) if plain && key.code == KeyCode::Enter => {
+                paint.confirmed = true;
                 self.suppress_repeat = true;
-                return vec![Effect::SendMcpPrompt(request.ticket)];
+                return vec![Effect::SendMcpPrompt(ticket)];
             }
             _ => {}
         }

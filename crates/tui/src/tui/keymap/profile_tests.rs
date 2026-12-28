@@ -107,7 +107,10 @@ fn busy_steer_enter_never_grants_an_ordinary_enter_binding() {
     assert!(Stroke::parse("return").is_none());
     let enter = Stroke::PLAIN_ENTER;
     for action in Action::ALL {
-        let scoped = matches!(action, Action::BusySteer | Action::FindNext);
+        let scoped = matches!(
+            action,
+            Action::BusySteer | Action::QueuedSteer | Action::FindNext
+        );
         assert_eq!(enter.accepted_by(*action), scoped);
         assert_eq!(action.parse("enter").is_some(), scoped);
         assert!(!scoped || action.scope() != Scope::Prompt);
@@ -403,4 +406,39 @@ fn profile_save_preserves_nested_keys_and_refuses_structural_stale_edits() {
         .contains("session.toggle.thinking"));
     fs::write(root.join(FILE), PROFILE).unwrap();
     assert!(Keymap::read(&root, &root).is_none());
+}
+
+#[test]
+fn empty_enter_requires_a_distinct_scoped_binding_and_cannot_shadow_draft_or_find() {
+    let empty = Stroke::PLAIN_ENTER;
+    let initial: Keymap =
+        serde_json::from_str(r#"{"prompt.steer.busy":"enter","session.find.next":"enter"}"#)
+            .unwrap();
+    assert!(!initial.queued_enter_steers());
+    let both:Keymap=serde_json::from_str(r#"{"keybinds":{"prompt.steer.busy":"enter","prompt.steer.queued":"return","session.find.next":"enter"}}"#).unwrap();
+    assert!(both.busy_enter_steers() && both.queued_enter_steers() && both.find_enter_cycles());
+    assert!(initial.enables_enter_steering(&both));
+    assert!(!both.enables_enter_steering(&initial));
+    assert_eq!(both.bound(empty), None);
+    assert!(!both.replaced(empty));
+    assert_eq!(both.active(Action::QueuedSteer), [empty]);
+    assert_eq!(
+        both.active(Action::QueuePrompt),
+        initial.active(Action::QueuePrompt)
+    );
+    let off = both.revised(Action::BusySteer, None).unwrap();
+    assert!(!off.busy_enter_steers() && off.queued_enter_steers());
+    let reset = both.revised(Action::QueuedSteer, None).unwrap();
+    assert!(reset.busy_enter_steers() && reset.find_enter_cycles() && !reset.queued_enter_steers());
+    for bad in [
+        r#"{"prompt.steer.queued":"enter,ctrl+s"}"#,
+        r#"{"prompt.steer.queued":"<leader>enter"}"#,
+        r#"{"prompt.steer.queued":"shift+enter"}"#,
+        r#"{"prompt.steer.queued":"f5"}"#,
+        r#"{"prompt.steer.queued":"enter","prompt.steer.queued":"none"}"#,
+        r#"{"prompt.steer.queued":"enter","session.new":"return"}"#,
+        r#"{"prompt.steer.queued":"enter","prompt.queue":"enter"}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(bad).is_err(), "{bad}");
+    }
 }

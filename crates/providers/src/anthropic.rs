@@ -200,6 +200,7 @@ impl AnthropicProvider {
     }
 
     /// Override the response header, error body and stream inactivity limits.
+    /// Each limit must be positive. A zero limit fails before any request.
     pub fn with_timeouts(mut self, timeouts: ProviderTimeouts) -> Self {
         self.timeouts = timeouts;
         self
@@ -425,6 +426,7 @@ impl AnthropicProvider {
         on_retry: Option<&RetryObserver>,
         schema: Option<&Value>,
     ) -> Result<ProviderStream, ProviderError> {
+        self.timeouts.validate()?;
         let (mut prepared, report_speed) = self.prepare(&request, fast)?;
         if let Some(schema) = schema {
             prepared

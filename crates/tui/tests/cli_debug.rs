@@ -106,6 +106,55 @@ fn paths_use_runtime_locations_even_with_invalid_config_and_no_database() {
 }
 
 #[test]
+fn debug_config_explains_effective_provider_timeouts_without_echoing_private_fields() {
+    let lab = Lab::new();
+    let read = || serde_json::from_str::<Value>(&lab.run(&["config", "--json"])).unwrap();
+    let defaults = read();
+    assert_eq!(defaults["trust"]["provider_timeouts"], "global_only");
+    assert_eq!(
+        defaults["effective"]["provider_timeouts"],
+        serde_json::json!({
+            "headers_ms":600000,"stream_idle_ms":900000,"error_body_ms":10000,
+        })
+    );
+    std::fs::write(
+        &lab.paths.global_config,
+        "[provider_timeouts]\nstream_idle_ms=45000\nerror_body_ms=7200",
+    )
+    .unwrap();
+    std::fs::write(
+        &lab.paths.project_config,
+        "[provider_timeouts]\nheaders_ms=700\nerror_body_ms='private-timeout'",
+    )
+    .unwrap();
+    assert_eq!(
+        read()["effective"]["provider_timeouts"],
+        serde_json::json!({
+            "headers_ms":600000,"stream_idle_ms":45000,"error_body_ms":7200,
+        })
+    );
+    let help = lab.run(&["config", "--help"]);
+    for label in [
+        "global config.toml",
+        "[provider_timeouts]",
+        "stream_idle_ms",
+        "error_body_ms",
+        "headers_ms",
+    ] {
+        assert!(help.contains(label), "{label}: {help}");
+    }
+    std::fs::write(
+        &lab.paths.global_config,
+        "[provider_timeouts]\nprivate-timeout=1",
+    )
+    .unwrap();
+    let refused = lab.invoke(&["config", "--json"]);
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    let err = String::from_utf8(refused.stderr).unwrap();
+    assert!(err.contains("global config.toml") && !err.contains("private-timeout"));
+}
+
+#[test]
 fn config_shows_trust_and_effective_settings_without_private_fields() {
     let lab = Lab::new();
     std::fs::write(

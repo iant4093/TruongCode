@@ -19,6 +19,7 @@ import {
   isSessionPinned,
   isSessionSilenced,
   isSessionUnread,
+  quietSessionOutcome,
   loadSessionState,
   markSessionRead,
   markSessionUnread,
@@ -36,6 +37,21 @@ import {
   type SessionStateStorage,
   type SessionUiState,
 } from '../lib/sessionState';
+
+it('separates explicit worker alerts from background outcomes across partial and conflicting owner lists', () => {
+  const chat = { id: 'child', parent_id: null };
+  const board = { activeSession: chat, sessions: [chat] };
+  const cached = {
+    activeSession: { ...chat, parent_id: 'parent' },
+    sessions: [chat, { id: 'parent', parent_id: 'child' }, { id: 'parent', parent_id: 'root' }],
+  };
+  const local = { archived: [] };
+  expect(quietSessionOutcome(chat.id, false, local, null, board)).toBe(false);
+  expect(quietSessionOutcome(chat.id, false, local, null, board, cached)).toBe(true);
+  expect(quietSessionOutcome(chat.id, true, local, null, board, cached)).toBe(false);
+  expect(quietSessionOutcome(chat.id, true, local, { archived: ['other'] }, board, cached)).toBe(false);
+  expect(quietSessionOutcome(chat.id, true, local, { archived: ['root'] }, board, cached)).toBe(true);
+});
 
 /** Build a full overlay state from a partial (T20-style literal + T31 defaults). */
 function ui(patch: Partial<SessionUiState> = {}): SessionUiState {

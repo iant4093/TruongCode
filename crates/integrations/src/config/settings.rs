@@ -81,7 +81,10 @@
 //! against the catalog at load time; [`Config::resolve_mode_model`] reports
 //! [`ConfigError::UnknownModel`]/[`ConfigError::UnknownProvider`] on lookup.
 
+pub mod mcp_login;
+
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use opencode_core::agent::{AutoCompaction, CompactionBuffer};
@@ -224,6 +227,8 @@ pub struct Config {
     /// Reuse direct OpenAI Responses connections over WebSocket. Only a
     /// trusted global opt-in enables this, and the project may disable it.
     pub openai_responses_websocket: bool,
+    /// Optional user-selected limits for provider generation, never set by a workspace.
+    pub provider_timeouts: ProviderTimeoutSettings,
     /// Let the desktop offer read-only MCP App views on explicit user action.
     pub mcp_app_views: bool,
     /// Maximum delegation depth for built-in Build. Defaults to one worker
@@ -246,6 +251,37 @@ pub struct Config {
     /// global config on every call, so the desktop, TUI and CLI all honor the
     /// same saved choice without a restart.
     pub websearch_provider: WebsearchProviderSetting,
+}
+
+/// Trusted global overrides for individual stages of a generation.
+/// No stage limits the total duration of a healthy response.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderTimeoutSettings {
+    /// Time to receive response headers for one request.
+    pub headers_ms: Option<NonZeroU32>,
+    /// Time to the first decoded chunk or between successive chunks.
+    pub stream_idle_ms: Option<NonZeroU32>,
+    /// Time to read a server's diagnostic response.
+    pub error_body_ms: Option<NonZeroU32>,
+}
+
+impl ProviderTimeoutSettings {
+    fn from_global(value: Option<toml::Value>, path: &Path) -> Result<Self, ConfigError> {
+        let Some(value) = value else {
+            return Ok(Self::default());
+        };
+        let invalid = || {
+            ConfigError::Invalid{
+            path:path.to_owned(),
+            message:"[provider_timeouts] accepts only headers_ms, stream_idle_ms and error_body_ms as whole numbers from 1 to 4294967295.".into(),
+        }
+        };
+        if !value.is_table() {
+            return Err(invalid());
+        }
+        value.try_into().map_err(|_| invalid())
+    }
 }
 
 impl Default for Config {
@@ -275,6 +311,7 @@ impl Default for Config {
             anthropic_thinking_titles: false,
             anthropic_thinking_updates: false,
             openai_responses_websocket: false,
+            provider_timeouts: ProviderTimeoutSettings::default(),
             mcp_app_views: false,
             subagent_depth: 1,
             session_control: false,
@@ -420,6 +457,7 @@ pub(super) fn load_with_global(
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawConfig {
+    provider_timeouts: Option<toml::Value>,
     default_model: Option<String>,
     compaction: RawCompaction,
     compaction_threshold: Option<f64>,
@@ -568,6 +606,7 @@ struct RawMcpServer {
 }
 
 struct ConfigLayer {
+    provider_timeouts: ProviderTimeoutSettings,
     default_model: Option<String>,
     compaction_buffer: Option<CompactionBuffer>,
     compaction_keep_tokens: Option<u32>,
@@ -607,6 +646,7 @@ fn load_layer(
 ) -> Result<ConfigLayer, ConfigError> {
     let Some(source) = source else {
         return Ok(ConfigLayer {
+            provider_timeouts: ProviderTimeoutSettings::default(),
             default_model: None,
             compaction_threshold: None,
             compaction_buffer: None,
@@ -780,6 +820,11 @@ fn parse_layer(
     };
 
     Ok(ConfigLayer {
+        provider_timeouts: if scope == PermissionScope::Global {
+            ProviderTimeoutSettings::from_global(raw.provider_timeouts, path)?
+        } else {
+            ProviderTimeoutSettings::default()
+        },
         default_model,
         compaction_threshold,
         compaction_buffer: buffer,
@@ -1036,6 +1081,7 @@ fn merge_layers(
     }
 
     Ok(Config {
+        provider_timeouts: global.provider_timeouts,
         default_model,
         compaction_threshold: threshold.unwrap_or(DEFAULT_COMPACTION_THRESHOLD),
         compaction_buffer: buffer,

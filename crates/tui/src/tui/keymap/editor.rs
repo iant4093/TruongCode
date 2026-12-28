@@ -153,7 +153,7 @@ impl Editor {
                 name: action.label(),
                 operation: operation.title(),
                 chord: *chord,
-                busy: action == Action::BusySteer,
+                busy: action.enter_steer(),
                 find_hint: match action {
                     Action::FindNext => {
                         Some("Enter can cycle matches instead of jumping. Tab will jump.")
@@ -199,6 +199,12 @@ impl Editor {
                     } else {
                         "Enter keeps your draft during a turn. Use Ctrl+S to steer explicitly."
                     }.to_owned());
+                } else if action == Action::QueuedSteer {
+                    lines.push(if next.queued_enter_steers() {
+                        "With an empty draft, Enter sends the first queued line to the active turn when “Enter steers queued” and the full text are visible. This can incur model costs."
+                    } else {
+                        "With an empty draft, Enter pauses and reviews the queue."
+                    }.to_owned());
                 } else if action.scope() == super::Scope::Find {
                     let behavior = if next.find_enter_cycles() {
                         "Enter selects the next match. Tab jumps to it."
@@ -222,7 +228,7 @@ impl Editor {
                 Page::Review {
                     operation: operation.title(),
                     lines,
-                    opt_in: !self.base.busy_enter_steers() && next.busy_enter_steers(),
+                    opt_in: self.base.enables_enter_steering(next),
                 }
             }
             _ => Page::Find {
@@ -328,7 +334,7 @@ impl Editor {
             return Decision::Stay;
         }
         if let Phase::Review { next, .. } = &self.phase {
-            let confirm = if !self.base.busy_enter_steers() && next.busy_enter_steers() {
+            let confirm = if self.base.enables_enter_steering(next) {
                 ctrl && matches!(key.code, KeyCode::Char('y' | 'Y'))
             } else {
                 plain && key.code == KeyCode::Enter

@@ -210,6 +210,152 @@ async fn held_queue_with_profile(mode: &str, profile: &str) -> QueueFixture {
     }
 }
 
+#[test]
+fn empty_enter_steering_has_a_separate_visible_review_and_can_be_reset() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let mut term = Pty::launch_mode(dir, "http://127.0.0.1:1", &[mode], None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let read =
+            || serde_json::from_slice::<serde_json::Value>(&fs::read(&keys).unwrap()).unwrap();
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"PRIVATE_QUEUE_OPT_IN\x1bOR\x0b");
+        screen.wait(&mut term, &["Keyboard shortcuts"]);
+        term.send(b"prompt.steer.queued");
+        screen.wait(
+            &mut term,
+            &["Default · Steer a queued line with Enter", "Unbound"],
+        );
+        term.send(b"\r");
+        screen.wait(&mut term, &["Press Enter to review steering"]);
+        term.send(b"\r");
+        term.wait("Ctrl+Y enable");
+        term.wait("\x1b[?25l");
+        screen.wait(&mut term, &["empty draft", "model costs", "Ctrl+Y enable"]);
+        term.send(b"\r");
+        term.wait("\x1b[?25l");
+        assert!(!keys.exists());
+        term.send(b"\x19");
+        screen.wait(
+            &mut term,
+            &[
+                "Saved for this user",
+                "Custom · Steer a queued line with Enter",
+            ],
+        );
+        assert_eq!(read()["prompt.steer.queued"], "enter");
+        assert!(read().get("prompt.steer.busy").is_none());
+        term.send(b"\x12");
+        screen.wait(
+            &mut term,
+            &["Restore defaults", "Enter pauses and reviews", "Enter save"],
+        );
+        term.send(b"\r");
+        screen.wait(
+            &mut term,
+            &[
+                "Saved for this user",
+                "Default · Steer a queued line with Enter",
+            ],
+        );
+        assert!(read().get("prompt.steer.queued").is_none());
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["PRIVATE_QUEUE_OPT_IN"],
+            &["Keyboard shortcuts"],
+        );
+        term.shutdown();
+        assert!(!Pty::primary(&term.bytes).contains("PRIVATE_QUEUE_OPT_IN"));
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_empty_enter_steers_one_fully_visible_queued_prompt_after_opt_in() {
+    const PROFILE: &str = r#"{"prompt.steer.busy":"enter","prompt.steer.queued":"enter"}"#;
+    const CUE: &str = "Enter steers queued line 1";
+    for mode in ["mini", "tui"] {
+        let QueueFixture {
+            _root,
+            server,
+            release,
+            keys,
+            mut term,
+            mut screen,
+        } = held_queue_with_profile(mode, PROFILE).await;
+        term.send(b"QUEUED_LITERAL");
+        screen.wait(&mut term, &["QUEUED_LITERAL", "Enter steers this turn"]);
+        term.send(b"\x18\r");
+        screen.wait(&mut term, &["1 queued", "QUEUED_LITERAL", CUE]);
+        term.send(b"\r\r");
+        screen.check(&mut term, &["Steer accepted"], &[CUE]);
+        assert_eq!(server.request_count(), 1);
+        release.send(()).unwrap();
+        screen.wait(&mut term, &["● ready"]);
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].body.contains("QUEUED_LITERAL"));
+        assert_eq!(requests[1].body.matches("QUEUED_LITERAL").count(), 1);
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("QUEUED_LITERAL") && !primary.contains(CUE));
+        assert_eq!(fs::read_to_string(keys).unwrap(), PROFILE);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_empty_enter_follows_the_visible_pending_steer_in_request_order() {
+    const PROFILE: &str = r#"{"prompt.steer.busy":"enter","prompt.steer.queued":"enter"}"#;
+    const CUE: &str = "Enter steers queued line 1";
+    for mode in ["mini", "tui"] {
+        let QueueFixture {
+            _root,
+            server,
+            release,
+            keys,
+            mut term,
+            mut screen,
+        } = held_queue_with_profile(mode, PROFILE).await;
+        term.send(b"FIRST_DIRECT");
+        screen.wait(&mut term, &["FIRST_DIRECT", "Enter steers this turn"]);
+        term.send(b"\r");
+        screen.check(&mut term, &["Pending steer"], &["FIRST_DIRECT"]);
+        term.send(b"NEXT_QUEUED");
+        screen.wait(&mut term, &["NEXT_QUEUED"]);
+        term.send(b"\x18\r");
+        screen.wait(
+            &mut term,
+            &["Pending steer", "1 queued", "NEXT_QUEUED", CUE],
+        );
+        term.send(b"\r\r");
+        screen.check(
+            &mut term,
+            &["Last pending steer (2)"],
+            &[CUE, "NEXT_QUEUED", "FIRST_DIRECT"],
+        );
+        assert_eq!(server.request_count(), 1);
+        release.send(()).unwrap();
+        screen.wait(&mut term, &["● ready"]);
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        let primary = Pty::primary(&term.bytes);
+        for text in ["FIRST_DIRECT", "NEXT_QUEUED"] {
+            assert!(!requests[0].body.contains(text) && !primary.contains(text));
+            assert_eq!(requests[1].body.matches(text).count(), 1);
+        }
+        assert!(
+            requests[1].body.find("FIRST_DIRECT").unwrap()
+                < requests[1].body.find("NEXT_QUEUED").unwrap()
+        );
+        assert_eq!(fs::read_to_string(keys).unwrap(), PROFILE);
+        server.shutdown().await;
+    }
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn busy_steer_enter_never_steers_buffered_or_pasted_text_but_ctrl_s_still_works() {
     const PROFILE: &str = r#"{"prompt.steer.busy":"enter"}"#;

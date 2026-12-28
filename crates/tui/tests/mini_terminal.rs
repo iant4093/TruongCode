@@ -11430,6 +11430,11 @@ fn mini_pty_mcp_prompt_peer() {
             {
                 json!({"messages":[{"role":"user","content":{"type":"text","text":"PRIVATE_REPLY"}}]})
             }
+            Some("prompts/get")
+                if message["params"]["arguments"] == json!({"topic":"src/O'Neill.rs"}) =>
+            {
+                json!({"messages":[{"role":"user","content":{"type":"text","text":"FILENAME_CONFIRMED"}}]})
+            }
             _ => json!({}),
         };
         println!("{}", json!({"jsonrpc":"2.0","id":id,"result":result}));
@@ -11438,17 +11443,10 @@ fn mini_pty_mcp_prompt_peer() {
     std::process::exit(0);
 }
 
-#[test]
-fn mini_pty_mcp_prompt_request_and_reply_stay_on_private_screen() {
-    let root = tempfile::tempdir().unwrap();
-    let paths = ConfigPaths::from_roots(
-        root.path().join("config"),
-        root.path().join("data"),
-        root.path().join("project"),
-    );
+fn install_prompt_peer(paths: &ConfigPaths) {
     fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
     fs::write(
-        paths.global_config,
+        &paths.global_config,
         format!(
             r#"
 [mcp.servers.demo]
@@ -11462,6 +11460,151 @@ TRUONGCODE_TEST_PROMPT="test-peer-pta"
         ),
     )
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_prompt_guard_browse_fetch_and_send_use_separate_private_frames() {
+    let cassette = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/cassettes/e2e/phase1_headless_gate.jsonl");
+    let provider = MockCassetteServer::start(cassette).await;
+    for mode in ["mini", "tui"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut cmd, session) =
+            Pty::session_fixture(root, provider.base_url(), &[mode], None, None, None, None);
+        cmd.args(["-s", &session.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        install_prompt_peer(&paths);
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(session).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/mcps demo\r");
+        screen.wait(&mut term, &["MCP servers", "1 prompt"]);
+        term.send(b"\t");
+        screen.wait(&mut term, &["MCP prompts", "/demo:review", "Enter insert"]);
+        term.send(format!("\x1b[200~{}X\x1b[201~\r", " ".repeat(128)).as_bytes());
+        screen.check(&mut term, &["Filter rejected", "Ctrl+U"], &["Enter insert"]);
+        term.send(b"\x15review");
+        screen.check(
+            &mut term,
+            &["Filter › review", "Enter insert"],
+            &["Filter rejected"],
+        );
+        term.send(b"\r");
+        screen.check(&mut term, &["ready", "/demo:review"], &["Enter insert"]);
+        term.send(b"PRIVATE_ARGUMENT\r");
+        screen.wait(&mut term, &["Server · demo", "Ctrl+Y fetch"]);
+        term.send(b"\x1b[200~UNEXPECTED\x1b[201~\x19");
+        screen.check(
+            &mut term,
+            &["Paste ignored", "Esc"],
+            &["Ctrl+Y fetch", "PRIVATE_REPLY"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["ready", "/demo:review PRIVATE_ARGUMENT"],
+            &["Paste ignored", "UNEXPECTED"],
+        );
+        term.send(b"\r\x19");
+        screen.check(
+            &mut term,
+            &["Server · demo", "Ctrl+Y fetch"],
+            &["PRIVATE_REPLY"],
+        );
+        term.send(b"\x19");
+        screen.wait(&mut term, &["PRIVATE_REPLY", "Enter send all"]);
+        term.send(b"\x1b[200~UNEXPECTED\x1b[201~\r");
+        screen.check(
+            &mut term,
+            &["Paste ignored", "Esc"],
+            &["Enter send all", "UNEXPECTED"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["ready", "/demo:review PRIVATE_ARGUMENT"],
+            &["Paste ignored", "UNEXPECTED"],
+        );
+        term.shutdown();
+        assert_eq!(db.load_messages(session).unwrap(), before);
+        assert_eq!(provider.request_count(), 0);
+        let primary = Pty::primary(&term.bytes);
+        for private in [
+            "/demo:review",
+            "PRIVATE_ARGUMENT",
+            "PRIVATE_REPLY",
+            "Paste ignored",
+            "Filter rejected",
+        ] {
+            assert!(!primary.contains(private), "{private}");
+        }
+    }
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reviewed_words_require_a_closed_argument_without_rewriting_a_filename() {
+    let cassette = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/cassettes/e2e/phase1_headless_gate.jsonl");
+    let provider = MockCassetteServer::start(cassette).await;
+    for mode in ["mini", "tui"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut cmd, session) =
+            Pty::session_fixture(root, provider.base_url(), &[mode], None, None, None, None);
+        cmd.args(["-s", &session.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        install_prompt_peer(&paths);
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(session).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/demo:review src/O'Neill.rs '\r");
+        screen.check(
+            &mut term,
+            &[
+                "Close each quoted argument and leave a space between values.",
+                "/demo:review src/O'Neill.rs '",
+            ],
+            &["Ctrl+Y fetch", "FILENAME_CONFIRMED"],
+        );
+        // Remove only the dangling opener and its preceding space.
+        term.send(b"\x7f\x7f\r");
+        screen.wait(&mut term, &["Server · demo", "Ctrl+Y fetch"]);
+        term.send(b"\x19");
+        screen.wait(&mut term, &["FILENAME_CONFIRMED", "Enter send all"]);
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["ready", "/demo:review src/O'Neill.rs"],
+            &["Enter send all"],
+        );
+        term.shutdown();
+        assert_eq!(provider.request_count(), 0);
+        assert_eq!(db.load_messages(session).unwrap(), before);
+        let primary = Pty::primary(&term.bytes);
+        for private in ["/demo:review", "O'Neill.rs", "FILENAME_CONFIRMED"] {
+            assert!(!primary.contains(private), "{private}");
+        }
+    }
+    provider.shutdown().await;
+}
+
+#[test]
+fn mini_pty_mcp_prompt_request_and_reply_stay_on_private_screen() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    install_prompt_peer(&paths);
     let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
     term.wait("Scrollback on");
     term.send(b"\x1b[200~/demo:review PRIVATE_ARGUMENT\x1b[201~\r");

@@ -222,13 +222,13 @@ pub use auth::{
 };
 pub use commands::{
     delete_custom_command, expand_command_template, load_commands, load_custom_commands,
-    parse_command_arguments, parse_command_draft, save_custom_command, validate_argument_hint,
-    validate_command_agent, validate_command_body, validate_command_model, validate_command_name,
-    validate_command_name_format, validate_description, CommandDefinition, CommandDraft,
-    CommandFileEntry, CommandStoreError, CustomCommandInput, LoadedCustomCommands,
-    BUILTIN_AGENT_NAMES, COMMAND_AGENT_MAX_CHARS, COMMAND_ARGUMENT_HINT_MAX_CHARS,
-    COMMAND_BODY_MAX_BYTES, COMMAND_DESCRIPTION_MAX_CHARS, COMMAND_MODEL_MAX_CHARS,
-    COMMAND_NAME_MAX_CHARS, RESERVED_COMMAND_NAMES,
+    parse_command_arguments, parse_command_draft, parse_reviewed_prompt_arguments,
+    save_custom_command, validate_argument_hint, validate_command_agent, validate_command_body,
+    validate_command_model, validate_command_name, validate_command_name_format,
+    validate_description, CommandDefinition, CommandDraft, CommandFileEntry, CommandStoreError,
+    CustomCommandInput, LoadedCustomCommands, BUILTIN_AGENT_NAMES, COMMAND_AGENT_MAX_CHARS,
+    COMMAND_ARGUMENT_HINT_MAX_CHARS, COMMAND_BODY_MAX_BYTES, COMMAND_DESCRIPTION_MAX_CHARS,
+    COMMAND_MODEL_MAX_CHARS, COMMAND_NAME_MAX_CHARS, RESERVED_COMMAND_NAMES,
 };
 pub use error::{ConfigError, MissingApiKey};
 pub use formatter::{apply_format_on_edit, format_on_edit_setting, FormatterSetting};
@@ -258,10 +258,12 @@ pub use references::{
     load_references, LocalReference, ReferenceCatalog, ReferenceError, ReferenceInfo,
     ReferenceList, ReferenceRevision,
 };
+pub use settings::mcp_login::{McpLogin, McpLoginError, McpLoginField};
 pub use settings::{
     apply_websearch_provider, load_config, read_websearch_provider,
     read_websearch_provider_from_path, websearch_provider_setting, AgentModels, Config,
-    WebsearchProviderSetting, DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN,
+    ProviderTimeoutSettings, WebsearchProviderSetting, DEFAULT_COMPACTION_THRESHOLD,
+    DEFAULT_MAX_STEPS_PER_TURN,
 };
 pub use skills::{
     delete_custom_skill, load_custom_skill_manager, load_skills, save_custom_skill,

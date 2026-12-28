@@ -1014,6 +1014,27 @@ export interface McpPromptArgumentResult {
   usage: string;
 }
 
+/** The editable parser recovers from unfinished quotes. Never send that
+ * recovery to a server. Check the original tokens so a literal apostrophe
+ * in a path cannot mask a later opening quote, even after an image token. */
+export function validateMcpPromptDraft(
+  { rawArgs, prompt, args }: McpPromptDraftMatch,
+): McpPromptArgumentResult {
+  for (const token of rawArgs.matchAll(POSITIONAL_ARGUMENT)) {
+    const value = token[0];
+    const quote = value[0];
+    if (quote !== '"' && quote !== "'") continue;
+    if ((token.index > 0 && !/\s/.test(rawArgs[token.index - 1])) ||
+        value.indexOf(quote, 1) !== value.length - 1) {
+      return {
+        ok: false, arguments: {}, usage: mcpPromptUsage(prompt),
+        error: 'Close each quoted argument and leave a space between values.',
+      };
+    }
+  }
+  return buildMcpPromptArguments(prompt, args);
+}
+
 /**
  * Map OpenCode-style positional values onto an MCP prompt's declared
  * arguments (declaration order). Extra values are rejected rather than

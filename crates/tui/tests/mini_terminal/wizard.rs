@@ -500,3 +500,73 @@ fn wizard_keeps_session_id_pipes_empty_on_cancellation() {
     assert!(Pty::primary(&term.bytes).trim().is_empty());
     assert!(!database_path(&paths).exists());
 }
+
+#[test]
+fn wizard_corrects_a_timeout_and_restores_the_default_before_review_without_authorizing() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let command = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["mcp", "auth", "test", "--timeout", "0", "--wizard"],
+    );
+    let mut term = Pty::attach(command, true);
+    let mut screen = WorkbenchScreen::new();
+    screen.wait(&mut term, &["Command wizard", "F10 Review"]);
+    term.send(b"\x1b[21~");
+    screen.check(
+        &mut term,
+        &["› --timeout", "Expected a number"],
+        &["Run this command"],
+    );
+    term.send(b"\r");
+    screen.wait(&mut term, &["Edit --timeout", "0▏", "Empty uses 300"]);
+    term.send(b"\x15120x\r");
+    screen.wait(&mut term, &["120x▏", "Expected a number of seconds"]);
+    term.send(b"\x7f");
+    screen.check(
+        &mut term,
+        &["120▏", "Empty uses 300"],
+        &["Expected a number"],
+    );
+    term.send(b"\x15\r");
+    screen.wait(&mut term, &["› --timeout", "Default · 300", "F10 Review"]);
+    term.send(b"\x1b[21~");
+    screen.check(
+        &mut term,
+        &["Run this command", "test"],
+        &["--timeout", "120x"],
+    );
+    term.send(b"n");
+    assert!(finish_export(&mut term, 0).is_empty());
+    assert_eq!(Pty::primary(&term.bytes).trim(), "Wizard cancelled.");
+    assert!(!database_path(&paths).exists());
+}
+
+#[test]
+fn wizard_empty_required_filename_stays_editable_until_escape_then_cancels_privately() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let command = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["session", "import", "--wizard"],
+    );
+    let mut term = Pty::attach(command, true);
+    let mut screen = WorkbenchScreen::new();
+    screen.wait(&mut term, &["Command wizard", "› <FILE>"]);
+    term.send(b"\r\r");
+    screen.wait(&mut term, &["Edit <FILE>", "Required. Enter a value"]);
+    term.send(b"draft.json");
+    screen.check(&mut term, &["draft.json▏"], &["Required. Enter a value"]);
+    term.send(b"\x1b");
+    screen.check(
+        &mut term,
+        &["› <FILE>", "Required", "F10 Review"],
+        &["draft.json"],
+    );
+    term.send(b"\x1b");
+    assert!(finish_export(&mut term, 0).is_empty());
+    assert_eq!(Pty::primary(&term.bytes).trim(), "Wizard cancelled.");
+    assert!(!database_path(&paths).exists());
+}

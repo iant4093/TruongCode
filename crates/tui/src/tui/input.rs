@@ -1262,7 +1262,7 @@ impl AppState {
                     return self.toggle_tool_from_key(self.selected_tool, key);
                 }
                 if matches!(busy_enter, Some(super::queue::BusyEnter::Review))
-                    && self.may_review_by_enter()
+                    && self.queue_enter_available()
                 {
                     return self.inspect_clicked_prompt(super::queue::ENTER_LABEL);
                 }

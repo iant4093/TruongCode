@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "mcp_login.rs"]
+mod mcp_login;
+
 use opencode_integrations::mcp::{
     OAuthTokenStore, StoredServerAuth, StoredTokens, MCP_OAUTH_FILE_NAME,
 };

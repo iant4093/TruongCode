@@ -7,7 +7,7 @@ use crate::tui::{
     palette::unsafe_character,
     state::{NoticeKind, Overlay},
 };
-use opencode_integrations::config::parse_command_arguments;
+use opencode_integrations::config::parse_reviewed_prompt_arguments;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 const STALE: &str = "The chat or prompt changed. Choose the prompt again. Your draft was kept.";
 const PRIVATE: &str = "Credentials and control characters cannot be used in an MCP prompt.";
 const INVALID: &str = "Use one line with positional values. Quote multi-word values or use two quotes for an empty value.";
+const INVALID_QUOTE: &str = "Close each quoted argument and leave a space between values.";
 const UNAVAILABLE: &str =
     "This MCP prompt is unavailable. Use /mcps to check the connected server.";
 const RESULT_LIMIT: usize = 16 * 1024;
@@ -54,20 +55,7 @@ fn arguments(binding: &Binding, draft: &str) -> Result<BTreeMap<String, String>>
     if draft.len() > 4096 || draft.chars().any(unsafe_character) {
         return Err(INVALID);
     }
-    // Custom command parsing tolerates unmatched quotes. Do not silently
-    // change what a remote recipient would receive from an unfinished quote.
-    let mut quote = None;
-    for ch in body.chars() {
-        if quote == Some(ch) {
-            quote = None;
-        } else if quote.is_none() && matches!(ch, '\'' | '"') {
-            quote = Some(ch);
-        }
-    }
-    if quote.is_some() {
-        return Err(INVALID);
-    }
-    let parsed = parse_command_arguments(body);
+    let parsed = parse_reviewed_prompt_arguments(body).ok_or(INVALID_QUOTE)?;
     let declared = &binding.info.arguments;
     if parsed.len() > declared.len() || declared.iter().skip(parsed.len()).any(|a| a.required) {
         return Err("Arguments do not match this prompt. Use Tab in /mcps to review the required and optional values.");
@@ -92,6 +80,25 @@ pub(super) fn install_catalog(state: &mut crate::tui::state::AppState, runtime: 
 impl Host {
     pub(super) fn sync_prompt_catalog(&mut self) -> bool {
         install_catalog(&mut self.state, &self.runtime)
+    }
+
+    /// Input can win the race with a catalog refresh. Check the cached
+    /// commands synchronously before inserting a selected prompt name.
+    pub(super) fn refresh_prompt_choice(&mut self) -> bool {
+        let Overlay::McpPrompt(menu) = &self.state.overlay else {
+            return false;
+        };
+        if !matches!(menu.content, Content::Browse(_)) {
+            return false;
+        }
+        if menu.session != self.session_id
+            || self.state.workspace_root != self.runtime.workspace_root
+        {
+            self.state.close_overlay();
+            self.state.suppress_repeat = true;
+            return true;
+        }
+        self.state.install_mcp_prompts(catalog(&self.runtime))
     }
 
     fn validated_arguments(&self, request: &Invocation) -> Result<BTreeMap<String, String>> {
@@ -169,7 +176,7 @@ impl Host {
         }
     }
 
-    fn reviewed_prompt(&self, ticket: Uuid, visible: bool) -> Option<&Invocation> {
+    fn reviewed_prompt(&self, ticket: Uuid, require_key: bool) -> Option<&Invocation> {
         let Overlay::McpPrompt(menu) = &self.state.overlay else {
             return None;
         };
@@ -179,8 +186,8 @@ impl Host {
         (menu.session == self.session_id
             && menu.epoch == self.state.transcript_epoch
             && ticket == request.ticket
-            && (!visible || menu.visible))
-            .then_some(request)
+            && (!require_key || !self.state.directory_blurred && menu.confirmed()))
+        .then_some(request)
     }
 
     fn fail_prompt(&mut self, message: &'static str) {
@@ -202,7 +209,7 @@ impl Host {
         };
         let binding = request.binding.clone();
         if let Overlay::McpPrompt(menu) = &mut self.state.overlay {
-            menu.visible = false;
+            menu.disarm();
             if let Content::Request(request) = &mut menu.content {
                 request.phase = Phase::Loading;
             }
@@ -264,7 +271,7 @@ impl Host {
         }
         if let Overlay::McpPrompt(menu) = &mut self.state.overlay {
             menu.top = 0;
-            menu.visible = false;
+            menu.disarm();
             if let Content::Request(request) = &mut menu.content {
                 request.phase = Phase::Preview(text);
             }

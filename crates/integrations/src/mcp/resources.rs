@@ -509,11 +509,12 @@ fn parse_parts<'a>(
     result: &'a Value,
     mut media: Option<&mut ToolMedia<'a>>,
 ) -> Result<McpResourceRead, McpError> {
-    let Some(object) = result.as_object() else {
-        return Err(McpError::Protocol(
-            "resources/read result was not a JSON object".to_owned(),
-        ));
+    let invalid_response = || {
+        McpError::Protocol(
+            "The MCP server returned an invalid resources/read response. Other tools on this server may still work.".to_owned(),
+        )
     };
+    let object = result.as_object().ok_or_else(invalid_response)?;
     if !assistant_content(result)
         || app_part(object)
         || result.get("isError").is_some_and(|flag| flag != false)
@@ -522,11 +523,10 @@ fn parse_parts<'a>(
             "Resource content is unavailable to the assistant.".to_owned(),
         ));
     }
-    let Some(raw_contents) = object.get("contents").and_then(Value::as_array) else {
-        return Err(McpError::Protocol(
-            "resources/read result is missing the `contents` array".to_owned(),
-        ));
-    };
+    let raw_contents = object
+        .get("contents")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid_response)?;
     let requested_uri = if media.is_some() && inline_uri(requested_uri) {
         "[inline resource]"
     } else {
@@ -818,6 +818,36 @@ mod tests {
         assert!(text.len() <= MAX_RESOURCE_READ_BYTES + 200);
         assert!(text.contains("truncated"));
         assert!(text.is_char_boundary(text.len()));
+    }
+
+    #[test]
+    fn resource_response_shape_distinguishes_protocol_errors_from_unavailable_content() {
+        for result in [
+            Value::Null,
+            json!("PRIVATE_RESULT"),
+            json!([{"uri":"file:///PRIVATE"}]),
+            json!({"data":"PRIVATE_ONLY"}),
+            json!({"contents":null}),
+            json!({"contents":{"text":"PRIVATE_RESULT"}}),
+        ] {
+            let failure =
+                parse_read_result("PRIVATE_SERVER", "file:///PRIVATE_URI", &result).unwrap_err();
+            assert!(matches!(failure, McpError::Protocol(_)));
+            assert_eq!(failure.to_string(), "MCP protocol error: The MCP server returned an invalid resources/read response. Other tools on this server may still work.");
+        }
+        for restricted in [
+            json!({"isError":true, "message":"PRIVATE_MESSAGE"}),
+            json!({"isError":"false", "contents":null}),
+            json!({"annotations":{"audience":["user"]},"contents":"PRIVATE"}),
+            json!({"_meta":{"ui":{"visibility":["app"]}}}),
+        ] {
+            let failure =
+                parse_read_result("demo", "file:///PRIVATE_URI", &restricted).unwrap_err();
+            assert_eq!(
+                failure.to_string(),
+                "MCP protocol error: Resource content is unavailable to the assistant."
+            );
+        }
     }
 
     #[test]

@@ -46,6 +46,7 @@ import {
   addUsage,
   buildTurnsFromMessages,
   requestAttachments,
+  savedTurnRequest,
   collectToolExtras,
   createTurn,
   isTimelineHiddenTool,
@@ -55,6 +56,7 @@ import {
   type NoticeKind,
   type NoticeView,
   type ToolStepView,
+  type TurnRequest,
   type TurnView,
   projectToolResult,
 } from './ledger';
@@ -68,7 +70,7 @@ import {
   sortSessionsNewestFirst,
   upsertSession,
 } from './sessions';
-import { hydrateSteer, type Steering } from './steering';
+import { activeSteer, hydrateSteer, type Steering } from './steering';
 
 /** Everything the workbench renders for the active workspace. */
 export interface WorkbenchState extends TodoView {
@@ -830,6 +832,74 @@ export interface SnapshotOptions {
   fresh?: boolean;
   /** Rewinds replace the conversation even when the chat ID stays the same. */
   resetTodos?: boolean;
+  /** A background finish may race the displayed prompt's first save. */
+  optimistic?: { request: TurnRequest; sending: boolean };
+}
+
+// Rendered blocks and attachment descriptors contain only scalar fields.
+// Compare them in place without serializing or copying large image data.
+function sameRows<T extends object>(old?: readonly T[], next?: readonly T[]) {
+  return old === next || (!!old && !!next && old.length === next.length && old.every((row, i) => {
+    const keys = Object.keys(row) as (keyof T)[];
+    return keys.length === Object.keys(next[i]).length &&
+      keys.every(key => Object.hasOwn(next[i], key) && row[key] === next[i][key]);
+  }));
+}
+
+function sameSavedTurn(old: TurnView, next: TurnView, session: string) {
+  const before = savedTurnRequest(old, session);
+  const after = savedTurnRequest(next, session);
+  return !!before && !!after && before.id === after.id && before.createdAt === after.createdAt &&
+    before.text === after.text && before.steered === after.steered &&
+    before.report?.label === after.report?.label && before.report?.shellId === after.report?.shellId &&
+    sameRows(before.images, after.images) && sameRows(before.attachments, after.attachments) &&
+    sameRows(old.blocks, next.blocks) && old.tools.length === next.tools.length &&
+    old.tools.every((tool, i) => {
+      const row = next.tools[i];
+      return tool.messageId === row.messageId && tool.callId === row.callId && tool.resultId === row.resultId &&
+        tool.name === row.name && tool.argumentsText === row.argumentsText && tool.output === row.output &&
+        tool.isError === row.isError && tool.exitCode === row.exitCode && tool.truncated === row.truncated &&
+        tool.status === row.status && sameRows(tool.images, row.images);
+    });
+}
+
+/** Carry at most one unsaved tail. A replacement, rewind, ambiguous
+ * history, or different active run always wins over the local display. */
+function visibleSubmission(
+  source: WorkspaceSnapshot, old: WorkbenchState, saved: TurnView[],
+  expected: NonNullable<SnapshotOptions['optimistic']>,
+) {
+  const row = source.session;
+  const turn = old.turns.at(-1);
+  if (!row || row.parent_id !== null || !old.busy || old.activeSession?.id !== row.id ||
+      old.activeSession.parent_id !== null || old.activeSession.model_id !== row.model_id ||
+      old.activeSession.mode !== row.mode || !runningSessionIdsOf(old).includes(row.id) ||
+      old.modelId !== source.model_id || old.agent !== (source.agent ?? 'build') || old.mode !== source.mode ||
+      old.reasoningEffort !== (source.reasoning_effort ?? null) ||
+      !turn || turn.request !== expected.request || turn.request.id !== null || turn.status !== 'streaming' ||
+      turn.id !== old.streamingTurnId || !turn.id.startsWith('optimistic-') || turn.steerPending ||
+      (saved.length + 1 !== old.turns.length && saved.length !== old.turns.length)) return;
+  const run = activeSteer(old);
+  if (!expected.sending && !run) return;
+  const listed = source.sessions.filter(item => item.id === row.id);
+  if (listed.length > 1 || (listed[0] && (listed[0].created_at !== row.created_at || listed[0].parent_id !== null))) return;
+  if (!saved.length && source.messages.length) return;
+  if (source.steer_turn_id != null && source.steer_turn_id !== run?.turn.turn_id) return;
+  if (source.busy && !(source.running_session_ids ?? [source.running_session_id]).includes(row.id)) return;
+  const last = old.turns.length - 1;
+  for (let i = 0; i < last; i++) {
+    if (!sameSavedTurn(old.turns[i], saved[i], row.id)) return;
+  }
+  const replacement = saved[last];
+  if (!replacement) return { turn };
+  // The prompt was saved before the streamed response. Carry its live
+  // output over only under the same admitted turn and the exact next row.
+  const request = savedTurnRequest(replacement, row.id);
+  if (run && source.busy && source.steer_turn_id === run.turn.turn_id && request &&
+      !request.steered && !request.report && request.text === turn.request.text &&
+      sameRows(request.images, turn.request.images) && sameRows(request.attachments, turn.request.attachments)) {
+    return { turn, replacement };
+  }
 }
 
 // A send starts under a temporary turn id. Recreating its card on the first
@@ -911,7 +981,10 @@ export function stateFromSnapshot(
       ? [snapshot.running_session_id]
       : [];
   const runningSessionId = snapshot.running_session_id ?? runningSessionIds[0] ?? null;
-  const viewingRunning = Array.isArray(listFromWire)
+  const submission = sameSession && options.optimistic && !options.resetTodos
+    ? visibleSubmission(snapshot, previous, turns, options.optimistic) : undefined;
+  const pending = submission?.replacement ? undefined : submission?.turn;
+  const viewingRunning = pending ? true : Array.isArray(listFromWire)
     ? snapshot.busy
     : runningSessionId !== null
       ? runningSessionId === (snapshot.session?.id ?? null)
@@ -939,6 +1012,11 @@ export function stateFromSnapshot(
         // must never be requeued when the turn subsequently finishes.
         const live = old.tools.some((tool) => tool.changeChecked)
           ? { ...old, tools: old.tools.filter((tool) => !tool.changeChecked) } : old;
+        if (options.optimistic && old.id.startsWith('optimistic-')) {
+          return submission?.replacement === turn
+            ? { ...live, id: turn.id, renderKey: old.renderKey ?? old.id, request: turn.request }
+            : turn;
+        }
         return live.steerPending && turn.request?.id && live.request?.id === turn.request.id
           ? { ...live, steerPending: false } : live;
       }
@@ -957,6 +1035,7 @@ export function stateFromSnapshot(
 
   // Another chat can finish and cause a refresh after the receiver starts
   // streaming but before its first user message is visible in storage.
+  if (pending) turns.push(pending);
   if (sameSession && viewingRunning && previous.streamingTurnId?.startsWith('handoff-') &&
       turns.length + 1 === previous.turns.length &&
       turns.every((turn, index) => turn.id === previous.turns[index].id)) {
@@ -999,7 +1078,7 @@ export function stateFromSnapshot(
   const base = previous ?? initialState();
   const selected = sameSession ? resolveTool(turns, previous.selectedToolCallId, previous.selectedToolOwner) : null;
 
-  return hydrateSteer({
+  const restored = hydrateSteer({
     workspacePath: snapshot.workspace_path,
     recentReceipts: recentReceipts(
       previous?.workspacePath === snapshot.workspace_path ? previous.recentReceipts : undefined,
@@ -1051,6 +1130,13 @@ export function stateFromSnapshot(
     streamingTurnId,
     counter: base.counter,
   }, snapshot, previous);
+  if (!pending || !previous || !displayed) return restored;
+  return {
+    ...restored, busy: true, cancelling: previous.cancelling, steering: previous.steering,
+    retryStatus: previous.retryStatus, retryOwner: previous.retryOwner, toolInput: previous.toolInput,
+    pendingEstimate: previous.pendingEstimate, runningSessionId: displayed.id,
+    runningSessionIds: runningSessionIds.includes(displayed.id) ? runningSessionIds : [...runningSessionIds, displayed.id],
+  };
 }
 
 /**

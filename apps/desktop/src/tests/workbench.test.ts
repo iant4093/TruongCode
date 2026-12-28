@@ -812,6 +812,76 @@ describe('todos, diagnostics and compaction events', () => {
 });
 
 describe('snapshot resync', () => {
+  const run = 'abcde123-abcd-4111-8111-fedcba654321';
+  const repeat = 'Repeat me';
+  const prefix = [userMessage(MESSAGE_ID, repeat), assistantMessage(MESSAGE_ID_2, [textPart('Prior')])];
+  const inFlight = () => {
+    const opened = stateFromSnapshot(snapshot({ messages: prefix, steer_turn_id: null }));
+    const pending = beginOptimisticTurn(opened, repeat, NOW);
+    const live = apply(pending, textDelta('Part', 'live-answer'));
+    return {
+      ...live, steering: { kind: 'active' as const, model: live.modelId, agent: live.agent, mode: live.mode,
+        turn: { workspace_path: live.workspacePath, session_id: SESSION_ID, created_at: session().created_at, turn_id: run } },
+    };
+  };
+  const active = () => snapshot({
+    busy: true, running_session_ids: [SESSION_ID], running_session_id: SESSION_ID,
+    steer_turn_id: run, messages: prefix,
+  });
+
+  it('refreshes the running list without retaining a second copy of an admitted, repeated request', () => {
+    const live = inFlight();
+    const row = live.turns.at(-1)!;
+    const optimistic = { request: row.request!, sending: false };
+    const kept = stateFromSnapshot(active(), live, { optimistic });
+    expect(kept.turns[1]).toBe(row);
+    expect(kept.streamingTurnId).toBe(row.id);
+    expect(kept.steering).toBe(live.steering);
+    const next = { ...active(), messages: [...prefix, userMessage('saved', repeat)] };
+    const admitted = stateFromSnapshot(next, kept, { optimistic });
+    expect(admitted.turns.map(turn => turn.request?.id)).toEqual([MESSAGE_ID, 'saved']);
+    expect(admitted.turns[1].blocks).toEqual(row.blocks);
+    expect(admitted.streamingTurnId).toBe('turn-saved');
+    const again = stateFromSnapshot(next, admitted);
+    expect(again.turns).toHaveLength(2);
+    expect(again.turns[1].blocks).toEqual(row.blocks);
+  });
+
+  it.each(['same request', 'different request', 'recreated', 'changed prefix'])(
+    'uses authoritative user rows after a run change, even with %s', reason => {
+      const live = inFlight();
+      const optimistic = { request: live.turns.at(-1)!.request!, sending: false };
+      const next = active();
+      const text = reason === 'different request' ? 'Other prompt' : repeat;
+      next.messages = [...prefix, userMessage('saved', text)];
+      if (reason === 'same request') next.steer_turn_id = MESSAGE_ID_2;
+      if (reason === 'recreated') next.session = session({ created_at: NOW + 1 });
+      if (reason === 'changed prefix') next.messages[0] = userMessage(MESSAGE_ID, 'Replaced');
+      const restored = stateFromSnapshot(next, live, { optimistic });
+      expect(restored.turns[1].request).toMatchObject({ id: 'saved', text });
+      expect(restored.turns[1].blocks).toEqual([]);
+      expect(restored.streamingTurnId).toBe('turn-saved');
+    });
+
+  it.each(['fresh', 'rewind', 'different run', 'other workspace', 'recycled', 'unconfirmed', 'completed', 'ambiguous', 'duplicate owner'])(
+    'does not restore an unverified tail on %s', reason => {
+      const live: WorkbenchState = inFlight();
+      const optimistic = { request: live.turns.at(-1)!.request!, sending: false };
+      const next = active();
+      if (reason === 'different run') next.steer_turn_id = MESSAGE_ID_2;
+      if (reason === 'other workspace') next.workspace_path = '/other';
+      if (reason === 'recycled') optimistic.request = { ...optimistic.request };
+      if (reason === 'unconfirmed') live.steering = null;
+      if (reason === 'completed') live.busy = false;
+      if (reason === 'duplicate owner') next.sessions = [session(), session()];
+      if (reason === 'ambiguous') next.messages = [...prefix, { ...prefix[1], role: 'system' }];
+      const restored = stateFromSnapshot(next, live, {
+        optimistic, fresh: reason === 'fresh', resetTodos: reason === 'rewind',
+      });
+      expect(restored.turns.map(turn => turn.request?.id)).toEqual([MESSAGE_ID]);
+      expect(restored.streamingTurnId).not.toBe(live.streamingTurnId);
+    });
+
   it('rebuilds a completed turn from persisted messages without duplicating content', () => {
     let live = beginOptimisticTurn(baseState(), 'Fix it', NOW);
     live = apply(live, textDelta('Hello'), NOW + 10);

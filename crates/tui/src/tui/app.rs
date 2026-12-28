@@ -141,6 +141,7 @@ pub(super) mod workspace_host;
 
 /// Tick interval for the spinner animation while a turn is active.
 const TICK_INTERVAL: Duration = Duration::from_millis(120);
+const AGENT_MODEL_FALLBACK: &str = "Agent model unavailable. Using the selected chat model.";
 
 /// T98: cap on the subtask result persisted/appended to the parent transcript
 /// (characters), mirroring the desktop T91 limit so a runaway child answer
@@ -487,6 +488,10 @@ impl QueuePointer {
                     && if self.labels[super::queue::BUSY_LABEL].is_some() {
                         state.may_steer_by_enter()
                             && state.busy_line_belongs(&host.checkout_owner, self.job)
+                    } else if self.labels[super::queue::FRONT_LABEL].is_some() {
+                        state
+                            .enter_front()
+                            .is_some_and(|(job, _)| self.job == Some(job))
                     } else {
                         state.may_review_by_enter()
                     }
@@ -529,6 +534,7 @@ impl Host {
         let pointer = QueuePointer {
             labels,
             editor: labels[super::queue::ENTER_LABEL]
+                .or(labels[super::queue::FRONT_LABEL])
                 .or(labels[super::queue::BUSY_LABEL])
                 .map(|_| self.state.composer.projection_revision()),
             steer: self.state.steer_label(),
@@ -1524,6 +1530,7 @@ impl Host {
             Overlay::Mcp(menu) => {
                 menu.ticket.is_some() && !menu.working && !menu.visible && !menu.paste_blocked
             }
+            Overlay::McpPrompt(menu) => menu.awaiting_frame(),
             Overlay::Goal(menu) => {
                 !menu.paint.visible && !matches!(menu.phase, super::goal::Phase::Edit)
             }
@@ -1975,6 +1982,11 @@ impl Host {
                             }
                             if let Overlay::Mcp(menu) = &mut self.state.overlay {
                                 if menu.visible {
+                                    menu.check_screen(terminal.size()?);
+                                }
+                            }
+                            if let Overlay::McpPrompt(menu) = &mut self.state.overlay {
+                                if menu.visible() {
                                     menu.check_screen(terminal.size()?);
                                 }
                             }
@@ -2842,6 +2854,14 @@ impl Host {
             Event::FocusGained => self.state.directory_blurred = false,
             _ => {}
         }
+        if matches!(
+            event,
+            Event::FocusLost | Event::FocusGained | Event::Resize(..)
+        ) {
+            if let Overlay::McpPrompt(menu) = &mut self.state.overlay {
+                menu.disarm();
+            }
+        }
         if self.note_captures_input() {
             if matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
                 self.handle_note_event(event);
@@ -3474,6 +3494,13 @@ impl Host {
                 {
                     return true;
                 }
+                if key.code == crossterm::event::KeyCode::Enter
+                    && key.kind == crossterm::event::KeyEventKind::Press
+                    && key.modifiers.is_empty()
+                    && self.refresh_prompt_choice()
+                {
+                    return true;
+                }
                 let prior_view = self.state.view;
                 let viewing_tasks = matches!(self.state.overlay, Overlay::Todos(_));
                 let reset = matches!(self.state.overlay, Overlay::Transcript { .. })
@@ -3699,6 +3726,22 @@ impl Host {
                         } => {
                             if let Some(receipt) = attachment.as_deref().filter(|_| direct_key) {
                                 self.review_file_from_key(receipt, session, index, batch, forward);
+                            }
+                        }
+                        Effect::Queue(ref request)
+                            if direct_key
+                                && request.enter_review(
+                                    self.session_id,
+                                    self.state.followups.revision(),
+                                )
+                                && last_queue.is_some_and(|p| {
+                                    p.labels[super::queue::FRONT_LABEL].is_some()
+                                }) =>
+                        {
+                            // The frame was taken at the start of this event.
+                            // Replaying the effect alone never grants a steer.
+                            if !last_queue.is_some_and(|p| self.steer_displayed_front(p)) {
+                                self.state.push_notice(NoticeKind::Warning,"Could not steer the displayed line. Review the queue with /queue.");
                             }
                         }
                         Effect::SendPrompt(_) if plain_send => {
@@ -4081,9 +4124,6 @@ impl Host {
                 }
                 if let Overlay::Diff(menu) = &mut self.state.overlay {
                     menu.invalidate_files();
-                }
-                if let Overlay::McpPrompt(menu) = &mut self.state.overlay {
-                    menu.visible = false;
                 }
                 // No prior frame is a valid confirmation of a resized job panel.
                 if let Overlay::Workers(menu) = &mut self.state.overlay {
@@ -5080,12 +5120,51 @@ impl Host {
             .is_some_and(|(_, guard)| {
                 super::queue::plain_steer(&self.state.composer.text(), &guard)
             })
-            && super::keymap::Keymap::read(
-                &self.runtime.loaded.paths.data_dir,
-                &self.runtime.workspace_root,
-            )
-            .as_ref()
-                == Some(&self.state.keymap)
+            && self.steer_keymap_current()
+    }
+
+    fn steer_keymap_current(&self) -> bool {
+        super::keymap::Keymap::read(
+            &self.runtime.loaded.paths.data_dir,
+            &self.runtime.workspace_root,
+        )
+        .as_ref()
+            == Some(&self.state.keymap)
+    }
+
+    fn steer_displayed_front(&mut self, frame: &QueuePointer) -> bool {
+        if frame.pressed.is_some()
+            || frame.editor.is_none()
+            || frame.labels[super::queue::FRONT_LABEL].is_none()
+            || !frame.owned(self)
+            || !self.steer_keymap_current()
+        {
+            return false;
+        }
+        let Some((job, text)) = self.state.enter_front() else {
+            return false;
+        };
+        let Some((target, guard)) = self.active_steer_target(self.session_id, job) else {
+            return false;
+        };
+        if !super::queue::plain_steer(text, &guard) {
+            return false;
+        }
+        if self.state.followups.has_direct(self.session_id) {
+            let Ok(directory) = workspace_host::directory_id(&self.runtime.workspace_root) else {
+                return false;
+            };
+            if frame.labels[super::queue::STEER_LABEL].is_none()
+                || !self
+                    .state
+                    .followups
+                    .pending(self.session_id)
+                    .all(|row| row.belongs_to(&target, directory, job, &guard))
+            {
+                return false;
+            }
+        }
+        self.submit_queued_steer(target, job, 0)
     }
 
     fn active_steer_target(
@@ -5268,25 +5347,36 @@ impl Host {
             self.state.reject_queue_steer(super::queue::STALE);
             return;
         }
-        let result = self
-            .active_parent(source.session)
-            .zip(self.state.queued().and_then(|list| list.get(source.index)))
+        if !self.submit_queued_steer(target, source.job, source.index) {
+            self.state.reject_queue_steer(
+                "This turn couldn't accept the steer. Your prompt stayed paused.",
+            );
+        }
+    }
+
+    fn submit_queued_steer(
+        &mut self,
+        target: super::queue::Target,
+        job: u64,
+        index: usize,
+    ) -> bool {
+        let receipt = self
+            .active_parent(target.owner.id)
+            .zip(self.state.queued().and_then(|list| list.get(index)))
             .and_then(|(runner, text)| {
                 self.runtime
                     .foreground_shells
                     .steer_parent(runner, text)
                     .ok()
             });
-        if let Some(receipt) = result {
-            // This is admission only. Keep the item paused until the
-            // exact receipt is persisted, including across cancellation.
-            self.state
-                .begin_queue_delivery(source, target.owner, receipt.message_id);
-        } else {
-            self.state.reject_queue_steer(
-                "This turn couldn't accept the steer. Your prompt stayed paused.",
-            );
-        }
+        let Some(receipt) = receipt else {
+            return false;
+        };
+        // This is admission only. Keep the item paused until the
+        // exact receipt is persisted, including across cancellation.
+        self.state
+            .begin_queue_delivery(job, index, target.owner, receipt.message_id);
+        true
     }
 
     fn steer_owner(&self, session: Uuid) -> Option<(SessionRecord, super::workspace::DirectoryId)> {
@@ -5967,33 +6057,45 @@ impl Host {
             return;
         }
 
-        let missing = matches!(model, SessionModel::Missing);
-        if let SessionModel::Switch(prepared) = model {
-            let (options, runtime) = *prepared;
-            Box::pin(self.install_model_runtime(options, runtime)).await;
-        }
+        // Use the agent checked with this destination. Never pick up a new,
+        // unreviewed override during the old runtime's asynchronous shutdown.
+        let missing = matches!(model, SessionModel::Missing(_));
+        let stored_agent = match model {
+            SessionModel::Current(agent) | SessionModel::Missing(agent) => agent,
+            SessionModel::Switch(prepared, agent) => {
+                let (options, runtime) = *prepared;
+                Box::pin(self.install_model_runtime(options, runtime)).await;
+                agent
+            }
+        };
         // T98: restore the session's persisted primary agent sidecar
         // (`session_agents`, same semantics as CLI `run --continue`). A deleted
         // or renamed custom agent falls back to Build with a warning and clears
         // the stale sidecar row.
         let mut agent_warnings: Vec<String> = Vec::new();
-        let stored_agent = match self.runtime.repository.get_session_agent(session.id) {
-            Ok(agent) => agent,
-            Err(error) => {
-                agent_warnings.push(format!(
-                    "Could not read the session's agent selection ({error}); using the build agent"
-                ));
-                None
-            }
-        };
         let active_agent = match stored_agent {
-            Some(name) if self.runtime.custom_primary_agent(&name).is_some() => Some(name),
+            Some(name) if self.runtime.custom_primary_agent(&name).is_some() => {
+                if self.runtime.exact_primary_model(&name).is_none() {
+                    agent_warnings.push(AGENT_MODEL_FALLBACK.to_owned());
+                }
+                Some(name)
+            }
             Some(stale) => {
                 agent_warnings.push(format!(
                     "Session was using agent `{stale}`, which is no longer loaded; using the build agent"
                 ));
-                if let Err(error) = self.runtime.repository.set_session_agent(session.id, None) {
-                    tracing::warn!(%error, "failed to clear the stale session agent");
+                // The old runtime may have yielded during shutdown. Do not
+                // erase a different selection made in another window.
+                if self
+                    .runtime
+                    .repository
+                    .get_session_agent(session.id)
+                    .is_ok_and(|agent| agent.as_deref() == Some(stale.as_str()))
+                {
+                    if let Err(error) = self.runtime.repository.set_session_agent(session.id, None)
+                    {
+                        tracing::warn!(%error, "failed to clear the stale session agent");
+                    }
                 }
                 None
             }
@@ -6195,7 +6297,7 @@ impl Host {
         )
         .with_mode(self.state.mode);
         let mut messages = Vec::new();
-        let mut prepared = SessionModel::Current;
+        let mut prepared = SessionModel::Current(None);
         let replacement = if !removes_active {
             None
         } else if let Some(next) = remaining.iter().find(|row| row.parent_id.is_none()) {
@@ -6585,6 +6687,15 @@ impl Host {
             }
             None => None,
         };
+        // The picker only knows the wired model, which may be Automatic.
+        // Confirm the declaration itself before overwriting the saved choice.
+        if let Err(message) =
+            crate::runtime::primary_override(&self.runtime.loaded, normalized.as_deref())
+        {
+            self.state.set_active_agent(previous);
+            self.state.push_notice(NoticeKind::Error, message);
+            return;
+        }
         if let Err(error) = self
             .runtime
             .repository
@@ -6629,6 +6740,10 @@ impl Host {
         self.state.bind_usage(&self.runner);
         self.sync_file_policy();
         match normalized {
+            Some(agent) if self.runtime.exact_primary_model(&agent).is_none() => {
+                self.state
+                    .push_notice(NoticeKind::Warning, AGENT_MODEL_FALLBACK);
+            }
             Some(agent) => {
                 let model = self.runtime.effective_model_for_agent(&agent).id;
                 self.state.push_notice(
@@ -6688,6 +6803,37 @@ impl Host {
         );
         self.state.composer.set_text(&invocation.draft);
         self.state.refresh_completion_overlay();
+    }
+
+    /// A command's own model takes priority and is checked while preparing
+    /// its runner. Otherwise review the actual agent, including inherited
+    /// primaries and built-in children, before creating any child session.
+    fn review_command_agent(&mut self, command: &CommandInvocation, agent: &str) -> Option<bool> {
+        if command
+            .model
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            return Some(false);
+        }
+        match self.runtime.review_agent_model(agent) {
+            Ok(review) => Some(review.uses_fallback()),
+            Err(reason) => {
+                self.fail_command(command, reason);
+                None
+            }
+        }
+    }
+
+    fn begin_command(&mut self, fallback: bool) {
+        self.turn_children.clear();
+        self.runtime
+            .snapshot_history
+            .invalidate_redo(&self.runtime.snapshot_manager, self.session_id);
+        if fallback {
+            self.state
+                .push_notice(NoticeKind::Warning, AGENT_MODEL_FALLBACK);
+        }
     }
 
     /// T98: resolve a main-turn command `agent:` override against the runtime
@@ -6767,7 +6913,6 @@ impl Host {
             self.fail_command(&invocation, super::goal::DIRECT);
             return;
         }
-        self.turn_children.clear();
         if invocation.subtask {
             self.start_subtask(invocation);
             return;
@@ -6782,6 +6927,11 @@ impl Host {
                 self.fail_command(&invocation, &message);
                 return;
             }
+        };
+        let Some(fallback) =
+            self.review_command_agent(&invocation, agent_id.as_deref().unwrap_or("build"))
+        else {
+            return;
         };
         let turn_mode = if plan_mode {
             AgentMode::Plan
@@ -6801,9 +6951,7 @@ impl Host {
                 return;
             }
         };
-        self.runtime
-            .snapshot_history
-            .invalidate_redo(&self.runtime.snapshot_manager, self.session_id);
+        self.begin_command(fallback);
         let mut parts: Vec<String> = Vec::new();
         if plan_mode {
             parts.push("agent: plan (read-only Plan mode)".to_owned());
@@ -6892,7 +7040,6 @@ impl Host {
     /// no parent main-model turn runs. When the child finishes its result is
     /// persisted/appended to the parent as a `subtask` tool call/result pair.
     fn start_subtask(&mut self, invocation: CommandInvocation) {
-        self.turn_children.clear();
         let Some(session) = self.current_session_record() else {
             self.fail_command(&invocation, "the current session could not be loaded");
             return;
@@ -6904,6 +7051,9 @@ impl Host {
                 self.fail_command(&invocation, &message);
                 return;
             }
+        };
+        let Some(fallback) = self.review_command_agent(&invocation, &role) else {
+            return;
         };
         let (child_model_id, child_mode) = match self
             .runtime
@@ -6971,9 +7121,7 @@ impl Host {
             "session_id": child_id.to_string(),
             "prompt": prompt,
         });
-        self.runtime
-            .snapshot_history
-            .invalidate_redo(&self.runtime.snapshot_manager, parent_id);
+        self.begin_command(fallback);
         self.job_seq = self.job_seq.wrapping_add(1);
         let job_id = self.job_seq;
         self.active_job = Some(job_id);

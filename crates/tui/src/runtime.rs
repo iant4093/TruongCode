@@ -98,6 +98,7 @@ use opencode_integrations::mcp::{
 };
 use opencode_providers::anthropic::{AnthropicConfig, AnthropicProvider};
 use opencode_providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+use opencode_providers::ProviderTimeouts;
 use opencode_storage::repository::{
     ApprovalRecord, NewSession, SessionRecord, SqliteRepository, StorageError,
 };
@@ -141,6 +142,84 @@ pub fn catalog_route_current(
         opencode_integrations::config::resolve_model(&catalog, &reviewed.model.id)
             .is_ok_and(|current| current == reviewed)
     })
+}
+
+/// A saved primary can deliberately inherit the chat model. Keep a missing
+/// declaration distinct from a route that cannot be identified unambiguously.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum PrimaryOverride<'a> {
+    Automatic,
+    Unavailable(&'a str),
+    Selected(opencode_integrations::config::ResolvedModel<'a>),
+}
+
+/// Verify only the selected agent's declaration, before relying on its wiring.
+/// Missing models and keys can use Automatic. A conflicting or changed route
+/// must never silently inherit the chat's provider.
+pub(crate) fn primary_override<'a>(
+    loaded: &'a LoadedConfig,
+    name: Option<&str>,
+) -> Result<PrimaryOverride<'a>, &'static str> {
+    let declared = name
+        .and_then(|name| loaded.custom_agents.get(name))
+        .filter(|agent| agent.mode.is_primary_selectable())
+        .and_then(|agent| agent.model.as_deref());
+    declared_override(loaded, declared)
+}
+
+fn declared_override<'a>(
+    loaded: &'a LoadedConfig,
+    id: Option<&'a str>,
+) -> Result<PrimaryOverride<'a>, &'static str> {
+    use ConfigError::{AmbiguousModel, AmbiguousProvider, UnknownModel, UnknownProvider};
+    const CHANGED: &str = "The agent model or provider changed. Reload the project and retry.";
+    const CONFLICT: &str = "Duplicate model or provider IDs. Check the agent model and reload.";
+    let Some(id) = id else {
+        return Ok(PrimaryOverride::Automatic);
+    };
+    let fresh = offline_catalog(&loaded.paths).ok_or(CHANGED)?;
+    match (
+        loaded.resolve_model(id),
+        opencode_integrations::config::resolve_model(&fresh, id),
+    ) {
+        (Ok(route), Ok(now)) if route == now => Ok(PrimaryOverride::Selected(route)),
+        (Err(UnknownModel { .. }), Err(UnknownModel { .. })) => {
+            if model_choice::conflicting_reference(&loaded.catalog, id)
+                || model_choice::conflicting_reference(&fresh, id)
+            {
+                return Err(CONFLICT);
+            }
+            Ok(PrimaryOverride::Unavailable(id))
+        }
+        (Err(UnknownProvider { provider }), Err(UnknownProvider { provider: now }))
+            if provider == now =>
+        {
+            Ok(PrimaryOverride::Unavailable(id))
+        }
+        (Err(AmbiguousModel | AmbiguousProvider), _)
+        | (_, Err(AmbiguousModel | AmbiguousProvider)) => Err(CONFLICT),
+        _ => Err(CHANGED),
+    }
+}
+
+/// Identity of an agent's declaration and its available model route. Compare
+/// it with a freshly prepared runtime before acting on a reviewed choice.
+/// The caller checks the owning chat model separately, including when the
+/// agent inherits it. This value contains no adapter or authentication state.
+#[derive(Clone, PartialEq)]
+pub struct AgentModelReview {
+    agent: String,
+    definition: Option<Box<CustomAgentDefinition>>,
+    declared: Option<String>,
+    route: Option<Box<(ModelSpec, ProviderSpec)>>,
+    fallback: bool,
+}
+
+impl AgentModelReview {
+    /// True only for an unavailable override, never ordinary inheritance.
+    pub fn uses_fallback(&self) -> bool {
+        self.fallback
+    }
 }
 
 pub(crate) mod model_choice;
@@ -627,15 +706,6 @@ impl PreparedRuntime {
             change_root,
             models,
         })
-    }
-
-    pub(crate) fn session_agent(&self, id: Uuid) -> Result<Option<String>, RuntimeError> {
-        let repository = self
-            .options
-            .repository
-            .as_ref()
-            .ok_or(RuntimeError::SessionNotFound(id))?;
-        Ok(repository.get_session_agent(id)?)
     }
 
     pub(crate) fn primary_models(&self) -> PrimaryModels<'_> {
@@ -1753,6 +1823,63 @@ impl Runtime {
         self.primary_models().exact_primary_model(agent)
     }
 
+    /// Check the model of a resolved primary or child role without connecting
+    /// to a provider. Call only when the agent owns the choice. An explicit
+    /// command model has its own admission check and takes precedence.
+    pub fn review_agent_model(&self, agent: &str) -> Result<AgentModelReview, &'static str> {
+        const CHANGED: &str = "The selected agent changed. Reload the project and retry.";
+        let (declared, wired, definition) = match agent {
+            "build" => (None, &self.model, None),
+            "explore" => (
+                self.loaded.config.agents.explore.as_deref(),
+                &self.explore_model,
+                None,
+            ),
+            "general" => (
+                self.loaded.config.agents.general.as_deref(),
+                &self.general_model,
+                None,
+            ),
+            name => {
+                let custom = self
+                    .custom_agents
+                    .iter()
+                    .find(|agent| agent.definition.name == name)
+                    .ok_or(CHANGED)?;
+                let definition = &custom.definition;
+                if self.loaded.custom_agents.get(name) != Some(definition) {
+                    return Err(CHANGED);
+                }
+                (definition.model.as_deref(), &custom.model, Some(definition))
+            }
+        };
+        let (route, fallback) = match declared_override(&self.loaded, declared)? {
+            PrimaryOverride::Automatic => (None, false),
+            PrimaryOverride::Unavailable(_) => (None, true),
+            PrimaryOverride::Selected(route) => {
+                // Wired models can carry extra capabilities. Compare the
+                // route here and retain the authoritative catalog entry.
+                let fallback = wired.id != route.model.id || wired.provider != route.provider.id;
+                (
+                    Some(Box::new((route.model.clone(), route.provider.clone()))),
+                    fallback,
+                )
+            }
+        };
+        if (route.is_none() || fallback)
+            && (wired.id != self.model.id || wired.provider != self.model.provider)
+        {
+            return Err(CHANGED);
+        }
+        Ok(AgentModelReview {
+            agent: agent.to_owned(),
+            definition: definition.map(|entry| Box::new(entry.clone())),
+            declared: declared.map(str::to_owned),
+            route,
+            fallback,
+        })
+    }
+
     /// T85: build the permission requester for one custom agent definition.
     ///
     /// * No effective rules (missing/empty `permission`, or a project map whose
@@ -1897,12 +2024,22 @@ impl Runtime {
         model_id: &str,
     ) -> Result<(Arc<dyn Provider>, ModelSpec), String> {
         let model_id = model_id.trim();
-        let resolved = self.loaded.resolve_model(model_id).map_err(|_| {
-            format!(
+        let resolved = self.loaded.resolve_model(model_id).map_err(|error| match error {
+            ConfigError::AmbiguousModel | ConfigError::AmbiguousProvider =>
+                "Duplicate model or provider IDs. Check the command model and reload.".to_owned(),
+            _ => format!(
                 "Model `{model_id}` is not in the current catalog — choose a catalog model or leave the command's model empty."
-            )
+            ),
         })?;
         let provider = if resolved.provider.id == self.model.provider {
+            // Reusing an adapter skips credential lookup and the ordinary
+            // live-provider check. Still require the same catalog route.
+            if !catalog_route_current(&self.loaded.paths, resolved) {
+                return Err(
+                    "The command model or provider changed. Reload the project and retry."
+                        .to_owned(),
+                );
+            }
             Arc::clone(&self.provider)
         } else {
             let key = live_provider::key(
@@ -3223,14 +3360,34 @@ fn primary_allows_subagent(policy: &CustomAgentToolPolicy) -> bool {
 /// constructed later for a different model, agent or child task.
 #[derive(Clone, Copy)]
 struct ProviderPreferences {
+    timeouts: ProviderTimeouts,
     anthropic_thinking_titles: bool,
     anthropic_thinking_updates: bool,
     openai_responses_websocket: bool,
 }
 
+/// Apply only explicitly configured stages, preserving adapter defaults.
+pub(crate) fn provider_timeouts(
+    config: &opencode_integrations::config::Config,
+) -> ProviderTimeouts {
+    let settings = config.provider_timeouts;
+    let mut limits = ProviderTimeouts::default();
+    for (value, limit) in [
+        (settings.headers_ms, &mut limits.headers),
+        (settings.stream_idle_ms, &mut limits.stream_idle),
+        (settings.error_body_ms, &mut limits.error_body),
+    ] {
+        if let Some(ms) = value {
+            *limit = std::time::Duration::from_millis(ms.get().into());
+        }
+    }
+    limits
+}
+
 impl ProviderPreferences {
     fn from_loaded(loaded: &LoadedConfig) -> Self {
         Self {
+            timeouts: provider_timeouts(&loaded.config),
             anthropic_thinking_titles: loaded.config.anthropic_thinking_titles,
             anthropic_thinking_updates: loaded.config.anthropic_thinking_updates,
             openai_responses_websocket: loaded.config.openai_responses_websocket,
@@ -3255,6 +3412,7 @@ fn build_provider(
                 AnthropicConfig::new(provider.base_url.clone(), api_key),
                 roots,
             )
+            .with_timeouts(preferences.timeouts)
             .with_provider_id(&provider.id)
             .with_thinking_titles(preferences.anthropic_thinking_titles)
             .with_thinking_updates(preferences.anthropic_thinking_updates),
@@ -3268,6 +3426,7 @@ fn build_provider(
                 roots,
                 preferences.openai_responses_websocket,
             )
+            .with_timeouts(preferences.timeouts)
             .with_provider_id(&provider.id)
             .with_model_aliases(&provider.model_aliases)
             .with_cache_workspace(workspace_root),

@@ -91,6 +91,7 @@ use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX
 use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
 use tokio::sync::Mutex;
 
+mod agent_model;
 #[cfg(test)]
 mod approval_tests;
 pub(crate) mod aside;
@@ -3105,6 +3106,20 @@ impl AppRuntime {
         // resume turn never reaches it (subtask is rejected above).
         let prompt_text = prompt.unwrap_or("");
 
+        // Protected submissions have their own static stale-review errors.
+        // They must not expose agent or catalog diagnostics to another caller.
+        let agent_error = |error: String| {
+            if paired.is_some() {
+                PAIRED_PROMPT_CHANGED.into()
+            } else if explicit.is_some() {
+                session_control::CHANGED.into()
+            } else if goal.is_some() {
+                goal::STALE.into()
+            } else {
+                error
+            }
+        };
+
         struct TurnPlan {
             draft_effort: Option<draft_picks::DraftEffort>,
             existing: Option<SessionRecord>,
@@ -3120,7 +3135,7 @@ impl AppRuntime {
         }
 
         // Phase 1: validate, check the per-session busy state + cap, reserve.
-        let (plan, directory, command_route) = {
+        let (plan, directory, command_route, agent_review) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -3241,6 +3256,19 @@ impl AppRuntime {
                     "Too many turns are running (max {MAX_CONCURRENT_TURNS}). Finish or stop one first."
                 ));
             }
+            let displayed = existing.as_ref().is_none_or(|row| {
+                state
+                    .session
+                    .as_ref()
+                    .is_some_and(|active| active.id == row.id)
+            });
+            let agent_review = agent_model::Review::capture(
+                &runtime,
+                existing.as_ref(),
+                displayed.then_some(state.agent.as_str()),
+                &command,
+            )
+            .map_err(agent_error)?;
             let directory = BackgroundShells::global()
                 .claim_workdir(Path::new(
                     existing
@@ -3292,7 +3320,7 @@ impl AppRuntime {
                 }
             };
             state.sync_running_summary();
-            (plan, directory, command_route)
+            (plan, directory, command_route, agent_review)
         };
 
         // Cleanup helper for early exits: release the reservation and sync.
@@ -3410,30 +3438,43 @@ impl AppRuntime {
                 return Err(ROUTE_CHANGED.into());
             }
         }
-        // T91: resolve/validate the command agent against this fresh runtime
-        // (includes custom agents saved since the display runtime was built).
+        // The displayed command was already validated. A missing or
+        // incompatible agent at this point is a changed registration.
         let (agent_override, mode_override) =
             match resolve_command_agent(&turn_runtime, &plan.command) {
                 Ok(resolved) => resolved,
-                Err(error) => {
+                Err(_) => {
                     release_reservation(&self.inner, reserved_id, pending_new).await;
                     retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
-                    return Err(error);
+                    return Err(agent_error(agent_model::CHANGED.into()));
                 }
             };
         let force_runtime_model = plan.command.model.is_some();
+        let selected_agent = match agent_review.confirm(
+            &turn_runtime,
+            plan.existing.as_ref(),
+            plan.requested_agent.as_deref(),
+            agent_override.as_deref(),
+            force_runtime_model,
+        ) {
+            Ok(selected) => selected,
+            Err(error) => {
+                release_reservation(&self.inner, reserved_id, pending_new).await;
+                retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                return Err(agent_error(error));
+            }
+        };
 
         let (session, session_agent, agent, created_new) = match plan.existing.clone() {
             Some(session) => {
-                // Preserve a reviewed custom agent until revalidation. Normal
-                // selection can clear stale definitions. A rejected handoff
-                // or paired prompt must leave the saved agent intact.
+                // Use the exact reviewed selection. The load-time helper
+                // would re-read and potentially clear a replaced sidecar.
                 let session_agent = explicit
                     .as_ref()
                     .map(ExplicitPrompt::agent)
                     .or_else(|| goal.as_ref().map(|permit| permit.agent()))
                     .or_else(|| paired.as_ref().map(|(owner, _)| owner.agent.clone()))
-                    .unwrap_or_else(|| persisted_agent(&turn_runtime, &session));
+                    .unwrap_or(selected_agent);
                 let agent = agent_override
                     .clone()
                     .unwrap_or_else(|| session_agent.clone());
@@ -3444,10 +3485,7 @@ impl AppRuntime {
                 // primary-agent selection is normalized + persisted here. T91:
                 // a command `agent:` override applies to this turn only and is
                 // never persisted as the session's agent.
-                let session_agent = normalize_agent(
-                    &turn_runtime,
-                    plan.requested_agent.as_deref().unwrap_or(DEFAULT_AGENT_ID),
-                );
+                let session_agent = selected_agent;
                 let agent = agent_override
                     .clone()
                     .unwrap_or_else(|| session_agent.clone());
@@ -8246,6 +8284,7 @@ impl AppRuntime {
             {
                 return Err(AGENT_EXPLORE_ERROR.to_owned());
             }
+            agent_model::select(&runtime, agent_id)?;
             if state.agent == agent_id {
                 drop(state);
                 return self.snapshot().await;

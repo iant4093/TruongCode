@@ -61,6 +61,16 @@ fn response_matches(value: &Value, expected_id: u64) -> bool {
 /// JSON-RPC parsing, require the original numeric ID, one complete envelope,
 /// no mixed success/error, no duplicate fields and no server-initiated method.
 pub(super) fn header_mismatch(body: &[u8], id: u64) -> bool {
+    correlated_rejection(body, id, -32020)
+}
+
+/// Only a complete, correctly addressed legacy rejection may authorize
+/// starting another stdio process after an unanswered modern probe.
+pub(super) fn version_mismatch(body: &[u8], id: u64) -> bool {
+    correlated_rejection(body, id, -32022)
+}
+
+fn correlated_rejection(body: &[u8], id: u64, code: i64) -> bool {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Rejection {
@@ -79,7 +89,7 @@ pub(super) fn header_mismatch(body: &[u8], id: u64) -> bool {
         error: Rejection,
     }
     serde_json::from_slice::<Response>(body)
-        .is_ok_and(|reply| reply.jsonrpc == "2.0" && reply.id == id && reply.error.code == -32020)
+        .is_ok_and(|reply| reply.jsonrpc == "2.0" && reply.id == id && reply.error.code == code)
 }
 
 /// Convert one JSON-RPC response for `expected_id` into its result or a typed error.
@@ -471,10 +481,15 @@ pub(crate) fn parse_tool_call_result(result: &Value) -> Result<ToolCallOutcome, 
             "tools/call result was not a JSON object".to_owned(),
         ));
     };
-    let is_error = object
-        .get("isError")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let is_error = match object.get("isError") {
+        None => false,
+        Some(Value::Bool(failed)) => *failed,
+        Some(_) => {
+            return Err(McpError::Protocol(
+                "tools/call returned a non-boolean isError flag.".into(),
+            ))
+        }
+    };
     let mut pieces: Vec<String> = Vec::new();
     if !assistant_content(result) {
         return Ok(ToolCallOutcome {
@@ -714,6 +729,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_completion_status_must_be_boolean_when_supplied() {
+        for invalid in [
+            Value::Null,
+            json!(0),
+            json!(1),
+            json!("true"),
+            json!("false"),
+            json!(["private field"]),
+            json!({"hint":"private field"}),
+        ] {
+            for reply in [
+                json!({"isError":invalid,"content":[{"type":"text","text":"private text"}]}),
+                json!({"isError":invalid,"structuredContent":{"answer":"private result"}}),
+                json!({"isError":invalid,"annotations":{"audience":["user"]}}),
+            ] {
+                let error = parse_tool_call_result(&reply).unwrap_err();
+                assert!(matches!(error, McpError::Protocol(_)));
+                assert_eq!(
+                    error.to_string(),
+                    "MCP protocol error: tools/call returned a non-boolean isError flag."
+                );
+            }
+        }
+        for (result, failed) in [
+            (json!({"content":[{"type":"text", "text":"plain"}]}), false),
+            (
+                json!({"content":[{"type":"text", "text":"plain"}], "isError":false}),
+                false,
+            ),
+            (
+                json!({"content":[{"type":"text", "text":"plain"}], "isError":true}),
+                true,
+            ),
+        ] {
+            let parsed = parse_tool_call_result(&result).unwrap();
+            assert_eq!(parsed.is_error, failed);
+            assert_eq!(parsed.content, "plain");
+        }
+    }
+
+    #[test]
     fn binary_placeholders_never_copy_inline_bytes_mime_parameters_or_hidden_text() {
         let private = "SECRET_ONLY_IN_METADATA";
         let uri = format!(" dAtA:application/pdf;base64,{private}");
@@ -925,7 +981,28 @@ mod tests {
 
 #[cfg(test)]
 mod header_tests {
-    use super::header_mismatch;
+    use super::{header_mismatch, version_mismatch};
+
+    #[test]
+    fn late_discovery_requires_an_unambiguous_version_error_envelope() {
+        let valid = r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32022,"message":"unsupported","data":{"supported":["2026-07-28"]}}}"#;
+        assert!(version_mismatch(valid.as_bytes(), 7));
+        assert!(!version_mismatch(valid.as_bytes(), 8));
+        for invalid in [
+            valid.replace(r#""id":7"#, r#""id":"7""#),
+            valid.replace(r#""id":7"#, r#""id":7,"id":7"#),
+            valid.replace(r#""id":7"#, r#""id":7,"result":null"#),
+            valid.replace(r#""id":7"#, r#""id":7,"method":"initialize""#),
+            valid.replace("2.0", "1.0"),
+            valid.replace("-32022", "-32020"),
+            valid.replace("-32022", r#"-32022,"code":-32022"#),
+            valid.replace(r#""unsupported""#, "null"),
+            format!("[{valid}]"),
+        ] {
+            assert!(!version_mismatch(invalid.as_bytes(), 7));
+        }
+    }
+
     #[test]
     fn header_mismatch_requires_a_typed_correlated_error_only() {
         let valid = r#"{"jsonrpc":"2.0","id":12,"error":{"code":-32020,"message":"rejected","data":{"code":14}}}"#;
