@@ -3323,21 +3323,15 @@ fn list_sessions(args: SessionsArgs, inventory: SessionInventory) -> Result<i32,
             .collect()
     } else if let Some(wanted) = archive {
         let archives = repository.session_archives()?;
-        let selection = match &inventory {
-            SessionInventory::OpenCode(Some(id)) if id != "current" => Some(id.as_str()),
-            _ => None,
-        };
-        let mut rows = if selection.is_some() {
-            repository.list_sessions()?
-        } else {
-            repository.list_sessions_for_workspace(&normalize_path(&workspace_root), None)?
+        let mut rows = match &inventory {
+            SessionInventory::OpenCode(Some(id)) if id == "all" => repository.list_sessions()?,
+            SessionInventory::OpenCode(Some(id)) if id != "current" => {
+                repository.list_sessions_for_project_hash(id)?
+            }
+            _ => repository.list_sessions_for_workspace(&normalize_path(&workspace_root), None)?,
         };
         rows.retain(|row| {
-            row.parent_id.is_none()
-                && archives.get(&row.id).copied().unwrap_or(false) == wanted
-                && selection.is_none_or(|id| {
-                    id == "all" || session::project_id(row).eq_ignore_ascii_case(id)
-                })
+            row.parent_id.is_none() && archives.get(&row.id).copied().unwrap_or(false) == wanted
         });
         rows
     } else {

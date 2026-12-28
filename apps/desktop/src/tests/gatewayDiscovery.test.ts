@@ -6,6 +6,7 @@ import {
   gatewayReview,
   gatewayRows,
   filterGatewayModels,
+  gatewayEvidence,
   gatewayFailure,
   gatewayList,
   gatewayOrigin,
@@ -35,6 +36,49 @@ const alias: DiscoveredModel = {
 const preview: DiscoveryPreview = { source: 'model_info', models: [row, alias], omitted: 1 };
 
 describe('explicit model discovery', () => {
+  it('keeps explicit u32 input limits independent of the total, displays the effective cap and strips malformed values', () => {
+    for (const maxInput of [1, 1023, 272000, 0xffff_ffff]) {
+      const list = gatewayList({ ...preview, models: [{ ...row, maxInput }] }, request)!;
+      const review = gatewayReview(list, [row.id])!;
+      expect(review.selected).toEqual([]);
+      const settings = gatewayRows(review, [row.id])[0];
+      expect(settings).toMatchObject({ id: row.id, maxInput, contextWindow: 128000, maxOutput: 4096 });
+      expect(list.models[0].evidence).toContain(Math.min(maxInput, 128000).toLocaleString() + ' input');
+      if (maxInput > 128000) expect(gatewayEvidence(settings)).toContain(maxInput.toLocaleString() + ' reported');
+    }
+    for (const invalid of [undefined, null, '512', false, 0, -1, 1.2, NaN, Infinity, 0x1_0000_0000]) {
+      const list = gatewayList({ ...preview, models: [{ ...row, maxInput: invalid as number }] }, request)!;
+      expect(list.models[0].settings).not.toHaveProperty('maxInput');
+      expect(list.models[0].evidence).not.toContain('input');
+    }
+  });
+
+  it('does not add or project a smaller declared context as a missing total', () => {
+    for (const contextWindow of [1, 512, 1023]) {
+      const tooSmall = { ...row, contextWindow, maxInput: 1 };
+      const list = gatewayList({ ...preview, models: [tooSmall, alias] }, request)!;
+      expect(list.models[0].undersized).toBe(true);
+      expect(list.models[0].settings).toBeUndefined();
+      expect(addGatewayModels('manual', list, [alias.id, row.id])).toBeNull();
+      expect(gatewayReview(list, [row.id])).toBeNull();
+      expect(gatewayRows({ source: list.source, models: [tooSmall], selected: [row.id] }, [row.id])).toEqual([]);
+      expect(addGatewayModels('manual', list, [alias.id])).toBe('manual\n' + alias.id);
+    }
+  });
+
+  it('rejects stale aliases and unexpected local prompt limits', () => {
+    const local: DiscoveryRequest = { baseUrl: 'http://localhost:11434/v1', format: 'ollama', apiKey: null };
+    const source = 'ollama';
+    const model = { ...row, upstream: null, id: 'code:latest', maxInput: 512 };
+    const list = gatewayList({ source, omitted: 0, models: [model] }, local)!;
+    expect(list.models[0].settings).not.toHaveProperty('maxInput');
+    const review = gatewayReview(list, [model.id])!;
+    expect(editGatewayReview(review, 'modelIdsText', 'library/code')).toBeNull();
+    expect(editGatewayReview(review, 'modelIdsText', 'code:latest,library/code')).toBeNull();
+    expect(gatewayRows(review, ['code:latest', 'library/CODE'])).toEqual([]);
+    expect(gatewayRows(review, ['CODE:latest'])).toEqual([]);
+  });
+
   it('binds an anonymous Ollama inventory to the configured loopback base and only local chat tags', () => {
     const local: DiscoveryRequest = { baseUrl: 'http://localhost:11434/v1', format: 'ollama', apiKey: null };
     const report = (...ids: string[]): DiscoveryPreview => ({

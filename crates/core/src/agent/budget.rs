@@ -181,8 +181,9 @@ pub(super) fn input_after_reserve(model: &ModelSpec, reply: u32) -> u32 {
 }
 
 /// A brand-new text conversation has no earlier turns to summarize. Do
-/// not open a one-token stream when just the required text already fills
-/// the estimated context. Never predict a provider rejection based on the
+/// not open a stream if the required text alone exceeds a small prompt
+/// limit, or leaves room for just one unrequested token in a shared
+/// window. Never predict a provider rejection based on the
 /// size of replay, media, tool schemas, or a measured earlier prompt.
 pub(super) fn initial_limit(
     request: &CompletionRequest,
@@ -190,12 +191,19 @@ pub(super) fn initial_limit(
     adapter: &str,
     requested: u32,
 ) -> Option<String> {
-    if adapter != "openai_compat"
-        || !matches!(model.context_window, 1..=12288)
-        || request.max_tokens != 1
-        || requested == 1
-        || model.max_output == 1
-    {
+    if adapter != "openai_compat" {
+        return None;
+    }
+    // A separate prompt cap need not reduce the reply at all. Limit
+    // estimate-based rejection to the same small windows as reserve_reply.
+    let window = model.context_window;
+    let input = model.input_window();
+    let limited_input = matches!(input, 1..=12_288) && (window == 0 || input < window);
+    let squeezed = matches!(window, 1..=12_288)
+        && request.max_tokens == 1
+        && requested != 1
+        && model.max_output != 1;
+    if !limited_input && !squeezed {
         return None;
     }
     let [user] = request.messages.as_slice() else {
@@ -211,8 +219,11 @@ pub(super) fn initial_limit(
     }
     let instructions = tokens(units(&request.system_prompt));
     let prompt = messages(&request.messages);
-    let window = model.context_window;
-    if instructions.saturating_add(prompt) < u64::from(window.saturating_sub(1)) {
+    let required = instructions.saturating_add(prompt);
+    if limited_input && required > u64::from(input) {
+        return Some(format!("The instructions and message need about {required} tokens, above this model’s {input}-token input limit. The prompt was saved locally. Choose a model with a larger input limit or shorten the message or project instructions and retry."));
+    }
+    if !squeezed || required < u64::from(window.saturating_sub(1)) {
         return None;
     }
     Some(format!("The {window}-token context leaves no room for a useful reply. The instructions need about {instructions} tokens and the message needs about {prompt}. The prompt was saved locally. Choose a model with a larger context or shorten the message or project instructions and retry."))
@@ -650,6 +661,43 @@ mod tests {
         assert!(limit(&req).is_none());
         req.system_prompt = "directions ".repeat(1700);
         assert!(limit(&req).is_some());
+    }
+
+    #[test]
+    fn initial_input_limit_counts_only_the_first_mandatory_text_and_accepts_an_exact_fit() {
+        let mut req = request(vec![row(
+            12,
+            Role::User,
+            vec![MessagePart::text("task".repeat(1024))],
+        )]);
+        req.max_tokens = 4096;
+        req.tools.push(ToolDefinition::new(
+            "read",
+            "description ".repeat(4000),
+            json!({}),
+        ));
+        let mut m = model(131072, 4096);
+        m.max_input = std::num::NonZeroU32::new(1024);
+        let check =
+            |req: &CompletionRequest, m: &ModelSpec| initial_limit(req, m, "openai_compat", 4096);
+        assert_eq!(messages(&req.messages), 1024);
+        assert!(check(&req, &m).is_none());
+        req.system_prompt = "task".to_owned();
+        let error = check(&req, &m).unwrap();
+        assert!(error.contains("about 1025 tokens") && error.contains("1024-token input limit"));
+        assert!(initial_limit(&req, &m, "anthropic", 4096).is_none());
+        assert!(check(&req, &model(131072, 4096)).is_none());
+        m.context_window = 0;
+        assert!(check(&req, &m).is_some());
+        m.context_window = 131072;
+        req.messages
+            .push(row(13, Role::Assistant, vec![MessagePart::text("ok")]));
+        assert!(check(&req, &m).is_none());
+        req.messages.pop();
+        req.messages[0]
+            .parts
+            .push(MessagePart::image("image/png", "tiny", None));
+        assert!(check(&req, &m).is_none());
     }
 
     #[test]

@@ -177,6 +177,7 @@ export function terminalTextInput(
 
   return {
     armShiftEnter: (event: KeyboardEvent) => arm(event, '\r', '\x1b\r'),
+    armKillLine: (event: KeyboardEvent) => arm(event, '\x7f', '\x15'),
     armShellF6: (event: KeyboardEvent) => arm(event, '\x1b[17;5~', '\x1b[17~'),
     toShell(data: string): string | undefined {
       if (forwarding) return data;

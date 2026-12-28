@@ -9381,6 +9381,19 @@ fn render_permission_modal(
             allow_always && !requires_one_time_consent(modal.request.action, &modal.request.target),
         )
     };
+    if state.permission_stop_request() == Some(modal.request.id) {
+        // Reserve two border cells and the two-cell title decoration.
+        // Drop the separator before shortening the permission heading.
+        let room = usize::from(rect.width.saturating_sub(4));
+        let stop = " Ctrl+C Stop";
+        if Span::raw(title.as_str()).width() + stop.len() > room {
+            title = "Access".into();
+        }
+        if Span::raw(title.as_str()).width() + 2 + stop.len() <= room {
+            title.push_str(" ·");
+        }
+        title.push_str(stop);
+    }
     if state.reviewing_child_access() && modal.answered.is_none() && rect.width >= 55 {
         title.push_str(" · Ctrl+G back");
     }

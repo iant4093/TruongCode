@@ -71,6 +71,17 @@ function fixture() {
         emit(data);
       };
     },
+    killLine() {
+      const domEvent = new KeyboardEvent('keydown', {
+        key: 'Backspace', keyCode: 8, metaKey: true, bubbles: true, cancelable: true,
+      });
+      area.dispatchEvent(domEvent);
+      if (!guard?.armKillLine(domEvent)) return;
+      return (sequence: string, data = sequence) => {
+        key({ key: sequence, domEvent });
+        emit(data);
+      };
+    },
     shellF6() {
       const domEvent = new KeyboardEvent('keydown', {
         key: 'F6', keyCode: 117, ctrlKey: true, bubbles: true, cancelable: true,
@@ -113,6 +124,20 @@ describe('terminal text insertion', () => {
       '\r', '\x1b\r', '\x1b[13;2u', '\r', '\x1b[27;2;13~', '\x1b\r', '\x1b[200~paste\r\x1b[201~', '\r',
     ]);
     expect(t.reviewed).toEqual([]);
+  });
+
+  it('maps only the armed DEL to Ctrl+U, preserving an enhanced encoding and dropping stale events', () => {
+    const t = fixture();
+    t.killLine()?.('\x7f');
+    t.killLine()?.('\x1b[127;9u');
+    t.killLine()?.('\x7f', '\b');
+    t.killLine()?.('\x1b[127;9u', '\x7f');
+    t.emit('\x7f');
+    const late = t.killLine();
+    t.changeOwner();
+    late?.('\x7f');
+    expect(t.sent).toEqual(['\x15', '\x1b[127;9u', '\b', '\x7f', '\x7f']);
+    t.dispose();
   });
 
   it('delivers only the exact legacy Ctrl+F6 sequence as F6 to the same owner', () => {

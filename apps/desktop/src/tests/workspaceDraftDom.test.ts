@@ -1101,6 +1101,50 @@ describe('Git draft workspace commands', () => {
     }
   }
 
+  it('cycles draft worktree choices without acting on them or dropping a typed name', async () => {
+    const cycle = { key: 'l', code: 'KeyL', ctrlKey: true, altKey: true };
+    git();
+    await mount();
+    await type('Alpha only');
+    expect(await key({ ...cycle, isComposing: true }, input())).toBe(false);
+    expect(await key({ ...cycle, repeat: true }, input())).toBe(false);
+    expect(menu()).toBeNull();
+    expect(await key(cycle, input())).toBe(true);
+    const name = field('name') as HTMLInputElement;
+    expect(document.activeElement).toBe(name);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(name, 'topic');
+      name.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await key({ ...cycle, repeat: true });
+    expect(document.activeElement).toBe(name);
+    expect(await key(cycle)).toBe(true);
+    expect(document.activeElement?.getAttribute('data-worktree')).toBe('bravo');
+    await key(cycle);
+    expect(document.activeElement).toBe(menu()!.querySelector('.worktree-menu-list'));
+    await key(cycle);
+    expect(document.activeElement).toBe(name);
+    expect(name.value).toBe('topic');
+    await key({ key: 'Escape' });
+    expect(menu()).toBeNull();
+    expect(input().value).toBe('Alpha only');
+    noWrites();
+  });
+
+  it('offers the configured cycle action in the palette and respects it inside the picker', async () => {
+    git();
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { cycleDraftWorkspace: ['F7'] } }));
+    await mount();
+    await key(palette);
+    expect(row('Cycle draft workspace')?.textContent).toContain('F7');
+    await act(async () => row('Cycle draft workspace')!.click());
+    expect(document.activeElement).toBe(field('name'));
+    expect(menu()?.getAttribute('aria-keyshortcuts')).toBe('F7');
+    expect(await key({ key: 'F7', code: 'F7' })).toBe(true);
+    expect(document.activeElement?.getAttribute('data-worktree')).toBe('bravo');
+    noWrites();
+  });
+
   it('opens a neutral checkout group, skips invalid rows and restores focus on Escape', async () => {
     git();
     await mount();

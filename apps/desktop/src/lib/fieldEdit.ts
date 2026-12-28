@@ -283,8 +283,18 @@ type PasteTarget = {
   revision?: () => number;
   /** An editor may bind only its identity and keep native text insertion. */
   handle?: (text: string, range: TextRange, transfer: DataTransfer | null) => boolean;
+  plain?: {
+    current: () => boolean;
+    shortcut: boolean;
+    insert: (text: string, range: TextRange) => void;
+  };
 };
 const pasteTargets = new WeakMap<EditableField, PasteTarget>();
+
+export function plainPasteOption(field: EditableField) {
+  const plain = pasteTargets.get(field)?.plain;
+  return plain && { enabled: plain.current(), shortcut: plain.shortcut };
+}
 
 function fieldOwnerCheck(field: EditableField): () => boolean {
   const original = pasteTargets.get(field);
@@ -316,24 +326,33 @@ export async function pasteIntoField(
   el: EditableField,
   range: TextRange,
   cachedText: string | null = null,
-  origin?: { current: () => boolean; release: () => void },
+  origin?: { current: () => boolean; release: () => void; plain?: boolean },
 ): Promise<PasteOutcome> {
   if (!activeEditor(el) || el.readOnly || (origin && !origin.current())) return 'failed';
+  const plain = origin?.plain ? pasteTargets.get(el)?.plain : undefined;
+  if (origin?.plain && !plain?.current()) return 'failed';
   const sameOwner = fieldOwnerCheck(el);
   const { value, type, selectionStart, selectionEnd } = el;
   const current = () => activeEditor(el) && !el.readOnly && type === el.type &&
     sameOwner() && el.value === value &&
     el.selectionStart === selectionStart && el.selectionEnd === selectionEnd &&
+    (!plain || (plain.current() && !!pasteTargets.get(el)?.plain?.current())) &&
     (!origin || origin.current());
   const text = cachedText ?? await readClipboardText(current);
   if (!current()) return 'failed';
   if (text === '') return 'empty';
+  // Native paste may stage files. Never fall back to it for plain text.
+  if (plain && text === null) return 'failed';
   // A focus handler can change the owner, edit the draft, or move focus
   // away. Check it before touching the text or issuing a native command.
   origin?.release();
   el.focus({ preventScroll: true });
   if (document.activeElement !== el || !current()) return 'failed';
   if (text !== null) {
+    if (plain) {
+      plain.insert(text, range);
+      return 'ok';
+    }
     if (handleFieldPaste(el, text, range, null)) return 'ok';
     insertFieldText(el, range, text);
     return 'ok';
@@ -351,6 +370,46 @@ export async function pasteIntoField(
     // blocked — report the failure honestly below
   }
   return 'failed';
+}
+
+/** The keydown owns just this focused selection. Do not return to it after
+ * an intervening click, key, edit, input method, dialog or window change. */
+export async function pastePlainShortcut(field: HTMLTextAreaElement): Promise<PasteOutcome | undefined> {
+  const plain = pasteTargets.get(field)?.plain;
+  if (!plain?.shortcut || !plain.current()) return;
+  const range = { start: field.selectionStart, end: field.selectionEnd };
+  const selected = fieldSelectionCheck(field, range);
+  const pending = new AbortController();
+  const release = () => pending.abort();
+  let cancelled = false;
+  const cancel = () => { cancelled = true; release(); };
+  const options = { signal: pending.signal, capture: true };
+  const current = () => !cancelled && document.activeElement === field &&
+    selected() && plain.current() && !document.querySelector('[role="menu"],[aria-modal="true"]');
+  if (!current()) return;
+  for (const event of ['pointerdown', 'input', 'compositionstart', 'visibilitychange']) {
+    document.addEventListener(event, cancel, options);
+  }
+  // A WebView may repeat the same key while its native clipboard read is
+  // still pending. Keep the first gesture and reject any second edit.
+  document.addEventListener('keydown', event => {
+    if (!event.repeat || event.code !== 'KeyV') cancel();
+  }, options);
+  let released = false;
+  document.addEventListener('keyup', () => { released = true; }, options);
+  document.addEventListener('paste', event => {
+    if (released || event.target !== field) return cancel();
+    event.preventDefault();
+    event.stopPropagation();
+  }, options);
+  field.addEventListener('blur', cancel, options);
+  window.addEventListener('blur', cancel, options);
+  try {
+    const outcome = await pasteIntoField(field, range, null, { current, plain: true, release });
+    return outcome === 'ok' || current() ? outcome : undefined;
+  } finally {
+    release();
+  }
 }
 
 // ---------------------------------------------------------------------------

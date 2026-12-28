@@ -114,7 +114,7 @@ import { AttachmentContext } from './AttachmentContext';
 import { BackgroundShellHint } from './BackgroundShellHint';
 import { ComposerDraftSize, PastedTextTools } from './ComposerTextTools';
 import {
-  composerClipboard, copyLinkedText, inlineText, longDraft, pasteAsContext, pastedContext, pasteLinkedText,
+  composerClipboard, copyLinkedText, inlineText, longDraft, pasteAsContext, pastedContext, pasteLinkedText, plainPasteError,
   type LocalCopy,
 } from '../lib/composerPaste';
 import { fileMentionEdit, type FileMentionTarget } from '../lib/fileMention';
@@ -157,7 +157,7 @@ import {
   moveAttachmentMarks, removeAttachmentMentions,
   type AttachmentChoice, type MediaChange, type MediaEdit,
 } from '../lib/attachmentMentions';
-import { bindFieldPaste, deleteFieldRange, insertFieldText } from '../lib/fieldEdit';
+import { bindFieldPaste, deleteFieldRange, insertFieldText, pastePlainShortcut } from '../lib/fieldEdit';
 import {
   COMPOSER_PLACEHOLDER,
   COMPOSER_QUEUE_PLACEHOLDER,
@@ -1083,6 +1083,10 @@ function ComposerImpl({
   const draftInfo = useMemo(() => local ? null : longDraft(value), [value, local]);
   const sizeId = useId();
   const pasteOwner = useMemo(() => ({}), [fileMentionOwner, workspacePath, sessionId]);
+  const pasteShortcut = useMemo(() => !Object.keys(keymap.byChord).some(
+    chord => chord === 'Mod+Shift+V' || chord.startsWith('Mod+Shift+V '),
+  ), [keymap]);
+  const pasteReceipt = useMemo(() => ({}), [pasteOwner, editorKey, ownsDictation, historySignal, pasteShortcut]);
   const [expandedOwner, setExpandedOwner] = useState<object | null>(null);
   const compact = !!draftInfo && expandedOwner !== pasteOwner;
   useLayoutEffect(() => {
@@ -2265,7 +2269,20 @@ function ComposerImpl({
   useLayoutEffect(() => {
     const field = textareaRef.current;
     if (field) return bindFieldPaste(field, {
-      owner: pasteOwner,
+      owner: pasteReceipt,
+      plain: {
+        shortcut: pasteShortcut,
+        current: () => pasteReady(field) && historyCursor === null && !document.hidden &&
+          !document.querySelector('[aria-modal="true"]') && !!currentPrompt?.(),
+        insert: (text, range) => {
+          const error = plainPasteError(value, range, text);
+          if (error) return onAttachError(error);
+          // Bypass transfer decoding, attachment restoration and directory completion.
+          directoryBefore.current = null;
+          fileSearch.clear();
+          insertPaste(field, text, range);
+        },
+      },
       handle: (text, range, transfer) => {
         if (pasteText(text, range, transfer)) return true;
         directoryBefore.current = { before: field.value, inputType: 'insertFromPaste', selection: range };
@@ -2521,6 +2538,19 @@ function ComposerImpl({
   function handleKeydown(event: KeyboardEvent<HTMLTextAreaElement>) {
     directoryBefore.current = null;
     if (event.defaultPrevented) return;
+    if (pasteShortcut && event.shiftKey && !event.altKey && !event.getModifierState('AltGraph') &&
+        (keymap.isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) &&
+        (event.code === 'KeyV' || event.key.toLowerCase() === 'v')) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat && !composing && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+        void pastePlainShortcut(event.currentTarget).then(outcome => {
+          if (outcome === 'failed') onAttachError('Could not paste from the clipboard.');
+          else if (outcome === 'empty') onAttachError('Clipboard contains no plain text.');
+        });
+      }
+      return;
+    }
     if (composing || event.nativeEvent.isComposing || event.keyCode === 229) {
       // A WebView may omit isComposing on the key that cancels composition.
       event.stopPropagation();

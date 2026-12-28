@@ -12130,12 +12130,20 @@ async fn compact_now_summarizes_the_active_session_and_reports_nothing_after() {
     }
 
     let requests = provider.requests();
-    assert!(
-        requests
-            .iter()
-            .any(|body| body.contains("You summarize a coding assistant's conversation")),
+    let summaries: Vec<_> = requests
+        .iter()
+        .filter(|body| request_system_text(body) == opencode_core::agent::COMPACTION_SYSTEM_PROMPT)
+        .collect();
+    assert_eq!(
+        summaries.len(),
+        1,
         "compact_now sends one summarizer request"
     );
+    let checkpoint = request_system_text(summaries[0]);
+    assert!(checkpoint.contains("## Work State"));
+    assert!(checkpoint.contains("## Next Move"));
+    let wire: Value = serde_json::from_str(summaries[0]).expect("summarizer request");
+    assert!(wire.get("tools").is_none());
 
     // The compaction summary is persisted and surfaced by the next bootstrap.
     let snapshot = runtime

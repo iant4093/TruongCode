@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use uuid::Uuid;
 
-use super::{parse_uuid, SqliteRepository, StorageError};
+use super::{session_key, SqliteRepository, StorageError};
 
 impl SqliteRepository {
     /// IDs of descendants whose questions and secrets a running session owns.
@@ -31,7 +31,7 @@ impl SqliteRepository {
             loop {
                 let mut rows = children.query((parent.to_string(), workspace))?;
                 while let Some(row) = rows.next()? {
-                    let child = parse_uuid("sessions.id", &row.get::<_, String>(0)?)?;
+                    let child = session_key("sessions.id", &row.get::<_, String>(0)?)?;
                     if !independent.contains(&child) && seen.insert(child) {
                         workers.push(child);
                     }
@@ -50,6 +50,48 @@ impl SqliteRepository {
 mod tests {
     use super::*;
     use crate::repository::NewSession;
+
+    #[test]
+    fn cancellation_cannot_follow_a_worker_alias_into_an_independent_tree() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let tree = || {
+            let spec = || NewSession::new("/local", "m");
+            let parent = db.create_session(&spec()).unwrap().id;
+            let child = db
+                .create_session(&spec().with_parent_id(parent))
+                .unwrap()
+                .id;
+            let grandchild = db.create_session(&spec().with_parent_id(child)).unwrap().id;
+            (parent, child, grandchild)
+        };
+        let (owner, first, second) = tree();
+        let (other, own_child, own_grandchild) = tree();
+        let workers = |id| db.owned_worker_ids(id, "/local", &BTreeSet::new());
+        for alias in [
+            other.simple().to_string(),
+            Uuid::nil().to_string(),
+            "PRIVATE_WORKER_ID".into(),
+        ] {
+            db.lock().unwrap().execute(
+                "INSERT INTO sessions(id,parent_id,workspace_path,model_id,created_at,updated_at)
+                 VALUES (?1,?2,'/local','m',1,1)",
+                [&alias,&second.to_string()],
+            ).unwrap();
+            let err = workers(owner).unwrap_err();
+            assert!(!err.to_string().contains(&alias));
+            assert_eq!(workers(other).unwrap(), [own_child, own_grandchild]);
+            assert_eq!(
+                db.owned_worker_ids(owner, "/local", &BTreeSet::from([second]))
+                    .unwrap(),
+                [first]
+            );
+            db.lock()
+                .unwrap()
+                .execute("DELETE FROM sessions WHERE id=?1", [alias])
+                .unwrap();
+            assert_eq!(workers(owner).unwrap(), [first, second]);
+        }
+    }
 
     #[test]
     fn stop_traverses_only_local_edges_and_stops_at_independent_turns() {

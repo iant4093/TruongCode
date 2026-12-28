@@ -148,9 +148,11 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   toggleBrowser: ['⌃⌘B'],
   toggleHome: ['⌘B'],
   openSettings: ['⌘,'],
+  openSettingsWindow: ['⇧⌘,'],
   openProject: ['⌘O'],
   selectProject: ['⇧⌘O'],
   selectDraftWorkspace: ['⌥⌘O'],
+  cycleDraftWorkspace: ['⌥⌘L'],
   chooseDraftBranch: ['⌥⇧⌘B'],
   searchCommands: ['⇧⌘K'],
   attachFile: ['⌘U'],
@@ -217,9 +219,11 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   toggleBrowser: ['Ctrl+Alt+B'],
   toggleHome: ['Ctrl+B'],
   openSettings: ['Ctrl+,'],
+  openSettingsWindow: ['Ctrl+Shift+,'],
   openProject: ['Ctrl+O'],
   selectProject: ['Ctrl+Shift+O'],
   selectDraftWorkspace: ['Ctrl+Alt+O'],
+  cycleDraftWorkspace: ['Ctrl+Alt+L'],
   chooseDraftBranch: ['Ctrl+Alt+Shift+B'],
   searchCommands: ['Ctrl+Shift+K'],
   attachFile: ['Ctrl+U'],
@@ -275,11 +279,13 @@ describe('action registry', () => {
       'openProject',
       'selectProject',
       'selectDraftWorkspace',
+      'cycleDraftWorkspace',
       'chooseDraftBranch',
       'searchCommands',
       'attachFile',
       'attachReference',
       'openSettings',
+      'openSettingsWindow',
       'findInSession',
       'findNext',
       'findPrevious',
@@ -330,7 +336,7 @@ describe('action registry', () => {
     // T285: nine independently rebindable model presets.
     // T516 adds two worker navigation shortcuts.
     // The reference chooser can be bound without changing the file shortcut.
-    expect(ACTION_IDS).toHaveLength(66);
+    expect(ACTION_IDS).toHaveLength(68);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1372,6 +1378,7 @@ describe('fixed shortcut helpers (hardcoded in App, never editable)', () => {
           action.id === 'findNext' || action.id === 'findPrevious' ||
           action.id.startsWith('modelPreset') ||
           action.id === 'selectDraftWorkspace' ||
+          action.id === 'cycleDraftWorkspace' ||
           action.id === 'chooseDraftBranch' ||
           action.id === 'addFileSelection' ||
           action.id === 'jumpMessage' ||
@@ -1480,7 +1487,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 66, fixed: 10 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 68, fixed: 11 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1495,7 +1502,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 66, fixed: 11 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 68, fixed: 11 });
     expect(other.flatMap((group) => group.rows).find((row) =>
       row.kind === 'fixed' && row.id === 'searchClosedTabs')?.keys).toEqual(['Ctrl+H']);
     for (const group of other) {
@@ -1542,6 +1549,7 @@ describe('Settings → Shortcuts model', () => {
     expect(mac.get('modelSlash')?.keys).toEqual(['/model']);
     expect(mac.get('terminalCopy')?.keys).toEqual(['⌘C']);
     expect(mac.get('terminalPaste')?.keys).toEqual(['⌘V']);
+    expect(mac.get('terminalKillLine')?.keys).toEqual(['⌘⌫']);
     const other = fixed(false);
     expect(other.get('findNextPrev')?.keys).toEqual(['Ctrl+G', 'Ctrl+Shift+G']);
     expect(other.get('zoom')?.keys).toEqual(['Ctrl+=', 'Ctrl+-', 'Ctrl+0']);
@@ -1551,6 +1559,7 @@ describe('Settings → Shortcuts model', () => {
     expect(other.has('composerNewline')).toBe(false);
     expect(other.get('terminalCopy')?.keys).toEqual(['Ctrl+Shift+C']);
     expect(other.get('terminalPaste')?.keys).toEqual(['Ctrl+Shift+V']);
+    expect(other.has('terminalKillLine')).toBe(false);
     const all = shortcutGroups(false).flatMap((group) => group.rows);
     for (const row of all) {
       if (row.kind === 'fixed') {
@@ -1846,6 +1855,22 @@ describe('Quick switcher shortcuts', () => {
       expect(resolveKeymapAction(eventFor('F6', mac), custom, mac)).toBe('selectProject');
       expect(resolveKeymapAction(eventFor('Mod+U', mac), custom, mac)).toBeNull();
       expect(resolveKeymapAction(eventFor('F7', mac), custom, mac)).toBe('attachFile');
+    }
+  });
+
+  it('honors existing display settings and workspace cycle chords on both platforms', () => {
+    for (const mac of [true, false]) {
+      const map = effectiveKeymap({}, mac);
+      expect(resolveKeymapAction(eventFor('Mod+Alt+L', mac), map, mac)).toBe('cycleDraftWorkspace');
+      expect(resolveKeymapAction(eventFor('Mod+Shift+,', mac), map, mac)).toBe('openSettingsWindow');
+      expect(resolveKeymapAction({ key: '<', code: 'Comma', shiftKey: true, metaKey: mac, ctrlKey: !mac }, map, mac))
+        .toBe('openSettingsWindow');
+      expect(defaultSwallowChords(mac).has('Mod+Alt+L')).toBe(false);
+      const old = { commandPalette: ['Mod+Alt+L', 'Mod+Shift+,'] };
+      expect(sanitizeKeymapOverrides(old, mac)).toEqual({ ...old, cycleDraftWorkspace: [], openSettingsWindow: [] });
+      const custom = effectiveKeymap({ cycleDraftWorkspace: ['F7'], openSettingsWindow: [] }, mac);
+      expect(resolveKeymapAction(eventFor('Mod+Shift+,', mac), custom, mac)).toBeNull();
+      expect(resolveKeymapAction(eventFor('F7', mac), custom, mac)).toBe('cycleDraftWorkspace');
     }
   });
 

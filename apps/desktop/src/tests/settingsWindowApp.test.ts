@@ -80,6 +80,29 @@ afterEach(() => {
   }
 });
 
+it('pops out display settings from the keyboard while keeping a focused draft and a pending window intact', async () => {
+  const field = one('.composer-input') as HTMLTextAreaElement;
+  const open = (extra: KeyboardEventInit = {}) => act(async () => {
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: '<', code: 'Comma', ctrlKey: true,
+      shiftKey: true, cancelable: true, bubbles: true, ...extra }));
+  });
+  await act(async () => { field.focus(); setFieldValue(field, 'Local draft', 4); });
+  await open({ isComposing: true });
+  await open({ keyCode: 229 });
+  await open({ repeat: true });
+  expect(host.open).not.toHaveBeenCalled();
+  let done!: () => void;
+  host.open.mockReturnValueOnce(new Promise<void>(r => { done = r; }));
+  await open();
+  await open();
+  expect(host.open).toHaveBeenCalledOnce();
+  expect(host.open.mock.calls[0][0].tab).toBe('appearance');
+  await act(async () => done());
+  expect(one('.composer-input')).toBe(field);
+  expect(field.value).toBe('Local draft');
+  expect(field.selectionStart).toBe(4);
+});
+
 it('opens the current page only on success and leaves the draft and any later page alone', async () => {
   const draft = 'My private draft';
   await act(async () => setFieldValue(one('.composer-input') as HTMLTextAreaElement, draft, draft.length));

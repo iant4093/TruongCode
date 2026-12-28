@@ -1,9 +1,51 @@
 use super::{Event, Host, PermissionDecision};
 use crate::tui::state::feedback::Form;
+use crate::tui::state::permission::StopSource;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::sync::Arc;
 use zeroize::Zeroize;
 
 impl Host {
+    pub(super) fn permission_stop_source(&self) -> Option<StopSource> {
+        let runner = self.active_parent(self.session_id)?;
+        if runner.is_cancelled() || runner.config().workspace_root != self.runtime.workspace_root {
+            return None;
+        }
+        Some(StopSource {
+            job: self.active_job?,
+            requester: Arc::downgrade(&runner.config().permission_requester),
+            engine: Arc::downgrade(&self.runtime.permission_engine),
+        })
+    }
+
+    /// A stop is for the job that opened the displayed tool request. It
+    /// sends no permission response. The cancelled tool drops its own wait.
+    pub(super) fn stop_permission_turn(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers != KeyModifiers::CONTROL || !matches!(key.code, KeyCode::Char('c' | 'C')) {
+            return false;
+        }
+        let Some(request) = self.state.permission_stop_request() else {
+            return false;
+        };
+        if key.kind == KeyEventKind::Press
+            && self
+                .permission_stop_source()
+                .is_some_and(|owner| self.state.permission_stop_matches(&owner))
+            && self.can_grant_tool()
+            && self
+                .runtime
+                .permission_engine
+                .can_deny_with_feedback(request, self.session_id)
+        {
+            self.state.reset_interrupt();
+            self.state.cancelling = true;
+            self.state.suppress_repeat = true;
+            self.state.invalidate_permission_frame();
+            self.cancel_turn();
+        }
+        true
+    }
+
     pub(super) fn note_captures_input(&self) -> bool {
         self.state.permission_note.is_some() || self.state.note_barrier
     }

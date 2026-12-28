@@ -990,20 +990,21 @@ describe('Project, command and archived session scopes', () => {
 
 describe('new-chat Git picker commands', () => {
   it('uses custom shortcuts, hides actions on an existing chat and reports unavailable states', () => {
-    const draftWorktree = { workspace: 'F4', branch: 'F7' };
+    const draftWorktree = { workspace: 'F4', branch: 'F7', cycle: 'F8' };
     const pick = (input: Partial<PaletteCommandInput>) =>
       paletteCommands(commandInput({ hasSession: false, busy: false, draftWorktree, ...input }))
-        .filter((item) => item.id === 'select-draft-workspace' || item.id === 'choose-draft-branch');
+        .filter((item) => item.id === 'select-draft-workspace' || item.id === 'choose-draft-branch' || item.id === 'cycle-draft-workspace');
     const actions = pick({});
-    expect(actions.map((item) => item.shortcut)).toEqual(['F4', 'F7']);
+    expect(actions.map((item) => item.shortcut)).toEqual(['F4', 'F7', 'F8']);
     expect(actions.every((item) => !item.disabled)).toBe(true);
     expect(actions[0].keywords).toContain('session.location.select');
     expect(actions[1].keywords).toContain('session.branch.choose');
+    expect(actions[2].keywords).toContain('session.location.cycle');
     expect(pick({ hasSession: true })).toEqual([]);
     expect(pick({ worker: true })).toEqual([]);
     for (const input of [{ busy: true }, { settingsLocked: true },
       { draftWorktree: { ...draftWorktree, blocked: 'Loading' } }]) {
-      expect(pick(input).map((item) => item.disabled)).toEqual([true, true]);
+      expect(pick(input).map((item) => item.disabled)).toEqual([true, true, true]);
     }
   });
 });

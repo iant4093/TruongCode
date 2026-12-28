@@ -49,6 +49,9 @@ pub struct DiscoveredModel {
     pub id: String,
     pub upstream: Option<String>,
     pub context_window: Option<u32>,
+    /// Explicit prompt limit, independent of total context and completion limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_input: Option<u32>,
     pub max_output: Option<u32>,
     pub tools: Option<bool>,
     pub vision: Option<bool>,

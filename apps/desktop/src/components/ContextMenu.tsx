@@ -58,6 +58,7 @@ import {
   isTerminalTarget,
   isTextField,
   pasteIntoField,
+  plainPasteOption,
   pointFromElement,
   readFieldSelection,
   selectAllField,
@@ -620,6 +621,7 @@ const EDIT_ICONS: Record<string, ContextMenuIcon> = {
   cut: Scissors,
   copy: Copy,
   paste: ClipboardPaste,
+  'paste-plain': ClipboardPaste,
   'select-all': TextSelect,
 };
 
@@ -641,6 +643,7 @@ function buildEditRequest(
   const isMac = isMacPlatform();
   const readOnly = field.readOnly || field.disabled;
   const masked = isMaskedField(field);
+  const plainPaste = masked ? undefined : plainPasteOption(field);
   const selected = fieldSelectionCheck(field, range);
   let retired = false;
   let started = false;
@@ -658,7 +661,7 @@ function buildEditRequest(
     cleanup();
   }
 
-  async function transfer(action: 'cut' | 'copy' | 'paste') {
+  async function transfer(action: 'cut' | 'copy' | 'paste', plain = false) {
     // The selected item keeps focus through dispatch. Dismissing the menu
     // then returns focus to the body while the native request is pending.
     const menu = document.activeElement?.closest('#edit-context-menu');
@@ -687,9 +690,9 @@ function buildEditRequest(
       if (action === 'paste') {
         // Only an explicit activation reads the clipboard. Stop observing
         // external focus moves just before intentionally focusing the editor.
-        const outcome = await pasteIntoField(field, range, null, { current, release: cleanup });
+        const outcome = await pasteIntoField(field, range, null, { current, release: cleanup, plain });
         if (outcome === 'ok' || !current()) return;
-        if (outcome === 'empty') emitToast('info', 'Clipboard is empty.');
+        if (outcome === 'empty') emitToast('info', plain ? 'Clipboard contains no plain text.' : 'Clipboard is empty.');
         else emitToast('error', 'Could not paste from the clipboard.');
       } else {
         const cut = action === 'cut';
@@ -708,6 +711,7 @@ function buildEditRequest(
       hasSelection: range.end > range.start,
       canEdit: !readOnly,
       canPaste: !readOnly,
+      plainPaste,
       isMac,
     }),
     EDIT_ICONS,
@@ -715,6 +719,7 @@ function buildEditRequest(
       cut: { onSelect: () => transfer('cut') },
       copy: { onSelect: () => transfer('copy') },
       paste: { onSelect: () => transfer('paste') },
+      'paste-plain': { onSelect: () => transfer('paste', true) },
       'select-all': {
         restoreFocusOnSelect: false,
         onSelect: () => {
@@ -730,8 +735,8 @@ function buildEditRequest(
     label: `${fieldLabel(field)} actions`,
     menuId: 'edit-context-menu',
     testId: 'context-menu-edit',
-    width: 228,
-    estimatedHeight: masked ? 88 : 150,
+    width: plainPaste ? 284 : 228,
+    estimatedHeight: masked ? 88 : plainPaste ? 180 : 150,
     anchor: field,
     fallbackFocus,
     restoreFocus: () => focusFieldRangeSafe(field, range),

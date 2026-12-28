@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  copyLinkedText, inlineText, longDraft, pasteAsContext, pastedContext, pasteLinkedText,
+  copyLinkedText, inlineText, longDraft, pasteAsContext, pastedContext, pasteLinkedText, plainPasteError,
 } from '../lib/composerPaste';
 import { attachmentPrompt, insertAttachmentMention } from '../lib/attachmentMentions';
 import { attachmentInputs, type PendingAttachment } from '../lib/attachments';
@@ -9,6 +9,20 @@ import { MAX_DRAFT_LENGTH } from '../lib/drafts';
 import { MAX_CONTEXT_BYTES } from '../lib/localContext';
 
 const end = (text: string) => ({ start: text.length, end: text.length });
+
+it('checks literal clipboard bytes, resulting draft bytes and complete reversible text without truncating', () => {
+  const half = MAX_CONTEXT_BYTES / 2;
+  const exact = 'é'.repeat(half / 2);
+  expect(plainPasteError('', end(''), exact)).toBeNull();
+  expect(plainPasteError('', end(''), exact + 'a')).toContain('512 KiB');
+  expect(plainPasteError('', end(''), '\r\n'.repeat(half / 2) + 'a')).toContain('512 KiB');
+  expect(plainPasteError(exact, end(exact), exact)).toBeNull();
+  expect(plainPasteError(exact + 'a', end(exact + 'a'), exact)).toContain('1 MiB');
+  expect(plainPasteError(exact + 'a', { start: 0, end: 1 }, exact)).toBeNull();
+  const huge = 'x'.repeat(half);
+  expect(plainPasteError(huge, end(huge), huge)).toContain('undo');
+  expect(plainPasteError(huge, { start: 0, end: huge.length }, huge)).toBeNull();
+});
 const make = (n: number) => () => 'local-' + n;
 const transfer = () => {
   const data = new Map<string, string>();

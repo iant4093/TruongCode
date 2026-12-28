@@ -58,6 +58,7 @@ async fn lmstudio_projects_only_chat_fields_and_the_smallest_loaded_context() {
     assert_eq!(result.models.len(), 2);
     let active = &result.models[0];
     assert_eq!(active.id, "org/model@q4");
+    assert!(result.models.iter().all(|model| model.max_input.is_none()));
     assert_eq!(
         (active.context_window, active.tools, active.vision),
         (Some(16384), Some(true), Some(true))
@@ -265,6 +266,70 @@ async fn openai_vllm_context_is_a_typed_owner_specific_fallback_only() {
         .models
         .iter()
         .all(|m| m.max_output.is_none() && m.tools.is_none() && m.vision.is_none()));
+    for model in &result.models {
+        assert_eq!(model.max_input, (model.id == "b").then_some(4096));
+    }
+}
+
+#[tokio::test]
+async fn openai_projects_only_explicit_positive_input_counts_without_clipping_other_limits() {
+    let invalid = json!([0, -1, 0.5, 42.0, "8192", false, {}, [], 4294967296u64, null]);
+    let mut rows = vec![
+        json!({"id":"a","context_length":4096,"max_input_tokens":u32::MAX}),
+        json!({"id":"b","max_input_tokens":1}),
+        json!({"id":"c","max_output_tokens":8192}),
+    ];
+    for (index, value) in invalid.as_array().unwrap().iter().enumerate() {
+        rows.push(
+            json!({"id":format!("invalid-{index}"),"context_length":131072,
+            "max_input_tokens":value,"max_output_tokens":16384}),
+        );
+    }
+    let (base, task) = mock(vec![reply(200, json!({"data":rows}))]).await;
+    let result = discover(&base, Format::OpenAi, None).await.unwrap();
+    assert_eq!(task.await.unwrap().len(), 1);
+    assert_eq!(result.models.len(), rows.len());
+    let models = &result.models;
+    assert_eq!(models[0].max_input, Some(u32::MAX));
+    assert_eq!(models[0].context_window, Some(4096));
+    assert_eq!(models[1].max_input, Some(1));
+    assert_eq!(models[1].context_window, Some(1));
+    assert_eq!(models[2].max_output, Some(8192));
+    assert_eq!(models[2].context_window, None);
+    for model in &models[2..] {
+        assert_eq!(model.max_input, None);
+        assert!(serde_json::to_value(model)
+            .unwrap()
+            .get("maxInput")
+            .is_none());
+    }
+    for model in &models[3..] {
+        assert_eq!(model.context_window, Some(131072));
+        assert_eq!(model.max_output, Some(16384));
+    }
+}
+
+#[tokio::test]
+async fn duplicate_deployments_across_pages_keep_each_smallest_known_limit() {
+    let first = json!({"data":[
+        {"id":"shared","context_length":98304,"max_input_tokens":16384,"max_output_tokens":8192},
+        {"id":"shared","context_length":131072,"max_input_tokens":8192,"max_output_tokens":32768}
+    ],"has_more":true,"last_id":"page-two"});
+    let second = json!({"data":[
+        {"id":"shared","context_length":131072,"max_input_tokens":0,"max_output_tokens":4096},
+        {"id":"shared","context_length":131072}
+    ]});
+    let (base, task) = mock(vec![reply(200, first), reply(200, second)]).await;
+    let result = discover(&base, Format::OpenAi, None).await.unwrap();
+    assert_eq!(task.await.unwrap().len(), 2);
+    assert_eq!(result.omitted, 3);
+    assert_eq!(result.models.len(), 1);
+    let model = &result.models[0];
+    assert_eq!(model.context_window, Some(98304));
+    assert_eq!(model.max_input, Some(8192));
+    assert_eq!(model.max_output, Some(4096));
+    assert_eq!(model.input_cost_per_mtok, None);
+    assert_eq!(model.tools, None);
 }
 
 async fn mock(replies: Vec<String>) -> (String, JoinHandle<Vec<String>>) {
@@ -389,6 +454,7 @@ async fn litellm_conservatively_groups_deployments_but_preserves_the_gateway_ali
         let model = &result.models[0];
         assert_eq!(model.id, "quick");
         assert_eq!(model.upstream.as_deref(), Some("vendor/code-1"));
+        assert_eq!(model.max_input, Some(6000));
         assert_eq!(
             (model.context_window, model.max_output),
             (Some(6000), Some(3000))
@@ -429,6 +495,7 @@ async fn restricted_gateway_keys_can_use_a_plain_list_on_the_same_origin() {
         .unwrap();
         assert_eq!(result.source, Source::Fallback);
         assert_eq!(result.models[0].id, "team/model");
+        assert_eq!(result.models[0].max_input, Some(2048));
         let requests = task.await.unwrap();
         assert_eq!(requests.len(), 2);
         assert!(requests[0].starts_with("GET /gateway/v1/model/info "));

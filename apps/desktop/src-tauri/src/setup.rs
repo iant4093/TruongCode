@@ -1115,16 +1115,19 @@ pub fn prepare_custom_provider(
             || previous.api_key_env != spec.api_key_env
             || previous.base_url.trim_end_matches('/') != base_url
     });
-    // The setup form doesn't edit independent prompt limits. Keep an
-    // existing declaration only for the same endpoint, local ID and wire
-    // name. Never inherit a similarly named bundled or rerouted model.
+    // Discovery can narrow an existing prompt cap, but must never
+    // silently raise it. Match the endpoint, local ID and wire name so
+    // that unrelated routes never inherit one another's declarations.
     if let Some(previous) = user.provider(&id).filter(|_| !new_endpoint) {
         for model in &mut specs {
             if previous.model_aliases.get(&model.id) == spec.model_aliases.get(&model.id) {
-                model.max_input = user
+                if let Some(limit) = user
                     .model(&model.id)
                     .filter(|old| old.provider == id)
-                    .and_then(|old| old.max_input);
+                    .and_then(|old| old.max_input)
+                {
+                    model.max_input = Some(model.max_input.map_or(limit, |new| limit.min(new)));
+                }
             }
         }
     }
@@ -2388,6 +2391,8 @@ max_output = 2048
             json!([{"id":"a","contextWindow":1023}]),
             json!([{"id":"a","contextWindow":10_000_001}]),
             json!([{"id":"a","maxOutput":0}]),
+            json!([{"id":"a","maxInput":0}]),
+            json!([{"id":"mine/a","maxInput":4096}]),
             json!([{"id":"a","maxOutput":128_001}]),
             json!([{"id":"a","contextWindow":10_000_000,"maxOutput":1_000_001}]),
             json!([{"id":"a","contextWindow":4096,"maxOutput":4097}]),
@@ -2408,10 +2413,71 @@ max_output = 2048
             json!({"id":"a","upstream":"unselected"}),
             json!({"id":"a","efforts":["malformed"]}),
             json!({"id":"a","maxOutput":1.5}),
+            json!({"id":"a","maxInput":42.5}),
+            json!({"id":"a","maxInput":-1}),
+            json!({"id":"a","maxInput":"8192"}),
+            json!({"id":"a","maxInput":4_294_967_296_u64}),
         ] {
             assert!(serde_json::from_value::<CustomModelSettings>(value).is_err());
         }
         assert!(!paths.user_model_catalog().exists());
+    }
+
+    #[test]
+    fn reviewed_input_limits_follow_remote_ids_and_never_widen_saved_caps() {
+        use serde_json::json;
+        let (_dir, _workspace, paths) = workspace_fixture();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        let catalog = load_model_catalog(None).unwrap();
+        let endpoint = "http://localhost:1234/v1";
+        let remote = "gpt-5.4-mini";
+        let mut input = custom_input("mine", endpoint, &[remote, "local", "manual"]);
+        input.model_settings = serde_json::from_value(json!([
+            {"id":"local","contextWindow":8192,"maxInput":32000},
+            {"id":remote,"contextWindow":131072,"maxInput":8192,"maxOutput":16384}
+        ]))
+        .unwrap();
+        let first = prepare_custom_provider(&paths, &catalog, &input).unwrap();
+        let alias = first.selected_model(remote);
+        assert_eq!(alias, "mine/gpt-5.4-mini");
+        fs::write(paths.user_model_catalog(), &first.serialized).unwrap();
+        let loaded = catalog_for(&paths).unwrap();
+        let model = loaded.model(alias).unwrap();
+        assert_eq!(
+            (model.context_window, model.input_window(), model.max_output),
+            (131072, 8192, 16384)
+        );
+        assert_eq!(loaded.model(remote), catalog.model(remote));
+        let local = loaded.model("local").unwrap();
+        assert_eq!(local.max_input.unwrap().get(), 32000);
+        assert_eq!(local.input_window(), 8192);
+        assert_eq!(loaded.model("manual").unwrap().max_input, None);
+
+        input.model_ids.reverse();
+        input.model_settings = serde_json::from_value(json!([
+            {"id":remote,"maxInput":64000},
+            {"id":"local","maxInput":512},
+            {"id":"manual","maxInput":u32::MAX}
+        ]))
+        .unwrap();
+        let edit = prepare_custom_provider(&paths, &catalog, &input).unwrap();
+        let saved: ModelCatalog = toml::from_str(&edit.serialized).unwrap();
+        assert_eq!(saved.model(alias).unwrap().input_window(), 8192);
+        assert_eq!(saved.model("local").unwrap().input_window(), 512);
+        assert_eq!(
+            saved.model("manual").unwrap().max_input.unwrap().get(),
+            u32::MAX
+        );
+        input.base_url = "http://localhost:4321/v1".to_owned();
+        let redirected = prepare_custom_provider(&paths, &catalog, &input).unwrap();
+        assert_eq!(
+            redirected.catalog.model(alias).unwrap().input_window(),
+            64000
+        );
+        assert_eq!(
+            fs::read_to_string(paths.user_model_catalog()).unwrap(),
+            first.serialized
+        );
     }
 
     #[test]

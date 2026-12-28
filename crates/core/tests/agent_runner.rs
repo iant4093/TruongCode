@@ -2195,6 +2195,58 @@ async fn multi_step_tool_loop_dispatches_tools_pairs_results_and_builds_cache_br
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn first_prompt_over_a_separate_input_limit_is_saved_without_a_provider_call() {
+    struct Gateway(Arc<ScriptedProvider>);
+    #[async_trait]
+    impl Provider for Gateway {
+        fn name(&self) -> &str {
+            "openai_compat"
+        }
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<ProviderStream, ProviderError> {
+            self.0.stream(request).await
+        }
+    }
+    let model = ModelSpec {
+        context_window: 131072,
+        max_input: std::num::NonZeroU32::new(1024),
+        max_output: 4096,
+        ..default_model()
+    };
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("ready"), done()])])
+            .with_model(model)
+            .with_system_prompt(""),
+    );
+    let mut config = h.runner.config().clone();
+    config.provider = Arc::new(Gateway(h.provider.clone()));
+    h.runner = AgentRunner::new(config.clone());
+    let prompt = "private first prompt ".repeat(420);
+    let error = h.run(&prompt).await.unwrap_err();
+    assert!(
+        matches!(&error,AgentError::Config(message) if message.contains("1024-token input limit") && !message.contains("private"))
+    );
+    assert!(h.requests().is_empty());
+    assert_eq!(h.provider.remaining_scripts(), 1);
+    assert_eq!(h.messages().len(), 1);
+    assert_eq!(text_of(&h.messages()[0]), prompt);
+    assert!(!h
+        .events()
+        .iter()
+        .any(|e| matches!(e, AgentEvent::StepFinished { .. })));
+    config.model.max_input = std::num::NonZeroU32::new(32768);
+    h.runner = AgentRunner::new(config);
+    assert_eq!(
+        h.run("continue").await.unwrap().reason,
+        TurnStopReason::Completed
+    );
+    assert_eq!(h.requests().len(), 1);
+    assert_eq!(text_of(&h.requests()[0].messages[0]), prompt);
+}
+
+#[tokio::test]
 async fn shared_context_output_budget_accounts_for_the_prompt_then_only_fresh_tool_results() {
     let output = "file".repeat(1_000);
     let (read, _) = mock_read_tool("read", &output);

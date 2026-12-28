@@ -13361,9 +13361,9 @@ export function App() {
     }));
   }
 
-  /** Both shortcuts open the same picker as the composer button. Recheck the
+  /** Draft shortcuts open the same picker as the composer button. Recheck the
    * live owner and inventory before dismissing a palette or acting on its row. */
-  function openDraftWorktree(target: 'location' | 'branch', fromPalette = false): boolean {
+  function openDraftWorktree(target: 'location' | 'branch' | 'create', fromPalette = false): boolean {
     const cur = ref.current;
     const anchor = worktreeTriggerRef.current;
     if (cur.paletteOpen !== fromPalette || cur.composerOwner !== state.composerOwner ||
@@ -17696,6 +17696,9 @@ export function App() {
       case 'workspace-auto-accept':
         openWorkspaceAccess(true);
         return;
+      case 'cycle-draft-workspace':
+        openDraftWorktree('create', true);
+        return;
       case 'select-draft-workspace':
       case 'choose-draft-branch':
         openDraftWorktree(id === 'select-draft-workspace' ? 'location' : 'branch', true);
@@ -21052,13 +21055,14 @@ export function App() {
       return;
     }
 
-    if (action === 'selectDraftWorkspace' || action === 'chooseDraftBranch') {
+    if (action === 'selectDraftWorkspace' || action === 'chooseDraftBranch' || action === 'cycleDraftWorkspace') {
       if (busyGuard || event.repeat || event.getModifierState?.('AltGraph') ||
           /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return;
       const target = event.target instanceof Element ? event.target : document.activeElement;
       if (target?.closest('input, select, textarea:not(.composer-input), [contenteditable], .xterm, [role="dialog"], [role="menu"]') ||
           document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, [aria-modal="true"]')) return;
-      if (openDraftWorktree(action === 'selectDraftWorkspace' ? 'location' : 'branch')) event.preventDefault();
+      const section = action === 'selectDraftWorkspace' ? 'location' : action === 'chooseDraftBranch' ? 'branch' : 'create';
+      if (openDraftWorktree(section)) event.preventDefault();
       return;
     }
 
@@ -21391,6 +21395,14 @@ export function App() {
               },
         );
         void handleNewSession();
+        return;
+      }
+      case 'openSettingsWindow': {
+        if (busyGuard || !isTauri() || event.repeat || settingsWindow.pending || settingsWindowLocked(cur) ||
+            cur.worktreeMenuAnchor || cur.projectMenuAnchor || cur.sessionMenu ||
+            document.querySelector('[aria-modal="true"], [role="menu"], .composer-popup, .dropdown-menu')) return;
+        event.preventDefault();
+        void popOutSettings();
         return;
       }
       case 'openSettings': {
@@ -23794,7 +23806,7 @@ export function App() {
   const accessBlocked = workspaceAccessBlocked(state, workerParent);
   const workspaceChoiceLabel = workspaceAccessLabel(state.workspaceAccess?.enabled ?? null, state.preferences.autoAcceptPermissions);
   const draftBlocked = draftWorktreeBlocked(state);
-  const draftShortcut = (id: 'selectDraftWorkspace' | 'chooseDraftBranch' | 'attachReference') => {
+  const draftShortcut = (id: 'selectDraftWorkspace' | 'cycleDraftWorkspace' | 'chooseDraftBranch' | 'attachReference' | 'openSettingsWindow') => {
     const binding = currentKeymap.bindings[id][0];
     return binding ? formatChord(binding, IS_MAC_PLATFORM) : '';
   };
@@ -23819,6 +23831,7 @@ export function App() {
     } : { undoBlocked: 'Reopen the palette for this chat', redoBlocked: 'Reopen the palette for this chat' },
     draftWorktree: state.view === 'workbench' && !board.activeSessionId ? {
       workspace: draftShortcut('selectDraftWorkspace'),
+      cycle: draftShortcut('cycleDraftWorkspace'),
       branch: draftShortcut('chooseDraftBranch'),
       blocked: draftBlocked,
     } : undefined,
@@ -23841,7 +23854,10 @@ export function App() {
     canGoBack,
     canGoForward,
     settingsLocked: navigationLocked(state),
-    settingsWindow: isTauri() ? { blocked: settingsWindow.pending || settingsWindowLocked(state) } : undefined,
+    settingsWindow: isTauri() ? {
+      blocked: settingsWindow.pending || settingsWindowLocked(state),
+      shortcut: draftShortcut('openSettingsWindow'),
+    } : undefined,
     chatWindow: isTauri() ? {
       blocked: chatWindowBlocked(state), reopenBlocked: windowActionBlocked(state),
     } : undefined,
@@ -26974,6 +26990,12 @@ export function App() {
             key={board.workspacePath}
             anchor={state.worktreeMenuAnchor}
             target={state.worktreeMenuTarget}
+            cycle={draftBlocked ? undefined : {
+              label: draftShortcut('cycleDraftWorkspace'),
+              aria: shortcutAriaMap.cycleDraftWorkspace,
+              matches: event => currentWorktreePicker() && !draftWorktreeBlocked(ref.current) &&
+                resolveKeymapAction(event, keymapFor(ref.current), IS_MAC_PLATFORM) === 'cycleDraftWorkspace',
+            }}
             list={staleWorktrees ? null : state.worktrees}
             loading={state.worktreesLoading}
             error={worktreesError}

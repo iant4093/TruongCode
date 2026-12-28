@@ -87,16 +87,7 @@ impl SqliteRepository {
             raw_session,
         ).optional()?;
         let result = if let Some(row) = row {
-            // Rechecks address the canonical UUID. A distinct SQLite key
-            // that normalizes to it could select another row's transcript.
-            let key = row.id.clone();
             let session = row.into_record()?;
-            if session.id.is_nil() || session.id.to_string() != key {
-                return Err(StorageError::InvalidData {
-                    column: "sessions.id",
-                    value: "invalid session identifier".into(),
-                });
-            }
             // The SQL filter excludes 1. Reject damaged flags too, including
             // during the subsequent launch and commit rechecks.
             if !active.is_empty() && archived(&tx, session.id)? {

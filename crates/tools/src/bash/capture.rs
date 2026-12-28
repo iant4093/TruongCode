@@ -148,7 +148,9 @@ impl Boundary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bash::{timeout_message, tool_output};
+    use crate::bash::{foreground_output, timeout_message, tool_output};
+    use opencode_core::ToolError;
+    use portable_pty::ExitStatus;
 
     fn capture(bytes: &[u8], chunk: usize) -> Output {
         let mut output = Output::default();
@@ -158,6 +160,50 @@ mod tests {
         assert!(output.bytes.capacity() <= CAP);
         assert_eq!(output.bytes.len(), bytes.len().min(CAP));
         output
+    }
+
+    #[test]
+    fn foreground_numeric_exits_keep_their_code_even_when_they_resemble_a_signal() {
+        for code in [0, 1, 143] {
+            let output = foreground_output(
+                capture(b"line\r\n", 2),
+                ExitStatus::with_exit_code(code),
+                &Redactor::default(),
+            )
+            .unwrap();
+            assert_eq!(output.content, format!("line\nExit code: {code}\n"));
+            assert_eq!(output.metadata, serde_json::json!({ "exit_code": code }));
+            assert!(!output.truncated);
+        }
+    }
+
+    #[test]
+    fn signalled_foreground_exit_reports_only_bounded_redacted_partial_output() {
+        let render = |bytes: &[u8]| {
+            let result = foreground_output(
+                capture(bytes, 2377),
+                ExitStatus::with_signal("platform-specific details"),
+                &Redactor::new(["FAKE-VALUE"]),
+            );
+            let Err(ToolError::Other(message)) = result else {
+                panic!("expected a shell error for signal termination");
+            };
+            message
+        };
+        let notice = "Shell command terminated by a signal";
+        assert_eq!(render(b"\r\n"), notice);
+        let mut bytes = b"start FAKE-\x1b[32mVALUE\x1b[0m\r\n".to_vec();
+        bytes.resize(CAP + 100, b'.');
+        bytes.extend_from_slice(b"\nlast FAKE-VALUE\r\n");
+        let message = render(&bytes);
+        let prefix = format!("{notice}; partial output:\n");
+        assert!(message.len() <= prefix.len() + CAP);
+        assert!(message.starts_with(&format!("{prefix}{NOTICE}start ***\n")));
+        assert!(message.contains(GAP));
+        assert!(message.ends_with("last ***"));
+        for hidden in ["FAKE", "VALUE", "platform", "Exit code:", "\x1b"] {
+            assert!(!message.contains(hidden));
+        }
     }
 
     #[test]

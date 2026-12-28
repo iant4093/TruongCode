@@ -135,6 +135,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'search-commands': Command,
   'select-project': FolderSearch,
   'select-draft-workspace': GitFork,
+  'cycle-draft-workspace': ArrowLeftRight,
   'choose-draft-branch': GitBranch,
   'open-folder': FolderOpen,
   'archived-sessions': Archive,

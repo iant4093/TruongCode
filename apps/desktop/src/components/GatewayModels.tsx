@@ -136,10 +136,10 @@ function GatewaySelection({ list, text, onAdd }: {
         </div>
         {models.length > 0 && (
           <div ref={rows} className="onboarding-model-list gateway-models" role="group" aria-label="Gateway models">
-            {models.slice(start, end).map(({ id, upstream, evidence }) => {
+            {models.slice(start, end).map(({ id, upstream, evidence, undersized }) => {
               const added = enteredKeys.has(gatewayModelKey(list.source, id));
               const checked = picked.includes(id);
-              const disabled = added || (full && !checked);
+              const disabled = undersized || added || (full && !checked);
               return (
                 <label key={id} className="gateway-model">
                   <input

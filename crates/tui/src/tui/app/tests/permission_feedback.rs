@@ -22,15 +22,27 @@ pub(super) fn draw(host: &mut Host) -> String {
 }
 
 pub(super) async fn start(host: &mut Host, tool: bool) -> Response {
+    ask(host, tool, PermissionAction::Edit, "draft.rs", None).await
+}
+
+async fn ask(
+    host: &mut Host,
+    tool: bool,
+    action: PermissionAction,
+    target: &str,
+    child: Option<Uuid>,
+) -> Response {
     host.active_job = Some(42);
     host.state.busy = true;
     host.state.composer.set_text("unsent draft");
     let request = PermissionRequest {
         id: Uuid::new_v4(),
-        session_id: host.session_id,
-        action: PermissionAction::Edit,
-        target: "draft.rs".into(),
-        description: None,
+        session_id: child.unwrap_or(host.session_id),
+        action,
+        target: target.into(),
+        description: target
+            .starts_with("session://")
+            .then(|| "Review stopping another chat once".into()),
     };
     let id = request.id;
     let engine = host.runtime.permission_engine.clone();
@@ -69,6 +81,281 @@ async fn begin(host: &mut Host) -> Response {
         "{page}"
     );
     reply
+}
+
+async fn interrupt(host: &mut Host, kind: crossterm::event::KeyEventKind) {
+    let mut key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    key.kind = kind;
+    host.handle_terminal_event(Event::Key(key)).await;
+}
+
+#[tokio::test]
+async fn model_permission_stop_keeps_the_remote_and_delegation_choices_unchanged() {
+    use crossterm::event::KeyEventKind::Press;
+    use PermissionAction::{Mcp, Subagent};
+    for (action, target) in [(Mcp, "fixture_scan"), (Subagent, "explore: sample")] {
+        for response in [None, Some(KeyCode::Esc), Some(KeyCode::Char('n'))] {
+            let (provider, _fixture, mut host) = fixture().await;
+            host.turn_runner = Some(host.runner.clone());
+            host.state.turn_finished_seen = false;
+            host.state.view.mouse_capture = true;
+            let wait = ask(&mut host, true, action, target, None).await;
+            let frame = draw(&mut host);
+            assert!(
+                frame.contains("Ctrl+C Stop") && frame.contains("R Deny with note"),
+                "{frame}"
+            );
+            assert!(!host.state.offers_permission_click());
+            assert!(host
+                .state
+                .permission_menu(ratatui::layout::Size::new(88, 20))
+                .is_none());
+            if let Some(code) = response {
+                key(&mut host, code).await;
+                assert_eq!(finish(wait).await, (PermissionDecision::Deny, None));
+                assert!(!host.runner.is_cancelled() && !host.state.cancelling);
+            } else {
+                interrupt(&mut host, Press).await;
+                assert!(host.runner.is_cancelled() && host.state.cancelling);
+                assert!(!wait.is_finished());
+                assert!(host
+                    .state
+                    .pending_permission
+                    .as_ref()
+                    .unwrap()
+                    .answered
+                    .is_none());
+                wait.abort();
+                assert!(wait.await.unwrap_err().is_cancelled());
+            }
+            provider.shutdown();
+        }
+    }
+}
+
+#[tokio::test]
+async fn model_permission_stop_refuses_standalone_child_and_special_requests() {
+    use crossterm::event::KeyEventKind::Press;
+    use PermissionAction::{Mcp, Subagent};
+    for (action, target, origin) in [
+        (Mcp, "fixture_scan", "standalone"),
+        (Mcp, "fixture_scan", "child"),
+        (Subagent, "explore: sample", "standalone"),
+        (Mcp, "fixture_scan", "worker"),
+        (Subagent, "explore: sample", "shell"),
+        (Subagent, "session://interrupt/other", "model"),
+        (Subagent, "classify:openai/gpt-6-luna", "model"),
+        (Mcp, "fixture_scan", "no owner at admission"),
+    ] {
+        let (provider, _fixture, mut host) = fixture().await;
+        if origin != "no owner at admission" {
+            host.turn_runner = Some(host.runner.clone());
+        }
+        host.state.turn_finished_seen = false;
+        let child = (origin == "child").then(Uuid::new_v4);
+        if let Some(id) = child {
+            host.turn_children.insert(id);
+        }
+        let wait = ask(&mut host, origin != "standalone", action, target, child).await;
+        match origin {
+            "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "shell" => host.state.user_shell = crate::tui::state::UserShell::Editing,
+            "no owner at admission" => host.turn_runner = Some(host.runner.clone()),
+            _ => {}
+        }
+        assert!(!draw(&mut host).contains("Ctrl+C Stop"), "{origin}");
+        interrupt(&mut host, Press).await;
+        assert!(
+            !host.state.cancelling && !host.runner.is_cancelled(),
+            "{origin}"
+        );
+        assert!(!wait.is_finished(), "{origin}");
+        wait.abort();
+        assert!(wait.await.unwrap_err().is_cancelled());
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn model_permission_stop_freezes_the_requester_and_the_pending_engine() {
+    use crossterm::event::KeyEventKind::Press;
+    for replace_engine in [false, true] {
+        let (provider, fixture, mut host) = fixture().await;
+        host.turn_runner = Some(host.runner.clone());
+        host.state.turn_finished_seen = false;
+        let wait = ask(&mut host, true, PermissionAction::Mcp, "fixture_scan", None).await;
+        assert!(draw(&mut host).contains("Ctrl+C Stop"));
+        let request = host
+            .state
+            .pending_permission
+            .as_ref()
+            .unwrap()
+            .request
+            .clone();
+        let mut duplicate = None;
+        if replace_engine {
+            // Recreate the exact request, even its ID, in another live broker.
+            let other = test_host(&fixture).await;
+            let engine = other.runtime.permission_engine.clone();
+            let id = request.id;
+            let tx = engine.clone();
+            duplicate = Some(tokio::spawn(
+                async move { tx.request_for_tool(request).await },
+            ));
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while !engine.can_deny_with_feedback(id, host.session_id) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            host.runtime.permission_engine = engine;
+        } else {
+            let mut cfg = host.runner.config().clone();
+            cfg.permission_requester =
+                std::sync::Arc::new(opencode_core::agent::AllowAllPermissionRequester);
+            host.turn_runner = Some(AgentRunner::new(cfg));
+        }
+        interrupt(&mut host, Press).await;
+        assert!(!host.state.cancelling && !host.turn_runner.as_ref().unwrap().is_cancelled());
+        assert!(!wait.is_finished());
+        if let Some(duplicate) = duplicate {
+            assert!(!duplicate.is_finished());
+            duplicate.abort();
+            assert!(duplicate.await.unwrap_err().is_cancelled());
+        }
+        wait.abort();
+        assert!(wait.await.unwrap_err().is_cancelled());
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn permission_stop_needs_a_fresh_key_and_a_live_painted_foreground_owner() {
+    use crossterm::event::KeyEventKind::{Press, Release, Repeat};
+    let (provider, _fixture, mut host) = fixture().await;
+    host.turn_runner = Some(host.runner.clone());
+    host.state.turn_finished_seen = false;
+    let reply = start(&mut host, true).await;
+    interrupt(&mut host, Press).await;
+    assert!(!host.state.cancelling);
+    for (width, height) in [
+        (88, 20),
+        (50, 14),
+        (37, 20),
+        (36, 20),
+        (35, 20),
+        (34, 20),
+        (26, 8),
+    ] {
+        let frame = fork_picker::draw(&mut host, width, height);
+        if width >= 35 {
+            assert!(frame.contains("permission required"), "{frame}");
+        } else {
+            assert!(frame.contains("Access"), "{frame}");
+        }
+        assert!(frame.contains("Ctrl+C Stop"), "{frame}");
+        assert!(frame.contains("deny"), "{frame}");
+    }
+    let request = host.state.pending_permission.as_ref().unwrap().request.id;
+    for kind in [Repeat, Release] {
+        interrupt(&mut host, kind).await;
+        assert!(!host.state.cancelling);
+    }
+    let tiny = fork_picker::draw(&mut host, 24, 7);
+    assert!(!tiny.contains("Ctrl+C Stop"));
+    interrupt(&mut host, Press).await;
+    assert!(!host.state.cancelling);
+    draw(&mut host);
+    interrupt(&mut host, Press).await;
+    assert!(host.state.cancelling && host.turn_runner.as_ref().unwrap().is_cancelled());
+    assert_eq!(host.state.composer.text(), "unsent draft");
+    assert!(!host.state.quit_armed);
+    assert!(host
+        .state
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .answered
+        .is_none());
+    assert!(host.runtime.permission_engine.is_prompt_pending(request));
+    assert!(!reply.is_finished());
+    assert!(!draw(&mut host).contains("Ctrl+C Stop"));
+    // The mock tool is independent of the runner and owns its own future.
+    reply.abort();
+    assert!(reply.await.unwrap_err().is_cancelled());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn permission_stop_ignores_expired_delegated_and_replaced_requests() {
+    use crossterm::event::KeyEventKind::Press;
+    for changed in [
+        "standalone",
+        "worker",
+        "job",
+        "session",
+        "workspace",
+        "target",
+        "settled",
+        "runner",
+        "resolved",
+    ] {
+        let (provider, _fixture, mut host) = fixture().await;
+        host.turn_runner = Some(host.runner.clone());
+        host.state.turn_finished_seen = false;
+        let reply = start(&mut host, changed != "standalone").await;
+        let request = host.state.pending_permission.as_ref().unwrap().request.id;
+        let frame = draw(&mut host);
+        match changed {
+            "standalone" => assert!(!frame.contains("Ctrl+C Stop")),
+            "worker" => {
+                host.state
+                    .pending_permission
+                    .as_mut()
+                    .unwrap()
+                    .request
+                    .session_id = Uuid::new_v4();
+                assert!(!draw(&mut host).contains("Ctrl+C Stop"));
+            }
+            "job" => host.active_job = Some(43),
+            "session" => host.state.session_id = Some(Uuid::new_v4()),
+            "workspace" => host.state.workspace_root.push("other"),
+            "target" => {
+                host.state
+                    .pending_permission
+                    .as_mut()
+                    .unwrap()
+                    .request
+                    .target = "next".into()
+            }
+            "settled" => host.state.turn_finished_seen = true,
+            "runner" => host.turn_runner = None,
+            _ => assert!(
+                host.runtime
+                    .permission_engine
+                    .respond(request, PermissionDecision::Deny)
+                    .await
+            ),
+        }
+        interrupt(&mut host, Press).await;
+        assert!(
+            !host.runner.is_cancelled() && !host.state.cancelling,
+            "{changed}"
+        );
+        assert_eq!(host.state.composer.text(), "unsent draft");
+        if changed != "resolved" {
+            assert!(!reply.is_finished());
+            assert!(
+                host.runtime
+                    .permission_engine
+                    .respond(request, PermissionDecision::Deny)
+                    .await
+            );
+        }
+        assert_eq!(finish(reply).await, (PermissionDecision::Deny, None));
+        provider.shutdown();
+    }
 }
 pub(super) async fn finish(wait: Response) -> (PermissionDecision, Option<String>) {
     tokio::time::timeout(Duration::from_secs(4), wait)

@@ -4,7 +4,7 @@
 //! the original deadline, cancellation path and output buffer intact.
 
 use super::{
-    capture::Output, timeout_message, tool_output, ReaderTask, TreeGuard, DEFAULT_TIMEOUT_MS,
+    capture::Output, foreground_output, timeout_message, ReaderTask, TreeGuard, DEFAULT_TIMEOUT_MS,
     REAP_GRACE,
 };
 use crate::background::{handed_off, open_log, render_spawn, ShellLog};
@@ -84,7 +84,7 @@ impl Foreground<'_> {
                 status = process.wait(false) => {
                     drop(ticket);
                     let raw = reader.collect().await;
-                    return Ok(tool_output(raw, status?.exit_code(), self.redactor));
+                    return foreground_output(raw, status?, self.redactor);
                 }
                 _ = &mut timeout => {
                     drop(ticket);

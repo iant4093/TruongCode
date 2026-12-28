@@ -3490,7 +3490,8 @@ impl Host {
                 if !selected
                     && !clipboard
                     && permission_press.is_none()
-                    && (Box::pin(self.permission_choice_key(key)).await
+                    && (self.stop_permission_turn(key)
+                        || Box::pin(self.permission_choice_key(key)).await
                         || self.open_permission_note(key))
                 {
                     return true;
@@ -7398,6 +7399,9 @@ impl Host {
                     .can_deny_with_feedback(request.id, self.session_id)
             {
                 self.state.feedback_offer = self.active_job.map(|job| (request.id, job));
+                if let Some(source) = self.permission_stop_source() {
+                    self.state.bind_permission_stop(request, source);
+                }
             }
         }
         if let AgentEvent::PermissionResolved { request_id, .. } = &event {

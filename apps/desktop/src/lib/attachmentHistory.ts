@@ -20,6 +20,8 @@ type Kind = 'native' | 'card' | 'typing' | 'path' | 'fallback' | 'paste' | 'revi
 interface Step { before: Position; after: Position; kind: Kind; split?: symbol }
 const STEPS = 64;
 const TEXT_UNITS = 256 * 1024;
+/** Includes the before and after text of the newest programmatic edit. */
+export const PASTE_HISTORY_UNITS = MAX_CONTEXT_BYTES + TEXT_UNITS;
 
 function valid(position: Position, maxUnits = TEXT_UNITS) {
   return position.text.length <= maxUnits &&
@@ -76,7 +78,7 @@ export class AttachmentHistory {
         kind === 'paste' && before.text === after.text && last?.media_type === 'text/plain' &&
         last.pasted && last.size <= MAX_CONTEXT_BYTES && before.files.every((file, i) =>
           file === after.files[i] && file.id !== last.id));
-    const maxUnits = kind === 'paste' || kind === 'review' ? MAX_CONTEXT_BYTES + TEXT_UNITS : TEXT_UNITS;
+    const maxUnits = kind === 'paste' || kind === 'review' ? PASTE_HISTORY_UNITS : TEXT_UNITS;
     if (!valid(before, maxUnits) || !valid(after, maxUnits) ||
         !appended && after.files.some((file) => !before.files.some((prior) =>
           prior.id === file.id && prior.data === file.data))) {

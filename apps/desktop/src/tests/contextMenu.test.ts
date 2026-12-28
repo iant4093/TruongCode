@@ -215,6 +215,23 @@ describe('text range math (Cut / Copy / Paste insertion)', () => {
 });
 
 describe('editMenuSections', () => {
+  it('offers a composer-only literal paste and leaves the shortcut off under a custom binding', () => {
+    const options = { hasSelection: true, canEdit: true, canPaste: true };
+    for (const isMac of [true, false]) {
+      const plainPaste = { enabled: true, shortcut: true };
+      const sections = editMenuSections({ ...options, isMac, plainPaste });
+      expect(ids(sections)).toEqual(['cut', 'copy', 'paste', 'paste-plain', 'select-all']);
+      expect(item(sections, 'paste-plain')).toMatchObject({
+        label: 'Paste as plain text', enabled: true, shortcut: isMac ? '⇧⌘V' : 'Ctrl+Shift+V',
+      });
+      const conflict = editMenuSections({ ...options, isMac, plainPaste: { ...plainPaste, shortcut: false } });
+      expect(item(conflict, 'paste-plain')?.shortcut).toBeUndefined();
+      expect(item(conflict, 'paste-plain')?.enabled).toBe(true);
+      expect(item(editMenuSections({ ...options, isMac, canEdit: false, plainPaste }), 'paste-plain')?.enabled).toBe(false);
+      expect(item(editMenuSections({ ...options, isMac, plainPaste: { ...plainPaste, enabled: false } }), 'paste-plain')?.enabled).toBe(false);
+    }
+  });
+
   it('disables Cut/Copy without a selection and keeps Paste + Select all enabled', () => {
     const sections = editMenuSections({ hasSelection: false, canEdit: true, canPaste: true, isMac: true });
     expect(sections.map((section) => section.id)).toEqual(['clipboard', 'selection']);

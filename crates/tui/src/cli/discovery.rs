@@ -160,6 +160,9 @@ pub(super) async fn preview(
             if let Some(limit) = model.context_window {
                 write!(out, "  context {limit}")?;
             }
+            if let Some(limit) = model.max_input {
+                write!(out, "  input {limit}")?;
+            }
             if let Some(limit) = model.max_output {
                 write!(out, "  output {limit}")?;
             }

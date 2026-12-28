@@ -4820,6 +4820,7 @@ async fn model_discovery_lmstudio_is_explicit_read_only_and_preserves_the_select
     assert_eq!(result["omitted"], 1);
     assert_eq!(result["models"][0]["id"], "org/coder");
     assert_eq!(result["models"][0]["contextWindow"], 4096);
+    assert!(result["models"][0].get("maxInput").is_none());
     assert_eq!(result["models"][0]["vision"], false);
     assert_eq!(result["models"][0]["tools"], true);
     let (ids, request) = discovery_oracle(
@@ -4882,11 +4883,51 @@ async fn model_discovery_uses_only_the_configured_origin_and_never_saves_remote_
     assert_eq!(listing["omitted"], 1);
     assert_eq!(listing["models"][0]["id"], "fast");
     assert_eq!(listing["models"][0]["contextWindow"], 64000);
+    assert_eq!(listing["models"][0]["maxInput"], 64000);
     assert_eq!(listing["models"][0]["upstream"], "upstream/code");
     assert!(request.starts_with("GET /org/v1/model/info HTTP/1.1"));
     assert!(request
         .to_lowercase()
         .contains("authorization: bearer local-test-credential\r\n"));
+}
+
+#[tokio::test]
+async fn model_discovery_keeps_prompt_capacity_distinct_in_json_and_plain_text() {
+    let list = r#"{"data":[
+        {"model_name":"capped","max_input_tokens":1,"model_info":{"context_length":131072,
+            "max_input_tokens":8192,"max_output_tokens":16384,"private":"raw-proxy-secret"}},
+        {"model_name":"legacy","model_info":{"context_length":32768,
+            "max_input_tokens":"invalid","max_output_tokens":4096}}
+    ]}"#;
+    let mut args = vec![
+        "models",
+        "--provider",
+        "proxy",
+        "--discover",
+        "litellm",
+        "--anonymous",
+    ];
+    let (table, request) = discovery_oracle(&args, 200, list, "").await;
+    assert!(table.status.success(), "{}", stderr_of(&table));
+    assert!(request.starts_with("GET /org/v1/model/info HTTP/1.1"));
+    assert!(!request.to_ascii_lowercase().contains("authorization:"));
+    let text = stdout_of(&table);
+    assert!(text
+        .lines()
+        .any(|row| row.trim() == "proxy/capped  context 131072  input 8192  output 16384"));
+    assert!(text
+        .lines()
+        .any(|row| row.trim() == "proxy/legacy  context 32768  output 4096"));
+    args.push("--json");
+    let (json, _) = discovery_oracle(&args, 200, list, "").await;
+    assert!(json.status.success(), "{}", stderr_of(&json));
+    let data: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let models = &data["models"];
+    assert_eq!(models[0]["contextWindow"], 131072);
+    assert_eq!(models[0]["maxInput"], 8192);
+    assert_eq!(models[0]["maxOutput"], 16384);
+    assert!(models[1].get("maxInput").is_none());
+    assert_eq!(models[1]["id"], "legacy");
 }
 
 #[tokio::test]

@@ -226,6 +226,8 @@ export interface EditMenuOptions {
   /** False for readOnly/disabled fields (Cut/Paste disabled, Copy/Select all stay). */
   canEdit: boolean;
   canPaste: boolean;
+  /** Only a field with a dedicated literal insertion path opts in. */
+  plainPaste?: { enabled: boolean; shortcut: boolean };
   isMac?: boolean;
 }
 
@@ -255,6 +257,15 @@ export function editMenuSections(options: EditMenuOptions): MenuSectionSpec[] {
       enabled: options.canEdit && options.canPaste,
     },
   ];
+  if (options.plainPaste) {
+    clipboard.push({
+      id: 'paste-plain',
+      label: 'Paste as plain text',
+      description: 'Insert text without attachments or linked mentions',
+      shortcut: options.plainPaste.shortcut ? (options.isMac ? '⇧⌘V' : 'Ctrl+Shift+V') : undefined,
+      enabled: options.canEdit && options.canPaste && options.plainPaste.enabled,
+    });
+  }
   return [
     section('clipboard', clipboard),
     section('selection', [

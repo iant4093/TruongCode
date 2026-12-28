@@ -1,7 +1,7 @@
 //! Small local history of explicitly dismissed chat windows. Session state
 //! stays in its original tables. No extra path, title or transcript copies.
 
-use crate::repository::{parse_uuid, SqliteRepository, StorageError};
+use crate::repository::{session_key, SqliteRepository, StorageError};
 use opencode_core::now_millis;
 use rusqlite::{params, Connection};
 use uuid::Uuid;
@@ -122,13 +122,13 @@ impl SqliteRepository {
             if blake3::hash(path.as_bytes()).as_bytes().as_slice() != hash {
                 continue;
             }
-            let Ok(receipt) = parse_uuid("closed_chat_windows.receipt", &row.get::<_, String>(0)?)
+            let Ok(receipt) = session_key("closed_chat_windows.receipt", &row.get::<_, String>(0)?)
             else {
                 continue;
             };
             result.push(ClosedChatWindow {
                 receipt,
-                session_id: parse_uuid("sessions.id", &row.get::<_, String>(1)?)?,
+                session_id: session_key("sessions.id", &row.get::<_, String>(1)?)?,
                 workspace_path: path,
                 created_at: row.get(3)?,
                 placement: row.get(4)?,
@@ -152,6 +152,100 @@ impl SqliteRepository {
 mod tests {
     use super::*;
     use crate::repository::NewSession;
+
+    #[test]
+    fn recent_windows_never_replace_a_session_key_with_another_chats_uuid() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let row = db
+            .create_session(&NewSession::new("/work", "model"))
+            .unwrap();
+        let receipt = db
+            .remember_chat_window(row.id, "/work", row.created_at, None)
+            .unwrap()
+            .unwrap();
+        for alias in [
+            row.id.simple().to_string(),
+            Uuid::nil().to_string(),
+            "PRIVATE_WINDOW_ID".into(),
+        ] {
+            {
+                let conn = db.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO sessions SELECT ?1,parent_id,title,workspace_path,mode,model_id,created_at,updated_at
+                     FROM sessions WHERE id=?2", [&alias,&row.id.to_string()]).unwrap();
+                conn.execute("UPDATE closed_chat_windows SET session_id=?1", [&alias])
+                    .unwrap();
+            }
+            let Err(error) = db.recent_chat_windows() else {
+                panic!("expected invalid window identity")
+            };
+            assert!(!error.to_string().contains(&alias));
+            let conn = db.lock().unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE closed_chat_windows SET session_id=?1 WHERE session_id=?2",
+                    [row.id.to_string(), alias]
+                )
+                .unwrap(),
+                1
+            );
+        }
+        let recent = db.recent_chat_windows().unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].receipt, receipt);
+        assert_eq!(recent[0].session_id, row.id);
+    }
+
+    #[test]
+    fn recent_windows_skip_alias_nil_and_broken_receipts_without_consuming_them() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let save = || {
+            let row = db
+                .create_session(&NewSession::new("/work", "model"))
+                .unwrap();
+            let receipt = db
+                .remember_chat_window(row.id, "/work", row.created_at, None)
+                .unwrap()
+                .unwrap();
+            (receipt, row.id)
+        };
+        let exact = save();
+        for invalid in [
+            exact.0.simple().to_string(),
+            Uuid::nil().to_string(),
+            "PRIVATE_RECEIPT".into(),
+        ] {
+            let (issued, _) = save();
+            assert_eq!(
+                db.lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE closed_chat_windows SET receipt=?1 WHERE receipt=?2",
+                        [invalid, issued.to_string()],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        let other = save();
+        for _ in 0..2 {
+            let rows = db.recent_chat_windows().unwrap();
+            assert_eq!(
+                rows.iter()
+                    .map(|r| (r.receipt, r.session_id))
+                    .collect::<Vec<_>>(),
+                [other, exact]
+            );
+        }
+        assert_eq!(
+            db.lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM closed_chat_windows", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+    }
 
     #[test]
     fn closed_windows_are_bounded_expire_survive_reopen_and_use_single_use_receipts() {

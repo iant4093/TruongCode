@@ -67,6 +67,7 @@ export type KeymapActionId =
   | 'searchCommands'
   | 'selectProject'
   | 'selectDraftWorkspace'
+  | 'cycleDraftWorkspace'
   | 'chooseDraftBranch'
   | 'attachFile'
   | 'attachReference'
@@ -88,6 +89,7 @@ export type KeymapActionId =
   | 'toggleBrowser'
   | 'toggleHome'
   | 'openSettings'
+  | 'openSettingsWindow'
   | 'openProject'
   | 'newSession'
   | 'closeTab'
@@ -263,6 +265,13 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     defaults: { mac: ['Mod+,'], other: ['Mod+,'] },
   },
   {
+    id: 'openSettingsWindow',
+    group: 'general',
+    label: 'Open display settings in a new window',
+    description: 'Open appearance, layout and timeline preferences separately',
+    defaults: { mac: ['Mod+Shift+,'], other: ['Mod+Shift+,'] },
+  },
+  {
     id: 'openProject',
     group: 'general',
     label: 'Quick switcher',
@@ -389,6 +398,13 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     label: 'Choose draft workspace',
     description: 'Show worktrees for a new chat in a Git project',
     defaults: { mac: ['Mod+Alt+O'], other: ['Mod+Alt+O'] },
+  },
+  {
+    id: 'cycleDraftWorkspace',
+    group: 'sessions',
+    label: 'Cycle draft workspace',
+    description: 'Move between new and existing worktree choices before opening one',
+    defaults: { mac: ['Mod+Alt+L'], other: ['Mod+Alt+L'] },
   },
   {
     id: 'chooseDraftBranch',
@@ -1633,6 +1649,7 @@ function buildDefaultSwallow(isMac: boolean): Set<string> {
     // shortcuts are unbound. Draft defaults do not hide browser commands.
     if (
       action.id === 'selectDraftWorkspace' ||
+      action.id === 'cycleDraftWorkspace' ||
       action.id === 'chooseDraftBranch' ||
       isComposerAction(action.id) ||
       isSessionFindAction(action.id) ||
@@ -1966,7 +1983,7 @@ export function sanitizeKeymapOverrides(raw: unknown, isMac: boolean): KeymapOve
   // unbind the new action if another saved action already uses its chord.
   for (const id of [
     'selectProject', 'searchCommands', 'attachFile', 'selectDraftWorkspace', 'chooseDraftBranch',
-    'closeSessionTab', 'workerSessions', 'parentSession',
+    'closeSessionTab', 'workerSessions', 'parentSession', 'openSettingsWindow', 'cycleDraftWorkspace',
   ] as const) {
     if (candidate[id] !== undefined) continue;
     if (defaultsFor(id, isMac).some((key) => Object.entries(candidate).some(
@@ -2097,6 +2114,13 @@ const FIXED_SHORTCUT_ROWS: readonly FixedShortcutDef[] = [
     label: 'Copy terminal text',
     description: 'Copy selected terminal text (⌘C on macOS; Ctrl+C always interrupts)',
     keys: { mac: ['⌘C'], other: ['Ctrl+Shift+C'] },
+  },
+  {
+    id: 'terminalKillLine',
+    group: 'terminal',
+    label: 'Clear terminal input line',
+    description: 'Send Ctrl+U to the focused terminal',
+    keys: { mac: ['⌘⌫'], other: [] },
   },
   {
     id: 'terminalPaste',

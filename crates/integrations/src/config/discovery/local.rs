@@ -89,6 +89,7 @@ pub(super) fn lmstudio_model(id: &str, row: &Value) -> Option<DiscoveredModel> {
         id: id.to_owned(),
         upstream: None,
         context_window: context(row),
+        max_input: None,
         max_output: None,
         tools: row["capabilities"]["trained_for_tool_use"].as_bool(),
         vision: row["capabilities"]["vision"].as_bool(),

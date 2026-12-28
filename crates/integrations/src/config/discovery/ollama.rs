@@ -150,6 +150,7 @@ fn project(id: &str, data: &Value) -> Option<DiscoveredModel> {
         id: id.to_owned(),
         upstream: None,
         context_window: Some(context(data)),
+        max_input: None,
         max_output: None,
         tools: Some(caps.iter().any(|value| value == "tools")),
         vision: Some(caps.iter().any(|value| value == "vision")),

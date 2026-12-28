@@ -107,6 +107,7 @@ export type PaletteCommandId =
   | 'search-commands'
   | 'select-project'
   | 'select-draft-workspace'
+  | 'cycle-draft-workspace'
   | 'choose-draft-branch'
   | 'open-folder'
   | 'archived-sessions'
@@ -178,7 +179,7 @@ export interface PaletteCommandInput {
   canGoForward?: boolean;
   settingsLocked?: boolean;
   reloadWorkspace?: { blocked?: string };
-  settingsWindow?: { blocked: boolean };
+  settingsWindow?: { blocked: boolean; shortcut?: string };
   chatWindow?: { blocked?: string; reopenBlocked?: string };
   openCodeExport?: { blocked?: string };
   textRenderingBlocked?: string;
@@ -193,7 +194,7 @@ export interface PaletteCommandInput {
   autoAccept?: boolean;
   workspaceAccess?: { label: string; blocked?: string };
   hasProject?: boolean;
-  draftWorktree?: { workspace: string; branch: string; blocked?: string };
+  draftWorktree?: { workspace: string; branch: string; cycle?: string; blocked?: string };
   hasActiveTab?: boolean;
   closeSessionBlocked?: string;
   importBlocked?: string;
@@ -429,7 +430,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       id: 'settings-window' as const,
       label: 'Open display settings in a new window',
       description: 'Appearance, timeline and layout',
-      keywords: ['preferences', 'pop out', 'detached'],
+      keywords: ['settings.openWindow', 'preferences', 'pop out', 'detached'],
+      shortcut: input.settingsWindow.shortcut,
       disabled: input.settingsWindow.blocked,
       disabledReason: input.settingsWindow.blocked ? 'Another action is in progress' : undefined,
     }] : []),
@@ -767,6 +769,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       ['session.location.select', 'checkout', 'location', 'git'], input.draftWorktree.workspace, draftBlocked);
     add('choose-draft-branch', 'Choose base branch…', 'Choose where a new worktree starts',
       ['session.branch.choose', 'draft', 'git'], input.draftWorktree.branch, draftBlocked);
+    add('cycle-draft-workspace', 'Cycle draft workspace…', 'Review new and existing worktree choices',
+      ['session.location.cycle', 'draft', 'checkout', 'git'], input.draftWorktree.cycle, draftBlocked);
   }
   add('open-folder', 'Open folder…', 'Open a project from disk', ['directory', 'open project', 'project.open'], undefined, locked ?? busyReason);
   add('archived-sessions', 'Archived sessions…', 'Open and restore an archived thread', ['sessions.archived'], undefined, locked);

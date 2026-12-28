@@ -14,6 +14,7 @@ pub struct CustomModelSettings {
     /// The remote model ID, before any local disambiguation.
     pub id: String,
     pub context_window: Option<u32>,
+    pub max_input: Option<u32>,
     pub max_output: Option<u32>,
     pub tools: Option<bool>,
     pub vision: Option<bool>,
@@ -26,6 +27,14 @@ impl CustomModelSettings {
     fn apply(&self, model: &mut ModelSpec) -> Result<(), String> {
         if let Some(window) = self.context_window {
             model.context_window = validate_custom_context_window(Some(window))?;
+        }
+        if let Some(input) = self.max_input {
+            // Store the reported limit. The shared context can further
+            // constrain actual requests without changing this declaration.
+            model.max_input = Some(
+                std::num::NonZeroU32::new(input)
+                    .ok_or_else(|| "The input limit must be at least one token.".to_owned())?,
+            );
         }
         if let Some(output) = self.max_output {
             if !(1..=model.context_window.min(1_000_000)).contains(&output) {

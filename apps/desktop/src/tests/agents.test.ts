@@ -146,7 +146,7 @@ describe('agent cycle keymap actions (T65)', () => {
       row.kind === 'action' && (row.action.id === 'findNext' || row.action.id === 'findPrevious')
         ? [[group.id, row.action.id]] : []));
     expect(sessionFind).toEqual([['general', 'findNext'], ['general', 'findPrevious']]);
-    expect(shortcutRowCounts(groups)).toEqual({ editable: 64 + sessionFind.length, fixed: 10 });
+    expect(shortcutRowCounts(groups)).toEqual({ editable: 66 + sessionFind.length, fixed: 11 });
     const models = groups.find((group) => group.id === 'models');
     const actions = (models?.rows ?? [])
       .filter((row) => row.kind === 'action')

@@ -31,7 +31,7 @@
 mod context;
 mod git;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::file_io::{self, Change};
@@ -128,6 +128,18 @@ enum Body {
 }
 
 impl FilePatch {
+    /// A context update can repeat its own filename in a move header.
+    /// Ignore only a single leading "./", never infer this from file identity.
+    fn self_update(&self) -> Option<(&str, &str)> {
+        let destination = self.move_to.as_deref()?;
+        let path = self.path.strip_prefix("./").unwrap_or(&self.path);
+        (matches!(&self.body, Body::Context(chunks) if !chunks.is_empty())
+            && destination.strip_prefix("./").unwrap_or(destination) == path
+            && !path.contains(['\\', ':'])
+            && path.split('/').all(|part| !matches!(part, "" | "." | "..")))
+        .then_some((path, destination))
+    }
+
     fn paths(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.path.as_str()).chain(self.move_to.as_deref())
     }
@@ -288,7 +300,7 @@ impl Tool for ApplyPatchTool {
 
         let mut input_budget = file_io::PATCH_LIMIT;
         file_io::check_size(args.patch.len(), &mut input_budget)?;
-        let files = parse_patch(&args.patch)?;
+        let mut files = parse_patch(&args.patch)?;
 
         // Every touched path must resolve (following symlinks) inside the
         // workspace before any permission request or read. `paths` keeps the
@@ -300,7 +312,7 @@ impl Tool for ApplyPatchTool {
         let mut targets = HashMap::new();
         for input in files.iter().flat_map(FilePatch::paths) {
             let guarded = guard_workspace_path(ctx, input)?;
-            targets.insert(input, guarded.clone());
+            targets.insert(input.to_owned(), guarded.clone());
             if !paths.contains(&guarded.logical) {
                 if io_paths.contains(&guarded.canonical) {
                     return Err(ToolError::InvalidInput(
@@ -310,6 +322,23 @@ impl Tool for ApplyPatchTool {
                 snapshot_paths.push(guarded.snapshot_path());
                 paths.push(guarded.logical);
                 io_paths.push(guarded.canonical);
+            }
+        }
+
+        // Only collapse the move after checking both spellings. The canonical
+        // path must also match the literal name below the working directory,
+        // excluding aliases through a symlink in any path component.
+        let mut self_updates = HashSet::new();
+        for file in &mut files {
+            if let Some((path, destination)) = file.self_update() {
+                let source = &targets[file.path.as_str()];
+                let mut expected = guard_workspace_path(ctx, ".")?.canonical;
+                expected.extend(path.split('/'));
+                if source != &targets[destination] || source.canonical != expected {
+                    return Err(ToolError::InvalidInput("ambiguous same-file move".into()));
+                }
+                self_updates.insert(&source.canonical);
+                file.move_to = None;
             }
         }
 
@@ -327,6 +356,11 @@ impl Tool for ApplyPatchTool {
             }
         }
         for (logical, canonical) in paths.iter().zip(&io_paths) {
+            if self_updates.contains(canonical) && proposals[logical].len() != 1 {
+                return Err(ToolError::InvalidInput(
+                    "a same-file move cannot be combined with another change to that path".into(),
+                ));
+            }
             let mut body = crate::proposal::Preview::new();
             for file in &proposals[logical] {
                 file.preview(&mut body);
@@ -507,6 +541,11 @@ impl Tool for ApplyPatchTool {
                 _ => DiffKind::Modified,
             };
             if kind == DiffKind::Modified && before == after {
+                if self_updates.contains(path) {
+                    return Err(ToolError::InvalidInput(format!(
+                        "same-file move leaves {display} unchanged"
+                    )));
+                }
                 continue;
             }
             diff.file(&display, &before, after, kind);

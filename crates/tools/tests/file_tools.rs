@@ -4183,6 +4183,142 @@ async fn context_patch_edits_moves_adds_and_deletes_in_one_snapshot() {
 }
 
 #[tokio::test]
+async fn context_patch_self_update_is_one_reviewed_edit_beside_a_real_move_chain() {
+    for (from, to) in [
+        ("src/same.txt", "./src/same.txt"),
+        ("./src/same.txt", "src/same.txt"),
+        ("src/same.txt", "src/same.txt"),
+    ] {
+        let h = Harness::new(AgentMode::Build);
+        let same = h.write_fixture("src/same.txt", "before\n");
+        let old = h.write_fixture("old.txt", "a\nb\nc\n");
+        let new = h.resolve("moved.txt");
+        let patch = format!(
+            "*** Begin Patch
+*** Update File: {from}
+*** Move to: {to}
+@@
+-before
++after
+*** Update File: old.txt
+@@
+-a
++A
+*** Update File: old.txt
+*** Move to: moved.txt
+@@
+-b
++B
+*** Update File: moved.txt
+@@
+-c
++C
+*** End Patch"
+        );
+        let args = json!({"patch":patch});
+        let tool = ApplyPatchTool::new();
+        let locks = tool.affected_paths(&args);
+        assert_eq!(locks.len(), 3);
+        assert!(locks[0].ends_with("src/same.txt"));
+        let result = tool.execute(args, &h.ctx).await.unwrap();
+        let paths = vec![same.clone(), old.clone(), new];
+        assert_eq!(h.snapshots.calls().len(), 1);
+        assert_eq!(h.snapshots.calls()[0].paths, paths);
+        assert_eq!(
+            h.permissions.requests(),
+            paths
+                .iter()
+                .map(|p| (PermissionAction::Edit, normalize_path(p)))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(h.read_fixture("src/same.txt"), "after\n");
+        assert!(!old.exists());
+        assert_eq!(h.read_fixture("moved.txt"), "A\nB\nC\n");
+        assert_eq!(h.tracker.get(&same).unwrap().hash, hash_of(b"after\n"));
+        assert_eq!(result.metadata["modified"], json!([normalize_path(&same)]));
+        let diff = result.diff.unwrap();
+        assert_eq!(diff.matches("+after").count(), 1);
+        let previews = h.permissions.previews.lock().unwrap();
+        let preview = previews[0].as_deref().unwrap();
+        assert!(preview.contains(&format!("Update {from}")));
+        assert_eq!(preview.matches("- before\n+ after").count(), 1);
+        assert!(!preview.contains("Move to"));
+    }
+}
+
+#[tokio::test]
+async fn context_patch_self_update_rejects_empty_unchanged_conflicting_and_aliased_moves() {
+    let h = Harness::new(AgentMode::Build);
+    let file = h.write_fixture("file", "before\n");
+    h.write_fixture("File", "before\n");
+    let tool = ApplyPatchTool::new();
+    for change in [
+        "*** Move to: ./file",
+        "*** Move to: File\n@@\n-before\n+after",
+        "*** Move to: file\n@@\n-before\n+before",
+        "*** Move to: folder/../file\n@@\n-before\n+after",
+        "*** Move to: ././file\n@@\n-before\n+after",
+        "*** Move to: ./file\n@@\n-before\n+after\n*** Update File: file\n@@\n-after\n+other",
+    ] {
+        let patch = format!("*** Begin Patch\n*** Add File: extra\n+added\n*** Update File: file\n{change}\n*** End Patch");
+        assert!(tool.execute(json!({"patch":patch}), &h.ctx).await.is_err());
+    }
+    let change = json!({"patch":"*** Begin Patch\n*** Update File: file\n*** Move to: ./file\n@@\n-before\n+after\n*** End Patch"});
+    h.tracker.record(&file, "stale");
+    assert!(matches!(
+        tool.execute(change.clone(), &h.ctx).await,
+        Err(ToolError::StaleFile(_))
+    ));
+    h.permissions.deny_target_containing("file");
+    assert!(matches!(
+        tool.execute(change, &h.ctx).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    assert!(h.snapshots.calls().is_empty());
+    assert_eq!(h.read_fixture("file"), "before\n");
+    assert_eq!(h.read_fixture("File"), "before\n");
+    assert!(!h.exists("extra"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn context_patch_self_update_never_follows_a_link_alias() {
+    use std::os::unix::fs::symlink;
+    let h = Harness::new(AgentMode::Build);
+    let file = h.write_fixture("real/path", "before\n");
+    symlink(&file, h.resolve("link")).unwrap();
+    symlink(h.resolve("real"), h.resolve("alias")).unwrap();
+    std::fs::hard_link(h.write_fixture("original", "before\n"), h.resolve("hard")).unwrap();
+    for name in ["link", "alias/path", "hard"] {
+        let patch = format!("*** Begin Patch\n*** Update File: {name}\n*** Move to: ./{name}\n@@\n-before\n+after\n*** End Patch");
+        assert!(ApplyPatchTool::new()
+            .execute(json!({"patch":patch}), &h.ctx)
+            .await
+            .is_err());
+    }
+    assert!(h.snapshots.calls().is_empty());
+    assert_eq!(h.read_fixture("real/path"), "before\n");
+    assert_eq!(h.read_fixture("hard"), "before\n");
+}
+
+#[tokio::test]
+async fn context_patch_self_update_rolls_back_when_a_later_write_fails() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("same", "before\n");
+    h.write_fixture("blocked", "file");
+    let patch = "*** Begin Patch\n*** Update File: same\n*** Move to: ./same\n@@\n-before\n+after\n*** Add File: blocked/new\n+bad\n*** End Patch";
+    assert!(matches!(
+        ApplyPatchTool::new()
+            .execute(json!({"patch":patch}), &h.ctx)
+            .await,
+        Err(ToolError::Io(_))
+    ));
+    assert_eq!(h.read_fixture("same"), "before\n");
+    assert_eq!(h.read_fixture("blocked"), "file");
+    assert_eq!(h.snapshots.calls().len(), 1);
+}
+
+#[tokio::test]
 async fn context_patch_rejects_ambiguous_stale_and_partial_changes_before_snapshot() {
     let h = Harness::new(AgentMode::Build);
     let file = h.write_fixture("file", "value\nmiddle\nvalue\n");

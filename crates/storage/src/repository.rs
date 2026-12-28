@@ -750,15 +750,42 @@ impl SqliteRepository {
     /// Ties on `updated_at` are ordered by insertion order (newest row first) so
     /// the result is deterministic.
     pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, StorageError> {
+        self.list_project_sessions(None)
+    }
+
+    /// List a project by the same path hash used in exported summaries.
+    /// Match stored paths without opening or canonicalizing any checkout.
+    pub fn list_sessions_for_project_hash(
+        &self,
+        project_hash: &str,
+    ) -> Result<Vec<SessionRecord>, StorageError> {
+        self.list_project_sessions(Some(project_hash))
+    }
+
+    fn list_project_sessions(
+        &self,
+        project_hash: Option<&str>,
+    ) -> Result<Vec<SessionRecord>, StorageError> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
             "SELECT id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at \
              FROM sessions ORDER BY updated_at DESC, rowid DESC",
         )?;
-        let rows = statement
-            .query_map([], raw_session)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter().map(RawSession::into_record).collect()
+        let mut rows = statement.query([])?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            // Reject damaged session keys in the requested scope only.
+            if let Some(hash) = project_hash {
+                let workspace: String = row.get(3)?;
+                if !crate::snapshots::workspace_hash(Path::new(&workspace))
+                    .eq_ignore_ascii_case(hash)
+                {
+                    continue;
+                }
+            }
+            records.push(raw_session(row)?.into_record()?);
+        }
+        Ok(records)
     }
 
     /// The newest active primary chats across projects. Apply the cap after
@@ -925,12 +952,8 @@ impl SqliteRepository {
                     next.updated_at = row.get(7)?;
                     next.tie = row.get(8)?;
                     if !matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Null) {
-                        let raw = raw_session(row)?;
-                        let id = raw.id.clone();
-                        if let Ok(record) = raw.into_record() {
-                            if !record.id.is_nil() && record.id.to_string() == id {
-                                found.push(record);
-                            }
+                        if let Ok(record) = raw_session(row)?.into_record() {
+                            found.push(record);
                         }
                     }
                 }
@@ -2339,11 +2362,27 @@ fn raw_session(row: &Row<'_>) -> rusqlite::Result<RawSession> {
     })
 }
 
+// Session lookups bind the lowercase hyphenated UUID. A SQLite TEXT key
+// with another spelling could otherwise open a different chat on selection.
+pub(crate) fn matches_session_key(id: Uuid, key: &str) -> bool {
+    !id.is_nil() && id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == key
+}
+
+pub(crate) fn session_key(column: &'static str, key: &str) -> Result<Uuid, StorageError> {
+    Uuid::parse_str(key)
+        .ok()
+        .filter(|id| matches_session_key(*id, key))
+        .ok_or_else(|| StorageError::InvalidData {
+            column,
+            value: "invalid session identifier".into(),
+        })
+}
+
 impl RawSession {
     fn into_record(self) -> Result<SessionRecord, StorageError> {
-        let id = parse_uuid("sessions.id", &self.id)?;
+        let id = session_key("sessions.id", &self.id)?;
         let parent_id = match self.parent_id {
-            Some(raw) => Some(parse_uuid("sessions.parent_id", &raw)?),
+            Some(raw) => Some(session_key("sessions.parent_id", &raw)?),
             None => None,
         };
         let mode = self

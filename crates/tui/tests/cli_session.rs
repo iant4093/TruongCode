@@ -84,6 +84,118 @@ fn seed(repo: &SqliteRepository, workspace: &str, parent: Option<Uuid>) -> Uuid 
     id
 }
 
+#[test]
+fn alias_rows_fail_listing_privately_and_cannot_archive_another_workspaces_chat() {
+    for foreign in [false, true] {
+        let lab = Lab::new();
+        let path = database_path(&lab.paths);
+        let repo = SqliteRepository::open(&path).unwrap();
+        let workspace = normalize_path(&lab.paths.workspace_root);
+        let primary = seed(&repo, &workspace, None);
+        let key = primary.to_string();
+        let alias = primary.simple().to_string();
+        drop(repo);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO sessions SELECT ?1,NULL,'PRIVATE_ALIAS_TITLE',?2,mode,model_id,created_at,updated_at
+             FROM sessions WHERE id=?3",
+            [alias.as_str(), if foreign { "/elsewhere" } else { &workspace }, &key],
+        ).unwrap();
+        if foreign {
+            db.execute("INSERT INTO session_archives VALUES (?1,1)", [&alias])
+                .unwrap();
+        }
+        drop(db);
+        let before = std::fs::read(&path).unwrap();
+        let rejects = |args: &[&str]| {
+            let result = lab.offline(args);
+            assert_eq!(result.status.code(), Some(1), "{args:?}");
+            assert!(result.stdout.is_empty(), "{args:?}");
+            assert_eq!(String::from_utf8(result.stderr).unwrap().trim(),
+                "error: Could not list saved conversations. Check local session history and try again.", "{args:?}");
+        };
+        rejects(&["sessions", "--ids"]);
+        rejects(&["sessions", "--json"]);
+        rejects(&[
+            "session",
+            "list",
+            "--format",
+            "opencode",
+            "--project",
+            "all",
+        ]);
+        rejects(&[
+            "sessions",
+            "--search",
+            "title",
+            "--since",
+            "2020-01-01",
+            "--json",
+        ]);
+        for args in [
+            &["session", "list", "--ids", "-n", "1"][..],
+            &["session", "list", "--search", "title", "--ids"],
+            &[
+                "session",
+                "list",
+                "--search",
+                "title",
+                "--ids",
+                "--since",
+                "2020-01-01",
+            ],
+        ] {
+            if foreign {
+                let result = lab.offline(args);
+                assert!(result.status.success(), "{args:?}");
+                assert_eq!(
+                    String::from_utf8(result.stdout).unwrap().trim(),
+                    key,
+                    "{args:?}"
+                );
+            } else {
+                rejects(args);
+            }
+        }
+        let hash = opencode_storage::snapshots::workspace_hash(&lab.paths.workspace_root);
+        let scoped = [
+            "session",
+            "list",
+            "--format",
+            "opencode",
+            "--project",
+            &hash,
+        ];
+        if foreign {
+            let result = lab.offline(&scoped);
+            assert!(result.status.success());
+            let summary: Vec<Value> = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(summary.len(), 1);
+            assert_eq!(summary[0]["id"], key);
+            assert_eq!(summary[0]["projectId"], hash);
+            let result = lab.offline(&["session", "list", "--archived", "--ids"]);
+            assert!(result.status.success());
+            assert!(result.stdout.is_empty());
+        } else {
+            rejects(&scoped);
+            rejects(&["session", "list", "--format", "opencode"]);
+            rejects(&["session", "list", "--json"]);
+        }
+        // Typed UUID arguments may use alternative spellings. Only the
+        // canonical stored row can supply that explicitly requested chat.
+        for spelled in [key.to_ascii_uppercase(), alias] {
+            let result = lab.offline(&["session", "export", &spelled]);
+            assert!(result.status.success());
+            let export: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(export["session"]["id"], key);
+            assert_eq!(export["session"]["title"], "private title");
+            assert!(!export.to_string().contains("PRIVATE_ALIAS_TITLE"));
+        }
+        assert!(std::fs::read(&path).unwrap() == before);
+        assert!(!lab.root.path().join("state").exists());
+    }
+}
+
 fn lineage_pair(lab: &Lab) -> (Uuid, Uuid) {
     let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
     let source = repo

@@ -115,7 +115,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     return patch.keymapOverrides;
   }
 
-  it('renders six groups, 66 editable rows and 10 fixed rows with no edit controls on fixed rows', () => {
+  it('renders six groups, 68 editable rows and 11 fixed rows with no edit controls on fixed rows', () => {
     renderPanel();
     expect(Array.from(container.querySelectorAll('.shortcut-group-title')).map((el) => el.textContent?.trim())).toEqual([
       'General',
@@ -127,11 +127,16 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     ]);
     const editable = container.querySelectorAll('.shortcut-edit-row');
     const fixed = container.querySelectorAll('.shortcut-fixed-row');
-    expect(editable).toHaveLength(66);
+    expect(editable).toHaveLength(68);
+    expect(row('cycleDraftWorkspace').textContent).toContain('⌥⌘L');
+    expect(row('openSettingsWindow').textContent).toContain('⇧⌘,');
     expect(row('attachReference').textContent).toContain('Attach from reference');
     expect(row('attachReference').textContent).toContain('Not bound');
     expect(row('attachReference').querySelector('[data-shortcut-edit="attachReference"]')).not.toBeNull();
-    expect(fixed).toHaveLength(10);
+    expect(fixed).toHaveLength(11);
+    const clearLine = Array.from(fixed).find(el => el.textContent?.includes('Clear terminal input line'));
+    expect(clearLine?.textContent).toContain('⌘⌫');
+    expect(clearLine?.querySelector('button')).toBeNull();
     // Default palette row shows the current keycaps (⌘K + ⇧⌘P) and the action buttons.
     const palette = row('commandPalette');
     expect(palette.textContent).toContain('Command palette');
@@ -213,7 +218,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
       expect(visible()).toEqual([]);
       expect(container.querySelector('.shortcut-filter-count')?.textContent).toBe('No shortcuts match');
       click(button('[aria-label="Clear shortcut filter"]'));
-      expect(visible()).toHaveLength(76);
+      expect(visible()).toHaveLength(79);
       expect(visible()).toContain('newTerminal');
       expect(document.activeElement).toBe(search());
       expect(changes).toEqual([]);
@@ -249,7 +254,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     click(find());
     filterKey('Backspace');
     expect(search().value).toBe('');
-    expect(visible()).toHaveLength(76);
+    expect(visible()).toHaveLength(79);
     expect(visible()).toContain('newTerminal');
     expect(changes).toEqual([]);
   });

@@ -2,7 +2,21 @@
 //! reviewed prefix from another request, workspace or obscured frame.
 use super::{AppState, Overlay, PermissionRequest, Uuid};
 use crossterm::event::MouseEventKind;
+use opencode_core::permission::{
+    engine::{is_paid_classification, requires_one_time_consent, PermissionEngine},
+    PermissionAction, PermissionRequester,
+};
 use std::path::PathBuf;
+use std::sync::Weak;
+
+// A reopened tab can have the same session and job number. Keep identity
+// only, without extending the lifetime of the runner or prompt broker.
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct StopSource {
+    pub(in crate::tui) job: u64,
+    pub(in crate::tui) requester: Weak<dyn PermissionRequester>,
+    pub(in crate::tui) engine: Weak<PermissionEngine>,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct Layout {
@@ -10,6 +24,7 @@ pub(super) struct Layout {
     request: PermissionRequest,
     owner: Option<Uuid>,
     workspace: PathBuf,
+    stop: Option<StopSource>,
     expanded: bool,
     needs_frame: bool,
     // An ordinary long target can keep its end in view after reflow. This
@@ -42,6 +57,7 @@ impl AppState {
             request: modal.request.clone(),
             owner: self.session_id,
             workspace: self.workspace_root.clone(),
+            stop: None,
             expanded: false,
             needs_frame: false,
             anchor: None,
@@ -84,11 +100,54 @@ impl AppState {
         self.view.mouse_capture && self.ordinary_permission()
     }
 
+    pub(in crate::tui) fn bind_permission_stop(
+        &mut self,
+        request: &PermissionRequest,
+        source: StopSource,
+    ) {
+        if let Some(layout) = self
+            .permission_layout
+            .as_mut()
+            .filter(|layout| layout.request == *request)
+        {
+            layout.stop.get_or_insert(source);
+        }
+    }
+
+    pub(in crate::tui) fn permission_stop_matches(&self, current: &StopSource) -> bool {
+        self.permission_layout
+            .as_ref()
+            .and_then(|layout| layout.stop.as_ref())
+            .is_some_and(|source| {
+                source.job == current.job
+                    && source.requester.ptr_eq(&current.requester)
+                    && source.engine.ptr_eq(&current.engine)
+            })
+    }
+
+    pub(in crate::tui) fn permission_stop_request(&self) -> Option<Uuid> {
+        let id = self.feedback_request()?;
+        let layout = self.permission_layout.as_ref()?;
+        if self.turn_finished_seen
+            || self.permission_note.is_some()
+            || self.directory_blurred
+            || self.selection.active()
+            || self.feedback_offer != Some((id, layout.stop.as_ref()?.job))
+        {
+            return None;
+        }
+        // Only Stop extends to these model tools. Never offer a new way to
+        // select a decision, or repurpose another chat's one-shot review.
+        let req = &layout.request;
+        let model_tool = matches!(
+            req.action,
+            PermissionAction::Mcp | PermissionAction::Subagent
+        ) && !requires_one_time_consent(req.action, &req.target)
+            && !is_paid_classification(req.action, &req.target);
+        (model_tool || self.ordinary_permission()).then_some(id)
+    }
+
     fn ordinary_permission(&self) -> bool {
-        use opencode_core::permission::{
-            engine::{is_paid_classification, requires_one_time_consent},
-            PermissionAction,
-        };
         self.overlay.is_none()
             && !self.directory_blurred
             && !self.selection.active()

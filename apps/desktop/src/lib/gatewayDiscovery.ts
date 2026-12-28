@@ -40,6 +40,7 @@ export interface GatewayModel {
   id: string;
   upstream: string | null;
   evidence: string;
+  undersized?: boolean;
   settings?: CustomModelSettings;
 }
 
@@ -74,14 +75,27 @@ export function gatewayModelKey(source: GatewayList['source'], id: string): stri
   return source === 'ollama' ? id.toLowerCase().replace(/^library\//, '').replace(/:latest$/, '') : id;
 }
 
+function distinctIds(source: GatewayList['source'], ids: string[]): boolean {
+  return new Set(ids.map((id) => gatewayModelKey(source, id))).size === ids.length;
+}
+
+function undersizedContext(total: unknown): boolean {
+  return typeof total === 'number' && Number.isInteger(total) && total > 0 && total < 1024;
+}
+
 /** Build a fresh projection rather than forwarding the discovery payload.
  * Costs, endpoints and upstream names are never provider settings. */
 function projectSettings(row: CustomModelSettings, fallbackContext = 10_000_000): CustomModelSettings | undefined {
   const result: CustomModelSettings = { id: row.id };
-  const { contextWindow, maxOutput } = row;
+  const { contextWindow, maxInput, maxOutput } = row;
+  // A known smaller total cannot safely inherit the user-wide default.
+  if (undersizedContext(contextWindow)) return;
   if (typeof contextWindow === 'number' && Number.isInteger(contextWindow) &&
       contextWindow >= 1024 && contextWindow <= 10_000_000) {
     result.contextWindow = contextWindow;
+  }
+  if (typeof maxInput === 'number' && Number.isInteger(maxInput) && maxInput > 0 && maxInput <= 0xffff_ffff) {
+    result.maxInput = maxInput;
   }
   if (typeof maxOutput === 'number' && Number.isInteger(maxOutput) && maxOutput > 0 &&
       maxOutput <= Math.min(1_000_000, result.contextWindow ?? fallbackContext)) {
@@ -97,13 +111,18 @@ function projectSettings(row: CustomModelSettings, fallbackContext = 10_000_000)
   return Object.keys(result).length > 1 ? result : undefined;
 }
 
-export function gatewayEvidence(row: CustomModelSettings): string {
+export function gatewayEvidence(row: CustomModelSettings, fallbackContext?: number): string {
   const details: string[] = [];
-  for (const [count, label] of [[row.contextWindow, 'context'], [row.maxOutput, 'output']] as const) {
-    if (count != null) {
-      details.push(number.format(count) + ' ' + label);
+  if (row.contextWindow != null) details.push(number.format(row.contextWindow) + ' context');
+  if (row.maxInput != null) {
+    if (row.contextWindow == null && fallbackContext != null) {
+      details.push(number.format(fallbackContext) + ' default context');
     }
+    const input = Math.min(row.maxInput, row.contextWindow ?? fallbackContext ?? row.maxInput);
+    const reported = input < row.maxInput ? ' (' + number.format(row.maxInput) + ' reported)' : '';
+    details.push(number.format(input) + ' input' + reported);
   }
+  if (row.maxOutput != null) details.push(number.format(row.maxOutput) + ' output');
   const features = [
     [row.tools, 'tools'], [row.vision, 'images'], [row.pdf, 'PDF'], [row.reasoning, 'reasoning'],
   ] as const;
@@ -138,6 +157,14 @@ export function gatewayList(preview: DiscoveryPreview, request: DiscoveryRequest
     const key = gatewayModelKey(preview.source, row.id);
     if (ids.has(key)) return null;
     ids.add(key);
+    if (row.contextWindow != null && undersizedContext(row.contextWindow)) {
+      models.push({
+        id: row.id, upstream: row.upstream, undersized: true,
+        evidence: number.format(row.contextWindow) + ' context · Below the ' + number.format(1024) +
+          ' minimum. Enter this ID manually only if the model supports a larger context.',
+      });
+      continue;
+    }
     const settings = projectSettings(local ? {
       id: row.id, contextWindow: row.contextWindow, tools: row.tools, vision: row.vision,
     } : row);
@@ -161,7 +188,7 @@ export function addGatewayModels(text: string, list: GatewayList, selected: stri
   const manual = parseModelIds(text);
   if (!selected.length || selected.length + manual.length > CUSTOM_MODEL_LIMIT) return null;
   const ids = new Set(manual.map((id) => gatewayModelKey(list.source, id)));
-  const choices = new Set(list.models.map((model) => model.id));
+  const choices = new Set(list.models.filter((model) => !model.undersized).map((model) => model.id));
   for (const id of selected) {
     const key = gatewayModelKey(list.source, id);
     if (!choices.has(id) || ids.has(key)) return null;
@@ -179,7 +206,7 @@ export interface GatewayReview {
 }
 
 export function gatewayReview(list: GatewayList, ids: string[]): GatewayReview | null {
-  if (!ids.length || ids.length > CUSTOM_MODEL_LIMIT || new Set(ids).size !== ids.length) return null;
+  if (!ids.length || ids.length > CUSTOM_MODEL_LIMIT || !distinctIds(list.source, ids)) return null;
   const byId = new Map(list.models.map((model) => [model.id, model.settings]));
   const models: CustomModelSettings[] = [];
   for (const id of ids) {
@@ -198,6 +225,7 @@ export function editGatewayReview(
   if (!review || (field !== 'modelIdsText' && field !== 'contextWindowText')) return null;
   if (field === 'contextWindowText') return { ...review, selected: [] };
   const ids = new Set(parseModelIds(value));
+  if (!distinctIds(review.source, [...ids])) return null;
   const models = review.models.filter((model) => ids.has(model.id));
   return models.length ? { ...review, models, selected: [] } : null;
 }
@@ -209,7 +237,7 @@ export function gatewayRows(
 ): CustomModelSettings[] {
   const context = contextWindow ?? 128_000;
   if (!review || !Number.isInteger(context) || context < 1024 || context > 10_000_000 ||
-      ids.length > CUSTOM_MODEL_LIMIT || new Set(ids).size !== ids.length) return [];
+      ids.length > CUSTOM_MODEL_LIMIT || !distinctIds(review.source, ids)) return [];
   const byId = new Map(review.models.map((model) => [model.id, model]));
   if (byId.size !== review.models.length) return [];
   const result: CustomModelSettings[] = [];

@@ -2,7 +2,7 @@
 //! A live desktop review must also match the displayed chat's creation time.
 use super::{run_blocking, GitSnapshotManager};
 use crate::{
-    repository::{parse_uuid, select_session, SqliteRepository},
+    repository::{select_session, session_key, SqliteRepository},
     review::{review_session, SessionReview},
 };
 use opencode_core::{normalize_path, SnapshotError};
@@ -153,6 +153,82 @@ fn newest(db: &Connection, workspace: &str) -> Result<Option<Uuid>, SnapshotErro
         )
         .optional()
         .map_err(|_| unavailable())?;
-    id.map(|value| parse_uuid("sessions.id", &value).map_err(|_| unavailable()))
+    id.map(|value| session_key("sessions.id", &value).map_err(|_| unavailable()))
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repository::NewSession;
+    use opencode_core::SnapshotManager;
+
+    #[tokio::test]
+    async fn implicit_review_does_not_open_a_different_chat_with_the_same_parsed_id() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("workspace");
+        std::fs::create_dir(&work).unwrap();
+        let path = root.path().join("data").join("opencode.db");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let manager =
+            GitSnapshotManager::new(work.clone(), root.path().join("state"), path.clone()).unwrap();
+        let workspace = normalize_path(&manager.inner.git_work_tree);
+        let owner = repo
+            .create_session(&NewSession::new(&workspace, "test"))
+            .unwrap();
+        drop(repo);
+        let file = work.join("reviewed.txt");
+        std::fs::write(&file, "before\n").unwrap();
+        manager
+            .snapshot(owner.id, Uuid::new_v4(), std::slice::from_ref(&file))
+            .await
+            .unwrap();
+        std::fs::write(&file, "after\n").unwrap();
+        let expected = manager.review_local_session(None).await.unwrap().unwrap();
+        assert_eq!(expected.session_id, owner.id);
+        assert_eq!(expected.files.len(), 1);
+        for alias in [
+            owner.id.simple().to_string(),
+            Uuid::nil().to_string(),
+            "PRIVATE_ALIAS".into(),
+        ] {
+            let db = Connection::open(&path).unwrap();
+            db.execute(
+                "INSERT INTO sessions SELECT ?1,parent_id,title,workspace_path,mode,model_id,created_at,updated_at
+                 FROM sessions WHERE id=?2", [&alias,&owner.id.to_string()]).unwrap();
+            db.execute(
+                "INSERT INTO snapshots SELECT ?1,?2,message_id,git_tree_oid,files_json,created_at
+                 FROM snapshots WHERE session_id=?3",
+                [
+                    Uuid::new_v4().to_string(),
+                    alias.clone(),
+                    owner.id.to_string(),
+                ],
+            )
+            .unwrap();
+            drop(db);
+            let before = std::fs::read(&path).unwrap();
+            let error = manager.review_local_session(None).await.unwrap_err();
+            assert_eq!(error.to_string(), unavailable().to_string());
+            let explicit = manager
+                .review_local_session(Some(owner.id))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(explicit, expected);
+            assert!(std::fs::read(&path).unwrap() == before);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+            let db = Connection::open(&path).unwrap();
+            db.execute(
+                "UPDATE sessions SET workspace_path='/other' WHERE id=?1",
+                [alias],
+            )
+            .unwrap();
+            drop(db);
+            assert_eq!(
+                manager.review_local_session(None).await.unwrap().unwrap(),
+                expected
+            );
+        }
+    }
 }

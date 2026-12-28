@@ -46,6 +46,7 @@ export const WORKTREE_MENU_ID = 'worktree-menu';
 export function WorktreeMenu({
   anchor,
   target = 'name',
+  cycle,
   list,
   loading,
   error,
@@ -68,6 +69,7 @@ export function WorktreeMenu({
   /** Composer location control the popover is positioned against. */
   anchor: HTMLElement;
   target?: WorktreePickerTarget;
+  cycle?: { label: string; aria?: string; matches: (event: KeyboardEvent) => boolean };
   list: WorktreeList | null;
   loading: boolean;
   error: string | null;
@@ -365,6 +367,26 @@ export function WorktreeMenu({
       className="project-menu worktree-menu"
       role="dialog"
       aria-label="Worktrees"
+      aria-keyshortcuts={cycle?.aria}
+      onKeyDownCapture={event => {
+        const key = event.nativeEvent;
+        if (!cycle || key.defaultPrevented || key.isComposing || key.keyCode === 229 ||
+            key.getModifierState?.('AltGraph') || /^(Dead|Process|Unidentified|Compose)$/.test(key.key) ||
+            key.target !== document.activeElement || !cycle.matches(key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (key.repeat || loading || busy !== null || switchLocked || !checkoutsRef.current) return;
+        // Move focus only. Neither creation nor checkout can be initiated
+        // without a separate, explicit action on the live inventory.
+        const list = checkoutsRef.current;
+        const choices: HTMLElement[] = [list];
+        if (nameRef.current && !nameRef.current.disabled) choices.push(nameRef.current);
+        choices.push(...list.querySelectorAll<HTMLButtonElement>('button[data-worktree]:enabled'));
+        const index = choices.findIndex(item => item === key.target);
+        const next = choices[(index + 1) % choices.length];
+        next.focus();
+        next.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }}
       data-target={target}
       aria-modal="false"
       tabIndex={-1}
@@ -442,6 +464,7 @@ export function WorktreeMenu({
           )}
           <div className="worktree-menu-section-label">
             Checkouts
+            {cycle?.label && target !== 'location' && <span>{cycle.label} to cycle</span>}
             {target === 'location' && list.worktrees.some((row) => !row.is_current && !row.prunable) && (
               <span aria-hidden="true">↑ ↓ to choose · Enter to open</span>
             )}

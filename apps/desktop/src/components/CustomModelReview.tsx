@@ -9,13 +9,14 @@ function PdfNotice({ rows }: { rows: CustomModelSettings[] }) {
   );
 }
 
-function Report({ row }: { row: CustomModelSettings }) {
-  return <span><bdi dir="ltr">{row.id}</bdi><small>{gatewayEvidence(row)}</small></span>;
+function Report({ row, context }: { row: CustomModelSettings; context: number }) {
+  return <span><bdi dir="ltr">{row.id}</bdi><small>{gatewayEvidence(row, context)}</small></span>;
 }
 
-export function CustomModelReview({ review, rows, onChoose }: {
+export function CustomModelReview({ review, rows, context, onChoose }: {
   review: GatewayReview;
   rows: CustomModelSettings[];
+  context: number;
   onChoose: (ids: string[]) => void;
 }) {
   const { selected } = review;
@@ -49,7 +50,7 @@ export function CustomModelReview({ review, rows, onChoose }: {
                 }}
                 onChange={() => onChoose(checked ? selected.filter((id) => id !== row.id) : [...selected, row.id])}
               />
-              <Report row={row} />
+              <Report row={row} context={context} />
             </label>
           );
         })}
@@ -62,9 +63,10 @@ export function CustomModelReview({ review, rows, onChoose }: {
   );
 }
 
-export function CustomModelSummary({ source, rows }: {
+export function CustomModelSummary({ source, rows, context }: {
   source: GatewayReview['source'];
   rows: CustomModelSettings[];
+  context: number;
 }) {
   return (
     <div className="gateway-summary">
@@ -72,7 +74,7 @@ export function CustomModelSummary({ source, rows }: {
         <summary>Use reported settings for {rows.length} {rows.length === 1 ? 'model' : 'models'}</summary>
         <p className="muted onboarding-hint">{gatewaySources[source]}. Prices are not imported.</p>
         <div className="onboarding-model-list gateway-models" tabIndex={0} role="region" aria-label="Reviewed model settings">
-          {rows.map((row) => <div key={row.id} className="gateway-setting"><Report row={row} /></div>)}
+          {rows.map((row) => <div key={row.id} className="gateway-setting"><Report row={row} context={context} /></div>)}
         </div>
       </details>
       <PdfNotice rows={rows} />

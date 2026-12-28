@@ -7,6 +7,7 @@ import { pasteIntoField, setFieldValue } from '../lib/fieldEdit';
 import { loadQueueStore, queueForSession } from '../lib/followups';
 import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
 import * as clipboardApi from '../lib/clipboard';
+import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { session, snapshot, SESSION_ID, SESSION_ID_2 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -100,6 +101,168 @@ afterEach(() => {
   localStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+const plainItem = () => document.querySelector<HTMLButtonElement>('#edit-context-menu [data-menu-item="paste-plain"]')!;
+async function pressPlain(extra: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent('keydown', {
+    bubbles: true, cancelable: true, key: 'V', code: 'KeyV', ctrlKey: true, shiftKey: true, ...extra,
+  });
+  await act(async () => { field().dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+
+it.each(['keyboard', 'menu'])('inserts large plain clipboard text at the selection via %s with one reversible edit', async (route) => {
+  await mount();
+  await edit('before MARK after');
+  field().setSelectionRange(7, 11, 'backward');
+  const read = vi.spyOn(clipboardApi, 'readClipboardText').mockResolvedValueOnce(large);
+  if (route === 'keyboard') expect(await pressPlain()).toBe(true);
+  else {
+    await key('F10', { shiftKey: true });
+    expect(plainItem().disabled).toBe(false);
+    expect(read).not.toHaveBeenCalled();
+    await act(async () => plainItem().click());
+  }
+  const inserted = large.replaceAll('\r\n', '\n');
+  const expected = 'before ' + inserted + ' after';
+  expect(field().value).toBe(expected);
+  expect(get('.composer-text-tools').textContent).toContain('won’t be saved or queued');
+  expect(document.activeElement).toBe(field());
+  expect([field().selectionStart, field().selectionEnd]).toEqual([7 + inserted.length, 7 + inserted.length]);
+  expect(card()).toBeNull();
+  expect(draft()).toBe('before MARK after');
+  await key('z', { ctrlKey: true });
+  expect(field().value).toBe('before MARK after');
+  expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([7, 11, 'backward']);
+  await key('y', { ctrlKey: true });
+  expect(field().value).toBe(expected);
+  expect(read).toHaveBeenCalledOnce();
+  expect(send()).toEqual([]);
+  expect(loadQueueStore()).toEqual({});
+  expect(JSON.stringify(localStorage)).not.toContain('actual clipboard body');
+});
+
+it('handles one held gesture even if a WebView also delivers a native paste with files', async () => {
+  await mount();
+  await edit('before MARK after');
+  field().setSelectionRange(7, 11);
+  let finish!: (text: string) => void;
+  const read = vi.spyOn(clipboardApi, 'readClipboardText').mockImplementationOnce(
+    () => new Promise<string>(resolve => { finish = resolve; }),
+  );
+  expect(await pressPlain()).toBe(true);
+  const native = clipboard('native');
+  Object.assign(native, { files: [new File(['preview'], 'preview.png', { type: 'image/png' })],
+    types: ['Files', 'text/plain'] });
+  expect(await dispatch('paste', native)).toBe(true);
+  expect(await pressPlain({ repeat: true })).toBe(true);
+  expect(read).toHaveBeenCalledOnce();
+  await act(async () => finish('replacement'));
+  expect(field().value).toBe('before replacement after');
+  expect(get('[data-testid="composer-attachments"]')).toBeNull();
+  expect(send()).toEqual([]);
+});
+
+it('keeps a literal mention when the original staged file is removed', async () => {
+  await mount();
+  await edit('Compare ');
+  await dispatch('paste', clipboard(large));
+  await click('.composer-attachment-name');
+  const token = '@pasted-text-1.txt ';
+  field().setSelectionRange(8, field().value.length);
+  const local = clipboard();
+  expect(await dispatch('copy', local)).toBe(true);
+  field().setSelectionRange(field().value.length, field().value.length);
+  const read = vi.spyOn(clipboardApi, 'readClipboardText').mockResolvedValueOnce(token);
+  expect(await pressPlain()).toBe(true);
+  expect(read).toHaveBeenCalledOnce();
+  expect(field().value).toBe('Compare ' + token.repeat(2));
+  await click('.composer-attachment-remove');
+  expect(field().value).toBe('Compare ' + token);
+  expect(send()).toEqual([]);
+});
+
+it.each(['pending-owner', 'selection', 'edit-undo', 'blur', 'composition', 'popup'])(
+  'abandons a pending plain paste after %s', async (reason) => {
+    await mount(false, false, true);
+    await edit('before MARK after');
+    field().setSelectionRange(7, 11);
+    let finish!: (text: string) => void;
+    const read = vi.spyOn(clipboardApi, 'readClipboardText').mockImplementationOnce(
+      () => new Promise<string>(resolve => { finish = resolve; }),
+    );
+    expect(await pressPlain()).toBe(true);
+    expect(read).toHaveBeenCalledOnce();
+    const current = read.mock.calls[0][0]!;
+    expect(current()).toBe(true);
+    if (reason === 'pending-owner') {
+      await click('.session-row[data-session-id="' + SESSION_ID_2 + '"]');
+      expect(get('.session-row.is-active')?.dataset.sessionId).toBe(SESSION_ID_2);
+      await edit('before MARK after');
+      field().setSelectionRange(7, 11);
+    } else if (reason === 'selection') field().setSelectionRange(2, 3);
+    else if (reason === 'edit-undo') {
+      await edit('edited'); await edit('before MARK after');
+      field().setSelectionRange(7, 11);
+    } else if (reason === 'blur') {
+      await act(async () => { field().blur(); field().focus(); });
+    } else if (reason === 'composition') {
+      await act(async () => { field().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    } else {
+      const dialog = document.createElement('div');
+      dialog.setAttribute('aria-modal', 'true');
+      host.append(dialog);
+    }
+    expect(current()).toBe(false);
+    await act(async () => finish(large));
+    expect(field().value).toBe('before MARK after');
+    expect(card()).toBeNull();
+    expect(send()).toEqual([]);
+    expect(JSON.stringify(localStorage)).not.toContain('actual clipboard body');
+  },
+);
+
+it('does not read on repeats or IME, or fall back to media on oversize, denied and empty plain reads', async () => {
+  await mount();
+  await edit('before MARK after');
+  field().setSelectionRange(7, 11, 'backward');
+  const read = vi.spyOn(clipboardApi, 'readClipboardText').mockResolvedValueOnce('é'.repeat(262145))
+    .mockResolvedValueOnce(null).mockResolvedValueOnce('');
+  for (const flags of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+    expect(await pressPlain(flags)).toBe(true);
+  }
+  expect(read).not.toHaveBeenCalled();
+  const commands = vi.fn();
+  const prior = document.execCommand;
+  document.execCommand = commands;
+  try {
+    for (let i = 1; i <= 3; i++) {
+      expect(await pressPlain()).toBe(true);
+      expect(read).toHaveBeenCalledTimes(i);
+      expect(field().value).toBe('before MARK after');
+      expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([7, 11, 'backward']);
+    }
+    expect(commands).not.toHaveBeenCalled();
+  } finally {
+    document.execCommand = prior;
+  }
+  expect(card()).toBeNull();
+  expect(send()).toEqual([]);
+});
+
+it('respects an explicit global shortcut without removing the menu action', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { commandPalette: ['Mod+Shift+V'] } }));
+  await mount();
+  await edit('draft');
+  const read = vi.spyOn(clipboardApi, 'readClipboardText').mockResolvedValue('must not apply');
+  await key('F10', { shiftKey: true });
+  expect(plainItem().textContent).toBe('Paste as plain text');
+  expect(plainItem().disabled).toBe(false);
+  await act(async () => { plainItem().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+  await pressPlain();
+  expect(read).not.toHaveBeenCalled();
+  expect(field().value).toBe('draft');
 });
 
 it.each(['current', 'edit-undo', 'switch-chat'])(

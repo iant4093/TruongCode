@@ -326,6 +326,69 @@ async function reviewPair() {
   expect(setting(2)).toBeUndefined();
 }
 
+it('requires separate review for valid input limits and leaves a small total available through manual entry only', async () => {
+  const result = preview();
+  Object.assign(result.models[0], { contextWindow: 512, maxInput: 256 });
+  Object.assign(result.models[1], { contextWindow: 8192, maxInput: 511 });
+  Object.assign(result.models[2], { contextWindow: null, maxInput: 0xffff_ffff });
+  Object.assign(result.models[3], { contextWindow: 2048, maxInput: 5000 });
+  fill(field('context'), '4096');
+  discover.mockResolvedValueOnce(result);
+  await click('Find models');
+  expect(option(0).disabled).toBe(true);
+  expect(option(0).parentElement?.textContent).toContain('512 context');
+  expect(option(0).parentElement?.textContent).toContain('manually');
+  act(() => { for (let index = 0; index < 4; index++) option(index).click(); });
+  await click('Add selected');
+  expect(field('models').value).toBe('Proxy/1\nProxy/2\nProxy/3');
+  expect(setting(0).checked).toBe(false);
+  expect(setting(0).parentElement?.textContent).toContain('511 input');
+  expect(setting(1).parentElement?.textContent).toContain((4096).toLocaleString() + ' input');
+  expect(setting(2).parentElement?.textContent).toContain((2048).toLocaleString() + ' input');
+  await click('Use all 3');
+  fill(field('context'), '3072');
+  expect(setting(0).checked).toBe(false);
+  expect(setting(1).parentElement?.textContent).toContain((3072).toLocaleString() + ' default context');
+  fill(field('models'), field('models').value + '\nProxy/0');
+  expect(setting(3)).toBeUndefined();
+  act(() => setting(0).click());
+  act(() => setting(1).click());
+  await click('Continue to workspace');
+  expect(host.querySelector('.onboarding-summary-model')?.textContent).toContain('511 input');
+  const summary = host.querySelector('.gateway-summary')!.textContent!;
+  expect(summary).toContain((3072).toLocaleString() + ' input');
+  expect(summary).toContain((0xffff_ffff).toLocaleString() + ' reported');
+  expect(summary).not.toContain('Proxy/3');
+  expect(calls('complete_setup')).toEqual([]);
+  await click('Start');
+  expect(calls('complete_setup')[0].customProvider).toEqual({
+    id: 'my-gateway', baseUrl: url, apiKey: null, contextWindow: 3072,
+    modelIds: ['Proxy/1', 'Proxy/2', 'Proxy/3', 'Proxy/0'],
+    modelSettings: [
+      { id: 'Proxy/1', contextWindow: 8192, maxInput: 511, maxOutput: 1000, tools: true, vision: false, reasoning: false },
+      { id: 'Proxy/2', maxInput: 0xffff_ffff, maxOutput: 1000, tools: true, vision: false, reasoning: false },
+    ],
+  });
+});
+
+it('retires reviewed input limits after a changed endpoint even if the original URL is restored', async () => {
+  const result = preview('models', 1);
+  result.models[0].maxInput = 511;
+  discover.mockResolvedValueOnce(result);
+  await click('Find models');
+  act(() => option(0).click());
+  await click('Add selected');
+  act(() => setting(0).click());
+  fill(field('url'), 'https://other.test/v1');
+  fill(field('url'), url);
+  expect(setting(0)).toBeUndefined();
+  await click('Continue to workspace');
+  expect(host.textContent).not.toContain('511 input');
+  await click('Start');
+  expect(calls('complete_setup')[0].customProvider).not.toHaveProperty('modelSettings');
+  expect(lookups()).toHaveLength(1);
+});
+
 it('distinguishes a chat-only setup model from an older model with no tool information', async () => {
   const original = info.providers[0];
   const first = original.models[0];

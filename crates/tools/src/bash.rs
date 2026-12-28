@@ -851,6 +851,25 @@ pub(crate) fn is_provider_api_key(name: &str) -> bool {
     name.ends_with("_API_KEY") || (cfg!(windows) && name.to_ascii_uppercase().ends_with("_API_KEY"))
 }
 
+// portable-pty supplies a placeholder exit code when the OS reports a
+// signal. It is not a normal exit, even when the placeholder happens to
+// match a common status like 1. Leave numeric shell exits (including 143)
+// alone and keep any platform-specific signal description out of the transcript.
+fn foreground_output(
+    raw: capture::Output,
+    status: portable_pty::ExitStatus,
+    redactor: &Redactor,
+) -> Result<ToolOutput, ToolError> {
+    if status.signal().is_some() {
+        return Err(ToolError::Other(with_partial_output(
+            "Shell command terminated by a signal".to_owned(),
+            raw,
+            redactor,
+        )));
+    }
+    Ok(tool_output(raw, status.exit_code(), redactor))
+}
+
 /// Format the tool output: decoded command output plus one exit-code line.
 fn tool_output(raw: capture::Output, exit_code: u32, redactor: &Redactor) -> ToolOutput {
     let (mut content, truncated) = raw.render(redactor);
@@ -872,9 +891,16 @@ fn tool_output(raw: capture::Output, exit_code: u32, redactor: &Redactor) -> Too
 /// Build the timeout error message, including any partial output collected
 /// before the process tree was killed.
 fn timeout_message(timeout_ms: u64, raw: capture::Output, redactor: &Redactor) -> String {
+    with_partial_output(
+        format!("command timed out after {timeout_ms} ms"),
+        raw,
+        redactor,
+    )
+}
+
+fn with_partial_output(mut message: String, raw: capture::Output, redactor: &Redactor) -> String {
     let (partial, _) = raw.render(redactor);
     let trimmed = partial.trim_end();
-    let mut message = format!("command timed out after {timeout_ms} ms");
     if !trimmed.is_empty() {
         message.push_str("; partial output:\n");
         message.push_str(trimmed);

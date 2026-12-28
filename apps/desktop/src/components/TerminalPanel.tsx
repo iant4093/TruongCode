@@ -518,6 +518,7 @@ function TerminalPanelImpl({
   // selection, even if the next keydown arrives on the other split pane.
   const copyHeld = useRef<string | null>(null);
   const shiftEnterHeld = useRef<string | null>(null);
+  const killLineHeld = useRef(false);
   const rawF6 = useRef<{
     field: WeakRef<HTMLTextAreaElement>; owner: WeakRef<object>; launch: number; chord: string | null;
   } | null>(null);
@@ -1210,6 +1211,7 @@ function TerminalPanelImpl({
         if (event.type === 'keyup' || (event.type === 'keydown' && !event.repeat)) {
           if (code === copyHeld.current) copyHeld.current = null;
           if (code === shiftEnterHeld.current) shiftEnterHeld.current = null;
+          if (event.key === 'Backspace') killLineHeld.current = false;
           if (event.key === 'F6') rawF6.current = null;
         }
         if (event.type !== 'keydown') return true;
@@ -1221,7 +1223,8 @@ function TerminalPanelImpl({
         }
         if (event.getModifierState?.('AltGraph') || event.isComposing || event.keyCode === 229 ||
             /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return true;
-        if (event.repeat && shiftEnterHeld.current === code) {
+        if (event.repeat && (shiftEnterHeld.current === code ||
+            (killLineHeld.current && event.key === 'Backspace'))) {
           event.preventDefault();
           return false;
         }
@@ -1277,6 +1280,18 @@ function TerminalPanelImpl({
           if (!event.repeat) rawF6.current = {
             field: new WeakRef(field), owner: new WeakRef(ownerRef.current), launch: runtime.launch, chord,
           };
+        }
+        if (mac && event.key === 'Backspace' && event.metaKey && !event.shiftKey && !event.ctrlKey && !event.altKey) {
+          // Command+Delete clears the input line in a macOS terminal.
+          // Translate only the DEL emitted by this key in the same shell.
+          killLineHeld.current = true;
+          if (event.repeat || !running() || menuValueRef.current || searchRef.current.open ||
+              pendingPaste.current || pasteBlockedRef.current || !focusedTerminalInput(runtime, event.target) ||
+              !runtime.textInput?.armKillLine(event)) {
+            event.preventDefault();
+            return false;
+          }
+          return true;
         }
         if (event.key === 'Enter' && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
           // A held Shift+Enter must never turn into plain Enter after a

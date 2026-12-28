@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use rusqlite::{params, Connection};
 use uuid::Uuid;
 
-use crate::repository::{parse_uuid, SqliteRepository, StorageError};
+use crate::repository::{
+    matches_session_key, parse_uuid, session_key, SqliteRepository, StorageError,
+};
 
 pub(crate) fn ensure_table(db: &Connection) -> Result<(), StorageError> {
     if !db.is_readonly(rusqlite::MAIN_DB)? {
@@ -68,7 +70,12 @@ impl SqliteRepository {
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
-            choices.insert(parse_uuid("session_archives.session_id", &id)?, row.get(1)?);
+            let parsed = parse_uuid("session_archives.session_id", &id)?;
+            // This map spans projects. An alias in a different project must
+            // never override a preference on the exact local key.
+            if matches_session_key(parsed, &id) {
+                choices.insert(parsed, row.get(1)?);
+            }
         }
         Ok(choices)
     }
@@ -199,7 +206,7 @@ impl SqliteRepository {
             let title: String = row.get(1)?;
             if is_default_title(&title) {
                 let id: String = row.get(0)?;
-                candidates.push((parse_uuid("sessions.id", &id)?, title));
+                candidates.push((session_key("sessions.id", &id)?, title));
             }
         }
         Ok(candidates)

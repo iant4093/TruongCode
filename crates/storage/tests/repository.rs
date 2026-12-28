@@ -124,6 +124,186 @@ fn latest_run_continuation_rejects_a_noncanonical_winner_even_if_metadata_matche
 }
 
 #[test]
+fn inventories_never_normalize_a_stored_key_onto_another_conversation() {
+    let (_dir, path, repo) = open_temp_repository();
+    let db = Connection::open(path).unwrap();
+    let key = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let id = Uuid::parse_str(key).unwrap();
+    let primary = || repo.list_sessions_for_workspace("/local", None);
+    assert!(primary().unwrap().is_empty());
+    db.execute(
+        "INSERT INTO sessions(id,workspace_path,model_id,created_at,updated_at)
+         VALUES (?1,'/local','test',1,3)",
+        [key],
+    )
+    .unwrap();
+    let valid = repo.get_session(id).unwrap().unwrap();
+    let search = || repo.search_session_rows(Some("/local"), None, &false.into());
+    for other in [
+        key.to_ascii_uppercase(),
+        key.replace('-', ""),
+        format!("urn:uuid:{key}"),
+        Uuid::nil().to_string(),
+        "PRIVATE_CORRUPT_SESSION_KEY".into(),
+    ] {
+        db.execute(
+            "INSERT INTO sessions(id,workspace_path,model_id,created_at,updated_at)
+             VALUES (?1,'/local','test',1,2)",
+            [&other],
+        )
+        .unwrap();
+        for error in [
+            primary().unwrap_err(),
+            repo.list_sessions().unwrap_err(),
+            repo.recent_primary_chats(2).unwrap_err(),
+            search().unwrap_err(),
+            repo.workspace_empty_session_candidates("/local")
+                .unwrap_err(),
+        ] {
+            assert!(!error.to_string().contains(&other));
+            assert!(matches!(
+                error,
+                StorageError::InvalidData {
+                    column: "sessions.id",
+                    ..
+                }
+            ));
+        }
+        assert_eq!(repo.get_session(id).unwrap().unwrap(), valid);
+        assert_eq!(
+            repo.latest_run_continuation("/local").unwrap(),
+            RunContinuation::Found(valid.clone())
+        );
+        let window = repo.primary_chat_window(1, "/local", &[]).unwrap();
+        assert_eq!(window.recent, std::slice::from_ref(&valid));
+        let (older, cursor) = repo.older_primary_chats(&window.after.unwrap()).unwrap();
+        assert!(older.is_empty() && cursor.is_none());
+        db.execute("DELETE FROM sessions WHERE id=?1", [other])
+            .unwrap();
+    }
+    assert_eq!(primary().unwrap(), std::slice::from_ref(&valid));
+    assert_eq!(search().unwrap(), [(valid, None)]);
+}
+
+#[test]
+fn project_hash_limits_decoding_before_resolving_session_keys_and_ties() {
+    let (_dir, path, repo) = open_temp_repository();
+    let db = Connection::open(path).unwrap();
+    let spec = NewSession::new("/local", "test");
+    let first = repo.create_session(&spec).unwrap();
+    let second = repo.create_session(&spec).unwrap();
+    db.execute("UPDATE sessions SET updated_at=4", []).unwrap();
+    db.execute(
+        "INSERT INTO sessions(id,workspace_path,model_id,created_at,updated_at)
+         VALUES (?1,'/elsewhere','test',1,5)",
+        [first.id.simple().to_string()],
+    )
+    .unwrap();
+    let list = |path: &str| {
+        repo.list_sessions_for_project_hash(&opencode_storage::snapshots::workspace_hash(
+            std::path::Path::new(path),
+        ))
+    };
+    let rows = list("/local").unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [second.id, first.id]
+    );
+    assert_eq!(
+        rows,
+        repo.list_sessions_for_workspace("/local", None).unwrap()
+    );
+    assert!(list("/unknown").unwrap().is_empty());
+    assert!(list("/elsewhere").is_err());
+    assert!(repo.list_sessions().is_err());
+}
+
+#[test]
+fn archive_preferences_are_bound_to_exact_keys_in_either_insertion_order() {
+    let (_dir, path, repo) = open_temp_repository();
+    let db = Connection::open(path).unwrap();
+    assert!(repo.session_archives().unwrap().is_empty());
+    let chat = repo
+        .create_session(&NewSession::new("/local", "test"))
+        .unwrap();
+    let key = chat.id.to_string();
+    let alias = chat.id.simple().to_string();
+    db.execute(
+        "INSERT INTO sessions(id,workspace_path,model_id,created_at,updated_at)
+         VALUES (?1,'/other','test',1,2)",
+        [&alias],
+    )
+    .unwrap();
+    for archived in [true, false] {
+        for alias_first in [true, false] {
+            db.execute("DELETE FROM session_archives", []).unwrap();
+            for use_alias in [alias_first, !alias_first] {
+                let (id, flag) = if use_alias {
+                    (&alias, !archived)
+                } else {
+                    (&key, archived)
+                };
+                db.execute("INSERT INTO session_archives VALUES(?1,?2)", (id, flag))
+                    .unwrap();
+            }
+            assert_eq!(
+                repo.session_archives().unwrap(),
+                [(chat.id, archived)].into()
+            );
+            let expected = if archived {
+                RunContinuation::Archived
+            } else {
+                RunContinuation::Found(chat.clone())
+            };
+            assert_eq!(repo.latest_run_continuation("/local").unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn a_child_cannot_name_a_different_primary_by_normalizing_its_parent_key() {
+    let (_dir, path, repo) = open_temp_repository();
+    let primary = repo
+        .create_session(&NewSession::new("/local", "test"))
+        .unwrap();
+    let child = repo
+        .create_session(&NewSession::new("/local", "test").with_parent_id(primary.id))
+        .unwrap();
+    let db = Connection::open(path).unwrap();
+    let alias = primary.id.simple().to_string();
+    db.execute(
+        "INSERT INTO sessions(id,workspace_path,model_id,created_at,updated_at)
+         VALUES (?1,'/other','test',1,2)",
+        [&alias],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE sessions SET parent_id=?1 WHERE id=?2",
+        [&alias, &child.id.to_string()],
+    )
+    .unwrap();
+    assert_eq!(repo.get_session(primary.id).unwrap().unwrap(), primary);
+    assert_eq!(
+        repo.latest_run_continuation("/local").unwrap(),
+        RunContinuation::Found(primary)
+    );
+    for err in [
+        repo.list_sessions_for_workspace("/local", None)
+            .unwrap_err(),
+        repo.get_session(child.id).unwrap_err(),
+    ] {
+        assert!(!err.to_string().contains(&alias));
+        assert!(matches!(
+            err,
+            StorageError::InvalidData {
+                column: "sessions.parent_id",
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
 fn latest_run_continuation_rejects_damaged_archive_flags_at_lookup_review_and_apply() {
     let (_dir, path, repo) = open_temp_repository();
     let row = repo

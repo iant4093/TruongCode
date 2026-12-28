@@ -27,8 +27,9 @@
 //! | `@` | Fuzzy workspace-file completion at the current token |
 //!
 //! While a permission modal is open it exclusively owns the keyboard:
-//! `y` = allow once, `a` = allow always, `n` / `Esc` = deny; every other key is
-//! swallowed so nothing leaks into the composer.
+//! `y` = allow once, `a` = allow always, `n` / `Esc` = deny. When shown, the
+//! host handles `Ctrl+C` to stop the foreground turn without a decision.
+//! Other keys are swallowed so nothing leaks into the composer.
 //!
 //! While a T101 ask-user question form is open it exclusively owns the
 //! keyboard: `↑`/`↓` highlight a row (options plus the trailing **Other…**

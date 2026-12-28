@@ -538,11 +538,13 @@ describe('xterm key encoding and workbench focus', () => {
         },
       });
       area.addEventListener('keydown', event => {
-        if (this.keyHandler?.(event) === false || !['Enter', 'F6'].includes(event.key) ||
+        if (this.keyHandler?.(event) === false || !['Enter', 'F6', 'Backspace'].includes(event.key) ||
             event.isComposing || event.keyCode === 229) return;
         flushPreedit?.();
         event.preventDefault();
-        const key = event.key === 'F6'
+        const key = event.key === 'Backspace'
+          ? event.altKey ? '\x1b\x7f' : event.ctrlKey ? '\b' : '\x7f'
+          : event.key === 'F6'
           ? event.ctrlKey ? '\x1b[17;5~' : event.shiftKey ? '\x1b[17;2~' : '\x1b[17~'
           : event.altKey ? '\x1b\r' : '\r';
         notify?.({ key, domEvent: event });
@@ -669,6 +671,44 @@ describe('xterm key encoding and workbench focus', () => {
       ['term-1', '\r'], ['term-1', '\x1b\r'], ['term-1', '\x1b\r'],
       ['term-1', '\x1b\r'], ['term-1', '\r'], ['term-1', '\r'],
     ]);
+  });
+
+  it.each(['MacIntel', 'Win32'])('translates only a focused macOS Command+Delete in a running shell on %s', async platform => {
+    Object.defineProperty(window.navigator, 'platform', { value: platform, configurable: true });
+    render();
+    await flush();
+    const field = input();
+    const del = { key: 'Backspace', keyCode: 8, code: 'Backspace' };
+    const cmd = { ...del, metaKey: true };
+    dispatchKey(field, cmd);
+    if (platform === 'MacIntel') {
+      dispatchKey(field, { ...cmd, repeat: true });
+      dispatchKey(field, { ...del, repeat: true });
+      field.dispatchEvent(new KeyboardEvent('keyup', del));
+    }
+    dispatchKey(field, del);
+    dispatchKey(field, { ...del, altKey: true });
+    dispatchKey(field, { ...del, ctrlKey: true });
+    dispatchKey(field, { ...cmd, shiftKey: true });
+    dispatchKey(field, { ...cmd, isComposing: true });
+    expect(contractMock.writeTerminal.mock.calls.map(([, data]) => data)).toEqual([
+      platform === 'MacIntel' ? '\x15' : '\x7f', '\x7f', '\x1b\x7f', '\b', '\x7f',
+    ]);
+  });
+
+  it('refuses Command+Delete in covered or unfocused terminals and honors a reassigned chord', async () => {
+    Object.defineProperty(window.navigator, 'platform', { value: 'MacIntel', configurable: true });
+    render({ toggleChords: ['Mod+Backspace'] });
+    await flush();
+    const field = input();
+    const cmd = { key: 'Backspace', keyCode: 8, code: 'Backspace', metaKey: true };
+    expect(dispatchKey(field, cmd).defaultPrevented).toBe(false);
+    render();
+    field.blur();
+    expect(dispatchKey(field, cmd).defaultPrevented).toBe(true);
+    await openSearchViaButton();
+    expect(dispatchKey(field, cmd).defaultPrevented).toBe(true);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
   });
 
   it('preserves launch order and consumes held repeats after Shift is released', async () => {

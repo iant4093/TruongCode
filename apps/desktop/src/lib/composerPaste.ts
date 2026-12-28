@@ -1,4 +1,5 @@
 import { MAX_DRAFT_LENGTH } from './drafts';
+import { PASTE_HISTORY_UNITS } from './attachmentHistory';
 import { MAX_CONTEXT_BYTES } from './localContext';
 import {
   pasteAttachmentMarks, selectedAttachmentMarks, type SavedMarks,
@@ -46,6 +47,24 @@ export function composerClipboard(transfer: DataTransfer, nativeField = false) {
  * inline text. The in-memory file retains the exact clipboard data. */
 export function inlineText(text: string) {
   return text.replace(/\r\n?/g, '\n');
+}
+
+/** Paste as plain text must stay inline, exact and reversible. Ordinary
+ * Paste can instead offer a large selection as a separate reviewed file. */
+export function plainPasteError(value: string, range: Selection, text: string): string | null {
+  const limit = 512 * 1024;
+  if (text.length > limit || encoder.encode(text).length > limit) {
+    return 'Plain text is limited to 512 KiB. Use Paste to add a larger block as a file.';
+  }
+  const added = inlineText(text);
+  const length = value.length - (range.end - range.start) + added.length;
+  if (value.length + length > PASTE_HISTORY_UNITS) {
+    return 'This edit is too large to undo. Select more of the draft or paste a smaller block.';
+  }
+  if (length > MAX_CONTEXT_BYTES || encoder.encode(value.slice(0, range.start) + added + value.slice(range.end)).length > MAX_CONTEXT_BYTES) {
+    return 'The resulting draft would exceed 1 MiB. Select more of the draft or paste a smaller block.';
+  }
+  return null;
 }
 
 export function pasteAsContext(value: string, range: Selection, text: string): boolean {

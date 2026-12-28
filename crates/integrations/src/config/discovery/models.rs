@@ -219,10 +219,12 @@ fn project(id: &str, row: &Value, info: &Value, key: &str) -> DiscoveredModel {
     let reasoning = info["supports_reasoning"].as_bool().or_else(|| {
         parameter("reasoning").map(|flag| flag || parameter("reasoning_effort") == Some(true))
     });
+    let max_input = count(&info["max_input_tokens"]);
     DiscoveredModel {
         id: id.to_owned(),
         upstream,
-        context_window: count(&info["context_length"]).or_else(|| count(&info["max_input_tokens"])),
+        context_window: count(&info["context_length"]).or(max_input),
+        max_input,
         max_output: count(&info["max_output_tokens"])
             .or_else(|| count(&info["top_provider"]["max_completion_tokens"])),
         tools: info["supports_function_calling"]
@@ -263,6 +265,7 @@ fn combine(current: &mut DiscoveredModel, other: DiscoveredModel) {
         current.upstream = None;
     }
     current.context_window = least(current.context_window, other.context_window);
+    current.max_input = least(current.max_input, other.max_input);
     current.max_output = least(current.max_output, other.max_output);
     current.tools = common(current.tools, other.tools);
     current.vision = common(current.vision, other.vision);

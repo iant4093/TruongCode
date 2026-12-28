@@ -1260,6 +1260,8 @@ export interface SetupInfo {
 export interface CustomModelSettings {
   id: string;
   contextWindow?: number | null;
+  /** Exact reported prompt capacity. The effective limit also respects total context. */
+  maxInput?: number | null;
   maxOutput?: number | null;
   tools?: boolean | null;
   vision?: boolean | null;
@@ -1296,6 +1298,7 @@ export interface DiscoveredModel {
   id: string;
   upstream: string | null;
   contextWindow: number | null;
+  maxInput?: number | null;
   maxOutput: number | null;
   tools: boolean | null;
   vision: boolean | null;

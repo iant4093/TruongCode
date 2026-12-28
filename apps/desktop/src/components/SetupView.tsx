@@ -1019,9 +1019,8 @@ export function SetupView({
     const bundledIds = info.providers.filter((entry) => !entry.custom).map((entry) => entry.id);
     const validation = validateCustomProvider(customDraft, bundledIds);
     const normalizedId = validation.normalizedId;
-    const reviewRows = validation.errors.contextWindow ? [] : gatewayRows(
-      review, validation.modelIds, Number(customDraft.contextWindowText.trim() || '128000'),
-    );
+    const defaultContext = Number(customDraft.contextWindowText.trim() || '128000');
+    const reviewRows = validation.errors.contextWindow ? [] : gatewayRows(review, validation.modelIds, defaultContext);
     const existingCustom = info.providers.some(
       (entry) => entry.custom && entry.id === normalizedId,
     );
@@ -1237,7 +1236,7 @@ export function SetupView({
             </section>
 
             {review && reviewRows.length > 0 && (
-              <CustomModelReview review={review} rows={reviewRows}
+              <CustomModelReview review={review} rows={reviewRows} context={defaultContext}
                 onChoose={(selected) => setReview({ ...review, selected })} />
             )}
             </>}
@@ -1613,8 +1612,10 @@ export function SetupView({
       : workspaceProvider!.label;
   const firstReport = customInput?.modelSettings?.find((row) => row.id === customInput.modelIds[0]);
   const firstContext = firstReport?.contextWindow ?? customInput?.contextWindow ?? 128_000;
+  const firstInput = firstReport?.maxInput == null ? ''
+    : ' · ' + Math.min(firstReport.maxInput, firstContext).toLocaleString() + ' input';
   const summaryModelMeta = customActive
-    ? `${customInput?.modelIds[0] ?? ''} · ${firstContext.toLocaleString()} context · ${firstReport?.tools === false ? 'Chat only' : 'Custom'}`
+    ? `${customInput?.modelIds[0] ?? ''} · ${firstContext.toLocaleString()} context${firstInput} · ${firstReport?.tools === false ? 'Chat only' : 'Custom'}`
     : (() => {
         const found = workspaceProvider!.models.find((model) => model.id === modelId);
         if (found === null || found === undefined) return modelId;
@@ -1678,7 +1679,7 @@ export function SetupView({
           </span>
         </div>
         {customActive && review && customInput?.modelSettings && (
-          <CustomModelSummary source={review.source} rows={customInput.modelSettings} />
+          <CustomModelSummary source={review.source} rows={customInput.modelSettings} context={customInput.contextWindow ?? 128_000} />
         )}
       </div>
 

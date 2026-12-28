@@ -12,6 +12,52 @@ fn compact(term: &mut Pty) -> WorkbenchScreen {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_permission_stop_returns_interrupt_status_and_note_editor_keeps_ctrl_c() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("stop-small.jsonl");
+        fs::write(
+            &cassette,
+            approval_cassette("read", serde_json::json!({"path":"greeting.txt"})),
+        )
+        .unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let cmd = Pty::fixture_command(
+            root.path(),
+            server.base_url(),
+            &[mode],
+            Some("1"),
+            None,
+            None,
+            None,
+        );
+        let mut term = Pty::attach(cmd, false);
+        let mut view = compact(&mut term);
+        term.send(b"Review\r");
+        view.wait(&mut term, &["permission required", "Ctrl+C Stop", "R Note"]);
+        term.send(b"r");
+        view.wait(&mut term, &["Deny with note", "Esc Back"]);
+        term.send(b"\x03");
+        view.check(
+            &mut term,
+            &["permission required", "Ctrl+C Stop", "R Note"],
+            &["Deny with note"],
+        );
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\x03");
+        view.check(
+            &mut term,
+            &["Turn cancelled", "partial transcript kept"],
+            &["permission required", "All done"],
+        );
+        term.send(b"\x03\x03");
+        wait_for_export_exit(&mut term, 130);
+        assert_eq!(server.request_count(), 1);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compact_mono_permission_and_denial_use_ascii_but_keep_the_note_verbatim() {
     for mode in ["mini", "tui"] {
         let root = tempfile::tempdir().unwrap();
