@@ -1412,6 +1412,9 @@ pub struct ModelDto {
     pub provider: String,
     /// Context window size in tokens.
     pub context_window: u32,
+    /// Effective prompt ceiling for routes with an independent input limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input: Option<u32>,
     /// Maximum output tokens.
     pub max_output: u32,
     /// Whether extended thinking/reasoning is supported.
@@ -1438,6 +1441,7 @@ impl From<&ModelSpec> for ModelDto {
             id: model.id.clone(),
             provider: model.provider.clone(),
             context_window: model.context_window,
+            max_input: model.max_input.map(|_| model.input_window()),
             max_output: model.max_output,
             supports_thinking: model.supports_thinking,
             supports_caching: model.supports_caching,
@@ -1957,6 +1961,7 @@ mod tests {
             id: "cheap-model".to_owned(),
             provider: "anthropic".to_owned(),
             context_window: 100_000,
+            max_input: None,
             max_output: 8_192,
             supports_thinking: true,
             reasoning_efforts: None,
@@ -1991,6 +1996,16 @@ mod tests {
                 "output_cost_per_mtok": 1.0,
             })
         );
+        let mut capped = spec.clone();
+        for (input, expected) in [(90_000, 90_000), (150_000, 100_000)] {
+            capped.max_input = std::num::NonZeroU32::new(input);
+            let mut bounded = value.clone();
+            bounded["max_input"] = json!(expected);
+            assert_eq!(
+                serde_json::to_value(ModelDto::from(&capped)).unwrap(),
+                bounded
+            );
+        }
         // Non-reasoning models (OpenAI, and any non-meta non-thinking model)
         // expose only Default, so the composer hides the variant control.
         let mut plain = spec.clone();
@@ -2023,6 +2038,7 @@ mod tests {
             id: "claude-sonnet-4-5".to_owned(),
             provider: "anthropic".to_owned(),
             context_window: 200_000,
+            max_input: None,
             max_output: 16_384,
             supports_thinking: true,
             reasoning_efforts: None,

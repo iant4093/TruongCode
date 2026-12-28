@@ -21,10 +21,10 @@ use uuid::Uuid;
 
 use opencode_core::agent::{
     AgentError, AgentRunner, AgentRunnerConfig, AllowAllPermissionRequester, AutoCompaction,
-    CompactionBudget, ImageAttachment, InMemoryMessageStore, MessageStore, NoopFileTracker,
-    NoopSnapshotManager, SubagentConfig, TurnOutcome, DEFAULT_COMPACTION_THRESHOLD,
-    DEFAULT_MAX_STEPS_PER_TURN, DEFAULT_TITLE_TIMEOUT, MAX_TOOL_OUTPUT_BYTES,
-    MAX_TOOL_OUTPUT_LINES,
+    CompactionBudget, CompactionBuffer, ImageAttachment, InMemoryMessageStore, MessageStore,
+    NoopFileTracker, NoopSnapshotManager, SubagentConfig, TurnOutcome,
+    DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN, DEFAULT_TITLE_TIMEOUT,
+    MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
 use opencode_core::file_tracker::FileTracker;
@@ -666,6 +666,7 @@ fn default_model() -> ModelSpec {
         id: "test-model".to_owned(),
         provider: "mock".to_owned(),
         context_window: 200_000,
+        max_input: None,
         max_output: 4096,
         supports_thinking: false,
         reasoning_efforts: None,
@@ -1345,6 +1346,56 @@ async fn non_fast_cache_costs_require_a_direct_route_and_preserve_raw_buckets() 
 }
 
 #[tokio::test]
+async fn mini_cache_discount_matches_the_saved_step_only_on_the_verified_route() {
+    for (direct, expected) in [(true, 0.00339), (false, 0.01554)] {
+        let model = ModelSpec {
+            provider: "openai".into(),
+            id: "gpt-5.4-mini".into(),
+            input_cost_per_mtok: 0.75,
+            output_cost_per_mtok: 4.5,
+            ..default_model()
+        };
+        let usage = TokenUsage {
+            input_tokens: 20_000,
+            cache_read_tokens: 18_000,
+            cache_write_tokens: 0,
+            output_tokens: 120,
+        };
+        let mut h = harness(
+            Options::new(vec![Script::ok(vec![
+                text("ok"),
+                StreamChunk::Usage(usage),
+                done(),
+            ])])
+            .with_model(model),
+        );
+        h.provider.direct_pricing.store(direct, Ordering::SeqCst);
+        h.run("standard").await.unwrap();
+        let steps = step_finished(h.events());
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].usage, usage);
+        assert_cost(steps[0].cost_usd, expected);
+        let saved = h
+            .messages()
+            .into_iter()
+            .flat_map(|message| message.parts)
+            .filter_map(|part| match part {
+                MessagePart::StepMeta {
+                    input_tokens,
+                    cache_read_tokens,
+                    cost_usd,
+                    ..
+                } => Some((input_tokens, cache_read_tokens, cost_usd)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(saved.len(), 1);
+        assert_eq!((saved[0].0, saved[0].1), (20_000, 18_000));
+        assert_cost(saved[0].2, expected);
+    }
+}
+
+#[tokio::test]
 async fn cumulative_provider_charges_override_estimates_without_replacing_token_counts() {
     for (charges, expected) in [
         (vec![0.1, 0.25, f64::NAN, -0.2], 0.25),
@@ -1512,6 +1563,69 @@ fn compaction_caps_require_an_exact_direct_nonzero_price_and_default_threshold()
     config.model.context_window = 0;
     assert_eq!(budget(&config), None);
     assert!(h.requests().is_empty());
+}
+
+#[test]
+fn independent_input_window_precedes_threshold_buffer_and_direct_cost_limits() {
+    let h = harness(Options::new(Vec::new()));
+    let mut model = metered_haiku();
+    model.max_input = std::num::NonZeroU32::new(250_000);
+    let budget = |model: &ModelSpec, policy, threshold, buffer| {
+        CompactionBudget::for_model(model, h.provider.as_ref(), policy, threshold, buffer)
+            .map(|b| (b.window, b.trigger_tokens))
+    };
+    let price = |model: &ModelSpec| budget(model, AutoCompaction::Metered, 0.8, None);
+    assert_eq!(price(&model), Some((250_000, 200_000)));
+    h.provider.direct_pricing.store(true, Ordering::SeqCst);
+    assert_eq!(price(&model), Some((100_000, 80_000)));
+    assert_eq!(
+        budget(&model, AutoCompaction::FullContext, 0.8, None),
+        Some((250_000, 200_000))
+    );
+    assert_eq!(
+        budget(&model, AutoCompaction::Metered, 0.25, None),
+        Some((250_000, 62_500))
+    );
+    let buffer = Some(CompactionBuffer::Tokens(10_000));
+    assert_eq!(
+        budget(&model, AutoCompaction::Metered, 0.8, buffer),
+        Some((250_000, 240_000))
+    );
+    assert_eq!(budget(&model, AutoCompaction::Manual, 0.8, buffer), None);
+    model.max_input = std::num::NonZeroU32::new(50_000);
+    assert_eq!(price(&model), Some((50_000, 40_000)));
+    model.context_window = 0;
+    assert_eq!(price(&model), Some((50_000, 40_000)));
+    model.max_input = std::num::NonZeroU32::new(250_000);
+    assert_eq!(price(&model), Some((100_000, 80_000)));
+    assert!(h.requests().is_empty());
+}
+
+#[tokio::test]
+async fn independent_input_window_triggers_compaction_at_the_exact_boundary_with_full_replies() {
+    let model = ModelSpec {
+        context_window: 400_000,
+        max_input: std::num::NonZeroU32::new(272_000),
+        max_output: 128_000,
+        ..default_model()
+    };
+    for (output, count) in [(99, 1), (100, 2)] {
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![text("reply"), usage(217_500, output), done()]),
+                Script::ok(vec![text("summary"), done()]),
+            ])
+            .with_model(model.clone()),
+        );
+        h.run("start").await.unwrap();
+        let requests = h.requests();
+        assert_eq!(requests.len(), count);
+        assert_eq!(requests[0].max_tokens, 128_000);
+        if count == 2 {
+            assert!(requests[1].tools.is_empty());
+            assert_eq!(requests[1].max_tokens, 128_000);
+        }
+    }
 }
 
 fn metered_haiku() -> ModelSpec {

@@ -198,6 +198,61 @@ fn family_filtering_preserves_siblings_providers_and_unversioned_entries_before_
 }
 
 #[test]
+fn gpt_54_mini_is_a_distinct_openai_chat_choice_with_only_supported_variants() {
+    use crate::runtime::model_choice::{resolve, Variant};
+
+    let catalog = load_model_catalog(None).unwrap();
+    let page = in_catalog(json!({"provider":"OpenAI", "query":"5.4 mini"}), &catalog);
+    assert_eq!(page["total"], 1);
+    let row = &page["providers"][0]["models"][0];
+    assert_eq!(row["id"], "openai/gpt-5.4-mini");
+    assert_eq!(row["name"], "GPT-5.4 mini");
+    assert_eq!(row["max_output"], 128_000);
+    assert_eq!(row["context_window"], 400_000);
+    assert_eq!(row["max_input"], 272_000);
+    assert_eq!(row["cost"], json!({"input":0.75,"output":4.5}));
+    assert_eq!(row["variants"], json!(["low", "medium", "high", "xhigh"]));
+    assert!(matches!(resolve(&catalog, "openai/gpt-5.4-mini#default"),
+        Ok((id, Some(Variant(None)))) if id == "gpt-5.4-mini"));
+    for suffix in ["low", "medium", "high", "xhigh"] {
+        assert!(
+            matches!(resolve(&catalog, &format!("openai/gpt-5.4-mini#{suffix}")),
+            Ok((id, Some(Variant(Some(level))))) if id == "gpt-5.4-mini" && level.as_str() == suffix)
+        );
+    }
+    for suffix in ["minimal", "max", "persistent"] {
+        assert!(resolve(&catalog, &format!("gpt-5.4-mini#{suffix}")).is_err());
+    }
+    assert!(resolve(&catalog, "openrouter/gpt-5.4-mini").is_err());
+}
+
+#[test]
+fn ministral_is_pinned_and_has_no_inherited_mistral_efforts() {
+    use crate::runtime::model_choice::{resolve, Variant};
+    let catalog = load_model_catalog(None).unwrap();
+    let page = in_catalog(
+        json!({"provider":"mistral","query":"ministral 8B"}),
+        &catalog,
+    );
+    assert_eq!(page["total"], 1);
+    let row = &page["providers"][0]["models"][0];
+    assert_eq!(row["id"], "mistral/ministral-8b-2512");
+    assert_eq!(row["name"], "Ministral 3 8B");
+    assert_eq!(row["cost"], json!({"input":0.15,"output":0.15}));
+    assert_eq!(row["variants"], json!([]));
+    assert_eq!(row["input_media"]["pdf"], "parsed");
+    assert_eq!(row["context_window"], 262_144);
+    assert_eq!(row["max_output"], 262_144);
+    assert!(
+        matches!(resolve(&catalog, "mistral/ministral-8b-2512#default"),
+        Ok((id,Some(Variant(None)))) if id == "ministral-8b-2512")
+    );
+    assert!(resolve(&catalog, "ministral-8b-2512#high").is_err());
+    assert!(resolve(&catalog, "mistral/ministral-8b-latest").is_err());
+    assert!(resolve(&catalog, "openai/ministral-8b-2512").is_err());
+}
+
+#[test]
 fn gateway_variants_match_explicit_chat_selection_and_keep_default_separate() {
     use crate::runtime::model_choice::{resolve, Variant};
 

@@ -5,6 +5,7 @@ import type { WorkbenchState } from './workbench';
 import { validAccessWorkspace } from './workspaceAccess';
 import { setupWorkspaceKey } from './onboarding';
 import { validKeyPolicy } from './setupValidation';
+import { modelLimits, type ModelLimits } from './modelLimits';
 
 export type ProviderReport = { status: 'changed' | 'unavailable' } | {
   status: 'ready';
@@ -16,6 +17,7 @@ export type ProviderReport = { status: 'changed' | 'unavailable' } | {
   caching: boolean;
   fast: boolean;
   media: ReturnType<typeof mediaHints>;
+  limits?: ModelLimits;
 };
 
 type Route = Pick<WorkbenchState, 'workspacePath' | 'modelId' | 'models'>;
@@ -47,6 +49,7 @@ export function matchesSetupDeclaration(model: ModelDto, provider: SetupProvider
     (model.supports_tools == null || typeof model.supports_tools === 'boolean') &&
     Number.isSafeInteger(model.context_window) && model.context_window > 0 &&
     model.context_window === row.context_window &&
+    model.max_input === row.max_input && (model.max_input === undefined || !!modelLimits(model)) &&
     (model.supports_tools ?? null) === (row.supports_tools ?? null) &&
     matchesMedia(model.input_media, row.input_media);
 }
@@ -73,8 +76,10 @@ export function providerReport(board: Route, info: SetupInfo): ProviderReport {
   if (!matchesSetupDeclaration(model, provider, row)) return changed;
 
   const { images, pdf, recordings } = model.input_media ?? {};
+  const limits = modelLimits(model);
   return {
     status: 'ready', key, required: provider.key_required, custom: provider.custom,
+    ...(limits && { limits }),
     tools: model.supports_tools ?? null, thinking: model.supports_thinking,
     caching: model.supports_caching, fast: model.supports_fast === true,
     media: mediaHints({ images, pdf, recordings }),

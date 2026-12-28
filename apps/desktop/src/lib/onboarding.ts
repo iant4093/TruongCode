@@ -10,6 +10,7 @@ import type { CustomProviderInput, SetupInfo, SetupModel, SetupProvider } from '
 import { mediaSearchTerms } from './inputMedia';
 import { environmentHelp, environmentName, environmentOnly, missingEnvironment, validKeyPolicy } from './setupValidation';
 import { validAccessWorkspace } from './workspaceAccess';
+import { compactInput, modelLimits, validCapacity } from './modelLimits';
 
 /** The onboarding flow: provider browser → connect/model → workspace (or custom provider). */
 export type OnboardingStep = 'provider' | 'connect' | 'workspace' | 'custom';
@@ -227,7 +228,7 @@ export function connectHeading(provider: SetupProvider): string {
 
 /** Compact context-window label: `200k`, `1M`, `128k`. Empty when unknown. */
 export function formatContextWindow(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) {
+  if (!validCapacity(tokens)) {
     return '';
   }
   if (tokens >= 1_000_000) {
@@ -243,9 +244,11 @@ export function formatContextWindow(tokens: number): string {
 }
 
 /** One model dropdown option: `Claude Sonnet 4.5 · 200k context`. */
-export function modelOptionLabel(model: SetupModel): string {
+export function modelOptionLabel(model: SetupModel, label = model.label): string {
   const context = formatContextWindow(model.context_window);
-  return context.length > 0 ? `${model.label} · ${context} context` : model.label;
+  const limits = modelLimits(model);
+  return label + (context ? ' · ' + context + ' context' : '') +
+    (limits ? ' · ' + compactInput(limits.input) : '');
 }
 
 /** Dropdown options for a provider's models, in catalog order. */

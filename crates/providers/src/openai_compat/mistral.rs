@@ -23,7 +23,10 @@ pub(super) fn history_only(provider: &str, endpoint: &str, model: &str) -> bool 
         && endpoint == ENDPOINT
         && matches!(
             model,
-            "mistral-medium-2604" | "zai-glm-5-4" | "deepseek-v4-1-flash-1017"
+            "mistral-medium-2604"
+                | "ministral-8b-2512"
+                | "zai-glm-5-4"
+                | "deepseek-v4-1-flash-1017"
         )
 }
 
@@ -486,12 +489,13 @@ mod tests {
         }
     }
 
-    const BUNDLED: [&str; 9] = [
+    const BUNDLED: [&str; 10] = [
         MODEL,
         "mistral-5-flash",
         "mistral-5-nano",
         "mistral-medium-3-5",
         "mistral-small-2603",
+        "ministral-8b-2512",
         "mistral-medium-2604",
         "magistral-medium-latest",
         "zai-glm-5-4",
@@ -615,6 +619,10 @@ mod tests {
             ("other", ENDPOINT, MODEL),
             ("mistral", "https://relay.invalid/v1", MODEL),
             ("mistral", ENDPOINT, "unknown"),
+            ("proxy", ENDPOINT, "ministral-8b-2512"),
+            ("mistral", "https://relay.invalid/v1", "ministral-8b-2512"),
+            ("mistral", ENDPOINT, "ministral-8b-latest"),
+            ("mistral", ENDPOINT, "alias/ministral-8b-2512"),
         ] {
             req.model_id = model.into();
             let (_, _, body) = client(id, url, KEY).prepare(&req, false).unwrap();

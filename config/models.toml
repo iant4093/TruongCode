@@ -1,5 +1,8 @@
 # opencode-rs model catalog — base rates, limits and selectable capabilities.
 #
+# Optional `max_input` limits prompt tokens separately from the shared
+# `context_window` and the `max_output` reply allowance.
+#
 # `kind` selects the wire adapter:
 #   * "anthropic"      → Anthropic Messages API (T1.A1)
 #   * "openai_compat"  → Responses for an explicit /responses URL, Chat Completions otherwise
@@ -158,6 +161,7 @@ provider = "opencode"
 release = { name = "Big Pickle", released = "2025-10-17", family = "big-pickle" }
 edit_tools = "edit_write"
 context_window = 200000
+max_input = 160000
 max_output = 32000
 supports_thinking = false
 supports_caching = false
@@ -271,6 +275,7 @@ provider = "opencode"
 release = { name = "Hy4 flash Free", released = "2026-11-16", family = "hy-flash-free" }
 edit_tools = "edit_write"
 context_window = 1048576
+max_input = 983040
 max_output = 65536
 supports_thinking = false
 supports_caching = false
@@ -292,6 +297,7 @@ release = { name = "GPT-6.3 Astra", released = "2026-12-11", family = "gpt-astra
 edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
+max_input = 922000
 max_output = 128000
 supports_thinking = true
 supports_caching = false
@@ -307,6 +313,7 @@ release = { name = "GPT-6.2 Sol", released = "2026-11-17", family = "gpt-sol" }
 edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
+max_input = 922000
 max_output = 128000
 supports_thinking = true
 supports_caching = false
@@ -321,6 +328,7 @@ release = { name = "GPT-6.1 Terra", released = "2026-10-26", family = "gpt-terra
 edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
+max_input = 922000
 max_output = 128000
 supports_thinking = true
 supports_caching = false
@@ -335,6 +343,7 @@ release = { name = "GPT-6 Luna", released = "2026-09-22", family = "gpt-luna" }
 edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
+max_input = 922000
 max_output = 128000
 supports_thinking = true
 supports_caching = false
@@ -349,6 +358,7 @@ release = { name = "GPT-6 Sol", released = "2026-09-22", family = "gpt-sol" }
 edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
+max_input = 922000
 max_output = 128000
 supports_thinking = true
 supports_caching = false
@@ -363,12 +373,29 @@ release = { name = "GPT-5.6", released = "2026-07-09", family = "gpt-sol" }
 edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
+max_input = 922000
 max_output = 128000
 supports_thinking = true
 supports_caching = false
 input_cost_per_mtok = 5
 output_cost_per_mtok = 30
 reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
+
+[[models]]
+id = "gpt-5.4-mini"
+provider = "openai"
+release = { name = "GPT-5.4 mini", released = "2026-03-17", family = "gpt-mini" }
+edit_tools = "patch"
+input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
+# The 400,000-token window includes up to 272,000 input and 128,000 output tokens.
+context_window = 400000
+max_input = 272000
+max_output = 128000
+supports_thinking = true
+supports_caching = false
+input_cost_per_mtok = 0.75
+output_cost_per_mtok = 4.5
+reasoning_efforts = ["low", "medium", "high", "xhigh"]
 
 [[models]]
 id = "gpt-4.1"
@@ -561,6 +588,7 @@ release = { name = "GPT-6.3 Astra", released = "2026-12-11", family = "gpt-astra
 edit_tools = "patch"
 input_media = { pdf = "gateway" }
 context_window = 1050000
+max_input = 922000
 max_output = 128000
 supports_thinking = true
 supports_caching = false
@@ -1227,6 +1255,19 @@ output_cost_per_mtok = 0.6
 reasoning_efforts = ["high"]
 
 [[models]]
+id = "ministral-8b-2512"
+provider = "mistral"
+release = { name = "Ministral 3 8B", released = "2025-12-02", family = "ministral" }
+edit_tools = "edit_write"
+input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
+context_window = 262144
+max_output = 262144
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0.15
+output_cost_per_mtok = 0.15
+
+[[models]]
 id = "magistral-medium-latest"
 provider = "mistral"
 release = { name = "Magistral Medium (latest)", released = "2026-04-28", family = "magistral-medium" }
@@ -1533,6 +1574,7 @@ release = { name = "GPT-6.3 Astra (Fast)", released = "2026-12-11", family = "gp
 edit_tools = "patch"
 input_media = { pdf = "native" }
 context_window = 1050000
+max_input = 922000
 max_output = 128000
 supports_thinking = true
 supports_caching = false

@@ -851,3 +851,48 @@ fn environment_only_providers_round_trip_without_changing_existing_catalog_entri
     bad["env_only"] = json!("false");
     assert!(serde_json::from_value::<ProviderSpec>(bad).is_err());
 }
+
+#[test]
+fn independent_input_window_preserves_legacy_json_and_never_expands_context() {
+    use opencode_core::ModelSpec;
+    use serde_json::{from_value, json, to_value};
+    let legacy =
+        json!({"id":"example","provider":"mock","context_window":400000,"max_output":128000});
+    let spec: ModelSpec = from_value(legacy.clone()).unwrap();
+    assert_eq!(spec.input_window(), 400_000);
+    assert!(!to_value(&spec)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .contains_key("max_input"));
+    for (window, limit, effective) in [
+        (400_000, 272_000, 272_000),
+        (400_000, 390_000, 390_000),
+        (400_000, 500_000, 400_000),
+        (0, 4096, 4096),
+        (1, 1, 1),
+        (u32::MAX, u32::MAX, u32::MAX),
+    ] {
+        let mut row = legacy.clone();
+        row["context_window"] = json!(window);
+        row["max_input"] = json!(limit);
+        let spec: ModelSpec = from_value(row).unwrap();
+        assert_eq!(spec.input_window(), effective);
+        assert_eq!(spec.context_window, window);
+        assert_eq!(spec.max_output, 128_000);
+        let saved = to_value(&spec).unwrap();
+        assert_eq!(saved["max_input"], limit);
+        assert_eq!(from_value::<ModelSpec>(saved).unwrap(), spec);
+    }
+    for bad in [
+        json!(-1),
+        json!(0),
+        json!(4294967296_u64),
+        json!("123"),
+        json!(false),
+    ] {
+        let mut row = legacy.clone();
+        row["max_input"] = bad;
+        assert!(from_value::<ModelSpec>(row).is_err());
+    }
+}

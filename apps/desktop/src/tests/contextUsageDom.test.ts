@@ -134,6 +134,22 @@ const inspect = async () => {
   await click(named('Step history'));
 };
 
+it('keeps step usage on the shared context and the host working window separate from the prompt cap', async () => {
+  const bounded = { ...route, context_window: 400_000, max_input: 272_000, max_output: 128_000 };
+  await mount({
+    models: [bounded],
+    context_policy: { model_id: route.id, working_window: 260_000, trigger_tokens: 208_000 },
+  });
+  await click(button());
+  expect(dialog()?.querySelector('progress')?.max).toBe(400_000);
+  expect(dialog()?.textContent).toContain('135 of 400,000 tokens');
+  expect(dialog()?.textContent).toContain('Input limit 272,000 tokens · Output limit 128,000 tokens');
+  expect(dialog()?.textContent).toContain('Automatic compaction starts at 208,000 tokens in a 260,000-token working window');
+  await click(named('Step history'));
+  expect(dialog()?.textContent).toContain('Catalog context limit400,000Input limit272,000Output limit128,000');
+  expect(dialog()?.textContent).toContain('Reported input100');
+});
+
 it('labels unpriced steps in the meter, chart and overview without presenting a zero-dollar estimate', async () => {
   await mount({ messages: [userMessage('prompt', 'Inspect'), assistantMessage('first', [stepMetaPart({ cost_usd: 0 })])] });
   expect(button().textContent).toContain('Unpriced');

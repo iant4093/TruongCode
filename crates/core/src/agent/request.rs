@@ -55,7 +55,7 @@ pub(crate) fn build_completion_request(
             config.system_prompt.clone()
         },
         messages,
-        tools: compact::definitions(tool_definitions, config.model.context_window),
+        tools: compact::definitions(tool_definitions, config.model.input_window()),
         max_tokens: config.model.max_output,
         temperature: effective_temperature(&config.model, config.temperature),
         reasoning_effort: config.reasoning_effort,
@@ -236,6 +236,7 @@ mod tests {
             id: "test-model".to_owned(),
             provider: "mock".to_owned(),
             context_window: 100_000,
+            max_input: None,
             max_output: 4096,
             supports_thinking,
             reasoning_efforts: None,
@@ -345,6 +346,40 @@ mod tests {
         let expected =
             (5000.0 * 0.5 + f64::from(u32::MAX) * 0.05 + 20000.0 * 0.625 + 1000.0 * 2.5) / 1e6;
         assert!((tier_cost_usd(&model, &usage, Standard) - expected).abs() < 1e-10);
+    }
+
+    #[test]
+    fn mini_cache_discount_requires_an_exact_direct_id_and_valid_breakdown() {
+        let mut model = model(false, true);
+        model.provider = "openai".into();
+        model.id = "gpt-5.4-mini".into();
+        model.input_cost_per_mtok = 0.75;
+        model.output_cost_per_mtok = 4.5;
+        let mut usage = TokenUsage {
+            input_tokens: 20_000,
+            cache_read_tokens: 18_000,
+            cache_write_tokens: 1_000,
+            output_tokens: 120,
+        };
+        for tier in [crate::ServiceTier::Standard, crate::ServiceTier::Fast] {
+            assert!((tier_cost_usd(&model, &usage, tier) - 0.00339).abs() < 1e-12);
+        }
+        let standard = crate::ServiceTier::Standard;
+        let unchanged = compute_cost_usd(&model, &usage);
+        usage.cache_write_tokens = 2_001;
+        assert_eq!(tier_cost_usd(&model, &usage, standard), unchanged);
+        usage.cache_write_tokens = 0;
+        usage.cache_read_tokens = u32::MAX;
+        assert_eq!(tier_cost_usd(&model, &usage, standard), unchanged);
+        usage.cache_read_tokens = 18_000;
+        for (provider, id) in [
+            ("openrouter", "gpt-5.4-mini"),
+            ("openai", "gpt-5.4-mini-custom"),
+        ] {
+            model.id = id.into();
+            model.provider = provider.into();
+            assert_eq!(tier_cost_usd(&model, &usage, standard), unchanged);
+        }
     }
 
     #[test]

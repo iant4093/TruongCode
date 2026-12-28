@@ -216,6 +216,9 @@ pub const CLI_VERSION: &str = match option_env!("TRUONGCODE_CLI_VERSION") {
 )]
 pub struct Cli {
     /// Build and review this command interactively before running it.
+    ///
+    /// A terminal is required. Redirecting input cancels an empty debug
+    /// or doctor form. The wizard never reads answers from a pipe.
     #[arg(long, global = true)]
     pub wizard: bool,
     /// File-only diagnostics for this invocation. Use none to disable.
@@ -3821,7 +3824,7 @@ struct ModelsJson<'a> {
 
 /// One catalog model in `models --json`; the model fields are flattened so
 /// each entry has the same keys as the catalog (`id`, `provider`,
-/// `context_window`, `max_output`, `supports_thinking`, `supports_caching`,
+/// `context_window`, optional `max_input`, `max_output`, `supports_thinking`, `supports_caching`,
 /// `input_cost_per_mtok`, `output_cost_per_mtok`) plus `is_default`.
 #[derive(Debug, Serialize)]
 struct ModelJson<'a> {
@@ -3850,7 +3853,12 @@ fn write_models_table(
         .models
         .iter()
         .any(|model| model.supports_tools.is_some());
-    let mut headers = vec!["DEFAULT", "MODEL", "PROVIDER", "CONTEXT", "OUTPUT"];
+    let show_input = catalog.models.iter().any(|model| model.max_input.is_some());
+    let mut headers = vec!["DEFAULT", "MODEL", "PROVIDER", "CONTEXT"];
+    if show_input {
+        headers.push("PROMPT");
+    }
+    headers.push("OUTPUT");
     if show_tools {
         headers.push("TOOLS");
     }
@@ -3879,8 +3887,15 @@ fn write_models_table(
                 },
                 model.provider.clone(),
                 model.context_window.to_string(),
-                model.max_output.to_string(),
             ];
+            if show_input {
+                row.push(if model.max_input.is_some() {
+                    model.input_window().to_string()
+                } else {
+                    "-".to_owned()
+                });
+            }
+            row.push(model.max_output.to_string());
             if show_tools {
                 row.push(model.supports_tools.map_or("default", yes_no).to_owned());
             }

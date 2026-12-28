@@ -68,7 +68,7 @@ pub enum AutoCompaction {
     /// Use a smaller window for known, metered direct routes when appropriate.
     #[default]
     Metered,
-    /// Measure the configured threshold against the full model window.
+    /// Measure the configured threshold against the full model input window.
     FullContext,
     /// Only summarize on explicit request, including after a context error.
     Manual,
@@ -129,7 +129,7 @@ impl CompactionBudget {
             return if policy == AutoCompaction::Manual {
                 None
             } else {
-                buffer.budget(model.context_window)
+                buffer.budget(model.input_window())
             };
         }
         let window = match policy {
@@ -140,7 +140,7 @@ impl CompactionBudget {
             {
                 super::pricing::metered_window(model)
             }
-            _ => model.context_window,
+            _ => model.input_window(),
         };
         CompactionBudget::new(window, threshold)
     }
@@ -511,7 +511,7 @@ impl AgentRunner {
                 Some(budget) => budget.window,
                 None => return CompactionAttempt::NothingToCompact,
             },
-            _ => config.model.context_window,
+            _ => config.model.input_window(),
         };
         let prefix = summary_prefix(view, trigger, window, self.compaction.keep_tokens);
         let Some(cutoff) = prefix.last().map(|message| message.id) else {

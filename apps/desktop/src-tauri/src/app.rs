@@ -7008,7 +7008,7 @@ impl AppRuntime {
                 state
                     .runner
                     .as_ref()
-                    .map(|runner| runner.config().model.context_window)
+                    .map(|runner| runner.config().model.input_window())
                     .filter(|n| *n != 0)
             });
             summary.trigger_tokens = policy.trigger_tokens;

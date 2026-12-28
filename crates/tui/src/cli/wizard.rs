@@ -28,7 +28,18 @@ pub fn parse() -> Result<Option<Cli>, &'static str> {
         });
         return Ok(Some(cli));
     }
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+    let has_input = io::stdin().is_terminal();
+    if !has_input || !io::stderr().is_terminal() {
+        // An unopened diagnostic menu has no pending action. Treat a
+        // redirected stream as cancellation without taking even a byte.
+        // Explicit arguments, output formats and actions still fail closed.
+        if !has_input && bare_diagnostic(&args[1..]) {
+            let _ = writeln!(
+                io::stderr(),
+                "Wizard cancelled. Open a terminal to review this command."
+            );
+            return Ok(None);
+        }
         return Err("--wizard needs interactive stdin and stderr. No command was run.");
     }
     let mut root = Cli::command();
@@ -46,6 +57,16 @@ pub fn parse() -> Result<Option<Cli>, &'static str> {
         let _ = writeln!(io::stderr(), "Wizard cancelled.");
     }
     Ok(result)
+}
+
+fn bare_diagnostic(path: &[OsString]) -> bool {
+    match path {
+        [name] => name == "debug" || name == "doctor",
+        [group, name] if group == "debug" => {
+            matches!(name.to_str(), Some("paths" | "agents" | "config"))
+        }
+        _ => false,
+    }
 }
 
 // Only this specific OpenCode startup error has a wire representation.

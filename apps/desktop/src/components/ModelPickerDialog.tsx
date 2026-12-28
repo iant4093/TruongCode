@@ -21,6 +21,7 @@ import { providerLabel } from '../lib/view';
 import { ModelSetup, useModelCheck } from './ModelSetup';
 import { keyHint, type CheckedModel, type ModelSetupOwner, type PickerSearch } from '../lib/modelSetup';
 import { ModelDetails } from './ModelDetails';
+import { compactInput, inputHint } from '../lib/modelLimits';
 import { useModelPickerRows } from './ModelPickerRows';
 import { MODEL_WINDOW_THRESHOLD } from '../lib/modelWindow';
 import { mediaConflict, mediaLabel, type StagedMedia } from '../lib/inputMedia';
@@ -980,7 +981,8 @@ export function ModelPickerDialog({
                               aria-label={row.name + ' — ' + providerLabel(row.provider)}
                               aria-description={[
                                 row.name !== row.id && row.id, row.current && 'Current model', row.favourite && 'Favourite',
-                                row.free && 'Free', row.contextLabel && row.contextLabel + ' context', description, hint,
+                                row.free && 'Free', row.contextLabel && row.contextLabel + ' context',
+                                row.inputLimit && inputHint(row.inputLimit), description, hint,
                                 active && favouriteKey + (row.favourite ? ' to remove from favourites' : ' to add to favourites'),
                               ].filter(Boolean).join(' · ') || undefined}
                               className={`model-picker-row${active ? ' is-active' : ''}${
@@ -1008,8 +1010,11 @@ export function ModelPickerDialog({
                                     Free
                                   </span>
                                 )}
-                                {row.contextLabel.length > 0 && (
-                                  <span className="model-picker-context">{row.contextLabel} context</span>
+                                {(row.contextLabel.length > 0 || row.inputLimit) && (
+                                  <span className="model-picker-context">
+                                    {row.contextLabel && row.contextLabel + ' context'}
+                                    {row.inputLimit && <span title={inputHint(row.inputLimit)}>{compactInput(row.inputLimit)}</span>}
+                                  </span>
                                 )}
                                 {row.current && (
                                   <span className="model-picker-current" data-current="true">

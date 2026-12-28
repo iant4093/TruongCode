@@ -3225,6 +3225,102 @@ mod gateway_dispatch {
         );
     }
 
+    #[tokio::test]
+    async fn gpt_54_mini_replays_image_and_pdf_through_a_responses_tool_turn() {
+        use opencode_core::agent::{DocumentAttachment, ImageAttachment, UserAttachment};
+
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAA",
+            "C0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+        );
+        const PDF: &str = "JVBERi0xLjQKJSVFT0YK";
+        let turn = |output: Value| {
+            responses_turn(vec![json!({
+                "type":"response.completed","response":{"status":"completed","output":output},
+            })])
+        };
+        let server = MockServer::start(vec![
+            turn(json!([
+                {"type":"function_call","id":"fc_a","call_id":"call_1","name":"record","arguments":"{\"n\":7}","status":"completed"}
+            ])),
+            turn(json!([
+                {"type":"message","id":"msg_final","role":"assistant","content":[{"type":"output_text","text":"Done."}]}
+            ])),
+        ]).await;
+        let adapter =
+            provider(&format!("{}/v1/responses", server.base_url)).with_provider_id("openai");
+        let model: ModelSpec = serde_json::from_value(json!({
+            "id":"gpt-5.4-mini","provider":"openai","context_window":400_000,"max_output":128_000,
+            "supports_thinking":true
+        }))
+        .unwrap();
+        let record = Arc::new(Record::default());
+        let runner = AgentRunner::new(
+            AgentRunnerConfig::new(
+                Uuid::from_u128(54),
+                Arc::new(adapter),
+                model,
+                "Test",
+                Arc::new(InMemoryMessageStore::new()),
+            )
+            .with_tools(vec![record.clone()])
+            .with_max_steps_per_turn(2)
+            .with_temperature(Some(0.35))
+            .with_reasoning_effort(Some(ReasoningEffort::XHigh)),
+        );
+        runner
+            .run_turn_with_attachments(
+                "Observe once",
+                vec![
+                    UserAttachment::Image(ImageAttachment {
+                        media_type: "image/png".into(),
+                        data: PNG.into(),
+                        name: None,
+                    }),
+                    UserAttachment::Document(DocumentAttachment {
+                        media_type: "application/pdf".into(),
+                        data: PDF.into(),
+                        name: Some("page.pdf".into()),
+                    }),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(*record.0.lock().unwrap(), vec![json!({"n":7})]);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request.path, "/v1/responses");
+            assert_eq!(request.method, "POST");
+            let body = &request.body;
+            assert_eq!(body["model"], "gpt-5.4-mini");
+            assert_eq!(body["store"], false);
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["max_output_tokens"], 128_000);
+            assert_eq!(body["reasoning"]["effort"], "xhigh");
+            assert_eq!(body["tools"][0]["name"], "record");
+            assert_eq!(body["tools"][0]["type"], "function");
+            assert_eq!(body["tools"][0]["strict"], false);
+            for key in ["temperature", "service_tier", "max_tokens", "messages"] {
+                assert!(body.get(key).is_none(), "{key}");
+            }
+            assert_eq!(
+                body["input"][0]["content"],
+                json!([
+                    {"type":"input_text","text":"Observe once"},
+                    {"type":"input_image","image_url":format!("data:image/png;base64,{PNG}")},
+                    {"type":"input_file","filename":"page.pdf","file_data":format!("data:application/pdf;base64,{PDF}")}
+                ])
+            );
+        }
+        assert!(requests[1].body["input"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({
+                "type":"function_call_output","call_id":"call_1","output":"observed"
+            })));
+    }
+
     fn replay_runner(
         session: Uuid,
         adapter: Arc<OpenAiCompatProvider>,

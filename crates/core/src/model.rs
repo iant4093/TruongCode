@@ -7,7 +7,7 @@ use crate::provider::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
 };
 
 /// Provider implementation kind for a `[[providers]]` catalog entry.
@@ -231,7 +231,12 @@ pub struct ModelSpec {
     pub release: Option<ModelRelease>,
     /// Matches [`ProviderSpec::id`].
     pub provider: String,
+    /// Shared context available to both the prompt and the completion.
     pub context_window: u32,
+    /// An independently published prompt limit. Absence leaves the
+    /// shared context window as the only known bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input: Option<NonZeroU32>,
     pub max_output: u32,
     #[serde(default)]
     pub supports_thinking: bool,
@@ -271,6 +276,17 @@ pub struct ModelCatalog {
 }
 
 impl ModelSpec {
+    /// Largest known prompt window, before compaction headroom. Providers
+    /// need not reserve their entire output allowance on every request.
+    /// Zero denotes an unknown window, as for legacy catalogs.
+    pub fn input_window(&self) -> u32 {
+        match (self.context_window, self.max_input) {
+            (context, None) => context,
+            (0, Some(input)) => input.get(),
+            (context, Some(input)) => context.min(input.get()),
+        }
+    }
+
     /// Explain a retired catalog entry before attempting a paid request.
     pub fn retirement_notice(&self) -> Option<String> {
         self.retired_replacement.as_ref().map(|replacement| {

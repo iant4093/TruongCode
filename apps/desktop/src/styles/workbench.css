@@ -2227,6 +2227,28 @@ html[data-resolved-scheme='light'] .md-body th {
   overflow-wrap: anywhere;
 }
 
+/* Use inline boxes so selecting through adjacent lines preserves the
+   original newlines. Leave at least two thirds for code on narrow panes.
+   The negative indent is relative to the remaining content width. */
+.md-code[data-code-wrapped] .md-code-indent {
+  display: inline-block;
+  vertical-align: bottom;
+  box-sizing: border-box;
+  width: 100%;
+  padding-inline-start: min(33.33333%, var(--code-indent));
+  text-indent: max(-50%, calc(-1 * var(--code-indent)));
+}
+
+.md-code[data-code-wrapped] .md-code-lead {
+  display: inline-block;
+  vertical-align: bottom;
+  text-indent: 0;
+  tab-size: 8;
+  white-space: pre;
+  max-width: 50%;
+  overflow: clip;
+}
+
 /* ------------------------------------------------------------- tool rows -- */
 /* Collapsed, OpenCode-like tool summary: one quiet line per tool run
    (`Used 4 tools · Read ×2, Edit, Bash` / `Using Bash…`), with a chevron that
@@ -16580,6 +16602,11 @@ html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.model-picker-context > span {
+  display: block;
+  text-align: end;
 }
 
 .model-picker-current {

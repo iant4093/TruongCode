@@ -1,6 +1,7 @@
 import type { ModelDto, TokenUsage } from '../contract';
 import type { EstimatedInput } from './contextEstimate';
 import type { TurnView } from './ledger';
+import { modelLimits, type ModelLimits } from './modelLimits';
 
 // Retain only numeric telemetry and bounded identities. A model response,
 // tool payload or summary must never be duplicated into the history.
@@ -12,6 +13,7 @@ export type ContextReading = {
   message: string | null;
   model: string | null;
   limit: number | null;
+  limits?: ModelLimits;
   used: number;
   input: number;
   output: number;
@@ -40,9 +42,11 @@ export function contextReading(
     return { kind: 'unreported', ...(cost !== undefined && { cost: amount }) };
   }
   const limit = model?.context_window;
+  const limits = modelLimits(model);
   return {
     kind: 'step', used, input, output, read, written,
     limit: limit && Number.isSafeInteger(limit) && limit > 0 ? limit : null,
+    ...(limits && { limits }),
     message: typeof message === 'string' && /^[A-Za-z0-9._:-]{1,96}$/u.test(message) ? message : null,
     model: model && /^[A-Za-z0-9._:+@/-]{1,160}$/u.test(model.id) ? model.id : null,
     cache: input === 0 || model?.cache_in_input === false ? 'separate'

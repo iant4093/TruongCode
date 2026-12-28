@@ -81,6 +81,7 @@ import {
   keyStatusFor,
   keySummaryFor,
   modelCountLabel,
+  modelOptionLabel,
   providerBrowser,
   providerById,
   resolveSetupDestination,
@@ -99,6 +100,7 @@ import {
   type OnboardingStep,
   type ProviderChoice,
 } from '../lib/onboarding';
+import { compactInput, inputHint, modelLimits } from '../lib/modelLimits';
 import { describeError } from '../lib/format';
 import { openExternalUrl } from '../lib/tauri';
 import { Spinner } from './ui';
@@ -273,6 +275,7 @@ function ModelOption({
   onSelect: () => void;
 }) {
   const context = formatContextWindow(model.context_window);
+  const limits = modelLimits(model);
   const media = mediaLabel(model.input_media);
   return (
     <button
@@ -281,6 +284,7 @@ function ModelOption({
       id={optionId}
       tabIndex={-1}
       title={model.id === model.label ? model.id : model.label + ' (' + model.id + ')'}
+      aria-description={limits && inputHint(limits.input)}
       aria-selected={selected}
       className={`onboarding-model-option${selected ? ' is-selected' : ''}${active ? ' is-active' : ''}`}
       onClick={onSelect}
@@ -304,6 +308,9 @@ function ModelOption({
         )}
         {model.reasoning && <span className="badge onboarding-reasoning-badge">Reasoning</span>}
         {context.length > 0 && <span className="badge onboarding-context-badge">{context} context</span>}
+        {limits && <span className="badge onboarding-context-badge" title={inputHint(limits.input)}>
+          {compactInput(limits.input)}
+        </span>}
       </span>
     </button>
   );
@@ -1611,11 +1618,10 @@ export function SetupView({
     : (() => {
         const found = workspaceProvider!.models.find((model) => model.id === modelId);
         if (found === null || found === undefined) return modelId;
-        const context = formatContextWindow(found.context_window);
         const label = found.label.normalize();
         const duplicate = workspaceProvider!.models.some((model) => model !== found && model.label.normalize() === label);
         const name = duplicate ? `${found.label} (${found.id})` : found.label;
-        return `${name}${context ? ` · ${context} context` : ''}${found.reasoning ? ' · Reasoning' : ''}`;
+        return modelOptionLabel(found, name) + (found.reasoning ? ' · Reasoning' : '');
       })();
   const summaryKey = customActive
     ? customInput?.apiKey

@@ -324,6 +324,9 @@ fn chat(item: &Entry<'_>, catalog: &ModelCatalog) -> Value {
         "input_media":model.input_media,
         "cost":{"input":price(model.input_cost_per_mtok),"output":price(model.output_cost_per_mtok)}
     });
+    if model.max_input.is_some() {
+        row["max_input"] = json!(model.input_window());
+    }
     if let Some(release) = item.release {
         row["released"] = json!(release.released);
         if let Some(family) = &release.family {

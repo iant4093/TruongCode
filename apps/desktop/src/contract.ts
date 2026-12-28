@@ -795,6 +795,8 @@ export interface ModelDto {
   id: string;
   provider: string;
   context_window: number;
+  /** Optional catalog cap for the prompt alone. Context includes the reply. */
+  max_input?: number;
   max_output: number;
   supports_thinking: boolean;
   supports_caching: boolean;
@@ -1208,6 +1210,8 @@ export interface SetupModel {
   id: string;
   label: string;
   context_window: number;
+  /** Absent when the route has no separate catalog input limit. */
+  max_input?: number;
   /** True when the model exposes reasoning variants (badge in the picker). */
   reasoning: boolean;
   /** True for zero-cost free models (Free badge in onboarding; T16). */

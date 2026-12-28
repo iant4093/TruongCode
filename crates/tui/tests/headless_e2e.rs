@@ -93,6 +93,7 @@ fn shipped_model() -> ModelSpec {
         id: MODEL_ID.to_owned(),
         provider: "anthropic".to_owned(),
         context_window: 200_000,
+        max_input: None,
         max_output: 16_384,
         supports_thinking: true,
         reasoning_efforts: None,

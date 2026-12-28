@@ -80,6 +80,20 @@ it.each(['missing', 'stored'] as const)('keeps a %s environment-only route out o
   expect(saves()).toEqual([]);
 });
 
+it('keeps the declared prompt ceiling on the selected setup route without inventing a reply limit', async () => {
+  Object.assign(provider.models[1], { context_window: 400_000, max_input: 272_000 });
+  await connect();
+  const option = host.querySelector<HTMLElement>('[data-model="local-δ"]')!;
+  expect(option.getAttribute('aria-description')).toBe('Input limit 272,000 tokens');
+  expect(option.textContent).toContain('400k context');
+  expect(option.textContent).toContain('272k input');
+  expect(host.querySelector('[data-model="remote-δ"]')?.textContent).not.toContain('input');
+  click('[data-model="local-δ"]');
+  act(() => next().click());
+  expect(summary()).toBe('Delta (local-δ) · 400k context · 272k input');
+  expect(saves()).toEqual([]);
+});
+
 it('resolves an environment key after restarting without submitting credentials', async () => {
   Object.assign(provider, { env_only: true, key_source: 'missing' });
   await connect('/first');

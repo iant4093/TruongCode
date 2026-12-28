@@ -19,7 +19,7 @@ pub(super) fn primary_base(
 ) -> String {
     // A zero limit means unknown. Preserve exact overrides, even when
     // they share the bundled prompt's first line.
-    let small = matches!(model.context_window, 1..=12_288);
+    let small = matches!(model.input_window(), 1..=12_288);
     let base = if small && prompt.source == SystemPromptSource::Bundled {
         SMALL
     } else {
@@ -70,6 +70,17 @@ mod tests {
                 assert!(text.len() < 1900);
             }
         }
+    }
+
+    #[test]
+    fn independent_input_window_selects_compact_first_party_help() {
+        let prompt = bundled_system_prompt();
+        let mut selected = model(200_000);
+        selected.max_input = std::num::NonZeroU32::new(4096);
+        assert_eq!(
+            primary_base(&prompt, &selected, false, None),
+            primary_base(&prompt, &model(4096), false, None)
+        );
     }
 
     #[test]

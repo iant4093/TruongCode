@@ -1701,6 +1701,36 @@ async fn models_lists_catalog_and_marks_configured_default() {
     let bundled = run_child(command, "models (bundled catalog)", None).await;
     assert_exit(&bundled, 0, "models with the bundled catalog");
     let bundled_out = stdout_of(&bundled);
+    assert!(!out.split_whitespace().any(|field| field == "PROMPT"));
+    let bundled_header = bundled_out
+        .lines()
+        .find(|line| line.contains("DEFAULT"))
+        .expect("bundled model headers");
+    assert_eq!(
+        bundled_header.split_whitespace().collect::<Vec<_>>(),
+        [
+            "DEFAULT", "MODEL", "PROVIDER", "CONTEXT", "PROMPT", "OUTPUT", "THINKING", "CACHING",
+            "INPUT", "$/MTOK", "OUTPUT", "$/MTOK"
+        ]
+    );
+    let mini_line = bundled_out
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some("gpt-5.4-mini"))
+        .expect("gpt-5.4-mini row");
+    assert_eq!(
+        mini_line.split_whitespace().collect::<Vec<_>>(),
+        [
+            "gpt-5.4-mini",
+            "openai",
+            "400000",
+            "272000",
+            "128000",
+            "yes",
+            "no",
+            "0.75",
+            "4.50"
+        ]
+    );
     assert!(bundled_out.contains("claude-sonnet-4-5"));
     assert!(bundled_out.contains("gpt-4.1"));
     assert!(bundled_out.contains("openai"));
@@ -1714,7 +1744,7 @@ async fn models_lists_catalog_and_marks_configured_default() {
     );
     assert_eq!(
         gpt_line.split_whitespace().collect::<Vec<_>>(),
-        vec!["*", "gpt-4.1", "openai", "1047576", "32768", "no", "no", "2.00", "8.00"]
+        vec!["*", "gpt-4.1", "openai", "1047576", "-", "32768", "no", "no", "2.00", "8.00"]
     );
     let sonnet_line = bundled_out
         .lines()

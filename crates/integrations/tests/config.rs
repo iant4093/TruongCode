@@ -512,7 +512,7 @@ fn missing_config_files_use_documented_defaults() {
     assert_eq!(loaded.system_prompt.source, SystemPromptSource::Bundled);
     assert_eq!(loaded.system_prompt.path, None);
     assert_eq!(loaded.catalog.providers.len(), 14);
-    assert_eq!(loaded.catalog.models.len(), 112);
+    assert_eq!(loaded.catalog.models.len(), 114);
     assert_eq!(
         loaded
             .catalog
@@ -562,7 +562,7 @@ fn bundled_model_catalog_parses_and_matches_the_bundled_source() {
         .iter()
         .map(|model| model.id.as_str())
         .collect();
-    assert_eq!(model_ids.len(), 112);
+    assert_eq!(model_ids.len(), 114);
     let unique: std::collections::BTreeSet<&str> = model_ids.iter().copied().collect();
     assert_eq!(
         unique.len(),
@@ -2469,6 +2469,53 @@ fn invalid_reasoning_effort_is_a_clean_config_error() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn bundled_gpt_54_mini_preserves_openai_order_and_explicit_selection() {
+    let fixture = Fixture::new();
+    fixture.write_global("default_model = \"gpt-5.4-mini\"\nreasoning_effort = \"xhigh\"\n");
+    let loaded = fixture.load();
+    let openai = loaded
+        .catalog
+        .selectable_models()
+        .filter(|m| m.provider == "openai")
+        .map(|m| m.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        openai,
+        [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+            "gpt-6-sol",
+            "gpt-5.6",
+            "gpt-5.4-mini",
+            "gpt-4.1",
+        ]
+    );
+    assert_eq!(loaded.config.reasoning_effort, Some(ReasoningEffort::XHigh));
+    let id = loaded.config.default_model.as_deref().unwrap();
+    assert_eq!(id, "gpt-5.4-mini");
+    let mini = loaded.resolve_model(id).unwrap();
+    assert_eq!(mini.provider.id, "openai");
+    assert_eq!(mini.model.edit_tools, Some(opencode_core::EditTools::Patch));
+    assert_ne!(mini.model.supports_tools, Some(false));
+    assert!(mini.model.supports_thinking);
+    assert!(!mini.model.supports_caching);
+    assert_eq!(mini.model.context_window, 400_000);
+    assert_eq!(mini.model.input_window(), 272_000);
+    assert_eq!(mini.model.max_output, 128_000);
+    // Full-output headroom is separate from the model's total context.
+    assert_eq!(mini.model.context_window - mini.model.max_output, 272_000);
+    assert_eq!(
+        (
+            mini.model.input_cost_per_mtok,
+            mini.model.output_cost_per_mtok
+        ),
+        (0.75, 4.5)
+    );
+}
+
+#[test]
 fn bundled_openai_uses_responses_and_together_uses_current_host_without_rewriting_overlays() {
     let fixture = Fixture::new();
     let catalog = catalog_for(&fixture.paths).expect("bundled catalog");
@@ -2477,6 +2524,7 @@ fn bundled_openai_uses_responses_and_together_uses_current_host_without_rewritin
         "gpt-6.1-terra",
         "gpt-6-luna",
         "gpt-5.6",
+        "gpt-5.4-mini",
         "gpt-4.1",
     ] {
         let resolved = resolve_model(&catalog, model).expect("native OpenAI model");
@@ -2511,6 +2559,12 @@ api_key_env = "OVERLAY_KEY"
         let resolved = resolve_model(&catalog, "gpt-6-luna").expect("overlaid OpenAI model");
         assert_eq!(resolved.provider.base_url, url);
         assert_eq!(resolved.provider.api_key_env, "OVERLAY_KEY");
+        let mini = resolve_model(&catalog, "gpt-5.4-mini").unwrap();
+        assert_eq!(mini.provider.base_url, url);
+        assert_eq!(mini.model.reasoning_efforts, None);
+        assert_eq!(mini.model.input_media, None);
+        assert_eq!(mini.model.max_input, None);
+        assert_eq!(mini.model.edit_tools, None);
     }
 }
 
@@ -2628,7 +2682,7 @@ max_output = 1024
     );
     assert_eq!(
         catalog.models.len(),
-        112,
+        114,
         "overriding does not add a duplicate model"
     );
 
@@ -2933,8 +2987,9 @@ fn retired_ids_are_historical_and_available_legacy_routes_remain_selectable() {
         Some("mistral-medium-3-5")
     );
     assert!(!catalog.selectable_models().any(|model| model.id == retired));
-    assert_eq!(catalog.selectable_models().count(), 110);
+    assert_eq!(catalog.selectable_models().count(), 112);
     for id in [
+        "gpt-5.4-mini",
         "mistral-medium-3-5",
         "mistral-medium-2604",
         "gpt-4.1",
@@ -2970,6 +3025,42 @@ fn retired_ids_are_historical_and_available_legacy_routes_remain_selectable() {
     custom.providers.push(replacement);
     let merged = merge_model_catalogs(&catalog, &custom);
     assert!(merged.selectable_models().any(|model| model.id == retired));
+}
+
+#[test]
+fn ministral_is_an_explicit_mistral_choice_without_a_reasoning_variant() {
+    let fixture = Fixture::new();
+    fixture.write_global("default_model = \"ministral-8b-2512\"\n");
+    let loaded = fixture.load();
+    let models = loaded
+        .catalog
+        .selectable_models()
+        .filter(|m| m.provider == "mistral")
+        .map(|m| m.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        models,
+        [
+            "mistral-large-4",
+            "mistral-5-flash",
+            "mistral-5-nano",
+            "mistral-medium-3-5",
+            "mistral-medium-2604",
+            "mistral-small-2603",
+            "ministral-8b-2512",
+            "zai-glm-5-4",
+            "deepseek-v4-1-flash-1017",
+        ]
+    );
+    let id = loaded.config.default_model.as_deref().unwrap();
+    assert_eq!(id, "ministral-8b-2512");
+    let route = loaded.resolve_model(id).unwrap();
+    assert_eq!(route.provider.id, "mistral");
+    assert_eq!(route.provider.base_url, "https://api.mistral.ai/v1");
+    assert!(!route.model.supports_thinking);
+    assert!(!route.model.supports_reasoning_effort());
+    assert_ne!(route.model.supports_tools, Some(false));
+    assert!(!route.model.supports_caching);
 }
 
 #[test]
@@ -3030,6 +3121,15 @@ fn direct_model_controls_match_documented_chat_routes_and_prices() {
             1.5,
             7.5,
             vec![High],
+        ),
+        (
+            "mistral",
+            "ministral-8b-2512",
+            262_144,
+            262_144,
+            0.15,
+            0.15,
+            vec![],
         ),
     ] {
         let model = catalog.selectable_models().find(|m| m.id == id).unwrap();

@@ -147,7 +147,7 @@ pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> Mode
     // A proxy may use different models, tool formats, reasoning levels or media limits.
     // Compare the endpoint that will actually be used. A duplicate provider
     // in an overlay replaces an earlier one. Explicit models keep their
-    // own declared levels and formats.
+    // own declared levels, formats and prompt limits.
     for model in &mut models {
         if declared.contains(model.id.as_str()) {
             continue;
@@ -160,6 +160,7 @@ pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> Mode
                 || new.base_url.trim_end_matches('/') != old.base_url.trim_end_matches('/')
                 || new.model_aliases.get(&model.id) != old.model_aliases.get(&model.id)
             {
+                model.max_input = None;
                 model.reasoning_efforts = None;
                 model.retired_replacement = None;
                 model.input_media = None;
@@ -436,6 +437,70 @@ pub(super) fn resolve_provider<'a>(
 mod media_tests {
     use super::*;
     use opencode_core::{InputMedia, PdfInput, ProviderKind};
+
+    #[test]
+    fn prompt_limits_follow_only_exact_routes_or_explicit_overlay_values() {
+        let base = load_model_catalog(None).unwrap();
+        let id = "gpt-5.4-mini";
+        let original = base.provider("openai").unwrap();
+        let mut overlay = ModelCatalog::default();
+        let mut still_direct = original.clone();
+        still_direct.api_key_env = "OTHER_KEY".into();
+        still_direct.base_url.push('/');
+        overlay.providers.push(still_direct.clone());
+        let input = |overlay: &ModelCatalog, id: &str| {
+            let catalog = merge_model_catalogs(&base, overlay);
+            catalog.model(id).unwrap().max_input.map(|cap| cap.get())
+        };
+        assert_eq!(input(&overlay, id), Some(272_000));
+        let mut changed = original.clone();
+        changed
+            .model_aliases
+            .insert(id.into(), "chat-remote".into());
+        overlay.providers.push(changed.clone());
+        assert_eq!(input(&overlay, id), None);
+        assert_eq!(input(&overlay, "gpt-6.3-astra"), Some(922_000));
+        changed.model_aliases.clear();
+        changed.kind = ProviderKind::Anthropic;
+        overlay.providers.push(changed);
+        assert_eq!(input(&overlay, id), None);
+        overlay.providers.push(still_direct.clone());
+        assert_eq!(input(&overlay, id), Some(272_000));
+        still_direct.base_url = "https://gateway.test/v1".into();
+        overlay.providers.push(still_direct);
+        assert_eq!(input(&overlay, id), None);
+        let mut explicit = base.model(id).unwrap().clone();
+        explicit.max_input = std::num::NonZeroU32::new(24_000);
+        overlay.models.push(explicit.clone());
+        assert_eq!(input(&overlay, id), Some(24_000));
+        explicit.max_input = None;
+        overlay.models.push(explicit);
+        overlay.providers.clear();
+        assert_eq!(input(&overlay, id), None);
+        assert_eq!(input(&overlay, "big-pickle"), Some(160_000));
+    }
+
+    #[test]
+    fn custom_input_limit_requires_positive_values_and_round_trips_only_when_set() {
+        let src = r#"
+[[models]]
+id="custom"
+provider="local"
+context_window=12000
+max_output=512
+"#;
+        let catalog = parse_model_catalog(src).unwrap();
+        assert_eq!(catalog.models[0].input_window(), 12_000);
+        assert!(!toml::to_string(&catalog).unwrap().contains("max_input"));
+        for limit in ["0", "-1", "1.5", "4294967296"] {
+            assert!(parse_model_catalog(&format!("{src}max_input={limit}")).is_err());
+        }
+        let catalog = parse_model_catalog(&format!("{src}max_input=8000")).unwrap();
+        let loaded = parse_model_catalog(&toml::to_string(&catalog).unwrap()).unwrap();
+        assert_eq!(loaded.models[0].input_window(), 8000);
+        assert_eq!(loaded.models[0].context_window, 12_000);
+        assert_eq!(loaded.models[0].max_output, 512);
+    }
 
     #[test]
     fn version_metadata_requires_a_real_date_and_does_not_follow_provider_overlays() {

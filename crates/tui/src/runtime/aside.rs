@@ -90,7 +90,10 @@ const MAX_ANSWER: usize = 32768;
 /// question alone can use some of that room after an explicit review.
 pub fn limits(model: &ModelSpec) -> (usize, u32) {
     let output = model.max_output.min(1024).min(model.context_window / 4);
-    let input = (model.context_window.saturating_sub(output) as usize)
+    let budget = model
+        .input_window()
+        .min(model.context_window.saturating_sub(output));
+    let input = (budget as usize)
         .saturating_sub(SYSTEM.len() + 256)
         .min(MAX_BODY);
     (input, output)

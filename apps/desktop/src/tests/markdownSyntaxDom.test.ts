@@ -141,6 +141,17 @@ it('colors only visible ranges without invalidating existing selection, quote, F
   const parts = pages();
   const start = parts[3].firstChild!;
   const end = parts[4].firstChild!;
+  const nodes = () => {
+    const text: Text[] = [];
+    for (const page of [parts[3], parts[4]]) {
+      const walk = document.createTreeWalker(page, NodeFilter.SHOW_TEXT);
+      for (let next = walk.nextNode(); next; next = walk.nextNode()) text.push(next as Text);
+    }
+    return text;
+  };
+  const original = nodes();
+  expect(parts[3].querySelector('.md-code-indent')?.textContent).toBe(lines.split('\n')[61]);
+  expect(parts[4].childNodes).toHaveLength(1);
   const selection = document.getSelection()!;
   selection.setBaseAndExtent(end, 18, start, 4);
   const selected = selection.toString();
@@ -151,7 +162,18 @@ it('colors only visible ranges without invalidating existing selection, quote, F
   show([parts[3], parts[4]]);
   flush();
   expect(allRanges().length).toBeGreaterThan(0);
-  expect(allRanges().every((range) => range.startContainer === start || range.startContainer === end)).toBe(true);
+  const tokens = allRanges().map((range) => {
+    expect(original.includes(range.startContainer as Text)).toBe(true);
+    expect(original.includes(range.endContainer as Text)).toBe(true);
+    const live = document.createRange();
+    live.setStart(range.startContainer, range.startOffset);
+    live.setEnd(range.endContainer, range.endOffset);
+    return live.toString();
+  });
+  expect(tokens).toContain('check_64');
+  expect(tokens.join('')).toContain('<script> & 🦀');
+  expect(allRanges().some((r) => r.startContainer === start)).toBe(true);
+  expect(allRanges().some((r) => r.startContainer === end)).toBe(true);
   const [style] = document.adoptedStyleSheets;
   expect((style as unknown as { rules: string }).rules).toMatch(/^(::highlight\(tc-code-\d+-[0-9a-f]+\)\{color:#[0-9a-f]{6,8}\})+$/i);
   show([parts[10]], [parts[3], parts[4]]);
@@ -162,6 +184,8 @@ it('colors only visible ranges without invalidating existing selection, quote, F
   expect(selection.focusNode).toBe(start);
   expect(selection.toString()).toBe(selected);
   expect(selectedMarkdown(host)?.text).toContain('<script> & 🦀');
+  expect(nodes().length).toBe(original.length);
+  expect(nodes().every((node, index) => node === original[index])).toBe(true);
   expect(index.range(hit)?.toString()).toBe('check_64');
   expect(cards()[0]).toBe(cardsBefore[0]);
   expect(cards()[0].querySelector('[data-code-wrap]')).toBe(controls[0]);

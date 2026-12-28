@@ -52,7 +52,7 @@ it('checks the actual route without reading setup labels, secrets, URLs, recomme
 
 it.each([
   'changed provider', 'duplicate provider', 'duplicate declaration', 'alias', 'stale route',
-  'unlisted', 'retired', 'unknown source', 'tools', 'context', 'reasoning', 'media',
+  'unlisted', 'retired', 'unknown source', 'tools', 'context', 'input limit', 'reasoning', 'media',
 ])('withholds local hints on a %s without redirecting or hiding an ordinary choice', (kind) => {
   const { workspace, models, info, route, provider, row } = catalog();
   switch (kind) {
@@ -66,6 +66,7 @@ it.each([
     case 'unknown source': Object.assign(provider, { key_source: 'automatic' }); break;
     case 'tools': row.supports_tools = !row.supports_tools; break;
     case 'context': row.context_window += 1; break;
+    case 'input limit': route.max_input = 120_000; row.max_input = 96_000; break;
     case 'reasoning': row.reasoning = false; break;
     case 'media': row.input_media = { pdf: 'gateway' }; break;
   }

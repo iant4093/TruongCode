@@ -12,6 +12,8 @@ const keyLabels = {
   missing: 'None detected',
 };
 
+const tokens = new Intl.NumberFormat('en-US');
+
 function guidance(report: Extract<ProviderReport, { status: 'ready' }>) {
   if (report.key === 'environment') {
     return 'Environment keys take priority over saved keys. Restart the app after changing the environment.';
@@ -47,6 +49,8 @@ export function ProviderDiagnostics({ report, onRefresh }: Props) {
       <p>{guidance(report)}</p>
       <h4>Advertised for the selected model</h4>
       <dl className="diagnostics-summary">
+        {report.limits && <><dt>Input limit</dt><dd>{tokens.format(report.limits.input)} tokens</dd></>}
+        {report.limits?.output && <><dt>Output limit</dt><dd>{tokens.format(report.limits.output)} tokens</dd></>}
         <dt>Tools</dt><dd>{report.tools === null ? 'Unspecified' : report.tools ? 'Supported' : 'Chat only'}</dd>
         <dt>Features</dt><dd>{features || 'None reported'}</dd>
         <dt>Images</dt><dd>{report.media.images || 'Unspecified'}</dd>

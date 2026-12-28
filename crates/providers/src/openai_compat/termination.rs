@@ -166,6 +166,7 @@ fn model() -> ModelSpec {
         id: "test/model".into(),
         provider: "openrouter".into(),
         context_window: 200_000,
+        max_input: None,
         max_output: 4096,
         supports_thinking: false,
         reasoning_efforts: None,

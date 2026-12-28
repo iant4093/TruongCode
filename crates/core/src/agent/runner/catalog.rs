@@ -97,7 +97,7 @@ impl Selection {
     ) -> Option<Arc<Catalog>> {
         self.set_mode(mode);
         if config.provider.name() != "openai_compat"
-            || !matches!(config.model.context_window, 1..=32_768)
+            || !matches!(config.model.input_window(), 1..=32_768)
             || config.tools.iter().any(|t| t.name() == NAME)
         {
             return None;
@@ -138,7 +138,10 @@ impl Selection {
         {
             return None;
         }
-        let window = u64::from(model.context_window);
+        let input = model.input_window();
+        let window = u64::from(input);
+        let reply = (input / 8).min(1024);
+        let space = u64::from(budget::input_after_reserve(model, reply));
         let header = budget::ContextEstimate::header(request);
         let prompt = request
             .messages
@@ -167,7 +170,7 @@ impl Selection {
             occupied
                 .saturating_add(definitions)
                 .saturating_add(envelopes)
-                <= window.saturating_sub((window / 8).min(1024))
+                <= space
         };
         if fits(header.tool_definitions) {
             self.names.clear();
@@ -215,9 +218,10 @@ impl Selection {
         }
         let selector = catalog.definition();
         // Leave space for wrapper tokens, a tool receipt and the next reply.
-        let allowance = window
+        let receipt = (window / 3).min(2048).saturating_sub(u64::from(reply));
+        let allowance = space
             .saturating_sub(occupied)
-            .saturating_sub((window / 3).min(2048))
+            .saturating_sub(receipt)
             .saturating_sub(cost(&selector));
         let order = self
             .names
@@ -229,9 +233,7 @@ impl Selection {
         // useful tool, spend only enough of it to restore that tool.
         // Keep at least an eighth of a small window for a reply. At the
         // edge prefer a real action to a menu that can select nothing.
-        let room = window
-            .saturating_sub(occupied)
-            .saturating_sub((window / 8).min(1024));
+        let room = space.saturating_sub(occupied);
         let first = order
             .clone()
             .filter_map(|name| catalog.costs.get(name))

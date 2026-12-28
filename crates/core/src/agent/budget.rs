@@ -170,6 +170,16 @@ fn ceiling(model: &ModelSpec, request: &CompletionRequest) -> u32 {
     configured.min(requested).min(MAX_OUTPUT)
 }
 
+/// Reply tokens share the total context, but do not consume a separate
+/// prompt allowance. Unknown totals place no additional bound on input.
+pub(super) fn input_after_reserve(model: &ModelSpec, reply: u32) -> u32 {
+    let input = model.input_window();
+    match model.context_window {
+        0 => input,
+        context => input.min(context.saturating_sub(reply)),
+    }
+}
+
 /// A brand-new text conversation has no earlier turns to summarize. Do
 /// not open a one-token stream when just the required text already fills
 /// the estimated context. Never predict a provider rejection based on the
@@ -267,9 +277,11 @@ pub fn fit_auxiliary_text(
 ) -> Option<u32> {
     let maximum = ceiling.min(model.max_output);
     let input = system.len().checked_add(body.len())?.checked_add(256)?;
-    let room = model
-        .context_window
-        .checked_sub(u32::try_from(input).ok()?)?;
+    let input = u32::try_from(input).ok()?;
+    if input > model.input_window() {
+        return None;
+    }
+    let room = model.context_window.checked_sub(input)?;
     let fitted = room.min(maximum);
     (fitted != 0 && fitted >= maximum.min(256)).then_some(fitted)
 }
@@ -283,8 +295,11 @@ pub(super) fn fit_summary(request: &mut CompletionRequest, model: &ModelSpec) ->
     let maximum = ceiling(model, request);
     let window = model.context_window;
     request.max_tokens = input.fit(window, maximum, true);
+    let excess = model.max_input.map_or(0, |limit| {
+        input.estimated.saturating_sub(u64::from(limit.get()))
+    });
     if window == 0 {
-        return 0;
+        return excess;
     }
     // Match the 16k minimum in CompactionBuffer for 32k+ windows.
     // Smaller models need the transcript more than a fixed output floor.
@@ -295,9 +310,9 @@ pub(super) fn fit_summary(request: &mut CompletionRequest, model: &ModelSpec) ->
     } else if request.max_tokens == 1 {
         maximum.min(window * 15 / 100)
     } else {
-        return 0;
+        return excess;
     };
-    input.estimated.saturating_sub(u64::from(window - reserve))
+    excess.max(input.estimated.saturating_sub(u64::from(window - reserve)))
 }
 
 pub(super) fn fit_title(request: &mut CompletionRequest, model: &ModelSpec) {
@@ -635,6 +650,47 @@ mod tests {
         assert!(limit(&req).is_none());
         req.system_prompt = "directions ".repeat(1700);
         assert!(limit(&req).is_some());
+    }
+
+    #[test]
+    fn independent_input_windows_keep_room_for_tools_schemas_and_full_auxiliary_replies() {
+        let mut m = model(4000, 1024);
+        m.max_input = std::num::NonZeroU32::new(2000);
+        assert_eq!(input_after_reserve(&m, 512), 2000);
+        assert_eq!(input_after_reserve(&m, 2100), 1900);
+        assert_eq!(
+            fit_auxiliary_text(&m, "abc", &"a".repeat(1741), 1024),
+            Some(1024)
+        );
+        assert_eq!(fit_auxiliary_text(&m, "abc", &"a".repeat(1742), 1024), None);
+        let schema = json!({"description":"z".repeat(8200)});
+        let route = RouteBudget::new("openai_compat", Some(&schema));
+        let req = request(Vec::new());
+        assert!(route.schema_fills_window(&req, m.input_window()));
+        assert!(!route.schema_fills_window(&req, m.context_window));
+        m.context_window = 0;
+        assert_eq!(input_after_reserve(&m, 512), 2000);
+        assert_eq!(fit_auxiliary_text(&m, "a", "b", 512), None);
+        m.max_input = None;
+        assert_eq!(input_after_reserve(&m, 512), 0);
+    }
+
+    #[test]
+    fn independent_input_excess_bounds_summaries_separately_from_output_fit() {
+        let mut m = model(80_000, 2048);
+        m.max_input = std::num::NonZeroU32::new(4096);
+        for total in [80_000, 16_000, 0] {
+            m.context_window = total;
+            let mut req = request(vec![row(
+                4,
+                Role::User,
+                vec![MessagePart::text("z".repeat(20_000))],
+            )]);
+            let expected = Input::whole(&req, header_tokens(&req)).estimated - 4096;
+            assert!(expected > 0);
+            assert_eq!(fit_summary(&mut req, &m), expected);
+            assert_eq!(req.max_tokens, 2048);
+        }
     }
 
     #[test]

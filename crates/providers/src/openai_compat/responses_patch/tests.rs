@@ -89,6 +89,7 @@ fn only_verified_responses_models_and_the_active_patch_schema_get_lark() {
         "gpt-6-luna",
         "gpt-6-sol",
         "gpt-5.6",
+        "gpt-5.4-mini",
     ] {
         let mut req = request();
         req.model_id = id.into();
@@ -121,7 +122,15 @@ fn only_verified_responses_models_and_the_active_patch_schema_get_lark() {
             "function"
         );
     }
-    for id in ["gpt-4.1", "gpt-6.3-astra-test", "openai/gpt-6.3-astra"] {
+    for id in [
+        "gpt-4.1",
+        "gpt-6.3-astra-test",
+        "openai/gpt-6.3-astra",
+        "gpt-5.4-mini-test",
+        "openai/gpt-5.4-mini",
+        "gpt-5.4",
+        "gpt-5.4-nano",
+    ] {
         let mut req = request();
         req.model_id = id.into();
         assert_eq!(
@@ -273,7 +282,10 @@ fn mixed_parallel_calls_remain_buffered_then_replay_with_matching_output_types()
 }
 
 fn native_history() -> CompletionRequest {
-    let mut req = request();
+    native_history_for(request())
+}
+
+fn native_history_for(mut req: CompletionRequest) -> CompletionRequest {
     let chunks = decoder(&req).event(&completed(json!([patch()]))).unwrap();
     let proof = chunks
         .into_iter()
@@ -313,6 +325,39 @@ fn ordinary_history(body: &Value) {
     assert!(body["input"][1].get("id").is_none());
     assert_eq!(body["input"][2]["type"], "function_call_output");
     assert!(!body["input"].to_string().contains("ctc_1"));
+}
+
+#[test]
+fn mini_patch_stream_replays_only_for_the_checked_model_and_original_chat() {
+    let mut req = request();
+    req.model_id = "gpt-5.4-mini".into();
+    let original = native_history_for(req);
+    let provider = direct();
+    let body = provider.prepare(&original, false).unwrap().2;
+    assert_eq!(body["input"][1]["type"], "custom_tool_call");
+    assert_eq!(body["input"][1]["input"], INPUT);
+    assert_eq!(body["input"][2]["type"], "custom_tool_call_output");
+    assert_eq!(body["tools"][1], tool());
+    for mismatch in [
+        client("other", ENDPOINT, "test-key"),
+        client("openai", "https://gateway.test/v1/responses", "test-key"),
+        client("openai", ENDPOINT, "different"),
+    ] {
+        ordinary_history(&mismatch.prepare(&original, false).unwrap().2);
+    }
+    for change in 0..4 {
+        let mut changed = original.clone();
+        match change {
+            0 => changed.model_id = "gpt-5.6".into(),
+            1 => changed
+                .messages
+                .iter_mut()
+                .for_each(|row| row.session_id = Uuid::from_u128(33)),
+            2 => changed.tools[1].parameters = json!({"type":"object"}),
+            _ => changed.tools.clear(),
+        }
+        ordinary_history(&provider.prepare(&changed, false).unwrap().2);
+    }
 }
 
 #[test]

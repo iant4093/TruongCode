@@ -60,6 +60,36 @@ async fn star(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn model_picker_keeps_independent_prompt_context_and_output_limits_distinct() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let mut catalog = std::fs::read_to_string(path).unwrap();
+    catalog.push_str(
+        r#"
+[[models]]
+id = "separate-limits"
+provider = "anthropic"
+context_window = 400000
+max_input = 272000
+max_output = 128000
+release = {name="Separate limits", released="2026-09-01",family="limits"}
+"#,
+    );
+    std::fs::write(path, catalog).unwrap();
+    let mut host = test_host(&fixture).await;
+    workspace_shortcut(&mut host, 'm').await;
+    host.state.handle_paste("separate-limits");
+    assert_eq!(selected(&host), Some("separate-limits"));
+    let screen = rendered_screen(&host.state);
+    assert!(
+        screen.contains("400000 ctx · 272000 input · 128000 output"),
+        "{screen}"
+    );
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
 async fn model_picker_releases_keep_favorites_recents_and_variants_on_exact_routes() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

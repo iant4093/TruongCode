@@ -21,7 +21,7 @@ pub(super) fn metered_window(model: &ModelSpec) -> u32 {
         || !model.output_cost_per_mtok.is_finite()
         || model.output_cost_per_mtok <= 0.0
     {
-        return model.context_window;
+        return model.input_window();
     }
     let cap = match (model.provider.as_str(), model.id.as_str()) {
         (
@@ -39,9 +39,9 @@ pub(super) fn metered_window(model: &ModelSpec) -> u32 {
         ) if model.context_window >= 1_000_000 => 432_000,
         ("xai", "grok-4.7" | "grok-4.6" | "grok-4.5" | "grok-4.3") => GROK_REGULAR,
         ("meta", "muse-ember-1.0") => EMBER_REGULAR,
-        _ => return model.context_window,
+        _ => return model.input_window(),
     };
-    cap.min(model.context_window)
+    cap.min(model.input_window())
 }
 
 /// For Chat and Responses, cache hits and writes break down an inclusive
@@ -90,6 +90,9 @@ pub(super) fn tier_cost_usd(model: &ModelSpec, usage: &TokenUsage, tier: Service
         // https://developers.openai.com/api/docs/models/gpt-5.6-sol
         // https://developers.openai.com/api/docs/models/gpt-4.1
         ("openai", "gpt-4.1") => (inclusive(usage, 0.25, 1.0), output),
+        // https://developers.openai.com/api/docs/models/gpt-5.4-mini
+        // Cached tokens are part of input. Only the hit portion is discounted.
+        ("openai", "gpt-5.4-mini") => (inclusive(usage, 0.10, 1.0), output),
         ("openai", _) => {
             let (hit, multiplier) = match id {
                 "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.1-terra" => (0.05, speed),

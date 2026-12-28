@@ -342,13 +342,6 @@ pub(super) fn render_picker(
                 ));
             }
         }
-        let mut detail = format!(
-            "{} · {} ctx · {} output",
-            model.provider, model.context_window, model.max_output
-        );
-        if model.supports_tools == Some(false) {
-            detail.insert_str(0, "Chat only · ");
-        }
         let input = model.input_cost_per_mtok;
         let output = model.output_cost_per_mtok;
         let rates = if input == 0.0
@@ -373,6 +366,41 @@ pub(super) fn render_picker(
                 "Widen for prices".to_owned()
             }
         };
+        let budget = width.saturating_sub(rates.len() + 3);
+        let available = if separate_rates || budget < 12 {
+            width
+        } else {
+            budget
+        };
+        let label = if model.supports_tools == Some(false) {
+            "Chat only · "
+        } else {
+            ""
+        };
+        let mut detail = if model.max_input.is_some() {
+            let context = model.context_window;
+            let input = model.input_window();
+            let output = model.max_output;
+            // Drop complete fields as the terminal shrinks. Never show a
+            // clipped numeric bound that could look like a smaller limit.
+            [
+                format!(
+                    "{label}{} · {context} ctx · {input} input · {output} output",
+                    model.provider
+                ),
+                format!("{label}{context} ctx · {input} in · {output} out"),
+                format!("{label}{input} in · {output} out"),
+                format!("{label}{input} in"),
+            ]
+            .into_iter()
+            .find(|text| Span::raw(text.as_str()).width() <= available)
+            .unwrap_or_else(|| format!("{label}Widen for limits"))
+        } else {
+            format!(
+                "{label}{} · {} ctx · {} output",
+                model.provider, model.context_window, model.max_output
+            )
+        };
         if separate_rates {
             lines.push(Line::styled(
                 truncate_display(&detail, width),
@@ -383,7 +411,6 @@ pub(super) fn render_picker(
                 theme.muted_style(),
             ));
         } else {
-            let budget = width.saturating_sub(rates.len() + 3);
             if budget >= 12 {
                 detail = truncate_display(&detail, budget);
                 detail.push_str(" · ");

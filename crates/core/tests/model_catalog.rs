@@ -53,6 +53,58 @@ fn shipped_model_catalog_parses_and_links_models_to_providers() {
 }
 
 #[test]
+fn shipped_input_limits_match_only_exact_verified_routes() {
+    let catalog: ModelCatalog =
+        toml::from_str(include_str!("../../../config/models.toml")).unwrap();
+    let rows = [
+        ("opencode", "big-pickle", 200_000, 160_000, 32_000),
+        ("opencode", "hy4-flash-free", 1_048_576, 983_040, 65_536),
+        ("openai", "gpt-6.3-astra", 1_050_000, 922_000, 128_000),
+        ("openai", "gpt-6.2-sol", 1_050_000, 922_000, 128_000),
+        ("openai", "gpt-6.1-terra", 1_050_000, 922_000, 128_000),
+        ("openai", "gpt-6-luna", 1_050_000, 922_000, 128_000),
+        ("openai", "gpt-6-sol", 1_050_000, 922_000, 128_000),
+        ("openai", "gpt-5.6", 1_050_000, 922_000, 128_000),
+        (
+            "openrouter",
+            "openai/gpt-6.3-astra",
+            1_050_000,
+            922_000,
+            128_000,
+        ),
+        (
+            "vercel",
+            "openai/gpt-6.3-astra-fast",
+            1_050_000,
+            922_000,
+            128_000,
+        ),
+        ("openai", "gpt-5.4-mini", 400_000, 272_000, 128_000),
+    ];
+    assert_eq!(
+        catalog
+            .models
+            .iter()
+            .filter(|m| m.max_input.is_some())
+            .count(),
+        rows.len()
+    );
+    for (provider, id, total, input, output) in rows {
+        let model = catalog.model(id).unwrap();
+        assert_eq!(model.provider, provider);
+        assert_eq!(model.max_input.map(|n| n.get()), Some(input));
+        assert_eq!(
+            (model.context_window, model.input_window(), model.max_output),
+            (total, input, output)
+        );
+        assert!(input < total);
+    }
+    // Prompt and reply maxima need not add up to the full context.
+    let pickle = catalog.model("big-pickle").unwrap();
+    assert!(pickle.input_window() + pickle.max_output < pickle.context_window);
+}
+
+#[test]
 fn shipped_effort_controls_are_distinct_and_model_specific() {
     use opencode_core::provider::ReasoningEffort::*;
     let catalog: ModelCatalog =
@@ -90,6 +142,7 @@ fn shipped_effort_controls_are_distinct_and_model_specific() {
     assert_eq!(Persistent.label(), "Persistent");
     assert_eq!(opencode_core::ReasoningEffort::parse("disabled"), None);
     assert_eq!(efforts("gemini-3.5-flash"), [Minimal, Low, Medium, High]);
+    assert_eq!(efforts("gpt-5.4-mini"), [Low, Medium, High, XHigh]);
     assert_eq!(efforts("gemini-4-neon"), [Low, Medium, High, XHigh]);
     assert_eq!(efforts("deepseek-v4-pro"), [Low, High, Max]);
     assert_eq!(efforts("mistral-small-2603"), [High]);
@@ -134,6 +187,7 @@ async fn bundled_gateway_requests_respect_output_caps_and_preserve_provider_defa
         toml::from_str(include_str!("../../../config/models.toml")).unwrap();
     for (id, cap, effort) in [
         ("openrouter/free", 8_000, None),
+        ("ministral-8b-2512", 256_000, None),
         ("z-ai/glm-5.3:free", 131_072, None),
         ("z-ai/glm-5.3:free", 131_072, Some(High)),
         ("deepseek/deepseek-v4.1-flash-1214", 256_000, Some(Max)),
@@ -207,7 +261,7 @@ fn route_media_constraints_are_specific_to_verified_inputs() {
         .iter()
         .filter_map(|model| model.input_media.as_ref())
         .collect();
-    assert_eq!(entries.len(), 89);
+    assert_eq!(entries.len(), 91);
     assert_eq!(
         entries
             .iter()
@@ -235,6 +289,22 @@ fn route_media_constraints_are_specific_to_verified_inputs() {
     assert!(!fireworks.permits_image("image/webp"));
     assert_eq!(fireworks.max_encoded_image_bytes.unwrap().get(), 9_999_999);
     assert_eq!(route("openrouter/free").pdf, Some(PdfInput::Gateway));
+    let mini = route("gpt-5.4-mini");
+    assert_eq!(mini.pdf, Some(PdfInput::Native));
+    assert_eq!(mini.images.as_ref().unwrap().len(), 4);
+    for mime in ["image/jpeg", "image/png", "image/gif", "image/webp"] {
+        assert!(mini.permits_image(mime));
+    }
+    assert!(!mini.permits_recording("audio/wav"));
+    assert!(!mini.permits_recording("video/mp4"));
+    let ministral = route("ministral-8b-2512");
+    assert_eq!(ministral.pdf, Some(PdfInput::Parsed));
+    assert_eq!(ministral.images.as_ref().unwrap().len(), 4);
+    for mime in ["image/jpeg", "image/png", "image/gif", "image/webp"] {
+        assert!(ministral.permits_image(mime));
+    }
+    assert!(!ministral.permits_recording("audio/wav"));
+    assert!(!ministral.permits_recording("video/mp4"));
     assert_eq!(route("claude-fable-5-2").pdf, Some(PdfInput::Native));
     for id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
         assert_eq!(route(id).pdf, Some(PdfInput::Native));

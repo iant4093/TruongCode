@@ -890,6 +890,26 @@ async fn shared_request(
 }
 
 #[tokio::test]
+async fn independent_prompt_limit_reserves_room_for_the_exact_side_question_without_losing_output()
+{
+    use crate::runtime::aside::{fitted_output, limits};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let host = test_host(&fixture).await;
+    let mut model = host.runner.config().model.clone();
+    model.context_window = 400_000;
+    model.max_output = 128_000;
+    model.max_input = std::num::NonZeroU32::new(4096);
+    let (bytes, output) = limits(&model);
+    assert!(bytes > 0 && bytes < 4096);
+    assert_eq!(output, 1024);
+    let body = "a".repeat(bytes);
+    assert_eq!(fitted_output(&model, &body), Ok(1024));
+    assert!(fitted_output(&model, &format!("{body}b")).is_err());
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
 async fn shared_transport_validates_utf8_budget_and_output_before_any_network_request() {
     use crate::runtime::aside::limits;
     let provider = MockAnthropic::start_scripted(vec![text_sse("sent exactly")]).await;

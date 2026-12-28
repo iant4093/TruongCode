@@ -116,6 +116,7 @@ pub(super) fn build_specs(
             id,
             provider: provider.to_owned(),
             context_window,
+            max_input: None,
             max_output: default_output(context_window),
             supports_thinking: false,
             reasoning_efforts: None,

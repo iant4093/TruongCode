@@ -22,7 +22,7 @@ pub(in crate::agent) fn reserve_reply(
     history: &[Message],
     previous: Option<Header>,
 ) -> bool {
-    let window = model.context_window;
+    let window = model.input_window();
     if !matches!(window, 1..=12_288)
         || route.adapter != "openai_compat"
         || request
@@ -37,7 +37,7 @@ pub(in crate::agent) fn reserve_reply(
     if reserve < 2 {
         return false;
     }
-    let target = u64::from(window - reserve);
+    let target = u64::from(super::input_after_reserve(model, reserve));
     let header = header_tokens(request).saturating_add(route.schema);
     let whole = header.saturating_add(messages(&request.messages));
     // A real usage report includes the already-sent prefix, not this

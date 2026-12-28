@@ -15,6 +15,22 @@ const finished: AgentEvent = { type: 'step_finished', session_id: SESSION_ID,
   message_id: MESSAGE_ID, step: 1, model_id: chat.id, cost_usd: 0.02, usage: sample };
 
 describe('last reported context and session totals', () => {
+  it('separates current catalog limits from previous steps after a route or profile change', () => {
+    const first = { ...direct, context_window: 400_000, max_input: 272_000, max_output: 128_000 };
+    const second = { ...chat, context_window: 128_000, max_input: 96_000, max_output: 32_000 };
+    const history = measureStep(emptyContext(), first.id, sample, [first, second]);
+    const details = contextDetails(history, emptyTotals(), second.id, [first, second]);
+    expect(details).toMatchObject({ limit: 128_000, used: null, changed: true,
+      limits: { input: 96_000, output: 32_000 } });
+    expect(history.entries[0]).toMatchObject({ limit: 400_000, used: 135,
+      limits: { input: 272_000, output: 128_000 } });
+    const replacement = { ...second, id: first.id };
+    expect(contextDetails(history, emptyTotals(), first.id, [replacement]).limits)
+      .toEqual({ input: 96_000, output: 32_000 });
+    expect(contextDetails(history, emptyTotals(), first.id, [first, replacement]).limits).toBeUndefined();
+    expect(contextDetails(history, emptyTotals(), first.id, [direct]).limits).toBeUndefined();
+  });
+
   it('counts disjoint cache buckets once and trusts the reported chat total', () => {
     const tally = (modelId: string, input: number) => measureStep(emptyContext(), modelId,
       { ...sample, input_tokens: input }, models);

@@ -69,6 +69,7 @@ fn model_spec(id: &str) -> ModelSpec {
         id: id.to_owned(),
         provider: "anthropic".to_owned(),
         context_window: 200_000,
+        max_input: None,
         max_output: 16_384,
         supports_thinking: false,
         reasoning_efforts: None,

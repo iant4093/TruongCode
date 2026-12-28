@@ -78,12 +78,27 @@ export function observeMarkdownSyntax(root: HTMLElement) {
     for (const fence of fences) {
       for (const { element, colors } of fence.pages) {
         if (!colors?.length || colors.length > left || !visible.has(element)) continue;
-        const node = element.firstChild;
-        if (!(node instanceof Text) || node !== element.lastChild || !node.isConnected) continue;
+        if (!element.isConnected) continue;
+        // Indented lines may span more than one stable text node. Token
+        // offsets are ordered, so walk each visible page just once.
+        const source = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        let node = source.nextNode() as Text | null;
+        let offset = 0;
         for (const { start, end, color } of colors) {
-          if (end > node.length) continue;
+          while (node && start >= offset + node.length) {
+            offset += node.length;
+            node = source.nextNode() as Text | null;
+          }
+          if (!node) break;
+          const startContainer = node;
+          const startOffset = start - offset;
+          while (node && end > offset + node.length) {
+            offset += node.length;
+            node = source.nextNode() as Text | null;
+          }
+          if (!node) break;
           const ranges = byColor.get(color) ?? [];
-          ranges.push(new StaticRange({ startContainer: node, startOffset: start, endContainer: node, endOffset: end }));
+          ranges.push(new StaticRange({ startContainer, startOffset, endContainer: node, endOffset: end - offset }));
           byColor.set(color, ranges);
           left--;
         }

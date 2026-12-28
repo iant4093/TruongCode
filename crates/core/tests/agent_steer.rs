@@ -37,6 +37,7 @@ fn default_model() -> ModelSpec {
         id: "test-model".to_owned(),
         provider: "mock".to_owned(),
         context_window: 200_000,
+        max_input: None,
         max_output: 4096,
         supports_thinking: false,
         reasoning_efforts: None,

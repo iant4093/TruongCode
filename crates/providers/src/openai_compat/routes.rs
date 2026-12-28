@@ -355,6 +355,123 @@ mod tests {
     }
 
     #[test]
+    fn gpt_54_mini_uses_standard_functions_on_the_direct_responses_route() {
+        use opencode_core::Provider;
+
+        let endpoint = "https://api.openai.com/v1/responses";
+        let provider = client("openai", endpoint, KEY);
+        let mut req = request("gpt-5.4-mini");
+        req.max_tokens = 128_000;
+        req.tools.push(opencode_core::ToolDefinition::new(
+            "apply_patch",
+            "Apply changes",
+            json!({"type":"object","properties":{}}),
+        ));
+        assert!(provider.supports_tool_documents(&req.model_id));
+        assert!(provider.native_compactor(&req.model_id).is_some());
+        assert!(!provider.supports_fast_mode(&req.model_id));
+        for effort in [
+            None,
+            Some(ReasoningEffort::Low),
+            Some(ReasoningEffort::Medium),
+            Some(ReasoningEffort::High),
+            Some(ReasoningEffort::XHigh),
+        ] {
+            req.reasoning_effort = effort;
+            let (url, protocol, body) = provider.prepare(&req, false).unwrap();
+            assert_eq!(url, endpoint);
+            assert!(matches!(
+                protocol,
+                Protocol::Responses {
+                    report_tier: false,
+                    ..
+                }
+            ));
+            assert_eq!(body["tools"][0]["type"], "function");
+            assert_eq!(body["tools"][0]["name"], "apply_patch");
+            assert_eq!(body["max_output_tokens"], 128_000);
+            assert_eq!(
+                body.get("reasoning").cloned(),
+                effort.map(|value| json!({"effort":value,"summary":"auto"}))
+            );
+            assert!(body.get("service_tier").is_none());
+        }
+        assert!(matches!(
+            provider.prepare(&req, true),
+            Err(ProviderError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn ministral_replays_an_object_argument_tool_turn_without_reasoning_controls() {
+        const ENDPOINT: &str = "https://api.mistral.ai/v1/chat/completions";
+        const MODEL: &str = "ministral-8b-2512";
+        let provider = client("mistral", "https://api.mistral.ai/v1", KEY);
+        let mut req = request(MODEL);
+        req.reasoning_effort = None;
+        req.temperature = Some(0.5);
+        req.tools.push(opencode_core::ToolDefinition::new(
+            "record",
+            "Record value",
+            json!({"type":"object","properties":{"n":{"type":"integer"}}}),
+        ));
+        let (url, protocol, first) = provider.prepare(&req, false).unwrap();
+        assert_eq!(url, ENDPOINT);
+        assert!(matches!(protocol, Protocol::Chat));
+        assert_eq!(first["model"], MODEL);
+        assert_eq!(first["temperature"], 0.5);
+        assert_eq!(first["tools"][0]["function"]["name"], "record");
+        for key in ["reasoning_effort", "reasoning", "thinking", "service_tier"] {
+            assert!(first.get(key).is_none(), "{key}");
+        }
+
+        let mut state = ResponseState::new(Box::pin(futures::stream::empty()), KEY.into());
+        state.configure(&provider, protocol);
+        state.handle_json(&json!({"choices":[{"index":0,"delta":{"tool_calls":[
+            {"index":0,"id":"abc123456","type":"function","function":{"name":"record","arguments":{"n":7}}}
+        ]},"finish_reason":"tool_calls"}]}));
+        state.finalize_on_eof();
+        let chunks = state
+            .queue
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let [StreamChunk::ToolCallStart { call_id, name }, StreamChunk::ToolCallArgsDelta {
+            call_id: owner,
+            delta,
+        }, StreamChunk::Done { stop_reason }] = chunks.as_slice()
+        else {
+            panic!("expected one complete tool call, got {chunks:?}");
+        };
+        assert_eq!(call_id, "abc123456");
+        assert_eq!(call_id, owner);
+        assert_eq!(name, "record");
+        assert_eq!(stop_reason, "tool_calls");
+        let args: Value = serde_json::from_str(delta).unwrap();
+        assert_eq!(args, json!({"n":7}));
+        req.messages.push(message(
+            2,
+            Role::Assistant,
+            vec![MessagePart::tool_call(call_id, name, args)],
+        ));
+        req.messages.push(message(
+            3,
+            Role::Tool,
+            vec![MessagePart::tool_result(call_id, name, "ok", false, false)],
+        ));
+        let (_, _, followup) = provider.prepare(&req, false).unwrap();
+        let rows = &followup["messages"];
+        assert_eq!(rows[1], first["messages"][1]);
+        assert_eq!(rows[2]["tool_calls"][0]["id"], "abc123456");
+        assert_eq!(
+            rows[2]["tool_calls"][0]["function"]["arguments"],
+            r#"{"n":7}"#
+        );
+        assert_eq!(rows[3]["tool_call_id"], "abc123456");
+        assert_eq!(rows[3]["content"], "ok");
+    }
+
+    #[test]
     fn ordinary_tool_history_restores_omitted_arguments_and_keeps_string_results() {
         let call_id = "abc123456";
         for text in ["", "null", r#"{"count":0}"#, " /\\\" \nline\t△\r\n "] {

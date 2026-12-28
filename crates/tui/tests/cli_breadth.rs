@@ -753,6 +753,42 @@ async fn redirected_catalog_ignores_terminal_hint_and_keeps_precise_rates() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn models_show_an_independent_prompt_column_only_for_catalogs_that_declare_it() {
+    let env = CliEnv::new();
+    let baseline = env.run(&["models"], &[]).await;
+    assert_success(&baseline, "models");
+    assert!(!stdout_of(&baseline).contains("PROMPT"));
+    let source = std::fs::read_to_string(&env.models_path).unwrap();
+    std::fs::write(
+        &env.models_path,
+        source.replace(
+            "context_window = 200000",
+            "context_window = 200000\nmax_input = 129000",
+        ),
+    )
+    .unwrap();
+    let table = env.run(&["models"], &[]).await;
+    assert_success(&table, "models");
+    let text = stdout_of(&table);
+    for (needle, expected) in [
+        ("PROVIDER", ["CONTEXT", "PROMPT", "OUTPUT"]),
+        ("test-model", ["200000", "129000", "16384"]),
+        ("test-cheap", ["100000", "-", "8192"]),
+    ] {
+        let fields = text
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert!(fields.windows(3).any(|w| w == expected), "{text}");
+    }
+    let data = env.run_json(&["models", "--json"], &[]).await;
+    assert_eq!(data["models"][0]["max_input"], 129000);
+    assert!(data["models"][1].get("max_input").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn models_json_lists_catalog_costs_caps_default_and_providers() {
     let env = CliEnv::new();
     let payload = env

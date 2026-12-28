@@ -238,10 +238,11 @@ impl ChildModelResolver for CatalogModels {
     fn describe(&self, id: &str) -> Option<String> {
         let index = self.routes.get(id).copied().flatten()?;
         let model = &self.catalog.models[index];
-        let mut description = format!(
-            "{} context · {} max output",
-            model.context_window, model.max_output
-        );
+        let mut description = format!("{} context", model.context_window);
+        if model.max_input.is_some() {
+            description.push_str(&format!(" · {} max input", model.input_window()));
+        }
+        description.push_str(&format!(" · {} max output", model.max_output));
         if model.supports_tools == Some(false) {
             description.insert_str(0, "chat only, no tools · ");
         }

@@ -5,6 +5,7 @@ import type { ModelDto, ReasoningEffort, ReasoningVariantId } from '../contract'
 import { formatTokenRate, modelDisplayName } from '../lib/format';
 import { modelRelease } from '../lib/modelLabel';
 import { modelCost } from '../lib/modelPicker';
+import { modelLimits, validCapacity } from '../lib/modelLimits';
 import { mediaConflict, mediaHints, type StagedMedia } from '../lib/inputMedia';
 import { providerLabel } from '../lib/view';
 
@@ -58,6 +59,7 @@ export function ModelDetails({ model, effort, staged, unavailable, expanded, onT
   const features = [model?.supports_thinking && 'Thinking', model?.supports_caching && 'Prompt caching',
     model?.supports_fast && 'Fast mode'].filter(Boolean);
   const prices = model && modelCost(model) !== 'unknown';
+  const limits = modelLimits(model);
   const variants = model && Array.isArray(model.reasoning_variants) && model.reasoning_variants.length > 0 && (
     <div className="model-details-effort">
       <span>{onChoose ? 'Select model with reasoning effort' : 'Reasoning effort'}</span>
@@ -106,13 +108,17 @@ export function ModelDetails({ model, effort, staged, unavailable, expanded, onT
               {release && <div><dt>Released</dt><dd><time dateTime={release.released}>{release.released}</time></dd></div>}
               {model.supports_tools === false && <div><dt>Tools</dt><dd>Chat only</dd></div>}
               {!prices && <div><dt>Pricing</dt><dd>Unknown</dd></div>}
-              {model.context_window > 0 && Number.isFinite(model.context_window) && (
+              {validCapacity(model.context_window) && (
                 <div><dt>Context</dt><dd>{decimals.format(model.context_window)} tokens</dd></div>
               )}
-              {model.max_output > 0 && Number.isFinite(model.max_output) && (
+              {limits && (
+                <div><dt>Input limit</dt><dd>{decimals.format(limits.input)} tokens</dd></div>
+              )}
+              {validCapacity(model.max_output) && (
                 <div><dt>Output limit</dt><dd>{decimals.format(model.max_output)} tokens</dd></div>
               )}
             </dl>
+            {limits && validCapacity(model.context_window) && <p>Input and output share the context window.</p>}
             {prices && (
               <dl className="model-details-rates" aria-label="Price per million tokens">
                 <div><dt>Input / 1M</dt><dd>{formatTokenRate(model.input_cost_per_mtok)}</dd></div>

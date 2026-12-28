@@ -121,6 +121,7 @@ mod tests {
             id: id.to_owned(),
             provider: "fixture".into(),
             context_window: 8192,
+            max_input: None,
             max_output: 1024,
             supports_thinking: false,
             reasoning_efforts: None,

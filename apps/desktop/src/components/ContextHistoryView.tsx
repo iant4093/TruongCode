@@ -117,6 +117,8 @@ export function ContextHistoryView({ entries, turns, onJump, onOverview }: Props
         <>
           <dl className="context-totals tabular">
             <div><dt>Catalog context limit</dt><dd>{entry.limit === null ? 'Unavailable' : count(entry.limit)}</dd></div>
+            {entry.limits && <div><dt>Input limit</dt><dd>{count(entry.limits.input)}</dd></div>}
+            {entry.limits?.output && <div><dt>Output limit</dt><dd>{count(entry.limits.output)}</dd></div>}
             <div><dt>Reported input</dt><dd>{count(entry.input)}</dd></div>
             <div><dt>Cache reads</dt><dd>{count(entry.read)}</dd></div>
             <div><dt>Cache writes</dt><dd>{count(entry.written)}</dd></div>

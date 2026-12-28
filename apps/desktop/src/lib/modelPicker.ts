@@ -15,6 +15,7 @@ import type { ModelDto } from '../contract';
 import type { RecentModel } from './modelRecents';
 import { firstModelChoices, matchModels } from './modelSearch';
 import { modelRelease } from './modelLabel';
+import { modelLimits, validCapacity } from './modelLimits';
 import { mediaSearchTerms } from './inputMedia';
 import { formatContextWindow, modelDisplayName } from './format';
 import { providerLabel } from './view';
@@ -33,6 +34,7 @@ export interface ModelPickerRow {
   /** Compact context label (`200k`, `1M`); empty when unknown. */
   contextLabel: string;
   contextWindow: number;
+  inputLimit?: number;
   /** Zero input + zero output cost → `Free` badge. */
   free: boolean;
   favourite: boolean;
@@ -163,6 +165,7 @@ export function buildModelPicker(
 
   const makeRow = (model: ModelDto): ModelPickerRow => {
     const release = modelRelease(model.release);
+    const limits = modelLimits(model);
     return {
       id: model.id,
       ...(release && { release }),
@@ -170,8 +173,9 @@ export function buildModelPicker(
       ...(model.supports_tools === false && { chatOnly: true }),
       name: release?.name ?? modelDisplayName(model.id),
       provider: model.provider,
-      contextLabel: formatContextWindow(model.context_window),
+      contextLabel: validCapacity(model.context_window) ? formatContextWindow(model.context_window) : '',
       contextWindow: model.context_window,
+      ...(limits && { inputLimit: limits.input }),
       free: isFreeModel(model),
       favourite: favourites.has(model.id),
       current: model.id === input.currentModelId,

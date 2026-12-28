@@ -1,3 +1,78 @@
+/** Use the original leading whitespace as the first line's indent. A tab
+ * is measured from the start of a line, so isolate mixed tabs and spaces
+ * from the negative text indent used to align continuation lines. Bound
+ * deep leading whitespace by the same amount as the continuation indent. */
+function indentLine(line: HTMLElement, prefix: string, plain?: string) {
+  let columns = 0;
+  for (const char of prefix) columns += char === '\t' ? 8 - columns % 8 : 1;
+  const lead = document.createElement('span');
+  lead.className = 'md-code-lead';
+  if (plain !== undefined) {
+    lead.textContent = prefix;
+    line.append(lead, plain.slice(prefix.length));
+  } else {
+    const source = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+    let rest = prefix.length;
+    for (let node = source.nextNode(); node; node = source.nextNode()) {
+      const length = (node as Text).length;
+      if (length < rest) {
+        rest -= length;
+        continue;
+      }
+      const range = document.createRange();
+      range.setStart(line, 0);
+      range.setEnd(node, rest);
+      lead.append(range.extractContents());
+      line.prepend(lead);
+      break;
+    }
+  }
+  line.classList.add('md-code-indent');
+  line.style.setProperty('--code-indent', columns + 'ch');
+}
+
+const prepared = new WeakSet<HTMLElement>();
+
+/** Shiki has one span per line. Plain fences and lazy syntax pages start
+ * with just one text node. Group only indented lines, once before first
+ * paint, leaving the real newline characters between them. Never split
+ * nodes on Wrap, resize, Find, theme updates or virtual page exposure. */
+function prepareIndents(code: HTMLElement, budget: { rows: number; chars: number }) {
+  if (prepared.has(code)) return;
+  prepared.add(code);
+  const pages = code.querySelectorAll<HTMLElement>(':scope > .md-code-page');
+  for (const page of pages.length ? pages : [code]) {
+    if (budget.rows <= 0) return;
+    const node = page.firstChild;
+    if (!(node instanceof Text) || node !== page.lastChild || node.length > budget.chars) continue;
+    budget.chars -= node.length;
+    const source = node.data;
+    const group = document.createDocumentFragment();
+    let from = 0;
+    for (const match of source.matchAll(/^([ \t]+)[^ \t\n][^\n]*/gm)) {
+      if (match.index > from) group.append(source.slice(from, match.index));
+      const line = document.createElement('span');
+      indentLine(line, match[1], match[0]);
+      group.append(line);
+      from = match.index + match[0].length;
+      if (--budget.rows === 0) break;
+    }
+    if (from) {
+      if (from < source.length) group.append(source.slice(from));
+      page.replaceChildren(group);
+    }
+  }
+  for (const line of code.querySelectorAll<HTMLElement>(':scope > .line')) {
+    if (budget.rows <= 0) return;
+    const text = line.textContent ?? '';
+    if (text.includes('\n')) continue;
+    const prefix = /^([ \t]+)[^ \t]/.exec(text)?.[1];
+    if (!prefix) continue;
+    indentLine(line, prefix);
+    budget.rows--;
+  }
+}
+
 interface Block {
   index: number;
   card: HTMLElement;
@@ -12,9 +87,11 @@ interface Block {
  * panel resizing and zoom. Never duplicate or rewrite the selectable source. */
 export function observeCodeBlocks(root: HTMLElement, overrides: Map<number, boolean>) {
   const blocks: Block[] = [];
+  const budget = { rows: 2_000, chars: 96 * 1024 };
   for (const card of root.querySelectorAll<HTMLElement>('.md-code')) {
     const pre = card.querySelector('pre');
     const code = pre?.querySelector('code');
+    if (code) prepareIndents(code, budget);
     if (pre && code) blocks.push({
       card, pre, code, index: blocks.length, button: card.querySelector('[data-code-wrap]'),
       width: -1, overflows: false,

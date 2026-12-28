@@ -356,7 +356,7 @@ pub struct AgentRunnerConfig {
     /// [`super::default_tool_output_dir`] (`${TMPDIR}/opencode-rs/outputs`).
     /// Tests point this at a per-test temp directory so no state leaks.
     pub tool_output_dir: Option<PathBuf>,
-    /// Context-usage fraction of the working window at or above which the
+    /// Usage fraction of the working input window at or above which the
     /// runner automatically compacts the conversation before the next provider
     /// request. Defaults to [`DEFAULT_COMPACTION_THRESHOLD`] (`0.80`); values
     /// are clamped to `0.0..=1.0` (non-finite values use the default). See
@@ -566,7 +566,7 @@ impl AgentRunnerConfig {
     }
 
     /// Set the automatic compaction threshold (a fraction of
-    /// `model.context_window`). An explicit threshold keeps the full context
+    /// `model.input_window()`). An explicit threshold keeps the full input
     /// window even when set to 0.80. It never enables a disabled policy.
     ///
     /// Finite values are clamped to `0.0..=1.0`; non-finite values fall back to
@@ -2036,7 +2036,7 @@ impl AgentRunner {
         let mut can_prepare = self.background_compaction && prompt.is_some();
         let mut early_summary = None;
         let reduced_window =
-            automatic.is_some_and(|budget| budget.window < config.model.context_window);
+            automatic.is_some_and(|budget| budget.window < config.model.input_window());
         let mut overflow_retried = false;
         let mut shortened_notice = false;
         let mut exhausted_notice = false;
@@ -2285,7 +2285,7 @@ impl AgentRunner {
                     fatal: false,
                 });
             }
-            if route.schema_fills_window(&request, config.model.context_window) {
+            if route.schema_fills_window(&request, config.model.input_window()) {
                 return Err(self.abort_turn(steps.saturating_sub(1), AgentError::Config("The answer schema plus instructions fill this model's context window. Shorten the schema or choose a larger model.".into())));
             }
             let offered = !request.tools.is_empty();

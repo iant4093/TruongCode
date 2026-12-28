@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { ProviderDiagnostics } from '../components/ProviderDiagnostics';
 import type { InputMedia, SetupInfo, SetupProvider } from '../contract';
 import { providerReport } from '../lib/providerDiagnostics';
 import { model } from './fixtures';
@@ -27,6 +30,28 @@ function selection() {
 }
 
 describe('local provider diagnostics', () => {
+  it('checks the prompt limit against the same setup declaration before disclosing capacities', () => {
+    const { board, info, selected, row } = selection();
+    selected.context_window = row.context_window = 400_000;
+    selected.max_output = 128_000;
+    row.max_input = 272_000;
+    expect(providerReport(board, info)).toEqual({ status: 'changed' });
+    selected.max_input = 272_000;
+    const report = providerReport(board, info);
+    expect(report).toMatchObject({ status: 'ready', limits: { input: 272_000, output: 128_000 } });
+    expect(JSON.stringify(report)).not.toContain('PRIVATE');
+    const panel = () => renderToStaticMarkup(createElement(ProviderDiagnostics, {
+      report: providerReport(board, info), onRefresh: vi.fn(),
+    }));
+    expect(panel()).toContain('<dt>Input limit</dt><dd>272,000 tokens</dd>');
+    expect(panel()).toContain('<dt>Output limit</dt><dd>128,000 tokens</dd>');
+    row.max_input = 271_000;
+    expect(providerReport(board, info)).toEqual({ status: 'changed' });
+    expect(panel()).not.toMatch(/Input limit|PRIVATE|272,000/);
+    selected.max_input = row.max_input = 400_001;
+    expect(providerReport(board, info)).toEqual({ status: 'changed' });
+  });
+
   it('matches only the current effective model and exact provider, ignoring preferred defaults and labels', () => {
     const { board, info, provider, row, other } = selection();
     const getter = vi.fn(() => { throw new Error('Must not read private information'); });

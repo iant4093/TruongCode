@@ -128,6 +128,25 @@ it('uses Mac navigation in the search field only and preserves IME, selection, p
   expect(star).not.toHaveBeenCalled();
 });
 
+it('reads separate prompt and reply limits from the exact highlighted model and drops them on a route refresh', () => {
+  const capped = { ...alias, context_window: 400_000, max_input: 272_000, max_output: 128_000 };
+  show({ models: [capped, exact] });
+  const option = () => host.querySelector<HTMLElement>('[aria-selected=true][role=option]')!;
+  expect(option().getAttribute('aria-description')).toContain('400k context · Input limit 272,000 tokens');
+  expect(option().querySelector('.model-picker-context > span')?.textContent).toBe('272k input');
+  expect(details().textContent).toContain('Context400,000 tokensInput limit272,000 tokensOutput limit128,000 tokens');
+  expect(details().textContent).toContain('Input and output share the context window.');
+  type(exact.id);
+  expect(active()).toBe(exact.id);
+  expect(details().textContent).not.toMatch(/Input limit|272,000/);
+  expect(option().getAttribute('aria-description')).not.toContain('Input limit');
+  show({ models: [alias, { ...exact, max_input: 96_000 }] });
+  expect(details().textContent).toContain('Input limit96,000 tokens');
+  show({ models: [alias, { ...exact, max_input: 1.5 }] });
+  expect(details().textContent).not.toContain('Input limit');
+  expect(select).not.toHaveBeenCalled();
+});
+
 it('keeps the serving provider on favourites, separates route costs and uses actual effort and media metadata', () => {
   show();
   expect(document.activeElement).toBe(search());

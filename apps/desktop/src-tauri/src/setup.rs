@@ -103,6 +103,9 @@ pub struct SetupModel {
     pub supports_tools: Option<bool>,
     /// Context window size in tokens.
     pub context_window: u32,
+    /// Effective prompt ceiling when specified separately by the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input: Option<u32>,
     /// Whether this model exposes reasoning variants (badge in the picker).
     pub reasoning: bool,
     /// True when the model is genuinely free with the user's own key (OpenRouter
@@ -573,6 +576,7 @@ where
                 input_media: model.input_media.clone(),
                 supports_tools: model.supports_tools,
                 context_window: model.context_window,
+                max_input: model.max_input.map(|_| model.input_window()),
                 reasoning: model.supports_reasoning_effort(),
                 // OpenCode's zero-cost catalog entries are only free inside
                 // OpenCode; this app needs an OpenCode key/plan for them, so
@@ -1098,7 +1102,7 @@ pub fn prepare_custom_provider(
         base_url: base_url.clone(),
         api_key_env: api_key_env.clone(),
     };
-    let specs = model_settings::build_specs(
+    let mut specs = model_settings::build_specs(
         &id,
         &model_ids,
         catalog_ids,
@@ -1111,6 +1115,19 @@ pub fn prepare_custom_provider(
             || previous.api_key_env != spec.api_key_env
             || previous.base_url.trim_end_matches('/') != base_url
     });
+    // The setup form doesn't edit independent prompt limits. Keep an
+    // existing declaration only for the same endpoint, local ID and wire
+    // name. Never inherit a similarly named bundled or rerouted model.
+    if let Some(previous) = user.provider(&id).filter(|_| !new_endpoint) {
+        for model in &mut specs {
+            if previous.model_aliases.get(&model.id) == spec.model_aliases.get(&model.id) {
+                model.max_input = user
+                    .model(&model.id)
+                    .filter(|old| old.provider == id)
+                    .and_then(|old| old.max_input);
+            }
+        }
+    }
     user.providers.retain(|provider| provider.id != id);
     user.providers.push(spec);
     user.models.retain(|model| model.provider != id);
@@ -1385,7 +1402,20 @@ mod tests {
             .expect("openai provider");
         assert_eq!(openai.label, "OpenAI (GPT)");
         assert_eq!(openai.recommended_model, "gpt-6.3-astra");
-        assert_eq!(openai.models.len(), 7);
+        assert_eq!(openai.models.len(), 8);
+        let mini = openai
+            .models
+            .iter()
+            .find(|m| m.id == "gpt-5.4-mini")
+            .unwrap();
+        assert_eq!(mini.context_window, 400_000);
+        assert_eq!(mini.max_input, Some(272_000));
+        assert_eq!(serde_json::to_value(mini).unwrap()["max_input"], 272_000);
+        let legacy = openai.models.iter().find(|m| m.id == "gpt-4.1").unwrap();
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("max_input")
+            .is_none());
         assert_eq!(openai.models[0].id, "gpt-6.3-astra");
         assert_eq!(openai.models[0].context_window, 1_050_000);
         assert!(openai.models.iter().any(|m| m.id == "gpt-4.1"));
@@ -2382,6 +2412,63 @@ max_output = 2048
             assert!(serde_json::from_value::<CustomModelSettings>(value).is_err());
         }
         assert!(!paths.user_model_catalog().exists());
+    }
+
+    #[test]
+    fn independent_input_limit_survives_only_same_gateway_and_remote_id() {
+        let (_dir, _workspace, paths) = workspace_fixture();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        let base = load_model_catalog(None).unwrap();
+        let id = "gpt-5.4-mini";
+        let gateway = "http://localhost:1234/v1";
+        let custom = custom_input("mine", gateway, &[id, "own"]);
+        let first = prepare_custom_provider(&paths, &base, &custom).unwrap();
+        let alias = first.selected_model(id);
+        assert_eq!(alias, "mine/gpt-5.4-mini");
+        assert_eq!(first.catalog.model(alias).unwrap().max_input, None);
+        let mut saved: ModelCatalog = toml::from_str(&first.serialized).unwrap();
+        for model in &mut saved.models {
+            assert_eq!(model.provider, "mine");
+            model.max_input =
+                std::num::NonZeroU32::new(if model.id == alias { 20_000 } else { 30_000 });
+        }
+        let path = paths.user_model_catalog();
+        fs::write(&path, toml::to_string(&saved).unwrap()).unwrap();
+        let mut edit = custom_input("mine", "http://localhost:1234/v1/", &["new", "own", id]);
+        edit.context_window = Some(24_000);
+        let next = prepare_custom_provider(&paths, &base, &edit).unwrap();
+        assert_eq!(next.catalog.model(alias).unwrap().input_window(), 20_000);
+        assert_eq!(next.catalog.model("own").unwrap().input_window(), 24_000);
+        assert_eq!(next.catalog.model("new").unwrap().max_input, None);
+        assert_eq!(next.catalog.model(id).unwrap().input_window(), 272_000);
+        let persisted: ModelCatalog = toml::from_str(&next.serialized).unwrap();
+        assert_eq!(
+            persisted.model("own").unwrap().max_input.unwrap().get(),
+            30_000
+        );
+        edit.base_url = "http://localhost:2345/v1".into();
+        let changed = prepare_custom_provider(&paths, &base, &edit).unwrap();
+        assert!(changed
+            .catalog
+            .models
+            .iter()
+            .filter(|m| m.provider == "mine")
+            .all(|m| m.max_input.is_none()));
+        saved.providers[0]
+            .model_aliases
+            .insert("own".into(), "old-remote".into());
+        fs::write(&path, toml::to_string(&saved).unwrap()).unwrap();
+        let swapped = prepare_custom_provider(&paths, &base, &custom).unwrap();
+        let other = swapped.selected_model("own");
+        assert_ne!(other, "own");
+        assert_eq!(swapped.catalog.model(other).unwrap().max_input, None);
+        let raw = toml::to_string(&saved)
+            .unwrap()
+            .replace("max_input = 30000", "max_input = 0");
+        assert!(raw.contains("max_input = 0"));
+        fs::write(&path, &raw).unwrap();
+        assert!(prepare_custom_provider(&paths, &base, &custom).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), raw);
     }
 
     #[test]

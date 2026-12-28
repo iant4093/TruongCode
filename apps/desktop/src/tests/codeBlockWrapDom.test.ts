@@ -123,6 +123,42 @@ it('applies chat defaults to both plain and highlighted blocks, with reversible 
   expect([wrapped(), wrapped(1)]).toEqual([false, false]);
 });
 
+it('tracks each source indent, including tab stops, without changing the selectable source on reflow', async () => {
+  const code = ['value', '    next', '   ', '\t  tail', '  \t\tend <html>'].join('\n');
+  await render(fence(code));
+  const rows = [...card().querySelectorAll<HTMLElement>('.md-code-indent')];
+  expect(rows.map((row) => row.style.getPropertyValue('--code-indent'))).toEqual(['4ch', '10ch', '16ch']);
+  expect(rows.map((row) => row.textContent)).toEqual(['    next', '\t  tail', '  \t\tend <html>']);
+  expect(rows[2].querySelector('html')).toBeNull();
+  const anchor = rows[2].lastChild!;
+  const focus = rows[0].lastChild!;
+  const selected = window.getSelection()!;
+  selected.setBaseAndExtent(anchor, 2, focus, 0);
+  const before = selected.toString();
+  expect(before).toBe('next\n   \n\t  tail\n  \t\ten');
+  await click(wrap());
+  for (width of [400, 0, 130]) {
+    resize();
+    expect(wrapped()).toBe(true);
+    expect(selected.toString()).toBe(before);
+    expect(selected.anchorNode).toBe(anchor);
+    expect(selected.focusNode).toBe(focus);
+  }
+  await click(card().querySelector('[data-code-copy]')!);
+  expect(copy).toHaveBeenCalledExactlyOnceWith(code);
+});
+
+it('leaves unindented or oversized plain blocks as one node and bounds repeated indentation', async () => {
+  const giant = '    <script>' + ' '.repeat(97 * 1024);
+  const many = Array.from({ length: 2_023 }, () => '  line').join('\n');
+  await render([fence('raw\nlines'), fence(giant), fence(many)].join('\n\n'));
+  expect(pre().querySelector('code')?.childNodes).toHaveLength(1);
+  expect(pre(1).querySelector('code')?.childNodes).toHaveLength(1);
+  expect(pre(1).textContent).toBe(giant);
+  expect(pre(2).querySelectorAll('.md-code-indent')).toHaveLength(2_000);
+  expect(pre(2).textContent).toBe(many);
+});
+
 it('remeasures unwrapped content as a nested or initially hidden block gains and loses width', async () => {
   width = 0;
   await render('> ' + fence(source).replaceAll('\n', '\n> '));

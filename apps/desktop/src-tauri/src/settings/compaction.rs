@@ -226,7 +226,7 @@ pub(crate) fn overview(runtime: &Runtime, raw: &toml::Table) -> Option<Compactio
     };
     let window = budget
         .map(|b| b.window)
-        .unwrap_or(runtime.model.context_window);
+        .unwrap_or_else(|| runtime.model.input_window());
     Some(CompactionOverview {
         native_routes,
         native_available,

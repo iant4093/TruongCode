@@ -138,6 +138,11 @@ export function UsageDialog({ details, entries, turns, onJump, onClose, onCompac
             {changed && last.status === 'measured' && (
               <p>Last reading on {details.previousLabel || 'a previous model'} used {count(last.used)} tokens.</p>
             )}
+            {details.limits && <p>
+              {limit > 0 && 'Input and output share the ' + count(limit) + '-token context. '}
+              Input limit {count(details.limits.input)} tokens
+              {details.limits.output && ' · Output limit ' + count(details.limits.output) + ' tokens'}.
+            </p>}
             {showAuto && (
               <p>Automatic compaction starts at {count(trigger)} tokens
                 {policy?.working_window && policy.working_window < limit

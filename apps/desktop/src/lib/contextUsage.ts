@@ -4,6 +4,7 @@ import type { ContextPolicy, MessageDto, ModelDto, TokenUsage } from '../contrac
 import { appendContext, contextReading, type ContextEntry } from './contextHistory';
 import { confirmedEstimates, type EstimatedInput } from './contextEstimate';
 import type { TokenTotalsView } from './ledger';
+import { modelLimits } from './modelLimits';
 
 type Measurement =
   | { status: 'empty' | 'compacted' | 'unreported' }
@@ -147,8 +148,11 @@ export function contextDetails(
   history: ContextHistory, totals: TokenTotalsView, active: string, models: readonly ModelDto[],
 ) {
   const label = (id: string) => /^[A-Za-z0-9._:+@/-]{1,160}$/u.test(id) ? id : null;
-  const selected = models.find((model) => model.id === active);
+  const selectedIndex = models.findIndex((model) => model.id === active);
+  const selected = models[selectedIndex];
   const limit = tokens(selected?.context_window ?? 0);
+  const limits = selected?.max_input !== undefined && !models.some((model, i) => i !== selectedIndex && model.id === active)
+    ? modelLimits(selected) : undefined;
   const last = history.measurement;
   const changed = last.status === 'measured' && last.model !== active;
   const previousLabel = last.status === 'measured' && models.some((entry) => entry.id === last.model)
@@ -161,6 +165,7 @@ export function contextDetails(
   return {
     active: (selected && label(active)) || 'Current model', previousLabel,
     limit, used, fraction, changed, last, policy,
+    ...(limits && { limits }),
     input, output, total: input + output,
     read: tokens(totals.cacheReadTokens), written: tokens(totals.cacheWriteTokens),
     cost: Number.isFinite(totals.costUsd) ? Math.max(0, totals.costUsd) : 0,

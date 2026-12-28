@@ -113,6 +113,46 @@ fn compaction_ipc_requires_complete_typed_settings_and_decimal_percentages() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_prompt_window_drives_both_manual_and_automatic_settings_previews() {
+    for automatic in [true, false] {
+        let provider = MockProvider::start(Vec::new()).await;
+        let fixture = WorkspaceFixture::new(&provider.base_url);
+        let path = &fixture.paths.global_config;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            format!("[compaction]\nauto={automatic}\nbuffer=16000\n"),
+        )
+        .unwrap();
+        let catalog = fixture.paths.model_catalog.as_deref().unwrap();
+        let source = std::fs::read_to_string(catalog).unwrap();
+        let changed = source.replace(
+            "context_window = 200000",
+            "context_window = 200000\nmax_input = 120000",
+        );
+        std::fs::write(catalog, changed).unwrap();
+        let (app, _) = start_runtime(&fixture).await;
+        let board = app.bootstrap().await.unwrap();
+        let selected = board.models.iter().find(|m| m.id == TEST_MODEL).unwrap();
+        assert_eq!(
+            (
+                selected.context_window,
+                selected.max_input,
+                selected.max_output
+            ),
+            (200_000, Some(120_000), 16_384)
+        );
+        let overview = app.settings_overview().await.unwrap().compaction.unwrap();
+        assert_eq!(overview.effective.automatic, automatic);
+        assert_eq!(overview.window, Some(120_000));
+        assert_eq!(overview.trigger_tokens, automatic.then_some(104_000));
+        assert_eq!(provider.request_count(), 0);
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reviewed_compaction_ipc_keeps_project_vetoes_and_verifies_the_workspace_and_previous_values(
 ) {
     let provider = MockProvider::start(Vec::new()).await;
