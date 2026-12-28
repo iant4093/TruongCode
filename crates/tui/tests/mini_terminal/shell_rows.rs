@@ -125,3 +125,49 @@ fn late_width_reports_never_swallow_draft_text_paste_navigation_or_quit() {
         assert!(!Pty::primary(&term.bytes).contains("WIDE_"));
     }
 }
+
+#[test]
+fn wide_emoji_uses_separate_terminal_cells_and_keeps_a_single_editable_grapheme() {
+    for args in [&["--wide-emoji"][..], &["mini", "--wide-emoji"][..]] {
+        let root = tempfile::tempdir().unwrap();
+        let (command, _) = Pty::session_fixture(
+            root.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut term = Pty::attach_with_size(command, false, geometry(30, 100));
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(30.try_into().unwrap(), 100.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        let prompt = if args[0] == "mini" {
+            "Ask or type /"
+        } else {
+            "Ask opencode-rs"
+        };
+        term.wait_for_draft_frame(prompt);
+        term.wait("H");
+        screen.wait(&mut term, &[prompt, "● ready"]);
+        let start = screen.parser.screen().cursor_position();
+        term.send(b"\x1b[?2027;0$y");
+        term.send("👍🏽".as_bytes());
+        term.wait_for_draft_frame("🏽");
+        term.wait("H");
+        screen.parser.process(&term.bytes[screen.parsed..term.mark]);
+        screen.parsed = term.mark;
+        assert_eq!(
+            screen.parser.screen().cursor_position(),
+            (start.0, start.1 + 4)
+        );
+        term.send(b"\x1b[D\x1b[200~LEFT\x1b[201~");
+        screen.wait(&mut term, &["LEFT👍🏽"]);
+        term.send(b"\x1b[C\x7f!");
+        screen.check(&mut term, &["LEFT!"], &["🏽", "👍", "2027;"]);
+        term.shutdown();
+        assert!(!Pty::primary(&term.bytes).contains("LEFT!"));
+    }
+}

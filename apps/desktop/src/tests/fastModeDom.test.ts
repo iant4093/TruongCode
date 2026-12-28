@@ -23,6 +23,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const primary = session({ model_id: 'test' });
+const displayTarget = { kind: 'chat', workspace: '/work/demo', sessionId: SESSION_ID, createdAt: primary.created_at };
 const supported = model({ id: 'test', provider: 'openai', supports_fast: true });
 const target = {
   sessionId: SESSION_ID, workspace: '/work/demo', provider: 'openai', modelId: 'test', mode: 'build', agent: 'build',
@@ -140,13 +141,21 @@ it.each([false, true])('pays for only one direct turn and keeps normal requests 
   expect(bridge.send).not.toHaveBeenCalled();
   await key('Enter', input());
   expect(bridge.send.mock.calls).toEqual([[
-    { prompt: 'Run the checks', fast: { ...target, sessionId: draft ? null : SESSION_ID } },
+    {
+      prompt: 'Run the checks', fast: { ...target, sessionId: draft ? null : SESSION_ID },
+      displayTarget: draft ? { kind: 'draft', workspace: '/work/demo' } : displayTarget,
+    },
   ]]);
   expect(speed().getAttribute('aria-pressed')).toBe('false');
   await refresh({ session: primary });
   await type('Continue');
   await key('Enter', input());
-  expect(bridge.send).toHaveBeenLastCalledWith({ prompt: 'Continue' });
+  // A legacy response with a previously listed ID has no creation
+  // receipt. A finished event alone cannot adopt that row for a draft.
+  expect(bridge.send).toHaveBeenLastCalledWith({
+    displayTarget: draft ? { kind: 'draft', workspace: '/work/demo' } : displayTarget,
+    prompt: 'Continue',
+  });
 });
 
 it('restores a rejected draft at standard speed and never saves consent across reloads', async () => {
@@ -164,7 +173,7 @@ it('restores a rejected draft at standard speed and never saves consent across r
   expect(input().value).toBe('Try again');
   expect(speed().getAttribute('aria-pressed')).toBe('false');
   await key('Enter', input());
-  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'Try again', fast: target }], [{ prompt: 'Try again' }]]);
+  expect(bridge.send.mock.calls).toEqual([[{ displayTarget, prompt: 'Try again', fast: target }], [{ displayTarget, prompt: 'Try again' }]]);
 });
 
 it('disarms on replacement and never reuses a dismissed confirmation after a permission request', async () => {
@@ -222,7 +231,7 @@ it('revokes Fast confirmation when the same agent disappears and does not re-arm
   expect(speed().getAttribute('aria-pressed')).toBe('false');
   await refresh({ agents: [inspector] });
   await key('Enter', input());
-  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'Keep this private draft' }]]);
+  expect(bridge.send.mock.calls).toEqual([[{ displayTarget, prompt: 'Keep this private draft' }]]);
 });
 
 it('keeps saved submit chords local, live and subject to confirmation, IME and anti-repeat guards', async () => {
@@ -247,7 +256,7 @@ it('keeps saved submit chords local, live and subject to confirmation, IME and a
   await key('F2', input(), { repeat: true });
   expect(bridge.send).not.toHaveBeenCalled();
   await key('F2', input());
-  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'Send\nit', fast: target }]]);
+  expect(bridge.send.mock.calls).toEqual([[{ displayTarget, prompt: 'Send\nit', fast: target }]]);
 });
 
 it('does not route local composer bindings through the shell or into a paid queue drain', async () => {
@@ -280,7 +289,7 @@ it('sends idle Queue first directly at standard speed and never consumes consent
   expect(speed().getAttribute('aria-pressed')).toBe('true');
   await type('Queue first while idle');
   await key('F2', input());
-  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'Queue first while idle' }]]);
+  expect(bridge.send.mock.calls).toEqual([[{ displayTarget, prompt: 'Queue first while idle' }]]);
   expect(speed().getAttribute('aria-pressed')).toBe('false');
 });
 
@@ -293,7 +302,7 @@ it('keeps in-place a one-turn display choice without bypassing Fast confirmation
   expect(bridge.send).not.toHaveBeenCalled();
   await confirm();
   await key('F3', input());
-  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'Stay here', fast: target }]]);
+  expect(bridge.send.mock.calls).toEqual([[{ displayTarget, prompt: 'Stay here', fast: target }]]);
   expect(speed().getAttribute('aria-pressed')).toBe('false');
 });
 
@@ -318,7 +327,7 @@ it('accepts only one simultaneous submit and never includes an opt-in on a steer
       key: 'Enter', bubbles: true, cancelable: true,
     }));
   });
-  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'First', fast: target }]]);
+  expect(bridge.send.mock.calls).toEqual([[{ displayTarget, prompt: 'First', fast: target }]]);
   await type('Prioritize tests');
   await key('Enter', input());
   expect(bridge.invoke).toHaveBeenCalledWith('steer_prompt', { prompt: 'Prioritize tests' });
@@ -344,7 +353,7 @@ it.each([false, true])('only direct Enter can send an attachment with priority (
   await key('Enter', input(), { altKey });
   expect(bridge.send.mock.calls).toEqual([[
     {
-      prompt: '', attachments: [{ media_type: 'image/png', name: 'a.png', data }],
+      displayTarget, prompt: '', attachments: [{ media_type: 'image/png', name: 'a.png', data }],
       ...(altKey ? {} : { fast: target }),
     },
   ]]);
@@ -384,6 +393,7 @@ it('never lets an old project menu commandeer a custom /fast in the current proj
   await type('/fast lint');
   await key('Enter', input());
   expect(bridge.send.mock.calls).toEqual([[{
+    displayTarget: { ...displayTarget, workspace: '/work/next' },
     prompt: 'Check lint', overrides: { agent: 'plan', model: null, subtask: false },
   }]]);
   expect(dialog()).toBeNull();
@@ -400,7 +410,7 @@ it('discovers slash aliases, preserves a custom /fast and sends its expansion at
   expect(bridge.send).not.toHaveBeenCalled();
   await type('/fast changes');
   await key('Enter', input());
-  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'Review changes' }]]);
+  expect(bridge.send.mock.calls).toEqual([[{ displayTarget, prompt: 'Review changes' }]]);
   expect(speed().getAttribute('aria-pressed')).toBe('false');
 });
 
@@ -419,4 +429,38 @@ it.each(['worker', 'busy', 'unknown', 'disabled'])('prevents priority processing
     expect(dialog()).toBeNull();
   }
   expect(bridge.send).not.toHaveBeenCalled();
+});
+
+it('restores a direct draft after a late destination mismatch without submitting to the new display', async () => {
+  await mount();
+  const prompt = 'This belongs only in the original chat';
+  let refuse!: (reason: Error) => void;
+  bridge.send.mockReturnValueOnce(new Promise((_, reject) => { refuse = reject; }));
+  await type(prompt);
+  await key('Enter', input());
+  expect(bridge.send.mock.calls).toEqual([[{ prompt, displayTarget }]]);
+  await act(async () => {
+    refuse(new Error('The displayed chat or project changed. Check the destination before sending again.'));
+  });
+  expect(input().value).toBe(prompt);
+  expect(bridge.send.mock.calls).toEqual([[{ prompt, displayTarget }]]);
+  expect(bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt_to_session' || name === 'steer_prompt')).toEqual([]);
+});
+
+it('binds the second prompt to the exact chat in a verified first-send receipt', async () => {
+  displayed = { ...displayed, session: null, sessions: [], messages: [] };
+  bridge.send.mockResolvedValueOnce({
+    session_id: primary.id, created_session_at: primary.created_at, created_workspace: '/work/demo',
+  });
+  await mount();
+  await type('Start');
+  await arm();
+  await key('Enter', input());
+  await refresh({ session: primary, sessions: [primary] });
+  await type('Continue');
+  await key('Enter', input());
+  expect(bridge.send.mock.calls).toEqual([
+    [{ prompt: 'Start', displayTarget: { kind: 'draft', workspace: '/work/demo' }, fast: { ...target, sessionId: null } }],
+    [{ prompt: 'Continue', displayTarget }],
+  ]);
 });

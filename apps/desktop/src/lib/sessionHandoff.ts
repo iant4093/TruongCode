@@ -1,5 +1,6 @@
-import type { AgentEvent, MessageDto, SessionDetail } from '../contract';
+import type { AgentEvent, MessageDto, SessionDetail, WorkspaceSnapshot } from '../contract';
 import type { WorkbenchState } from './workbench';
+import { matchesRestoredSnapshot, type ClosedOwner } from './closedTabHistory';
 import { normalizeSessionId } from './sessionMentions';
 import { validAccessWorkspace } from './workspaceAccess';
 
@@ -13,6 +14,18 @@ const encoder = new TextEncoder();
 function canonicalId(id: string): boolean {
   return typeof id === 'string' && id.length === 36 && normalizeSessionId(id) === id &&
     id !== '00000000-0000-0000-0000-000000000000';
+}
+
+/** A delayed response can justify a return to a previous root only when it
+ * identifies one primary chat in the actual displayed workspace. */
+export function verifiedHistoryDisplay(snapshot: WorkspaceSnapshot, id: string, expected?: ClosedOwner) {
+  const row = snapshot.session;
+  if (!row || !canonicalId(id) || !validAccessWorkspace(snapshot.workspace_path) ||
+      !Number.isSafeInteger(row.created_at) || row.created_at <= 0 ||
+      snapshot.sessions.filter(session => session.id === id).length !== 1) return false;
+  return !!matchesRestoredSnapshot(snapshot, id, expected ?? {
+    workspace: snapshot.workspace_path, createdAt: row.created_at,
+  });
 }
 
 /** This event has no authority to create a chat, change workspace, infer a

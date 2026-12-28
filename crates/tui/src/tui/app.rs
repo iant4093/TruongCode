@@ -954,6 +954,7 @@ impl Host {
         state.install_agent_choices(agent_choices(&runtime), &runtime.loaded.paths);
         state.file_menu.guarded = true;
         state.mini_replay = options.mini_replay;
+        state.wide_emoji = options.wide_emoji;
         state.mini_quiet = options.mini_quiet && options.mini_replay.is_some();
         state.colors = options.colors;
         state.auto_approve = runtime.permission_engine.mode()

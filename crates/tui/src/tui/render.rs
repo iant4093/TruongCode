@@ -10292,6 +10292,7 @@ fn render_question_modal(
             && !more_below
             && Span::raw(all_hint(true)).width() + 2 <= inner_width
     });
+    let radio_hint;
     let hint = if modal.submitting {
         ""
     } else if !fits {
@@ -10316,6 +10317,23 @@ fn render_question_modal(
         } else {
             "Enter submit"
         }
+    } else if modal.questions.len() == 1
+        && modal.mcp.is_none()
+        && modal.choice_shortcuts()
+        && modal.question().is_some_and(|question| {
+            !question.multiple && modal.highlighted < question.options.len()
+        })
+    {
+        // The marked draft can differ from the highlight. Name the actual
+        // Enter target even on monochrome screens and after paging.
+        let row = modal.highlighted + 1;
+        radio_hint = match (more_above || more_below, inner_width) {
+            (true, 27..) => format!("PgUp/PgDn · Enter submits {row}"),
+            (true, _) => format!("PgUp/PgDn · Enter {row}"),
+            (false, 26..) => format!("Enter submits {row} · Esc skip"),
+            (false, _) => format!("Enter {row} · Esc skip"),
+        };
+        &radio_hint
     } else if more_above || more_below {
         "PgUp/PgDn · Enter"
     } else if let Some((_, clear)) = page.all_choices {

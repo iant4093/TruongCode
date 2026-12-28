@@ -454,3 +454,125 @@ async fn hidden_subtask_queue_rechecks_destination_after_runtime_build_before_cr
     host.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_ipc_cannot_send_a_draft_or_attachment_to_a_different_display() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("received"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (host, sink) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&host));
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let workspace = workspace_key(&fixture.workspace);
+    let repo = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let first = host.new_session().await.unwrap().session;
+    let owner = json!({"kind":"chat","sessionId":first.id,"workspace":workspace,"createdAt":first.created_at});
+    let mut prompt = json!({"prompt":"private draft", "displayTarget":owner});
+    // Navigation committed at the host but the response has not reached the composer.
+    let other = host.new_session().await.unwrap().session;
+    let other_owner = json!({"kind":"chat","sessionId":other.id,"workspace":workspace,"createdAt":other.created_at});
+    let fast = json!({"sessionId":first.id,"workspace":workspace,"modelId":"different","provider":"synthetic","agent":"build","mode":"build"});
+    let media = json!([{"media_type":"image/png","data":TEST_PNG_BASE64,"name":"sample.png"}]);
+    for body in [
+        prompt.clone(),
+        json!({"displayTarget":owner,"prompt":"","attachments":media}),
+        json!({"displayTarget":owner,"prompt":"plan","overrides":{"agent":"plan"}}),
+        json!({"displayTarget":owner,"prompt":"child","overrides":{"subtask":true}}),
+        json!({"displayTarget":owner,"prompt":"quick","fast":fast}),
+    ] {
+        let error = invoke_ipc(&view, "send_prompt", body).unwrap_err();
+        assert!(
+            error
+                .as_str()
+                .unwrap()
+                .contains("displayed chat or project changed"),
+            "{error}"
+        );
+    }
+    assert!(invoke_ipc(
+        &view,
+        "send_prompt",
+        json!({"displayTarget":other_owner,"prompt":"ambiguous","queueTarget":other_owner})
+    )
+    .is_err());
+    for changed in [
+        json!({"kind":"chat","workspace":workspace,"sessionId":other.id,"createdAt":other.created_at+1}),
+        json!({"kind":"chat","workspace":"other","sessionId":other.id,"createdAt":other.created_at}),
+        json!({"kind":"chat","workspace":workspace,"sessionId":other.id}),
+        json!({"kind":"draft","workspace":workspace}),
+    ] {
+        let mut stale = prompt.clone();
+        stale["displayTarget"] = changed;
+        assert!(invoke_ipc(&view, "send_prompt", stale).is_err());
+    }
+    assert_eq!(
+        host.bootstrap().await.unwrap().session.unwrap().id,
+        other.id
+    );
+    assert!(host.begin_new_thread().await.unwrap().session.is_none());
+    assert!(invoke_ipc(&view, "send_prompt", prompt.clone()).is_err());
+    let draft = json!({"prompt":"draft", "displayTarget":{"kind":"draft","workspace":"other"}});
+    assert!(invoke_ipc(&view, "send_prompt", draft).is_err());
+    assert_eq!(provider.request_count(), 0);
+    assert_eq!(repo.list_sessions().unwrap().len(), 2);
+    for id in [first.id, other.id] {
+        assert!(repo.load_messages(id).unwrap().is_empty());
+    }
+    host.load_session(&first.id.to_string()).await.unwrap();
+    prompt["attachments"] = media;
+    prompt["overrides"] = json!({"agent":"build"});
+    let result = invoke_ipc(&view, "send_prompt", prompt).unwrap();
+    assert_eq!(result["session_id"], json!(first.id));
+    let id: Uuid = serde_json::from_value(result["session_id"].clone()).unwrap();
+    wait_for_turn_finished(&sink, id, EVENT_TIMEOUT).await;
+    wait_until_idle(&host, EVENT_TIMEOUT).await;
+    assert!(repo.load_messages(other.id).unwrap().is_empty());
+    assert_eq!(
+        repo.load_messages(first.id)
+            .unwrap()
+            .iter()
+            .filter(|row| row.role == Role::User)
+            .count(),
+        1
+    );
+    host.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checked_direct_draft_send_cannot_be_replayed_after_creation() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("ok"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (host, sink) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&host));
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let workspace = workspace_key(&fixture.workspace);
+    host.begin_new_thread().await.unwrap();
+    let request = json!({"prompt":"draft","displayTarget":{"kind":"draft","workspace":workspace}});
+    let receipt = invoke_ipc(&view, "send_prompt", request.clone()).unwrap();
+    let id: Uuid = serde_json::from_value(receipt["session_id"].clone()).unwrap();
+    wait_for_turn_finished(&sink, id, EVENT_TIMEOUT).await;
+    wait_until_idle(&host, EVENT_TIMEOUT).await;
+    assert!(invoke_ipc(&view, "send_prompt", request).is_err());
+    let repo = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    assert_eq!(repo.list_sessions().unwrap().len(), 1);
+    assert_eq!(
+        repo.load_messages(id)
+            .unwrap()
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .count(),
+        1
+    );
+    host.shutdown().await;
+    provider.shutdown().await;
+}

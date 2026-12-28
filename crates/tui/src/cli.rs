@@ -4826,7 +4826,9 @@ async fn auth_set(
             .save_profile_if_current(provider, profile, key, expected.as_ref())
             .map_err(auth::profile_error)?;
     } else {
-        auth_store.save_api_key_if_current(provider, key, expected.as_ref())?;
+        auth_store
+            .save_api_key_if_current(provider, key, expected.as_ref())
+            .map_err(auth::profile_error)?;
     }
     let receipt = if reviewed.is_some() {
         "Saved API key for the reviewed profile.".to_owned()

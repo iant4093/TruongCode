@@ -34,6 +34,10 @@ pub struct InteractiveArgs {
     /// in monochrome, scrollback mode and terminal multiplexers.
     #[arg(long)]
     pub kitty_graphics: bool,
+    /// Use a wider prompt cursor for terminals that draw emoji components
+    /// separately, such as a hand and its skin tone. Applies to this launch.
+    #[arg(long)]
+    pub wide_emoji: bool,
     /// Override saved terminal colors. Auto follows NO_COLOR. Bare --color forces Copper Tide.
     #[arg(long, value_enum, num_args=0..=1, require_equals=true, default_missing_value="always", value_name="WHEN")]
     pub color: Option<tui::theme::ColorMode>,
@@ -285,6 +289,7 @@ async fn launch_with_layout(
         options.mini_scrollback = layout.scrollback;
         options.mini_splash = layout.scrollback && layout.splash;
     }
+    options.wide_emoji = args.wide_emoji;
     options.kitty_graphics =
         args.kitty_graphics && !options.mini_scrollback && tui::terminal::graphics::supported();
     options.resume_hint = args.resume_hint

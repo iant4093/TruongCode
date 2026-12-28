@@ -80,8 +80,9 @@ pub async fn reload_workspace(
 ///
 /// T91: `overrides` is the optional per-invocation override expanded from a
 /// typed custom command's frontmatter (`agent`, `model`, `subtask`, `title`).
-/// It is omitted for ordinary sends, so the historical `{ prompt }` /
-/// `{ prompt, attachments }` payloads are unchanged for every non-command path.
+/// The workbench supplies the display target on direct sends. It narrows
+/// admission to the existing displayed owner and never selects another chat.
+/// Older callers may omit it.
 #[tauri::command]
 pub async fn send_prompt(
     state: State<'_, Arc<AppRuntime>>,
@@ -90,7 +91,23 @@ pub async fn send_prompt(
     overrides: Option<CommandOverridesDto>,
     fast: Option<crate::dto::FastTarget>,
     queue_target: Option<crate::app::QueueTarget>,
+    display_target: Option<crate::app::QueueTarget>,
 ) -> Result<SendPromptResult, String> {
+    if let Some(owner) = display_target {
+        if queue_target.is_some() {
+            return Err("Choose either a direct or a queued prompt.".into());
+        }
+        return state
+            .inner()
+            .send_displayed_prompt(
+                &prompt,
+                attachments.unwrap_or_default(),
+                overrides,
+                fast,
+                owner,
+            )
+            .await;
+    }
     if let Some(target) = queue_target {
         if fast.is_some() || attachments.is_some_and(|files| !files.is_empty()) {
             return Err("Queued prompts only accept text and command overrides.".into());

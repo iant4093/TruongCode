@@ -3062,6 +3062,7 @@ pub struct AppState {
     /// Height of the last interactive transcript after composer layout.
     pub(super) viewport_rows: usize,
     pub(super) composer_width: usize,
+    pub(super) wide_emoji: bool,
     /// Repeated Enter must never send a draft just restored or populated.
     pub(super) suppress_repeat: bool,
     /// Expiring Ctrl+X key prefix for prompt actions.
@@ -3407,6 +3408,7 @@ impl AppState {
             scroll_back: 0,
             viewport_rows: PAGE_LINES,
             composer_width: usize::MAX,
+            wide_emoji: false,
             suppress_repeat: false,
             leader_at: None,
             interrupted_leader: None,

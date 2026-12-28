@@ -2290,10 +2290,7 @@ impl AppState {
                 return Vec::new();
             }
         } else {
-            if matches!(
-                apply_question_key(modal, &key, tab.is_some()),
-                QuestionKeyStep::Consumed
-            ) {
+            if matches!(apply_question_key(modal, &key), QuestionKeyStep::Consumed) {
                 return Vec::new();
             }
             let next = modal.index + 1;
@@ -3415,7 +3412,7 @@ fn select_question_choice(modal: &mut QuestionModal) {
 /// Pure question-form key handling: navigation, selection, custom text
 /// editing and answer validation/submission. Esc and Ctrl+C are handled by
 /// [`AppState::handle_question_key`] because they change form/session state.
-fn apply_question_key(modal: &mut QuestionModal, key: &KeyEvent, tabbed: bool) -> QuestionKeyStep {
+fn apply_question_key(modal: &mut QuestionModal, key: &KeyEvent) -> QuestionKeyStep {
     if key.modifiers.contains(KeyModifiers::ALT) || key.modifiers.contains(KeyModifiers::CONTROL) {
         return QuestionKeyStep::Consumed;
     }
@@ -3446,29 +3443,28 @@ fn apply_question_key(modal: &mut QuestionModal, key: &KeyEvent, tabbed: bool) -
             if modal.editing_custom {
                 return submit_current_question(modal);
             }
-            let Some(draft) = modal.drafts.get(modal.index) else {
+            let Some(draft) = modal.drafts.get_mut(modal.index) else {
                 return QuestionKeyStep::Consumed;
             };
             let on_other = Some(modal.highlighted) == other_row;
             if on_other && draft.custom_answer().is_none() {
                 // Open the Other… editor. Single-select switches away from any
                 // selected option (the desktop's either/or rule).
-                if let Some(draft) = modal.drafts.get_mut(modal.index) {
-                    if !question.multiple {
-                        draft.selected.clear();
-                    }
-                    draft.cursor = draft.custom.len();
+                if !question.multiple {
+                    draft.selected.clear();
                 }
+                draft.cursor = draft.custom.len();
                 modal.editing_custom = true;
                 modal.error = None;
                 return QuestionKeyStep::Consumed;
             }
-            if !question.multiple && (!draft.has_answer() || (tabbed && !on_other)) {
-                // Revisiting an answered radio field and pressing Enter
-                // confirms the focused option, even after a previous choice.
-                if let Some(draft) = modal.drafts.get_mut(modal.index) {
-                    draft.toggle_option(modal.highlighted, false);
+            if !question.multiple && !on_other {
+                // As on a tabbed form, Enter confirms the highlighted radio
+                // row. Navigation alone leaves the previous answer intact.
+                if modal.highlighted >= question.options.len() {
+                    return QuestionKeyStep::Consumed;
                 }
+                draft.toggle_option(modal.highlighted, false);
             }
             return submit_current_question(modal);
         }

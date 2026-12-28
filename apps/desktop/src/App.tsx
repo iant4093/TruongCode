@@ -1149,7 +1149,7 @@ import {
 } from './lib/workbench';
 import { mergeHandoffTurns } from './lib/sessionControl';
 import { SettledSessions } from './lib/settledSession';
-import { keepAdmittedTurns } from './lib/sessionHandoff';
+import { keepAdmittedTurns, verifiedHistoryDisplay } from './lib/sessionHandoff';
 import {
   backgroundTurnNotice,
   isTransientSwitchError,
@@ -4093,7 +4093,16 @@ export function App() {
     const submit = () => {
       const now = ref.current.board;
       if (now.agent !== board.agent || !agentAvailable(now.agent, now.agents)) throw new Error(UNAVAILABLE_AGENT);
-      const pending = sendPrompt(...args);
+      // A native display switch may have committed before its snapshot
+      // arrives. Bind the prompt to the row the user saw, even while the
+      // workbench still believes the old chat is current.
+      const owner = displayedQueueTarget(board);
+      const [prompt, files, overrides, fast, queued] = args;
+      if (!owner || !sameQueueTarget(owner, displayedQueueTarget(now)) ||
+          (queued && !sameQueueTarget(owner, queued))) {
+        throw new Error('The displayed chat or project changed. Check the destination before sending again.');
+      }
+      const pending = sendPrompt(prompt, files, overrides, fast, queued, queued ? undefined : owner);
       if (!retained) return pending;
       return pending.then(result => {
         // Release only this admission, before a first-send receipt migrates
@@ -10477,7 +10486,7 @@ export function App() {
     const clearedRevision = ref.current.composerRevision;
     try {
       // Image-only sends pass an empty prompt plus attachments; text-only
-      // sends keep the exact historical `sendPrompt(prompt)` payload.
+      // sends still bind their destination to the reviewed chat or blank draft.
       const result = await sendDisplayed(
         cur.board, [prompt, attachments.length > 0 ? inputs : undefined, overrides, speed?.target], retained,
       );
@@ -13788,6 +13797,22 @@ export function App() {
     }
   }
 
+  /** Only an unchanged visible primary chat can be the destination of a
+   * checked return. A worker, a duplicate row or a missing owner cannot. */
+  function historyReturnRoot(s: AppState, saved: SessionUiState | null) {
+    const id = s.board.activeSessionId;
+    if (!id || normalizeSessionId(id) !== id || id === '00000000-0000-0000-0000-000000000000' ||
+        document.hidden || !saved || s.workspaceDock.expanded ||
+        !workbenchInputAvailable({ ...s, pendingSessionId: null }) || historySwitchBlocked(s) ||
+        historyExcluded(s, id, saved) || previousHidden.current.includes(id) ||
+        s.board.activeSession?.id !== id || s.board.sessions.filter(row => row.id === id).length !== 1 ||
+        !s.preferences.openTabs.some(tab => tab.id === s.preferences.activeTabId && tab.sessionId === id)) return;
+    const owner = closedOwner(s, id);
+    if (owner && owner.workspace === s.board.workspacePath && owner.createdAt === s.board.activeSession.created_at) {
+      return { ...owner, id };
+    }
+  }
+
   // Open the cross-workspace session from Home/Search: the host switches the
   // runtime to the session's project when needed and returns the ready
   // snapshot, so workspace, sessions, models and transcript land together.
@@ -13813,7 +13838,7 @@ export function App() {
   ) {
     const fromMention = options.fromMention === true;
     const link = options.link;
-    const openingChat = link ? { id: sessionId } : undefined;
+    const openingChat = link || options.fromHistory ? { id: sessionId } : undefined;
     const mount = replyMount.current;
     const source = document.activeElement;
     const openingState = ref.current;
@@ -13822,6 +13847,20 @@ export function App() {
     const originOwner = cur.composerOwner;
     const origin = cur.board;
     if (chatSwitchBlocked(cur) || cur.workspaceBusy) return;
+    const ownsOpening = () => replyMount.current === mount && ref.current.openingChat === openingChat &&
+      ref.current.pendingSessionId === sessionId;
+    const sameOrigin = (s: AppState) => s.composerOwner === originOwner &&
+      s.preferences.activeTabId === openingState.preferences.activeTabId && sameComposerOrigin(s.board, origin) &&
+      s.board.activeSession?.created_at === origin.activeSession?.created_at;
+    const currentOpening = () => {
+      if (!openingChat) return true;
+      if (!ownsOpening()) return false;
+      if (!options.fromHistory || sameOrigin(ref.current)) return true;
+      // The originating tab changed while the host was responding. Release
+      // only our lock without activating or focusing another tab.
+      update(s => ({ ...s, pendingSessionId: null }));
+      return false;
+    };
     // The other window may have archived or hidden this chat without
     // replacing the local transcript. Check the selected history at the
     // gesture and after each wait before dispatch. Find can remain open
@@ -13829,8 +13868,7 @@ export function App() {
     const linkCurrent = (s: AppState, pending: string | null) => {
       if (!link || document.hidden || s.pendingSessionId !== pending ||
           (pending && s.openingChat !== openingChat) || historySwitchBlocked(s) ||
-          s.composerOwner !== originOwner || s.preferences.activeTabId !== openingState.preferences.activeTabId ||
-          !sameComposerOrigin(s.board, origin) || s.board.activeSession?.created_at !== origin.activeSession?.created_at ||
+          !sameOrigin(s) ||
           s.workspaceDock.expanded || !currentSessionLink(s, sessionId, link.owner)) return false;
       const surface = { ...s, pendingSessionId: null, findOpen: false };
       if (link.mcpReturn) {
@@ -13878,7 +13916,7 @@ export function App() {
     const restoring = !!project && options.restoreArchived === true;
     // A navigation history entry also uses the clean "unavailable" error.
     // Only an explicit transcript chip carries its displayed owner here.
-    if (link && replyMount.current !== mount) return;
+    if (openingChat && replyMount.current !== mount) return;
     if (link && openingState.pendingDelete !== null && !linkCurrent(cur, null)) {
       pushToast('error', 'Session unavailable.');
       return;
@@ -13907,12 +13945,17 @@ export function App() {
         !cur.backgroundTabs.includes(background))) return;
     if (restored && (!expected || cur.composerOwner !== originOwner || restored.sessionId !== sessionId ||
         !cur.closedTabs.includes(restored))) return;
-    if (options.fromHistory && (historyExcluded(cur, sessionId, readSessionState()) ||
-        !sameComposerOrigin(cur.board, origin) || settingsActionLocked(cur) ||
+    // For live history use the current reviewed location, never an obsolete
+    // tab path from before a move. Workers have no primary-chat receipt.
+    if (options.fromHistory && !restored) expected = closedOwner(cur, sessionId) ?? undefined;
+    const historyState = options.fromHistory ? readSessionState() : null;
+    if (options.fromHistory && (!historyState || historyExcluded(cur, sessionId, historyState) ||
+        !sameOrigin(cur) || settingsActionLocked(cur) ||
         (sessionId !== cur.board.activeSessionId && historySwitchBlocked(cur)))) {
       pushToast('info', 'The chat or draft changed. Try again.');
       return;
     }
+    const sourceRoot = historyState && historyReturnRoot(cur, historyState);
     flushPendingDeltas();
     // T56/T64: keep the running session's live view when switching away so a
     // mid-turn return shows the in-flight text. Same-workspace/same-model
@@ -13942,26 +13985,44 @@ export function App() {
       // The native call commits the display before returning. A concurrent
       // archive can suppress a new open but cannot undo this one. Keep the
       // verified display and its own draft, leaving visibility flags alone.
-      if (link && (replyMount.current !== mount || ref.current.openingChat !== openingChat || !expected ||
-          !matchesRestoredSnapshot(snapshot, sessionId, expected) ||
-          snapshot.sessions.filter(row => row.id === sessionId).length !== 1)) {
+      if (!currentOpening()) return;
+      if (link && (!expected || !verifiedHistoryDisplay(snapshot, sessionId, expected))) {
         throw new Error('Session unavailable.');
       }
+      if (options.fromHistory && expected && !verifiedHistoryDisplay(snapshot, sessionId, expected)) {
+        throw new Error('The closed chat has moved or changed.');
+      }
       if (ref.current.preferences.rememberTranscriptPosition) await transcriptPlaces.prepare(snapshot.workspace_path);
-      if (link && (replyMount.current !== mount || ref.current.openingChat !== openingChat)) return;
-      if (options.fromHistory && historyExcluded(ref.current, sessionId, readSessionState())) {
-        if (ref.current.pendingSessionId === sessionId) {
-          update(s => ({ ...s, pendingSessionId: null }));
-          pushToast('info', 'The chat is no longer available in history.');
+      if (!currentOpening()) return;
+      const latest = ref.current;
+      const saved = options.fromHistory ? readSessionState() : null;
+      const excluded = options.fromHistory && historyExcluded(latest, sessionId, saved);
+      if (excluded) {
+        if (!expected && !verifiedHistoryDisplay(snapshot, sessionId)) {
+          throw new Error('The closed chat has moved or changed.');
         }
-        return;
+        // The host already switched. Leave the composer locked while making
+        // at most one owner-checked return. A failed return leaves the native
+        // display at the verified destination, so show its own draft there.
+        const back = historyReturnRoot(latest, saved);
+        if (sourceRoot && back && back.id !== sessionId && back.id === sourceRoot.id &&
+            back.workspace === sourceRoot.workspace && back.createdAt === sourceRoot.createdAt) {
+          const returned = await openSessionAnywhere(back.id, {
+            expectedWorkspace: back.workspace, expectedCreatedAt: back.createdAt,
+          }).catch(() => null);
+          if (!currentOpening()) return;
+          if (returned && verifiedHistoryDisplay(returned, back.id, back)) {
+            update(s => ({ ...s, pendingSessionId: null }));
+            pushToast('info', 'The chat is no longer available in history.');
+            return;
+          }
+        }
       }
       if (((background || candidate || search) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) ||
           ((search || project?.current) && snapshot.sessions.filter((row) => row.id === sessionId).length !== 1)) {
         throw new Error('This chat has moved or changed.');
       }
-      if (restored && expected) {
-        const latest = ref.current;
+      if (restored && expected && !excluded) {
         if (latest.pendingSessionId !== sessionId) return;
         if (latest.composerOwner !== originOwner || !latest.closedTabs.includes(restored) ||
             restoredOwner(latest, restored)?.workspace !== expected.workspace ||
@@ -13970,9 +14031,6 @@ export function App() {
           update((s) => ({ ...s, pendingSessionId: null }));
           pushToast('info', 'The chat or draft changed. Try again.');
           return;
-        }
-        if (!matchesRestoredSnapshot(snapshot, sessionId, expected)) {
-          throw new Error('The closed chat has moved or changed.');
         }
       }
       lastResyncAtRef.current = Date.now();
@@ -14007,7 +14065,7 @@ export function App() {
         followLatest: true,
         showJump: false,
         searchInitialQuery: '',
-        ...entryFocus(s, nextBoard.activeSessionId),
+        ...(!excluded && entryFocus(s, nextBoard.activeSessionId)),
         projectMenuAnchor: null,
         sessionMenu: null,
         worktreeMenuAnchor: null,
@@ -14030,8 +14088,7 @@ export function App() {
       void refreshHomeOverview(true);
     } catch (reason) {
       const message = describeError(reason);
-      if ((link && (replyMount.current !== mount || ref.current.openingChat !== openingChat)) ||
-          ((link || restored) && ref.current.pendingSessionId !== sessionId)) return;
+      if (!currentOpening()) return;
       const changed = restored && message.includes('The closed chat has moved or changed.');
       // A session can be deleted by another client while its tab is closed.
       // Keep the history for a retry on other errors (e.g. a detached drive).
@@ -15467,7 +15524,7 @@ export function App() {
     }
     // A failed reopen must not consume the history item or evict a live tab.
     // Only a tab closed during this launch can follow an explicit move.
-    // A relaunch also asks the host to verify the owner before switching.
+    // A relaunch must still match its originally saved owner.
     reopeningTabRef.current = last;
     try {
       if (last.sessionId !== cur.board.activeSessionId) {

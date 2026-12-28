@@ -7,6 +7,79 @@ use std::{
 use opencode_integrations::config::{save_api_key, AuthStore, ConfigError};
 
 #[test]
+fn saved_key_admission_rejects_controls_before_opening_any_writer() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("missing");
+    let store = AuthStore::new(dir.join("auth.toml"));
+    for existing in [false, true] {
+        let review = existing.then(|| {
+            store
+                .save_profile("first", "Home", "synthetic-home")
+                .unwrap();
+            store
+                .save_profile("first", "Work", "synthetic-work")
+                .unwrap();
+            store.load().unwrap().providers["first"].revision()
+        });
+        let before = existing.then(|| fs::read(store.path()).unwrap());
+        for bad in ['\t', '\r', '\n', '\0', '\u{1b}', '\u{7f}', '\u{85}'] {
+            let key = format!(" \tsynthetic-secret{bad}synthetic-tail\r\n");
+            for result in [
+                save_api_key(store.path(), "first", &key),
+                store.save_api_key("first", &key),
+                store.save_api_key_if_current("first", &key, review.as_ref()),
+                store
+                    .save_setup_key("first", &key, review.as_ref())
+                    .map(drop),
+                store.save_profile("first", "Home", &key),
+                store.save_profile_if_current("first", "Work", &key, review.as_ref()),
+            ] {
+                let err = result.unwrap_err();
+                assert!(matches!(err, ConfigError::Invalid { .. }));
+                let diagnostic = format!("{err:?} {err}");
+                assert!(diagnostic.contains("control characters"));
+                assert!(!diagnostic.contains("synthetic-"));
+            }
+            if let Some(bytes) = &before {
+                assert!(fs::read(store.path()).unwrap() == *bytes);
+            } else {
+                assert!(!dir.exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_key_admission_preserves_framing_rotation_and_setup_rollback() {
+    let root = tempfile::tempdir().unwrap();
+    let store = AuthStore::new(root.path().join("auth.toml"));
+    store
+        .save_profile("first", "Home", "\tsynthetic-home \r\n")
+        .unwrap();
+    store
+        .save_profile("first", "Work", " synthetic-work\t")
+        .unwrap();
+    let reviewed = store.load().unwrap().providers["first"].revision();
+    store
+        .save_api_key_if_current("first", " synthetic-rotated\r\n", Some(&reviewed))
+        .unwrap();
+    let auth = store.load().unwrap();
+    let entry = &auth.providers["first"];
+    assert_eq!(entry.active_profile(), "Work");
+    assert!(entry.api_key == "synthetic-rotated");
+    let before = fs::read(store.path()).unwrap();
+    let receipt = store
+        .save_setup_key("first", " \tsynthetic-setup\r\n", Some(&entry.revision()))
+        .unwrap();
+    assert!(receipt.is_current().unwrap());
+    assert!(store.load().unwrap().providers["first"].api_key == "synthetic-setup");
+    assert!(receipt.rollback().unwrap());
+    assert!(fs::read(store.path()).unwrap() == before);
+    store.switch_profile("first", "Home").unwrap();
+    assert!(store.load().unwrap().providers["first"].api_key == "synthetic-home");
+}
+
+#[test]
 fn reviewed_rotation_does_not_overwrite_a_new_or_replaced_account() {
     let root = tempfile::tempdir().unwrap();
     let store = AuthStore::new(root.path().join("auth.toml"));

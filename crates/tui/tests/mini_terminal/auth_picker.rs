@@ -782,6 +782,170 @@ Good = "synthetic-valid"
 }
 
 #[test]
+fn switch_provider_picker_keeps_original_numbers_and_recovers_from_bad_current_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let source = r#"
+[providers.anthropic]
+api_key = "synthetic-\tbroken"
+[providers.duplicate]
+api_key = "synthetic-collision"
+inactive_profiles = { default = "synthetic-shadow" }
+[providers.hidden]
+api_key = "synthetic-usable"
+active_profile = "synthetic-working"
+[providers.openai]
+api_key = "synthetic-\nold"
+active_profile = "Broken"
+inactive_profiles = { Blank = " ", Work = "synthetic-working" }
+[providers.padded]
+api_key = "synthetic-safe"
+[providers." padded"]
+api_key = "synthetic-other"
+[providers.toomany]
+api_key = "synthetic-selected"
+[providers.toomany.inactive_profiles]
+"#;
+    let mut source = source.to_owned();
+    for index in 0..4096 {
+        source.push_str(&format!("Case{index}='synthetic-saved'\n"));
+    }
+    fs::create_dir_all(paths.auth_file.parent().unwrap()).unwrap();
+    fs::write(&paths.auth_file, &source).unwrap();
+    let store = paths.auth_store();
+    let before = store.load().unwrap();
+    let mut term = launch(root.path(), &paths, &["auth", "switch"]);
+    let mut screen = WorkbenchScreen::new();
+    let excluded = [
+        "anthropic",
+        "duplicate",
+        "hidden",
+        "padded",
+        "toomany",
+        "Work",
+    ];
+    screen.check(
+        &mut term,
+        &["5. openai", "1 / 1", "Provider number or ID"],
+        &excluded,
+    );
+    term.send(b"anth\r");
+    screen.check(
+        &mut term,
+        &["No providers found", "Try another search"],
+        &excluded,
+    );
+    term.send(b"\x155");
+    screen.wait(&mut term, &["5. openai", "Enter Choose"]);
+    term.send(b"\r");
+    screen.check(
+        &mut term,
+        &["Switch Profile", "3. Work", "1 / 1"],
+        &["Blank", "Broken"],
+    );
+    assert!(fs::read_to_string(&paths.auth_file).unwrap() == source);
+    term.send(b"3\r");
+    wait_for_export_exit(&mut term, 0);
+    private_output(&term);
+    let after = store.load().unwrap();
+    assert_eq!(after.providers["openai"].active_profile(), "Work");
+    for id in [
+        "anthropic",
+        "duplicate",
+        "hidden",
+        "padded",
+        " padded",
+        "toomany",
+    ] {
+        assert_eq!(after.providers[id], before.providers[id]);
+    }
+}
+
+#[test]
+fn switch_provider_picker_distinguishes_private_names_from_invalid_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let mut term = launch(root.path(), &paths, &["auth", "switch"]);
+    wait_for_export_exit(&mut term, 1);
+    assert!(String::from_utf8_lossy(&term.bytes).contains("auth login"));
+    assert!(!paths.auth_file.exists());
+
+    let store = paths.auth_store();
+    let malformed = "[providers.openai]\napi_key='synthetic-value'\nactive_profile='bad name'\n";
+    fs::create_dir_all(paths.auth_file.parent().unwrap()).unwrap();
+    fs::write(&paths.auth_file, malformed).unwrap();
+    let mut term = launch(root.path(), &paths, &["auth", "switch"]);
+    wait_for_export_exit(&mut term, 1);
+    let output = String::from_utf8_lossy(&term.bytes);
+    assert!(output.contains("No usable saved profiles") && output.contains("auth login"));
+    assert!(!output.contains("bad name") && !output.contains("exact name"));
+    private_output(&term);
+    assert!(fs::read_to_string(&paths.auth_file).unwrap() == malformed);
+    fs::remove_file(&paths.auth_file).unwrap();
+
+    store
+        .save_profile("openai", "synthetic-private", "synthetic-private")
+        .unwrap();
+    let before = fs::read(&paths.auth_file).unwrap();
+    for args in [&["auth", "switch"][..], &["auth", "switch", "openai"]] {
+        let mut term = launch(root.path(), &paths, args);
+        wait_for_export_exit(&mut term, 1);
+        let output = String::from_utf8_lossy(&term.bytes);
+        assert!(output.contains("No public names") && output.contains("exact name"));
+        assert!(!output.contains("openai"));
+        private_output(&term);
+    }
+    let mut term = launch(
+        root.path(),
+        &paths,
+        &["auth", "switch", "openai", "synthetic-private"],
+    );
+    wait_for_export_exit(&mut term, 0);
+    private_output(&term);
+    assert!(fs::read(&paths.auth_file).unwrap() == before);
+}
+
+#[test]
+fn switch_provider_picker_rejects_invalid_only_but_keeps_replacement_and_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let source = "[providers.openai]\nactive_profile='Home'\napi_key=\"synthetic-\\tbad\"\n";
+    fs::create_dir_all(paths.auth_file.parent().unwrap()).unwrap();
+    fs::write(&paths.auth_file, source).unwrap();
+    for args in [&["auth", "switch"][..], &["auth", "switch", "openai"]] {
+        let mut term = launch(root.path(), &paths, args);
+        wait_for_export_exit(&mut term, 1);
+        let output = String::from_utf8_lossy(&term.bytes);
+        assert!(output.contains("No usable saved profiles") && output.contains("auth login"));
+        assert!(!output.contains("Home") && !output.contains("openai"));
+        assert!(!output.contains("exact name"));
+        private_output(&term);
+    }
+    let mut term = launch(
+        root.path(),
+        &paths,
+        &["auth", "login", "openai", "--answer", "action=replace"],
+    );
+    WorkbenchScreen::new().wait(&mut term, &["Replace Key", "1. Home"]);
+    term.send(b"\x1b");
+    wait_for_export_exit(&mut term, 1);
+    private_output(&term);
+    assert!(fs::read_to_string(&paths.auth_file).unwrap() == source);
+    let mut term = launch(root.path(), &paths, &["auth", "logout"]);
+    term.wait("Provider number or ID");
+    term.send(b"1\r");
+    term.wait("Remove saved profile Home for openai? [y/N]");
+    term.wait("Choice: No");
+    term.send(b"y");
+    term.wait("Choice: Yes");
+    assert!(fs::read_to_string(&paths.auth_file).unwrap() == source);
+    term.send(b"\r");
+    wait_for_export_exit(&mut term, 0);
+    private_output(&term);
+    assert!(paths.auth_store().load().unwrap().providers.is_empty());
+}
+
+#[test]
 fn switch_and_logout_filter_both_menus_and_keep_numbered_choices_stable() {
     let root = tempfile::tempdir().unwrap();
     let paths = export_workspace(root.path());

@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
-import { draftStorageKey, loadDrafts } from '../lib/drafts';
+import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { CLOSED_TABS_KEY, CLOSED_TAB_AGE, loadClosedTabs } from '../lib/closedTabHistory';
 import { NOW, session, snapshot, userMessage, MESSAGE_ID } from './fixtures';
@@ -296,12 +296,137 @@ it('retains the draft and closed view if archiving wins a pending history open',
   const next = JSON.parse(stored);
   localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ ...next, archived: [...next.archived, local.id] }));
   await act(async () => finish(displayed(local.id)));
+  expect(bridge.open.mock.calls).toEqual([[local.id], [main.id]]);
   expect(tab('root').getAttribute('aria-selected')).toBe('true');
   expect(tab('local-1')).toBeNull();
   expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Private draft');
   localStorage.setItem(SESSION_STATE_STORAGE_KEY, stored);
   await reopen();
   expect(tab('local-1').getAttribute('aria-selected')).toBe('true');
+});
+
+function changeVisibility(key: 'archived' | 'hidden', ...ids: string[]) {
+  const state = JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY)!);
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ ...state, [key]: [...state[key], ...ids] }));
+  window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY }));
+}
+
+function holdSwitch(id: string) {
+  const opens: unknown[] = [];
+  const call = bridge.invoke;
+  let native = main.id;
+  let resolve!: (snapshot: ReturnType<typeof displayed>) => void;
+  bridge.open.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  bridge.invoke = async (name, args) => {
+    if (name !== 'open_session_anywhere') return call(name, args);
+    opens.push(args);
+    const result = await call(name, args) as ReturnType<typeof displayed>;
+    native = result.session!.id;
+    return result;
+  };
+  return {
+    opens, active: () => native,
+    finish: (snapshot = displayed(id)) => act(async () => resolve(snapshot)),
+  };
+}
+
+it.each(['hidden', 'archived'] as const)('holds the original editor until the checked return from a %s chat completes', async flag => {
+  await mount();
+  const editor = () => get('.composer-input') as HTMLTextAreaElement;
+  await type(editor(), 'Source draft');
+  await close('other');
+  const route = holdSwitch(other.id);
+  await reopen();
+  expect(editor().readOnly).toBe(true);
+  await type(editor(), 'Late edit');
+  await act(async () => changeVisibility(flag, other.id));
+  let returned!: (snapshot: ReturnType<typeof displayed>) => void;
+  bridge.open.mockReturnValueOnce(new Promise(done => { returned = done; }));
+  await route.finish();
+  expect(route.active()).toBe(other.id);
+  expect(route.opens[1]).toEqual({
+    sessionId: main.id, expectedWorkspace: workspace, expectedCreatedAt: main.created_at,
+  });
+  await reopen();
+  expect(editor().readOnly).toBe(true);
+  expect(editor().value).toBe('Source draft');
+  expect(route.opens).toHaveLength(2);
+  await act(async () => returned(displayed(main.id)));
+  expect(route.active()).toBe(main.id);
+  expect(editor().readOnly).toBe(false);
+  expect(editor().value).toBe('Source draft');
+  expect(tab('root').getAttribute('aria-selected')).toBe('true');
+  expect(tab('other')).toBeNull();
+  expect(JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY)!)[flag]).toContain(other.id);
+  expect(requests).not.toContain('set_session_archived');
+});
+
+it.each(['refused', 'ineligible', 'duplicate'] as const)(
+  'uses the verified destination with its own draft if return to the original chat is %s', async reason => {
+    saveDrafts({ [draftStorageKey(local.id)]: 'Destination draft' });
+    const call = bridge.invoke;
+    bridge.invoke = async (name, args) => {
+      if (name === 'bootstrap' && reason === 'duplicate') {
+        const start = displayed(main.id);
+        return { ...start, sessions: [...start.sessions, { ...main }] };
+      }
+      return call(name, args);
+    };
+    await mount();
+    await type(get('.composer-input'), 'Source draft');
+    await close('local-1');
+    const route = holdSwitch(local.id);
+    await reopen();
+    await act(async () => changeVisibility('archived', local.id, ...(reason === 'ineligible' ? [main.id] : [])));
+    if (reason === 'refused') bridge.open.mockRejectedValueOnce(new Error('private return path'));
+    await route.finish();
+    expect(route.active()).toBe(local.id);
+    expect(route.opens[0]).toEqual({
+      sessionId: local.id, expectedWorkspace: workspace, expectedCreatedAt: local.created_at,
+    });
+    expect(tab('local-1').getAttribute('aria-selected')).toBe('true');
+    expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Destination draft');
+    expect(loadDrafts()[draftStorageKey(main.id)]).toBe('Source draft');
+    expect(container.textContent).not.toContain('private return path');
+    expect(JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY)!).archived).toContain(local.id);
+    expect(route.opens).toHaveLength(reason === 'refused' ? 2 : 1);
+    expect(requests).not.toContain('set_session_archived');
+  },
+);
+
+it('never tries to switch back from an unverified response or after losing the window', async () => {
+  await mount();
+  await close('local-1');
+  const route = holdSwitch(local.id);
+  await reopen();
+  await act(async () => changeVisibility('hidden', local.id));
+  const reply = displayed(local.id);
+  reply.messages = [userMessage(MESSAGE_ID, 'Untrusted response', NOW, main.id)];
+  await route.finish(reply);
+  expect(route.opens).toHaveLength(1);
+  expect(container.textContent).not.toContain('Untrusted response');
+  expect(tab('root').getAttribute('aria-selected')).toBe('true');
+  await close('other');
+  const late = holdSwitch(other.id);
+  await reopen();
+  await act(async () => changeVisibility('hidden', other.id));
+  act(() => root.unmount());
+  root = createRoot(container);
+  await late.finish();
+  expect(late.opens).toHaveLength(1);
+});
+
+it('refuses a different creation stamp on a same-name live history item', async () => {
+  await mount();
+  await close('local-1');
+  const route = holdSwitch(local.id);
+  await reopen();
+  await act(async () => changeVisibility('archived', local.id));
+  const later = { ...local, created_at: local.created_at + 1 };
+  await route.finish(snapshot({ workspace_path: workspace, session: later, sessions: [later] }));
+  expect(route.opens).toEqual([{ sessionId: local.id, expectedWorkspace: workspace, expectedCreatedAt: local.created_at }]);
+  expect(tab('root').getAttribute('aria-selected')).toBe('true');
+  expect(tab('local-1')).toBeNull();
 });
 
 it('still reopens a live worker view by shortcut without promoting it to a root history row', async () => {

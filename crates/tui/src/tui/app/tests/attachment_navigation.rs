@@ -491,3 +491,28 @@ async fn remapped_attachment_controls_preserve_disabled_and_replaced_keys() {
         matches!(&host.state.overlay,Overlay::Media(menu) if menu.selected==1 && menu.removing())
     );
 }
+
+#[tokio::test]
+async fn wide_emoji_pointer_targets_whole_graphemes_and_the_following_document() {
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = staged(&fixture, mini).await;
+        host.state.wide_emoji = true;
+        host.state.view.mouse_capture = true;
+        let (x, y) = label(&frame(&mut host, 100), "[PDF 2]");
+        click(&mut host, (x + 1, y)).await;
+        type_into(&mut host.state, "👩‍💻");
+        let screen = frame(&mut host, 100);
+        assert_eq!(label(&screen, "[PDF 2]"), (x + 4, y));
+        assert_eq!(screen[(x, y)].symbol(), "👩‍");
+        assert_eq!(screen[(x + 2, y)].symbol(), "💻");
+        assert!(host.attachment_pointer.is_some());
+        click(&mut host, (x + 3, y)).await;
+        type_into(&mut host.state, "Z");
+        assert_eq!(shown(&host), "[PDF 1]👩‍💻Z[PDF 2]界e\u{301}");
+        let (x, y) = label(&frame(&mut host, 100), "[PDF 2]");
+        click(&mut host, (x + 5, y)).await;
+        type_into(&mut host.state, "A");
+        assert_eq!(shown(&host), "[PDF 1]👩‍💻Z[PDF 2]A界e\u{301}");
+    }
+}

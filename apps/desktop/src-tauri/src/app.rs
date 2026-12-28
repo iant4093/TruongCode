@@ -206,8 +206,8 @@ pub struct EffortTarget {
     pub model: String,
 }
 
-/// Expected destination of a queued follow-up. The destination comes from
-/// the composer at enqueue time, never from whichever chat now has this id.
+/// Expected destination of a direct send or queued follow-up. The destination
+/// comes from the composer, never from whichever chat now has this id.
 /// It can only narrow an existing send route, never select a new one.
 #[derive(serde::Deserialize)]
 #[serde(
@@ -254,11 +254,14 @@ impl QueueTarget {
 
 const QUEUE_CHANGED: &str =
     "The queued message belongs to a different chat or project. Review it before sending.";
+const PROMPT_DESTINATION_CHANGED: &str =
+    "The displayed chat or project changed. Check the destination before sending again.";
 
 /// Admission constraints on a send. A queued follow-up may also name
 /// the expected owner of an explicit hidden destination.
 enum DisplayedPrompt {
     Queue(QueueTarget),
+    Direct(QueueTarget, Option<crate::dto::FastTarget>),
     Goal(Box<goal::Permit>),
     Fast(crate::dto::FastTarget),
     Paired(EffortTarget, AgentMode),
@@ -3031,6 +3034,28 @@ impl AppRuntime {
         .await
     }
 
+    /// Bind a direct send to the chat (or blank workspace) that owned the draft.
+    /// A separate display check followed by an unguarded call would still let a
+    /// concurrent switch take the prompt between that check and reservation.
+    pub(crate) async fn send_displayed_prompt(
+        &self,
+        prompt: &str,
+        attachments: Vec<AttachmentInput>,
+        overrides: Option<CommandOverridesDto>,
+        fast: Option<crate::dto::FastTarget>,
+        owner: QueueTarget,
+    ) -> Result<SendPromptResult, String> {
+        self.start_guarded_turn(
+            None,
+            Some(prompt),
+            attachments,
+            overrides,
+            Some(DisplayedPrompt::Direct(owner, fast)),
+            None,
+        )
+        .await
+    }
+
     /// Start a turn for `prompt` with optional media and local text attachments.
     ///
     /// `attachments` are re-validated here (never trusting the WebView):
@@ -3124,11 +3149,19 @@ impl AppRuntime {
         if prompt.is_some_and(chat_window::side_question) {
             return Err("Review side questions separately in the workbench.".into());
         }
-        let (fast, paired, goal, queued) = match displayed {
+        let (fast, paired, goal, destination) = match displayed {
             Some(DisplayedPrompt::Fast(choice)) => (Some(choice), None, None, None),
             Some(DisplayedPrompt::Paired(owner, mode)) => (None, Some((owner, mode)), None, None),
             Some(DisplayedPrompt::Goal(permit)) => (None, None, Some(permit), None),
-            Some(DisplayedPrompt::Queue(expected)) => (None, None, None, Some(expected)),
+            Some(DisplayedPrompt::Queue(expected)) => {
+                (None, None, None, Some((expected, QUEUE_CHANGED)))
+            }
+            Some(DisplayedPrompt::Direct(expected, fast)) => (
+                fast,
+                None,
+                None,
+                Some((expected, PROMPT_DESTINATION_CHANGED)),
+            ),
             None => (None, None, None, None),
         };
         if goal.is_some()
@@ -3249,11 +3282,10 @@ impl AppRuntime {
                     state.session.clone()
                 }
             };
-            if queued
-                .as_ref()
-                .is_some_and(|expected| !expected.matches(&runtime, existing.as_ref()))
-            {
-                return Err(QUEUE_CHANGED.into());
+            if let Some((expected, changed)) = &destination {
+                if !expected.matches(&runtime, existing.as_ref()) {
+                    return Err((*changed).into());
+                }
             }
             if let Some((owner, mode)) = &paired {
                 if !owner.owns_paired_prompt(*mode, &state, &runtime)
@@ -3462,14 +3494,12 @@ impl AppRuntime {
         }
         // Existing chats are re-read below using their exact captured owner.
         // A draft has no row yet, so check its resolved project before creation.
-        if plan.existing.is_none()
-            && queued
-                .as_ref()
-                .is_some_and(|expected| !expected.matches(&turn_runtime, None))
-        {
-            release_reservation(&self.inner, reserved_id, pending_new).await;
-            retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
-            return Err(QUEUE_CHANGED.into());
+        if let Some((expected, changed)) = &destination {
+            if plan.existing.is_none() && !expected.matches(&turn_runtime, None) {
+                release_reservation(&self.inner, reserved_id, pending_new).await;
+                retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                return Err((*changed).into());
+            }
         }
         if let Some(existing) = &plan.existing {
             if let Err(error) = SessionOwner::capture(existing).read(&turn_runtime) {

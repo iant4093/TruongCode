@@ -15,7 +15,6 @@ use crossterm::event::{
 };
 use ratatui::{
     layout::{Rect, Size},
-    text::Span,
     Frame,
 };
 use std::{
@@ -105,6 +104,7 @@ impl Attachments {
                 return None;
             }
             let mut x = area.x;
+            let painted = super::composer_pointer::PaintedRow::new(state, &preview.chars, row)?;
             let mut at = row.start;
             while at < row.end {
                 if cells.len() >= 8192 || x >= area.right() {
@@ -142,18 +142,7 @@ impl Attachments {
                     x += width;
                     continue;
                 }
-                let symbol = frame.buffer_mut().cell((x, y))?.symbol();
-                let width = u16::try_from(Span::raw(symbol).width()).ok()?;
-                let end = at.checked_add(symbol.chars().count())?;
-                if width == 0
-                    || x.checked_add(width)? > area.right()
-                    || end > row.end
-                    || !symbol
-                        .chars()
-                        .eq(preview.chars.get(at..end)?.iter().copied())
-                {
-                    return None;
-                }
+                let (width, end) = painted.glyph(frame, area, x, y, at)?;
                 if state.view.mouse_capture {
                     cells.push(Cell {
                         area: Rect::new(x, y, width, 1),

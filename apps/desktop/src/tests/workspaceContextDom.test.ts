@@ -27,6 +27,7 @@ const scroll = Element.prototype.scrollIntoView;
 const path = 'app/src/Report Notes.rs';
 const ticket = '00000001-2222-4333-8444-000000000001';
 const preview = 'preview_workspace_context', attach = 'attach_workspace_context', discard = 'discard_workspace_context';
+const displayTarget = { kind: 'chat', sessionId: SESSION_ID, workspace: '/work/demo', createdAt: session().created_at };
 const calls = (command: string) => bridge.invoke.mock.calls.filter(([name]) => name === command).map(([, args]) => args);
 const field = () => host.querySelector<HTMLTextAreaElement>('textarea.composer-input')!;
 const card = () => host.querySelector('[data-testid="composer-local-context"]');
@@ -131,7 +132,7 @@ it('never reads unconfirmed content and keeps ordinary range insertion literal',
   expect(card()).toBeNull();
   expect(calls('send_prompt')).toEqual([]);
   await key('Enter');
-  expect(calls('send_prompt')).toEqual([{ prompt: complete }]);
+  expect(calls('send_prompt')).toEqual([{ displayTarget, prompt: complete }]);
 });
 
 it('requires a live typed @ and exact collapsed caret, not a pasted or restored prefix', async () => {
@@ -169,7 +170,7 @@ it('keeps a literal hash filename and guards malformed ranges until dismissed', 
   expect(calls(preview)).toEqual([]);
   await key('Escape');
   await key('Enter');
-  expect(calls('send_prompt')).toEqual([{ prompt: '@Report#7-2' }]);
+  expect(calls('send_prompt')).toEqual([{ displayTarget, prompt: '@Report#7-2' }]);
 });
 
 it('does not revive a pointer press from an older result, even on the same path', async () => {
@@ -235,7 +236,7 @@ it('requires fresh, exact preview and explicit confirmation, then stages the pat
   expect(calls('send_prompt')).toEqual([]);
   await key('Enter');
   expect(calls('send_prompt')).toEqual([{
-    prompt: complete.trimEnd() + ' [local context 1 of 1, file] ',
+    displayTarget, prompt: complete.trimEnd() + ' [local context 1 of 1, file] ',
     attachments: [{ media_type: file.media_type, name: file.name, data: file.data }],
   }]);
 });

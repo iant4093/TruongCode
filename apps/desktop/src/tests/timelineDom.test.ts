@@ -636,7 +636,7 @@ it('keeps the selected node through a send, delta and canonical saved turn id', 
   const prompt = 'Please reply';
   await type('.composer-input', prompt);
   await key('Enter', {}, get('.composer-input'));
-  expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', { prompt });
+  expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', { prompt, displayTarget: queueOwner });
 
   const delta = (delta: string) => act(async () => {
     bridge.agent?.({ payload: { type: 'text_delta', session_id: SESSION_ID, message_id: 'reply', delta } });

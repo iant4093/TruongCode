@@ -20,6 +20,7 @@ const scroll = Element.prototype.scrollIntoView;
 const search = 'search_workspace_files', cancel = 'cancel_workspace_file_search';
 const sample = Array.from({ length: 200 }, (_, i) => 'src/' + i + '.ts');
 const pending: { done: (rows: WorkspaceFileMatch[]) => void; reject: (reason: string) => void }[] = [];
+const displayTarget = { kind: 'chat', sessionId: SESSION_ID, workspace: '/work/demo', createdAt: session().created_at };
 const calls = (command: string) => bridge.invoke.mock.calls.filter(([name]) => name === command).map(([, args]) => args);
 const field = () => host.querySelector<HTMLTextAreaElement>('.composer-input')!;
 const popup = () => host.querySelector<HTMLElement>('.composer-popup');
@@ -166,7 +167,7 @@ it('debounces to just the token, inserts the off-sample path and dispatches it o
   expect(field().value).toBe('Inspect @app/src/Rare Needle.rs ');
   expect(calls('send_prompt')).toEqual([]);
   await key('Enter');
-  expect(calls('send_prompt')).toEqual([{ prompt: 'Inspect @app/src/Rare Needle.rs ' }]);
+  expect(calls('send_prompt')).toEqual([{ displayTarget, prompt: 'Inspect @app/src/Rare Needle.rs ' }]);
   expect(calls(cancel)).toEqual([]);
 });
 

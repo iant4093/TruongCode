@@ -1388,6 +1388,106 @@ async fn question_shortcuts_require_the_painted_owner_and_a_fresh_press() {
 }
 
 #[tokio::test]
+async fn question_radio_enter_confirms_the_fresh_highlight_over_a_previous_pick() {
+    let endpoint = MockAnthropic::start().await;
+    for pick in [KeyCode::Char('2'), KeyCode::Char(' ')] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        let session = host.session_id;
+        host.state.composer.set_text("other draft");
+        let form = serde_json::json!({"questions":[{"question":"Where?", "options":[
+            {"label":"First"}, {"label":"Second"}
+        ]}]});
+        let wait = ask_form(&mut host, session, form);
+        paint(&mut host);
+        if pick == KeyCode::Char(' ') {
+            terminal_key(&mut host, KeyCode::Down).await;
+            paint(&mut host);
+        }
+        terminal_key(&mut host, pick).await;
+        assert!(paint(&mut host).contains("2 ◉ Second"));
+        let id = host.questions.pending()[0].id;
+        terminal_key(&mut host, KeyCode::Up).await;
+        // Moving the highlight is reversible until a fresh Enter.
+        terminal_key(&mut host, KeyCode::Enter).await;
+        let modal = host.state.focused_question().unwrap();
+        assert_eq!(modal.question_id, id);
+        assert_eq!(modal.highlighted, 0);
+        assert_eq!(modal.draft().unwrap().selected, [1]);
+        paint(&mut host);
+        host.handle_terminal_event(held(KeyCode::Enter)).await;
+        assert_eq!(host.questions.pending()[0].id, id);
+        terminal_key(&mut host, KeyCode::Enter).await;
+        let result = answers(wait);
+        assert_eq!(result[0].labels, ["First"]);
+        assert_eq!(result[0].custom, None);
+        assert_eq!(host.state.composer.text(), "other draft");
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn question_radio_after_other_requires_fresh_review_across_wrapped_pages() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let form = serde_json::json!({"questions":[{"question":"Where?", "options":[
+        {"label":"First", "description": "read each wrapped row ".repeat(8)},
+        {"label":"Second"}
+    ]}]});
+    let wait = ask_form(&mut host, session, form);
+    paint(&mut host);
+    terminal_key(&mut host, KeyCode::Up).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    host.handle_terminal_event(Event::Paste("LOCAL_DRAFT".into()))
+        .await;
+    assert!(paint(&mut host).contains("LOCAL_DRAFT"));
+    terminal_key(&mut host, KeyCode::Esc).await;
+    assert!(paint(&mut host).contains("LOCAL_DRAFT"));
+    terminal_key(&mut host, KeyCode::Down).await;
+    let mut pages = String::new();
+    for _ in 0..12 {
+        let frame = super::fork_picker::draw(&mut host, 36, 10);
+        pages.push_str(&frame);
+        if host.can_answer_question() {
+            break;
+        }
+        terminal_key(&mut host, KeyCode::Enter).await;
+        let key = if frame.contains("PgUp to read") {
+            KeyCode::PageUp
+        } else {
+            assert!(frame.contains("PgDn to read"), "{frame}");
+            KeyCode::PageDown
+        };
+        terminal_key(&mut host, key).await;
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.questions.pending().len(), 1);
+    }
+    assert!(
+        pages.contains("PgDn to read") && pages.contains("LOCAL_DRAFT"),
+        "{pages}"
+    );
+    assert!(host.can_answer_question());
+    assert_eq!(
+        host.state
+            .focused_question()
+            .unwrap()
+            .draft()
+            .unwrap()
+            .custom_text(),
+        "LOCAL_DRAFT"
+    );
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let result = answers(wait);
+    assert_eq!(result[0].labels, ["First"]);
+    assert_eq!(result[0].custom, None);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
 async fn question_shortcuts_follow_absolute_numbers_when_long_labels_scroll() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);

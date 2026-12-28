@@ -1156,7 +1156,7 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', {
       key: 'Enter', bubbles: true, cancelable: true,
     })); });
-    expect(native.invoke).toHaveBeenCalledWith('send_prompt', { prompt: 'Start a chat' });
+    expect(native.invoke).toHaveBeenCalledWith('send_prompt', { prompt: 'Start a chat', displayTarget: { kind: 'draft', workspace } });
     expect(readChatDocks()).toEqual(confirmed ? [{ workspace, session: fresh, tab: 'files', open: true }] : []);
   });
 

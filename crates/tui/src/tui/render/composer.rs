@@ -38,13 +38,7 @@ pub(super) fn draw(
                 .iter()
                 .map(|&c| if c.is_control() { ' ' } else { c })
                 .collect::<String>();
-            // A two-cell grapheme cannot fit in a one-column terminal.
-            // Keep its selection and caret visible without changing the draft.
-            if width == 1 && Span::raw(&text).width() > width {
-                spans.push(Span::styled("…", style));
-            } else {
-                spans.push(Span::styled(text, style));
-            }
+            state.paint_draft_text(text, style, width, &mut spans);
         };
         if let Some(range) = &highlight {
             let start = range.start.clamp(row.start, row.end);
@@ -119,14 +113,7 @@ pub(super) fn draw(
             if label.start < row.start || label.end > row.end {
                 continue;
             }
-            let prefix = chars[start..label.start]
-                .iter()
-                .map(|&c| if c.is_control() { ' ' } else { c })
-                .collect::<String>();
-            x += Span::raw(prefix)
-                .styled_graphemes(Style::default())
-                .map(|cluster| Span::raw(cluster.symbol).width())
-                .sum::<usize>();
+            x += state.draft_width(&chars[start..label.start]);
             let end = x + label.len();
             if end > width || line >= usize::from(area.height) {
                 break;

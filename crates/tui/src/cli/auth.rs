@@ -616,18 +616,79 @@ fn profile_choices(entry: &AuthProvider) -> Result<Vec<&str>, CliError> {
     Ok(names)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Target {
+#[derive(Clone, Copy)]
+pub(super) enum Target<'a> {
     Login,
     Saved,
+    Switch(&'a AuthStore),
     RemoveAll,
+}
+
+fn no_usable_profiles() -> CliError {
+    CliError::Message("No usable saved profiles. Run auth login to save a valid API key.".into())
+}
+
+// A private but valid name can still be supplied explicitly. Never suggest
+// that workaround for a name or key the writer would reject.
+fn usable_switch_target(
+    entry: &AuthProvider,
+    store: &AuthStore,
+    provider: &str,
+    name: &str,
+) -> bool {
+    entry.has_usable_profile_key(name) && store.validate_profile(provider, name).is_ok()
+}
+
+// Keep the full snapshot and its ordinals for exact resolution. Only show
+// providers that can lead to a public, usable row in the second picker.
+fn filter_switch_providers(
+    choices: &mut [Choice<'_>],
+    auth: &AuthFile,
+    store: &AuthStore,
+    environment: &Environment<'_>,
+) -> Result<(), CliError> {
+    if choices.len() > super::auth_picker::MAX_CHOICES {
+        return Ok(()); // The picker rejects the entire oversized list.
+    }
+    // unique() must not resolve an ID with a padded twin.
+    let padded: BTreeSet<_> = auth
+        .providers
+        .keys()
+        .filter(|id| id.trim() != id.as_str())
+        .map(|id| id.trim())
+        .collect();
+    let mut any_usable = false;
+    for choice in choices {
+        let provider = choice.name;
+        if provider != provider.trim() || padded.contains(provider) {
+            choice.private = true;
+            continue;
+        }
+        let entry = auth.providers.get(provider).ok_or_else(unavailable)?;
+        let Ok(names) = profile_choices(entry) else {
+            choice.private = true;
+            continue;
+        };
+        choice.private |= names.len() > super::auth_picker::MAX_CHOICES;
+        let mut usable = names
+            .into_iter()
+            .filter(|name| usable_switch_target(entry, store, provider, name))
+            .peekable();
+        any_usable |= usable.peek().is_some();
+        choice.private = choice.private
+            || !usable.any(|name| environment.public_profile(auth, store, provider, name));
+    }
+    if !any_usable {
+        return Err(no_usable_profiles());
+    }
+    Ok(())
 }
 
 pub(super) fn provider_id(
     requested: Option<&str>,
     auth: &AuthFile,
     catalog: Option<&ModelCatalog>,
-    target: Target,
+    target: Target<'_>,
     preview: Option<&Environment<'_>>,
 ) -> Result<String, CliError> {
     let configured = || {
@@ -638,26 +699,27 @@ pub(super) fn provider_id(
     let saved = || auth.providers.keys().map(String::as_str);
     let mut names: Vec<_> = match target {
         Target::Login => configured().collect(),
-        Target::Saved | Target::RemoveAll => saved().collect(),
+        Target::Saved | Target::Switch(_) | Target::RemoveAll => saved().collect(),
     };
     names.sort_unstable();
     let name = if let Some(requested) = requested {
         requested.trim()
     } else {
-        if names.is_empty() {
+        if names.is_empty() && !matches!(target, Target::Switch(_)) {
             return Err(CliError::Message("No eligible providers found.".into()));
         }
-        let choices: Vec<_> = names
+        let login = matches!(target, Target::Login);
+        let mut choices: Vec<_> = names
             .iter()
             .map(|name| {
-                let saved = target == Target::Login
+                let saved = login
                     && auth.providers.get(*name).is_some_and(|account| {
                         account
                             .profile_names()
                             .iter()
                             .any(|profile| account.has_profile_key(profile))
                     });
-                let active = target == Target::Login
+                let active = login
                     && preview
                         .zip(catalog)
                         .is_some_and(|(environment, catalog)| environment.active(catalog, name));
@@ -673,8 +735,11 @@ pub(super) fn provider_id(
                 }
             })
             .collect();
+        if let Target::Switch(store) = target {
+            filter_switch_providers(&mut choices, auth, store, preview.ok_or_else(unavailable)?)?;
+        }
         let labels = Labels {
-            title: if target == Target::Login {
+            title: if login {
                 "Choose a provider"
             } else {
                 "Provider with saved keys"
@@ -683,7 +748,7 @@ pub(super) fn provider_id(
             empty: "No providers found",
             invalid_number: "Choose a provider from the list.",
         };
-        let field = if target == Target::Login {
+        let field = if login {
             AccountField::Provider
         } else {
             AccountField::SavedProvider
@@ -696,7 +761,7 @@ pub(super) fn provider_id(
         return Err(CliError::Message("provider id must not be empty".into()));
     }
     let resolved = unique(names.iter().copied(), name)?.unwrap_or(name);
-    if target == Target::RemoveAll {
+    if matches!(target, Target::RemoveAll) {
         return Ok(name.to_owned());
     }
     // Never let a case fallback target a different catalog-only or stored-only ID.
@@ -717,7 +782,7 @@ pub(super) fn reviewed_catalog(
     catalog: &ModelCatalog,
     requested: Option<&str>,
     selected: &str,
-    target: Target,
+    target: Target<'_>,
 ) -> Result<(), CliError> {
     if !catalog_for(paths).is_ok_and(|fresh| fresh.providers == catalog.providers) {
         return Err(CliError::Message(
@@ -754,9 +819,12 @@ fn pick_profile<'a>(
 ) -> Result<&'a str, CliError> {
     let entry = auth.providers.get(provider).ok_or_else(unavailable)?;
     let eligible = |name: &str| match action {
-        ProfileAction::Switch => entry.has_usable_profile_key(name),
+        ProfileAction::Switch => usable_switch_target(entry, store, provider, name),
         ProfileAction::SignOut | ProfileAction::Replace => entry.has_profile_key(name),
     };
+    if matches!(action, ProfileAction::Switch) && !names.iter().any(|name| eligible(name)) {
+        return Err(no_usable_profiles());
+    }
     let choices: Vec<_> = names
         .iter()
         .map(|name| Choice {
@@ -840,13 +908,8 @@ pub(super) fn switch_command(
     let auth = store.load()?;
     let environment = Environment::capture(&catalog)?;
     let requested = provider.as_deref();
-    let provider = provider_id(
-        requested,
-        &auth,
-        Some(&catalog),
-        Target::Saved,
-        Some(&environment),
-    )?;
+    let target = Target::Switch(&store);
+    let provider = provider_id(requested, &auth, Some(&catalog), target, Some(&environment))?;
     let provider = provider.as_str();
     let entry = auth
         .providers
@@ -866,7 +929,7 @@ pub(super) fn switch_command(
             environment.active(&catalog, provider),
         )?,
     };
-    reviewed_catalog(&paths, &catalog, requested, provider, Target::Saved)?;
+    reviewed_catalog(&paths, &catalog, requested, provider, target)?;
     store
         .switch_profile_if_current(provider, profile, &revision)
         .map_err(profile_error)?;

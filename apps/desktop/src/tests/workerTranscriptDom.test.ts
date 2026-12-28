@@ -54,6 +54,7 @@ const owner: SessionDto = {
   id: '10000000-1000-4000-8000-100000000001', parent_id: null,
   title: 'Main conversation', mode: 'build', model_id: 'test', created_at: 1, updated_at: 2,
 };
+const displayTarget = { kind: 'chat', workspace: '/work/demo', sessionId: owner.id, createdAt: owner.created_at };
 const worker: SessionDto = {
   ...owner, id: '10000000-1000-4000-8000-100000000002', parent_id: owner.id, title: 'Inspect files',
 };
@@ -803,7 +804,7 @@ describe('Chat directory', () => {
     await typeDraft('/cd terms');
     bridge.invoke.mockResolvedValueOnce({ session_id: owner.id });
     await enterDraft();
-    expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', { prompt: 'Explain terms' });
+    expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', { prompt: 'Explain terms', displayTarget });
     expect(bridge.cd).not.toHaveBeenCalled();
   });
 });
@@ -925,7 +926,7 @@ describe('Owner-checked desktop slash actions', () => {
     await typeDraft('/rename terms');
     bridge.invoke.mockResolvedValueOnce({ session_id: owner.id });
     await enterDraft();
-    expect(requests('send_prompt')).toEqual([['send_prompt', { prompt: 'Explain terms' }]]);
+    expect(requests('send_prompt')).toEqual([['send_prompt', { prompt: 'Explain terms', displayTarget }]]);
     expect(requests('rename_session')).toEqual([]);
     expect(requests('set_agent')).toEqual([]);
   });
@@ -1363,7 +1364,7 @@ describe('Selecting source in the active chat', () => {
       draft.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     });
     expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', {
-      prompt: 'Quoted context:\n> [File · src/main.rs:2]   let x = 2;\n\nMy parent draft',
+      displayTarget, prompt: 'Quoted context:\n> [File · src/main.rs:2]   let x = 2;\n\nMy parent draft',
     });
   });
 
@@ -3023,7 +3024,7 @@ describe('Session file tabs', () => {
     await typeDraft('Explain');
     await enterDraft();
     expect(bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt')).toEqual([['send_prompt', {
-      prompt: 'Quoted context:\n> [File comment · src/a.ts:2-3] private text\n> last\n> Comment: What changed?\n\nExplain',
+      displayTarget, prompt: 'Quoted context:\n> [File comment · src/a.ts:2-3] private text\n> last\n> Comment: What changed?\n\nExplain',
     }]]);
     expect(container.querySelector('.composer-quote')).toBeNull();
     expect(loadSourceComments().map(({ body }) => body)).toEqual(['First note', 'What changed?']);
@@ -3484,7 +3485,7 @@ describe('Session file tabs', () => {
     await enterDraft();
     const sends = () => bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'send_prompt');
     expect(sends()).toEqual([['send_prompt', {
-      prompt: 'Quoted context:\n> [File comment · src/quoted.ts:2] private text\n> Comment: Original comment\n\nKeep this draft.',
+      displayTarget, prompt: 'Quoted context:\n> [File comment · src/quoted.ts:2] private text\n> Comment: Original comment\n\nKeep this draft.',
     }]]);
     expect(input.value).toBe('Keep this draft.');
     expect(review()?.textContent).toContain('Keep quoted text');
@@ -3763,7 +3764,7 @@ describe('Session file tabs', () => {
     } else {
       expect(localStorage.getItem(SOURCE_COMMENTS_KEY)).toBeNull();
     }
-    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt')).toEqual([['send_prompt', { prompt: 'Start' }]]);
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt')).toEqual([['send_prompt', { prompt: 'Start', displayTarget: { kind: 'draft', workspace: '/work/demo' } }]]);
   });
 
   async function openMarkdown(asWorker = false) {

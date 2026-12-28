@@ -1597,13 +1597,15 @@ export function sendPrompt(
   overrides?: CommandOverrides | null,
   fast?: FastTarget | null,
   queueTarget?: QueueTarget,
+  displayTarget?: QueueTarget,
 ): Promise<SendPromptResult> {
   const payload: Record<string, unknown> = { prompt };
   if (queueTarget) payload.queueTarget = queueTarget;
+  if (displayTarget) payload.displayTarget = displayTarget;
   if (fast) payload.fast = fast;
   if (attachments && attachments.length > 0) payload.attachments = attachments;
   // T91: only a typed custom command with execution frontmatter adds the
-  // optional override; every ordinary send keeps the exact historical payload.
+  // optional override. Destination checks apply independently of the command.
   if (overrides !== undefined && overrides !== null) payload.overrides = overrides;
   return invoke<SendPromptResult>(
     'send_prompt',
@@ -1611,7 +1613,7 @@ export function sendPrompt(
   );
 }
 
-/** Immutable destination of one explicitly queued follow-up. */
+/** Immutable destination selected by the composer at submit or enqueue time. */
 export type QueueTarget =
   | { kind: 'draft'; workspace: string }
   | { kind: 'chat'; workspace: string; sessionId: string; createdAt: number };

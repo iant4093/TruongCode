@@ -52,6 +52,7 @@ pub(crate) async fn review(
     state.colors = options.colors;
     state.auto_approve = options.auto_approve;
     state.mini_replay = options.mini_replay;
+    state.wide_emoji = options.wide_emoji;
     state.view = TranscriptDisplay::load(&runtime.loaded.paths.data_dir);
     state.view.prompt_hints = true;
     state.push_notice(

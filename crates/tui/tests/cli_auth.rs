@@ -1232,6 +1232,61 @@ async fn login_key_method_keeps_exact_method_and_browser_boundaries() {
 }
 
 #[tokio::test]
+async fn saved_key_admission_rejects_private_malformed_stdin_and_accepts_framed_replacements() {
+    for args in [
+        &["auth", "set", "openai"][..],
+        &["auth", "login", "openai", "--profile", "Work"],
+        &["login", "openai", "--profile", "Work"],
+    ] {
+        let env = TestEnv::new();
+        env.write_models();
+        let path = env.auth_path();
+        for existing in [false, true] {
+            let before = existing.then(|| std::fs::read(&path).unwrap());
+            for control in ['\t', '\0', '\u{1b}', '\u{7f}', '\r'] {
+                let input = format!(" \tsynthetic-private{control}synthetic-tail \r\n");
+                let out = env.run_cli(args, Some(&input), &[]).await;
+                assert_exit(&out, 1, "malformed input");
+                assert_no_secret(
+                    &out,
+                    &["synthetic-", "auth.toml", "data-home"],
+                    "malformed input",
+                );
+                assert!(out.stdout.is_empty());
+                assert!(stderr_of(&out).contains("control characters"));
+                if let Some(bytes) = &before {
+                    assert!(std::fs::read(&path).unwrap() == *bytes);
+                } else {
+                    assert!(!path.parent().unwrap().exists());
+                }
+            }
+            let value = if existing {
+                "synthetic-rotated"
+            } else {
+                "synthetic-first"
+            };
+            let input = format!("\t {value} \t\r\nsynthetic-unused-line\n");
+            let out = env.run_cli(args, Some(&input), &[]).await;
+            assert_exit(&out, 0, "framed input");
+            assert_no_secret(&out, &["synthetic-"], "framed input");
+            assert!(stdout_of(&out).contains("Saved API key"));
+            let auth = load_auth_file(&path).unwrap();
+            let entry = &auth.providers["openai"];
+            assert!(entry.api_key == value);
+            assert_eq!(
+                entry.active_profile(),
+                if args.contains(&"--profile") {
+                    "Work"
+                } else {
+                    "default"
+                }
+            );
+            assert!(entry.has_usable_profile_key(entry.active_profile()));
+        }
+    }
+}
+
+#[tokio::test]
 async fn login_and_logout_share_the_key_store_and_never_echo_values() {
     let env = TestEnv::new();
     env.write_models();

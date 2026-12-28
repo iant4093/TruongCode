@@ -9,9 +9,42 @@ pub(in crate::tui) struct Layout<'a> {
     pub(in crate::tui) rows: Vec<Range<usize>>,
     pub(in crate::tui) row: usize,
     pub(in crate::tui) column: usize,
+    wide_emoji: bool,
 }
 
-fn clusters(line: &[char], mut visit: impl FnMut(Range<usize>, usize)) {
+fn components(symbol: &str) -> impl Iterator<Item = &str> {
+    // Keep variation selectors and zero-width joiners with the previous
+    // glyph. A skin tone takes its own pair of cells on these terminals.
+    symbol.split_inclusive('\u{200d}').flat_map(|part| {
+        let split = part
+            .char_indices()
+            .find(|(i, c)| *i > 0 && matches!(*c, '\u{1f3fb}'..='\u{1f3ff}'))
+            .map_or(part.len(), |(i, _)| i);
+        let (base, tone) = part.split_at(split);
+        [base, tone].into_iter().filter(|s| !s.is_empty())
+    })
+}
+
+fn expanded_width(symbol: &str, joined: usize) -> Option<usize> {
+    if joined != 2 || symbol.len() < 6 {
+        return None;
+    }
+    let mut total = 0;
+    for part in components(symbol) {
+        let width = Span::raw(part).width();
+        if width == 0 {
+            return None;
+        }
+        total += width;
+    }
+    (total > joined).then_some(total)
+}
+
+fn clusters(line: &[char], visit: impl FnMut(Range<usize>, usize)) {
+    measured(line, false, visit);
+}
+
+fn measured(line: &[char], wide: bool, mut visit: impl FnMut(Range<usize>, usize)) {
     if line.iter().all(char::is_ascii) {
         for index in 0..line.len() {
             visit(index..index + 1, 1);
@@ -28,7 +61,13 @@ fn clusters(line: &[char], mut visit: impl FnMut(Range<usize>, usize)) {
     let mut start = 0;
     for cluster in span.styled_graphemes(Style::default()) {
         let end = start + cluster.symbol.chars().count();
-        visit(start..end, Span::raw(cluster.symbol).width());
+        let normal = Span::raw(cluster.symbol).width();
+        let cells = if wide {
+            expanded_width(cluster.symbol, normal).unwrap_or(normal)
+        } else {
+            normal
+        };
+        visit(start..end, cells);
         start = end;
     }
 }
@@ -130,17 +169,89 @@ impl Layout<'_> {
         let span = &self.rows[row];
         let mut offset = span.start;
         let mut column = 0;
-        clusters(&self.preview.chars[span.clone()], |cluster, cells| {
-            column += cells;
-            if column <= wanted {
-                offset = span.start + cluster.end;
-            }
-        });
+        measured(
+            &self.preview.chars[span.clone()],
+            self.wide_emoji,
+            |cluster, cells| {
+                column += cells;
+                if column <= wanted {
+                    offset = span.start + cluster.end;
+                }
+            },
+        );
         offset
     }
 }
 
 impl AppState {
+    pub(in crate::tui) fn draft_width(&self, line: &[char]) -> usize {
+        let mut cells = 0;
+        measured(line, self.wide_emoji, |_, n| cells += n);
+        cells
+    }
+
+    // The backend may need several cells for a single editable grapheme.
+    // Return only those ranges so pointer gestures can still treat it as
+    // one unit, without changing the source or duplicating its contents.
+    pub(in crate::tui) fn wide_groups(
+        &self,
+        line: &[char],
+        start: usize,
+    ) -> Vec<(Range<usize>, usize)> {
+        let mut groups = Vec::new();
+        if self.wide_emoji && !line.iter().all(char::is_ascii) {
+            measured(line, true, |span, width| {
+                if width > 2 {
+                    groups.push((start + span.start..start + span.end, width));
+                }
+            });
+        }
+        groups
+    }
+
+    pub(in crate::tui) fn paint_draft_text(
+        &self,
+        text: String,
+        style: Style,
+        width: usize,
+        spans: &mut Vec<Span<'static>>,
+    ) {
+        if self.wide_emoji && !text.is_ascii() {
+            let span = Span::raw(&text);
+            let mut start = 0;
+            let mut offset = 0;
+            for unit in span.styled_graphemes(style) {
+                let piece = unit.symbol;
+                let end = offset + piece.len();
+                if let Some(cells) = expanded_width(piece, Span::raw(piece).width()) {
+                    if start < offset {
+                        spans.push(Span::styled(text[start..offset].to_owned(), style));
+                    }
+                    if cells > width {
+                        spans.push(Span::styled("…", style));
+                    } else {
+                        spans.extend(
+                            components(piece).map(|part| Span::styled(part.to_owned(), style)),
+                        );
+                    }
+                    start = end;
+                }
+                offset = end;
+            }
+            if start > 0 {
+                if start < text.len() {
+                    spans.push(Span::styled(text[start..].to_owned(), style));
+                }
+                return;
+            }
+        }
+        if width == 1 && Span::raw(&text).width() > width {
+            spans.push(Span::styled("…", style));
+        } else {
+            spans.push(Span::styled(text, style));
+        }
+    }
+
     pub(in crate::tui) fn editor_layout(&self, width: usize) -> Layout<'_> {
         let mut preview = self.projected_draft();
         self.project_attachments(width, &mut preview);
@@ -152,7 +263,7 @@ impl AppState {
         for line in preview.chars.split(|&ch| ch == '\n') {
             let mut row_start = start;
             used = 0;
-            clusters(line, |span, mut cells| {
+            measured(line, self.wide_emoji, |span, mut cells| {
                 let position = start + span.start;
                 if let Some(file) = markers.peek() {
                     let label = &file.label;
@@ -189,8 +300,9 @@ impl AppState {
             row -= 1;
         }
         let mut column = 0;
-        clusters(
+        measured(
             &preview.chars[rows[row].start..preview.cursor],
+            self.wide_emoji,
             |_, cells| column += cells,
         );
         Layout {
@@ -198,6 +310,7 @@ impl AppState {
             rows,
             row,
             column,
+            wide_emoji: self.wide_emoji,
         }
     }
 

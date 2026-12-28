@@ -563,3 +563,68 @@ fn narrow_rows_move_past_folded_labels_without_getting_stuck_inside_them() {
     assert_eq!(state.composer.cursor(), 0);
     assert_eq!(state.composer.selection(), None);
 }
+
+#[test]
+fn wide_emoji_changes_visual_columns_without_splitting_selection_or_history() {
+    let mut state = AppState::new(".");
+    state.wide_emoji = true;
+    for (text, width) in [
+        ("👍🏽", 4),
+        ("👩‍💻", 4),
+        ("👨‍👩‍👧‍👦", 8),
+        ("👩🏼‍⚕️", 6),
+        ("☺️", 2),
+        ("e\u{301}", 1),
+        ("界", 2),
+        ("🇨🇦", 2),
+    ] {
+        state.composer.set_text(&format!("a{text}"));
+        let layout = state.editor_layout(24);
+        assert_eq!(layout.column, width + 1, "{text}");
+        let mut spans = Vec::new();
+        state.paint_draft_text(
+            text.to_owned(),
+            ratatui::style::Style::default(),
+            24,
+            &mut spans,
+        );
+        assert_eq!(spans.iter().map(|span| span.width()).sum::<usize>(), width);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            text
+        );
+        if width > 2 {
+            let mut small = Vec::new();
+            state.paint_draft_text(
+                text.to_owned(),
+                ratatui::style::Style::default(),
+                width - 1,
+                &mut small,
+            );
+            assert_eq!(small.len(), 1);
+            assert_eq!(small[0].content, "…");
+        }
+        state.composer.move_left();
+        assert_eq!(state.composer.cursor(), 1);
+        state.composer.move_right();
+        assert!(state.composer.backspace());
+        assert_eq!(state.composer.text(), "a");
+        state.composer.undo_edit(false);
+        assert_eq!(state.composer.text(), format!("a{text}"));
+    }
+    state.composer_width = 6;
+    state.composer.set_text("abz👍🏽x");
+    let layout = state.editor_layout(6);
+    assert_eq!(layout.rows, [0..3, 3..6]);
+    assert_eq!((layout.row, layout.column), (1, 5));
+    state.composer.set_text("a👍🏽z\nb\n12345");
+    assert!(state.vertical(false, false));
+    assert_eq!(state.composer.cursor(), 6);
+    assert!(state.vertical(false, true));
+    assert_eq!(state.composer.cursor(), 3);
+    assert_eq!(state.composer.selection(), Some(3..6));
+    assert_eq!(state.editor_layout(6).column, 5);
+}

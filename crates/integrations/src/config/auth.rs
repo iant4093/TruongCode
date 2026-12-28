@@ -176,6 +176,27 @@ fn usable_profile_key(key: &str) -> bool {
     !key.trim().is_empty() && !key.chars().any(char::is_control)
 }
 
+// Strip input framing only at the save boundary. Never repair a malformed
+// stored key in place or open a writer for a value that cannot be selected.
+fn key_for_save<'a>(
+    path: &Path,
+    key: &'a str,
+    empty_message: impl FnOnce() -> String,
+) -> Result<&'a str, ConfigError> {
+    let key = key.trim();
+    if usable_profile_key(key) {
+        return Ok(key);
+    }
+    Err(ConfigError::Invalid {
+        path: path.to_path_buf(),
+        message: if key.is_empty() {
+            empty_message()
+        } else {
+            "API keys cannot contain control characters.".to_owned()
+        },
+    })
+}
+
 impl fmt::Debug for AuthProvider {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -528,8 +549,8 @@ impl AuthStore {
     /// parent directories and setting mode `0600` on Unix.
     ///
     /// Surrounding whitespace is trimmed from the provider id and key; empty
-    /// ids or keys are rejected with [`ConfigError::Invalid`]. Other stored
-    /// providers are preserved.
+    /// ids, empty keys and keys with embedded control characters are rejected
+    /// with [`ConfigError::Invalid`]. Other stored providers are preserved.
     pub fn save_api_key(&self, provider_id: &str, key: &str) -> Result<(), ConfigError> {
         save_api_key(&self.path, provider_id, key)
     }
@@ -614,21 +635,19 @@ impl AuthStore {
         expected: Expected<'_>,
     ) -> Result<(), ConfigError> {
         self.validate_profile(provider, name)?;
-        if key.trim().is_empty() {
-            return Err(self.invalid("API key must not be empty."));
-        }
+        let key = key_for_save(&self.path, key, || "API key must not be empty.".to_owned())?;
         let (writer, mut auth) = Writer::open(&self.path)?;
         let reviewed = matches!(expected, Expected::Reviewed(_));
         expected.check(&self.path, auth.providers.get(provider.trim()))?;
         // Another provider may have saved a matching key since the label
         // was reviewed. Check the full current file under this writer lease.
-        if reviewed && (auth.contains_saved_key(name) || name.contains(key.trim())) {
+        if reviewed && (auth.contains_saved_key(name) || name.contains(key)) {
             return Err(self.invalid("Choose a public profile name without credential material."));
         }
         auth.providers
             .entry(provider.trim().to_owned())
             .or_default()
-            .activate(name, key.trim());
+            .activate(name, key);
         write_auth_file(&writer, &auth)
     }
 
@@ -883,13 +902,9 @@ fn prepare_key<'a>(
             message: "provider id must not be empty".to_owned(),
         });
     }
-    let key = key.trim();
-    if key.is_empty() {
-        return Err(ConfigError::Invalid {
-            path: auth_path.to_path_buf(),
-            message: format!("API key for provider `{provider_id}` must not be empty"),
-        });
-    }
+    let key = key_for_save(auth_path, key, || {
+        format!("API key for provider `{provider_id}` must not be empty")
+    })?;
     let (writer, mut auth) = Writer::open(auth_path)?;
     expected.check(auth_path, auth.providers.get(provider_id))?;
     // An ordinary save rotates the selected key without discarding other profiles.

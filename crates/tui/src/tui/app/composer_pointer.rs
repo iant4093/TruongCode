@@ -20,6 +20,67 @@ use zeroize::Zeroizing;
 
 pub(in crate::tui) type Receipt = Pointer<Grid>;
 
+/// Verify the actual frame before allowing a gesture. Several separately
+/// drawn emoji components may represent a single source grapheme.
+pub(super) struct PaintedRow<'a> {
+    source: &'a [char],
+    end: usize,
+    groups: Vec<(Range<usize>, usize)>,
+}
+
+impl<'a> PaintedRow<'a> {
+    pub(super) fn new(state: &AppState, source: &'a [char], row: &Range<usize>) -> Option<Self> {
+        let groups = state.wide_groups(source.get(row.clone())?, row.start);
+        Some(Self {
+            source,
+            end: row.end,
+            groups,
+        })
+    }
+    pub(super) fn glyph(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        x: u16,
+        y: u16,
+        at: usize,
+    ) -> Option<(u16, usize)> {
+        let group = self
+            .groups
+            .binary_search_by_key(&at, |(span, _)| span.start)
+            .ok()
+            .map(|n| &self.groups[n]);
+        let mut left = x;
+        let mut start = at;
+        loop {
+            if left >= area.right() {
+                return None;
+            }
+            let symbol = frame.buffer_mut().cell((left, y))?.symbol();
+            let width = u16::try_from(Span::raw(symbol).width()).ok()?;
+            let end = start.checked_add(symbol.chars().count())?;
+            left = left.checked_add(width)?;
+            if width == 0
+                || left > area.right()
+                || end > self.end
+                || !symbol
+                    .chars()
+                    .eq(self.source.get(start..end)?.iter().copied())
+            {
+                return None;
+            }
+            let Some((span, total)) = group else {
+                return Some((width, end));
+            };
+            if end >= span.end {
+                let drawn = left - x;
+                return (end == span.end && usize::from(drawn) == *total).then_some((drawn, end));
+            }
+            start = end;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(in crate::tui) struct Grid {
     revision: Weak<()>,
@@ -77,20 +138,10 @@ impl Grid {
                 return None;
             }
             let mut x = area.x;
+            let painted = PaintedRow::new(state, state.composer.chars(), row)?;
             let mut start = row.start;
             while start < row.end {
-                let symbol = frame.buffer_mut().cell((x, y))?.symbol();
-                let width = u16::try_from(Span::raw(symbol).width()).ok()?;
-                let end = start.checked_add(symbol.chars().count())?;
-                if width == 0
-                    || x.checked_add(width)? > area.right()
-                    || end > row.end
-                    || !symbol
-                        .chars()
-                        .eq(state.composer.chars().get(start..end)?.iter().copied())
-                {
-                    return None;
-                }
+                let (width, end) = painted.glyph(frame, area, x, y, start)?;
                 cells.push((Rect::new(x, y, width, 1), start..end));
                 x += width;
                 start = end;
